@@ -1,0 +1,148 @@
+# Porting crystal-sys to LunaOS
+
+`crystal-sys` is Crystal's only operating-system boundary. Every other crate
+reaches the host only through its public modules. `crystal-acceptance`'s
+`portability` test fails the build if any other crate names a platform
+`std::os` module (other than the portable `raw` C types), declares an
+`extern` block, links a native library, or uses inline assembly. To bring
+Crystal up on LunaOS, implement `src/luna/` and leave every other crate alone.
+
+## How the backends fit together
+
+```
+src/lib.rs       public API: signatures, shared types, docs
+src/linux/       real implementation (glibc + Linux UAPI, x86_64)
+src/luna/        stub: identical signatures, each body is luna_gap!(...)
+```
+
+`lib.rs` picks the backend from `target_os` (`"linux"` or `"luna"`); any other
+target is a compile error. The `parity` unit test compiles the stub on Linux
+too and checks both backends against one written signature list, so the stub
+cannot drift from the real implementation.
+
+`luna_gap!` expands to `unimplemented!` with the facility the item needs.
+Replace it with a real implementation, never with a success-returning
+placeholder. This matches the libc policy in
+`os/userspace/libc/POSIX-PROFILE.toml`: missing functions must fail loudly.
+
+### Assumption: a unix-family Rust `std` for `x86_64-unknown-luna`
+
+Crystal uses portable `std` directly: `std::fs`, `std::thread`,
+`std::sync::mpsc`, `std::process::Command`, `std::time::Instant`, and
+`std::env`. The stub also re-exports `std::os::fd` and
+`std::os::unix::net`. Together these assume LunaOS ships a unix-family Rust
+`std` target layered on Luna libc (`os/userspace/libc`). Luna libc is the
+C-facing POSIX translation layer over the native ABI in
+`os/kernel/luna-abi/src/lib.rs`.
+
+If LunaOS instead gets a Luna-native `std` without `std::os::unix`, `src/luna/`
+must define `OwnedFd`/`BorrowedFd`/`UnixStream` etc. as `luna_abi::Handle`
+newtypes with the same method surface. No other crate changes in either case.
+
+## API → LunaOS mapping
+
+Native syscall names refer to `LUNA_SYSCALL_*` in
+`os/userspace/libc/src/native.h`. Structures and constants refer to
+`luna_abi`.
+
+| crystal-sys API | Used by | Linux implementation | LunaOS backing | Status |
+|---|---|---|---|---|
+| `fd::{OwnedFd, BorrowedFd, RawFd, As*/From*/IntoRawFd}` | wayland, inner, nested, client, shell, comp | `std::os::fd` | `Handle` objects, translated to POSIX descriptor numbers through `DESCRIPTOR_CONTROL` (`RESOLVE`, `DUPLICATE_TO`, `CLOSE`, `SET_FLAGS` with `descriptor_flags::CLOSE_ON_EXEC`), `DESCRIPTOR_INSTALL`, and `HANDLE_CLOSE` | Available in libc |
+| `fs::FileExt` (`read_exact_at`, `write_all_at`) | inner (SHM reads), nested (damage copies) | `pread`/`pwrite` | `IO_SUBMIT` with `IoOpcode::Read`/`Write`, an explicit `offset`, and no `io_flags::CURRENT_OFFSET` | Available natively; libc `pread`/`pwrite` not listed in the profile |
+| `fs::is_socket` | shell, refract (wpa_supplicant discovery) | `FileTypeExt::is_socket` | `object_kind::SOCKET` in `ObjectMetadata` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`) | Metadata kind exists; filesystem-named sockets do not |
+| `net::{UnixStream, UnixListener, UnixDatagram}` | wayland, inner, comp, shell, dbus, pulse, refract | `std::os::unix::net` | `SOCKET` syscall: `SocketCreate { domain: address_family::UNIX, socket_type: STREAM / DGRAM }`, `socket_flags::PAIR` for `pair()`, and `SocketControl` `Bind`/`Listen`/`Connect`/`Accept` | **Gap:** family constant exists, but there is no Unix address form or local transport (see below) |
+| `net::send` | wayland (all requests/events) | `sendmsg` with no control data | `SocketSend` on a connected UNIX stream | Gap, as above |
+| `net::send_with_fd` | wayland → wl_shm pools, keymaps, clipboard/DnD pipes | `sendmsg` + `SCM_RIGHTS` | Transfer a duplicated `Handle` inside the socket message; the receiver installs it with `DESCRIPTOR_INSTALL` | **Gap:** no handle-passing socket messages |
+| `net::recv_with_fds` / `MAX_RECV_FDS` (≥ 8) | wayland | `recvmsg` + `SCM_RIGHTS`, reporting `MSG_CTRUNC` | `SocketReceive` returning transferred handles, plus a truncation indicator | **Gap**, as above |
+| `net::send_with_credentials` | pulse (PulseAudio native auth) | `sendmsg` + `SCM_CREDENTIALS` (pid/uid/gid) | Kernel-attested sender `TaskCredentials` attached to the message (`object_property::TASK_CREDENTIALS` gives the values) | **Gap:** no peer-credential attachment |
+| `shm::memfd` | nested, client, shell (`wl_shm` buffers), inner tests | `memfd_create(MFD_CLOEXEC)` | An anonymous, resizable, handle-addressed memory object. The Wayland peer maps it shared through `MEMORY_MAP` | **Gap:** `MEMORY_MAP` (26) currently gives only private anonymous memory to the malloc arena; there is no shareable memory object |
+| `pipe::nonblocking_read_pipe` | client (clipboard/DnD transfers) | `pipe2(O_CLOEXEC)` + `fcntl(F_SETFL, O_NONBLOCK)` on the read end | `OBJECT_CREATE(create_kind::PIPE)` → `ObjectCreateResult`, `DESCRIPTOR_INSTALL` with `CLOSE_ON_EXEC`. Nonblocking mode needs a `FILE_STATUS` flag | Pipes available; **gap:** `file_status_flags` defines only `APPEND`, so there is no nonblocking flag |
+| `process::spawn_with_fd` | comp (shell socket inherited as fd 3) | `Command::pre_exec` + `dup2` | `TASK_CREATE(task_operation::SPAWN_PROCESS, task_flags::INHERIT_HANDLES)` after `DESCRIPTOR_CONTROL(DUPLICATE_TO)` places the handle at descriptor 3 | Primitives available; CPL3 routing is still Bash-specific (see the profile's `remaining_gaps`) |
+| `process::user_id` | dbus (`AUTH EXTERNAL`) | `getuid` | `OBJECT_QUERY(Handle::SELF, object_property::TASK_CREDENTIALS)` → `TaskCredentials` | Available (v1 reports the single root subject) |
+| `pty::Pty::{spawn, master, resize}` + `Drop` | onyx | `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`, `fork`, `setsid`, `TIOCSCTTY`, `dup2`, `execvp`, `TIOCSWINSZ`, `kill(SIGHUP)`, `waitpid(WNOHANG)` | A PTY object pair over the kernel line discipline (`luna-kernel/src/term/pty.rs`); `TASK_CREATE` (`FORK_PROCESS` + `REPLACE_IMAGE`, or `SPAWN_PROCESS`); session and controlling-terminal assignment (`TASK_SESSION`, `TERMINAL_FOREGROUND_GROUP`); `OBJECT_QUERY(SET, TERMINAL_WINDOW_SIZE)`; `SIGNAL_CONTROL` to send `SIGHUP`; and a `WAIT_SET` `WAIT_ONE` on the task handle with `wait_flags::NONBLOCK` to reap it | **Gap:** the line discipline exists, but there is no user-visible PTY allocation (`posix_openpt`/`ptsname`) or `TIOCSCTTY` equivalent |
+| `watch::DirectoryWatcher::{new, changed}` | config (live `config.json` reload) | `inotify_init1(IN_NONBLOCK \| IN_CLOEXEC)` watching `IN_CLOSE_WRITE \| IN_MOVED_TO \| IN_CREATE` | A directory change-notification object that reports `wait_events::READABLE` in a `WAIT_SET` | **Gap:** no change notification. Interim fallback: poll `OBJECT_TIMESTAMPS`/`BASIC_METADATA` |
+| `time::local_time` | shell (panel clock and date) | `time` + `localtime_r` | `OBJECT_QUERY(Handle::SYSTEM_CLOCK, CLOCK_SAMPLE)` with `clock_kind::REALTIME`, then libc `localtime_r` | Available, but libc v1 provides UTC only (no timezone database) |
+| `std::time::Instant` (portable `std`, not in crystal-sys) | core, comp, shell, client, onyx, lattice | `clock_gettime(CLOCK_MONOTONIC)` | `CLOCK_SAMPLE` with `clock_kind::MONOTONIC` (HPET-backed) | Available in libc |
+
+### Readiness and event loops
+
+Crystal does not use `poll`/`epoll` today. Each connection runs on its own
+thread, using blocking reads with `set_read_timeout`, nonblocking sockets
+(`set_nonblocking`), and `WouldBlock` retries. On LunaOS these become socket
+timeouts and nonblocking flags in `SocketControl` options. When an event loop
+is introduced, add one `crystal-sys::poll` API and back it with
+`WAIT_SET` (`CREATE`, `REGISTER` with `wait_events::{READABLE, WRITABLE,
+HANGUP}`, and `WAIT` with `timeout_ns`). Luna libc already translates
+`poll`/`select` onto wait sets.
+
+### Not yet part of the boundary
+
+The DRM/KMS and evdev backend (delivery step 9), signals other than PTY
+hang-up, and explicit `mmap` are not implemented anywhere in Crystal today.
+Pixel data reaches shared memory through `FileExt` positioned I/O, not
+mappings. Add them to `crystal-sys` in the same style when they land:
+
+- **`mmap` of shared buffers:** `MEMORY_MAP` with a memory-object handle and
+  shared, non-copy-on-write semantics. The kernel VM (`mem/vm.rs`) has
+  `MapFlags::{READ, WRITE, COPY_ON_WRITE}` but no shared object mapping.
+- **Display scan-out:** a framebuffer or display-controller object exposing
+  mode set, page flip, and vblank as a `wait_events::READABLE` source. The
+  `LUNA_SYSCALL_MODULE_LOAD` driver model would host it. LunaOS has no
+  display driver yet.
+- **Input devices:** a keyboard/pointer event-stream object. The
+  `luna-module-i8042-keyboard` driver exists but has no user-space event
+  device; pointer input is absent.
+- **VT switching and session signals:** `SIGNAL_CONTROL`
+  (`SET_DISPOSITION`, `TAKE_PENDING`) plus a seat or session-switch service.
+
+## LunaOS gaps blocking a Crystal port
+
+In rough dependency order:
+
+1. **Local (Unix-domain) sockets.** `address_family::UNIX` validates, but
+   `SocketAddress` holds only `SOCKET_ADDRESS_CAPACITY = 28` bytes, too small
+   for a filesystem path (`sun_path` is 108). The socket table routes to the
+   network service, which has no local transport. There are also no
+   filesystem-named socket nodes or `socketpair`-backed connected pairs.
+   Wayland, the shell channel, D-Bus, PulseAudio, and wpa_supplicant all need
+   this.
+2. **Handle passing over sockets (`SCM_RIGHTS`).** Wayland cannot work without
+   it: `wl_shm` pools, keymaps, and clipboard/DnD pipes all transfer
+   descriptors. The bootstrap kernel IPC queue (`object/ipc.rs`) carries only
+   64 bytes of inline data and no handles.
+3. **Shareable memory objects.** An anonymous, resizable object that two
+   processes can map (`memfd` + `MAP_SHARED`). Today `MEMORY_MAP` serves only
+   private anonymous growth.
+4. **Positioned I/O in libc.** `pread`/`pwrite` over `IO_SUBMIT` with
+   explicit offsets, if the unix-family `std` route is taken.
+5. **Nonblocking descriptor status.** `file_status_flags` defines only
+   `APPEND`; `O_NONBLOCK` for pipes and sockets needs a bit and wait-set
+   integration.
+6. **User-visible PTYs.** Allocation (`posix_openpt`, `grantpt`, `unlockpt`,
+   `ptsname`), controlling-terminal assignment, and `TIOCSWINSZ`/`TIOCSCTTY`
+   ioctl translation over the existing kernel line discipline.
+7. **Generic process creation.** The profile records that CPL3 task-create,
+   image-replace, process-wait, and job-control routing are still
+   Bash-specific. Crystal spawns the shell, apps, and Onyx sessions.
+8. **Peer credentials (`SCM_CREDENTIALS`).** Needed only for PulseAudio's
+   native protocol. Without it the panel shows audio as unavailable; nothing
+   else is affected.
+9. **Directory change notification.** Needed for live configuration reload
+   (inotify equivalent).
+10. **Local time zones.** libc v1 implements UTC-only `localtime`.
+11. **A Rust `std` target** for `x86_64-unknown-luna` (see the assumption
+    above).
+
+## Host paths outside the syscall boundary
+
+Some Crystal features read Linux-specific *paths*, not syscalls. They already
+degrade to explicit "unavailable" labels when a path is absent, so they do not
+block a port. They should eventually come from LunaOS services:
+
+- `/sys/class/net`, `/run/wpa_supplicant` (`CRYSTAL_WPA_CTRL`): network
+  status in shell and refract. LunaOS: `IFACE_CONTROL` (`iface_operation::
+  ENUMERATE`/`GET_INFO`).
+- `/sys/class/power_supply`: battery in shell.
+- `/proc/sys/kernel/osrelease`, `/proc/cpuinfo`, `/proc/meminfo`: refract's
+  About page.
+- `$XDG_RUNTIME_DIR`: inner Wayland socket and PulseAudio/D-Bus discovery.

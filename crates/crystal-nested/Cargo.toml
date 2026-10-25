@@ -1,0 +1,16 @@
+[package]
+name = "crystal-nested"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-core = { path = "../crystal-core" }
+crystal-renderer = { path = "../crystal-renderer" }
+crystal-wayland = { path = "../crystal-wayland" }
+
+[lints]
+workspace = true
+

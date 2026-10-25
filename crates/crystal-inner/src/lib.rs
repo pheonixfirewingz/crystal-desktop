@@ -1,0 +1,5078 @@
+//! Minimal isolated inner Wayland server for Crystal clients.
+use crystal_core::InputEvent;
+use crystal_renderer::{DecorationControl, DecorationLayout, Rect};
+use crystal_sys::fd::{AsFd, OwnedFd};
+use crystal_sys::fs::FileExt;
+use crystal_sys::net::{UnixListener, UnixStream};
+use crystal_wayland::{Arguments, Connection, Message, Reader};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+const MAX_OBJECTS: usize = 4096;
+const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const GLOBAL_COMPOSITOR: u32 = 1;
+const GLOBAL_SHM: u32 = 2;
+const GLOBAL_XDG_WM_BASE: u32 = 3;
+const GLOBAL_SEAT: u32 = 4;
+const GLOBAL_OUTPUT: u32 = 5;
+const GLOBAL_CRYSTAL_SHELL: u32 = 6;
+const GLOBAL_SUBCOMPOSITOR: u32 = 7;
+const GLOBAL_DECORATION_MANAGER: u32 = 8;
+const GLOBAL_VIEWPORTER: u32 = 9;
+const GLOBAL_DATA_DEVICE_MANAGER: u32 = 10;
+
+struct Keymap {
+    format: u32,
+    file: File,
+    size: u32,
+}
+
+#[derive(Clone, Copy)]
+enum RoutedInput {
+    PointerEnter {
+        surface: u32,
+        x: f64,
+        y: f64,
+    },
+    PointerLeave {
+        surface: u32,
+    },
+    PointerMotion {
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        button: u32,
+        pressed: bool,
+    },
+    PointerAxis {
+        axis: u32,
+        value: f64,
+    },
+    KeyboardEnter {
+        surface: u32,
+    },
+    KeyboardLeave {
+        surface: u32,
+    },
+    Key {
+        key: u32,
+        pressed: bool,
+    },
+    Modifiers {
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+    Close {
+        surface: u32,
+    },
+    Configure {
+        surface: u32,
+        width: u32,
+        height: u32,
+    },
+    WindowState {
+        surface: u32,
+        maximized: Option<bool>,
+        fullscreen: Option<bool>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    client: u64,
+    surface: u32,
+    start_x: f64,
+    start_y: f64,
+    window_x: i32,
+    window_y: i32,
+    width: u32,
+    height: u32,
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+#[derive(Default)]
+struct InputHub {
+    queues: HashMap<u64, VecDeque<RoutedInput>>,
+    pointer_focus: Option<(u64, u32)>,
+    keyboard_focus: Option<(u64, u32)>,
+    dragging: Option<(u64, u32, f64, f64)>,
+    resizing: Option<ResizeDrag>,
+    pressed_decoration: Option<(u64, u32, DecorationControl)>,
+    active_workspace: u8,
+    super_down: bool,
+    pointer_x: f64,
+    pointer_y: f64,
+    launcher_visible: bool,
+    launcher_query: String,
+    launcher_selection: u32,
+    launcher_activation: u64,
+    terminal_requested: bool,
+    reserved_bottom: u32,
+    shell_ready: bool,
+    restore_positions: HashMap<(u64, u32), (i32, i32)>,
+}
+
+#[derive(Clone)]
+struct SelectionDescriptor {
+    client: u64,
+    source: u32,
+    mime_types: Vec<String>,
+    actions: u32,
+}
+
+#[derive(Clone)]
+struct DragDescriptor {
+    source: Option<SelectionDescriptor>,
+    origin_client: u64,
+    origin_surface: u32,
+    icon_surface: Option<u32>,
+    target: Option<(u64, u32)>,
+    dropped: bool,
+}
+
+enum ClipboardEvent {
+    Selection(Option<SelectionDescriptor>),
+    Cancelled {
+        source: u32,
+    },
+    Send {
+        source: u32,
+        mime_type: String,
+        fd: OwnedFd,
+    },
+    DragEnter {
+        source: Option<SelectionDescriptor>,
+        surface: u32,
+        x: f64,
+        y: f64,
+    },
+    DragLeave,
+    DragMotion {
+        x: f64,
+        y: f64,
+    },
+    DragDrop,
+    Target {
+        source: u32,
+        mime_type: Option<String>,
+    },
+    Action {
+        source: u32,
+        action: u32,
+    },
+    DropPerformed {
+        source: u32,
+    },
+    Finished {
+        source: u32,
+    },
+}
+
+#[derive(Default)]
+struct ClipboardHub {
+    devices: HashSet<u64>,
+    queues: HashMap<u64, VecDeque<ClipboardEvent>>,
+    selection: Option<SelectionDescriptor>,
+    drag: Option<DragDescriptor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceSnapshot {
+    pub client_id: u64,
+    pub surface_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<[u32]>,
+    pub title: String,
+    pub app_id: String,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub focused: bool,
+    pub decoration_hover: Option<DecorationControl>,
+    pub x: i32,
+    pub y: i32,
+    pub workspace: u8,
+    pub minimized: bool,
+    pub kind: SurfaceKind,
+    pub argb: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceKind {
+    Wallpaper,
+    Desktop,
+    Application,
+    Subsurface,
+    Popup,
+    Panel,
+    TrayPopup,
+    Notification,
+    Overlay,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub client_id: u64,
+    pub surface_id: u32,
+    pub title: String,
+    pub app_id: String,
+    pub workspace: u8,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    Activate,
+    Minimize,
+    Close,
+    MoveToWorkspace(u8),
+    Maximize(bool),
+    Fullscreen(bool),
+}
+
+pub struct InnerServer {
+    path: PathBuf,
+    display_name: String,
+    surfaces: Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    presentation: Arc<AtomicU64>,
+    keymap: Arc<Mutex<Option<Keymap>>>,
+    output_size: Arc<AtomicU64>,
+    input: Arc<Mutex<InputHub>>,
+    clipboard: Arc<Mutex<ClipboardHub>>,
+    protocol_errors: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugState {
+    pub surface_count: usize,
+    pub focused_window: String,
+    pub workspace: u8,
+    pub protocol_errors: u64,
+}
+
+impl InnerServer {
+    pub fn start(runtime_dir: &Path) -> io::Result<Self> {
+        let display_name = format!("crystal-wayland-{}", std::process::id());
+        let path = runtime_dir.join(&display_name);
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let presentation = Arc::new(AtomicU64::new(0));
+        let keymap = Arc::new(Mutex::new(None));
+        let output_size = Arc::new(AtomicU64::new((1280u64 << 32) | 720));
+        let input = Arc::new(Mutex::new(InputHub::default()));
+        let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+        let protocol_errors = Arc::new(AtomicU64::new(0));
+        let thread_surfaces = Arc::clone(&surfaces);
+        let thread_stop = Arc::clone(&stop);
+        let thread_presentation = Arc::clone(&presentation);
+        let thread_keymap = Arc::clone(&keymap);
+        let thread_output_size = Arc::clone(&output_size);
+        let thread_input = Arc::clone(&input);
+        let thread_clipboard = Arc::clone(&clipboard);
+        let thread_protocol_errors = Arc::clone(&protocol_errors);
+        let thread = std::thread::spawn(move || {
+            let mut next_client = 1u64;
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let client_id = next_client;
+                        next_client += 1;
+                        let client_surfaces = Arc::clone(&thread_surfaces);
+                        let client_presentation = Arc::clone(&thread_presentation);
+                        let client_keymap = Arc::clone(&thread_keymap);
+                        let client_output_size = Arc::clone(&thread_output_size);
+                        let client_input = Arc::clone(&thread_input);
+                        let client_clipboard = Arc::clone(&thread_clipboard);
+                        let client_protocol_errors = Arc::clone(&thread_protocol_errors);
+                        std::thread::spawn(move || {
+                            if let Err(error) = serve_client(
+                                stream,
+                                client_id,
+                                false,
+                                ClientShared {
+                                    surfaces: client_surfaces,
+                                    presentation: client_presentation,
+                                    keymap: client_keymap,
+                                    output_size: client_output_size,
+                                    input: client_input,
+                                    clipboard: client_clipboard,
+                                },
+                            ) && !peer_shutdown(&error)
+                            {
+                                client_protocol_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "crystal-inner: client {client_id} protocol failure: {error}"
+                                );
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            path,
+            display_name,
+            surfaces,
+            stop,
+            thread: Some(thread),
+            presentation,
+            keymap,
+            output_size,
+            input,
+            clipboard,
+            protocol_errors,
+        })
+    }
+
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+    /// Attaches an already-authenticated shell connection. Unlike clients on
+    /// the public socket, this peer is allowed to discover `crystal_shell_v1`.
+    pub fn attach_shell(&self, stream: UnixStream) {
+        let client_id = u64::MAX;
+        let surfaces = Arc::clone(&self.surfaces);
+        let presentation = Arc::clone(&self.presentation);
+        let keymap = Arc::clone(&self.keymap);
+        let output_size = Arc::clone(&self.output_size);
+        let input = Arc::clone(&self.input);
+        let clipboard = Arc::clone(&self.clipboard);
+        let protocol_errors = Arc::clone(&self.protocol_errors);
+        std::thread::spawn(move || {
+            if let Err(error) = serve_client(
+                stream,
+                client_id,
+                true,
+                ClientShared {
+                    surfaces,
+                    presentation,
+                    keymap,
+                    output_size,
+                    input,
+                    clipboard,
+                },
+            ) && !peer_shutdown(&error)
+            {
+                protocol_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("crystal-inner: trusted shell failure: {error}");
+            }
+        });
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn surfaces(&self) -> Vec<SurfaceSnapshot> {
+        let input = self.input.lock().unwrap();
+        let workspace = input.active_workspace;
+        let focus = input.keyboard_focus;
+        let mut surfaces = self
+            .surfaces
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|surface| {
+                surface.kind != SurfaceKind::Application
+                    || (surface.workspace == workspace && !surface.minimized)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for surface in &mut surfaces {
+            surface.focused = focus == Some((surface.client_id, surface.surface_id));
+            surface.decoration_hover = (surface.kind == SurfaceKind::Application)
+                .then(|| {
+                    DecorationLayout::new(
+                        Rect {
+                            x: surface.x,
+                            y: surface.y,
+                            width: surface.width,
+                            height: surface.height,
+                        },
+                        surface.maximized,
+                    )
+                    .control_at(input.pointer_x as i32, input.pointer_y as i32)
+                })
+                .flatten();
+        }
+        surfaces.sort_by_key(|surface| match surface.kind {
+            SurfaceKind::Wallpaper => 0,
+            SurfaceKind::Desktop => 1,
+            SurfaceKind::Application => 2,
+            SurfaceKind::Subsurface => 3,
+            SurfaceKind::Popup => 4,
+            SurfaceKind::Panel => 5,
+            SurfaceKind::TrayPopup => 6,
+            SurfaceKind::Notification => 7,
+            SurfaceKind::Overlay => 8,
+        });
+        surfaces
+    }
+    pub fn windows(&self) -> Vec<WindowInfo> {
+        self.surfaces
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|window| window.kind == SurfaceKind::Application)
+            .map(|window| WindowInfo {
+                client_id: window.client_id,
+                surface_id: window.surface_id,
+                title: window.title.clone(),
+                app_id: window.app_id.clone(),
+                workspace: window.workspace,
+                minimized: window.minimized,
+                maximized: window.maximized,
+                fullscreen: window.fullscreen,
+            })
+            .collect()
+    }
+    pub fn debug_state(&self) -> DebugState {
+        let input = self.input.lock().unwrap();
+        let surfaces = self.surfaces.lock().unwrap();
+        let focused_window = input
+            .keyboard_focus
+            .and_then(|(client, surface)| {
+                surfaces
+                    .iter()
+                    .find(|candidate| {
+                        candidate.client_id == client && candidate.surface_id == surface
+                    })
+                    .map(|candidate| candidate.title.clone())
+            })
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "none".into());
+        DebugState {
+            surface_count: surfaces.len(),
+            focused_window,
+            workspace: input.active_workspace,
+            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
+        }
+    }
+    pub fn window_action(&self, client: u64, surface: u32, action: WindowAction) -> bool {
+        let mut surfaces = self.surfaces.lock().unwrap();
+        let Some(index) = surfaces
+            .iter()
+            .position(|window| window.client_id == client && window.surface_id == surface)
+            .filter(|index| surfaces[*index].kind == SurfaceKind::Application)
+        else {
+            return false;
+        };
+        let mut hub = self.input.lock().unwrap();
+        match action {
+            WindowAction::Activate => {
+                surfaces[index].minimized = false;
+                hub.active_workspace = surfaces[index].workspace;
+                let window = surfaces.remove(index);
+                surfaces.push(window);
+                set_keyboard_focus(&mut hub, Some((client, surface)));
+            }
+            WindowAction::Minimize => surfaces[index].minimized = true,
+            WindowAction::Close => queue_input(&mut hub, client, RoutedInput::Close { surface }),
+            WindowAction::MoveToWorkspace(workspace) => {
+                surfaces[index].workspace = workspace.min(2)
+            }
+            WindowAction::Maximize(value) => queue_input(
+                &mut hub,
+                client,
+                RoutedInput::WindowState {
+                    surface,
+                    maximized: Some(value),
+                    fullscreen: None,
+                },
+            ),
+            WindowAction::Fullscreen(value) => queue_input(
+                &mut hub,
+                client,
+                RoutedInput::WindowState {
+                    surface,
+                    maximized: None,
+                    fullscreen: Some(value),
+                },
+            ),
+        }
+        true
+    }
+    pub fn clear_window_focus(&self) {
+        set_keyboard_focus(&mut self.input.lock().unwrap(), None);
+    }
+    pub fn presented(&self) {
+        self.presentation.fetch_add(1, Ordering::Release);
+    }
+    pub fn set_output_size(&self, width: u32, height: u32) {
+        self.output_size.store(
+            (u64::from(width) << 32) | u64::from(height),
+            Ordering::Release,
+        );
+    }
+    pub fn set_keymap(&self, format: u32, fd: OwnedFd, size: u32) {
+        *self.keymap.lock().unwrap() = Some(Keymap {
+            format,
+            file: File::from(fd),
+            size,
+        });
+    }
+    pub fn set_launcher_visible(&self, visible: bool) {
+        self.input.lock().unwrap().launcher_visible = visible;
+    }
+    pub fn take_terminal_request(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().terminal_requested)
+    }
+    pub fn shell_ready(&self) -> bool {
+        self.input.lock().unwrap().shell_ready
+    }
+    pub fn forward_input(&self, event: InputEvent) {
+        let mut surfaces = self.surfaces.lock().unwrap();
+        let mut hub = self.input.lock().unwrap();
+        match event {
+            InputEvent::PointerMotion { x, y } => {
+                hub.pointer_x = x;
+                hub.pointer_y = y;
+                if hub.launcher_visible {
+                    update_pointer_focus(&mut hub, None);
+                    return;
+                }
+                {
+                    let mut clipboard = self.clipboard.lock().unwrap();
+                    if clipboard.drag.as_ref().is_some_and(|drag| !drag.dropped) {
+                        if let Some(drag) = clipboard.drag.as_ref()
+                            && let Some(icon) = drag.icon_surface
+                            && let Some(surface) = surfaces.iter_mut().find(|surface| {
+                                surface.client_id == drag.origin_client
+                                    && surface.surface_id == icon
+                            })
+                        {
+                            surface.x = x as i32;
+                            surface.y = y as i32;
+                        }
+                        let hit = hit_window(&surfaces, hub.active_workspace, x, y);
+                        route_drag_motion(&mut clipboard, hit);
+                        update_pointer_focus(&mut hub, None);
+                        return;
+                    }
+                }
+                if let Some(resize) = hub.resizing {
+                    let dx = (x - resize.start_x).round() as i32;
+                    let dy = (y - resize.start_y).round() as i32;
+                    let mut new_x = resize.window_x;
+                    let mut new_y = resize.window_y;
+                    let mut width = resize.width as i32;
+                    let mut height = resize.height as i32;
+                    if resize.left {
+                        new_x += dx;
+                        width -= dx;
+                    }
+                    if resize.right {
+                        width += dx;
+                    }
+                    if resize.top {
+                        new_y += dy;
+                        height -= dy;
+                    }
+                    if resize.bottom {
+                        height += dy;
+                    }
+                    if width < 160 {
+                        if resize.left {
+                            new_x -= 160 - width;
+                        }
+                        width = 160;
+                    }
+                    if height < 100 {
+                        if resize.top {
+                            new_y -= 100 - height;
+                        }
+                        height = 100;
+                    }
+                    if let Some(window) = surfaces.iter_mut().find(|window| {
+                        window.client_id == resize.client && window.surface_id == resize.surface
+                    }) {
+                        window.x = new_x;
+                        window.y = new_y;
+                    }
+                    queue_input(
+                        &mut hub,
+                        resize.client,
+                        RoutedInput::Configure {
+                            surface: resize.surface,
+                            width: width as u32,
+                            height: height as u32,
+                        },
+                    );
+                    return;
+                }
+                if let Some((client, surface, offset_x, offset_y)) = hub.dragging {
+                    if let Some(window) = surfaces
+                        .iter_mut()
+                        .find(|window| window.client_id == client && window.surface_id == surface)
+                    {
+                        window.x = (x - offset_x) as i32;
+                        window.y = (y - offset_y) as i32;
+                    }
+                    return;
+                }
+                let hit = hit_window(&surfaces, hub.active_workspace, x, y);
+                let content = hit.filter(|(_, _, _, local_y)| *local_y >= 0.0);
+                update_pointer_focus(&mut hub, content);
+                if let Some((client, _, local_x, local_y)) = content {
+                    queue_input(
+                        &mut hub,
+                        client,
+                        RoutedInput::PointerMotion {
+                            x: local_x,
+                            y: local_y,
+                        },
+                    );
+                }
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                if hub.launcher_visible {
+                    return;
+                }
+                const BTN_LEFT: u32 = 0x110;
+                if button == BTN_LEFT && !pressed {
+                    let mut clipboard = self.clipboard.lock().unwrap();
+                    if let Some(drag) = clipboard.drag.as_mut()
+                        && !drag.dropped
+                    {
+                        drag.dropped = true;
+                        let target = drag.target;
+                        let source = drag.source.clone();
+                        if let Some((client, _)) = target {
+                            clipboard
+                                .queues
+                                .entry(client)
+                                .or_default()
+                                .push_back(ClipboardEvent::DragDrop);
+                        }
+                        if let Some(source) = source {
+                            clipboard
+                                .queues
+                                .entry(source.client)
+                                .or_default()
+                                .push_back(ClipboardEvent::DropPerformed {
+                                    source: source.source,
+                                });
+                            if target.is_none() {
+                                clipboard
+                                    .queues
+                                    .entry(source.client)
+                                    .or_default()
+                                    .push_back(ClipboardEvent::Cancelled {
+                                        source: source.source,
+                                    });
+                                clipboard.drag = None;
+                            }
+                        } else {
+                            clipboard.drag = None;
+                        }
+                        return;
+                    }
+                }
+                if button == BTN_LEFT && pressed {
+                    let hit = hit_window(
+                        &surfaces,
+                        hub.active_workspace,
+                        hub_pointer_x(&hub),
+                        hub_pointer_y(&hub),
+                    );
+                    if let Some((client, surface, local_x, local_y)) = hit {
+                        if let Some(index) = surfaces.iter().position(|window| {
+                            window.client_id == client && window.surface_id == surface
+                        }) {
+                            if matches!(
+                                surfaces[index].kind,
+                                SurfaceKind::Desktop
+                                    | SurfaceKind::TrayPopup
+                                    | SurfaceKind::Notification
+                            ) {
+                                queue_input(
+                                    &mut hub,
+                                    client,
+                                    RoutedInput::PointerButton { button, pressed },
+                                );
+                                return;
+                            }
+                            let window = surfaces.remove(index);
+                            surfaces.push(window);
+                        }
+                        set_keyboard_focus(&mut hub, Some((client, surface)));
+                        let window = surfaces.last().expect("raised window must exist");
+                        let layout = DecorationLayout::new(
+                            Rect {
+                                x: window.x,
+                                y: window.y,
+                                width: window.width,
+                                height: window.height,
+                            },
+                            window.maximized,
+                        );
+                        if let Some(control) =
+                            layout.control_at(hub.pointer_x as i32, hub.pointer_y as i32)
+                        {
+                            hub.pressed_decoration = Some((client, surface, control));
+                            update_pointer_focus(&mut hub, None);
+                            return;
+                        }
+                        let left = local_x <= 6.0;
+                        let right = local_x >= f64::from(window.width) - 6.0;
+                        let top = local_y <= -24.0;
+                        let bottom = local_y >= f64::from(window.height) - 6.0;
+                        if left || right || top || bottom {
+                            hub.resizing = Some(ResizeDrag {
+                                client,
+                                surface,
+                                start_x: hub.pointer_x,
+                                start_y: hub.pointer_y,
+                                window_x: window.x,
+                                window_y: window.y,
+                                width: window.width,
+                                height: window.height,
+                                left,
+                                right,
+                                top,
+                                bottom,
+                            });
+                            update_pointer_focus(&mut hub, None);
+                            return;
+                        }
+                        if layout.draggable_at(hub.pointer_x as i32, hub.pointer_y as i32) {
+                            hub.dragging = Some((client, surface, local_x, local_y));
+                            update_pointer_focus(&mut hub, None);
+                            return;
+                        }
+                    }
+                }
+                if button == BTN_LEFT && !pressed {
+                    if let Some((client, surface, control)) = hub.pressed_decoration.take() {
+                        let release_matches = surfaces
+                            .iter()
+                            .find(|window| {
+                                window.client_id == client && window.surface_id == surface
+                            })
+                            .is_some_and(|window| {
+                                DecorationLayout::new(
+                                    Rect {
+                                        x: window.x,
+                                        y: window.y,
+                                        width: window.width,
+                                        height: window.height,
+                                    },
+                                    window.maximized,
+                                )
+                                .control_at(hub.pointer_x as i32, hub.pointer_y as i32)
+                                    == Some(control)
+                            });
+                        if release_matches {
+                            match control {
+                                DecorationControl::Minimize => {
+                                    if let Some(window) = surfaces.iter_mut().find(|window| {
+                                        window.client_id == client && window.surface_id == surface
+                                    }) {
+                                        window.minimized = true;
+                                    }
+                                    set_keyboard_focus(&mut hub, None);
+                                }
+                                DecorationControl::Maximize => {
+                                    let maximized = surfaces
+                                        .iter()
+                                        .find(|window| {
+                                            window.client_id == client
+                                                && window.surface_id == surface
+                                        })
+                                        .is_some_and(|window| window.maximized);
+                                    queue_input(
+                                        &mut hub,
+                                        client,
+                                        RoutedInput::WindowState {
+                                            surface,
+                                            maximized: Some(!maximized),
+                                            fullscreen: None,
+                                        },
+                                    );
+                                }
+                                DecorationControl::Close => {
+                                    queue_input(&mut hub, client, RoutedInput::Close { surface })
+                                }
+                            }
+                        }
+                        hub.dragging = None;
+                        hub.resizing = None;
+                        return;
+                    }
+                    hub.dragging = None;
+                    hub.resizing = None;
+                }
+                if let Some((client, _)) = hub.pointer_focus {
+                    queue_input(
+                        &mut hub,
+                        client,
+                        RoutedInput::PointerButton { button, pressed },
+                    );
+                }
+            }
+            InputEvent::PointerAxis { axis, value } => {
+                if hub.launcher_visible {
+                    return;
+                }
+                if let Some((client, _)) = hub.pointer_focus {
+                    queue_input(&mut hub, client, RoutedInput::PointerAxis { axis, value });
+                }
+            }
+            InputEvent::Key { key, pressed } => {
+                if key == 125 || key == 126 {
+                    hub.super_down = pressed;
+                    return;
+                }
+                if pressed && hub.super_down && (2..=4).contains(&key) {
+                    hub.active_workspace = (key - 2) as u8;
+                    hub.pointer_focus = None;
+                    set_keyboard_focus(&mut hub, None);
+                    return;
+                }
+                if pressed && hub.super_down && key == 19 {
+                    hub.launcher_visible = !hub.launcher_visible;
+                    if hub.launcher_visible {
+                        hub.launcher_query.clear();
+                        hub.launcher_selection = 0;
+                    }
+                    return;
+                }
+                if pressed && hub.super_down && key == 20 && !hub.launcher_visible {
+                    hub.terminal_requested = true;
+                    return;
+                }
+                if hub.launcher_visible {
+                    if pressed {
+                        match key {
+                            1 => hub.launcher_visible = false,
+                            14 => {
+                                hub.launcher_query.pop();
+                                hub.launcher_selection = 0;
+                            }
+                            28 => {
+                                hub.launcher_activation =
+                                    hub.launcher_activation.wrapping_add(1).max(1);
+                                hub.launcher_visible = false;
+                            }
+                            103 => {
+                                hub.launcher_selection = hub.launcher_selection.saturating_sub(1);
+                            }
+                            108 => {
+                                hub.launcher_selection = hub.launcher_selection.saturating_add(1);
+                            }
+                            _ => {
+                                if let Some(character) = physical_key_character(key)
+                                    && hub.launcher_query.len() < 128
+                                {
+                                    hub.launcher_query.push(character);
+                                    hub.launcher_selection = 0;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if pressed && hub.super_down && key == 16 {
+                    if let Some((client, surface)) = hub.keyboard_focus {
+                        queue_input(&mut hub, client, RoutedInput::Close { surface });
+                    }
+                    return;
+                }
+                if let Some((client, _)) = hub.keyboard_focus {
+                    queue_input(&mut hub, client, RoutedInput::Key { key, pressed });
+                }
+            }
+            InputEvent::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+            } => {
+                if let Some((client, _)) = hub.keyboard_focus {
+                    queue_input(
+                        &mut hub,
+                        client,
+                        RoutedInput::Modifiers {
+                            depressed,
+                            latched,
+                            locked,
+                            group,
+                        },
+                    );
+                }
+            }
+            InputEvent::Focus(false) => {
+                hub.dragging = None;
+                hub.resizing = None;
+                hub.super_down = false;
+                set_keyboard_focus(&mut hub, None);
+                cancel_drag(&mut self.clipboard.lock().unwrap());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hit_window(
+    surfaces: &[SurfaceSnapshot],
+    workspace: u8,
+    x: f64,
+    y: f64,
+) -> Option<(u64, u32, f64, f64)> {
+    surfaces
+        .iter()
+        .rev()
+        .find(|window| {
+            matches!(
+                window.kind,
+                SurfaceKind::Application
+                    | SurfaceKind::Desktop
+                    | SurfaceKind::TrayPopup
+                    | SurfaceKind::Notification
+            ) && (window.kind != SurfaceKind::Application || window.workspace == workspace)
+                && if window.kind == SurfaceKind::Application {
+                    let frame = DecorationLayout::new(
+                        Rect {
+                            x: window.x,
+                            y: window.y,
+                            width: window.width,
+                            height: window.height,
+                        },
+                        window.maximized,
+                    )
+                    .frame;
+                    x >= f64::from(frame.x)
+                        && x < f64::from(frame.x + frame.width as i32)
+                        && y >= f64::from(frame.y)
+                        && y < f64::from(frame.y + frame.height as i32)
+                } else {
+                    x >= f64::from(window.x)
+                        && x < f64::from(window.x + window.width as i32)
+                        && y >= f64::from(window.y)
+                        && y < f64::from(window.y + window.height as i32)
+                }
+        })
+        .map(|window| {
+            (
+                window.client_id,
+                window.surface_id,
+                x - f64::from(window.x),
+                y - f64::from(window.y),
+            )
+        })
+}
+
+fn route_drag_motion(clipboard: &mut ClipboardHub, hit: Option<(u64, u32, f64, f64)>) {
+    let Some(drag) = clipboard.drag.as_ref() else {
+        return;
+    };
+    let source = drag.source.clone();
+    let previous = drag.target;
+    let eligible =
+        hit.filter(|(client, _, _, _)| source.is_some() || *client == drag.origin_client);
+    let next = eligible.map(|(client, surface, _, _)| (client, surface));
+    if previous != next {
+        if let Some((client, _)) = previous {
+            clipboard
+                .queues
+                .entry(client)
+                .or_default()
+                .push_back(ClipboardEvent::DragLeave);
+            if let Some(source) = source.as_ref() {
+                clipboard
+                    .queues
+                    .entry(source.client)
+                    .or_default()
+                    .push_back(ClipboardEvent::Target {
+                        source: source.source,
+                        mime_type: None,
+                    });
+                clipboard
+                    .queues
+                    .entry(source.client)
+                    .or_default()
+                    .push_back(ClipboardEvent::Action {
+                        source: source.source,
+                        action: 0,
+                    });
+            }
+        }
+        if let Some((client, surface, x, y)) = eligible {
+            clipboard
+                .queues
+                .entry(client)
+                .or_default()
+                .push_back(ClipboardEvent::DragEnter {
+                    source: source.clone(),
+                    surface,
+                    x,
+                    y,
+                });
+        }
+        if let Some(drag) = clipboard.drag.as_mut() {
+            drag.target = next;
+        }
+    } else if let Some((client, _, x, y)) = eligible {
+        clipboard
+            .queues
+            .entry(client)
+            .or_default()
+            .push_back(ClipboardEvent::DragMotion { x, y });
+    }
+}
+
+fn cancel_drag(clipboard: &mut ClipboardHub) {
+    let Some(drag) = clipboard.drag.take() else {
+        return;
+    };
+    if let Some((client, _)) = drag.target {
+        clipboard
+            .queues
+            .entry(client)
+            .or_default()
+            .push_back(ClipboardEvent::DragLeave);
+    }
+    if let Some(source) = drag.source {
+        clipboard
+            .queues
+            .entry(source.client)
+            .or_default()
+            .push_back(ClipboardEvent::Cancelled {
+                source: source.source,
+            });
+    }
+}
+
+fn physical_key_character(key: u32) -> Option<char> {
+    Some(match key {
+        2..=10 => char::from(b'1' + (key - 2) as u8),
+        11 => '0',
+        16 => 'q',
+        17 => 'w',
+        18 => 'e',
+        19 => 'r',
+        20 => 't',
+        21 => 'y',
+        22 => 'u',
+        23 => 'i',
+        24 => 'o',
+        25 => 'p',
+        30 => 'a',
+        31 => 's',
+        32 => 'd',
+        33 => 'f',
+        34 => 'g',
+        35 => 'h',
+        36 => 'j',
+        37 => 'k',
+        38 => 'l',
+        44 => 'z',
+        45 => 'x',
+        46 => 'c',
+        47 => 'v',
+        48 => 'b',
+        49 => 'n',
+        50 => 'm',
+        57 => ' ',
+        _ => return None,
+    })
+}
+fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f64, f64)>) {
+    let focus = hit.map(|(client, surface, _, _)| (client, surface));
+    if focus != hub.pointer_focus {
+        if let Some((client, surface)) = hub.pointer_focus {
+            queue_input(hub, client, RoutedInput::PointerLeave { surface });
+        }
+        if let Some((client, surface, x, y)) = hit {
+            queue_input(hub, client, RoutedInput::PointerEnter { surface, x, y });
+        }
+        hub.pointer_focus = focus;
+    }
+}
+fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
+    if focus == hub.keyboard_focus {
+        return;
+    }
+    if let Some((client, surface)) = hub.keyboard_focus {
+        queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
+    }
+    if let Some((client, surface)) = focus {
+        queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
+    }
+    hub.keyboard_focus = focus;
+}
+fn hub_pointer_x(hub: &InputHub) -> f64 {
+    hub.pointer_x
+}
+fn hub_pointer_y(hub: &InputHub) -> f64 {
+    hub.pointer_y
+}
+
+fn queue_input(hub: &mut InputHub, client: u64, event: RoutedInput) {
+    hub.queues.entry(client).or_default().push_back(event);
+}
+
+impl Drop for InnerServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+enum Object {
+    Display,
+    Registry,
+    Compositor,
+    Shm,
+    Region {
+        rectangles: Vec<(i32, i32, u32, u32)>,
+    },
+    Surface {
+        attached: Option<Option<u32>>,
+        role: Option<SurfaceRole>,
+        frame_callbacks: Vec<u32>,
+    },
+    Pool {
+        file: File,
+        size: usize,
+    },
+    Buffer(Buffer),
+    Callback,
+    XdgWmBase,
+    XdgPositioner(PositionerState),
+    XdgSurface {
+        _surface: u32,
+        configure_serial: Option<u32>,
+        acked: bool,
+        toplevel: Option<u32>,
+        popup: Option<u32>,
+    },
+    XdgToplevel {
+        xdg_surface: u32,
+        title: String,
+        app_id: String,
+        maximized: bool,
+        fullscreen: bool,
+    },
+    XdgPopup {
+        xdg_surface: u32,
+        parent: Option<u32>,
+        positioner: PositionerState,
+    },
+    Seat,
+    Pointer,
+    Keyboard {
+        keymap_sent: bool,
+    },
+    Output {
+        version: u32,
+    },
+    Subcompositor,
+    Subsurface {
+        surface: u32,
+        parent: u32,
+        x: i32,
+        y: i32,
+        synchronized: bool,
+    },
+    DecorationManager,
+    ToplevelDecoration {
+        toplevel: u32,
+    },
+    Viewporter,
+    Viewport {
+        surface: u32,
+        source: Option<(i32, i32, i32, i32)>,
+        destination: Option<(i32, i32)>,
+    },
+    DataDeviceManager {
+        version: u32,
+    },
+    DataSource {
+        version: u32,
+        mime_types: Vec<String>,
+        actions: Option<u32>,
+        used: bool,
+    },
+    DataDevice {
+        version: u32,
+    },
+    DataOffer {
+        version: u32,
+        source_client: u64,
+        source: u32,
+        mime_types: Vec<String>,
+        drag: bool,
+        accepted: Option<String>,
+        source_actions: u32,
+        chosen_action: u32,
+        dropped: bool,
+        finished: bool,
+    },
+    CrystalShell {
+        last_state: Option<ShellState>,
+    },
+}
+
+fn object_interface(object: &Object) -> &'static str {
+    match object {
+        Object::Display => "wl_display",
+        Object::Registry => "wl_registry",
+        Object::Compositor => "wl_compositor",
+        Object::Shm => "wl_shm",
+        Object::Region { .. } => "wl_region",
+        Object::Surface { .. } => "wl_surface",
+        Object::Pool { .. } => "wl_shm_pool",
+        Object::Buffer(_) => "wl_buffer",
+        Object::Callback => "wl_callback",
+        Object::XdgWmBase => "xdg_wm_base",
+        Object::XdgPositioner(_) => "xdg_positioner",
+        Object::XdgSurface { .. } => "xdg_surface",
+        Object::XdgToplevel { .. } => "xdg_toplevel",
+        Object::XdgPopup { .. } => "xdg_popup",
+        Object::Seat => "wl_seat",
+        Object::Pointer => "wl_pointer",
+        Object::Keyboard { .. } => "wl_keyboard",
+        Object::Output { .. } => "wl_output",
+        Object::Subcompositor => "wl_subcompositor",
+        Object::Subsurface { .. } => "wl_subsurface",
+        Object::DecorationManager => "zxdg_decoration_manager_v1",
+        Object::ToplevelDecoration { .. } => "zxdg_toplevel_decoration_v1",
+        Object::Viewporter => "wp_viewporter",
+        Object::Viewport { .. } => "wp_viewport",
+        Object::DataDeviceManager { .. } => "wl_data_device_manager",
+        Object::DataSource { .. } => "wl_data_source",
+        Object::DataDevice { .. } => "wl_data_device",
+        Object::DataOffer { .. } => "wl_data_offer",
+        Object::CrystalShell { .. } => "crystal_shell_v1",
+    }
+}
+
+#[derive(Clone, Default)]
+struct PositionerState {
+    size: Option<(i32, i32)>,
+    anchor_rect: Option<(i32, i32, i32, i32)>,
+    anchor: u32,
+    gravity: u32,
+    constraint_adjustment: u32,
+    offset: (i32, i32),
+    reactive: bool,
+    parent_size: Option<(i32, i32)>,
+    parent_configure: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum SurfaceRole {
+    Xdg(u32),
+    Shell(SurfaceKind),
+    Subsurface(u32),
+    DragIcon,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShellState {
+    windows: Vec<WindowInfo>,
+    workspace: u8,
+    focus: Option<(u64, u32)>,
+    output_size: u64,
+    launcher_visible: bool,
+    launcher_query: String,
+    launcher_selection: u32,
+    launcher_activation: u64,
+}
+
+#[derive(Clone)]
+struct ClientShared {
+    surfaces: Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    presentation: Arc<AtomicU64>,
+    keymap: Arc<Mutex<Option<Keymap>>>,
+    output_size: Arc<AtomicU64>,
+    input: Arc<Mutex<InputHub>>,
+    clipboard: Arc<Mutex<ClipboardHub>>,
+}
+
+struct Buffer {
+    file: File,
+    offset: usize,
+    width: u32,
+    height: u32,
+    stride: usize,
+    size: usize,
+    argb: bool,
+}
+
+struct ClientContext<'a> {
+    client_id: u64,
+    shared: &'a Arc<Mutex<Vec<SurfaceSnapshot>>>,
+    serial: u32,
+    last_pointer_button_serial: Option<u32>,
+    last_output_size: u64,
+    pending_callbacks: Vec<(u32, u64)>,
+    presentation: &'a AtomicU64,
+    output_size: &'a AtomicU64,
+    input: &'a Mutex<InputHub>,
+    clipboard: &'a Mutex<ClipboardHub>,
+    next_server_id: u32,
+    trusted_shell: bool,
+}
+
+fn serve_client(
+    stream: UnixStream,
+    client_id: u64,
+    trusted_shell: bool,
+    shared_state: ClientShared,
+) -> io::Result<()> {
+    let ClientShared {
+        surfaces: shared,
+        presentation,
+        keymap,
+        output_size,
+        input,
+        clipboard,
+    } = shared_state;
+    stream.set_nonblocking(true)?;
+    let mut connection = Connection::from_stream(stream)?;
+    connection.mark_inner(client_id);
+    let mut objects = HashMap::from([(1, Object::Display)]);
+    let mut context = ClientContext {
+        client_id,
+        shared: &shared,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_output_size: output_size.load(Ordering::Acquire),
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        output_size: &output_size,
+        input: &input,
+        clipboard: &clipboard,
+        next_server_id: 0xff00_0000,
+        trusted_shell,
+    };
+    let result = loop {
+        for (&id, object) in &objects {
+            connection.register_interface(id, object_interface(object));
+        }
+        send_pending_keymap(&mut connection, &mut objects, &keymap)?;
+        send_pending_output(&mut connection, &mut objects, &mut context)?;
+        send_pending_input(&mut connection, &mut objects, &mut context)?;
+        send_pending_clipboard(&mut connection, &mut objects, &mut context)?;
+        send_shell_state(&mut connection, &mut objects, &context)?;
+        let presented = presentation.load(Ordering::Acquire);
+        let mut callback_index = 0;
+        while callback_index < context.pending_callbacks.len() {
+            if context.pending_callbacks[callback_index].1 <= presented {
+                let (id, _) = context.pending_callbacks.remove(callback_index);
+                connection.send(id, 0, Arguments::new().uint(presented as u32))?;
+                connection.send(1, 1, Arguments::new().uint(id))?;
+                objects.remove(&id);
+                connection.unregister_interface(id);
+            } else {
+                callback_index += 1;
+            }
+        }
+        let message = match connection.receive() {
+            Ok(message) => message,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            Err(error) => break Err(error),
+        };
+        if objects.len() >= MAX_OBJECTS {
+            break Err(protocol_error("client object limit exceeded"));
+        }
+        if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
+            break Err(error);
+        }
+    };
+    shared
+        .lock()
+        .unwrap()
+        .retain(|surface| surface.client_id != client_id);
+    if trusted_shell {
+        input.lock().unwrap().shell_ready = false;
+    }
+    let mut clipboard = clipboard.lock().unwrap();
+    clipboard.devices.remove(&client_id);
+    clipboard.queues.remove(&client_id);
+    if clipboard
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.client == client_id)
+    {
+        clipboard.selection = None;
+        let peers = clipboard.devices.iter().copied().collect::<Vec<_>>();
+        for peer in peers {
+            clipboard
+                .queues
+                .entry(peer)
+                .or_default()
+                .push_back(ClipboardEvent::Selection(None));
+        }
+    }
+    if clipboard.drag.as_ref().is_some_and(|drag| {
+        drag.origin_client == client_id
+            || drag.target.is_some_and(|(target, _)| target == client_id)
+    }) && let Some(source) = clipboard.drag.take().and_then(|drag| drag.source)
+    {
+        clipboard
+            .queues
+            .entry(source.client)
+            .or_default()
+            .push_back(ClipboardEvent::Cancelled {
+                source: source.source,
+            });
+    }
+    result
+}
+
+fn dispatch(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let mut prepared_popup = if message.opcode == 2
+        && matches!(
+            objects.get(&message.sender_id),
+            Some(Object::XdgSurface { .. })
+        ) {
+        let mut reader = Reader::new(&message.body);
+        let id = reader.uint()?;
+        let parent = reader.uint()?;
+        let positioner_id = reader.uint()?;
+        ensure_new_id(objects, id)?;
+        let positioner = match objects.get(&positioner_id) {
+            Some(Object::XdgPositioner(positioner))
+                if positioner.size.is_some() && positioner.anchor_rect.is_some() =>
+            {
+                positioner.clone()
+            }
+            Some(Object::XdgPositioner(_)) => {
+                return Err(protocol_error("incomplete xdg_positioner"));
+            }
+            _ => return Err(protocol_error("popup positioner is invalid")),
+        };
+        if parent != 0 && !matches!(objects.get(&parent), Some(Object::XdgSurface { .. })) {
+            return Err(protocol_error("popup parent is not an xdg_surface"));
+        }
+        Some((id, parent, positioner))
+    } else {
+        None
+    };
+    let mut prepared_reposition = if message.opcode == 2
+        && matches!(
+            objects.get(&message.sender_id),
+            Some(Object::XdgPopup { .. })
+        ) {
+        let mut reader = Reader::new(&message.body);
+        let positioner_id = reader.uint()?;
+        let token = reader.uint()?;
+        let positioner = match objects.get(&positioner_id) {
+            Some(Object::XdgPositioner(value))
+                if value.size.is_some() && value.anchor_rect.is_some() =>
+            {
+                value.clone()
+            }
+            _ => return Err(protocol_error("popup repositioner is invalid")),
+        };
+        Some((positioner, token))
+    } else {
+        None
+    };
+    let object = objects
+        .get_mut(&message.sender_id)
+        .ok_or_else(|| protocol_error("request for unknown object"))?;
+    match object {
+        Object::Display => match message.opcode {
+            0 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(id, Object::Callback);
+                connection.register_interface(id, "wl_callback");
+                connection.send(id, 0, Arguments::new().uint(1))?;
+                connection.send(1, 1, Arguments::new().uint(id))?;
+                objects.remove(&id);
+                connection.unregister_interface(id);
+            }
+            1 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(id, Object::Registry);
+                connection.register_interface(id, "wl_registry");
+                announce_globals(connection, id, context.trusted_shell)?;
+            }
+            _ => return Err(protocol_error("invalid wl_display opcode")),
+        },
+        Object::Registry => {
+            if message.opcode != 0 {
+                return Err(protocol_error("invalid wl_registry opcode"));
+            }
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint()?;
+            let interface = reader.string()?.to_owned();
+            let version = reader.uint()?;
+            let id = reader.uint()?;
+            ensure_new_id(objects, id)?;
+            let bound = match (name, interface.as_str()) {
+                (GLOBAL_COMPOSITOR, "wl_compositor") if (1..=4).contains(&version) => {
+                    Object::Compositor
+                }
+                (GLOBAL_SHM, "wl_shm") if version == 1 => {
+                    connection.register_fd_event(id, 0, 1);
+                    Object::Shm
+                }
+                (GLOBAL_XDG_WM_BASE, "xdg_wm_base") if (1..=6).contains(&version) => {
+                    Object::XdgWmBase
+                }
+                (GLOBAL_SEAT, "wl_seat") if (1..=7).contains(&version) => Object::Seat,
+                (GLOBAL_OUTPUT, "wl_output") if (1..=4).contains(&version) => {
+                    Object::Output { version }
+                }
+                (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor") if version == 1 => Object::Subcompositor,
+                (GLOBAL_DECORATION_MANAGER, "zxdg_decoration_manager_v1") if version == 1 => {
+                    Object::DecorationManager
+                }
+                (GLOBAL_VIEWPORTER, "wp_viewporter") if version == 1 => Object::Viewporter,
+                (GLOBAL_DATA_DEVICE_MANAGER, "wl_data_device_manager")
+                    if (1..=3).contains(&version) =>
+                {
+                    Object::DataDeviceManager { version }
+                }
+                (GLOBAL_CRYSTAL_SHELL, "crystal_shell_v1")
+                    if context.trusted_shell && version == 1 =>
+                {
+                    Object::CrystalShell { last_state: None }
+                }
+                _ => return Err(protocol_error("invalid registry bind")),
+            };
+            objects.insert(id, bound);
+            if let Some(object) = objects.get(&id) {
+                connection.register_interface(id, object_interface(object));
+            }
+            match objects.get(&id) {
+                Some(Object::Seat) => {
+                    connection.send(id, 0, Arguments::new().uint(3))?;
+                    connection.send(id, 1, Arguments::new().string("seat0"))?;
+                }
+                Some(Object::Output { version }) => send_output(
+                    connection,
+                    id,
+                    context.output_size.load(Ordering::Acquire),
+                    *version,
+                )?,
+                _ => {}
+            }
+        }
+        Object::Compositor => match message.opcode {
+            0 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(
+                    id,
+                    Object::Surface {
+                        attached: None,
+                        role: None,
+                        frame_callbacks: Vec::new(),
+                    },
+                );
+            }
+            1 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(
+                    id,
+                    Object::Region {
+                        rectangles: Vec::new(),
+                    },
+                );
+            }
+            _ => return Err(protocol_error("invalid wl_compositor opcode")),
+        },
+        Object::Shm => {
+            if message.opcode != 0 {
+                return Err(protocol_error("invalid wl_shm opcode"));
+            }
+            let mut reader = Reader::new(&message.body);
+            let id = reader.uint()?;
+            let size = reader.int()?;
+            ensure_new_id(objects, id)?;
+            if size <= 0 || size as usize > MAX_BUFFER_BYTES {
+                return Err(protocol_error("invalid SHM pool size"));
+            }
+            let fd = message
+                .fds
+                .pop()
+                .ok_or_else(|| protocol_error("SHM pool missing fd"))?;
+            objects.insert(
+                id,
+                Object::Pool {
+                    file: File::from(fd),
+                    size: size as usize,
+                },
+            );
+        }
+        Object::Pool { file, size } => match message.opcode {
+            0 => {
+                let pool_file = file.try_clone()?;
+                let pool_size = *size;
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let offset = reader.int()?;
+                let width = reader.int()?;
+                let height = reader.int()?;
+                let stride = reader.int()?;
+                let format = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                if offset < 0 || width <= 0 || height <= 0 || stride < width * 4 || format > 1 {
+                    return Err(protocol_error("invalid SHM buffer geometry"));
+                }
+                let bytes = (height as usize)
+                    .checked_mul(stride as usize)
+                    .and_then(|n| n.checked_add(offset as usize))
+                    .ok_or_else(|| protocol_error("SHM bounds overflow"))?;
+                if bytes > pool_size || bytes > MAX_BUFFER_BYTES {
+                    return Err(protocol_error("SHM buffer outside pool"));
+                }
+                objects.insert(
+                    id,
+                    Object::Buffer(Buffer {
+                        file: pool_file,
+                        offset: offset as usize,
+                        width: width as u32,
+                        height: height as u32,
+                        stride: stride as usize,
+                        size: bytes - offset as usize,
+                        argb: format == 0,
+                    }),
+                );
+            }
+            1 => {
+                objects.remove(&message.sender_id);
+            }
+            2 => return Err(protocol_error("SHM pool resize is not supported yet")),
+            _ => return Err(protocol_error("invalid wl_shm_pool opcode")),
+        },
+        Object::Surface {
+            attached,
+            role,
+            frame_callbacks,
+        } => match message.opcode {
+            0 => {
+                let id = message.sender_id;
+                objects.remove(&id);
+                context
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .retain(|s| !(s.client_id == context.client_id && s.surface_id == id));
+                let mut clipboard = context.clipboard.lock().unwrap();
+                if clipboard.drag.as_ref().is_some_and(|drag| {
+                    drag.origin_client == context.client_id && drag.origin_surface == id
+                }) {
+                    cancel_drag(&mut clipboard);
+                } else if let Some(drag) = clipboard.drag.as_mut()
+                    && drag.origin_client == context.client_id
+                    && drag.icon_surface == Some(id)
+                {
+                    drag.icon_surface = None;
+                }
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let buffer = reader.uint()?;
+                let _x = reader.int()?;
+                let _y = reader.int()?;
+                *attached = Some((buffer != 0).then_some(buffer));
+            }
+            2 | 9 => {}
+            3 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                if id == 0 {
+                    return Err(protocol_error("invalid new object id"));
+                }
+                frame_callbacks.push(id);
+                ensure_new_id(objects, id)?;
+                objects.insert(id, Object::Callback);
+            }
+            4 | 5 => {
+                let region = Reader::new(&message.body).uint()?;
+                if region != 0 && !matches!(objects.get(&region), Some(Object::Region { .. })) {
+                    return Err(protocol_error("surface region is not a wl_region"));
+                }
+            }
+            7 | 8 | 10 => {}
+            6 => {
+                let buffer_change = attached.take();
+                let surface_role = *role;
+                let callbacks = std::mem::take(frame_callbacks);
+                if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+                    && !matches!(objects.get(&xdg), Some(Object::XdgSurface { .. }))
+                {
+                    return Err(protocol_error("invalid surface role"));
+                }
+                match buffer_change {
+                    Some(Some(buffer_id)) => commit_buffer(
+                        objects,
+                        buffer_id,
+                        message.sender_id,
+                        connection,
+                        surface_role,
+                        context,
+                    )?,
+                    Some(None) => context.shared.lock().unwrap().retain(|surface| {
+                        surface.client_id != context.client_id
+                            || surface.surface_id != message.sender_id
+                    }),
+                    None => {}
+                }
+                let target = context.presentation.load(Ordering::Acquire) + 1;
+                context
+                    .pending_callbacks
+                    .extend(callbacks.into_iter().map(|id| (id, target)));
+            }
+            _ => return Err(protocol_error("invalid wl_surface opcode")),
+        },
+        Object::Buffer(_) => {
+            if message.opcode == 0 {
+                objects.remove(&message.sender_id);
+            } else {
+                return Err(protocol_error("invalid wl_buffer opcode"));
+            }
+        }
+        Object::Callback => return Err(protocol_error("callback accepts no requests")),
+        Object::Region { rectangles } => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 | 2 => {
+                let mut reader = Reader::new(&message.body);
+                let x = reader.int()?;
+                let y = reader.int()?;
+                let width = reader.int()?;
+                let height = reader.int()?;
+                if width <= 0 || height <= 0 {
+                    return Err(protocol_error("wl_region rectangle must be positive"));
+                }
+                let rectangle = (x, y, width as u32, height as u32);
+                if message.opcode == 1 {
+                    if rectangles.len() >= 256 {
+                        return Err(protocol_error("wl_region rectangle limit exceeded"));
+                    }
+                    rectangles.push(rectangle);
+                } else {
+                    rectangles.retain(|existing| *existing != rectangle);
+                }
+            }
+            _ => return Err(protocol_error("invalid wl_region opcode")),
+        },
+        Object::XdgWmBase => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(id, Object::XdgPositioner(PositionerState::default()));
+            }
+            2 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let surface = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                let Some(Object::Surface { role, .. }) = objects.get_mut(&surface) else {
+                    return Err(protocol_error("xdg role target is not a surface"));
+                };
+                if role.is_some() {
+                    return Err(protocol_error("surface already has a role"));
+                }
+                *role = Some(SurfaceRole::Xdg(id));
+                objects.insert(
+                    id,
+                    Object::XdgSurface {
+                        _surface: surface,
+                        configure_serial: None,
+                        acked: false,
+                        toplevel: None,
+                        popup: None,
+                    },
+                );
+            }
+            3 => {}
+            _ => return Err(protocol_error("unsupported xdg_wm_base request")),
+        },
+        Object::XdgSurface {
+            _surface: _,
+            configure_serial,
+            acked,
+            toplevel,
+            popup,
+        } => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                if id == 0 {
+                    return Err(protocol_error("invalid new object id"));
+                }
+                if toplevel.is_some() {
+                    return Err(protocol_error("xdg_surface already has a role"));
+                }
+                if popup.is_some() {
+                    return Err(protocol_error("xdg_surface already has a role"));
+                }
+                *toplevel = Some(id);
+                let xdg_surface = message.sender_id;
+                let configured = context.serial;
+                context.serial = context.serial.wrapping_add(1).max(1);
+                *configure_serial = Some(configured);
+                *acked = false;
+                ensure_new_id(objects, id)?;
+                objects.insert(
+                    id,
+                    Object::XdgToplevel {
+                        xdg_surface,
+                        title: String::new(),
+                        app_id: String::new(),
+                        maximized: false,
+                        fullscreen: false,
+                    },
+                );
+                let output = context.output_size.load(Ordering::Acquire);
+                let output_width = (output >> 32) as u32;
+                let output_height = output as u32;
+                let reserved = context.input.lock().unwrap().reserved_bottom;
+                let initial_width = output_width.saturating_mul(55).div_ceil(100).clamp(1, 500);
+                let initial_height = output_height
+                    .saturating_sub(reserved)
+                    .saturating_mul(60)
+                    .div_ceil(100)
+                    .clamp(1, 332);
+                connection.send(
+                    id,
+                    0,
+                    Arguments::new()
+                        .int(initial_width as i32)
+                        .int(initial_height as i32)
+                        .array(&[]),
+                )?;
+                connection.send(xdg_surface, 0, Arguments::new().uint(configured))?;
+            }
+            2 => {
+                let (id, parent, positioner) = prepared_popup
+                    .take()
+                    .ok_or_else(|| protocol_error("invalid popup request"))?;
+                if toplevel.is_some() || popup.is_some() {
+                    return Err(protocol_error("xdg_surface already has a role"));
+                }
+                *popup = Some(id);
+                let xdg_surface = message.sender_id;
+                let (x, y, width, height) = popup_geometry(&positioner);
+                let configured = context.serial;
+                context.serial = context.serial.wrapping_add(1).max(1);
+                *configure_serial = Some(configured);
+                *acked = false;
+                objects.insert(
+                    id,
+                    Object::XdgPopup {
+                        xdg_surface,
+                        parent: (parent != 0).then_some(parent),
+                        positioner,
+                    },
+                );
+                connection.send(id, 0, Arguments::new().int(x).int(y).int(width).int(height))?;
+                connection.send(xdg_surface, 0, Arguments::new().uint(configured))?;
+            }
+            3 => {}
+            4 => {
+                let mut reader = Reader::new(&message.body);
+                let received = reader.uint()?;
+                if received == 0 || configure_serial.is_none() {
+                    return Err(protocol_error("invalid ack_configure serial"));
+                }
+                *acked = true;
+            }
+            _ => return Err(protocol_error("unsupported xdg_surface request")),
+        },
+        Object::XdgPositioner(positioner) => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let size = (reader.int()?, reader.int()?);
+                if size.0 <= 0 || size.1 <= 0 {
+                    return Err(protocol_error("invalid positioner size"));
+                }
+                positioner.size = Some(size);
+            }
+            2 => {
+                let mut reader = Reader::new(&message.body);
+                let rect = (reader.int()?, reader.int()?, reader.int()?, reader.int()?);
+                if rect.2 <= 0 || rect.3 <= 0 {
+                    return Err(protocol_error("invalid positioner anchor rectangle"));
+                }
+                positioner.anchor_rect = Some(rect);
+            }
+            3 => {
+                let value = Reader::new(&message.body).uint()?;
+                if value > 8 {
+                    return Err(protocol_error("invalid positioner anchor"));
+                }
+                positioner.anchor = value;
+            }
+            4 => {
+                let value = Reader::new(&message.body).uint()?;
+                if value > 8 {
+                    return Err(protocol_error("invalid positioner gravity"));
+                }
+                positioner.gravity = value;
+            }
+            5 => positioner.constraint_adjustment = Reader::new(&message.body).uint()?,
+            6 => {
+                let mut reader = Reader::new(&message.body);
+                positioner.offset = (reader.int()?, reader.int()?);
+            }
+            7 => positioner.reactive = true,
+            8 => {
+                let mut reader = Reader::new(&message.body);
+                let size = (reader.int()?, reader.int()?);
+                if size.0 <= 0 || size.1 <= 0 {
+                    return Err(protocol_error("invalid positioner parent size"));
+                }
+                positioner.parent_size = Some(size);
+            }
+            9 => positioner.parent_configure = Some(Reader::new(&message.body).uint()?),
+            _ => return Err(protocol_error("invalid xdg_positioner opcode")),
+        },
+        Object::XdgToplevel {
+            xdg_surface,
+            title,
+            app_id,
+            maximized,
+            fullscreen,
+        } => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {}
+            2 => {
+                let mut reader = Reader::new(&message.body);
+                *title = reader.string()?.chars().take(256).collect();
+            }
+            3 => {
+                *app_id = Reader::new(&message.body)
+                    .string()?
+                    .chars()
+                    .take(256)
+                    .collect();
+            }
+            7 | 8 => {}
+            13 => {
+                let xdg = *xdg_surface;
+                let surface = match objects.get(&xdg) {
+                    Some(Object::XdgSurface { _surface, .. }) => *_surface,
+                    _ => return Err(protocol_error("minimized toplevel lost surface")),
+                };
+                if let Some(window) = context.shared.lock().unwrap().iter_mut().find(|window| {
+                    window.client_id == context.client_id && window.surface_id == surface
+                }) {
+                    window.minimized = true;
+                }
+            }
+            9..=12 => {
+                match message.opcode {
+                    9 => *maximized = true,
+                    10 => *maximized = false,
+                    11 => *fullscreen = true,
+                    12 => *fullscreen = false,
+                    _ => {}
+                }
+                let xdg = *xdg_surface;
+                let max = *maximized;
+                let full = *fullscreen;
+                configure_window(
+                    connection,
+                    objects,
+                    message.sender_id,
+                    xdg,
+                    max,
+                    full,
+                    context,
+                )?;
+            }
+            _ => return Err(protocol_error("unsupported xdg_toplevel request")),
+        },
+        Object::XdgPopup {
+            xdg_surface,
+            parent: _,
+            positioner,
+        } => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let seat = reader.uint()?;
+                let _serial = reader.uint()?;
+                if !matches!(objects.get(&seat), Some(Object::Seat)) {
+                    return Err(protocol_error("popup grab seat is invalid"));
+                }
+            }
+            2 => {
+                let (replacement, token) = prepared_reposition
+                    .take()
+                    .ok_or_else(|| protocol_error("invalid popup reposition request"))?;
+                *positioner = replacement;
+                let (x, y, width, height) = popup_geometry(positioner);
+                connection.send(
+                    message.sender_id,
+                    0,
+                    Arguments::new().int(x).int(y).int(width).int(height),
+                )?;
+                connection.send(message.sender_id, 2, Arguments::new().uint(token))?;
+                let serial = next_serial(context);
+                connection.send(*xdg_surface, 0, Arguments::new().uint(serial))?;
+            }
+            _ => return Err(protocol_error("invalid xdg_popup opcode")),
+        },
+        Object::Seat => match message.opcode {
+            0 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(id, Object::Pointer);
+            }
+            1 => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(id, Object::Keyboard { keymap_sent: false });
+            }
+            3 => {
+                objects.remove(&message.sender_id);
+            }
+            _ => return Err(protocol_error("unsupported wl_seat request")),
+        },
+        Object::Pointer => {
+            if message.opcode == 1 {
+                objects.remove(&message.sender_id);
+            } else if message.opcode != 0 {
+                return Err(protocol_error("unsupported wl_pointer request"));
+            }
+        }
+        Object::Keyboard { .. } => {
+            if message.opcode == 0 {
+                objects.remove(&message.sender_id);
+            } else {
+                return Err(protocol_error("unsupported wl_keyboard request"));
+            }
+        }
+        Object::Output { .. } => {
+            if message.opcode == 0 {
+                objects.remove(&message.sender_id);
+            } else {
+                return Err(protocol_error("unsupported wl_output request"));
+            }
+        }
+        Object::Subcompositor => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let surface = reader.uint()?;
+                let parent = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                if surface == parent {
+                    return Err(protocol_error("subsurface cannot parent itself"));
+                }
+                if !matches!(objects.get(&parent), Some(Object::Surface { .. })) {
+                    return Err(protocol_error("subsurface parent is not a surface"));
+                }
+                let Some(Object::Surface { role, .. }) = objects.get_mut(&surface) else {
+                    return Err(protocol_error("subsurface target is not a surface"));
+                };
+                if role.is_some() {
+                    return Err(protocol_error("surface already has a role"));
+                }
+                *role = Some(SurfaceRole::Subsurface(id));
+                objects.insert(
+                    id,
+                    Object::Subsurface {
+                        surface,
+                        parent,
+                        x: 0,
+                        y: 0,
+                        synchronized: true,
+                    },
+                );
+            }
+            _ => return Err(protocol_error("invalid wl_subcompositor opcode")),
+        },
+        Object::Subsurface {
+            surface,
+            parent: _,
+            x,
+            y,
+            synchronized,
+        } => match message.opcode {
+            0 => {
+                let surface = *surface;
+                objects.remove(&message.sender_id);
+                if let Some(Object::Surface { role, .. }) = objects.get_mut(&surface) {
+                    *role = None;
+                }
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                *x = reader.int()?;
+                *y = reader.int()?;
+            }
+            2 | 3 => {
+                let mut reader = Reader::new(&message.body);
+                let sibling = reader.uint()?;
+                if !matches!(objects.get(&sibling), Some(Object::Surface { .. })) {
+                    return Err(protocol_error("subsurface sibling is not a surface"));
+                }
+            }
+            4 => *synchronized = true,
+            5 => *synchronized = false,
+            _ => return Err(protocol_error("invalid wl_subsurface opcode")),
+        },
+        Object::DecorationManager => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let toplevel = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                if !matches!(objects.get(&toplevel), Some(Object::XdgToplevel { .. })) {
+                    return Err(protocol_error("decoration target is not an xdg_toplevel"));
+                }
+                if objects.values().any(|object| {
+                    matches!(object, Object::ToplevelDecoration { toplevel: existing } if *existing == toplevel)
+                }) {
+                    return Err(protocol_error("toplevel already has a decoration object"));
+                }
+                objects.insert(id, Object::ToplevelDecoration { toplevel });
+                connection.send(id, 0, Arguments::new().uint(2))?;
+            }
+            _ => return Err(protocol_error("invalid decoration manager opcode")),
+        },
+        Object::ToplevelDecoration { .. } => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let mode = reader.uint()?;
+                if mode != 1 && mode != 2 {
+                    return Err(protocol_error("invalid decoration mode"));
+                }
+                connection.send(message.sender_id, 0, Arguments::new().uint(2))?;
+            }
+            2 => {
+                connection.send(message.sender_id, 0, Arguments::new().uint(2))?;
+            }
+            _ => return Err(protocol_error("invalid toplevel decoration opcode")),
+        },
+        Object::Viewporter => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let surface = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                    return Err(protocol_error("viewport target is not a surface"));
+                }
+                if objects.values().any(|object| {
+                    matches!(object, Object::Viewport { surface: existing, .. } if *existing == surface)
+                }) {
+                    return Err(protocol_error("surface already has a viewport"));
+                }
+                objects.insert(
+                    id,
+                    Object::Viewport {
+                        surface,
+                        source: None,
+                        destination: None,
+                    },
+                );
+            }
+            _ => return Err(protocol_error("invalid wp_viewporter opcode")),
+        },
+        Object::Viewport {
+            surface: _,
+            source,
+            destination,
+        } => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let candidate = (reader.int()?, reader.int()?, reader.int()?, reader.int()?);
+                let unset = candidate == (-1, -1, -1, -1);
+                if !unset
+                    && (candidate.0 < 0 || candidate.1 < 0 || candidate.2 <= 0 || candidate.3 <= 0)
+                {
+                    return Err(protocol_error("invalid viewport source"));
+                }
+                *source = (!unset).then_some(candidate);
+            }
+            2 => {
+                let mut reader = Reader::new(&message.body);
+                let candidate = (reader.int()?, reader.int()?);
+                let unset = candidate == (-1, -1);
+                if !unset && (candidate.0 <= 0 || candidate.1 <= 0) {
+                    return Err(protocol_error("invalid viewport destination"));
+                }
+                *destination = (!unset).then_some(candidate);
+            }
+            _ => return Err(protocol_error("invalid wp_viewport opcode")),
+        },
+        Object::DataDeviceManager { version } => match message.opcode {
+            0 => {
+                let manager_version = *version;
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(
+                    id,
+                    Object::DataSource {
+                        version: manager_version,
+                        mime_types: Vec::new(),
+                        actions: None,
+                        used: false,
+                    },
+                );
+            }
+            1 => {
+                let manager_version = *version;
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let seat = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                if !matches!(objects.get(&seat), Some(Object::Seat)) {
+                    return Err(protocol_error("data device seat is invalid"));
+                }
+                objects.insert(
+                    id,
+                    Object::DataDevice {
+                        version: manager_version,
+                    },
+                );
+                let mut clipboard = context.clipboard.lock().unwrap();
+                clipboard.devices.insert(context.client_id);
+                let selection = clipboard.selection.clone();
+                clipboard
+                    .queues
+                    .entry(context.client_id)
+                    .or_default()
+                    .push_back(ClipboardEvent::Selection(selection));
+            }
+            _ => return Err(protocol_error("invalid data device manager opcode")),
+        },
+        Object::DataSource {
+            version,
+            mime_types,
+            actions,
+            used,
+        } => match message.opcode {
+            0 => {
+                let mime_type = Reader::new(&message.body).string()?.to_owned();
+                if mime_type.is_empty() || mime_type.len() > 256 || mime_types.len() >= 64 {
+                    return Err(protocol_error("invalid data source MIME type"));
+                }
+                if !mime_types.iter().any(|existing| existing == &mime_type) {
+                    mime_types.push(mime_type);
+                }
+            }
+            1 => {
+                let source = message.sender_id;
+                objects.remove(&message.sender_id);
+                let mut clipboard = context.clipboard.lock().unwrap();
+                if clipboard.selection.as_ref().is_some_and(|selection| {
+                    selection.client == context.client_id && selection.source == source
+                }) {
+                    clipboard.selection = None;
+                    let peers = clipboard.devices.iter().copied().collect::<Vec<_>>();
+                    for peer in peers {
+                        clipboard
+                            .queues
+                            .entry(peer)
+                            .or_default()
+                            .push_back(ClipboardEvent::Selection(None));
+                    }
+                }
+                if clipboard.drag.as_ref().is_some_and(|drag| {
+                    drag.source.as_ref().is_some_and(|drag_source| {
+                        drag_source.client == context.client_id && drag_source.source == source
+                    })
+                }) {
+                    cancel_drag(&mut clipboard);
+                }
+            }
+            2 => {
+                let requested = Reader::new(&message.body).uint()?;
+                if *version < 3
+                    || requested == 0
+                    || requested & !7 != 0
+                    || actions.is_some()
+                    || *used
+                {
+                    return Err(protocol_error("invalid data source actions"));
+                }
+                *actions = Some(requested);
+            }
+            _ => return Err(protocol_error("invalid data source opcode")),
+        },
+        Object::DataDevice { version: _ } => match message.opcode {
+            0 => {
+                let mut reader = Reader::new(&message.body);
+                let source = reader.uint()?;
+                let origin = reader.uint()?;
+                let icon = reader.uint()?;
+                let serial = reader.uint()?;
+                if !matches!(objects.get(&origin), Some(Object::Surface { .. })) {
+                    return Err(protocol_error("drag origin is not a client surface"));
+                }
+                if context.input.lock().unwrap().pointer_focus != Some((context.client_id, origin))
+                {
+                    return Err(protocol_error("drag origin has no active pointer grab"));
+                }
+                if context.last_pointer_button_serial != Some(serial) {
+                    return Err(protocol_error(
+                        "drag serial does not identify the pointer grab",
+                    ));
+                }
+                if icon != 0 {
+                    let Some(Object::Surface { role, .. }) = objects.get_mut(&icon) else {
+                        return Err(protocol_error("drag icon is not a client surface"));
+                    };
+                    if role.is_some() || icon == origin {
+                        return Err(protocol_error("drag icon already has a role"));
+                    }
+                    *role = Some(SurfaceRole::DragIcon);
+                }
+                let descriptor = if source == 0 {
+                    None
+                } else {
+                    let Some(Object::DataSource {
+                        version,
+                        mime_types,
+                        actions,
+                        used,
+                        ..
+                    }) = objects.get_mut(&source)
+                    else {
+                        return Err(protocol_error("drag source is invalid"));
+                    };
+                    if *used || mime_types.is_empty() || (*version >= 3 && actions.is_none()) {
+                        return Err(protocol_error("drag source was already used or is empty"));
+                    }
+                    *used = true;
+                    Some(SelectionDescriptor {
+                        client: context.client_id,
+                        source,
+                        mime_types: mime_types.clone(),
+                        actions: actions.unwrap_or(1),
+                    })
+                };
+                let mut clipboard = context.clipboard.lock().unwrap();
+                if clipboard.drag.is_some() {
+                    return Err(protocol_error("another drag is already active"));
+                }
+                clipboard.drag = Some(DragDescriptor {
+                    source: descriptor,
+                    origin_client: context.client_id,
+                    origin_surface: origin,
+                    icon_surface: (icon != 0).then_some(icon),
+                    target: None,
+                    dropped: false,
+                });
+                context.last_pointer_button_serial = None;
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let source = reader.uint()?;
+                let _serial = reader.uint()?;
+                let selection = if source == 0 {
+                    None
+                } else {
+                    let Some(Object::DataSource {
+                        mime_types,
+                        actions,
+                        used,
+                        ..
+                    }) = objects.get_mut(&source)
+                    else {
+                        return Err(protocol_error("selection source is invalid"));
+                    };
+                    if *used || actions.is_some() || mime_types.is_empty() {
+                        return Err(protocol_error("selection source was already used"));
+                    }
+                    *used = true;
+                    Some(SelectionDescriptor {
+                        client: context.client_id,
+                        source,
+                        mime_types: mime_types.clone(),
+                        actions: 0,
+                    })
+                };
+                let mut clipboard = context.clipboard.lock().unwrap();
+                if let Some(previous) = clipboard.selection.as_ref()
+                    && selection.as_ref().is_none_or(|next| {
+                        next.client != previous.client || next.source != previous.source
+                    })
+                {
+                    let previous = previous.clone();
+                    clipboard
+                        .queues
+                        .entry(previous.client)
+                        .or_default()
+                        .push_back(ClipboardEvent::Cancelled {
+                            source: previous.source,
+                        });
+                }
+                clipboard.selection = selection.clone();
+                let peers = clipboard.devices.iter().copied().collect::<Vec<_>>();
+                for peer in peers {
+                    clipboard
+                        .queues
+                        .entry(peer)
+                        .or_default()
+                        .push_back(ClipboardEvent::Selection(selection.clone()));
+                }
+            }
+            2 => {
+                objects.remove(&message.sender_id);
+                context
+                    .clipboard
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .remove(&context.client_id);
+            }
+            _ => return Err(protocol_error("invalid data device opcode")),
+        },
+        Object::DataOffer {
+            version,
+            source_client,
+            source,
+            mime_types,
+            drag,
+            accepted,
+            source_actions,
+            chosen_action,
+            dropped,
+            finished,
+        } => match message.opcode {
+            0 => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                let mime_type = reader.string()?.to_owned();
+                if !mime_type.is_empty() && !mime_types.iter().any(|offered| offered == &mime_type)
+                {
+                    return Err(protocol_error("accepted MIME type was not offered"));
+                }
+                if *finished {
+                    return Err(protocol_error("data offer is already finished"));
+                }
+                *accepted = (!mime_type.is_empty()).then_some(mime_type.clone());
+                if *drag {
+                    context
+                        .clipboard
+                        .lock()
+                        .unwrap()
+                        .queues
+                        .entry(*source_client)
+                        .or_default()
+                        .push_back(ClipboardEvent::Target {
+                            source: *source,
+                            mime_type: accepted.clone(),
+                        });
+                }
+            }
+            1 => {
+                if *finished {
+                    return Err(protocol_error("data offer is already finished"));
+                }
+                let mime_type = Reader::new(&message.body).string()?.to_owned();
+                if !mime_types.iter().any(|offered| offered == &mime_type) {
+                    return Err(protocol_error("requested MIME type was not offered"));
+                }
+                let fd = message
+                    .fds
+                    .pop()
+                    .ok_or_else(|| protocol_error("data offer receive is missing fd"))?;
+                context
+                    .clipboard
+                    .lock()
+                    .unwrap()
+                    .queues
+                    .entry(*source_client)
+                    .or_default()
+                    .push_back(ClipboardEvent::Send {
+                        source: *source,
+                        mime_type,
+                        fd,
+                    });
+            }
+            2 => {
+                if *drag && !*finished {
+                    let mut clipboard = context.clipboard.lock().unwrap();
+                    clipboard
+                        .queues
+                        .entry(*source_client)
+                        .or_default()
+                        .push_back(ClipboardEvent::Cancelled { source: *source });
+                    clipboard.drag = None;
+                }
+                objects.remove(&message.sender_id);
+            }
+            3 => {
+                if *version < 3
+                    || !*drag
+                    || !*dropped
+                    || *finished
+                    || accepted.is_none()
+                    || *chosen_action == 0
+                {
+                    return Err(protocol_error("data offer cannot be finished"));
+                }
+                *finished = true;
+                let mut clipboard = context.clipboard.lock().unwrap();
+                clipboard
+                    .queues
+                    .entry(*source_client)
+                    .or_default()
+                    .push_back(ClipboardEvent::Finished { source: *source });
+                clipboard.drag = None;
+            }
+            4 => {
+                if *version < 3 || !*drag || *finished {
+                    return Err(protocol_error("actions require an active drag offer"));
+                }
+                let mut reader = Reader::new(&message.body);
+                let actions = reader.uint()?;
+                let preferred = reader.uint()?;
+                if actions & !7 != 0
+                    || (preferred != 0
+                        && (!preferred.is_power_of_two() || preferred & actions == 0))
+                {
+                    return Err(protocol_error("invalid data offer actions"));
+                }
+                let intersection = actions & *source_actions;
+                let action = if preferred & intersection != 0 {
+                    preferred
+                } else {
+                    intersection.isolate_lowest_one()
+                };
+                if action != *chosen_action {
+                    *chosen_action = action;
+                    connection.send(message.sender_id, 2, Arguments::new().uint(action))?;
+                    context
+                        .clipboard
+                        .lock()
+                        .unwrap()
+                        .queues
+                        .entry(*source_client)
+                        .or_default()
+                        .push_back(ClipboardEvent::Action {
+                            source: *source,
+                            action,
+                        });
+                }
+            }
+            _ => return Err(protocol_error("invalid data offer opcode")),
+        },
+        Object::CrystalShell { .. } => {
+            let mut reader = Reader::new(&message.body);
+            if message.opcode == 6 {
+                let surface = reader.uint()?;
+                let kind = match reader.uint()? {
+                    0 => SurfaceKind::Wallpaper,
+                    1 => SurfaceKind::Desktop,
+                    2 => SurfaceKind::Panel,
+                    3 => SurfaceKind::Overlay,
+                    4 => SurfaceKind::Notification,
+                    5 => SurfaceKind::TrayPopup,
+                    _ => return Err(protocol_error("invalid shell surface role")),
+                };
+                let Some(Object::Surface { role, .. }) = objects.get_mut(&surface) else {
+                    return Err(protocol_error("shell role target is not a surface"));
+                };
+                if role.is_some() {
+                    return Err(protocol_error("surface already has a role"));
+                }
+                *role = Some(SurfaceRole::Shell(kind));
+                return Ok(());
+            }
+            if message.opcode == 7 {
+                let edge = reader.uint()?;
+                let size = reader.uint()?;
+                if edge != 3 || size > 256 {
+                    return Err(protocol_error("invalid shell reserved edge"));
+                }
+                context.input.lock().unwrap().reserved_bottom = size;
+                return Ok(());
+            }
+            if message.opcode == 8 {
+                context.input.lock().unwrap().shell_ready = true;
+                return Ok(());
+            }
+            if message.opcode == 9 {
+                context.input.lock().unwrap().active_workspace = reader.uint()?.min(2) as u8;
+                return Ok(());
+            }
+            if message.opcode == 10 {
+                let mut input = context.input.lock().unwrap();
+                input.launcher_visible = !input.launcher_visible;
+                if input.launcher_visible {
+                    input.launcher_query.clear();
+                    input.launcher_selection = 0;
+                }
+                return Ok(());
+            }
+            let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+            let surface = reader.uint()?;
+            let mut surfaces = context.shared.lock().unwrap();
+            let Some(index) = surfaces
+                .iter()
+                .position(|window| window.client_id == client && window.surface_id == surface)
+            else {
+                return Err(protocol_error("shell action targets an unknown window"));
+            };
+            let mut input = context.input.lock().unwrap();
+            match message.opcode {
+                0 => {
+                    surfaces[index].minimized = false;
+                    input.active_workspace = surfaces[index].workspace;
+                    let window = surfaces.remove(index);
+                    surfaces.push(window);
+                    set_keyboard_focus(&mut input, Some((client, surface)));
+                }
+                1 => surfaces[index].minimized = true,
+                2 => queue_input(&mut input, client, RoutedInput::Close { surface }),
+                3 => surfaces[index].workspace = reader.uint()?.min(2) as u8,
+                4 | 5 => {
+                    let value = reader.uint()? != 0;
+                    queue_input(
+                        &mut input,
+                        client,
+                        RoutedInput::WindowState {
+                            surface,
+                            maximized: (message.opcode == 4).then_some(value),
+                            fullscreen: (message.opcode == 5).then_some(value),
+                        },
+                    );
+                }
+                _ => return Err(protocol_error("unsupported crystal_shell_v1 request")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn configure_window(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    toplevel: u32,
+    xdg_surface: u32,
+    maximized: bool,
+    fullscreen: bool,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let surface = match objects.get(&xdg_surface) {
+        Some(Object::XdgSurface { _surface, .. }) => *_surface,
+        _ => return Err(protocol_error("toplevel lost its xdg_surface")),
+    };
+    let packed = context.output_size.load(Ordering::Acquire);
+    let width = (packed >> 32) as i32;
+    let height = packed as u32 as i32;
+    let mut states = Vec::new();
+    if maximized {
+        states.extend(1u32.to_ne_bytes());
+    }
+    if fullscreen {
+        states.extend(2u32.to_ne_bytes());
+    }
+    states.extend(4u32.to_ne_bytes());
+    let configured_width = if maximized || fullscreen { width } else { 0 };
+    let configured_height = if fullscreen {
+        height
+    } else if maximized {
+        let reserved = context.input.lock().unwrap().reserved_bottom.max(48) as i32;
+        height.saturating_sub(reserved)
+    } else {
+        0
+    };
+    connection.send(
+        toplevel,
+        0,
+        Arguments::new()
+            .int(configured_width)
+            .int(configured_height)
+            .array(&states),
+    )?;
+    let serial = next_serial(context);
+    let Some(Object::XdgSurface {
+        configure_serial, ..
+    }) = objects.get_mut(&xdg_surface)
+    else {
+        return Err(protocol_error("toplevel lost configure target"));
+    };
+    *configure_serial = Some(serial);
+    connection.send(xdg_surface, 0, Arguments::new().uint(serial))?;
+    let mut surfaces = context.shared.lock().unwrap();
+    let mut input = context.input.lock().unwrap();
+    if let Some(window) = surfaces
+        .iter_mut()
+        .find(|window| window.client_id == context.client_id && window.surface_id == surface)
+    {
+        let key = (context.client_id, surface);
+        if maximized || fullscreen {
+            input
+                .restore_positions
+                .entry(key)
+                .or_insert((window.x, window.y));
+            window.x = 0;
+            window.y = if fullscreen { 0 } else { 30 };
+        } else if let Some((x, y)) = input.restore_positions.remove(&key) {
+            window.x = x;
+            window.y = y;
+        }
+    }
+    Ok(())
+}
+
+fn popup_geometry(positioner: &PositionerState) -> (i32, i32, i32, i32) {
+    let (width, height) = positioner.size.unwrap_or((1, 1));
+    let (rect_x, rect_y, rect_width, rect_height) = positioner.anchor_rect.unwrap_or((0, 0, 1, 1));
+    let anchor_x = match positioner.anchor {
+        1 | 4 | 6 => rect_x,
+        2 | 7 => rect_x + rect_width / 2,
+        3 | 5 | 8 => rect_x + rect_width,
+        _ => rect_x,
+    };
+    let anchor_y = match positioner.anchor {
+        1..=3 => rect_y,
+        4 | 5 => rect_y + rect_height / 2,
+        6..=8 => rect_y + rect_height,
+        _ => rect_y,
+    };
+    let x = match positioner.gravity {
+        1 | 4 | 6 => anchor_x - width,
+        2 | 7 => anchor_x - width / 2,
+        _ => anchor_x,
+    } + positioner.offset.0;
+    let y = match positioner.gravity {
+        1..=3 => anchor_y - height,
+        4 | 5 => anchor_y - height / 2,
+        _ => anchor_y,
+    } + positioner.offset.1;
+    (x, y, width, height)
+}
+
+fn commit_buffer(
+    objects: &HashMap<u32, Object>,
+    buffer_id: u32,
+    surface_id: u32,
+    connection: &mut Connection,
+    role: Option<SurfaceRole>,
+    context: &ClientContext<'_>,
+) -> io::Result<()> {
+    let Object::Buffer(buffer) = objects
+        .get(&buffer_id)
+        .ok_or_else(|| protocol_error("missing attached buffer"))?
+    else {
+        return Err(protocol_error("attached object is not a buffer"));
+    };
+    let mut packed = vec![0u8; buffer.width as usize * buffer.height as usize * 4];
+    let mut row = vec![0u8; buffer.width as usize * 4];
+    for y in 0..buffer.height as usize {
+        buffer
+            .file
+            .read_exact_at(&mut row, (buffer.offset + y * buffer.stride) as u64)?;
+        packed[y * row.len()..(y + 1) * row.len()].copy_from_slice(&row);
+    }
+    debug_assert!(buffer.size >= packed.len());
+    let pixels = packed
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from_ne_bytes(*p))
+        .collect::<Vec<_>>()
+        .into();
+    let popup = role.and_then(|role| {
+        let SurfaceRole::Xdg(xdg) = role else {
+            return None;
+        };
+        let Object::XdgSurface {
+            popup: Some(popup), ..
+        } = objects.get(&xdg)?
+        else {
+            return None;
+        };
+        let Object::XdgPopup {
+            parent, positioner, ..
+        } = objects.get(popup)?
+        else {
+            return None;
+        };
+        Some((*parent, popup_geometry(positioner)))
+    });
+    let kind = match role {
+        Some(SurfaceRole::Shell(kind)) => kind,
+        Some(SurfaceRole::Subsurface(_)) => SurfaceKind::Subsurface,
+        Some(SurfaceRole::Xdg(_)) if popup.is_some() => SurfaceKind::Popup,
+        Some(SurfaceRole::DragIcon) => SurfaceKind::Overlay,
+        _ => SurfaceKind::Application,
+    };
+    let (title, app_id, maximized, fullscreen) = role
+        .and_then(|role| match role {
+            SurfaceRole::Xdg(id) => Some(id),
+            SurfaceRole::Shell(_) | SurfaceRole::Subsurface(_) | SurfaceRole::DragIcon => None,
+        })
+        .and_then(|id| match objects.get(&id) {
+            Some(Object::XdgSurface {
+                toplevel: Some(top),
+                ..
+            }) => match objects.get(top) {
+                Some(Object::XdgToplevel {
+                    title,
+                    app_id,
+                    maximized,
+                    fullscreen,
+                    ..
+                }) => Some((title.clone(), app_id.clone(), *maximized, *fullscreen)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default();
+    let workspace = context.input.lock().unwrap().active_workspace;
+    let placement = context
+        .shared
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|surface| surface.client_id == context.client_id && surface.surface_id == surface_id)
+        .map(|surface| (surface.x, surface.y, surface.workspace, surface.minimized));
+    let index = context
+        .shared
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|surface| {
+            surface.kind == SurfaceKind::Application
+                && (surface.client_id != context.client_id || surface.surface_id != surface_id)
+        })
+        .count() as i32;
+    let output_height = context.output_size.load(Ordering::Acquire) as u32;
+    let subsurface_position = role.and_then(|role| {
+        let SurfaceRole::Subsurface(id) = role else {
+            return None;
+        };
+        let Object::Subsurface { parent, x, y, .. } = objects.get(&id)? else {
+            return None;
+        };
+        context
+            .shared
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|candidate| {
+                candidate.client_id == context.client_id && candidate.surface_id == *parent
+            })
+            .map(|parent| (parent.x + *x, parent.y + *y))
+    });
+    let popup_position = popup.map(|(parent, (x, y, _, _))| {
+        let parent_position = parent
+            .and_then(|parent_xdg| match objects.get(&parent_xdg) {
+                Some(Object::XdgSurface { _surface, .. }) => Some(*_surface),
+                _ => None,
+            })
+            .and_then(|parent_surface| {
+                context
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|candidate| {
+                        candidate.client_id == context.client_id
+                            && candidate.surface_id == parent_surface
+                    })
+                    .map(|parent| (parent.x, parent.y))
+            })
+            .unwrap_or((0, 0));
+        (parent_position.0 + x, parent_position.1 + y)
+    });
+    let default_position = match kind {
+        SurfaceKind::Wallpaper => (0, 0),
+        SurfaceKind::Desktop => (0, 0),
+        SurfaceKind::Panel => (0, output_height.saturating_sub(buffer.height) as i32),
+        SurfaceKind::TrayPopup => {
+            let output_width = (context.output_size.load(Ordering::Acquire) >> 32) as u32;
+            (
+                output_width.saturating_sub(buffer.width + 16) as i32,
+                output_height.saturating_sub(buffer.height + 64) as i32,
+            )
+        }
+        SurfaceKind::Notification => {
+            let output_width = (context.output_size.load(Ordering::Acquire) >> 32) as u32;
+            (output_width.saturating_sub(buffer.width + 16) as i32, 16)
+        }
+        SurfaceKind::Overlay => {
+            if matches!(role, Some(SurfaceRole::DragIcon)) {
+                let input = context.input.lock().unwrap();
+                (input.pointer_x as i32, input.pointer_y as i32)
+            } else {
+                (0, 0)
+            }
+        }
+        SurfaceKind::Application => (42 + index * 24, 58 + index * 24),
+        SurfaceKind::Subsurface => subsurface_position.unwrap_or((0, 0)),
+        SurfaceKind::Popup => popup_position.unwrap_or((0, 0)),
+    };
+    let position = if kind == SurfaceKind::Application {
+        placement.map_or(default_position, |value| (value.0, value.1))
+    } else {
+        default_position
+    };
+    let snapshot = SurfaceSnapshot {
+        client_id: context.client_id,
+        surface_id,
+        width: buffer.width,
+        height: buffer.height,
+        pixels,
+        title,
+        app_id,
+        maximized,
+        fullscreen,
+        focused: false,
+        decoration_hover: None,
+        x: position.0,
+        y: position.1,
+        workspace: placement.map_or(workspace, |value| value.2),
+        minimized: placement.is_some_and(|value| value.3),
+        kind,
+        argb: buffer.argb,
+    };
+    let mut surfaces = context.shared.lock().unwrap();
+    let inserted = if let Some(old) = surfaces
+        .iter_mut()
+        .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
+    {
+        *old = snapshot;
+        false
+    } else {
+        surfaces.push(snapshot);
+        true
+    };
+    drop(surfaces);
+    if inserted && kind == SurfaceKind::Application {
+        let mut input = context.input.lock().unwrap();
+        set_keyboard_focus(&mut input, Some((context.client_id, surface_id)));
+    }
+    connection.send(buffer_id, 0, Arguments::new())?;
+    Ok(())
+}
+
+fn announce_globals(
+    connection: &mut Connection,
+    registry: u32,
+    trusted_shell: bool,
+) -> io::Result<()> {
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_COMPOSITOR)
+            .string("wl_compositor")
+            .uint(4),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_SUBCOMPOSITOR)
+            .string("wl_subcompositor")
+            .uint(1),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_DATA_DEVICE_MANAGER)
+            .string("wl_data_device_manager")
+            .uint(3),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_DECORATION_MANAGER)
+            .string("zxdg_decoration_manager_v1")
+            .uint(1),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_VIEWPORTER)
+            .string("wp_viewporter")
+            .uint(1),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new().uint(GLOBAL_SHM).string("wl_shm").uint(1),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_XDG_WM_BASE)
+            .string("xdg_wm_base")
+            .uint(6),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new().uint(GLOBAL_SEAT).string("wl_seat").uint(7),
+    )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_OUTPUT)
+            .string("wl_output")
+            .uint(4),
+    )?;
+    if trusted_shell {
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_CRYSTAL_SHELL)
+                .string("crystal_shell_v1")
+                .uint(1),
+        )?;
+    }
+    Ok(())
+}
+
+fn send_pending_clipboard(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let events = context
+        .clipboard
+        .lock()
+        .unwrap()
+        .queues
+        .entry(context.client_id)
+        .or_default()
+        .drain(..)
+        .collect::<Vec<_>>();
+    for event in events {
+        match event {
+            ClipboardEvent::Selection(selection) => {
+                let Some((device, device_version)) =
+                    objects.iter().find_map(|(id, object)| match object {
+                        Object::DataDevice { version } => Some((*id, *version)),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                let Some(selection) = selection else {
+                    connection.send(device, 5, Arguments::new().object(0))?;
+                    continue;
+                };
+                while objects.contains_key(&context.next_server_id) {
+                    context.next_server_id =
+                        context.next_server_id.wrapping_add(1).max(0xff00_0000);
+                }
+                let offer = context.next_server_id;
+                context.next_server_id = context.next_server_id.wrapping_add(1).max(0xff00_0000);
+                connection.register_fd_event(offer, 1, 1);
+                objects.insert(
+                    offer,
+                    Object::DataOffer {
+                        version: device_version,
+                        source_client: selection.client,
+                        source: selection.source,
+                        mime_types: selection.mime_types.clone(),
+                        drag: false,
+                        accepted: None,
+                        source_actions: 0,
+                        chosen_action: 0,
+                        dropped: false,
+                        finished: false,
+                    },
+                );
+                connection.send(device, 0, Arguments::new().new_id(offer))?;
+                for mime_type in selection.mime_types {
+                    connection.send(offer, 0, Arguments::new().string(&mime_type))?;
+                }
+                connection.send(device, 5, Arguments::new().object(offer))?;
+            }
+            ClipboardEvent::Send {
+                source,
+                mime_type,
+                fd,
+            } => {
+                if matches!(objects.get(&source), Some(Object::DataSource { .. })) {
+                    connection.send_fd(
+                        source,
+                        1,
+                        Arguments::new().string(&mime_type),
+                        fd.as_fd(),
+                    )?;
+                }
+            }
+            ClipboardEvent::Cancelled { source } => {
+                if matches!(objects.get(&source), Some(Object::DataSource { .. })) {
+                    connection.send(source, 2, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::DragEnter {
+                source,
+                surface,
+                x,
+                y,
+            } => {
+                let Some((device, device_version)) =
+                    objects.iter().find_map(|(id, object)| match object {
+                        Object::DataDevice { version } => Some((*id, *version)),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                let offer = if let Some(source) = source {
+                    while objects.contains_key(&context.next_server_id) {
+                        context.next_server_id =
+                            context.next_server_id.wrapping_add(1).max(0xff00_0000);
+                    }
+                    let offer = context.next_server_id;
+                    context.next_server_id =
+                        context.next_server_id.wrapping_add(1).max(0xff00_0000);
+                    connection.register_fd_event(offer, 1, 1);
+                    objects.insert(
+                        offer,
+                        Object::DataOffer {
+                            version: device_version,
+                            source_client: source.client,
+                            source: source.source,
+                            mime_types: source.mime_types.clone(),
+                            drag: true,
+                            accepted: None,
+                            source_actions: source.actions,
+                            chosen_action: 0,
+                            dropped: false,
+                            finished: false,
+                        },
+                    );
+                    connection.send(device, 0, Arguments::new().new_id(offer))?;
+                    for mime_type in source.mime_types {
+                        connection.send(offer, 0, Arguments::new().string(&mime_type))?;
+                    }
+                    if device_version >= 3 {
+                        connection.send(offer, 1, Arguments::new().uint(source.actions))?;
+                    }
+                    offer
+                } else {
+                    0
+                };
+                connection.send(
+                    device,
+                    1,
+                    Arguments::new()
+                        .uint(next_serial(context))
+                        .object(surface)
+                        .int(to_fixed(x))
+                        .int(to_fixed(y))
+                        .object(offer),
+                )?;
+            }
+            ClipboardEvent::DragLeave => {
+                for object in objects.values_mut() {
+                    if let Object::DataOffer { drag, finished, .. } = object
+                        && *drag
+                    {
+                        *finished = true;
+                    }
+                }
+                if let Some(device) = objects.iter().find_map(|(id, object)| {
+                    matches!(object, Object::DataDevice { .. }).then_some(*id)
+                }) {
+                    connection.send(device, 2, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::DragMotion { x, y } => {
+                if let Some(device) = objects.iter().find_map(|(id, object)| {
+                    matches!(object, Object::DataDevice { .. }).then_some(*id)
+                }) {
+                    connection.send(
+                        device,
+                        3,
+                        Arguments::new().uint(0).int(to_fixed(x)).int(to_fixed(y)),
+                    )?;
+                }
+            }
+            ClipboardEvent::DragDrop => {
+                if let Some(device) = objects.iter().find_map(|(id, object)| {
+                    matches!(object, Object::DataDevice { .. }).then_some(*id)
+                }) {
+                    let mut legacy_result = None;
+                    for object in objects.values_mut() {
+                        if let Object::DataOffer {
+                            version,
+                            source_client,
+                            source,
+                            drag,
+                            accepted,
+                            dropped,
+                            finished,
+                            ..
+                        } = object
+                            && *drag
+                            && !*finished
+                        {
+                            *dropped = true;
+                            if *version < 3 {
+                                legacy_result = Some((*source_client, *source, accepted.is_some()));
+                            }
+                        }
+                    }
+                    if let Some((source_client, source, accepted)) = legacy_result {
+                        let mut clipboard = context.clipboard.lock().unwrap();
+                        if !accepted {
+                            clipboard
+                                .queues
+                                .entry(source_client)
+                                .or_default()
+                                .push_back(ClipboardEvent::Cancelled { source });
+                        } else {
+                            clipboard
+                                .queues
+                                .entry(source_client)
+                                .or_default()
+                                .push_back(ClipboardEvent::Finished { source });
+                        }
+                        clipboard.drag = None;
+                    }
+                    connection.send(device, 4, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::Target { source, mime_type } => {
+                if matches!(objects.get(&source), Some(Object::DataSource { .. })) {
+                    connection.send(
+                        source,
+                        0,
+                        Arguments::new().optional_string(mime_type.as_deref()),
+                    )?;
+                }
+            }
+            ClipboardEvent::Action { source, action } => {
+                if matches!(
+                    objects.get(&source),
+                    Some(Object::DataSource { version, .. }) if *version >= 3
+                ) {
+                    connection.send(source, 5, Arguments::new().uint(action))?;
+                }
+            }
+            ClipboardEvent::DropPerformed { source } => {
+                if matches!(
+                    objects.get(&source),
+                    Some(Object::DataSource { version, .. }) if *version >= 3
+                ) {
+                    connection.send(source, 3, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::Finished { source } => {
+                if matches!(
+                    objects.get(&source),
+                    Some(Object::DataSource { version, .. }) if *version >= 3
+                ) {
+                    connection.send(source, 4, Arguments::new())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn send_shell_state(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+) -> io::Result<()> {
+    let windows = context
+        .shared
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|window| window.kind == SurfaceKind::Application)
+        .map(|window| WindowInfo {
+            client_id: window.client_id,
+            surface_id: window.surface_id,
+            title: window.title.clone(),
+            app_id: window.app_id.clone(),
+            workspace: window.workspace,
+            minimized: window.minimized,
+            maximized: window.maximized,
+            fullscreen: window.fullscreen,
+        })
+        .collect::<Vec<_>>();
+    let (
+        workspace,
+        focus,
+        launcher_visible,
+        launcher_query,
+        launcher_selection,
+        launcher_activation,
+    ) = {
+        let input = context.input.lock().unwrap();
+        (
+            input.active_workspace,
+            input.keyboard_focus,
+            input.launcher_visible,
+            input.launcher_query.clone(),
+            input.launcher_selection,
+            input.launcher_activation,
+        )
+    };
+    let output_size = context.output_size.load(Ordering::Acquire);
+    for (id, object) in objects.iter_mut() {
+        let Object::CrystalShell { last_state } = object else {
+            continue;
+        };
+        let state = ShellState {
+            windows: windows.clone(),
+            workspace,
+            focus,
+            output_size,
+            launcher_visible,
+            launcher_query: launcher_query.clone(),
+            launcher_selection,
+            launcher_activation,
+        };
+        if last_state.as_ref() == Some(&state) {
+            continue;
+        }
+        connection.send(*id, 0, Arguments::new())?;
+        for window in &windows {
+            connection.send(
+                *id,
+                1,
+                Arguments::new()
+                    .uint(window.client_id as u32)
+                    .uint((window.client_id >> 32) as u32)
+                    .uint(window.surface_id)
+                    .uint(u32::from(window.workspace))
+                    .uint(u32::from(window.minimized))
+                    .string(&window.title)
+                    .string(&window.app_id)
+                    .uint(u32::from(window.maximized))
+                    .uint(u32::from(window.fullscreen)),
+            )?;
+        }
+        let (focus_client, focus_surface) = focus.unwrap_or((0, 0));
+        connection.send(
+            *id,
+            2,
+            Arguments::new()
+                .uint(u32::from(workspace))
+                .uint(focus_client as u32)
+                .uint((focus_client >> 32) as u32)
+                .uint(focus_surface)
+                .uint((output_size >> 32) as u32)
+                .uint(output_size as u32)
+                .uint(u32::from(launcher_visible))
+                .string(&launcher_query)
+                .uint(launcher_selection)
+                .uint(launcher_activation as u32)
+                .uint((launcher_activation >> 32) as u32),
+        )?;
+        *last_state = Some(state);
+    }
+    Ok(())
+}
+
+fn send_output(connection: &mut Connection, id: u32, size: u64, version: u32) -> io::Result<()> {
+    let width = (size >> 32) as i32;
+    let height = size as u32 as i32;
+    connection.send(
+        id,
+        0,
+        Arguments::new()
+            .int(0)
+            .int(0)
+            .int(300)
+            .int(170)
+            .int(0)
+            .string("Crystal")
+            .string("Virtual Output")
+            .int(0),
+    )?;
+    connection.send(
+        id,
+        1,
+        Arguments::new().uint(3).int(width).int(height).int(60_000),
+    )?;
+    if version >= 2 {
+        connection.send(id, 3, Arguments::new().int(1))?;
+    }
+    if version >= 4 {
+        connection.send(id, 4, Arguments::new().string("Crystal-0"))?;
+        connection.send(id, 5, Arguments::new().string("Crystal Virtual Output"))?;
+    }
+    if version >= 2 {
+        connection.send(id, 2, Arguments::new())?;
+    }
+    Ok(())
+}
+
+fn send_pending_output(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let size = context.output_size.load(Ordering::Acquire);
+    if size == context.last_output_size {
+        return Ok(());
+    }
+    let outputs = objects
+        .iter()
+        .filter_map(|(id, object)| match object {
+            Object::Output { version } => Some((*id, *version)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (id, version) in outputs {
+        send_output(connection, id, size, version)?;
+    }
+    let configured = objects
+        .iter()
+        .filter_map(|(id, object)| match object {
+            Object::XdgToplevel {
+                xdg_surface,
+                maximized,
+                fullscreen,
+                ..
+            } if *maximized || *fullscreen => Some((*id, *xdg_surface, *maximized, *fullscreen)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (toplevel, xdg_surface, maximized, fullscreen) in configured {
+        configure_window(
+            connection,
+            objects,
+            toplevel,
+            xdg_surface,
+            maximized,
+            fullscreen,
+            context,
+        )?;
+    }
+    context.last_output_size = size;
+    Ok(())
+}
+
+fn send_pending_keymap(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    keymap: &Mutex<Option<Keymap>>,
+) -> io::Result<()> {
+    let Some(keymap) = keymap
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|keymap| (keymap.format, keymap.file.try_clone(), keymap.size))
+    else {
+        return Ok(());
+    };
+    let (format, file, size) = keymap;
+    let file = file?;
+    for (id, object) in objects.iter_mut() {
+        if let Object::Keyboard { keymap_sent } = object
+            && !*keymap_sent
+        {
+            connection.send_fd(
+                *id,
+                0,
+                Arguments::new().uint(format).uint(size),
+                file.as_fd(),
+            )?;
+            connection.send(*id, 5, Arguments::new().int(25).int(600))?;
+            *keymap_sent = true;
+        }
+    }
+    Ok(())
+}
+
+fn send_pending_input(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let pointer = objects
+        .iter()
+        .find_map(|(id, object)| matches!(object, Object::Pointer).then_some(*id));
+    let keyboard = objects
+        .iter()
+        .find_map(|(id, object)| matches!(object, Object::Keyboard { .. }).then_some(*id));
+    let events = context
+        .input
+        .lock()
+        .unwrap()
+        .queues
+        .remove(&context.client_id)
+        .unwrap_or_default();
+    for event in events {
+        match event {
+            RoutedInput::PointerEnter { surface, x, y } => {
+                if let Some(id) = pointer {
+                    let serial = next_serial(context);
+                    connection.send(
+                        id,
+                        0,
+                        Arguments::new()
+                            .uint(serial)
+                            .object(surface)
+                            .int(to_fixed(x))
+                            .int(to_fixed(y)),
+                    )?;
+                }
+            }
+            RoutedInput::PointerLeave { surface } => {
+                if let Some(id) = pointer {
+                    let serial = next_serial(context);
+                    connection.send(id, 1, Arguments::new().uint(serial).object(surface))?;
+                }
+            }
+            RoutedInput::PointerMotion { x, y } => {
+                if let Some(id) = pointer {
+                    connection.send(
+                        id,
+                        2,
+                        Arguments::new().uint(0).int(to_fixed(x)).int(to_fixed(y)),
+                    )?;
+                }
+            }
+            RoutedInput::PointerButton { button, pressed } => {
+                if let Some(id) = pointer {
+                    let serial = next_serial(context);
+                    if pressed {
+                        context.last_pointer_button_serial = Some(serial);
+                    }
+                    connection.send(
+                        id,
+                        3,
+                        Arguments::new()
+                            .uint(serial)
+                            .uint(0)
+                            .uint(button)
+                            .uint(u32::from(pressed)),
+                    )?;
+                }
+            }
+            RoutedInput::PointerAxis { axis, value } => {
+                if let Some(id) = pointer {
+                    connection.send(
+                        id,
+                        4,
+                        Arguments::new().uint(0).uint(axis).int(to_fixed(value)),
+                    )?;
+                }
+            }
+            RoutedInput::KeyboardEnter { surface } => {
+                if let Some(id) = keyboard {
+                    let serial = next_serial(context);
+                    connection.send(
+                        id,
+                        1,
+                        Arguments::new().uint(serial).object(surface).array(&[]),
+                    )?;
+                }
+            }
+            RoutedInput::KeyboardLeave { surface } => {
+                if let Some(id) = keyboard {
+                    let serial = next_serial(context);
+                    connection.send(id, 2, Arguments::new().uint(serial).object(surface))?;
+                }
+            }
+            RoutedInput::Key { key, pressed } => {
+                if let Some(id) = keyboard {
+                    let serial = next_serial(context);
+                    connection.send(
+                        id,
+                        3,
+                        Arguments::new()
+                            .uint(serial)
+                            .uint(0)
+                            .uint(key)
+                            .uint(u32::from(pressed)),
+                    )?;
+                }
+            }
+            RoutedInput::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+            } => {
+                if let Some(id) = keyboard {
+                    let serial = next_serial(context);
+                    connection.send(
+                        id,
+                        4,
+                        Arguments::new()
+                            .uint(serial)
+                            .uint(depressed)
+                            .uint(latched)
+                            .uint(locked)
+                            .uint(group),
+                    )?;
+                }
+            }
+            RoutedInput::Close { surface } => {
+                let top = objects.values().find_map(|object| match object {
+                    Object::XdgSurface {
+                        _surface,
+                        toplevel: Some(top),
+                        ..
+                    } if *_surface == surface => Some(*top),
+                    _ => None,
+                });
+                if let Some(top) = top {
+                    connection.send(top, 1, Arguments::new())?;
+                }
+            }
+            RoutedInput::Configure {
+                surface,
+                width,
+                height,
+            } => {
+                let target = objects.iter().find_map(|(id, object)| match object {
+                    Object::XdgSurface {
+                        _surface,
+                        toplevel: Some(top),
+                        ..
+                    } if *_surface == surface => Some((*id, *top)),
+                    _ => None,
+                });
+                if let Some((xdg, top)) = target {
+                    let states = 4u32.to_ne_bytes();
+                    connection.send(
+                        top,
+                        0,
+                        Arguments::new()
+                            .int(width as i32)
+                            .int(height as i32)
+                            .array(&states),
+                    )?;
+                    let serial = next_serial(context);
+                    if let Some(Object::XdgSurface {
+                        configure_serial, ..
+                    }) = objects.get_mut(&xdg)
+                    {
+                        *configure_serial = Some(serial);
+                    }
+                    connection.send(xdg, 0, Arguments::new().uint(serial))?;
+                }
+            }
+            RoutedInput::WindowState {
+                surface,
+                maximized,
+                fullscreen,
+            } => {
+                let target = objects.iter().find_map(|(id, object)| match object {
+                    Object::XdgSurface {
+                        _surface,
+                        toplevel: Some(top),
+                        ..
+                    } if *_surface == surface => Some((*id, *top)),
+                    _ => None,
+                });
+                if let Some((xdg, top)) = target {
+                    let (max, full) = match objects.get_mut(&top) {
+                        Some(Object::XdgToplevel {
+                            maximized: current_max,
+                            fullscreen: current_full,
+                            ..
+                        }) => {
+                            if let Some(value) = maximized {
+                                *current_max = value;
+                            }
+                            if let Some(value) = fullscreen {
+                                *current_full = value;
+                            }
+                            (*current_max, *current_full)
+                        }
+                        _ => continue,
+                    };
+                    configure_window(connection, objects, top, xdg, max, full, context)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn next_serial(context: &mut ClientContext<'_>) -> u32 {
+    let serial = context.serial;
+    context.serial = context.serial.wrapping_add(1).max(1);
+    serial
+}
+fn to_fixed(value: f64) -> i32 {
+    (value * 256.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+fn read_new_id(body: &[u8], objects: &HashMap<u32, Object>) -> io::Result<u32> {
+    let mut r = Reader::new(body);
+    let id = r.uint()?;
+    ensure_new_id(objects, id)?;
+    Ok(id)
+}
+fn ensure_new_id(objects: &HashMap<u32, Object>, id: u32) -> io::Result<()> {
+    if id == 0 || objects.contains_key(&id) {
+        Err(protocol_error("invalid new object id"))
+    } else {
+        Ok(())
+    }
+}
+fn protocol_error(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn peer_shutdown(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crystal_sys::fd::AsFd;
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn shm_client_commits_owned_surface_copy() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let server_shared = Arc::clone(&shared);
+        let presentation = Arc::new(AtomicU64::new(0));
+        let server_presentation = Arc::clone(&presentation);
+        let mut keymap_file = memfd().unwrap();
+        let keymap_bytes = b"xkb_keymap {}\0";
+        keymap_file.write_all(keymap_bytes).unwrap();
+        keymap_file.seek(SeekFrom::Start(0)).unwrap();
+        let keymap = Arc::new(Mutex::new(Some(Keymap {
+            format: 1,
+            file: keymap_file,
+            size: keymap_bytes.len() as u32,
+        })));
+        let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+        let input = Arc::new(Mutex::new(InputHub::default()));
+        let test_input = Arc::clone(&input);
+        let thread = std::thread::spawn(move || {
+            serve_client(
+                server_stream,
+                7,
+                false,
+                ClientShared {
+                    surfaces: server_shared,
+                    presentation: server_presentation,
+                    keymap,
+                    output_size,
+                    input,
+                    clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+                },
+            )
+        });
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        assert_eq!(client.receive().unwrap().sender_id, 2);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(1)
+                    .string("wl_compositor")
+                    .uint(4)
+                    .new_id(3),
+            )
+            .unwrap();
+        client.send(3, 0, Arguments::new().new_id(4)).unwrap();
+        client.send(3, 1, Arguments::new().new_id(15)).unwrap();
+        client
+            .send(15, 1, Arguments::new().int(0).int(0).int(2).int(2))
+            .unwrap();
+        client.send(4, 5, Arguments::new().object(15)).unwrap();
+        client.send(15, 0, Arguments::new()).unwrap();
+        client
+            .send(
+                2,
+                0,
+                Arguments::new().uint(2).string("wl_shm").uint(1).new_id(5),
+            )
+            .unwrap();
+        let mut file = memfd().unwrap();
+        file.set_len(16).unwrap();
+        file.write_all(&[
+            0x33, 0x22, 0x11, 0xff, 0x66, 0x55, 0x44, 0xff, 0x99, 0x88, 0x77, 0xff, 0xcc, 0xbb,
+            0xaa, 0xff,
+        ])
+        .unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        client
+            .send_fd(5, 0, Arguments::new().new_id(6).int(16), file.as_fd())
+            .unwrap();
+        client
+            .send(
+                6,
+                0,
+                Arguments::new()
+                    .new_id(7)
+                    .int(0)
+                    .int(2)
+                    .int(2)
+                    .int(8)
+                    .uint(1),
+            )
+            .unwrap();
+        client
+            .send(4, 1, Arguments::new().object(7).int(0).int(0))
+            .unwrap();
+        client.send(4, 6, Arguments::new()).unwrap();
+        for _ in 0..50 {
+            if !shared.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let surfaces = shared.lock().unwrap();
+        assert_eq!(surfaces.len(), 1);
+        assert_eq!(
+            &*surfaces[0].pixels,
+            &[0xff112233, 0xff445566, 0xff778899, 0xffaabbcc]
+        );
+        drop(surfaces);
+        assert_eq!(client.receive().unwrap().sender_id, 7);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(3)
+                    .string("xdg_wm_base")
+                    .uint(6)
+                    .new_id(8),
+            )
+            .unwrap();
+        client.send(3, 0, Arguments::new().new_id(9)).unwrap();
+        client
+            .send(8, 2, Arguments::new().new_id(10).object(9))
+            .unwrap();
+        client.send(10, 1, Arguments::new().new_id(11)).unwrap();
+        client
+            .send(11, 2, Arguments::new().string("Test Window"))
+            .unwrap();
+        assert_eq!(client.receive().unwrap().sender_id, 11);
+        let configure = client.receive().unwrap();
+        assert_eq!(configure.sender_id, 10);
+        let mut configure_reader = Reader::new(&configure.body);
+        let serial = configure_reader.uint().unwrap();
+        client.send(10, 4, Arguments::new().uint(serial)).unwrap();
+        client.send(11, 9, Arguments::new()).unwrap();
+        let maximized = client.receive().unwrap();
+        assert_eq!(maximized.sender_id, 11);
+        let mut maximized_reader = Reader::new(&maximized.body);
+        assert_eq!(maximized_reader.int().unwrap(), 800);
+        assert_eq!(maximized_reader.int().unwrap(), 552);
+        let maximized_configure = client.receive().unwrap();
+        let mut maximized_serial = Reader::new(&maximized_configure.body);
+        client
+            .send(
+                10,
+                4,
+                Arguments::new().uint(maximized_serial.uint().unwrap()),
+            )
+            .unwrap();
+        client
+            .send(9, 1, Arguments::new().object(7).int(0).int(0))
+            .unwrap();
+        client.send(9, 6, Arguments::new()).unwrap();
+        for _ in 0..50 {
+            if shared.lock().unwrap().len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let surfaces = shared.lock().unwrap();
+        assert_eq!(surfaces.len(), 2);
+        assert_eq!(surfaces[1].title, "Test Window");
+        drop(surfaces);
+        client.send(11, 13, Arguments::new()).unwrap();
+        for _ in 0..50 {
+            if shared.lock().unwrap()[1].minimized {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(shared.lock().unwrap()[1].minimized);
+        assert_eq!(client.receive().unwrap().sender_id, 7);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(4)
+                    .string("wl_seat")
+                    .uint(7)
+                    .new_id(12),
+            )
+            .unwrap();
+        assert_eq!(client.receive().unwrap().sender_id, 12);
+        assert_eq!(client.receive().unwrap().sender_id, 12);
+        client.send(12, 0, Arguments::new().new_id(13)).unwrap();
+        client.send(12, 1, Arguments::new().new_id(14)).unwrap();
+        client.register_fd_event(14, 0, 1);
+        let keymap_event = client.receive().unwrap();
+        assert_eq!(keymap_event.sender_id, 14);
+        assert_eq!(keymap_event.fds.len(), 1);
+        assert_eq!(client.receive().unwrap().sender_id, 14);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(5)
+                    .string("wl_output")
+                    .uint(4)
+                    .new_id(15),
+            )
+            .unwrap();
+        for _ in 0..6 {
+            assert_eq!(client.receive().unwrap().sender_id, 15);
+        }
+        {
+            let mut hub = test_input.lock().unwrap();
+            queue_input(
+                &mut hub,
+                7,
+                RoutedInput::PointerEnter {
+                    surface: 9,
+                    x: 3.0,
+                    y: 4.0,
+                },
+            );
+            queue_input(&mut hub, 7, RoutedInput::KeyboardEnter { surface: 9 });
+            queue_input(
+                &mut hub,
+                7,
+                RoutedInput::Key {
+                    key: 30,
+                    pressed: true,
+                },
+            );
+        }
+        client
+            .send(9, 2, Arguments::new().int(0).int(0).int(1).int(1))
+            .unwrap();
+        assert_eq!(client.receive().unwrap().sender_id, 13);
+        assert_eq!(client.receive().unwrap().sender_id, 14);
+        assert_eq!(client.receive().unwrap().sender_id, 14);
+        client.send(9, 3, Arguments::new().new_id(16)).unwrap();
+        client.send(9, 6, Arguments::new()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        presentation.store(1, Ordering::Release);
+        client
+            .send(9, 2, Arguments::new().int(0).int(0).int(1).int(1))
+            .unwrap();
+        assert_eq!(client.receive().unwrap().sender_id, 16);
+        assert_eq!(client.receive().unwrap().sender_id, 1);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_DECORATION_MANAGER)
+                    .string("zxdg_decoration_manager_v1")
+                    .uint(1)
+                    .new_id(17),
+            )
+            .unwrap();
+        client
+            .send(17, 1, Arguments::new().new_id(18).object(11))
+            .unwrap();
+        let decoration = client.receive().unwrap();
+        assert_eq!(decoration.sender_id, 18);
+        assert_eq!(Reader::new(&decoration.body).uint().unwrap(), 2);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_VIEWPORTER)
+                    .string("wp_viewporter")
+                    .uint(1)
+                    .new_id(19),
+            )
+            .unwrap();
+        client
+            .send(19, 1, Arguments::new().new_id(20).object(9))
+            .unwrap();
+        client
+            .send(20, 2, Arguments::new().int(320).int(240))
+            .unwrap();
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_SUBCOMPOSITOR)
+                    .string("wl_subcompositor")
+                    .uint(1)
+                    .new_id(21),
+            )
+            .unwrap();
+        client.send(3, 0, Arguments::new().new_id(22)).unwrap();
+        client
+            .send(21, 1, Arguments::new().new_id(23).object(22).object(9))
+            .unwrap();
+        client
+            .send(23, 1, Arguments::new().int(12).int(18))
+            .unwrap();
+        client.send(23, 0, Arguments::new()).unwrap();
+        client.send(8, 1, Arguments::new().new_id(24)).unwrap();
+        client
+            .send(24, 1, Arguments::new().int(20).int(10))
+            .unwrap();
+        client
+            .send(24, 2, Arguments::new().int(5).int(6).int(40).int(20))
+            .unwrap();
+        client.send(3, 0, Arguments::new().new_id(25)).unwrap();
+        client
+            .send(8, 2, Arguments::new().new_id(26).object(25))
+            .unwrap();
+        client
+            .send(26, 2, Arguments::new().new_id(27).object(10).object(24))
+            .unwrap();
+        let popup_configure = client.receive().unwrap();
+        assert_eq!(popup_configure.sender_id, 27);
+        let mut popup_reader = Reader::new(&popup_configure.body);
+        assert_eq!(
+            (
+                popup_reader.int().unwrap(),
+                popup_reader.int().unwrap(),
+                popup_reader.int().unwrap(),
+                popup_reader.int().unwrap()
+            ),
+            (5, 6, 20, 10)
+        );
+        let popup_surface_configure = client.receive().unwrap();
+        assert_eq!(popup_surface_configure.sender_id, 26);
+        let popup_serial = Reader::new(&popup_surface_configure.body).uint().unwrap();
+        client
+            .send(26, 4, Arguments::new().uint(popup_serial))
+            .unwrap();
+        client
+            .send(25, 1, Arguments::new().object(7).int(0).int(0))
+            .unwrap();
+        client.send(25, 6, Arguments::new()).unwrap();
+        for _ in 0..50 {
+            if shared.lock().unwrap().len() == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let popup_surfaces = shared.lock().unwrap();
+        assert_eq!(popup_surfaces[2].kind, SurfaceKind::Popup);
+        assert_eq!(
+            (popup_surfaces[2].x, popup_surfaces[2].y),
+            (popup_surfaces[1].x + 5, popup_surfaces[1].y + 6)
+        );
+        drop(popup_surfaces);
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn floating_move_and_workspace_switch_are_deterministic() {
+        let window = SurfaceSnapshot {
+            client_id: 1,
+            surface_id: 2,
+            width: 100,
+            height: 80,
+            pixels: vec![0; 8000].into(),
+            title: "Move".into(),
+            app_id: "test.move".into(),
+            maximized: false,
+            fullscreen: false,
+            focused: false,
+            decoration_hover: None,
+            x: 48,
+            y: 48,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+        };
+        let server = InnerServer {
+            path: PathBuf::from("/tmp/crystal-inner-nonexistent-test-socket"),
+            display_name: "test".into(),
+            surfaces: Arc::new(Mutex::new(vec![window])),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            presentation: Arc::new(AtomicU64::new(0)),
+            keymap: Arc::new(Mutex::new(None)),
+            output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            input: Arc::new(Mutex::new(InputHub::default())),
+            clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+            protocol_errors: Arc::new(AtomicU64::new(0)),
+        };
+        server.forward_input(InputEvent::PointerMotion { x: 55.0, y: 35.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerMotion { x: 105.0, y: 115.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        let moved = server.surfaces();
+        assert_eq!((moved[0].x, moved[0].y), (98, 128));
+        server.forward_input(InputEvent::PointerMotion { x: 125.0, y: 104.0 });
+        assert_eq!(
+            server.surfaces()[0].decoration_hover,
+            Some(DecorationControl::Minimize)
+        );
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        assert!(server.surfaces.lock().unwrap()[0].minimized);
+        server.surfaces.lock().unwrap()[0].minimized = false;
+        server.forward_input(InputEvent::PointerMotion { x: 149.0, y: 104.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        assert!(
+            server
+                .input
+                .lock()
+                .unwrap()
+                .queues
+                .get(&1)
+                .is_some_and(|events| events.iter().any(|event| matches!(
+                    event,
+                    RoutedInput::WindowState {
+                        surface: 2,
+                        maximized: Some(true),
+                        fullscreen: None
+                    }
+                )))
+        );
+        server.forward_input(InputEvent::PointerMotion { x: 197.0, y: 207.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerMotion { x: 247.0, y: 237.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        assert!(
+            server
+                .input
+                .lock()
+                .unwrap()
+                .queues
+                .get(&1)
+                .is_some_and(|events| events.iter().any(|event| matches!(
+                    event,
+                    RoutedInput::Configure {
+                        surface: 2,
+                        width: 160,
+                        height: 110
+                    }
+                )))
+        );
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 16,
+            pressed: true,
+        });
+        assert!(
+            server
+                .input
+                .lock()
+                .unwrap()
+                .queues
+                .get(&1)
+                .is_some_and(|events| events
+                    .iter()
+                    .any(|event| matches!(event, RoutedInput::Close { surface: 2 })))
+        );
+        server.forward_input(InputEvent::Key {
+            key: 3,
+            pressed: true,
+        });
+        assert!(server.surfaces().is_empty());
+        server.forward_input(InputEvent::Key {
+            key: 19,
+            pressed: true,
+        });
+        assert!(server.input.lock().unwrap().launcher_visible);
+        server.forward_input(InputEvent::Key {
+            key: 20,
+            pressed: true,
+        });
+        assert_eq!(server.input.lock().unwrap().launcher_query, "t");
+        server.forward_input(InputEvent::Key {
+            key: 108,
+            pressed: true,
+        });
+        assert_eq!(server.input.lock().unwrap().launcher_selection, 1);
+        server.forward_input(InputEvent::Key {
+            key: 28,
+            pressed: true,
+        });
+        assert_eq!(server.input.lock().unwrap().launcher_activation, 1);
+        assert!(!server.input.lock().unwrap().launcher_visible);
+        server.forward_input(InputEvent::Key {
+            key: 19,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 1,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 20,
+            pressed: true,
+        });
+        assert!(server.take_terminal_request());
+        assert!(!server.take_terminal_request());
+        assert!(!server.input.lock().unwrap().launcher_visible);
+        server.surfaces.lock().unwrap().push(SurfaceSnapshot {
+            client_id: u64::MAX,
+            surface_id: 99,
+            width: 800,
+            height: 552,
+            pixels: vec![0; 800 * 552].into(),
+            title: String::new(),
+            app_id: String::new(),
+            maximized: false,
+            fullscreen: false,
+            focused: false,
+            decoration_hover: None,
+            x: 0,
+            y: 0,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Desktop,
+            argb: true,
+        });
+        server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        assert!(
+            server
+                .input
+                .lock()
+                .unwrap()
+                .queues
+                .get(&u64::MAX)
+                .is_some_and(|events| events.iter().any(|event| matches!(
+                    event,
+                    RoutedInput::PointerButton {
+                        button: 0x110,
+                        pressed: true
+                    }
+                )))
+        );
+    }
+
+    #[test]
+    fn clipboard_forwards_transfer_fd_without_copying_payload() {
+        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let presentation = Arc::new(AtomicU64::new(0));
+        let keymap = Arc::new(Mutex::new(None));
+        let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+        let input = Arc::new(Mutex::new(InputHub::default()));
+        let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+        let spawn_client = |client_id| {
+            let (server_stream, client_stream) = UnixStream::pair().unwrap();
+            let state = ClientShared {
+                surfaces: Arc::clone(&surfaces),
+                presentation: Arc::clone(&presentation),
+                keymap: Arc::clone(&keymap),
+                output_size: Arc::clone(&output_size),
+                input: Arc::clone(&input),
+                clipboard: Arc::clone(&clipboard),
+            };
+            let thread =
+                std::thread::spawn(move || serve_client(server_stream, client_id, false, state));
+            (Connection::from_stream(client_stream).unwrap(), thread)
+        };
+        let (mut source, source_thread) = spawn_client(41);
+        let (mut receiver, receiver_thread) = spawn_client(42);
+
+        fn bind_clipboard_client(client: &mut Connection) {
+            client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+            for _ in 0..9 {
+                assert_eq!(client.receive().unwrap().sender_id, 2);
+            }
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(GLOBAL_SEAT)
+                        .string("wl_seat")
+                        .uint(7)
+                        .new_id(3),
+                )
+                .unwrap();
+            assert_eq!(client.receive().unwrap().sender_id, 3);
+            assert_eq!(client.receive().unwrap().sender_id, 3);
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(GLOBAL_DATA_DEVICE_MANAGER)
+                        .string("wl_data_device_manager")
+                        .uint(3)
+                        .new_id(4),
+                )
+                .unwrap();
+            client
+                .send(4, 1, Arguments::new().new_id(5).object(3))
+                .unwrap();
+            let initial = client.receive().unwrap();
+            assert_eq!((initial.sender_id, initial.opcode), (5, 5));
+            assert_eq!(Reader::new(&initial.body).uint().unwrap(), 0);
+        }
+
+        bind_clipboard_client(&mut source);
+        bind_clipboard_client(&mut receiver);
+        source.send(4, 0, Arguments::new().new_id(6)).unwrap();
+        source
+            .send(6, 0, Arguments::new().string("text/plain;charset=utf-8"))
+            .unwrap();
+        source
+            .send(5, 1, Arguments::new().object(6).uint(1))
+            .unwrap();
+
+        let mut receiver_offer = None;
+        for _ in 0..6 {
+            let event = receiver.receive().unwrap();
+            if (event.sender_id, event.opcode) == (5, 0) {
+                receiver_offer = Some(Reader::new(&event.body).uint().unwrap());
+            }
+            if event.sender_id == 5 && event.opcode == 5 && receiver_offer.is_some() {
+                break;
+            }
+        }
+        let receiver_offer = receiver_offer.expect("selection must create a data offer");
+        let mut transfer = memfd().unwrap();
+        transfer.set_len(64).unwrap();
+        receiver
+            .send_fd(
+                receiver_offer,
+                1,
+                Arguments::new().string("text/plain;charset=utf-8"),
+                transfer.as_fd(),
+            )
+            .unwrap();
+        source.register_fd_event(6, 1, 1);
+        let sent = loop {
+            let event = source.receive().unwrap();
+            if (event.sender_id, event.opcode) == (6, 1) {
+                break event;
+            }
+        };
+        assert_eq!(sent.fds.len(), 1);
+        let mut destination = File::from(sent.fds.into_iter().next().unwrap());
+        destination.write_all(b"crystal clipboard").unwrap();
+        transfer.seek(SeekFrom::Start(0)).unwrap();
+        let mut payload = [0u8; 17];
+        std::io::Read::read_exact(&mut transfer, &mut payload).unwrap();
+        assert_eq!(&payload, b"crystal clipboard");
+
+        drop(source);
+        drop(receiver);
+        let _ = source_thread.join();
+        let _ = receiver_thread.join();
+    }
+
+    #[test]
+    fn malformed_client_isolated_from_following_valid_client() {
+        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let presentation = Arc::new(AtomicU64::new(0));
+        let keymap = Arc::new(Mutex::new(None));
+        let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+        let input = Arc::new(Mutex::new(InputHub::default()));
+        let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+        let spawn_client = |client_id| {
+            let (server_stream, client_stream) = UnixStream::pair().unwrap();
+            let shared = ClientShared {
+                surfaces: Arc::clone(&surfaces),
+                presentation: Arc::clone(&presentation),
+                keymap: Arc::clone(&keymap),
+                output_size: Arc::clone(&output_size),
+                input: Arc::clone(&input),
+                clipboard: Arc::clone(&clipboard),
+            };
+            let thread =
+                std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
+            (Connection::from_stream(client_stream).unwrap(), thread)
+        };
+
+        let (mut malformed, malformed_thread) = spawn_client(70);
+        malformed
+            .send(999, 0, Arguments::new().uint(0xdead_beef))
+            .unwrap();
+        let malformed_result = malformed_thread.join().unwrap();
+        assert!(malformed_result.is_err());
+        drop(malformed);
+
+        let (mut valid, valid_thread) = spawn_client(71);
+        valid.send(1, 0, Arguments::new().new_id(2)).unwrap();
+        let done = valid.receive().unwrap();
+        assert_eq!((done.sender_id, done.opcode), (2, 0));
+        let deleted = valid.receive().unwrap();
+        assert_eq!((deleted.sender_id, deleted.opcode), (1, 1));
+        assert_eq!(Reader::new(&deleted.body).uint().unwrap(), 2);
+        drop(valid);
+        assert!(
+            valid_thread
+                .join()
+                .unwrap()
+                .is_err_and(|error| peer_shutdown(&error))
+        );
+        assert!(surfaces.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drag_and_drop_negotiates_and_finishes_across_clients() {
+        let surfaces = Arc::new(Mutex::new(vec![
+            SurfaceSnapshot {
+                client_id: 81,
+                surface_id: 7,
+                width: 100,
+                height: 100,
+                pixels: vec![0; 10_000].into(),
+                title: "source".into(),
+                app_id: "test.source".into(),
+                maximized: false,
+                fullscreen: false,
+                focused: false,
+                decoration_hover: None,
+                x: 0,
+                y: 0,
+                workspace: 0,
+                minimized: false,
+                kind: SurfaceKind::Application,
+                argb: false,
+            },
+            SurfaceSnapshot {
+                client_id: 82,
+                surface_id: 7,
+                width: 100,
+                height: 100,
+                pixels: vec![0; 10_000].into(),
+                title: "target".into(),
+                app_id: "test.target".into(),
+                maximized: false,
+                fullscreen: false,
+                focused: false,
+                decoration_hover: None,
+                x: 200,
+                y: 0,
+                workspace: 0,
+                minimized: false,
+                kind: SurfaceKind::Application,
+                argb: false,
+            },
+        ]));
+        let presentation = Arc::new(AtomicU64::new(0));
+        let keymap = Arc::new(Mutex::new(None));
+        let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
+        let input = Arc::new(Mutex::new(InputHub {
+            pointer_focus: Some((81, 7)),
+            pointer_x: 10.0,
+            pointer_y: 10.0,
+            ..InputHub::default()
+        }));
+        let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+        let spawn_client = |client_id| {
+            let (server_stream, client_stream) = UnixStream::pair().unwrap();
+            let shared = ClientShared {
+                surfaces: Arc::clone(&surfaces),
+                presentation: Arc::clone(&presentation),
+                keymap: Arc::clone(&keymap),
+                output_size: Arc::clone(&output_size),
+                input: Arc::clone(&input),
+                clipboard: Arc::clone(&clipboard),
+            };
+            let thread =
+                std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
+            (Connection::from_stream(client_stream).unwrap(), thread)
+        };
+        fn bind_drag_client(client: &mut Connection) {
+            client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+            for _ in 0..9 {
+                assert_eq!(client.receive().unwrap().sender_id, 2);
+            }
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(GLOBAL_SEAT)
+                        .string("wl_seat")
+                        .uint(7)
+                        .new_id(3),
+                )
+                .unwrap();
+            assert_eq!(client.receive().unwrap().sender_id, 3);
+            assert_eq!(client.receive().unwrap().sender_id, 3);
+            client.send(3, 0, Arguments::new().new_id(9)).unwrap();
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(GLOBAL_DATA_DEVICE_MANAGER)
+                        .string("wl_data_device_manager")
+                        .uint(3)
+                        .new_id(4),
+                )
+                .unwrap();
+            client
+                .send(4, 1, Arguments::new().new_id(5).object(3))
+                .unwrap();
+            let selection = client.receive().unwrap();
+            assert_eq!((selection.sender_id, selection.opcode), (5, 5));
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(GLOBAL_COMPOSITOR)
+                        .string("wl_compositor")
+                        .uint(4)
+                        .new_id(6),
+                )
+                .unwrap();
+            client.send(6, 0, Arguments::new().new_id(7)).unwrap();
+        }
+
+        let (mut source, source_thread) = spawn_client(81);
+        let (mut target, target_thread) = spawn_client(82);
+        bind_drag_client(&mut source);
+        bind_drag_client(&mut target);
+        let server = InnerServer {
+            path: PathBuf::from("/tmp/crystal-inner-dnd-test-nonexistent"),
+            display_name: "test".into(),
+            surfaces: Arc::clone(&surfaces),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            presentation,
+            keymap,
+            output_size,
+            input,
+            clipboard,
+            protocol_errors: Arc::new(AtomicU64::new(0)),
+        };
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        let grab_event = source.receive().unwrap();
+        assert_eq!((grab_event.sender_id, grab_event.opcode), (9, 3));
+        let mut grab_reader = Reader::new(&grab_event.body);
+        let grab_serial = grab_reader.uint().unwrap();
+        let _time = grab_reader.uint().unwrap();
+        assert_eq!(grab_reader.uint().unwrap(), 0x110);
+        assert_eq!(grab_reader.uint().unwrap(), 1);
+
+        source.send(4, 0, Arguments::new().new_id(8)).unwrap();
+        source
+            .send(8, 0, Arguments::new().string("text/uri-list"))
+            .unwrap();
+        source.send(8, 2, Arguments::new().uint(3)).unwrap();
+        source
+            .send(
+                5,
+                0,
+                Arguments::new()
+                    .object(8)
+                    .object(7)
+                    .object(0)
+                    .uint(grab_serial),
+            )
+            .unwrap();
+        for _ in 0..50 {
+            if server.clipboard.lock().unwrap().drag.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        server.forward_input(InputEvent::PointerMotion { x: 220.0, y: 30.0 });
+        let introduced = target.receive().unwrap();
+        assert_eq!((introduced.sender_id, introduced.opcode), (5, 0));
+        let offer = Reader::new(&introduced.body).uint().unwrap();
+        let mime = target.receive().unwrap();
+        assert_eq!((mime.sender_id, mime.opcode), (offer, 0));
+        assert_eq!(Reader::new(&mime.body).string().unwrap(), "text/uri-list");
+        let actions = target.receive().unwrap();
+        assert_eq!((actions.sender_id, actions.opcode), (offer, 1));
+        assert_eq!(Reader::new(&actions.body).uint().unwrap(), 3);
+        let enter = target.receive().unwrap();
+        assert_eq!((enter.sender_id, enter.opcode), (5, 1));
+        let mut enter_reader = Reader::new(&enter.body);
+        let _serial = enter_reader.uint().unwrap();
+        assert_eq!(enter_reader.uint().unwrap(), 7);
+        assert_eq!(enter_reader.int().unwrap(), to_fixed(20.0));
+        assert_eq!(enter_reader.int().unwrap(), to_fixed(30.0));
+        assert_eq!(enter_reader.uint().unwrap(), offer);
+
+        server.forward_input(InputEvent::PointerMotion { x: 225.0, y: 35.0 });
+        let motion = target.receive().unwrap();
+        assert_eq!((motion.sender_id, motion.opcode), (5, 3));
+        let mut motion_reader = Reader::new(&motion.body);
+        let _time = motion_reader.uint().unwrap();
+        assert_eq!(motion_reader.int().unwrap(), to_fixed(25.0));
+        assert_eq!(motion_reader.int().unwrap(), to_fixed(35.0));
+
+        target
+            .send(offer, 0, Arguments::new().uint(55).string("text/uri-list"))
+            .unwrap();
+        target
+            .send(offer, 4, Arguments::new().uint(3).uint(1))
+            .unwrap();
+        let selected_action = target.receive().unwrap();
+        assert_eq!(
+            (selected_action.sender_id, selected_action.opcode),
+            (offer, 2)
+        );
+        assert_eq!(Reader::new(&selected_action.body).uint().unwrap(), 1);
+        let target_event = loop {
+            let event = source.receive().unwrap();
+            if (event.sender_id, event.opcode) == (8, 0) {
+                break event;
+            }
+        };
+        assert_eq!(
+            Reader::new(&target_event.body).string().unwrap(),
+            "text/uri-list"
+        );
+        let source_action = loop {
+            let event = source.receive().unwrap();
+            if (event.sender_id, event.opcode) == (8, 5) {
+                break event;
+            }
+        };
+        assert_eq!((source_action.sender_id, source_action.opcode), (8, 5));
+
+        let mut transfer = memfd().unwrap();
+        transfer.set_len(32).unwrap();
+        target
+            .send_fd(
+                offer,
+                1,
+                Arguments::new().string("text/uri-list"),
+                transfer.as_fd(),
+            )
+            .unwrap();
+        source.register_fd_event(8, 1, 1);
+        let send = source.receive().unwrap();
+        assert_eq!((send.sender_id, send.opcode), (8, 1));
+        assert_eq!(send.fds.len(), 1);
+        let mut destination = File::from(send.fds.into_iter().next().unwrap());
+        destination.write_all(b"file:///tmp/crystal\n").unwrap();
+        transfer.seek(SeekFrom::Start(0)).unwrap();
+        let mut payload = [0; 20];
+        std::io::Read::read_exact(&mut transfer, &mut payload).unwrap();
+        assert_eq!(&payload, b"file:///tmp/crystal\n");
+
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        let drop_event = target.receive().unwrap();
+        assert_eq!((drop_event.sender_id, drop_event.opcode), (5, 4));
+        let performed = source.receive().unwrap();
+        assert_eq!((performed.sender_id, performed.opcode), (8, 3));
+        target.send(offer, 3, Arguments::new()).unwrap();
+        let finished = source.receive().unwrap();
+        assert_eq!((finished.sender_id, finished.opcode), (8, 4));
+        for _ in 0..50 {
+            if server.clipboard.lock().unwrap().drag.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(server.clipboard.lock().unwrap().drag.is_none());
+
+        drop(source);
+        drop(target);
+        let _ = source_thread.join();
+        let _ = target_thread.join();
+    }
+
+    #[test]
+    fn drag_leave_resets_target_mime_and_action_feedback() {
+        let mut clipboard = ClipboardHub {
+            drag: Some(DragDescriptor {
+                source: Some(SelectionDescriptor {
+                    client: 91,
+                    source: 8,
+                    mime_types: vec!["text/plain".into()],
+                    actions: 3,
+                }),
+                origin_client: 91,
+                origin_surface: 7,
+                icon_surface: None,
+                target: None,
+                dropped: false,
+            }),
+            ..ClipboardHub::default()
+        };
+        route_drag_motion(&mut clipboard, Some((92, 17, 4.0, 6.0)));
+        assert!(matches!(
+            clipboard.queues.get_mut(&92).unwrap().pop_front(),
+            Some(ClipboardEvent::DragEnter { surface: 17, .. })
+        ));
+
+        route_drag_motion(&mut clipboard, None);
+        assert!(matches!(
+            clipboard.queues.get_mut(&92).unwrap().pop_front(),
+            Some(ClipboardEvent::DragLeave)
+        ));
+        let source_events = clipboard.queues.get_mut(&91).unwrap();
+        assert!(matches!(
+            source_events.pop_front(),
+            Some(ClipboardEvent::Target {
+                source: 8,
+                mime_type: None
+            })
+        ));
+        assert!(matches!(
+            source_events.pop_front(),
+            Some(ClipboardEvent::Action {
+                source: 8,
+                action: 0
+            })
+        ));
+        assert_eq!(clipboard.drag.as_ref().unwrap().target, None);
+    }
+
+    #[test]
+    fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let mut server_connection = Connection::from_stream(server_stream).unwrap();
+        let mut client_connection = Connection::from_stream(client_stream).unwrap();
+        let mut objects = HashMap::from([
+            (3, Object::Output { version: 4 }),
+            (
+                6,
+                Object::Surface {
+                    attached: None,
+                    role: Some(SurfaceRole::Xdg(7)),
+                    frame_callbacks: Vec::new(),
+                },
+            ),
+            (
+                7,
+                Object::XdgSurface {
+                    _surface: 6,
+                    configure_serial: None,
+                    acked: true,
+                    toplevel: Some(8),
+                    popup: None,
+                },
+            ),
+            (
+                8,
+                Object::XdgToplevel {
+                    xdg_surface: 7,
+                    title: "Resize".into(),
+                    app_id: "test.resize".into(),
+                    maximized: true,
+                    fullscreen: false,
+                },
+            ),
+        ]);
+        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let presentation = AtomicU64::new(0);
+        let output_size = AtomicU64::new((800u64 << 32) | 600);
+        let input = Mutex::new(InputHub::default());
+        let clipboard = Mutex::new(ClipboardHub::default());
+        let mut context = ClientContext {
+            client_id: 101,
+            shared: &surfaces,
+            serial: 1,
+            last_pointer_button_serial: None,
+            last_output_size: (640u64 << 32) | 480,
+            pending_callbacks: Vec::new(),
+            presentation: &presentation,
+            output_size: &output_size,
+            input: &input,
+            clipboard: &clipboard,
+            next_server_id: 0xff00_0000,
+            trusted_shell: false,
+        };
+
+        for (width, height) in [(800, 600), (1024, 768), (777, 555)] {
+            output_size.store((width << 32) | height, Ordering::Release);
+            send_pending_output(&mut server_connection, &mut objects, &mut context).unwrap();
+            let geometry = client_connection.receive().unwrap();
+            assert_eq!((geometry.sender_id, geometry.opcode), (3, 0));
+            let mode = client_connection.receive().unwrap();
+            assert_eq!((mode.sender_id, mode.opcode), (3, 1));
+            let mut mode_reader = Reader::new(&mode.body);
+            assert_eq!(mode_reader.uint().unwrap(), 3);
+            assert_eq!(mode_reader.int().unwrap(), width as i32);
+            assert_eq!(mode_reader.int().unwrap(), height as i32);
+            assert_eq!(mode_reader.int().unwrap(), 60_000);
+            assert_eq!(client_connection.receive().unwrap().opcode, 3);
+            assert_eq!(client_connection.receive().unwrap().opcode, 4);
+            assert_eq!(client_connection.receive().unwrap().opcode, 5);
+            assert_eq!(client_connection.receive().unwrap().opcode, 2);
+
+            let toplevel = client_connection.receive().unwrap();
+            assert_eq!((toplevel.sender_id, toplevel.opcode), (8, 0));
+            let mut configure = Reader::new(&toplevel.body);
+            assert_eq!(configure.int().unwrap(), width as i32);
+            assert_eq!(configure.int().unwrap(), height as i32 - 48);
+            let mut states = Vec::new();
+            states.extend(1u32.to_ne_bytes());
+            states.extend(4u32.to_ne_bytes());
+            assert_eq!(configure.array().unwrap(), states);
+            let surface = client_connection.receive().unwrap();
+            assert_eq!((surface.sender_id, surface.opcode), (7, 0));
+            assert_ne!(Reader::new(&surface.body).uint().unwrap(), 0);
+        }
+        assert_eq!(context.last_output_size, (777u64 << 32) | 555);
+    }
+
+    #[test]
+    fn private_shell_global_streams_state_and_routes_actions() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = Arc::new(Mutex::new(vec![SurfaceSnapshot {
+            client_id: 9,
+            surface_id: 12,
+            width: 40,
+            height: 30,
+            pixels: vec![0; 1200].into(),
+            title: "Shell Test".into(),
+            app_id: "test.shell".into(),
+            maximized: false,
+            fullscreen: false,
+            focused: false,
+            decoration_hover: None,
+            x: 10,
+            y: 20,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+        }]));
+        let server_shared = Arc::clone(&shared);
+        let input = Arc::new(Mutex::new(InputHub::default()));
+        let thread = std::thread::spawn(move || {
+            serve_client(
+                server_stream,
+                u64::MAX,
+                true,
+                ClientShared {
+                    surfaces: server_shared,
+                    presentation: Arc::new(AtomicU64::new(0)),
+                    keymap: Arc::new(Mutex::new(None)),
+                    output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    input,
+                    clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+                },
+            )
+        });
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut shell_global = None;
+        for _ in 0..10 {
+            let global = client.receive().unwrap();
+            let mut reader = Reader::new(&global.body);
+            let name = reader.uint().unwrap();
+            if reader.string().unwrap() == "crystal_shell_v1" {
+                shell_global = Some(name);
+            }
+        }
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(shell_global.unwrap())
+                    .string("crystal_shell_v1")
+                    .uint(1)
+                    .new_id(3),
+            )
+            .unwrap();
+        client.send(1, 0, Arguments::new().new_id(4)).unwrap();
+        let reset = client.receive().unwrap();
+        assert_eq!((reset.sender_id, reset.opcode), (3, 0));
+        let window = client.receive().unwrap();
+        assert_eq!((window.sender_id, window.opcode), (3, 1));
+        let done = client.receive().unwrap();
+        assert_eq!((done.sender_id, done.opcode), (3, 2));
+        assert_eq!(client.receive().unwrap().sender_id, 4);
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_COMPOSITOR)
+                    .string("wl_compositor")
+                    .uint(4)
+                    .new_id(5),
+            )
+            .unwrap();
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_SHM)
+                    .string("wl_shm")
+                    .uint(1)
+                    .new_id(6),
+            )
+            .unwrap();
+        client.send(5, 0, Arguments::new().new_id(7)).unwrap();
+        client
+            .send(3, 6, Arguments::new().object(7).uint(2))
+            .unwrap();
+        let mut panel_file = memfd().unwrap();
+        panel_file.write_all(&[0x30, 0x20, 0x10, 0xff]).unwrap();
+        client
+            .send_fd(6, 0, Arguments::new().new_id(8).int(4), panel_file.as_fd())
+            .unwrap();
+        client
+            .send(
+                8,
+                0,
+                Arguments::new()
+                    .new_id(9)
+                    .int(0)
+                    .int(1)
+                    .int(1)
+                    .int(4)
+                    .uint(1),
+            )
+            .unwrap();
+        client
+            .send(7, 1, Arguments::new().object(9).int(0).int(0))
+            .unwrap();
+        client.send(7, 6, Arguments::new()).unwrap();
+        for _ in 0..50 {
+            if shared.lock().unwrap().len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(shared.lock().unwrap()[1].kind, SurfaceKind::Panel);
+        client
+            .send(7, 1, Arguments::new().object(0).int(0).int(0))
+            .unwrap();
+        client.send(7, 6, Arguments::new()).unwrap();
+        for _ in 0..50 {
+            if shared.lock().unwrap().len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(shared.lock().unwrap().len(), 1);
+        client
+            .send(3, 1, Arguments::new().uint(9).uint(0).uint(12))
+            .unwrap();
+        for _ in 0..50 {
+            if shared.lock().unwrap()[0].minimized {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(shared.lock().unwrap()[0].minimized);
+        drop(client);
+        let _ = thread.join();
+    }
+
+    fn memfd() -> io::Result<File> {
+        crystal_sys::shm::memfd("crystal-inner-test")
+    }
+}

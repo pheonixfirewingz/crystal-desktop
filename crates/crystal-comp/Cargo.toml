@@ -1,0 +1,18 @@
+[package]
+name = "crystal-comp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-config = { path = "../crystal-config" }
+crystal-core = { path = "../crystal-core" }
+crystal-inner = { path = "../crystal-inner" }
+crystal-nested = { path = "../crystal-nested" }
+crystal-renderer = { path = "../crystal-renderer" }
+crystal-wayland = { path = "../crystal-wayland" }
+
+[lints]
+workspace = true

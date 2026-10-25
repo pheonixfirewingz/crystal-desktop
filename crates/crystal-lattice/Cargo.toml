@@ -1,0 +1,13 @@
+[package]
+name = "crystal-lattice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-client = { path = "../crystal-client" }
+crystal-config = { path = "../crystal-config" }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "crystal-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-dbus = { path = "../crystal-dbus" }
+crystal-config = { path = "../crystal-config" }
+crystal-renderer = { path = "../crystal-renderer" }
+crystal-wayland = { path = "../crystal-wayland" }
+crystal-client = { path = "../crystal-client" }
+
+[lints]
+workspace = true
