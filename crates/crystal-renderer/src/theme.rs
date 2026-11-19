@@ -1,0 +1,734 @@
+//! Adaptive color tokens derived purely from wallpaper luminance, previous
+//! side (with hysteresis), accent preference, and glass toggle.
+//!
+//! Matches `plan/ui_design_spec.md` ("Color tokens" and "Adaptive look") and
+//! `web-demo/app.js` (`adaptGlass()`). Shared by the compositor's window
+//! decorations, the shell, and `crystal-ui`.
+
+use crate::glass::GlassColors;
+use crate::rgba;
+
+/// Luminance midpoint separating bright and dim sides.
+pub const SIDE_THRESHOLD: f32 = 0.5;
+/// Hysteresis half-width around [`SIDE_THRESHOLD`] (`0.45` / `0.55`).
+pub const SIDE_HYSTERESIS: f32 = 0.05;
+
+/// Fixed-point denominator used to encode `k` and `L` over `crystal_theme_v1`.
+pub const THEME_SCALE: u32 = 1_000_000;
+/// `crystal_theme_v1` `flags` bit: frosted glass is active (`blur > 0`).
+pub const THEME_FLAG_GLASS: u32 = 1 << 0;
+/// `crystal_theme_v1` `flags` bit: user configured a custom accent RGB.
+pub const THEME_FLAG_CUSTOM_ACCENT: u32 = 1 << 1;
+
+/// Which side of the adaptive look a surface sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// Clear glass and dark text (wallpaper luminance > 0.5).
+    Bright,
+    /// Smoked glass and light text (wallpaper luminance < 0.5).
+    Dim,
+}
+
+impl Side {
+    /// Wire representation for `crystal_theme_v1` (`0 = bright, 1 = dim`).
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            Self::Bright => 0,
+            Self::Dim => 1,
+        }
+    }
+
+    /// Decodes a `crystal_theme_v1` `side` wire integer.
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Bright),
+            1 => Some(Self::Dim),
+            _ => None,
+        }
+    }
+}
+
+/// An accent swatch preset from `plan/ui_design_spec.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccentPreset {
+    pub name: &'static str,
+    /// `None` selects the adaptive system blue per side.
+    pub rgb: Option<u32>,
+}
+
+/// The six accent presets shipped by Crystal Desktop.
+pub const ACCENT_PRESETS: [AccentPreset; 6] = [
+    AccentPreset {
+        name: "System blue",
+        rgb: None,
+    },
+    AccentPreset {
+        name: "Violet",
+        rgb: Some(0x7b_5cff),
+    },
+    AccentPreset {
+        name: "Rose",
+        rgb: Some(0xd9_407a),
+    },
+    AccentPreset {
+        name: "Amber",
+        rgb: Some(0xe0_702a),
+    },
+    AccentPreset {
+        name: "Jade",
+        rgb: Some(0x16_a072),
+    },
+    AccentPreset {
+        name: "Graphite",
+        rgb: Some(0x5b_6474),
+    },
+];
+
+/// Relative sRGB-channel luminance in `[0.0, 1.0]` using Rec. 709 weights.
+pub fn rgb_luma(rgb: [u8; 3]) -> f32 {
+    (0.2126 * f32::from(rgb[0]) + 0.7152 * f32::from(rgb[1]) + 0.0722 * f32::from(rgb[2])) / 255.0
+}
+
+/// Selects [`Side::Bright`] or [`Side::Dim`] from mean wallpaper luminance `luma`
+/// (`0.0..=1.0`) with hysteresis (`0.45` / `0.55`) against `previous`.
+pub fn pick_side(luma: f32, previous: Option<Side>) -> Side {
+    let luma = luma.clamp(0.0, 1.0);
+    match previous {
+        None => {
+            if luma >= SIDE_THRESHOLD {
+                Side::Bright
+            } else {
+                Side::Dim
+            }
+        }
+        Some(Side::Bright) => {
+            if luma < SIDE_THRESHOLD - SIDE_HYSTERESIS {
+                Side::Dim
+            } else {
+                Side::Bright
+            }
+        }
+        Some(Side::Dim) => {
+            if luma > SIDE_THRESHOLD + SIDE_HYSTERESIS {
+                Side::Bright
+            } else {
+                Side::Dim
+            }
+        }
+    }
+}
+
+/// Computes `k` in `[0.0, 1.0]`: `0` far from the middle, `1` at the middle.
+pub fn middle_factor(side: Side, luma: f32) -> f32 {
+    let luma = luma.clamp(0.0, 1.0);
+    match side {
+        Side::Bright => ((0.85 - luma) / 0.35).clamp(0.0, 1.0),
+        Side::Dim => ((luma - 0.15) / 0.35).clamp(0.0, 1.0),
+    }
+}
+
+/// Wire payload carried by `crystal_theme_v1.tokens` and `surface_tokens`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeWire {
+    pub side: u32,
+    pub k: u32,
+    pub luma: u32,
+    pub accent: u32,
+    pub flags: u32,
+}
+
+impl ThemeWire {
+    /// Encodes `tokens` into wire integers.
+    pub fn from_tokens(tokens: &Tokens) -> Self {
+        let mut flags = 0;
+        if tokens.glass_enabled {
+            flags |= THEME_FLAG_GLASS;
+        }
+        let accent = match tokens.custom_accent {
+            Some(rgb) => {
+                flags |= THEME_FLAG_CUSTOM_ACCENT;
+                rgb & 0xff_ffff
+            }
+            None => 0,
+        };
+        Self {
+            side: tokens.side.to_u32(),
+            k: (tokens.k.clamp(0.0, 1.0) * THEME_SCALE as f32).round() as u32,
+            luma: (tokens.luma.clamp(0.0, 1.0) * THEME_SCALE as f32).round() as u32,
+            accent,
+            flags,
+        }
+    }
+
+    /// Decodes wire integers into full [`Tokens`], returning `None` on invalid
+    /// `side` or out-of-range fixed-point values.
+    pub fn to_tokens(self) -> Option<Tokens> {
+        let side = Side::from_u32(self.side)?;
+        if self.k > THEME_SCALE || self.luma > THEME_SCALE {
+            return None;
+        }
+        let glass_enabled = (self.flags & THEME_FLAG_GLASS) != 0;
+        let custom_accent =
+            (self.flags & THEME_FLAG_CUSTOM_ACCENT != 0).then_some(self.accent & 0xff_ffff);
+        Some(Tokens::from_side(
+            side,
+            self.k as f32 / THEME_SCALE as f32,
+            self.luma as f32 / THEME_SCALE as f32,
+            custom_accent,
+            glass_enabled,
+        ))
+    }
+}
+
+/// Full adaptive color token set (`premultiplied ARGB` `u32` values).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tokens {
+    pub side: Side,
+    pub k: f32,
+    pub luma: f32,
+    pub backdrop_luma: f32,
+    pub glass_enabled: bool,
+    pub custom_accent: Option<u32>,
+    pub glass: u32,
+    pub glass_hi: u32,
+    pub glass_strong: u32,
+    pub rim: u32,
+    pub edge: u32,
+    pub shade: u32,
+    pub shadow: u32,
+    pub hover: u32,
+    pub press: u32,
+    pub window_glass: u32,
+    pub window_read: u32,
+    pub window_page: u32,
+    pub window_panel: u32,
+    pub window_onyx: u32,
+    pub window: u32,
+    pub window_2: u32,
+    pub text: u32,
+    pub text_2: u32,
+    pub text_3: u32,
+    pub halo: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    pub close_hover: u32,
+    pub ok: u32,
+    pub warn: u32,
+    pub error: u32,
+}
+
+impl Default for Tokens {
+    fn default() -> Self {
+        // Default Aurora brightness from `plan/ui_design_spec.md`.
+        Self::derive(0.84, None, None, true)
+    }
+}
+
+impl Tokens {
+    /// Derives the complete token palette from measured wallpaper luminance
+    /// `luma` (`0.0..=1.0`), `previous_side` (for `0.45`/`0.55` hysteresis),
+    /// optional custom accent `0xRRGGBB`, and whether frosted glass is active.
+    pub fn derive(
+        luma: f32,
+        previous_side: Option<Side>,
+        accent: Option<u32>,
+        glass_enabled: bool,
+    ) -> Self {
+        let luma = luma.clamp(0.0, 1.0);
+        let side = pick_side(luma, previous_side);
+        let k = middle_factor(side, luma);
+        Self::from_side(side, k, luma, accent, glass_enabled)
+    }
+
+    /// Derives the complete token palette from an already-selected `side`, `k`,
+    /// `luma`, optional custom accent `0xRRGGBB`, and `glass_enabled`.
+    pub fn from_side(
+        side: Side,
+        k: f32,
+        luma: f32,
+        accent: Option<u32>,
+        glass_enabled: bool,
+    ) -> Self {
+        let k = k.clamp(0.0, 1.0);
+        let luma = luma.clamp(0.0, 1.0);
+        let custom_accent = accent.map(|rgb| rgb & 0xff_ffff);
+
+        let (
+            glass_rgb,
+            glass_a,
+            hi_rgb,
+            hi_a,
+            strong_rgb,
+            strong_a,
+            win_rgb,
+            win_a,
+            page_rgb,
+            page_a,
+            rim,
+            edge,
+            shade,
+            shadow,
+            hover,
+            press,
+            solid_win_rgb,
+            window,
+            window_2,
+            text,
+            text_2,
+            text_3,
+            halo,
+            sys_accent,
+            sys_on_accent,
+            ok,
+            warn,
+            error,
+        ) = match side {
+            Side::Bright => (
+                mix_rgb([255, 255, 255], [236, 241, 250], k),
+                0.46 + 0.14 * k,
+                [255, 255, 255],
+                0.72,
+                [248, 249, 252],
+                0.86,
+                mix_rgb([246, 247, 250], [234, 239, 248], k),
+                0.50 + 0.14 * k,
+                mix_rgb([250, 251, 253], [236, 241, 250], k),
+                0.15 + 0.12 * k,
+                rgba_f([255, 255, 255], 0.95),
+                rgba_f([20, 30, 60], 0.11),
+                rgba_f([20, 30, 60], 0.06),
+                rgba_f([24, 32, 64], 0.18),
+                rgba_f([20, 30, 60], 0.07),
+                rgba_f([20, 30, 60], 0.12),
+                [0xf6, 0xf7, 0xfa],
+                0xfff6_f7fa,
+                0xffec_eef3,
+                0xff15_171c,
+                0xff4f_5462,
+                0xff80_858f,
+                rgba_f([255, 255, 255], 0.70),
+                0xff0a_66e8,
+                0xffff_ffff,
+                0xff1f_9d55,
+                0xffd9_7a00,
+                0xffd9_3a2f,
+            ),
+            Side::Dim => (
+                mix_rgb([28, 30, 40], [50, 53, 66], k),
+                0.48 + 0.14 * k,
+                mix_rgb([60, 64, 80], [80, 84, 100], k),
+                0.55,
+                [30, 32, 42],
+                0.86,
+                mix_rgb([26, 27, 34], [46, 48, 58], k),
+                0.52 + 0.14 * k,
+                mix_rgb([22, 23, 29], [40, 42, 50], k),
+                0.15 + 0.12 * k,
+                rgba_f([255, 255, 255], 0.22),
+                rgba_f([255, 255, 255], 0.11),
+                rgba_f([0, 0, 0], 0.25),
+                rgba_f([0, 0, 0], 0.45),
+                rgba_f([255, 255, 255], 0.09),
+                rgba_f([255, 255, 255], 0.15),
+                [0x1c, 0x1d, 0x23],
+                0xff1c_1d23,
+                0xff25_272f,
+                0xfff2_f3f6,
+                0xffb4_b8c3,
+                0xff80_848f,
+                rgba_f([0, 0, 0], 0.60),
+                0xff4c_96ff,
+                0xff06_142b,
+                0xff3a_d07a,
+                0xffff_ad33,
+                0xffff_5c50,
+            ),
+        };
+
+        let backdrop_luma = over_luma(page_rgb, page_a, over_luma(win_rgb, win_a, luma));
+        let card_l = match side {
+            Side::Bright => (backdrop_luma + 0.10).clamp(0.80, 0.97),
+            Side::Dim => (backdrop_luma + 0.06).clamp(0.14, 0.36),
+        };
+        let read_l = match side {
+            Side::Bright => (backdrop_luma + 0.14).clamp(0.90, 0.98),
+            Side::Dim => (backdrop_luma - 0.02).clamp(0.08, 0.20),
+        };
+
+        let glass_strong = rgba_f(strong_rgb, strong_a);
+        let (glass, glass_hi, window_glass, window_page, window_panel, window_read, window_onyx) =
+            if glass_enabled {
+                (
+                    rgba_f(glass_rgb, glass_a),
+                    rgba_f(hi_rgb, hi_a),
+                    rgba_f(win_rgb, win_a),
+                    rgba_f(page_rgb, page_a),
+                    rgba_f(cool_grey(card_l), 0.86),
+                    rgba_f(cool_grey(read_l), 0.92),
+                    rgba_f(solid_win_rgb, 0.72),
+                )
+            } else {
+                (
+                    glass_strong,
+                    glass_strong,
+                    window,
+                    window,
+                    window_2,
+                    window,
+                    window,
+                )
+            };
+
+        let (accent, on_accent) = match custom_accent {
+            Some(rgb) => (0xff00_0000 | rgb, 0xffff_ffff),
+            None => (sys_accent, sys_on_accent),
+        };
+
+        Self {
+            side,
+            k,
+            luma,
+            backdrop_luma,
+            glass_enabled,
+            custom_accent,
+            glass,
+            glass_hi,
+            glass_strong,
+            rim,
+            edge,
+            shade,
+            shadow,
+            hover,
+            press,
+            window_glass,
+            window_read,
+            window_page,
+            window_panel,
+            window_onyx,
+            window,
+            window_2,
+            text,
+            text_2,
+            text_3,
+            halo,
+            accent,
+            on_accent,
+            close_hover: 0xffc4_2b1c,
+            ok,
+            warn,
+            error,
+        }
+    }
+
+    /// Color parameters for [`crate::Canvas::glass_tint`].
+    pub fn glass_colors(&self, floating: bool) -> GlassColors {
+        GlassColors {
+            glass_hi: self.glass_hi,
+            glass: self.glass,
+            rim: self.rim,
+            edge: self.edge,
+            shade: self.shade,
+            shadow: floating.then_some(self.shadow),
+        }
+    }
+
+    /// Solid/dense color parameters for [`crate::Canvas::glass_tint`] when
+    /// blur is disabled or a denser fallback surface is requested.
+    pub fn glass_strong_colors(&self, floating: bool) -> GlassColors {
+        GlassColors {
+            glass_hi: self.glass_strong,
+            glass: self.glass_strong,
+            rim: self.rim,
+            edge: self.edge,
+            shade: self.shade,
+            shadow: floating.then_some(self.shadow),
+        }
+    }
+
+    /// Compares all rendered color tokens, side, and glass toggle, ignoring tiny
+    /// continuous `k` / `luma` differences that quantize to identical ARGB bytes.
+    pub fn visual_eq(&self, other: &Self) -> bool {
+        self.side == other.side
+            && self.glass_enabled == other.glass_enabled
+            && self.glass == other.glass
+            && self.glass_hi == other.glass_hi
+            && self.glass_strong == other.glass_strong
+            && self.rim == other.rim
+            && self.edge == other.edge
+            && self.shade == other.shade
+            && self.shadow == other.shadow
+            && self.hover == other.hover
+            && self.press == other.press
+            && self.window_glass == other.window_glass
+            && self.window_read == other.window_read
+            && self.window_page == other.window_page
+            && self.window_panel == other.window_panel
+            && self.window_onyx == other.window_onyx
+            && self.window == other.window
+            && self.window_2 == other.window_2
+            && self.text == other.text
+            && self.text_2 == other.text_2
+            && self.text_3 == other.text_3
+            && self.halo == other.halo
+            && self.accent == other.accent
+            && self.on_accent == other.on_accent
+            && self.close_hover == other.close_hover
+            && self.ok == other.ok
+            && self.warn == other.warn
+            && self.error == other.error
+    }
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], k: f32) -> [u8; 3] {
+    [
+        (f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn pack_rgb(rgb: [u8; 3]) -> u32 {
+    (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
+}
+
+fn rgba_f(rgb: [u8; 3], alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    rgba(pack_rgb(rgb), a)
+}
+
+fn over_luma(rgb: [u8; 3], alpha: f32, under: f32) -> f32 {
+    alpha * rgb_luma(rgb) + (1.0 - alpha) * under
+}
+
+fn cool_grey(v: f32) -> [u8; 3] {
+    let x = (v * 255.0).round() as i32;
+    [
+        (x - 3).clamp(0, 255) as u8,
+        x.clamp(0, 255) as u8,
+        (x + 7).clamp(0, 255) as u8,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hysteresis_boundaries_prevent_flicker_near_middle() {
+        assert_eq!(pick_side(0.50, None), Side::Bright);
+        assert_eq!(pick_side(0.499, None), Side::Dim);
+
+        // Staying on Bright until strictly below 0.45.
+        assert_eq!(pick_side(0.49, Some(Side::Bright)), Side::Bright);
+        assert_eq!(pick_side(0.45, Some(Side::Bright)), Side::Bright);
+        assert_eq!(pick_side(0.449, Some(Side::Bright)), Side::Dim);
+
+        // Staying on Dim until strictly above 0.55.
+        assert_eq!(pick_side(0.51, Some(Side::Dim)), Side::Dim);
+        assert_eq!(pick_side(0.55, Some(Side::Dim)), Side::Dim);
+        assert_eq!(pick_side(0.551, Some(Side::Dim)), Side::Bright);
+    }
+
+    #[test]
+    fn middle_factor_matches_spec_formulas() {
+        assert!((middle_factor(Side::Bright, 0.85) - 0.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Bright, 0.90) - 0.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Bright, 0.50) - 1.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Bright, 0.45) - 1.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Bright, 0.675) - 0.5).abs() < 1e-5);
+
+        assert!((middle_factor(Side::Dim, 0.15) - 0.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Dim, 0.06) - 0.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Dim, 0.50) - 1.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Dim, 0.55) - 1.0).abs() < 1e-6);
+        assert!((middle_factor(Side::Dim, 0.325) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn color_tokens_match_spec_tables_at_extremes() {
+        // Bright extreme: L = 0.90 (Snow) => k = 0.
+        let bright = Tokens::derive(0.90, None, None, true);
+        assert_eq!(bright.side, Side::Bright);
+        assert!((bright.k - 0.0).abs() < 1e-6);
+        assert_eq!(bright.glass, rgba(0xff_ffff, 117));
+        assert_eq!(bright.glass_hi, rgba(0xff_ffff, 184));
+        assert_eq!(bright.glass_strong, rgba(0xf8_f9fc, 219));
+        assert_eq!(bright.rim, rgba(0xff_ffff, 242));
+        assert_eq!(bright.edge, rgba(0x14_1e3c, 28));
+        assert_eq!(bright.shade, rgba(0x14_1e3c, 15));
+        assert_eq!(bright.shadow, rgba(0x18_2040, 46));
+        assert_eq!(bright.hover, rgba(0x14_1e3c, 18));
+        assert_eq!(bright.press, rgba(0x14_1e3c, 31));
+        assert_eq!(bright.window_glass, rgba(0xf6_f7fa, 128));
+        assert_eq!(bright.window_page, rgba(0xfa_fbfd, 38));
+        assert_eq!(bright.window, 0xfff6_f7fa);
+        assert_eq!(bright.window_2, 0xffec_eef3);
+        assert_eq!(bright.text, 0xff15_171c);
+        assert_eq!(bright.text_2, 0xff4f_5462);
+        assert_eq!(bright.text_3, 0xff80_858f);
+        assert_eq!(bright.accent, 0xff0a_66e8);
+        assert_eq!(bright.on_accent, 0xffff_ffff);
+        assert_eq!(bright.close_hover, 0xffc4_2b1c);
+        assert_eq!(bright.ok, 0xff1f_9d55);
+        assert_eq!(bright.warn, 0xffd9_7a00);
+        assert_eq!(bright.error, 0xffd9_3a2f);
+
+        // Dim extreme: L = 0.12 (Midnight) => k = 0.
+        let dim = Tokens::derive(0.12, None, None, true);
+        assert_eq!(dim.side, Side::Dim);
+        assert!((dim.k - 0.0).abs() < 1e-6);
+        assert_eq!(dim.glass, rgba(0x1c_1e28, 122));
+        assert_eq!(dim.glass_hi, rgba(0x3c_4050, 140));
+        assert_eq!(dim.glass_strong, rgba(0x1e_202a, 219));
+        assert_eq!(dim.rim, rgba(0xff_ffff, 56));
+        assert_eq!(dim.edge, rgba(0xff_ffff, 28));
+        assert_eq!(dim.shade, rgba(0x00_0000, 64));
+        assert_eq!(dim.shadow, rgba(0x00_0000, 115));
+        assert_eq!(dim.hover, rgba(0xff_ffff, 23));
+        assert_eq!(dim.press, rgba(0xff_ffff, 38));
+        assert_eq!(dim.window_glass, rgba(0x1a_1b22, 133));
+        assert_eq!(dim.window_page, rgba(0x16_171d, 38));
+        assert_eq!(dim.window, 0xff1c_1d23);
+        assert_eq!(dim.window_2, 0xff25_272f);
+        assert_eq!(dim.text, 0xfff2_f3f6);
+        assert_eq!(dim.text_2, 0xffb4_b8c3);
+        assert_eq!(dim.text_3, 0xff80_848f);
+        assert_eq!(dim.accent, 0xff4c_96ff);
+        assert_eq!(dim.on_accent, 0xff06_142b);
+        assert_eq!(dim.close_hover, 0xffc4_2b1c);
+        assert_eq!(dim.ok, 0xff3a_d07a);
+        assert_eq!(dim.warn, 0xffff_ad33);
+        assert_eq!(dim.error, 0xffff_5c50);
+    }
+
+    #[test]
+    fn tint_tables_at_k_one_match_spec() {
+        let bright_mid = Tokens::derive(0.50, Some(Side::Bright), None, true);
+        assert!((bright_mid.k - 1.0).abs() < 1e-6);
+        assert_eq!(bright_mid.glass, rgba(0xec_f1fa, 153));
+        assert_eq!(bright_mid.glass_hi, rgba(0xff_ffff, 184));
+        assert_eq!(bright_mid.window_glass, rgba(0xea_eff8, 163));
+        assert_eq!(bright_mid.window_page, rgba(0xec_f1fa, 69));
+
+        let dim_mid = Tokens::derive(0.50, Some(Side::Dim), None, true);
+        assert!((dim_mid.k - 1.0).abs() < 1e-6);
+        assert_eq!(dim_mid.glass, rgba(0x32_3542, 158));
+        assert_eq!(dim_mid.glass_hi, rgba(0x50_5464, 140));
+        assert_eq!(dim_mid.window_glass, rgba(0x2e_303a, 168));
+        assert_eq!(dim_mid.window_page, rgba(0x28_2a32, 69));
+    }
+
+    #[test]
+    fn backdrop_brightness_and_card_reading_shades_match_spec() {
+        // Bright at L = 0.90 (k = 0):
+        // win_luma = lum([246,247,250]) = 0.9681, over(0.50, 0.90) = 0.9340
+        // page_luma = lum([250,251,253]) = 0.9840, B = over(0.15, 0.9340) = 0.9415
+        let bright = Tokens::derive(0.90, None, None, true);
+        assert!((bright.backdrop_luma - 0.9415).abs() < 0.002);
+        // cardL = min(0.97, B + 0.10) = 0.97 -> x = 247 -> [244, 247, 254], alpha 0.86 (219)
+        assert_eq!(bright.window_panel, rgba(0xf4_f7fe, 219));
+        // readL = min(0.98, B + 0.14) = 0.98 -> x = 250 -> [247, 250, 255], alpha 0.92 (235)
+        assert_eq!(bright.window_read, rgba(0xf7_faff, 235));
+
+        // Dim at L = 0.12 (k = 0):
+        // win_luma = lum([26,27,34]) = 0.1072, over(0.52, 0.12) = 0.1133
+        // page_luma = lum([22,23,29]) = 0.0913, B = over(0.15, 0.1133) = 0.1100
+        let dim = Tokens::derive(0.12, None, None, true);
+        assert!((dim.backdrop_luma - 0.1100).abs() < 0.002);
+        // cardL = clamp(B + 0.06, 0.14, 0.36) = 0.1700 -> x = 43 -> [40, 43, 50], alpha 0.86 (219)
+        assert_eq!(dim.window_panel, rgba(0x28_2b32, 219));
+        // readL = clamp(B - 0.02, 0.08, 0.20) = 0.0900 -> x = 23 -> [20, 23, 30], alpha 0.92 (235)
+        assert_eq!(dim.window_read, rgba(0x14_171e, 235));
+    }
+
+    #[test]
+    fn solid_fallback_and_custom_accent_presets_match_spec() {
+        let solid_bright = Tokens::derive(0.84, None, None, false);
+        assert_eq!(solid_bright.glass, solid_bright.glass_strong);
+        assert_eq!(solid_bright.glass_hi, solid_bright.glass_strong);
+        assert_eq!(solid_bright.window_glass, solid_bright.window);
+        assert_eq!(solid_bright.window_read, solid_bright.window);
+        assert_eq!(solid_bright.window_page, solid_bright.window);
+        assert_eq!(solid_bright.window_panel, solid_bright.window_2);
+        assert_eq!(solid_bright.window_onyx, solid_bright.window);
+
+        let solid_dim = Tokens::derive(0.12, None, Some(0x7b_5cff), false);
+        assert_eq!(solid_dim.glass, solid_dim.glass_strong);
+        assert_eq!(solid_dim.window_panel, solid_dim.window_2);
+        assert_eq!(solid_dim.accent, 0xff7b_5cff);
+        assert_eq!(solid_dim.on_accent, 0xffff_ffff);
+
+        let black_accent = Tokens::derive(0.12, None, Some(0x00_0000), true);
+        assert_eq!(black_accent.accent, 0xff00_0000);
+        assert_eq!(black_accent.on_accent, 0xffff_ffff);
+
+        let expected = [
+            ("System blue", None),
+            ("Violet", Some(0x7b_5cff)),
+            ("Rose", Some(0xd9_407a)),
+            ("Amber", Some(0xe0_702a)),
+            ("Jade", Some(0x16_a072)),
+            ("Graphite", Some(0x5b_6474)),
+        ];
+        for (preset, (name, rgb)) in ACCENT_PRESETS.iter().zip(expected) {
+            assert_eq!(preset.name, name);
+            assert_eq!(preset.rgb, rgb);
+        }
+    }
+
+    #[test]
+    fn wire_encoding_round_trips_and_rejects_invalid_values() {
+        for tokens in [
+            Tokens::derive(0.84, None, None, true),
+            Tokens::derive(0.12, None, Some(0xd9_407a), false),
+            Tokens::derive(0.48, Some(Side::Bright), Some(0x00_0000), true),
+        ] {
+            let wire = ThemeWire::from_tokens(&tokens);
+            let decoded = wire.to_tokens().expect("valid wire encoding");
+            assert!(tokens.visual_eq(&decoded));
+            assert_eq!(decoded.side, tokens.side);
+            assert_eq!(decoded.custom_accent, tokens.custom_accent);
+            assert_eq!(decoded.glass_enabled, tokens.glass_enabled);
+        }
+
+        assert!(
+            ThemeWire {
+                side: 2,
+                k: 0,
+                luma: 0,
+                accent: 0,
+                flags: 0,
+            }
+            .to_tokens()
+            .is_none()
+        );
+        assert!(
+            ThemeWire {
+                side: 0,
+                k: THEME_SCALE + 1,
+                luma: 0,
+                accent: 0,
+                flags: 0,
+            }
+            .to_tokens()
+            .is_none()
+        );
+        assert!(
+            ThemeWire {
+                side: 0,
+                k: 0,
+                luma: THEME_SCALE + 1,
+                accent: 0,
+                flags: 0,
+            }
+            .to_tokens()
+            .is_none()
+        );
+    }
+}

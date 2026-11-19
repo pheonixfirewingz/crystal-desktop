@@ -34,22 +34,11 @@ name = "crystal-acceptance"
 version = "0.1.0"
 
 [[package]]
-name = "crystal-client"
-version = "0.1.0"
-dependencies = [
- "crystal-renderer",
- "crystal-sys",
- "crystal-wayland",
-]
-
-[[package]]
 name = "crystal-comp"
 version = "0.1.0"
 dependencies = [
  "crystal-config",
- "crystal-core",
- "crystal-inner",
- "crystal-nested",
+ "crystal-protocol-gen",
  "crystal-renderer",
  "crystal-sys",
  "crystal-wayland",
@@ -64,54 +53,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "crystal-core"
-version = "0.1.0"
-dependencies = [
- "crystal-renderer",
-]
-
-[[package]]
-name = "crystal-dbus"
-version = "0.1.0"
-dependencies = [
- "crystal-sys",
-]
-
-[[package]]
-name = "crystal-inner"
-version = "0.1.0"
-dependencies = [
- "crystal-core",
- "crystal-renderer",
- "crystal-sys",
- "crystal-wayland",
-]
-
-[[package]]
 name = "crystal-lattice"
 version = "0.1.0"
 dependencies = [
- "crystal-client",
  "crystal-config",
-]
-
-[[package]]
-name = "crystal-nested"
-version = "0.1.0"
-dependencies = [
- "crystal-core",
- "crystal-renderer",
  "crystal-sys",
- "crystal-wayland",
+ "crystal-ui",
 ]
 
 [[package]]
 name = "crystal-onyx"
 version = "0.1.0"
 dependencies = [
- "crystal-client",
  "crystal-config",
  "crystal-sys",
+ "crystal-ui",
 ]
 
 [[package]]
@@ -122,9 +78,9 @@ version = "0.1.0"
 name = "crystal-refract"
 version = "0.1.0"
 dependencies = [
- "crystal-client",
  "crystal-config",
  "crystal-sys",
+ "crystal-ui",
 ]
 
 [[package]]
@@ -139,17 +95,27 @@ dependencies = [
 name = "crystal-shell"
 version = "0.1.0"
 dependencies = [
- "crystal-client",
  "crystal-config",
- "crystal-dbus",
+ "crystal-protocol-gen",
  "crystal-renderer",
  "crystal-sys",
+ "crystal-ui",
  "crystal-wayland",
 ]
 
 [[package]]
 name = "crystal-sys"
 version = "0.1.0"
+
+[[package]]
+name = "crystal-ui"
+version = "0.1.0"
+dependencies = [
+ "crystal-protocol-gen",
+ "crystal-renderer",
+ "crystal-sys",
+ "crystal-wayland",
+]
 
 [[package]]
 name = "crystal-wayland"

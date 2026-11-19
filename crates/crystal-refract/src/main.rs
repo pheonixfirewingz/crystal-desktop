@@ -1,5 +1,7 @@
 //! Refract settings application and atomic command-line configuration editor.
-use crystal_config::{ConfigStore, Theme, config_path};
+use crystal_config::{ConfigStore, MAX_BLUR, WALLPAPER_PRESETS, WallpaperPreset, config_path};
+use crystal_sys::fd::AsFd;
+use crystal_ui::client::{GlassKind, GlassRegion, Rect, Theme};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -16,27 +18,26 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--theme" => {
-                config.theme = args
-                    .next()
-                    .ok_or("--theme requires a value")?
-                    .parse::<Theme>()?;
-                changed = true;
-            }
             "--accent" => {
-                config.accent = args.next().ok_or("--accent requires #RRGGBB")?;
+                config.accent = args.next().ok_or("--accent requires system or #RRGGBB")?;
                 changed = true;
             }
             "--blur" => {
-                config.blur = args.next().ok_or("--blur requires 0..20")?.parse()?;
+                config.blur = args
+                    .next()
+                    .ok_or("--blur requires 0..=64")?
+                    .parse::<u8>()?
+                    .min(MAX_BLUR);
                 changed = true;
             }
             "--wallpaper" => {
-                config.wallpaper = Some(args.next().ok_or("--wallpaper requires a PNG path")?);
+                config.wallpaper = args
+                    .next()
+                    .ok_or("--wallpaper requires a preset name or PNG path")?;
                 changed = true;
             }
             "--clear-wallpaper" => {
-                config.wallpaper = None;
+                config.wallpaper = WallpaperPreset::Aurora.as_str().into();
                 changed = true;
             }
             "--animations" => {
@@ -55,7 +56,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--theme dark|light|system] [--accent #RRGGBB] [--wallpaper FILE.png|--clear-wallpaper] [--blur 0..20] [--animations on|off] [--keyboard-layout us|gb]"
+                    "crystal-refract [--show] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb]"
                 );
                 return Ok(());
             }
@@ -70,15 +71,14 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
-    use crystal_client::Event;
+    use crystal_ui::client::Event;
     let (mut store, _) = ConfigStore::open_resilient(config_path()?)?;
     let mut config_watcher = crystal_config::ConfigWatcher::new(store.path())?;
-    let mut window = crystal_client::Window::connect_with_app_id(
+    let mut window = crystal_ui::client::Window::connect_with_app_id(
         "Refract Settings",
         "crystal.refract",
         (500, 332),
     )?;
-    window.set_nonblocking(true)?;
     let mut page = 0usize;
     let mut pointer = (0.0, 0.0);
     let mut network = NetworkStatus::read();
@@ -107,7 +107,7 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         let Some(event) = window.poll_event()? else {
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            window.wait(&[config_watcher.as_fd()], None)?;
             continue;
         };
         match event {
@@ -123,6 +123,21 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
                     status: &status,
                 },
             )?,
+            Event::Theme(_) => {
+                let (width, height) = window.size();
+                draw_settings(
+                    &mut window,
+                    &store,
+                    page,
+                    width,
+                    height,
+                    &ViewData {
+                        network: &network,
+                        system: &system,
+                        status: &status,
+                    },
+                )?;
+            }
             Event::Close
             | Event::Key {
                 key: 1,
@@ -368,6 +383,25 @@ fn truncate_text(value: &str, limit: usize) -> String {
     }
 }
 
+fn wallpaper_chip_rect(index: usize) -> Rect {
+    let row = index / 3;
+    let col = index % 3;
+    Rect {
+        x: 238 + col as i32 * 88,
+        y: 112 + row as i32 * 28,
+        width: 82,
+        height: 22,
+    }
+}
+
+fn hit_rect(rect: Rect, pointer: (f64, f64)) -> bool {
+    let (x, y) = pointer;
+    x >= f64::from(rect.x)
+        && x < f64::from(rect.x + rect.width as i32)
+        && y >= f64::from(rect.y)
+        && y < f64::from(rect.y + rect.height as i32)
+}
+
 fn apply_click(page: usize, pointer: (f64, f64), config: &mut crystal_config::Config) -> bool {
     let (x, y) = pointer;
     match page {
@@ -380,22 +414,21 @@ fn apply_click(page: usize, pointer: (f64, f64), config: &mut crystal_config::Co
             .into();
             true
         }
-        2 if (120.0..=164.0).contains(&y) => {
-            config.theme = if x < 370.0 {
-                Theme::Dark
-            } else if x < 510.0 {
-                Theme::Light
-            } else {
-                Theme::System
-            };
-            true
+        2 if (112.0..=162.0).contains(&y) => {
+            for (index, preset) in WALLPAPER_PRESETS.iter().enumerate() {
+                if hit_rect(wallpaper_chip_rect(index), pointer) {
+                    config.wallpaper = preset.as_str().into();
+                    return true;
+                }
+            }
+            false
         }
         2 if (220.0..=264.0).contains(&y) && x < 410.0 => {
-            config.blur = config.blur.saturating_sub(1);
+            config.blur = config.blur.saturating_sub(4);
             true
         }
         2 if (220.0..=264.0).contains(&y) && x >= 410.0 => {
-            config.blur = config.blur.saturating_add(1).min(20);
+            config.blur = config.blur.saturating_add(4).min(MAX_BLUR);
             true
         }
         2 if (300.0..=344.0).contains(&y) => {
@@ -403,7 +436,9 @@ fn apply_click(page: usize, pointer: (f64, f64), config: &mut crystal_config::Co
             true
         }
         2 if (398.0..=440.0).contains(&y) => {
-            const ACCENTS: [&str; 5] = ["#36cff5", "#9b8cff", "#ff6ea9", "#72d68c", "#ffb45e"];
+            const ACCENTS: [&str; 6] = [
+                "system", "#7b5cff", "#d9407a", "#e0702a", "#16a072", "#5b6474",
+            ];
             let index = ACCENTS
                 .iter()
                 .position(|accent| *accent == config.accent)
@@ -411,8 +446,10 @@ fn apply_click(page: usize, pointer: (f64, f64), config: &mut crystal_config::Co
             config.accent = ACCENTS[index].into();
             true
         }
-        2 if (458.0..=510.0).contains(&y) && config.wallpaper.is_some() => {
-            config.wallpaper = None;
+        2 if (458.0..=510.0).contains(&y)
+            && WallpaperPreset::parse(&config.wallpaper).is_none() =>
+        {
+            config.wallpaper = WallpaperPreset::Aurora.as_str().into();
             true
         }
         _ => false,
@@ -426,30 +463,34 @@ struct ViewData<'a> {
 }
 
 fn draw_settings(
-    window: &mut crystal_client::Window,
+    window: &mut crystal_ui::client::Window,
     store: &ConfigStore,
     page: usize,
     width: u32,
     height: u32,
     view: &ViewData<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use crystal_client::Canvas;
+    use crystal_ui::client::Canvas;
     let config = store.current();
-    let light = config.theme == Theme::Light;
-    let background = if light { 0xffeef2f8 } else { 0xff101421 };
-    let sidebar = if light { 0xffdfe6f1 } else { 0xff171c2c };
-    let card = if light { 0xffffffff } else { 0xff20263a };
-    let text = if light { 0xff172033 } else { 0xffe6ebf5 };
-    let muted = if light { 0xff59677d } else { 0xff8f9bb3 };
-    let accent = parse_accent(&config.accent).unwrap_or(0xff00d4ff);
-    let mut canvas = Canvas::new(width, height, background);
-    canvas.fill_rect(0, 0, 210.min(width), height, sidebar);
+    let tokens = window.tokens();
+    let sidebar_w = 210.min(width);
+    let page_fill = tokens.window_page;
+    let card = tokens.window_panel;
+    let text = tokens.text;
+    let muted = tokens.text_2;
+    let accent = tokens.accent;
+    let on_accent = tokens.on_accent;
+    let mut canvas = Canvas::new(width, height, tokens.window_glass);
+    if width > sidebar_w {
+        canvas.blend_rect(sidebar_w as i32, 0, width - sidebar_w, height, page_fill);
+    }
+    canvas.blend_rect(sidebar_w as i32, 0, 1, height, tokens.edge);
     canvas.text(24, 20, "REFRACT", accent, 2);
     let pages = ["DISPLAY", "NETWORK", "PERSONALIZATION", "PRIVACY", "ABOUT"];
     for (index, title) in pages.iter().enumerate() {
         let y = 56 + index as i32 * 46;
         if index == page {
-            canvas.fill_rect(12, y - 8, 186, 36, card);
+            canvas.blend_rect(12, y - 8, 186, 36, card);
             canvas.fill_rect(12, y - 8, 4, 36, accent);
         }
         canvas.text(28, y, title, if index == page { text } else { muted }, 1);
@@ -481,7 +522,7 @@ fn draw_settings(
                 if view.network.connected() {
                     accent
                 } else {
-                    0xffff8a65
+                    tokens.warn
                 },
                 1,
             );
@@ -496,49 +537,31 @@ fn draw_settings(
                 false,
                 card,
                 accent,
+                on_accent,
                 text,
             );
             canvas.text(content_x, 276, "CONTROL BOUNDARY", muted, 1);
             canvas.text(content_x, 302, "STATUS IS READ-ONLY IN V1", text, 1);
         }
         2 => {
-            canvas.text(content_x, 88, "THEME", muted, 1);
-            option(
-                &mut canvas,
-                238,
-                120,
-                122,
-                44,
-                "DARK",
-                config.theme == Theme::Dark,
-                card,
-                accent,
-                text,
-            );
-            option(
-                &mut canvas,
-                374,
-                120,
-                122,
-                44,
-                "LIGHT",
-                config.theme == Theme::Light,
-                card,
-                accent,
-                text,
-            );
-            option(
-                &mut canvas,
-                510,
-                120,
-                150,
-                44,
-                "SYSTEM",
-                config.theme == Theme::System,
-                card,
-                accent,
-                text,
-            );
+            canvas.text(content_x, 88, "WALLPAPER", muted, 1);
+            for (index, preset) in WALLPAPER_PRESETS.iter().enumerate() {
+                let rect = wallpaper_chip_rect(index);
+                let label = preset.as_str().to_ascii_uppercase();
+                option(
+                    &mut canvas,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    &label,
+                    config.wallpaper == preset.as_str(),
+                    card,
+                    accent,
+                    on_accent,
+                    text,
+                );
+            }
             canvas.text(content_x, 194, "BLUR LEVEL", muted, 1);
             option(
                 &mut canvas,
@@ -550,6 +573,7 @@ fn draw_settings(
                 false,
                 card,
                 accent,
+                on_accent,
                 text,
             );
             option(
@@ -562,6 +586,7 @@ fn draw_settings(
                 false,
                 card,
                 accent,
+                on_accent,
                 text,
             );
             canvas.text(600, 234, &config.blur.to_string(), accent, 2);
@@ -576,21 +601,22 @@ fn draw_settings(
                 config.animations,
                 card,
                 accent,
+                on_accent,
                 text,
             );
             canvas.text(content_x, 372, "ACCENT", muted, 1);
-            canvas.fill_rect(content_x, 398, 340, 38, card);
+            canvas.blend_rect(content_x, 398, 340, 38, card);
             canvas.fill_rect(content_x + 8, 406, 22, 22, accent);
-            canvas.text(content_x + 44, 412, &config.accent, text, 1);
-            canvas.text(content_x, 458, "WALLPAPER", muted, 1);
             canvas.text(
-                content_x,
-                480,
-                config.wallpaper.as_deref().unwrap_or("GENERATED GRADIENT"),
+                content_x + 44,
+                412,
+                &config.accent.to_ascii_uppercase(),
                 text,
                 1,
             );
-            if config.wallpaper.is_some() {
+            canvas.text(content_x, 458, "ACTIVE WALLPAPER", muted, 1);
+            canvas.text(content_x, 480, &config.wallpaper, text, 1);
+            if WallpaperPreset::parse(&config.wallpaper).is_none() {
                 canvas.text(
                     width.saturating_sub(116) as i32,
                     480,
@@ -634,17 +660,43 @@ fn draw_settings(
             1,
         );
     }
-    window.draw(width, height, canvas.pixels())?;
+    let mut regions = Vec::new();
+    if sidebar_w > 0 && height > 0 {
+        regions.push(GlassRegion {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: sidebar_w,
+                height,
+            },
+            radius: Theme::WINDOW_RADIUS,
+            kind: GlassKind::Sidebar,
+        });
+    }
+    if width > sidebar_w && height > 0 {
+        regions.push(GlassRegion {
+            rect: Rect {
+                x: sidebar_w as i32,
+                y: 0,
+                width: width - sidebar_w,
+                height,
+            },
+            radius: Theme::WINDOW_RADIUS,
+            kind: GlassKind::Page,
+        });
+    }
+    window.set_glass_regions(&regions)?;
+    window.draw_argb(width, height, canvas.pixels())?;
     Ok(())
 }
 
-fn card_box(canvas: &mut crystal_client::Canvas, x: i32, y: i32, width: u32, color: u32) {
-    canvas.fill_rect(x, y, width.saturating_sub(x as u32 + 28), 168, color);
+fn card_box(canvas: &mut crystal_ui::client::Canvas, x: i32, y: i32, width: u32, color: u32) {
+    canvas.blend_rect(x, y, width.saturating_sub(x as u32 + 28), 168, color);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn option(
-    canvas: &mut crystal_client::Canvas,
+    canvas: &mut crystal_ui::client::Canvas,
     x: i32,
     y: i32,
     width: u32,
@@ -653,21 +705,17 @@ fn option(
     selected: bool,
     card: u32,
     accent: u32,
+    on_accent: u32,
     text: u32,
 ) {
-    canvas.fill_rect(x, y, width, height, if selected { accent } else { card });
+    canvas.blend_rect(x, y, width, height, if selected { accent } else { card });
     canvas.text(
-        x + 14,
-        y + 16,
+        x + 8,
+        y + (height as i32 - 11).max(0) / 2,
         label,
-        if selected { 0xff07131b } else { text },
+        if selected { on_accent } else { text },
         1,
     );
-}
-
-fn parse_accent(value: &str) -> Option<u32> {
-    let rgb = u32::from_str_radix(value.strip_prefix('#')?, 16).ok()?;
-    Some(0xff00_0000 | rgb)
 }
 
 #[cfg(test)]
@@ -679,18 +727,26 @@ mod tests {
         let mut config = crystal_config::Config::default();
         assert!(apply_click(0, (300.0, 300.0), &mut config));
         assert_eq!(config.keyboard_layout, "us");
-        assert!(apply_click(2, (400.0, 130.0), &mut config));
-        assert_eq!(config.theme, Theme::Light);
+        // Second chip in top row is Midnight.
+        let midnight = wallpaper_chip_rect(1);
+        assert!(apply_click(
+            2,
+            (f64::from(midnight.x + 10), f64::from(midnight.y + 8)),
+            &mut config
+        ));
+        assert_eq!(config.wallpaper, "midnight");
         let original_blur = config.blur;
         assert!(apply_click(2, (500.0, 230.0), &mut config));
-        assert_eq!(config.blur, original_blur + 1);
+        assert_eq!(config.blur, original_blur + 4);
         assert!(apply_click(2, (300.0, 320.0), &mut config));
         assert!(!config.animations);
         assert!(apply_click(2, (300.0, 410.0), &mut config));
-        assert_eq!(config.accent, "#9b8cff");
-        config.wallpaper = Some("wallpaper.png".into());
+        assert_eq!(config.accent, "#7b5cff");
+        assert!(apply_click(2, (300.0, 410.0), &mut config));
+        assert_eq!(config.accent, "#d9407a");
+        config.wallpaper = "/tmp/custom-wallpaper.png".into();
         assert!(apply_click(2, (300.0, 480.0), &mut config));
-        assert_eq!(config.wallpaper, None);
+        assert_eq!(config.wallpaper, "aurora");
         config.validate().unwrap();
     }
 
@@ -712,9 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn accent_and_system_labels_are_bounded_and_deterministic() {
-        assert_eq!(parse_accent("#36cff5"), Some(0xff36_cff5));
-        assert_eq!(parse_accent("invalid"), None);
+    fn system_labels_are_bounded_and_deterministic() {
         assert_eq!(truncate_text("abcdefgh", 6), "abc...");
         assert_eq!(truncate_text("éclair", 4), "é...");
     }

@@ -7,11 +7,13 @@ license.workspace = true
 
 [dependencies]
 crystal-sys = { path = "../crystal-sys" }
-crystal-dbus = { path = "../crystal-dbus" }
 crystal-config = { path = "../crystal-config" }
 crystal-renderer = { path = "../crystal-renderer" }
 crystal-wayland = { path = "../crystal-wayland" }
-crystal-client = { path = "../crystal-client" }
+crystal-ui = { path = "../crystal-ui" }
+
+[dev-dependencies]
+crystal-protocol-gen = { path = "../crystal-protocol-gen" }
 
 [lints]
 workspace = true

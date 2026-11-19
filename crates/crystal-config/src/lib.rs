@@ -7,33 +7,51 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SCHEMA_VERSION: u64 = 1;
+pub const DEFAULT_BLUR: u8 = 28;
+pub const MAX_BLUR: u8 = 64;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Built-in wallpaper presets from `plan/ui_design_spec.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Theme {
-    Dark,
-    Light,
-    System,
+pub enum WallpaperPreset {
+    Aurora,
+    Midnight,
+    Dusk,
+    Ember,
+    Snow,
+    Nebula,
 }
 
-impl Theme {
-    pub fn as_str(self) -> &'static str {
+pub const WALLPAPER_PRESETS: [WallpaperPreset; 6] = [
+    WallpaperPreset::Aurora,
+    WallpaperPreset::Midnight,
+    WallpaperPreset::Dusk,
+    WallpaperPreset::Ember,
+    WallpaperPreset::Snow,
+    WallpaperPreset::Nebula,
+];
+
+impl WallpaperPreset {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::System => "system",
+            Self::Aurora => "aurora",
+            Self::Midnight => "midnight",
+            Self::Dusk => "dusk",
+            Self::Ember => "ember",
+            Self::Snow => "snow",
+            Self::Nebula => "nebula",
         }
     }
-}
 
-impl std::str::FromStr for Theme {
-    type Err = ConfigError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "dark" => Ok(Self::Dark),
-            "light" => Ok(Self::Light),
-            "system" => Ok(Self::System),
-            _ => Err(ConfigError::Invalid("theme must be dark, light, or system")),
+            "aurora" => Some(Self::Aurora),
+            "midnight" => Some(Self::Midnight),
+            "dusk" => Some(Self::Dusk),
+            "ember" => Some(Self::Ember),
+            "snow" => Some(Self::Snow),
+            "nebula" => Some(Self::Nebula),
+            _ => None,
         }
     }
 }
@@ -41,9 +59,8 @@ impl std::str::FromStr for Theme {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub schema_version: u64,
-    pub theme: Theme,
     pub accent: String,
-    pub wallpaper: Option<String>,
+    pub wallpaper: String,
     pub blur: u8,
     pub animations: bool,
     pub keyboard_layout: String,
@@ -53,10 +70,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            theme: Theme::Dark,
-            accent: "#36cff5".into(),
-            wallpaper: None,
-            blur: 8,
+            accent: "system".into(),
+            wallpaper: WallpaperPreset::Aurora.as_str().into(),
+            blur: DEFAULT_BLUR,
             animations: true,
             keyboard_layout: "gb".into(),
         }
@@ -75,6 +91,7 @@ impl Config {
         }
         config
     }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, ConfigError> {
         let value: Value = serde_json::from_slice(bytes)?;
         let object = value
@@ -87,25 +104,34 @@ impl Config {
         if schema_version != SCHEMA_VERSION {
             return Err(ConfigError::Invalid("unsupported schema_version"));
         }
-        let theme = object
-            .get("theme")
-            .and_then(Value::as_str)
-            .unwrap_or("dark")
-            .parse()?;
+        // Legacy `theme` is accepted and ignored; look adapts to the wallpaper.
+        let _ = object.get("theme");
         let accent = object
             .get("accent")
             .and_then(Value::as_str)
-            .unwrap_or("#36cff5")
+            .unwrap_or("system")
             .to_owned();
         validate_accent(&accent)?;
         let wallpaper = match object.get("wallpaper") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(path)) if !path.is_empty() => Some(path.clone()),
-            _ => return Err(ConfigError::Invalid("wallpaper must be a path or null")),
+            None | Some(Value::Null) => WallpaperPreset::Aurora.as_str().to_owned(),
+            Some(Value::String(value)) => {
+                validate_wallpaper(value)?;
+                value.clone()
+            }
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "wallpaper must be a preset name, a .png path, or null",
+                ));
+            }
         };
-        let blur = object.get("blur").and_then(Value::as_u64).unwrap_or(8);
-        if blur > 20 {
-            return Err(ConfigError::Invalid("blur must be between 0 and 20"));
+        let blur = match object.get("blur") {
+            None => u64::from(DEFAULT_BLUR),
+            Some(value) => value.as_u64().ok_or(ConfigError::Invalid(
+                "blur must be an integer between 0 and 64",
+            ))?,
+        };
+        if blur > u64::from(MAX_BLUR) {
+            return Err(ConfigError::Invalid("blur must be between 0 and 64"));
         }
         let animations = object
             .get("animations")
@@ -121,7 +147,6 @@ impl Config {
         }
         Ok(Self {
             schema_version,
-            theme,
             accent,
             wallpaper,
             blur: blur as u8,
@@ -133,7 +158,6 @@ impl Config {
     pub fn to_pretty_json(&self) -> Result<Vec<u8>, ConfigError> {
         let value = json!({
             "schema_version": self.schema_version,
-            "theme": self.theme.as_str(),
             "accent": self.accent,
             "wallpaper": self.wallpaper,
             "blur": self.blur,
@@ -151,13 +175,51 @@ impl Config {
 }
 
 fn validate_accent(accent: &str) -> Result<(), ConfigError> {
+    if accent == "system" {
+        return Ok(());
+    }
     if accent.len() == 7
         && accent.starts_with('#')
         && accent[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         Ok(())
     } else {
-        Err(ConfigError::Invalid("accent must be #RRGGBB"))
+        Err(ConfigError::Invalid("accent must be system or #RRGGBB"))
+    }
+}
+
+fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
+    if WallpaperPreset::parse(wallpaper).is_some() {
+        return Ok(());
+    }
+    if !wallpaper.is_empty()
+        && !wallpaper.contains('\0')
+        && wallpaper.to_ascii_lowercase().ends_with(".png")
+    {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid(
+            "wallpaper must be aurora, midnight, dusk, ember, snow, nebula, or a .png path",
+        ))
+    }
+}
+
+impl Config {
+    /// The accent as `0xRRGGBB`, or `None` for the adaptive system accent.
+    pub fn accent_rgb(&self) -> Option<u32> {
+        self.accent
+            .strip_prefix('#')
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+    }
+
+    /// Glass blur radius in pixels (0–64).
+    pub fn blur_radius(&self) -> u32 {
+        u32::from(self.blur)
+    }
+
+    /// Returns the matching built-in wallpaper preset, or `None` for a custom PNG path.
+    pub fn wallpaper_preset(&self) -> Option<WallpaperPreset> {
+        WallpaperPreset::parse(&self.wallpaper)
     }
 }
 
@@ -314,6 +376,14 @@ impl ConfigWatcher {
     }
 }
 
+/// Readable when the configuration directory changes, so event loops can
+/// sleep on it instead of polling `changed`.
+impl crystal_sys::fd::AsFd for ConfigWatcher {
+    fn as_fd(&self) -> crystal_sys::fd::BorrowedFd<'_> {
+        self.watcher.as_fd()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +399,9 @@ mod tests {
         let mut store = ConfigStore::open(path.clone()).unwrap();
         let initial = store.current().clone();
         assert_eq!(initial.schema_version, SCHEMA_VERSION);
+        assert_eq!(initial.wallpaper, "aurora");
+        assert_eq!(initial.blur, 28);
+        assert_eq!(initial.blur_radius(), 28);
         std::fs::write(&path, b"{ broken").unwrap();
         assert!(store.reload().is_err());
         assert_eq!(store.current(), &initial);
@@ -341,11 +414,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let mut store = ConfigStore::open(path.clone()).unwrap();
         let mut changed = store.current().clone();
-        changed.theme = Theme::Light;
+        changed.wallpaper = "midnight".into();
         changed.blur = 0;
         store.save(changed.clone()).unwrap();
         assert_eq!(ConfigStore::open(path.clone()).unwrap().current(), &changed);
+        let serialized = String::from_utf8(changed.to_pretty_json().unwrap()).unwrap();
+        assert!(!serialized.contains("\"theme\""));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_config_with_theme_and_null_wallpaper_parses_cleanly() {
+        let legacy = br##"{
+            "schema_version": 1,
+            "theme": "light",
+            "accent": "#7b5cff",
+            "wallpaper": null,
+            "blur": 10,
+            "animations": false,
+            "keyboard_layout": "us"
+        }"##;
+        let parsed = Config::parse(legacy).unwrap();
+        assert_eq!(parsed.wallpaper, "aurora");
+        assert_eq!(parsed.blur, 10);
+        assert_eq!(parsed.blur_radius(), 10);
+        assert_eq!(parsed.accent_rgb(), Some(0x7b_5cff));
+        assert!(!parsed.animations);
+        assert_eq!(parsed.keyboard_layout, "us");
+
+        let minimal = br#"{"schema_version": 1}"#;
+        let defaults = Config::parse(minimal).unwrap();
+        assert_eq!(defaults.wallpaper, "aurora");
+        assert_eq!(defaults.blur, 28);
+    }
+
+    #[test]
+    fn wallpaper_and_blur_validation_cover_presets_and_png_paths() {
+        for preset in ["aurora", "midnight", "dusk", "ember", "snow", "nebula"] {
+            let mut config = Config {
+                wallpaper: preset.into(),
+                ..Config::default()
+            };
+            config.validate().unwrap();
+            assert!(config.wallpaper_preset().is_some());
+            config.wallpaper = "~/Pictures/custom.PNG".into();
+            config.validate().unwrap();
+            assert!(config.wallpaper_preset().is_none());
+        }
+
+        for invalid_wall in ["\"\"", "\"unknown\"", "\"/tmp/wall.jpg\"", "123"] {
+            let json = format!(r#"{{"schema_version":1,"wallpaper":{invalid_wall}}}"#);
+            assert!(Config::parse(json.as_bytes()).is_err(), "{invalid_wall}");
+        }
+        assert!(Config::parse(br#"{"schema_version":1,"blur":65}"#).is_err());
+        assert!(Config::parse(br#"{"schema_version":1,"blur":"28"}"#).is_err());
     }
 
     #[test]

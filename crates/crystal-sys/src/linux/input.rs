@@ -1,0 +1,153 @@
+//! Kernel evdev devices (`/dev/input/event*`).
+
+use super::ffi::{self, IOC_READ, IOC_WRITE, ioc};
+use crate::input::{AbsRange, RawInputEvent};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+/// `struct input_event` on x86_64: a 16-byte timeval, type, code, value.
+const EVENT_SIZE: usize = 24;
+
+const fn eviocgbit(kind: u16, length: usize) -> usize {
+    ioc(IOC_READ, b'E', 0x20 + kind as u8, length)
+}
+const fn eviocgabs(axis: u16) -> usize {
+    ioc(
+        IOC_READ,
+        b'E',
+        0x40 + axis as u8,
+        std::mem::size_of::<AbsInfo>(),
+    )
+}
+const EVIOCGNAME: usize = ioc(IOC_READ, b'E', 0x06, 256);
+const EVIOCGPROP: usize = ioc(IOC_READ, b'E', 0x09, 8);
+const EVIOCGRAB: usize = ioc(IOC_WRITE, b'E', 0x90, std::mem::size_of::<i32>());
+
+#[repr(C)]
+#[derive(Default)]
+struct AbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+/// A nonblocking evdev device.
+pub struct InputDevice {
+    file: File,
+}
+
+impl InputDevice {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK)
+            .open(path)?;
+        Ok(Self { file })
+    }
+
+    fn bits(&self, request: usize, bytes: &mut [u8]) -> bool {
+        // SAFETY: `bytes` is writable for the length encoded in `request`.
+        unsafe { ffi::ioctl(self.file.as_raw_fd(), request, bytes.as_mut_ptr()) >= 0 }
+    }
+
+    pub fn name(&self) -> String {
+        let mut name = [0u8; 256];
+        if !self.bits(EVIOCGNAME, &mut name) {
+            return String::new();
+        }
+        let end = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    }
+
+    /// Reports whether the device emits `code` events of type `kind`
+    /// (`kind == EV_SYN` checks event-type support for `code`).
+    pub fn supports(&self, kind: u16, code: u16) -> bool {
+        let mut bits = [0u8; 96];
+        let length = if kind == 0 { 4 } else { bits.len() };
+        if kind > 0x1f || usize::from(code / 8) >= length {
+            return false;
+        }
+        self.bits(eviocgbit(kind, length), &mut bits[..length])
+            && bits[usize::from(code / 8)] & (1 << (code % 8)) != 0
+    }
+
+    pub fn has_property(&self, property: u16) -> bool {
+        let mut bits = [0u8; 8];
+        usize::from(property / 8) < bits.len()
+            && self.bits(EVIOCGPROP, &mut bits)
+            && bits[usize::from(property / 8)] & (1 << (property % 8)) != 0
+    }
+
+    pub fn abs_range(&self, axis: u16) -> Option<AbsRange> {
+        let mut info = AbsInfo::default();
+        if axis > 0x3f || ffi::ioctl_ptr(self.file.as_raw_fd(), eviocgabs(axis), &mut info).is_err()
+        {
+            return None;
+        }
+        Some(AbsRange {
+            minimum: info.minimum,
+            maximum: info.maximum,
+            resolution: info.resolution,
+        })
+    }
+
+    /// Takes (or releases) exclusive delivery so the text console and other
+    /// readers stop seeing this device's events.
+    pub fn grab(&self, exclusive: bool) -> io::Result<()> {
+        ffi::ioctl_int(self.file.as_raw_fd(), EVIOCGRAB, usize::from(exclusive))
+    }
+
+    /// Appends every queued event to `out` without blocking. A removed
+    /// device reports an error so the caller can drop it.
+    pub fn read(&mut self, out: &mut Vec<RawInputEvent>) -> io::Result<()> {
+        let mut buffer = [0u8; EVENT_SIZE * 64];
+        loop {
+            let count = match self.file.read(&mut buffer) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "input device closed",
+                    ));
+                }
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            for record in buffer[..count].chunks_exact(EVENT_SIZE) {
+                out.push(RawInputEvent {
+                    kind: u16::from_ne_bytes([record[16], record[17]]),
+                    code: u16::from_ne_bytes([record[18], record[19]]),
+                    value: i32::from_ne_bytes(record[20..24].try_into().unwrap()),
+                });
+            }
+        }
+    }
+}
+
+impl AsFd for InputDevice {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_requests_match_linux_headers() {
+        assert_eq!(EVIOCGRAB, 0x4004_4590);
+        assert_eq!(eviocgabs(0), 0x8018_4540);
+        assert_eq!(eviocgbit(1, 96), 0x8060_4521);
+        assert_eq!(EVIOCGPROP, 0x8008_4509);
+    }
+}

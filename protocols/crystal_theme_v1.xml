@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="crystal_theme_v1">
+  <copyright>
+    Crystal Desktop adaptive theme broadcast protocol (GPL-3.0-or-later).
+  </copyright>
+  <interface name="crystal_theme_v1" version="1">
+    <description summary="adaptive theme token broadcast">
+      Publishes the compositor's derived adaptive theme parameters to Crystal
+      clients on bind and whenever the values change.
+      Wire encoding:
+        - side: 0 = bright (clear glass, dark text), 1 = dim (smoked glass, light text)
+        - k: middle-tint factor in micro-units (0..=1_000_000)
+        - luma: measured wallpaper mean luminance L in micro-units (0..=1_000_000)
+        - accent: configured 0x00RRGGBB when flags bit 1 is set, else 0
+        - flags: bit 0 = glass_enabled, bit 1 = custom_accent
+    </description>
+    <request name="destroy" type="destructor"/>
+    <event name="tokens">
+      <arg name="side" type="uint"/>
+      <arg name="k" type="uint"/>
+      <arg name="luma" type="uint"/>
+      <arg name="accent" type="uint"/>
+      <arg name="flags" type="uint"/>
+    </event>
+    <event name="surface_tokens">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="side" type="uint"/>
+      <arg name="k" type="uint"/>
+      <arg name="luma" type="uint"/>
+      <arg name="accent" type="uint"/>
+      <arg name="flags" type="uint"/>
+    </event>
+  </interface>
+</protocol>

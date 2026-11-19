@@ -1,0 +1,18 @@
+[package]
+name = "crystal-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Crystal application framework: Wayland client foundation and D-Bus support"
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-renderer = { path = "../crystal-renderer" }
+crystal-wayland = { path = "../crystal-wayland" }
+
+[dev-dependencies]
+crystal-protocol-gen = { path = "../crystal-protocol-gen" }
+
+[lints]
+workspace = true

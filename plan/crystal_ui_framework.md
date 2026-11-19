@@ -1,0 +1,214 @@
+# crystal-ui — Application Framework Design
+
+Crystal's apps (Onyx, Lattice, Refract, Beryl) and the shell need a shared
+UI framework. There is no GUI toolkit, layout engine, icon library, or
+widget crate to borrow: `crystal-ui` is written from scratch in this
+workspace, on top of its own `client` module (Wayland client) and
+`crystal-renderer` (software canvas). The third-party crate allowlist in
+`crates/crystal-acceptance` stays closed.
+
+The framework is built **as the apps need it**. Each app prompt in
+`build_prompts.md` adds the widgets that app requires to `crystal-ui`,
+never inside the app. By the last app, the framework is complete.
+
+Visual rules come from `ui_design_spec.md`. Behavior is defined by the
+running `web-demo/`, which is the reference for every widget. Energy and
+memory rules come from `CLAUDE.md` and override everything here.
+
+## Goals
+
+1. **Zero work when idle.** A UI that is not changing does not wake up.
+   Redraws come only from input, a data change, or a running animation.
+2. **Draw only damage.** Widgets mark themselves dirty. The framework
+   repaints only dirty rectangles and commits only that damage.
+3. **Bounded memory.** One retained widget tree per window, no per-frame
+   allocation, bounded glyph and icon caches.
+4. **One look everywhere.** The adaptive look (tokens derived from the
+   wallpaper) applies to every app automatically.
+5. **Desktop and phone from one tree.** Widgets adapt at the 640px compact
+   breakpoint (sidebar to drawer, sidebar list to pushed pages, right-click
+   menus to action sheets).
+
+## Crate layout
+
+```
+crates/crystal-ui/
+  src/lib.rs        App trait, run loop, window
+  src/client.rs     Wayland client foundation (was crystal-client)
+  src/dbus.rs       session-bus wire support (was crystal-dbus)
+  src/theme.rs      crystal_theme_v1 → adaptive tokens (the derivation
+                    itself lives in crystal-renderer, shared with the
+                    compositor's window frames)
+  src/geom.rs       Rect, Size, Insets, logical/physical scale
+  src/tree.rs       retained widget tree, ids, dirty flags
+  src/layout.rs     row/column/grid/stack, measure + arrange
+  src/event.rs      pointer, keyboard, focus, long-press, gestures
+  src/text.rs       text layout: shaping-lite, wrap, ellipsis, selection
+  src/icon.rs       Font Awesome SVG subset → cached alpha masks
+  src/anim.rs       short, deadline-driven animations
+  src/widgets/      one file per widget family
+```
+
+`crystal-renderer` gains only drawing primitives (anti-aliased paths,
+icon masks, text runs). Anything that knows about widgets lives in
+`crystal-ui`. No crate other than `crystal-sys` touches the OS.
+
+## Run loop
+
+```
+loop {
+    wait on: Wayland socket, app descriptors, theme updates, next deadline
+    dispatch events → widgets update state → mark dirty
+    if dirty and the previous frame callback has fired:
+        layout dirty subtrees → paint damage → commit damage
+}
+```
+
+- The loop blocks in `crystal_sys::poll::wait` on real descriptors only.
+  Apps register their own descriptors (a PTY, inotify, netlink) through
+  `App::sources()`.
+- The only timer is the earliest deadline among running animations,
+  banner/long-press timers the app owns, and app deadlines. With no
+  deadline, the loop sleeps with no timeout.
+- Rendering waits for the compositor's frame callback, so a hidden or
+  unchanged window draws nothing.
+
+```rust
+pub trait App {
+    type Msg;
+    fn view(&self, cx: &mut ViewCx<Self::Msg>) -> Node;  // build or diff the tree
+    fn update(&mut self, msg: Self::Msg, cx: &mut UpdateCx) -> Redraw;
+    fn sources(&self) -> &[Source] { &[] }                // extra fds to poll
+}
+```
+
+`view` runs only when the app reports a change. Its result is diffed
+against the retained tree by widget id, so only nodes that really changed
+are marked dirty.
+
+## Adaptive theme
+
+The compositor already measures the glass cache. It publishes the result
+to every Crystal client over the private protocol:
+
+```
+crystal_theme_v1.tokens(side, k, wallpaper_luma, accent, flags)
+```
+
+`theme.rs` derives the full token set from those numbers using the tables
+in "Adaptive look" (`ui_design_spec.md`): side text colors, glass tints
+with `k`, the card and reading-layer shades from the backdrop brightness
+`B`, and the solid fallbacks when blur is off. Widgets read tokens only
+through the theme, never as literals. A theme event marks the whole tree
+dirty once. Theme changes are rare: wallpaper, accent, or glass toggles.
+
+Window glass: a window declares its translucent regions (frame, title bar,
+sidebar, page) with `crystal_glass_v1.set_regions`. The compositor blurs
+behind those regions using the ¼-scale cache, and only where damage
+touches them. Apps draw their tint over transparent pixels and never blur
+anything themselves.
+
+## Layout
+
+- Units are logical pixels. The window's scale factor converts them at
+  paint time, with whole and quarter steps only.
+- Containers: `Row`, `Column` (gap, padding, align, justify, grow), `Grid`
+  (fixed columns or auto-fill with a minimum width), `Stack` (overlay),
+  `Scroll` (one axis). That covers every screen in the demo.
+- Two passes: `measure(constraints) -> Size`, then `arrange(rect)`. Results
+  are cached per node and cleared only on dirty nodes and their ancestors.
+- `Breakpoint::Compact` is true below 640 logical px. Widgets can render a
+  compact variant (see Navigation).
+
+## Text
+
+- Fonts: Geist and Geist Mono, loaded with the allowlisted `ttf-parser`.
+  Glyphs are rasterized by `crystal-renderer` into a bounded atlas
+  (`glyph cache` budget: 2 MB).
+- Layout: left-to-right runs with kerning, word wrap, line clamp, and
+  ellipsis. Complex shaping (RTL, ligatures) is out of v1. Tabular digits
+  come from the font's `tnum` alternates where present.
+- Editing (`TextField`, `TextArea`): caret, selection, clipboard through
+  `crystal-ui::client`, word and line motion, undo for the last 100 edits.
+
+## Icons
+
+- Source: Font Awesome Free 6 Solid (CC BY 4.0), shipped as the SVG path
+  data of the roughly 40 glyphs Crystal uses, in
+  `crates/crystal-ui/icons/`.
+- `icon.rs` parses the SVG path subset FA uses (M, L, H, V, C, S, Q, T, A,
+  Z, relative and absolute), flattens curves, and fills with non-zero
+  winding into an anti-aliased alpha mask, using `crystal-renderer`'s path
+  filler.
+- Masks are cached per (glyph, pixel size), with an LRU bound of 1 MB.
+  Drawing an icon blends the mask with a token color.
+- Window controls (minimize, maximize, close) are 1.4px line glyphs drawn
+  directly, not FA icons.
+
+## Widgets
+
+Built in the order the apps need them (see `build_prompts.md`):
+
+| Family | Widgets | First needed by |
+|---|---|---|
+| Basics | Label, Icon, Button, IconButton, Chip, Divider | Onyx |
+| Containers | Group (bubble), Row with label/value/control, Footnote, Card, Hero | Refract |
+| Inputs | Switch, Slider, Select (popup list), Segmented, RadioCards, TextField, TextArea, Swatches | Refract, Beryl |
+| Data | Grid view, List view, SubGroup header (Windows 11 style, collapsible), Gauge, UsageBar, SegmentedBar, SignalBars | Lattice, Refract |
+| Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached), Drawer, PushStack (iOS list → detail) | Lattice, Refract |
+| Overlays | ContextMenu (strip + rows + flyouts), ActionSheet, Popover, Dialog (Properties), Tooltip, Toast/OSD | Lattice |
+| Feedback | Focus ring, scroll bars that auto-hide, pressed and hover states | all |
+
+### Menus
+
+One model drives every context menu, as in the demo:
+
+```rust
+pub struct MenuSpec { title, subtitle, icon, strip: Vec<Action>, items: Vec<Item> }
+pub enum Item { Action(Action), Sub(Label, Vec<Item>), Separator }
+pub struct Action { label, icon, shortcut, checked, disabled, danger, in_strip, msg }
+```
+
+- Desktop: `ContextMenu` with the icon strip, rows, and flyout submenus.
+  Actions in the strip are never repeated as rows.
+- Compact: `ActionSheet` from the bottom, with a header, strip buttons,
+  grouped rows, and a separate Cancel. Submenus push with a back row.
+- Long-press (480ms, 8px slop) opens the compact form. The tap that follows
+  is swallowed.
+
+### Navigation patterns
+
+| Desktop | Compact |
+|---|---|
+| Sidebar + content (Lattice, Refract) | Drawer (Lattice) or PushStack list → detail (Refract) |
+| Toolbar back/forward history | iOS back button to the list |
+| Right-click menu | Long-press action sheet |
+| Double-click to open | Single tap to open |
+
+## Animation
+
+- Only the motions in the spec's motion table, all with one ease-out curve.
+  Each animation is a deadline the loop wakes for. When the last one ends,
+  the loop sleeps again.
+- `reduce_motion`, power saver, and the `animations` config set every
+  duration to zero.
+
+## Accessibility and input
+
+- Every interactive widget is focusable, with a 2px accent focus ring.
+  Arrow keys move within lists, menus, and grids.
+- Keyboard shortcuts are declared per window and shown in menus. Global
+  shortcuts (Super) belong to the compositor, never to apps.
+- Text size and bold text from Refract › Accessibility scale the type
+  tokens.
+
+## Testing
+
+- `crystal-ui` widgets render headless to buffers, and golden images are
+  compared per widget, per side (bright and dim), and per breakpoint.
+- An acceptance check walks the tree and fails if any text's color falls on
+  the wrong side of 0.5 luminance for its surface (spec "Adaptive look",
+  step 5).
+- Idle tests assert zero wakeups for an unchanged window over 10 seconds.
+- Memory tests report each app's resident size against the per-app budget
+  in `build_prompts.md`.

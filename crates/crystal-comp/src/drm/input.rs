@@ -1,0 +1,490 @@
+//! evdev keyboards, mice, and touchpads translated into Crystal input.
+//!
+//! Touchpads are first-class (Crystal is laptop-first): relative motion with
+//! mild acceleration, two-finger scrolling, tap-to-click (one finger left,
+//! two right, three middle), clickfinger buttons on clickpads, and
+//! disable-while-typing.
+
+use crate::desktop::InputEvent;
+use crystal_sys::input::{
+    ABS_X, ABS_Y, AbsRange, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_TOOL_DOUBLETAP, BTN_TOOL_FINGER,
+    BTN_TOOL_QUADTAP, BTN_TOOL_TRIPLETAP, BTN_TOUCH, EV_ABS, EV_KEY, EV_REL, EV_SYN,
+    INPUT_PROP_BUTTONPAD, INPUT_PROP_DIRECT, InputDevice, KEY_A, REL_HWHEEL, REL_WHEEL, REL_X,
+    REL_Y, RawInputEvent, SYN_DROPPED, SYN_REPORT,
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Wayland scroll distance of one wheel notch.
+const WHEEL_STEP: f64 = 15.0;
+/// Longest touch that still counts as a tap.
+const TAP_TIME: Duration = Duration::from_millis(180);
+/// Farthest a tapping finger may travel.
+const TAP_MOVEMENT_MM: f64 = 1.5;
+/// Touchpad input ignored after typing, so palms do not move the pointer.
+const TYPING_TIMEOUT: Duration = Duration::from_millis(300);
+/// Pointer pixels per millimetre of finger travel at low speed.
+const TOUCHPAD_SPEED: f64 = 2.6;
+/// Scroll units per millimetre of two-finger travel.
+const SCROLL_SPEED: f64 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Keyboard,
+    Mouse,
+    Touchpad,
+}
+
+/// Pointer-relevant output of one device frame.
+#[derive(Default)]
+pub struct Frame {
+    pub motion: (f64, f64),
+    pub events: Vec<InputEvent>,
+}
+
+pub struct Device {
+    pub path: PathBuf,
+    pub device: InputDevice,
+    pub kind: Kind,
+    pending: Vec<RawInputEvent>,
+    rel: (i32, i32),
+    touchpad: Option<Touchpad>,
+    dropped: bool,
+}
+
+impl Device {
+    /// Opens and classifies `path`; returns `None` for devices Crystal does
+    /// not drive (touchscreens, tablets, switches, power buttons).
+    pub fn open(path: &Path) -> Option<Self> {
+        let device = InputDevice::open(path).ok()?;
+        let kind = if device.supports(EV_ABS, ABS_X)
+            && device.supports(EV_KEY, BTN_TOOL_FINGER)
+            && !device.has_property(INPUT_PROP_DIRECT)
+        {
+            Kind::Touchpad
+        } else if device.supports(EV_REL, REL_X) && device.supports(EV_KEY, BTN_LEFT) {
+            Kind::Mouse
+        } else if device.supports(EV_KEY, KEY_A) {
+            Kind::Keyboard
+        } else {
+            return None;
+        };
+        let touchpad = (kind == Kind::Touchpad).then(|| Touchpad::new(&device));
+        Some(Self {
+            path: path.to_path_buf(),
+            device,
+            kind,
+            pending: Vec::new(),
+            rel: (0, 0),
+            touchpad,
+            dropped: false,
+        })
+    }
+
+    /// Reads queued events. Keys go to `keys` as `(code, pressed)`; pointer
+    /// output accumulates in `frame`. `last_typing` gates the touchpad.
+    pub fn read(
+        &mut self,
+        keys: &mut Vec<(u16, bool)>,
+        frame: &mut Frame,
+        last_typing: Option<Instant>,
+        now: Instant,
+    ) -> std::io::Result<()> {
+        let mut raw = Vec::new();
+        self.device.read(&mut raw)?;
+        for event in raw {
+            if event.kind == EV_SYN {
+                match event.code {
+                    SYN_DROPPED => {
+                        // The kernel overflowed; discard until the next report.
+                        self.pending.clear();
+                        self.dropped = true;
+                    }
+                    SYN_REPORT if self.dropped => self.dropped = false,
+                    SYN_REPORT => {
+                        let events = std::mem::take(&mut self.pending);
+                        self.apply(&events, keys, frame, last_typing, now);
+                    }
+                    _ => {}
+                }
+            } else if !self.dropped {
+                self.pending.push(event);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        events: &[RawInputEvent],
+        keys: &mut Vec<(u16, bool)>,
+        frame: &mut Frame,
+        last_typing: Option<Instant>,
+        now: Instant,
+    ) {
+        if let Some(touchpad) = self.touchpad.as_mut() {
+            let typing = last_typing.is_some_and(|at| now.duration_since(at) < TYPING_TIMEOUT);
+            touchpad.frame(events, frame, typing, now);
+            return;
+        }
+        for event in events {
+            match (event.kind, event.code) {
+                (EV_KEY, code @ 0x110..=0x117) if event.value != 2 => {
+                    frame.events.push(InputEvent::PointerButton {
+                        button: u32::from(code),
+                        pressed: event.value != 0,
+                    });
+                }
+                // Clients implement key repeat from wl_keyboard.repeat_info.
+                (EV_KEY, code) if code < 0x100 && event.value != 2 => {
+                    keys.push((code, event.value != 0));
+                }
+                (EV_REL, REL_X) => self.rel.0 += event.value,
+                (EV_REL, REL_Y) => self.rel.1 += event.value,
+                (EV_REL, REL_WHEEL) => frame.events.push(InputEvent::PointerAxis {
+                    axis: 0,
+                    value: -f64::from(event.value) * WHEEL_STEP,
+                }),
+                (EV_REL, REL_HWHEEL) => frame.events.push(InputEvent::PointerAxis {
+                    axis: 1,
+                    value: f64::from(event.value) * WHEEL_STEP,
+                }),
+                _ => {}
+            }
+        }
+        let (dx, dy) = std::mem::take(&mut self.rel);
+        frame.motion.0 += f64::from(dx);
+        frame.motion.1 += f64::from(dy);
+    }
+}
+
+struct Touchpad {
+    units_per_mm: (f64, f64),
+    buttonpad: bool,
+    position: (i32, i32),
+    last: Option<(i32, i32)>,
+    last_motion_at: Option<Instant>,
+    touching: bool,
+    fingers: u8,
+    tap: Option<TapCandidate>,
+    pressed_button: Option<u32>,
+}
+
+struct TapCandidate {
+    started: Instant,
+    travelled_mm: f64,
+    max_fingers: u8,
+}
+
+impl Touchpad {
+    fn new(device: &InputDevice) -> Self {
+        let scale = |range: Option<AbsRange>| {
+            let range = range.unwrap_or_default();
+            if range.resolution > 0 {
+                f64::from(range.resolution)
+            } else {
+                // Unreported resolution: assume a 100 mm wide pad.
+                (f64::from(range.maximum) - f64::from(range.minimum)).max(100.0) / 100.0
+            }
+        };
+        Self {
+            units_per_mm: (
+                scale(device.abs_range(ABS_X)),
+                scale(device.abs_range(ABS_Y)),
+            ),
+            buttonpad: device.has_property(INPUT_PROP_BUTTONPAD),
+            position: (0, 0),
+            last: None,
+            last_motion_at: None,
+            touching: false,
+            fingers: 0,
+            tap: None,
+            pressed_button: None,
+        }
+    }
+
+    fn frame(&mut self, events: &[RawInputEvent], frame: &mut Frame, typing: bool, now: Instant) {
+        let fingers_before = self.fingers;
+        let mut touch_change = None;
+        let mut click = None;
+        for event in events {
+            match (event.kind, event.code) {
+                (EV_ABS, ABS_X) => self.position.0 = event.value,
+                (EV_ABS, ABS_Y) => self.position.1 = event.value,
+                (EV_KEY, BTN_TOUCH) => touch_change = Some(event.value != 0),
+                (EV_KEY, BTN_TOOL_FINGER) if event.value != 0 => self.fingers = 1,
+                (EV_KEY, BTN_TOOL_DOUBLETAP) if event.value != 0 => self.fingers = 2,
+                (EV_KEY, BTN_TOOL_TRIPLETAP) if event.value != 0 => self.fingers = 3,
+                (EV_KEY, BTN_TOOL_QUADTAP) if event.value != 0 => self.fingers = 4,
+                (EV_KEY, code @ 0x110..=0x112) if event.value != 2 => {
+                    click = Some((u32::from(code), event.value != 0));
+                }
+                _ => {}
+            }
+        }
+        if let Some((button, pressed)) = click {
+            self.click(button, pressed, frame);
+        }
+        match touch_change {
+            Some(true) => {
+                self.touching = true;
+                self.last = None;
+                self.tap = (!typing).then_some(TapCandidate {
+                    started: now,
+                    travelled_mm: 0.0,
+                    max_fingers: self.fingers.max(1),
+                });
+            }
+            Some(false) => {
+                self.touching = false;
+                self.last = None;
+                self.finish_tap(frame, now);
+                self.fingers = 0;
+                return;
+            }
+            None => {}
+        }
+        if !self.touching {
+            return;
+        }
+        if self.fingers != fingers_before {
+            // Finger changes move the reported position; restart deltas.
+            self.last = None;
+        }
+        if let Some(tap) = self.tap.as_mut() {
+            tap.max_fingers = tap.max_fingers.max(self.fingers);
+        }
+        let previous = self.last.replace(self.position);
+        let Some(previous) = previous else {
+            self.last_motion_at = Some(now);
+            return;
+        };
+        let dx = f64::from(self.position.0 - previous.0) / self.units_per_mm.0;
+        let dy = f64::from(self.position.1 - previous.1) / self.units_per_mm.1;
+        let distance = dx.hypot(dy);
+        if let Some(tap) = self.tap.as_mut() {
+            tap.travelled_mm += distance;
+        }
+        let elapsed = self
+            .last_motion_at
+            .replace(now)
+            .map_or(0.01, |at| now.duration_since(at).as_secs_f64().max(0.001));
+        if typing {
+            return;
+        }
+        if self.fingers >= 2 {
+            if dy != 0.0 {
+                frame.events.push(InputEvent::PointerAxis {
+                    axis: 0,
+                    value: dy * SCROLL_SPEED,
+                });
+            }
+            if dx != 0.0 {
+                frame.events.push(InputEvent::PointerAxis {
+                    axis: 1,
+                    value: dx * SCROLL_SPEED,
+                });
+            }
+        } else if self.pressed_button.is_none() || self.buttonpad {
+            // Gentle acceleration: slow strokes stay precise, fast flicks
+            // cross the screen.
+            let speed = distance / elapsed;
+            let gain = TOUCHPAD_SPEED + (speed / 40.0).min(4.5);
+            frame.motion.0 += dx * gain;
+            frame.motion.1 += dy * gain;
+        }
+    }
+
+    fn click(&mut self, button: u32, pressed: bool, frame: &mut Frame) {
+        // A physical click is never also a tap.
+        self.tap = None;
+        if pressed {
+            let button = if self.buttonpad {
+                match self.fingers {
+                    2 => u32::from(BTN_RIGHT),
+                    3 => u32::from(BTN_MIDDLE),
+                    _ => button,
+                }
+            } else {
+                button
+            };
+            self.pressed_button = Some(button);
+            frame.events.push(InputEvent::PointerButton {
+                button,
+                pressed: true,
+            });
+        } else if let Some(button) = self.pressed_button.take() {
+            frame.events.push(InputEvent::PointerButton {
+                button,
+                pressed: false,
+            });
+        }
+    }
+
+    fn finish_tap(&mut self, frame: &mut Frame, now: Instant) {
+        let Some(tap) = self.tap.take() else {
+            return;
+        };
+        if now.duration_since(tap.started) > TAP_TIME || tap.travelled_mm > TAP_MOVEMENT_MM {
+            return;
+        }
+        let button = u32::from(match tap.max_fingers {
+            1 => BTN_LEFT,
+            2 => BTN_RIGHT,
+            _ => BTN_MIDDLE,
+        });
+        for pressed in [true, false] {
+            frame
+                .events
+                .push(InputEvent::PointerButton { button, pressed });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pad() -> Touchpad {
+        Touchpad {
+            units_per_mm: (10.0, 10.0),
+            buttonpad: true,
+            position: (0, 0),
+            last: None,
+            last_motion_at: None,
+            touching: false,
+            fingers: 0,
+            tap: None,
+            pressed_button: None,
+        }
+    }
+
+    fn ev(kind: u16, code: u16, value: i32) -> RawInputEvent {
+        RawInputEvent { kind, code, value }
+    }
+
+    fn down(fingers: u16) -> Vec<RawInputEvent> {
+        vec![
+            ev(EV_KEY, BTN_TOUCH, 1),
+            ev(EV_KEY, fingers, 1),
+            ev(EV_ABS, ABS_X, 500),
+            ev(EV_ABS, ABS_Y, 500),
+        ]
+    }
+
+    #[test]
+    fn short_still_touches_tap_by_finger_count() {
+        for (tool, button) in [(BTN_TOOL_FINGER, BTN_LEFT), (BTN_TOOL_DOUBLETAP, BTN_RIGHT)] {
+            let mut touchpad = pad();
+            let start = Instant::now();
+            let mut frame = Frame::default();
+            touchpad.frame(&down(tool), &mut frame, false, start);
+            touchpad.frame(
+                &[ev(EV_KEY, BTN_TOUCH, 0)],
+                &mut frame,
+                false,
+                start + Duration::from_millis(80),
+            );
+            assert_eq!(
+                frame.events,
+                vec![
+                    InputEvent::PointerButton {
+                        button: u32::from(button),
+                        pressed: true
+                    },
+                    InputEvent::PointerButton {
+                        button: u32::from(button),
+                        pressed: false
+                    }
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn moving_finger_points_and_does_not_tap() {
+        let mut touchpad = pad();
+        let start = Instant::now();
+        let mut frame = Frame::default();
+        touchpad.frame(&down(BTN_TOOL_FINGER), &mut frame, false, start);
+        touchpad.frame(
+            &[ev(EV_ABS, ABS_X, 700)],
+            &mut frame,
+            false,
+            start + Duration::from_millis(16),
+        );
+        assert!(frame.motion.0 > 20.0 * TOUCHPAD_SPEED - 1.0);
+        touchpad.frame(
+            &[ev(EV_KEY, BTN_TOUCH, 0)],
+            &mut frame,
+            false,
+            start + Duration::from_millis(40),
+        );
+        assert!(frame.events.is_empty());
+    }
+
+    #[test]
+    fn two_fingers_scroll_and_typing_suppresses_the_pad() {
+        let mut touchpad = pad();
+        let start = Instant::now();
+        let mut frame = Frame::default();
+        touchpad.frame(&down(BTN_TOOL_DOUBLETAP), &mut frame, false, start);
+        touchpad.frame(
+            &[ev(EV_ABS, ABS_Y, 600)],
+            &mut frame,
+            false,
+            start + Duration::from_millis(16),
+        );
+        assert_eq!(
+            frame.events,
+            vec![InputEvent::PointerAxis {
+                axis: 0,
+                value: 10.0 * SCROLL_SPEED
+            }]
+        );
+        assert_eq!(frame.motion, (0.0, 0.0));
+
+        let mut touchpad = pad();
+        let mut frame = Frame::default();
+        touchpad.frame(&down(BTN_TOOL_FINGER), &mut frame, true, start);
+        touchpad.frame(
+            &[ev(EV_ABS, ABS_X, 900)],
+            &mut frame,
+            true,
+            start + Duration::from_millis(16),
+        );
+        touchpad.frame(
+            &[ev(EV_KEY, BTN_TOUCH, 0)],
+            &mut frame,
+            true,
+            start + Duration::from_millis(30),
+        );
+        assert_eq!(frame.motion, (0.0, 0.0));
+        assert!(frame.events.is_empty());
+    }
+
+    #[test]
+    fn clickpad_two_finger_click_is_a_right_click() {
+        let mut touchpad = pad();
+        let start = Instant::now();
+        let mut frame = Frame::default();
+        let mut press = down(BTN_TOOL_DOUBLETAP);
+        press.push(ev(EV_KEY, BTN_LEFT, 1));
+        touchpad.frame(&press, &mut frame, false, start);
+        touchpad.frame(&[ev(EV_KEY, BTN_LEFT, 0)], &mut frame, false, start);
+        let right = u32::from(BTN_RIGHT);
+        assert_eq!(
+            frame.events,
+            vec![
+                InputEvent::PointerButton {
+                    button: right,
+                    pressed: true
+                },
+                InputEvent::PointerButton {
+                    button: right,
+                    pressed: false
+                }
+            ]
+        );
+    }
+}

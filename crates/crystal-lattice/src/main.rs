@@ -1,5 +1,6 @@
 //! Lattice file manager with tabbed navigation and Freedesktop Trash support.
-use crystal_client::{Canvas, Event, Popup, Window};
+use crystal_sys::fd::AsFd;
+use crystal_ui::client::{Canvas, Event, GlassKind, GlassRegion, Popup, Rect, Theme, Window};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
@@ -25,7 +26,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial = initial.unwrap_or(std::env::current_dir()?);
     let initial = fs::canonicalize(initial)?;
     let mut window = Window::connect_with_app_id("Lattice Files", "crystal.lattice", (500, 332))?;
-    window.set_nonblocking(true)?;
     let mut model = Model::new(initial)?;
     let mut size = (840, 560);
     let mut configured = false;
@@ -75,6 +75,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Event::Close => running = false,
+                Event::Theme(_) => {
+                    dirty = true;
+                    if let Some(popup) = context_menu {
+                        draw_context_menu(&mut window, popup, 180, 144)?;
+                    }
+                }
                 Event::Key {
                     key: 1,
                     pressed: true,
@@ -273,7 +279,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             render(&mut window, &model, size.0, size.1, lasso, rename.as_ref())?;
             dirty = false;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if running {
+            window.wait(&[config_watcher.as_fd()], None)?;
+        }
     }
     Ok(())
 }
@@ -866,34 +874,54 @@ fn render(
     lasso: Option<((f64, f64), (f64, f64))>,
     rename: Option<&RenameEdit>,
 ) -> io::Result<()> {
-    let mut canvas = Canvas::new(width, height, 0xff101522);
-    canvas.fill_rect(0, 0, width, 42, 0xff1c2334);
-    canvas.fill_rect(0, 42, 190, height.saturating_sub(42), 0xff171d2c);
-    canvas.text(18, 16, "<", 0xff00d4ff, 1);
-    canvas.text(54, 16, "LATTICE", 0xffe8edf7, 1);
+    let tokens = window.tokens();
+    let sidebar_w = 190.min(width);
+    let mut canvas = Canvas::new(width, height, tokens.window_glass);
+    if width > sidebar_w {
+        canvas.blend_rect(
+            sidebar_w as i32,
+            0,
+            width - sidebar_w,
+            height,
+            tokens.window_page,
+        );
+    }
+    canvas.blend_rect(0, 0, width, 42, tokens.window_glass);
+    canvas.blend_rect(0, 41, width, 1, tokens.edge);
+    if sidebar_w > 0 && height > 42 {
+        canvas.blend_rect(
+            sidebar_w as i32 - 1,
+            42,
+            1,
+            height.saturating_sub(42),
+            tokens.edge,
+        );
+    }
+    canvas.text(18, 16, "<", tokens.accent, 1);
+    canvas.text(54, 16, "LATTICE", tokens.text, 1);
     canvas.text(
         width.saturating_sub(42) as i32,
         16,
         if model.grid { "LIST" } else { "GRID" },
-        0xff00d4ff,
+        tokens.accent,
         1,
     );
-    canvas.text(20, 64, "PLACES", 0xff8794ab, 1);
-    canvas.text(28, 96, "HOME", 0xffdce4f2, 1);
-    canvas.text(28, 128, "DESKTOP", 0xffdce4f2, 1);
-    canvas.text(28, 160, "DOCUMENTS", 0xffdce4f2, 1);
-    canvas.text(28, 192, "DOWNLOADS", 0xffdce4f2, 1);
+    canvas.text(20, 64, "PLACES", tokens.text_3, 1);
+    canvas.text(28, 96, "HOME", tokens.text, 1);
+    canvas.text(28, 128, "DESKTOP", tokens.text, 1);
+    canvas.text(28, 160, "DOCUMENTS", tokens.text, 1);
+    canvas.text(28, 192, "DOWNLOADS", tokens.text, 1);
     for (index, tab) in model.tabs.iter().enumerate() {
         let x = 198 + index as i32 * 150;
-        canvas.fill_rect(
+        canvas.blend_rect(
             x,
             48,
             142,
             30,
             if index == model.active {
-                0xff283249
+                tokens.window_panel
             } else {
-                0xff1a2030
+                tokens.hover
             },
         );
         let label = tab.file_name().unwrap_or(tab.as_os_str()).to_string_lossy();
@@ -902,9 +930,9 @@ fn render(
             59,
             &truncate(&label, 18),
             if index == model.active {
-                0xff00d4ff
+                tokens.accent
             } else {
-                0xff8995aa
+                tokens.text_2
             },
             1,
         );
@@ -918,7 +946,7 @@ fn render(
         204,
         84,
         &truncate(&path, ((width.saturating_sub(220)) / 6) as usize),
-        0xff8e9ab0,
+        tokens.text_2,
         1,
     );
     if model.grid {
@@ -938,7 +966,7 @@ fn render(
             }
             let index = model.scroll * columns + visible;
             if model.multi_selected.contains(&index) {
-                canvas.fill_rect(x - 6, y - 6, 120, 78, 0xff263b50);
+                canvas.blend_rect(x - 6, y - 6, 120, 78, tokens.press);
             }
             canvas.fill_rect(
                 x + 24,
@@ -946,12 +974,12 @@ fn render(
                 48,
                 42,
                 if entry.directory {
-                    0xff36a9d0
+                    tokens.accent
                 } else {
-                    0xff56627a
+                    tokens.text_3
                 },
             );
-            canvas.text(x, y + 54, &truncate(&entry.name, 17), 0xffdfe6f2, 1);
+            canvas.text(x, y + 54, &truncate(&entry.name, 17), tokens.text, 1);
         }
     } else {
         for (visible, entry) in model.entries.iter().skip(model.scroll).enumerate() {
@@ -961,8 +989,8 @@ fn render(
             }
             let index = model.scroll + visible;
             if model.multi_selected.contains(&index) {
-                canvas.fill_rect(198, y - 2, width.saturating_sub(210), 31, 0xff263b50);
-                canvas.fill_rect(198, y - 2, 3, 31, 0xff00d4ff);
+                canvas.blend_rect(198, y - 2, width.saturating_sub(210), 31, tokens.press);
+                canvas.fill_rect(198, y - 2, 3, 31, tokens.accent);
             }
             canvas.fill_rect(
                 212,
@@ -970,35 +998,35 @@ fn render(
                 18,
                 16,
                 if entry.directory {
-                    0xff36a9d0
+                    tokens.accent
                 } else {
-                    0xff59657d
+                    tokens.text_3
                 },
             );
-            canvas.text(242, y + 8, &truncate(&entry.name, 50), 0xffdfe6f2, 1);
+            canvas.text(242, y + 8, &truncate(&entry.name, 50), tokens.text, 1);
             if !entry.directory {
                 canvas.text(
                     width.saturating_sub(112) as i32,
                     y + 8,
                     &format_size(entry.size),
-                    0xff8290a8,
+                    tokens.text_2,
                     1,
                 );
             }
         }
     }
-    canvas.fill_rect(
-        190,
+    canvas.blend_rect(
+        sidebar_w as i32,
         height.saturating_sub(28) as i32,
-        width.saturating_sub(190),
+        width.saturating_sub(sidebar_w),
         28,
-        0xff171d2c,
+        tokens.window_glass,
     );
     canvas.text(
         204,
         height.saturating_sub(18) as i32,
         &truncate(&model.status, 60),
-        0xff8c99ae,
+        tokens.text_2,
         1,
     );
     if let Some((anchor, end)) = lasso {
@@ -1006,49 +1034,89 @@ fn render(
         let y = anchor.1.min(end.1).round() as i32;
         let selection_width = (anchor.0 - end.0).abs().round() as u32;
         let selection_height = (anchor.1 - end.1).abs().round() as u32;
-        canvas.fill_rect(x, y, selection_width, 2, 0xff00d4ff);
-        canvas.fill_rect(x, y, 2, selection_height, 0xff00d4ff);
+        canvas.fill_rect(x, y, selection_width, 2, tokens.accent);
+        canvas.fill_rect(x, y, 2, selection_height, tokens.accent);
         canvas.fill_rect(
             x,
             y + selection_height.saturating_sub(2) as i32,
             selection_width,
             2,
-            0xff00d4ff,
+            tokens.accent,
         );
         canvas.fill_rect(
             x + selection_width.saturating_sub(2) as i32,
             y,
             2,
             selection_height,
-            0xff00d4ff,
+            tokens.accent,
         );
     }
     if let Some(rename) = rename {
         let box_width = width.min(460).saturating_sub(48);
         let x = width.saturating_sub(box_width) / 2;
         let y = height.saturating_sub(92) / 2;
-        canvas.fill_rect(x as i32 - 4, y as i32 - 4, box_width + 8, 80, 0xff00d4ff);
-        canvas.fill_rect(x as i32, y as i32, box_width, 72, 0xff20283a);
-        canvas.text(x as i32 + 16, y as i32 + 14, "RENAME", 0xff8e9ab0, 1);
+        canvas.fill_rect(x as i32 - 4, y as i32 - 4, box_width + 8, 80, tokens.accent);
+        canvas.fill_rect(x as i32, y as i32, box_width, 72, tokens.window);
+        canvas.text(x as i32 + 16, y as i32 + 14, "RENAME", tokens.text_2, 1);
         canvas.text(
             x as i32 + 16,
             y as i32 + 42,
             &truncate(&rename.text, (box_width.saturating_sub(32) / 6) as usize),
-            0xffe6edf7,
+            tokens.text,
             1,
         );
     }
-    window.draw(width, height, canvas.pixels())
+    let mut regions = Vec::new();
+    if sidebar_w > 0 && height > 0 {
+        regions.push(GlassRegion {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: sidebar_w,
+                height,
+            },
+            radius: Theme::WINDOW_RADIUS,
+            kind: GlassKind::Sidebar,
+        });
+    }
+    if width > sidebar_w && height > 0 {
+        regions.push(GlassRegion {
+            rect: Rect {
+                x: sidebar_w as i32,
+                y: 0,
+                width: width - sidebar_w,
+                height,
+            },
+            radius: Theme::WINDOW_RADIUS,
+            kind: GlassKind::Page,
+        });
+    }
+    window.set_glass_regions(&regions)?;
+    window.draw_argb(width, height, canvas.pixels())
 }
 
 fn draw_context_menu(window: &mut Window, popup: Popup, width: u32, height: u32) -> io::Result<()> {
-    let mut canvas = Canvas::new(width, height, 0xff20283a);
-    canvas.fill_rect(0, 0, 3, height, 0xff00d4ff);
-    canvas.text(16, 14, "OPEN", 0xffe6edf7, 1);
-    canvas.text(16, 50, "COPY PATH", 0xffe6edf7, 1);
-    canvas.text(16, 86, "RENAME", 0xffe6edf7, 1);
-    canvas.text(16, 122, "MOVE TO TRASH", 0xffff8a80, 1);
-    window.draw_popup(popup, width, height, canvas.pixels())
+    let tokens = window.tokens();
+    let mut canvas = Canvas::new(width, height, tokens.glass_strong);
+    canvas.fill_rect(0, 0, 3, height, tokens.accent);
+    canvas.text(16, 14, "OPEN", tokens.text, 1);
+    canvas.text(16, 50, "COPY PATH", tokens.text, 1);
+    canvas.text(16, 86, "RENAME", tokens.text, 1);
+    canvas.text(16, 122, "MOVE TO TRASH", tokens.error, 1);
+    window.set_popup_glass_regions(
+        popup,
+        &[GlassRegion {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            radius: Theme::MENU_RADIUS,
+            kind: GlassKind::Panel,
+        }],
+    )?;
+    window.draw_popup_argb(popup, width, height, canvas.pixels())
 }
 
 fn truncate(value: &str, limit: usize) -> String {

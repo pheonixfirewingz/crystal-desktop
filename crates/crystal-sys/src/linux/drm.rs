@@ -1,0 +1,525 @@
+//! Legacy DRM/KMS mode setting with CPU-mapped dumb buffers.
+//!
+//! Crystal renders in software, so it needs only the legacy KMS ioctls:
+//! resource and connector discovery, dumb XRGB8888 framebuffers, `SETCRTC`,
+//! and event-driven `PAGE_FLIP`. No atomic modesetting, planes, or GPU APIs.
+
+use super::ffi::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr};
+use crate::shm::Mapping;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const fn drm_iowr<T>(number: u8) -> usize {
+    ioc(IOC_READ | IOC_WRITE, b'd', number, std::mem::size_of::<T>())
+}
+
+const SET_MASTER: usize = ioc(0, b'd', 0x1e, 0);
+const DROP_MASTER: usize = ioc(0, b'd', 0x1f, 0);
+const GET_RESOURCES: usize = drm_iowr::<CardResources>(0xa0);
+const GET_CRTC: usize = drm_iowr::<ModeCrtc>(0xa1);
+const SET_CRTC: usize = drm_iowr::<ModeCrtc>(0xa2);
+const GET_ENCODER: usize = drm_iowr::<GetEncoder>(0xa6);
+const GET_CONNECTOR: usize = drm_iowr::<GetConnector>(0xa7);
+const ADD_FB: usize = drm_iowr::<FbCommand>(0xae);
+const REMOVE_FB: usize = drm_iowr::<u32>(0xaf);
+const PAGE_FLIP: usize = drm_iowr::<PageFlip>(0xb0);
+const CREATE_DUMB: usize = drm_iowr::<CreateDumb>(0xb2);
+const MAP_DUMB: usize = drm_iowr::<MapDumb>(0xb3);
+const DESTROY_DUMB: usize = drm_iowr::<u32>(0xb4);
+
+const CONNECTED: u32 = 1;
+const MODE_TYPE_PREFERRED: u32 = 1 << 3;
+const PAGE_FLIP_EVENT: u32 = 1;
+const EVENT_FLIP_COMPLETE: u32 = 2;
+const CONNECTOR_LVDS: u32 = 7;
+const CONNECTOR_EDP: u32 = 14;
+const CONNECTOR_DSI: u32 = 16;
+
+#[repr(C)]
+#[derive(Default)]
+struct CardResources {
+    fb_ids: u64,
+    crtc_ids: u64,
+    connector_ids: u64,
+    encoder_ids: u64,
+    count_fbs: u32,
+    count_crtcs: u32,
+    count_connectors: u32,
+    count_encoders: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ModeInfo {
+    clock: u32,
+    hdisplay: u16,
+    hsync_start: u16,
+    hsync_end: u16,
+    htotal: u16,
+    hskew: u16,
+    vdisplay: u16,
+    vsync_start: u16,
+    vsync_end: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    flags: u32,
+    kind: u32,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ModeCrtc {
+    set_connectors: u64,
+    count_connectors: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    gamma_size: u32,
+    mode_valid: u32,
+    mode: ModeInfo,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetEncoder {
+    encoder_id: u32,
+    encoder_type: u32,
+    crtc_id: u32,
+    possible_crtcs: u32,
+    possible_clones: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetConnector {
+    encoders: u64,
+    modes: u64,
+    props: u64,
+    prop_values: u64,
+    count_modes: u32,
+    count_props: u32,
+    count_encoders: u32,
+    encoder_id: u32,
+    connector_id: u32,
+    connector_type: u32,
+    connector_type_id: u32,
+    connection: u32,
+    mm_width: u32,
+    mm_height: u32,
+    subpixel: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FbCommand {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
+    depth: u32,
+    handle: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PageFlip {
+    crtc_id: u32,
+    fb_id: u32,
+    flags: u32,
+    reserved: u32,
+    user_data: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CreateDumb {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32,
+    handle: u32,
+    pitch: u32,
+    size: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MapDumb {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+/// One connected display with the CRTC and preferred mode Crystal drives.
+#[derive(Clone)]
+pub struct Output {
+    pub connector: u32,
+    pub crtc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    /// Built-in laptop panel (eDP, LVDS, or DSI).
+    pub internal: bool,
+    mode: ModeInfo,
+}
+
+/// The CRTC configuration found before Crystal took over, restored on exit
+/// so the text console reappears.
+pub struct CrtcState {
+    crtc: ModeCrtc,
+    connector: u32,
+}
+
+/// A mapped XRGB8888 dumb buffer registered as a KMS framebuffer.
+pub struct Framebuffer {
+    fb_id: u32,
+    handle: u32,
+    pitch: u32,
+    mapping: Mapping,
+}
+
+impl Framebuffer {
+    pub fn pitch(&self) -> u32 {
+        self.pitch
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        self.mapping.bytes_mut()
+    }
+}
+
+/// An open DRM primary node.
+pub struct Card {
+    file: File,
+}
+
+impl Card {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK)
+            .open(path)?;
+        Ok(Self { file })
+    }
+
+    fn fd(&self) -> i32 {
+        self.file.as_raw_fd()
+    }
+
+    /// Connected outputs, built-in panels first, each with its preferred
+    /// mode and a CRTC its encoder can drive.
+    pub fn outputs(&self) -> io::Result<Vec<Output>> {
+        let mut resources = CardResources::default();
+        ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources)?;
+        let mut crtcs = vec![0u32; resources.count_crtcs as usize];
+        let mut connectors = vec![0u32; resources.count_connectors as usize];
+        let mut encoders = vec![0u32; resources.count_encoders as usize];
+        let mut listed = CardResources {
+            crtc_ids: crtcs.as_mut_ptr() as u64,
+            connector_ids: connectors.as_mut_ptr() as u64,
+            encoder_ids: encoders.as_mut_ptr() as u64,
+            count_crtcs: resources.count_crtcs,
+            count_connectors: resources.count_connectors,
+            count_encoders: resources.count_encoders,
+            ..CardResources::default()
+        };
+        ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed)?;
+        crtcs.truncate(listed.count_crtcs.min(resources.count_crtcs) as usize);
+        connectors.truncate(listed.count_connectors.min(resources.count_connectors) as usize);
+        let mut outputs = Vec::new();
+        for connector in connectors {
+            if let Some(output) = self.connected_output(connector, &crtcs)? {
+                outputs.push(output);
+            }
+        }
+        outputs.sort_by_key(|output| !output.internal);
+        Ok(outputs)
+    }
+
+    fn connected_output(&self, connector_id: u32, crtcs: &[u32]) -> io::Result<Option<Output>> {
+        let mut probe = GetConnector {
+            connector_id,
+            ..GetConnector::default()
+        };
+        ioctl_ptr(self.fd(), GET_CONNECTOR, &mut probe)?;
+        if probe.connection != CONNECTED || probe.count_modes == 0 {
+            return Ok(None);
+        }
+        let mut modes = vec![ModeInfo::default(); probe.count_modes as usize];
+        let mut encoders = vec![0u32; probe.count_encoders as usize];
+        let mut connector = GetConnector {
+            connector_id,
+            modes: modes.as_mut_ptr() as u64,
+            count_modes: probe.count_modes,
+            encoders: encoders.as_mut_ptr() as u64,
+            count_encoders: probe.count_encoders,
+            ..GetConnector::default()
+        };
+        ioctl_ptr(self.fd(), GET_CONNECTOR, &mut connector)?;
+        // A hotplug between the two calls can change the counts; the kernel
+        // then fills nothing, which the bounds below treat as absent.
+        modes.truncate(connector.count_modes.min(probe.count_modes) as usize);
+        encoders.truncate(connector.count_encoders.min(probe.count_encoders) as usize);
+        let Some(mode) = modes
+            .iter()
+            .find(|mode| mode.kind & MODE_TYPE_PREFERRED != 0)
+            .or_else(|| modes.first())
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some(crtc) = self.crtc_for(&connector, &encoders, crtcs)? else {
+            return Ok(None);
+        };
+        Ok(Some(Output {
+            connector: connector_id,
+            crtc,
+            width: u32::from(mode.hdisplay),
+            height: u32::from(mode.vdisplay),
+            refresh_hz: mode.vrefresh,
+            internal: matches!(
+                connector.connector_type,
+                CONNECTOR_LVDS | CONNECTOR_EDP | CONNECTOR_DSI
+            ),
+            mode,
+        }))
+    }
+
+    fn crtc_for(
+        &self,
+        connector: &GetConnector,
+        encoders: &[u32],
+        crtcs: &[u32],
+    ) -> io::Result<Option<u32>> {
+        if connector.encoder_id != 0 {
+            let mut encoder = GetEncoder {
+                encoder_id: connector.encoder_id,
+                ..GetEncoder::default()
+            };
+            ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder)?;
+            if encoder.crtc_id != 0 {
+                return Ok(Some(encoder.crtc_id));
+            }
+        }
+        for &encoder_id in encoders {
+            let mut encoder = GetEncoder {
+                encoder_id,
+                ..GetEncoder::default()
+            };
+            ioctl_ptr(self.fd(), GET_ENCODER, &mut encoder)?;
+            if let Some(&crtc) = crtcs
+                .iter()
+                .enumerate()
+                .find(|(index, _)| *index < 32 && encoder.possible_crtcs & (1 << index) != 0)
+                .map(|(_, crtc)| crtc)
+            {
+                return Ok(Some(crtc));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn create_framebuffer(&self, width: u32, height: u32) -> io::Result<Framebuffer> {
+        let mut dumb = CreateDumb {
+            width,
+            height,
+            bpp: 32,
+            ..CreateDumb::default()
+        };
+        ioctl_ptr(self.fd(), CREATE_DUMB, &mut dumb)?;
+        let release = |card: &Self| {
+            let mut handle = dumb.handle;
+            let _ = ioctl_ptr(card.fd(), DESTROY_DUMB, &mut handle);
+        };
+        let mut command = FbCommand {
+            width,
+            height,
+            pitch: dumb.pitch,
+            bpp: 32,
+            depth: 24,
+            handle: dumb.handle,
+            ..FbCommand::default()
+        };
+        if let Err(error) = ioctl_ptr(self.fd(), ADD_FB, &mut command) {
+            release(self);
+            return Err(error);
+        }
+        let mut map = MapDumb {
+            handle: dumb.handle,
+            ..MapDumb::default()
+        };
+        let mapping = ioctl_ptr(self.fd(), MAP_DUMB, &mut map).and_then(|()| {
+            let length = usize::try_from(dumb.size)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "dumb buffer size"))?;
+            Mapping::new(self.file.as_fd(), length, map.offset)
+        });
+        match mapping {
+            Ok(mapping) => Ok(Framebuffer {
+                fb_id: command.fb_id,
+                handle: dumb.handle,
+                pitch: dumb.pitch,
+                mapping,
+            }),
+            Err(error) => {
+                let mut fb_id = command.fb_id;
+                let _ = ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id);
+                release(self);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn destroy_framebuffer(&self, framebuffer: Framebuffer) {
+        let Framebuffer {
+            fb_id,
+            handle,
+            mapping,
+            ..
+        } = framebuffer;
+        drop(mapping);
+        let mut fb_id = fb_id;
+        let _ = ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id);
+        let mut handle = handle;
+        let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+    }
+
+    /// Scans out `framebuffer` on `output`, or disables the CRTC (powering
+    /// the panel down) when `framebuffer` is `None`.
+    pub fn set_crtc(&self, output: &Output, framebuffer: Option<&Framebuffer>) -> io::Result<()> {
+        let mut connector = output.connector;
+        let mut request = match framebuffer {
+            Some(framebuffer) => ModeCrtc {
+                set_connectors: std::ptr::from_mut(&mut connector) as u64,
+                count_connectors: 1,
+                crtc_id: output.crtc,
+                fb_id: framebuffer.fb_id,
+                mode_valid: 1,
+                mode: output.mode,
+                ..ModeCrtc::default()
+            },
+            None => ModeCrtc {
+                crtc_id: output.crtc,
+                ..ModeCrtc::default()
+            },
+        };
+        ioctl_ptr(self.fd(), SET_CRTC, &mut request)
+    }
+
+    /// Queues `framebuffer` for the next vblank. Completion arrives as a
+    /// readable event on the card descriptor; see [`Self::read_flip_events`].
+    pub fn page_flip(&self, output: &Output, framebuffer: &Framebuffer) -> io::Result<()> {
+        let mut request = PageFlip {
+            crtc_id: output.crtc,
+            fb_id: framebuffer.fb_id,
+            flags: PAGE_FLIP_EVENT,
+            ..PageFlip::default()
+        };
+        ioctl_ptr(self.fd(), PAGE_FLIP, &mut request)
+    }
+
+    /// Drains pending DRM events and returns how many flips completed.
+    pub fn read_flip_events(&self) -> io::Result<usize> {
+        let mut buffer = [0u8; 1024];
+        let mut completed = 0;
+        loop {
+            let count = match (&self.file).read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(completed),
+                Err(error) => return Err(error),
+            };
+            if count == 0 {
+                return Ok(completed);
+            }
+            let mut offset = 0;
+            while offset + 8 <= count {
+                let kind = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
+                let length =
+                    u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap()) as usize;
+                if length < 8 {
+                    break;
+                }
+                if kind == EVENT_FLIP_COMPLETE {
+                    completed += 1;
+                }
+                offset += length;
+            }
+        }
+    }
+
+    /// Acquires or drops DRM master. Dropping lets another session (or the
+    /// text console) drive the display while Crystal's VT is inactive.
+    pub fn set_master(&self, master: bool) -> io::Result<()> {
+        ffi::ioctl_int(self.fd(), if master { SET_MASTER } else { DROP_MASTER }, 0)
+    }
+
+    pub fn save_crtc(&self, output: &Output) -> io::Result<CrtcState> {
+        let mut crtc = ModeCrtc {
+            crtc_id: output.crtc,
+            ..ModeCrtc::default()
+        };
+        ioctl_ptr(self.fd(), GET_CRTC, &mut crtc)?;
+        Ok(CrtcState {
+            crtc,
+            connector: output.connector,
+        })
+    }
+
+    pub fn restore_crtc(&self, state: &CrtcState) -> io::Result<()> {
+        let mut connector = state.connector;
+        let mut request = ModeCrtc {
+            set_connectors: std::ptr::from_mut(&mut connector) as u64,
+            count_connectors: u32::from(state.crtc.fb_id != 0),
+            crtc_id: state.crtc.crtc_id,
+            fb_id: state.crtc.fb_id,
+            x: state.crtc.x,
+            y: state.crtc.y,
+            mode_valid: state.crtc.mode_valid,
+            mode: state.crtc.mode,
+            ..ModeCrtc::default()
+        };
+        ioctl_ptr(self.fd(), SET_CRTC, &mut request)
+    }
+}
+
+impl AsFd for Card {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uapi_layouts_match_the_kernel() {
+        assert_eq!(std::mem::size_of::<CardResources>(), 64);
+        assert_eq!(std::mem::size_of::<ModeInfo>(), 68);
+        assert_eq!(std::mem::size_of::<ModeCrtc>(), 104);
+        assert_eq!(std::mem::size_of::<GetConnector>(), 80);
+        assert_eq!(std::mem::size_of::<GetEncoder>(), 20);
+        assert_eq!(std::mem::size_of::<FbCommand>(), 28);
+        assert_eq!(std::mem::size_of::<PageFlip>(), 24);
+        assert_eq!(std::mem::size_of::<CreateDumb>(), 32);
+        assert_eq!(std::mem::size_of::<MapDumb>(), 16);
+        assert_eq!(GET_RESOURCES, 0xc040_64a0);
+        assert_eq!(SET_CRTC, 0xc068_64a2);
+        assert_eq!(GET_CONNECTOR, 0xc050_64a7);
+        assert_eq!(PAGE_FLIP, 0xc018_64b0);
+        assert_eq!(CREATE_DUMB, 0xc020_64b2);
+        assert_eq!(SET_MASTER, 0x641e);
+    }
+}

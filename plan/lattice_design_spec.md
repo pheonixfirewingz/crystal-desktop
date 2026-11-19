@@ -7,24 +7,25 @@ Lattice is the official file manager for the Crystal Desktop environment.
 Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of floating glass panels and a clean hierarchy.
 
 ### Tab Management
-- **Style**: Traditional browser-like attached tabs (unlike Onyx's floating pills). The tabs sit immediately below the window titlebar, visually connecting to the top bar below them.
+- **Style**: Traditional browser-like attached tabs (unlike Onyx's floating pills). The tabs sit immediately below the window titlebar, visually connecting to the toolbar below them.
 - **Visibility**: The tab bar is **completely hidden** when only one tab is open to maximize vertical screen space.
 - **New Tab**: Because the '+' button is hidden when there is only one tab, users can open a new tab via `Ctrl+T`, Middle-clicking a folder, or Right-clicking a folder -> "Open in New Tab". This reveals the tab bar.
-- **Background**: The active tab blends seamlessly into the top bar's background color, while inactive tabs use a darker, recessed shade.
+- **Background**: The active tab blends seamlessly into the toolbar's background, while inactive tabs use a darker, recessed shade.
 - **Behavior**: Clicking '+' opens a new tab. Tabs have an 'X' to close.
 
-### Top Bar
-- **Height**: Compact 36px to minimize vertical chrome space below the window decorations.
-- **Breadcrumb Trail**: For navigation, replacing the traditional text path input with clickable segment pills.
+### Toolbar
+- **Height**: 44px, with no divider line. The bar sits on the frosted page.
+- **Breadcrumb Trail**: For navigation, replacing the traditional text path input with clickable segment pills, all inside one 32px `window panel` bubble.
 - **Right-aligned Actions**: Floating icon buttons for View Options (Grid/List), New Folder, and Search.
 
 ### Left Sidebar
-- **Style**: Flush Left Panel (attached to the left edge of the window, sitting underneath the top bar).
-- **Background**: Completely transparent (inherits the window's main glass background). Separated from the main grid only by a subtle 1px right border.
+- **Style**: Flush Left Panel (attached to the left edge of the window, sitting underneath the toolbar).
+- **Background**: Completely transparent: it shows the full window glass. Separated from the main grid only by a subtle 1px right border.
 - **Content**: Quick locations (Home, Documents, Downloads, Pictures, System).
 - **Items**: Flat and clean. No background at rest, subtle fill on hover, distinct highlight on selection. Sections include small collapsible chevrons.
 
 ### Main Area
+- **Background**: A bubble layout (see `ui_design_spec.md`). The whitespace is 55–60% frosted (`window page`), and the file view sits in one bubble.
 - **Default View**: File Grid view.
 - **Scrolling**: Scrollable region with auto-hiding custom glass scrollbars.
 
@@ -38,33 +39,72 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 
 File and folder representation mimics the taskbar logic for consistency.
 
-- **Default (Rest)**: Minimal icons with text labels below. Completely transparent background.
-- **Hover**: Frosted glass background (`Glass-hi`) matching the taskbar icons, accompanied by a subtle scale animation (`scale(1.1) + translateY(-2px)`).
-- **Selected**: Cyan glow and/or border around the glass background to indicate selection.
+- **Grouping**: All files and folders share one bubble: a `window panel` card with a 14px radius, a 1px `edge` ring, and 6–8px padding. Inside it are two sub-groups, Folders first, then Files, each sorted by name. Files are never split by extension: `.txt`, `.md`, images, and everything else share the Files group. A sub-group with no items is hidden.
+- **Sub-group header**: A 30px row with a 12px chevron, the group name in semibold, the count in `text 2` ("Folders (4)"), and a 1px `edge` rule filling the rest of the row. Clicking the header collapses or expands that sub-group. The chevron points down when the group is open and right when it is closed. Each window remembers its collapsed groups.
+- **Default (Rest)**: Items inside a group are flat: an icon with its label below, on no fill of their own, in a grid with a 4px gap.
+- **Hover**: A `hover` fill with a 12px radius. There is no scale animation, so hovering costs one small repaint.
+- **Selected**: A faint `accent` fill with a 1px `accent` ring at 50% opacity.
 
 ---
 
 ## Context Menus
 
-Lattice provides custom contextual menus instead of relying on default browser/OS menus to maintain maximum immersion.
+Lattice uses Crystal's shared context menus (see Context menus in
+`ui_design_spec.md`): a right-click menu with a quick-action strip and
+flyout submenus on the desktop, and a long-press action sheet on phones.
+The desktop surface (Lattice desktop mode) uses the same menus.
 
-### File Context Menu
-Triggered by right-clicking any file or folder (both in standard window mode and Desktop Mode).
-- **Open**: Opens the item. If it is a folder, it navigates Lattice; if it is a file, it opens the associated app (e.g., Onyx).
-- **Open in New Tab**: *Dynamic*. This option is only visible if the selected item is a folder.
-- **Copy**: Copies the item to the clipboard.
-- **Delete**: Moves the item to the Trash (styled with the error color).
+### File and folder menu
+Strip (icons): Cut, Copy, Rename, Delete. These are not repeated as rows.
+Rows: Open · Open in new window (folders) · Open with ▸ (Beryl or Onyx for
+files, Lattice or Onyx for folders) · Compress to ZIP · Copy path · Add to Places / Remove from Places (folders) · Properties.
+In Trash: Restore · Delete forever · Properties.
 
-### Background Context Menu
-Triggered by right-clicking the empty space within the Lattice grid or sidebar.
-- **New Folder**: Creates a new directory.
-- **New File**: Creates a new text file.
-- **Paste**: Pastes an item from the clipboard.
-- **Properties**: Shows information about the current directory.
+### Background menu
+View ▸ (Grid, List) · Sort by ▸ (Name, Date modified) · New ▸ (Folder,
+Text file) · Paste · Empty Trash (in Trash) · Open terminal here ·
+Properties.
+
+### Behavior
+- **Clipboard:** Cut and Copy keep one item. Paste copies it, or moves it
+  for a cut, and makes the name unique ("notes (2).txt"). A cut item is
+  drawn at 50% until pasted.
+- **Rename** happens in place. The label becomes a field with the name
+  selected up to the extension. Enter or clicking away saves, Escape
+  cancels. New folders and files start in rename.
+- **Trash** remembers where each item came from, so Restore puts it back.
+- **Add to Places** pins a folder to the sidebar with a star glyph.
+- **List view** shows one row per item: icon, name, date modified, and
+  kind.
+- **Keyboard:** Enter opens, F2 renames, Delete moves to Trash, Ctrl+C/X/V
+  copy, cut, and paste (pasting into the same folder makes a numbered
+  copy), Ctrl+Shift+N makes a new folder, Ctrl+Shift+C copies the path, and Alt+Enter shows Properties.
+- **Phone:** a tap opens an item (no double-tap), and a long-press opens
+  its action sheet.
+
+### Desktop mode
+The desktop shows shortcuts (Home, Projects, Trash) and the contents of
+`~/Desktop`. Desktop items have the full file menu. The desktop menu adds
+icon size (Large, Medium, Small), Show desktop icons, and Sort by.
 
 ---
 
 ## Window Integration
 - Built using the Crystal Desktop GUI framework.
 - Uses standard server-side window decorations (glass titlebar with standard control buttons).
-- Conforms to the 4px base spacing grid and 12px border radii (`radius-lg`).
+- Conforms to the 4px base spacing grid and the 12px window radius.
+
+## Phone
+
+On phone screens the Places sidebar becomes a **drawer**.
+
+- A menu button (Font Awesome `bars`) at the left of the toolbar opens it.
+  So does swiping right from the window's left edge.
+- The drawer slides in from the left over 220ms. It is `min(280px, 80%)`
+  wide, uses the glass material with an 18px radius on its right corners,
+  and casts a shadow to the right. A 28% black scrim dims the files behind
+  it.
+- Rows are 44px high at 15px, so they are easy to tap.
+- Tapping a place opens it and closes the drawer. Tapping the scrim, or the
+  menu button again, closes it without changing anything.
+- Desktop mode shows its icons only on the home screen.

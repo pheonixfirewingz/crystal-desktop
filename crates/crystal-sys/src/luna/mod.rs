@@ -76,6 +76,25 @@ pub mod net {
 pub mod shm {
     use std::fs::File;
     use std::io;
+    use std::os::fd::BorrowedFd;
+
+    pub struct Mapping {
+        _private: (),
+    }
+
+    impl Mapping {
+        pub fn new(fd: BorrowedFd<'_>, length: usize, offset: u64) -> io::Result<Self> {
+            luna_gap!("MEMORY_MAP of a shareable memory object without copy-on-write")
+        }
+
+        pub fn bytes(&self) -> &[u8] {
+            luna_gap!("a shared memory mapping")
+        }
+
+        pub fn bytes_mut(&mut self) -> &mut [u8] {
+            luna_gap!("a shared memory mapping")
+        }
+    }
 
     pub fn memfd(name: &str) -> io::Result<File> {
         luna_gap!("an anonymous resizable memory object that MEMORY_MAP can map shared")
@@ -106,6 +125,10 @@ pub mod process {
 
     pub fn user_id() -> u32 {
         luna_gap!("OBJECT_QUERY(Handle::SELF, TASK_CREDENTIALS).uid")
+    }
+
+    pub fn exit_notifier(child: &Child) -> io::Result<crate::fd::OwnedFd> {
+        luna_gap!("a task handle registrable in WAIT_SET for exit (pidfd equivalent)")
     }
 }
 
@@ -154,6 +177,12 @@ pub mod watch {
         _private: (),
     }
 
+    impl std::os::fd::AsFd for DirectoryWatcher {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable directory change notification")
+        }
+    }
+
     impl DirectoryWatcher {
         pub fn new(directory: &Path) -> io::Result<Self> {
             luna_gap!("a directory change-notification object registrable in WAIT_SET")
@@ -170,5 +199,243 @@ pub mod time {
 
     pub fn local_time() -> Option<LocalTime> {
         luna_gap!("CLOCK_SAMPLE(REALTIME) and libc localtime_r with timezone data")
+    }
+}
+
+pub mod poll {
+    use crate::poll::PollFd;
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::time::Duration;
+
+    pub fn wait(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<usize> {
+        luna_gap!("WAIT_SET CREATE/REGISTER(wait_events::READABLE)/WAIT with timeout_ns")
+    }
+
+    pub struct Waker {
+        _private: (),
+    }
+
+    impl Waker {
+        pub fn new() -> io::Result<Self> {
+            luna_gap!("a signalable event object registrable in WAIT_SET (eventfd equivalent)")
+        }
+
+        pub fn wake(&self) {
+            luna_gap!("signalling a WAIT_SET event object")
+        }
+
+        pub fn drain(&self) -> bool {
+            luna_gap!("resetting a WAIT_SET event object")
+        }
+    }
+
+    impl AsFd for Waker {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            luna_gap!("a descriptor for the WAIT_SET event object")
+        }
+    }
+}
+
+pub mod signal {
+    use crate::signal::Signal;
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+
+    pub struct SignalStream {
+        _private: (),
+    }
+
+    impl SignalStream {
+        pub fn new(signals: &[Signal]) -> io::Result<Self> {
+            luna_gap!("SIGNAL_CONTROL(SET_DISPOSITION) with signals queued to a WAIT_SET object")
+        }
+
+        pub fn read(&mut self) -> io::Result<Option<Signal>> {
+            luna_gap!("SIGNAL_CONTROL(TAKE_PENDING)")
+        }
+    }
+
+    impl AsFd for SignalStream {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable signal queue")
+        }
+    }
+}
+
+pub mod drm {
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::path::Path;
+
+    #[derive(Clone)]
+    pub struct Output {
+        pub connector: u32,
+        pub crtc: u32,
+        pub width: u32,
+        pub height: u32,
+        pub refresh_hz: u32,
+        pub internal: bool,
+    }
+
+    pub struct CrtcState {
+        _private: (),
+    }
+
+    pub struct Framebuffer {
+        _private: (),
+    }
+
+    impl Framebuffer {
+        pub fn pitch(&self) -> u32 {
+            luna_gap!("a scan-out buffer object")
+        }
+
+        pub fn bytes_mut(&mut self) -> &mut [u8] {
+            luna_gap!("MEMORY_MAP of a scan-out buffer object")
+        }
+    }
+
+    pub struct Card {
+        _private: (),
+    }
+
+    impl Card {
+        pub fn open(path: &Path) -> io::Result<Self> {
+            luna_gap!("a display-controller object (mode set, page flip, vblank events)")
+        }
+
+        pub fn outputs(&self) -> io::Result<Vec<Output>> {
+            luna_gap!("display connector and mode enumeration")
+        }
+
+        pub fn create_framebuffer(&self, width: u32, height: u32) -> io::Result<Framebuffer> {
+            luna_gap!("scan-out buffer allocation")
+        }
+
+        pub fn destroy_framebuffer(&self, framebuffer: Framebuffer) {
+            luna_gap!("scan-out buffer release")
+        }
+
+        pub fn set_crtc(
+            &self,
+            output: &Output,
+            framebuffer: Option<&Framebuffer>,
+        ) -> io::Result<()> {
+            luna_gap!("display mode set and power-down")
+        }
+
+        pub fn page_flip(&self, output: &Output, framebuffer: &Framebuffer) -> io::Result<()> {
+            luna_gap!("vblank-synchronized page flip")
+        }
+
+        pub fn read_flip_events(&self) -> io::Result<usize> {
+            luna_gap!("page-flip completion as wait_events::READABLE")
+        }
+
+        pub fn set_master(&self, master: bool) -> io::Result<()> {
+            luna_gap!("exclusive display ownership handoff for session switching")
+        }
+
+        pub fn save_crtc(&self, output: &Output) -> io::Result<CrtcState> {
+            luna_gap!("reading the current display configuration")
+        }
+
+        pub fn restore_crtc(&self, state: &CrtcState) -> io::Result<()> {
+            luna_gap!("restoring the console display configuration")
+        }
+    }
+
+    impl AsFd for Card {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable display object")
+        }
+    }
+}
+
+pub mod input {
+    use crate::input::{AbsRange, RawInputEvent};
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::path::Path;
+
+    pub struct InputDevice {
+        _private: (),
+    }
+
+    impl InputDevice {
+        pub fn open(path: &Path) -> io::Result<Self> {
+            luna_gap!("a keyboard/pointer event-stream object (i8042 has no user device yet)")
+        }
+
+        pub fn name(&self) -> String {
+            luna_gap!("input device identity")
+        }
+
+        pub fn supports(&self, kind: u16, code: u16) -> bool {
+            luna_gap!("input capability bitmaps")
+        }
+
+        pub fn has_property(&self, property: u16) -> bool {
+            luna_gap!("input device properties")
+        }
+
+        pub fn abs_range(&self, axis: u16) -> Option<AbsRange> {
+            luna_gap!("absolute axis ranges")
+        }
+
+        pub fn grab(&self, exclusive: bool) -> io::Result<()> {
+            luna_gap!("exclusive input delivery")
+        }
+
+        // The stub never pushes, but the signature must match the Linux backend.
+        #[allow(clippy::ptr_arg)]
+        pub fn read(&mut self, out: &mut Vec<RawInputEvent>) -> io::Result<()> {
+            luna_gap!("nonblocking input event reads")
+        }
+    }
+
+    impl AsFd for InputDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable input stream")
+        }
+    }
+}
+
+pub mod vt {
+    use std::io;
+
+    pub struct Console {
+        _private: (),
+    }
+
+    impl Console {
+        pub fn open_controlling() -> io::Result<Self> {
+            luna_gap!("a seat/session-switch service replacing Linux VT ioctls")
+        }
+
+        pub fn number(&self) -> u16 {
+            luna_gap!("session identity")
+        }
+
+        pub fn enter_graphics(&mut self) -> io::Result<()> {
+            luna_gap!("console graphics mode and session-switch notifications")
+        }
+
+        pub fn acknowledge_release(&self) -> io::Result<()> {
+            luna_gap!("session release acknowledgement")
+        }
+
+        pub fn acknowledge_acquire(&self) -> io::Result<()> {
+            luna_gap!("session acquire acknowledgement")
+        }
+
+        pub fn switch_to(&self, number: u16) -> io::Result<()> {
+            luna_gap!("session switching")
+        }
+
+        pub fn restore(&mut self) {
+            luna_gap!("console text-mode restore")
+        }
     }
 }

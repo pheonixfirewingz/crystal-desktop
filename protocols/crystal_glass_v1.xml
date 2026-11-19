@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="crystal_glass_v1">
+  <copyright>
+    Crystal Desktop frosted-glass region protocol (GPL-3.0-or-later).
+  </copyright>
+  <interface name="crystal_glass_v1" version="1">
+    <description summary="client-declared frosted-glass surface regions">
+      Allows Crystal clients to declare rounded glass regions on a wl_surface.
+      Each region in the packed array is 24 bytes (native endian):
+        [x: i32, y: i32, width: u32, height: u32, radius: u32, kind: u32]
+      where kind is:
+        0 = frame, 1 = sidebar, 2 = page, 3 = panel, 4 = read, 5 = onyx.
+      At most 64 regions may be set per surface.
+    </description>
+    <request name="set_regions">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="regions" type="array"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>

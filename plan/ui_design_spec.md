@@ -1,477 +1,832 @@
-# Crystal Desktop — UI/UX Design Specification
+# Crystal Desktop — UI/UX Design Specification ("Crystal Glass")
 
-## Design Language: Glassmorphism + Deep Space
+This spec is the source of truth for Crystal's look, layout, and behavior.
+`web-demo/` is its interactive reference: open `web-demo/index.html` in a
+browser. When the two disagree, fix whichever one is wrong. Do not let them
+drift apart.
 
-> Frosted glass panels floating over a deep space backdrop.
-> Crystal-clear, cold, premium. Inspired by the name itself.
+> **Migration note.** `crystal-shell` and the apps still draw the earlier
+> layout: a 32px top bar, a floating dock, notifications at the top right,
+> light and dark themes, and three workspaces. This spec replaces all of
+> that. `plan/build_prompts.md` is the step-by-step plan for building it,
+> starting with the from-scratch app framework described in
+> `plan/crystal_ui_framework.md`.
 
----
+## Goal
 
-## Color System
+Crystal should look like a current desktop and run within a 2005 machine's
+budget. Priorities are ranked as in `CLAUDE.md`:
 
-### Dark Mode Palette (Default)
+1. **Energy.** An idle desktop costs zero CPU wakeups.
+2. **Memory.** Every resident buffer must be needed.
+3. **Looks.** Frosted glass, rounded corners, and calm motion.
+
+When a visual idea costs energy or memory, the design changes, not the
+budget. Each section below says how it stays cheap.
+
+## Design language
+
+- **Frosted glass** in the spirit of Apple's Liquid Glass: translucent
+  surfaces that blur and saturate whatever lies beneath. Each surface has a
+  bright specular rim on its top edge, a faint inner edge, a slightly darker
+  bottom edge, and a soft drop shadow. The glass carries the personality, so
+  the content can stay calm and legible.
+- **Fully adaptive, no light or dark mode.** The wallpaper decides the
+  look. Bright wallpapers get clear glass and dark text, dark wallpapers get
+  smoked glass and light text, and everything in between is derived from
+  the wallpaper's brightness (see [Adaptive look](#adaptive-look)).
+- **Windows 11 shapes:** rounded corners everywhere, a taskbar with its apps
+  centered, a Start menu above it, and window controls on the right.
+- **Hyprland behavior:** numbered workspaces, dwindle tiling, and Hyprland's
+  default keybindings.
+- **iOS notifications:** banners drop in at the top center, wait a few
+  seconds, then move into a notification centre that slides down from the
+  top.
+- **iOS phone navigation:** on phone-sized screens, apps run full screen.
+  A home bar at the bottom edge leads to the home screen and a card-based
+  app switcher. Phones have no workspaces.
+- Sentence case everywhere. No all-caps labels.
+
+## Logo
+
+The Crystal logo is a crystal: a hexagonal crystal point seen from the
+front, with a pointed top and bottom and six flat facets lit from the top
+left.
 
 ```
-Background layers:
-  Base:       #0a0b0f   ← near-black, deep space
-  Surface:    #12141f   ← midnight blue-black
-  Surface+1:  #1a1d2e   ← slightly lighter panels
-  Surface+2:  #222540   ← elevated cards, dropdowns
-
-Glass overlays (applied on top of background via alpha):
-  Glass:      rgba(255, 255, 255, 0.06)   ← frosted panel fill
-  Glass-md:   rgba(255, 255, 255, 0.10)   ← hover state
-  Glass-hi:   rgba(255, 255, 255, 0.15)   ← active/selected
-
-Glass border (inner highlight):
-  Border:     rgba(255, 255, 255, 0.15)   ← top+left edges only (1px)
-  Border-dim: rgba(255, 255, 255, 0.07)   ← other edges / unfocused
-
-Accent (primary):
-  Cyan:       #00d4ff   ← primary accent
-  Cyan-dim:   #0099bb   ← pressed state
-  Cyan-glow:  rgba(0, 212, 255, 0.25)   ← glow/shadow color
-
-Text:
-  Primary:    #e8eaf0   ← main text
-  Secondary:  #9ba3b5   ← labels, placeholders
-  Disabled:   #4d5568   ← inactive elements
-  On-accent:  #0a0b0f   ← text on cyan button fills
-
-Semantic:
-  Success:    #00e676   ← green
-  Warning:    #ffab00   ← amber
-  Error:      #ff5252   ← red
-  Info:       #00d4ff   ← same as accent
-
-Shadow:
-  Shadow:     rgba(0, 0, 0, 0.50)   ← universal drop shadow
+        ▲            facet fills (accent = A)
+      ╱ │ ╲            1 top left       A 28% + white
+    ╱ 1 │ 2 ╲          2 top right      A 50% + white
+   │    │    │         3 body left      A 68% + white
+   │ 3  │  4 │         4 body right     A
+   │    │    │         5 bottom left    A 85% + black
+    ╲ 5 │ 6 ╱          6 bottom right   A 70% + black
+      ╲ │ ╱
+        ▼
 ```
 
-### Light Mode Palette
+- **Geometry (24-unit grid):** top point (12, 1.5), shoulders (4.5, 7) and
+  (19.5, 7), waist (4.5, 16.5) and (19.5, 16.5), bottom point (12, 22.5). The
+  center ridge runs from (12, 9) to (12, 18).
+- **Color:** every facet is derived from the accent, so the logo follows
+  the user's accent color. The shipped icon files use system blue:
+  `#b9d3fb`, `#86b2f4`, `#5c95ef`, `#0a66e8`, `#0957c6`, `#0747a3`.
+- **Sizes:** 22px on the Start button, 20px beside the wordmark, 16px as
+  the favicon or app-list icon. It is drawn flat, with no outline, glow, or
+  gradient inside a facet, so it stays crisp at small sizes and costs only
+  six filled polygons to draw.
+- **Wordmark:** "Crystal" in the UI face, semibold, set to the right of the
+  logo with an 8px gap.
 
-```
-Background layers:
-  Base:       #f0f4ff   ← pale blue-white
-  Surface:    #ffffff   ← clean white panels
-  Surface+1:  #e8eef8   ← inset areas
-  Surface+2:  #dde5f5   ← elevated cards
+## Supported screens
 
-Glass overlays:
-  Glass:      rgba(255, 255, 255, 0.70)
-  Glass-md:   rgba(255, 255, 255, 0.85)
-  Glass-hi:   rgba(255, 255, 255, 0.95)
+Crystal lays out in logical pixels and scales to the panel.
 
-Glass border:
-  Border:     rgba(0, 0, 0, 0.10)
-  Border-dim: rgba(0, 0, 0, 0.05)
+| Class | Physical | Scale | Logical layout | Layout mode |
+|---|---|---|---|---|
+| Phone (portrait) | 1170×2532 (typical) | 300% | 390×844 | Phone |
+| 720p laptop | 1280×720 | 100% | 1280×720 | Desktop |
+| 1080p laptop | 1920×1080 | 100% | 1920×1080 | Desktop |
+| 1440p | 2560×1440 | 125% | 2048×1152 | Desktop |
+| 4K | 3840×2160 | 200% | 1920×1080 | Desktop |
 
-Accent: same cyan (#00d4ff) — works on light too
+- The minimum desktop size is 1280×720 logical. Each screen can be up to
+  4K (3840×2160). v1 drives one screen at a time. Multiple screens come in
+  v3 (see [Multiple screens](#multiple-screens-v3)).
+- **Phone mode** applies whenever the logical width is below 640px. It
+  changes the layout, not the visual language (see [Phone layout](#phone-layout)).
+- Scale factors are whole or quarter steps (100, 125, 150, 200, 300%) so
+  that glyph and icon caches stay small and reusable.
 
-Text:
-  Primary:    #1a1d2e
-  Secondary:  #4d5568
-  Disabled:   #9ba3b5
-  On-accent:  #0a0b0f
-```
+## Color tokens
 
----
-
-## Blur System
-
-Blur intensity is **configurable** as a scale factor in `config.json`:
-
-```json
-"blur": {
-  "enabled": true,
-  "scale": 1.0
-}
-```
-
-| Scale | Blur Radius (Gaussian σ) | Feel |
+| Token | Bright side (clear glass) | Dim side (smoked glass) |
 |---|---|---|
-| 0.0 | 0px | Disabled (flat) |
-| 0.5 | 6px | Subtle hint |
-| 1.0 | 12px | **Default — moderate** |
-| 1.5 | 18px | Heavy frosted glass |
-| 2.0 | 24px | Maximum immersion |
+| `glass` (body tint over blur) | `rgba(255,255,255,0.46)` | `rgba(28,30,40,0.48)` |
+| `glass hi` (top of the gradient) | `rgba(255,255,255,0.72)` | `rgba(60,64,80,0.55)` |
+| `glass strong` (no-blur fallback) | `rgba(248,249,252,0.86)` | `rgba(30,32,42,0.86)` |
+| `rim` (top highlight, 1px) | `rgba(255,255,255,0.95)` | `rgba(255,255,255,0.22)` |
+| `edge` (inner border, 1px) | `rgba(20,30,60,0.11)` | `rgba(255,255,255,0.11)` |
+| `shade` (bottom inner edge, 1px) | `rgba(20,30,60,0.06)` | `rgba(0,0,0,0.25)` |
+| `shadow` | `rgba(24,32,64,0.18)` | `rgba(0,0,0,0.45)` |
+| `hover` | `rgba(20,30,60,0.07)` | `rgba(255,255,255,0.09)` |
+| `press` / selected | `rgba(20,30,60,0.12)` | `rgba(255,255,255,0.15)` |
+| `window glass` (frame, title bar, sidebars) | `rgba(246,247,250,0.50)` | `rgba(26,27,34,0.52)` |
+| `window read` (text areas) | `rgba(250,251,253,0.92)` | `rgba(22,23,29,0.92)` |
+| `window page` (whitespace of bubble layouts) | `rgba(250,251,253,0.15)` | `rgba(22,23,29,0.15)` |
+| `window panel` (text bubbles) | `rgba(252,252,254,0.86)` | `rgba(32,33,41,0.86)` |
+| `window` (solid fallback) | `#f6f7fa` | `#1c1d23` |
+| `window 2` (solid fallback for panels) | `#eceef3` | `#25272f` |
+| `text` | `#15171c` | `#f2f3f6` |
+| `text 2` (secondary) | `#4f5462` | `#b4b8c3` |
+| `text 3` (disabled, hints) | `#80858f` | `#80848f` |
+| `accent` (configurable) | `#0a66e8` | `#4c96ff` |
+| `on accent` (text on accent fill) | `#ffffff` | `#06142b` |
+| `close hover` | `#c42b1c` | `#c42b1c` |
+| `ok / warn / error` | `#1f9d55 / #d97a00 / #d93a2f` | `#3ad07a / #ffad33 / #ff5c50` |
 
-The compositor's render pass samples the background framebuffer before drawing each glass surface, applies the Gaussian blur to that region, then composites the glass overlay on top.
+Crystal picks one side from the wallpaper (see [Adaptive look](#adaptive-look)).
+The table gives each side's values when the wallpaper is far from the
+middle. The glass, window, and card tokens then shift toward the middle as
+the wallpaper does. Everything else is fixed per side.
 
----
+The config `accent` value replaces the side's accent. Text on a custom
+accent is white. The shipped accent presets are system blue,
+violet `#7b5cff`, rose `#d9407a`, amber `#e0702a`, jade `#16a072`, and
+graphite `#5b6474`.
+
+There is no appearance setting. To change the look, change the wallpaper.
+
+## Glass material
+
+A glass surface is drawn in this order:
+
+1. **Backdrop:** blur what lies beneath the surface (config `blur`, default
+   28px radius), boost saturation by 1.7×, and composite the result only
+   where the surface is opaque. A shell surface's alpha is its shape mask.
+2. **Tint:** fill the shape with a vertical gradient from `glass hi` at the
+   top to `glass` at 46% of the height, then flat `glass`.
+3. **Edges:** a 1px `rim` line along the top inside edge, a 1px `edge`
+   outline, and a 1px `shade` line along the bottom inside edge.
+4. **Shadow:** offset 0/12, blur 32, spread −8, `shadow` color. Only
+   floating surfaces get one.
+
+With blur off (`blur: 0`, `--no-blur`, or power saver), step 1 is skipped
+and the fill becomes flat `glass strong`.
+
+### Adaptive look
+
+Crystal has no light or dark mode. Every color is derived from the
+wallpaper, and every value is computed when the glass cache is rebuilt
+(wallpaper or output change), never per frame.
+
+**1. Measure.** The compositor computes the mean luminance `L` (0 to 1) of
+the glass cache (the ¼-scale blurred wallpaper) under each surface.
+
+**2. Pick a side.** `L` above 0.5 selects the **bright side**: clear glass
+and dark text. Below 0.5 selects the **dim side**: smoked glass and light
+text. The switch has hysteresis. Crystal moves to the dim side only below
+0.45 and back to the bright side only above 0.55, so a wallpaper near the
+middle never makes the look flicker.
+
+**3. Tint toward the middle.** `k` measures how close the wallpaper is to
+the middle: 0 when far from it, 1 at it.
+
+- bright side: `k = clamp((0.85 − L) / 0.35)`
+- dim side: `k = clamp((L − 0.15) / 0.35)`
+
+As `k` rises, the glass tint shifts color and gains a little opacity, so
+text keeps its contrast over mid-brightness wallpapers:
+
+| Token | Bright side, k = 0 → 1 | Dim side, k = 0 → 1 |
+|---|---|---|
+| `glass` | `white` → `rgb(236,241,250)`, α 0.46 → 0.60 | `rgb(28,30,40)` → `rgb(50,53,66)`, α 0.48 → 0.62 |
+| `glass hi` | `white` → `white`, α 0.72 | `rgb(60,64,80)` → `rgb(80,84,100)`, α 0.55 |
+| `window glass` | `rgb(246,247,250)` → `rgb(234,239,248)`, α 0.50 → 0.64 | `rgb(26,27,34)` → `rgb(46,48,58)`, α 0.52 → 0.66 |
+| `window page` | `rgb(250,251,253)` → `rgb(236,241,250)`, α 0.15 → 0.27 | `rgb(22,23,29)` → `rgb(40,42,50)`, α 0.15 → 0.27 |
+
+**4. Shade the cards from the backdrop.** Crystal composites the glass
+layers over `L` to get the brightness `B` that text actually sits on.
+Bubbles (`window panel`) and reading layers (`window read`) take their
+brightness from `B`, with a slight cool tint
+(`grey(v) = [clamp(x - 3, 0, 255), x, clamp(x + 7, 0, 255)]` where
+`x = round(v × 255)`):
+
+- bright side: cards `B + 0.10` (between 0.80 and 0.97), reading layers
+  `B + 0.14` (between 0.90 and 0.98);
+- dim side: cards `B + 0.06` (between 0.14 and 0.36), reading layers
+  `B − 0.02` (between 0.08 and 0.20).
+
+Cards therefore sit one step off the frost around them and fit the shading,
+while keeping contrast with the side's text.
+
+**5. Every piece of text adapts.** No text color is fixed:
+
+- text on glass, windows, and cards uses the side's `text` tokens;
+- text straight on the wallpaper (desktop icon labels and their glyphs)
+  uses the side's `text`, with a soft halo in the opposite tone (light
+  halo on the bright side, dark halo on the dim side);
+- text on an accent fill (the active workspace, badges, the selected
+  sidebar row) uses `on accent`;
+- text on a preview of another wallpaper (wallpaper thumbnails) follows
+  that wallpaper's own brightness, not the desktop's.
+
+Acceptance: every visible text element's color must fall on the correct
+side of 0.5 luminance for the surface it sits on.
+
+With blur off, or in power saver, the side still comes from the wallpaper,
+but glass becomes the solid `glass strong`, windows the solid `window`,
+and cards `window 2`.
+
+### Keeping glass cheap
+
+- **Blur the wallpaper once.** The default backdrop for shell glass is a
+  cached copy of the wallpaper, blurred and stored at ¼ resolution (1/16 of
+  the pixels). A Gaussian blur at 28px loses nothing at that scale. The
+  cache is rebuilt only when the wallpaper or the output size
+  changes. At 1080p it costs about 0.5 MB.
+- **Live blur only where a window is underneath.** When a glass surface
+  overlaps a window (a menu over an app, one window over another), that region
+  is blurred live, also at ¼ resolution, and only inside the damaged
+  rectangles. The rule from `CLAUDE.md` stands: when damage touches a blur
+  region, the whole region is recomposed.
+- **The taskbar never needs live blur.** Tiled and maximized windows stop
+  above it, so in practice it always sits over the wallpaper.
+
+### Windows are frosted
+
+Every window is frosted glass by default, not only the shell. Text must
+still be easy to read, so a window has two layers:
+
+- **Window glass** covers the frame, the title bar, and sidebars. It is
+  the full frost: the blur at 50–52% tint, with the `rim` highlight on the
+  top edge.
+- **Reading layer** sits behind body text: the file grid, settings pages,
+  the terminal, and the editor. It adds a 92% tint on top of the window
+  glass, so only about 4% of the backdrop shows through. That is roughly a
+  tenth of the frame's frost, and never more than a fifth. The text area
+  keeps a hint of the wallpaper's color, and nothing behind the window
+  competes with the text.
+- **Bubble layout** is for apps whose text sits in cards, such as Refract
+  and Lattice.
+  The page whitespace is `window page`, a light 15% tint on top of the
+  window glass, so it reads as 55–60% frosted. The text goes in bubbles
+  (`window panel`, 86% tint), which bring the area behind the text back to
+  about the reading layer's density.
+
+**Exception: Onyx.** The terminal keeps its classic see-through look: one
+even layer of the `window` color at 72% over the blur, with no reading
+layer and no line under the title bar. It is a little less legible than
+other apps, which is acceptable for a terminal. Users can install another
+terminal if they want something different. See `onyx_design_spec.md`.
+
+Text contrast on the reading layer and in bubbles must meet WCAG AA (4.5:1 for body text)
+against the brightest and darkest parts of every shipped wallpaper. If a
+wallpaper fails, the reading tint goes up, not the text weight.
+
+With blur off, or in power saver, all three window layers become the solid
+`window` and `window 2` colors, and nothing is blurred.
+
+## Icons
+
+Icons are simple solid glyphs in the style of **Font Awesome**. They are
+not tiles: there is no coloured rounded square behind an icon, no gradient,
+and no gloss.
+
+- **Icon set:** Font Awesome Free 6, Solid style (plus the Bluetooth glyph
+  from its Brands set). The icons are CC BY 4.0, which is compatible with
+  GPL-3.0. Attribution goes on Refract › About. Only the glyphs Crystal
+  uses (about 40) ship, as SVG paths. Each is rasterized once per size into
+  the bounded icon cache.
+- **UI icons** (tray, menus, toolbars, Quick Settings, file types) take the
+  current text color: `text`, `text 2`, or `on accent` on accent fills.
+- **App and category icons** are one glyph in one color, with no
+  background:
+
+| Item | Glyph | Color |
+|---|---|---|
+| Onyx | `terminal` | `text` |
+| Lattice | `folder` | `#3d8bf2` |
+| Refract | `gear` | `text 2` |
+| Beryl | `pen-to-square` | `#f0a01c` |
+| Appearance | `circle-half-stroke` | `text` |
+| Desktop & Windows | `table-columns` | `text` |
+| Wallpaper | `image` | `#17a2e6` |
+| Notifications | `bell` | `#e5483e` |
+| Displays | `display` | `#2f7cf0` |
+| Battery | `battery-three-quarters` | `#22a85a` |
+| About | `circle-info` | `text 2` |
+
+- **Sizes:** 20px glyph in a 26–28px taskbar cell, 30px in banners,
+  notification cards, and Start, 14–15px in sidebars and title bars, and
+  36px for file-grid items. Glyphs are centered in a square box so rows
+  line up whatever the glyph's width.
+- **Exceptions:** window controls (minimize, maximize, close) stay thin
+  1.4px line glyphs, as on Windows. The Crystal logo is its own artwork
+  (see [Logo](#logo)).
+- **Tiling layout button and Quick Settings radio cards** use small
+  diagrams, not icons.
 
 ## Typography
 
-**Font**: JetBrains Mono (FreeType2, loaded from user config path)
+The UI face is **Geist** (SIL OFL), with Adwaita Sans, Cantarell, and the
+system sans as fallbacks. The terminal face is **Geist Mono**, with
+JetBrains Mono as a fallback. `CRYSTAL_FONT` overrides the UI face. Two
+faces, a bounded glyph cache, and no other fonts in the shell.
 
-Default font path in config:
-```json
-"font": "/usr/share/fonts/JetBrainsMonoNerdFont-Regular.ttf",
-"font_scale": 1.0
-```
-
-**Type Scale** (multiplied by `font_scale`):
-
-| Token | Base Size | Use |
+| Token | Size / weight | Use |
 |---|---|---|
-| `text-xs` | 11px | Captions, tooltips |
-| `text-sm` | 12px | Labels, badges |
-| `text-base` | 13px | Body text, buttons |
-| `text-md` | 15px | Panel titles, section headers |
-| `text-lg` | 18px | Dialog titles |
-| `text-xl` | 22px | Large display text |
+| `caption` | 11px / 400 | timestamps, secondary taskbar text |
+| `body` | 13px / 400 | default text, menus, title bars |
+| `label` | 13px / 600 | notification titles, section headers |
+| `title` | 20px / 600 | settings page titles |
+| `clock` | 52px / 300 | notification centre clock |
 
-Font weight: 400 Regular for body, 500 Medium for titles, 700 Bold for emphasis.
+Digits that change in place (the clock, battery, counters) use tabular
+figures.
 
----
+## Geometry
 
-## Spacing System
+| Element | Value |
+|---|---|
+| spacing grid | 4px |
+| window radius | 12px (0 when maximized, fullscreen, or on a phone) |
+| taskbar radius | 16px (22px on phone) |
+| popover radius (Start, Quick Settings) | 18px |
+| notification centre radius | 26px |
+| notification banner / card radius | 20px / 18px |
+| button and field radius | 10px |
+| tiling gaps | 10px outer, 10px between windows |
 
-4px base grid. All layout values are multiples:
+## Desktop layout
 
-| Token | Value | Use |
+```
+┌──────────────────────── banner (top center) ────────────────────────┐
+│                         ╭──────────────╮                            │
+│                         ╰──────────────╯                            │
+│   windows (tiled or floating), workspace 1…9                        │
+│                                                                     │
+│ ╭─────────────────────────────────────────────────────────────────╮ │
+│ │ ①②③④⑤ │ ▦     ▣ Start  apps…           Wi-Fi Vol Bat 84%  12:57 │ │
+│ ╰─────────────────────────────────────────────────────────────────╯ │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+There is no top bar. Removing it frees 32px of screen and removes a whole
+surface to draw and keep in memory. The clock and status live in the
+taskbar, and notifications use the top edge.
+
+## Multiple screens (v3)
+
+Not part of v1. This section records the intended design so that v1
+choices don't block it.
+
+- Each screen has its own scale, wallpaper buffer, glass cache, and
+  taskbar. Each taskbar shows that screen's workspaces and the clock. The
+  status button and Start open on the screen they are clicked on.
+- Workspaces follow Hyprland. Numbers are global, and each workspace lives
+  on one screen. Super+1…9 focuses the workspace, wherever it is. A new
+  screen opens on the lowest unused number.
+- Focus follows the pointer between screens. Super+Shift+1…9 can move a
+  window to a workspace on another screen.
+- Banners and the notification centre appear on the screen that has focus.
+  There is only one notification list.
+- A screen that is off (idle blank, or a closed lid) draws nothing until it
+  wakes.
+- The memory ceiling grows with every screen (see
+  [Efficiency budget](#efficiency-budget)).
+
+## Taskbar
+
+- Floats 8px above the bottom edge and 8px from each side. It is 48px high,
+  with a 16px radius, glass, and a shadow. It reserves 64px at the bottom.
+- The grid has three columns. Left and right take equal width, so the
+  center group stays exactly centered (as on Windows 11).
+- **Left:** the workspace switcher, a 1px divider, then the layout button.
+  - The switcher shows workspaces 1–5, plus any higher workspace that is
+    occupied or active. Each one is a 24px pill showing its number in
+    `text 3`. An occupied workspace shows a 4px dot after the number. The
+    active workspace is a 36px `accent` pill. Scrolling over the switcher
+    moves to the next or previous workspace.
+  - The layout button shows the current mode's icon (three tiles, or two
+    overlapping windows). Clicking it toggles between tiling and floating.
+- **Center:** the Start button (the Crystal logo, 22px; see [Logo](#logo)),
+  then pinned apps, then running apps that are not pinned.
+  Each item is a 44×40 cell around a 26px icon tile.
+  - Running indicator: a 6×3 pill 3px above the bottom edge, in `text 3`.
+    The focused app's indicator grows to 16×3 and turns `accent`.
+  - Click: launch the app, focus its window, or move to the workspace that
+    has its window. If the app is already focused, clicking cycles through
+    its windows. In floating mode, clicking an app with one focused window
+    minimizes it.
+  - Middle-click opens a new window. Right-click opens a menu with "New
+    window" and "Close window".
+- **Right:** a status button (Do not disturb moon when on, Wi-Fi, volume,
+  battery icon, and percentage) that opens Quick Settings. Then the clock
+  button: time over a short date (`12:57` / `Thu 19 Nov`), with an unread
+  count badge on its left. The clock button opens the notification centre.
+
+## Start menu
+
+- Opens from the Start button, a Super tap, or Super+R. It is 600px wide,
+  centered, and sits 8px above the taskbar. It has an 18px radius, glass,
+  and 20px padding.
+- **Search** field at the top (40px, 12px radius, `hover` fill). It has
+  focus when the menu opens. Typing replaces the body with results in three
+  groups: apps, settings actions ("Use tiling layout", "Change wallpaper",
+  "Do not disturb", "Power saver"…), and recent files. Arrow keys move the
+  selection and Enter runs it.
+- **Pinned:** a 6-column grid of 44px tiles with labels.
+- **Recent:** a 2-column list of recently opened files, each with a 32px
+  type icon, the file name, and its folder.
+- **Footer:** the user's avatar and name on the left, and a power button
+  on the right (Lock, Sleep, Restart, Shut down).
+- Escape, a click outside, or the Start button closes it.
+
+## Quick Settings
+
+Replaces the separate tray popups. See `tray_widgets_design_spec.md`.
+
+## Window management
+
+### Two layouts, one switch
+
+Every workspace uses the global **layout mode**:
+
+- **Tiling** (Hyprland dwindle). Each new window splits the space of the
+  previous one along its longer side. Gaps are 10px. Tiles fill the area
+  between the top edge and the taskbar.
+- **Floating** (Windows). Windows have their own position and size, overlap,
+  and can be dragged, resized, snapped, maximized, and minimized.
+
+You can switch modes from the taskbar layout button, the radio cards in
+Quick Settings, Refract › Desktop & Windows, the desktop menu, Start search, or
+Super+Shift+Space. Switching is instant and never moves a window:
+
+- **Tiling → floating:** each window keeps its tiled rectangle as its
+  floating geometry, so nothing jumps. You then drag from there.
+- **Floating → tiling:** windows animate into the dwindle layout. Their
+  floating geometry is remembered for the next switch.
+
+A short on-screen pill ("Tiling" or "Floating windows") confirms the
+switch for 1.1s.
+
+In tiling mode, Super+V floats or re-tiles one window, as in Hyprland.
+Floating windows sit above the tiles.
+
+### Window frame
+
+- **Title bar:** 30px, transparent over the window glass, with a 1px
+  `edge` line below. It shows a 16px app glyph at x=10, then the title in
+  12.5px `body` (`text` when focused, `text 2` when not).
+- **Controls (right):** three 40×30 zones for minimize, maximize, and close,
+  drawn as 12px line glyphs. Hover fills a zone with `hover`. Close hover
+  fills with `close hover` and turns the glyph white. In tiling mode, tiled
+  windows show only close.
+- **Frame:** a 1px `edge` ring. A focused floating window has the full
+  shadow. A focused tiled window adds a 1.5px `accent` ring, so keyboard
+  focus is visible without a glow.
+- Double-clicking the title bar maximizes or restores a window (floating).
+  Right-clicking it opens the window menu: float/tile, maximize,
+  fullscreen, move to workspace, and close.
+- Resize from the bottom-right corner, or with Super+right-drag.
+
+### Snapping (floating)
+
+Drag a window until the pointer touches the left or right edge to snap it
+to that half, or the top edge to maximize. A translucent accent preview
+shows the target while you drag. Super+Shift+arrows snap from the
+keyboard: left/right halves, up to maximize, and down to restore or
+minimize.
+
+### Moving tiles
+
+In tiling mode, dragging a tiled window's title bar (or Super+drag
+anywhere on it) over another tile swaps the two. Super+Shift+arrows swap
+with the neighbor in that direction. Super+J flips the first split.
+
+### Workspaces
+
+Workspaces 1–9, as in Hyprland. Each keeps its own windows and layout.
+Switching slides the old workspace out and the new one in horizontally
+over 240ms. With motion off, the switch is instant.
+
+## Keyboard shortcuts
+
+Super is the logo key. The Hyprland defaults are kept so muscle memory
+transfers. The Windows-style keys for shell panels come in addition.
+
+| Keys | Action | Source |
 |---|---|---|
-| `space-1` | 4px | Inline padding, icon gaps |
-| `space-2` | 8px | Button padding, list item gaps |
-| `space-3` | 12px | Card inner padding (small) |
-| `space-4` | 16px | Card inner padding (default) |
-| `space-6` | 24px | Section spacing |
-| `space-8` | 32px | Large gaps |
-| `space-12` | 48px | Panel padding |
-| `space-16` | 64px | Page-level spacing |
+| Super (tap) | Start | Windows |
+| Super+R | Start with search | Hyprland (`menu`) |
+| Super+Q | Open Onyx (terminal) | Hyprland |
+| Super+E | Open Lattice (files) | Hyprland |
+| Super+C | Close window | Hyprland (`killactive`) |
+| Super+V | Float or tile the window | Hyprland (`togglefloating`) |
+| Super+J | Flip the split | Hyprland (`togglesplit`) |
+| Super+F | Fullscreen | common Hyprland binding |
+| Super+Arrows | Move focus | Hyprland (`movefocus`) |
+| Super+Shift+Arrows | Swap window (tiling), snap (floating) | Hyprland / Windows |
+| Super+1…9 | Go to workspace | Hyprland |
+| Super+Shift+1…9 | Send window to workspace | Hyprland |
+| Super+Scroll | Next or previous workspace | Hyprland |
+| Super+drag | Move window, or swap tiles | Hyprland |
+| Super+right-drag | Resize a floating window | Hyprland |
+| Super+Shift+Space | Switch tiling ↔ floating | Crystal |
+| Super+A | Quick Settings | Windows |
+| Super+N | Notification centre | Windows |
+| Super+Tab | App switcher (phone layout) | Crystal |
+| Esc | Close the open panel | — |
 
----
+Right Alt also acts as Super on keyboards without a logo key. In the web
+demo, either Alt key acts as
+Super, because the host desktop usually keeps the Super key.
 
-## Corner Radii
+## Notifications
 
-| Token | Value | Applied to |
+Notifications follow iOS. They are designed to cost nothing while they
+wait.
+
+### Banners
+
+- A banner drops in at the top center, 10px from the edge. It is 380px
+  wide, with a 20px radius and glass. It shows a 30px app glyph, the app
+  name, `now`, a bold title, and up to two lines of body text.
+- It stays for the banner time (default 5s; 3, 5, or 8s in Refract), then
+  lifts away and moves into the notification centre. **One deadline timer**
+  drives this. There is no countdown bar or other progress animation,
+  because each would cost a redraw per frame.
+- Hovering pauses the timer. Swiping it up, or clicking its ✕, dismisses
+  it to the centre now. Clicking the banner opens the app and removes the
+  notification.
+- Only one banner shows at a time. A new banner replaces the current one,
+  and the replaced banner goes straight to the centre. A burst of
+  notifications therefore costs one surface, not a stack.
+- With Do not disturb on, no banner appears. The notification goes to the
+  centre and the unread badge counts it.
+- Enter: 280ms drop with fade and slight scale. Exit: 220ms lift. With
+  motion off, both are instant.
+
+### Notification centre
+
+- Opens from the clock button, Super+N, or (on phones) the left side of
+  the status strip. It slides down from the top center: 420px wide, a 26px
+  radius, glass, and a light scrim behind it. Opening it clears the unread
+  badge.
+- **Header:** a large clock (52px, light weight) over the full date.
+- **Bar:** a "Do not disturb" pill toggle and "Clear all".
+- **List:** notifications grouped by app, newest first.
+  - A group of one shows a single card.
+  - A larger group collapses into a **stack**: the newest card with one or
+    two thinner cards peeking out underneath, and "N more from App" below.
+    Clicking the stack expands the group into a header ("Show less",
+    "Clear") followed by every card.
+  - Cards show ✕ on hover. Clicking a card opens the app.
+- **Empty state:** a bell icon and "No notifications".
+
+### Why this is cheap
+
+- The centre is drawn only while it is open. When closed, a notification
+  is just text in a list: app id, title, body, and timestamp.
+- History is bounded at 50 notifications. The oldest are dropped. No
+  images are kept, and the app glyphs come from the shared icon cache.
+- Relative times ("5 min ago") are computed when the centre opens. They do
+  not tick while it is open.
+- Grouped stacks draw one full card per group.
+- D-Bus `Notify` calls coalesce. A burst wakes the shell once.
+
+## Phone layout
+
+Phone mode applies when the logical width is below 640px. It follows iOS.
+
+### Rules
+
+- **No workspaces.** The workspace switcher and the layout button are
+  hidden, Super+1…9 does nothing, and every open window belongs to one
+  flat list. The desktop's workspace assignments are kept and come back
+  when the screen grows.
+- **One app at a time, full screen.** The focused app fills the area
+  between the status strip and the home bar, with no title bar and no
+  radius (the panel's own corners frame it). Tiling and floating do not
+  apply.
+- **No floating windows.** Floating is off on phones, along with every way
+  to reach it: the layout cards in Quick Settings and Refract, the desktop
+  menu item, the Start search actions, Super+Shift+Space, and Super+V.
+  Refract › Desktop & Windows reads "Window layout: Full screen". The
+  user's desktop choice of tiling or floating is kept and comes back when
+  the screen is desktop-sized again.
+- **Status strip:** 36px at the top, glass. The time (with the unread
+  count) is on the left and opens the notification centre. Do not disturb,
+  Wi-Fi, and battery are on the right and open Quick Settings, as on iOS.
+- Banners, the notification centre, Start, and Quick Settings span the
+  width minus 8px on each side.
+
+### Home screen and dock
+
+- When no app is in front, the **home screen** shows the wallpaper,
+  Lattice desktop icons, and the **dock**: the taskbar at 56px high with a
+  22px radius, holding Start and the app glyphs. Tapping an app glyph opens
+  it, or brings back its existing window.
+- While an app is in front, the dock slides away (220ms) and the
+  **home bar** takes its place: a 134×5 pill centered in a 24px strip at
+  the bottom edge, in `text` at 70% opacity.
+
+### Home bar gestures
+
+| Gesture on the home bar | Result |
+|---|---|
+| Short swipe up (24–140px) | Go home. The app stays open. |
+| Long swipe up (more than 140px), or a tap | Open the app switcher |
+| Swipe sideways (more than 60px) | Previous or next open app |
+| Super+Tab | Open or close the app switcher |
+
+While you swipe up, the app shrinks and rises with your finger. That gives
+direct feedback without an animation running on its own.
+
+### App switcher
+
+- A full-screen layer over a blurred backdrop. Open apps appear as cards in
+  a horizontal row that snaps to center, most recently used first. Each
+  card is 66% of the screen width, has a 22px radius and a shadow, and
+  carries the app glyph and name above it.
+- **Tap a card** to open that app. **Swipe a card up** to close the app.
+  The card flies up and the row closes the gap. Tapping empty space goes
+  home. Escape returns to the current app.
+- From the keyboard: arrows move between cards, Enter opens, Delete closes.
+- When the last card closes, the switcher goes home.
+- **Cards are snapshots.** Each shows the app's last presented frame,
+  scaled once when the switcher opens. Nothing in the switcher redraws
+  live, and every snapshot is freed when it closes.
+- Closing an app from inside the app (not from the switcher) returns home,
+  as on iOS.
+
+## Context menus
+
+One menu model drives every context menu. A menu has a header (title,
+subtitle, icon), an optional **quick-action strip**, and items. An item has
+a label, an icon, a shortcut hint, and optionally a check mark, a submenu,
+a disabled state, or the destructive style. The desktop and the phone draw
+the same model in two ways.
+
+### Desktop: right-click menu (Windows 11 style)
+
+- Glass, a 14px radius, 6px padding, 220–320px wide, kept 8px inside the
+  screen.
+- **Quick-action strip** on file menus: four 44×34 icon buttons along the
+  top (Cut, Copy, Rename, Delete), then a divider. Their tooltips carry the
+  shortcut ("Cut (Ctrl+X)").
+- **One control per action.** An action in the strip never repeats as a
+  row, on the desktop or the phone. Dividers left empty by this collapse.
+- **Rows:** 32px high, 10px horizontal padding, a 16px icon (or a check
+  mark for the chosen option), the label, and a right-aligned shortcut hint
+  in `text 3`. Destructive rows use `error`. Disabled rows are at 40%.
+- **Submenus** (New, View, Sort by, Open with) show a chevron. Hovering
+  the row opens a flyout to its right, or to its left if there is no room.
+- Escape, a click outside, or choosing an item closes the menu.
+
+### Phone: long-press action sheet (iOS style)
+
+- **Long-press** (480ms without moving more than 8px) on anything that has
+  a menu opens it. The tap that follows is swallowed.
+- The **action sheet** rises from the bottom (260ms) over a 30% black scrim,
+  8px from the edges:
+  - a header with the item's 36px glyph, name, and kind;
+  - the quick-action strip as four 60px buttons (icon over label);
+  - grouped rows: 50px high, label on the left at 16px, icon on the right,
+    groups separated by a 6px band. As on the desktop, actions in the strip
+    are not repeated as rows;
+  - a separate **Cancel** button below (54px, accent, semibold).
+- Choosing a row with a submenu slides its items in, with a back row at the
+  top named after the parent.
+- Tapping the scrim or Cancel closes the sheet.
+
+### Menus
+
+| Where | Items |
+|---|---|
+| File or folder | strip: Cut, Copy, Rename, Delete · rows: Open · Open in new window (folders) · Open with ▸ · Compress to ZIP · Copy path · Add to Places (folders) · Properties |
+| Item in Trash | Restore · Delete forever · Properties |
+| Empty space in a folder | View ▸ (Grid, List) · Sort by ▸ (Name, Date modified) · New ▸ (Folder, Text file) · Paste · Empty Trash (Trash only) · Open terminal here · Properties |
+| Places sidebar entry | Open · Open in new window · Remove from Places · Empty Trash (Trash) · Properties |
+| Empty desktop | View ▸ (Large, Medium, Small icons, Show desktop icons) · Sort by ▸ · New ▸ (Folder, Text file) · Paste · Open terminal · Open files · Switch to tiling/floating (desktop only) · Change wallpaper · Display settings · Personalize |
+| Desktop shortcut (Home, Projects, Trash) | Open · Open in new window · Empty Trash (Trash) · Properties |
+| Window title bar | Float/Tile · Maximize · Fullscreen · Move to workspace N · Close |
+| Taskbar app | New window · Close window(s) |
+
+Paste shows the clipboard item's name ("Paste “notes.txt”") and is
+disabled when the clipboard is empty. A cut item is drawn at 50% opacity
+until it is pasted.
+
+### Properties
+
+A 340px glass card (full width on phones) with the item's glyph, name, and
+kind, then rows for Type, Location, Size or Contains, and Modified, plus
+the original location for items in Trash, and a Close button. Escape or a
+click outside closes it.
+
+## Wallpapers
+
+The wallpaper sets the whole look, so the set covers both sides.
+
+| Wallpaper | Kind | Brightness | Look |
+|---|---|---|---|
+| Aurora (default) | gradient | 0.84 | bright side |
+| Midnight | gradient | 0.12 | dim side |
+| Dusk | gradient | 0.86 | bright side |
+| Ember | gradient | 0.10 | dim side |
+| Snow | gradient | 0.90 | bright side |
+| Nebula | image (`wallpaper.png`) | 0.06 | dim side |
+
+- Gradient wallpapers are rendered once at the output's resolution into
+  the wallpaper buffer and need no image file in memory. Images are decoded
+  once and scaled to the output.
+- User images work the same way. Their brightness is measured from the
+  glass cache like any other wallpaper.
+- Glass looks best over color, so the gradient wallpapers keep soft
+  saturated areas where the taskbar and popovers sit.
+
+## Motion
+
+| Element | Motion | Duration |
 |---|---|---|
-| `radius-sm` | 4px | Inputs, tags, small chips |
-| `radius-md` | 8px | Buttons |
-| `radius-lg` | 12px | **Windows, panels, dialogs** |
-| `radius-xl` | 16px | Launcher overlay, notifications |
-| `radius-full` | 9999px | Pill shapes (dock, badges) |
+| Popovers (Start, Quick Settings, centre) | fade with an 8–10px rise or drop | 160ms |
+| Banner in / out | drop / lift with fade | 280 / 220ms |
+| Window open / close | fade from 96% scale | 160ms |
+| Tiling relayout | rectangles glide to their new place | 200ms |
+| Workspace switch | horizontal slide | 240ms |
+| Phone dock hide / show | slide | 220ms |
+| Switcher card close | fly up | 200ms |
+| Hover | instant | — |
 
----
+All motion uses one ease-out curve, `cubic-bezier(0.2, 0.8, 0.2, 1)`. The
+`animations` config, `--no-animations`, reduced motion, and power saver
+disable all of it. Animations run only while something changes. Nothing
+loops or idles.
 
-## Shadow System
+## Efficiency budget
 
-Single universal shadow level for all floating surfaces:
+These are design targets. The acceptance runner should measure them once
+the shell implements this spec.
+
+### CPU and wakeups
+
+| State | Target |
+|---|---|
+| Idle, nothing changing | 0 wakeups/s in compositor and shell |
+| Clock | 1 wakeup per minute, on the minute |
+| Banner showing | 1 deadline timer, no per-frame work |
+| Notification centre open | redraws only on change |
+| Pointer moving over the desktop | cursor damage only |
+| Window drag at 60 Hz, 1080p | damage limited to the old and new window rectangles |
+| Power saver | blur off, motion off, frame rate capped at 30 Hz |
+
+### Memory
+
+The budget covers **Crystal itself**: compositor, shell, and notification
+daemon, with every buffer and cache they own, including scanout. Apps and
+their client buffers are not included.
+
+**Ceiling: 128 MB for one screen at about 1080p.** Bigger screens need more
+buffers, so the ceiling grows with total screen pixels. The same rule
+covers extra screens in v3:
 
 ```
-box-shadow: 0 8px 32px rgba(0, 0, 0, 0.50)
+ceiling = 64 MB fixed + 64 MB × (total screen pixels ÷ 1920×1080)
 ```
 
-Focused windows additionally get an accent glow:
-```
-glow: 0 0 0 2px #00d4ff, 0 0 24px rgba(0, 212, 255, 0.25)
-```
+Half of the 1080p ceiling is fixed (code, state, and caches that do not
+depend on the screen). The other half scales with pixels.
 
----
+**Estimated use per item**
 
-## Animations
-
-Animations are **configurable** in `config.json`:
-
-```json
-"animations": {
-  "enabled": true,
-  "speed_scale": 1.0
-}
-```
-
-At `speed_scale: 1.0`:
-
-| Action | Duration | Easing |
+| Item | Scales with | 1080p |
 |---|---|---|
-| Button hover | 100ms | ease-out |
-| Button press | 80ms | ease-in |
-| Window open | 220ms | cubic-bezier(0.34, 1.56, 0.64, 1) — spring |
-| Window close | 160ms | ease-in |
-| Workspace switch | 280ms | ease-in-out |
-| Notification in | 300ms | spring |
-| Notification out | 200ms | ease-in |
-| Focus ring appear | 120ms | ease-out |
-| Panel hover | 100ms | ease-out |
-
-When `enabled: false`, all transitions are instant (0ms). `speed_scale` multiplies all durations.
-
-### Window Open/Close
-
-- **Open**: scale from 95% → 100%, opacity 0 → 1. Origin: center of window.
-- **Close**: scale from 100% → 93%, opacity 1 → 0.
-
----
-
-## Widget Specifications
-
-### Button
-
-```
-Variants:
-  Primary:   glass fill (Glass) + cyan border (1px) + cyan label
-  Secondary: glass fill (Glass) + border (Border) + primary text
-  Ghost:     transparent + border on hover only
-  Danger:    glass fill + red border + red label
-
-Geometry:
-  Height:    32px (default), 24px (compact), 40px (large)
-  Padding:   8px 16px horizontal
-  Radius:    8px (radius-md)
-  Border:    1px
-
-States:
-  Rest:      Glass fill + Border (rgba white 0.15)
-  Hover:     Glass-md fill + scale(1.03) + accent glow shadow + brightness +10%
-  Active:    Glass-hi fill + scale(0.98) + instant
-  Disabled:  opacity 0.35, no interaction
-  Focus:     2px cyan outline + glow ring
-```
-
-### Text Input
-
-```
-Geometry:
-  Height:    36px
-  Padding:   8px 12px
-  Radius:    4px (radius-sm)
-  Border:    1px rgba(255,255,255,0.15)
-  Background: rgba(0,0,0,0.3)
-
-States:
-  Rest:      dark bg + dim border
-  Focus:     2px cyan border + rgba(0,212,255,0.15) glow
-  Error:     2px red border + rgba(255,82,82,0.15) glow
-  Disabled:  opacity 0.35
-
-Text:
-  Color: Primary (#e8eaf0)
-  Placeholder: Secondary (#9ba3b5)
-  Cursor: 1px cyan blinking (500ms on/off cycle)
-  Selection: rgba(0,212,255,0.3) highlight
-```
-
-### Scrollbar
-
-```
-Track: transparent (4px wide, appears on scroll)
-Thumb: rgba(255,255,255,0.25) — 4px wide
-Thumb hover: rgba(255,255,255,0.40) — expands to 8px
-Thumb radius: radius-full (pill shape)
-Fade out: 1.5s after last scroll event
-```
-
-### List / Menu Item
-
-```
-Height: 36px (default), 28px (compact)
-Padding: 8px 12px
-Rest: transparent background
-Hover: Glass-md (rgba white 0.10) + accent dot (4px circle, left edge, color: cyan)
-Selected: Glass-hi + accent dot + accent-colored text
-Keyboard nav: same as hover state
-Separator: 1px rgba(255,255,255,0.08) horizontal line
-```
-
-### Context Menu
-
-```
-Container: glass panel (Glass fill + Border + radius-lg + shadow)
-Min width: 200px
-Padding: 4px (vertical around items)
-Items: List item spec above
-```
-
----
-
-## Server-Side Window Decorations
-
-### Title Bar
-
-```
-Height:     28px
-Background: Glass fill (rgba white 0.06) — slightly more opaque than window body
-Border-bottom: 1px rgba(255,255,255,0.08)
-Blur region: same as window blur
-
-Layout (left to right):
-  [8px gap] [16px app icon] [6px gap] [window title text-sm] [flex grow] [control buttons] [8px gap]
-
-Window title:
-  Font: text-sm (12px), color: Secondary (#9ba3b5)
-  Active window: color: Primary (#e8eaf0)
-
-Draggable: full title bar except control button hit zones
-```
-
-### Window Control Buttons
-
-```
-Style: Text symbols only — no background at rest
-Symbols: – (U+2013 en dash), □ (U+25A1 white square), × (U+00D7 multiplication sign)
-Font size: 12px, JetBrains Mono
-Spacing: 16px between each symbol
-Padding: 4px (hit zone extends to full title bar height)
-
-Colors at rest: Secondary (#9ba3b5)
-Minimize hover: #ffab00 (warning amber)
-Maximize hover: #00e676 (success green)  
-Close hover:    #ff5252 (error red)
-
-Transition: color change 80ms ease-out
-```
-
-### Focus State
-
-```
-Focused window:   2px solid #00d4ff border + 0 0 24px rgba(0,212,255,0.25) glow
-Unfocused window: border: rgba(255,255,255,0.07), no glow, title text: Disabled color
-```
-
----
-
-## Shell (crystal-shell)
-
-### Panel
-
-```
-Position: Bottom edge, full width
-Height: 48px
-Background: Full-width unified glass panel (Glass-md + blur)
-Border-top: 1px border
-Shadow: 0 -4px 24px rgba(0,0,0,0.3)
-
-Layout:
-  Left area: [Workspace Indicator — horizontal dots]
-  Center area: [Launcher button] [App icons...]
-  Right area: [Tray status icons] [Clock]
-
-Dock / App Icons:
-  Size: 36x36px
-  Spacing: 4px
-  Background at rest: Transparent
-  Hover: Glass-hi background + scale(1.1) + translateY(-2px)
-  Open indicator: 6px wide, 3px high grey pill below icon
-  Active indicator: 16px wide, 3px high cyan pill below icon + cyan glow
-```
-
-
-
-### App Launcher (Super key)
-
-```
-Trigger: Super key or click launcher button
-Style: Full-screen frosted glass overlay (blur everything behind)
-Background: rgba(10, 11, 15, 0.85) + backdrop blur (heavy — scale * 1.5)
-
-Layout:
-  Top: Search bar (full-width, glass input, radius-xl) — auto-focused
-  Below: Grid of app icons
-  Bottom: Recent/pinned app section
-
-Grid:
-  Icon size: 64px (squircle masked, 22px radius)
-  Grid cell: 88px × 88px
-  Label: text-xs below icon, Secondary color
-  Hover: glass highlight + scale(1.08) + glow
-
-Animation:
-  Open: fade + scale from 97% in 220ms
-  Close: fade + scale to 97% in 160ms
-  Icon entrance: stagger 20ms per icon, slide up 8px + fade
-```
-
-### Notifications
-
-```
-Position: Top-center, 8px below top edge
-Style: Full-width glass pill — width: min(480px, screen-width - 32px)
-Background: Glass-md + blur + border + radius-xl
-Shadow: universal shadow + subtle accent glow
-
-Content:
-  [16px gap] [App icon 24px] [12px gap] [Title text-sm bold] [flex] [timestamp text-xs secondary]
-  Second line: [offset to icon] [Body text text-sm secondary]
-
-Behavior:
-  Slide in: from y=-100% → y=0 over 300ms (spring easing)
-  Auto-dismiss: after 4 seconds (progress indicator — thin cyan bar at bottom)
-  Swipe up: dismiss with velocity tracking
-  Click: open associated app
-  Stack: multiple notifications stack vertically with 8px gap
-```
-
----
-
-## Wallpaper
-
-```
-Config schema:
-{
-  "wallpaper": {
-    "mode": "static" | "schedule" | "url",
-    "path": "/path/to/image.jpg",
-    "schedule": [
-      { "month": 1, "path": "/wallpapers/january.jpg" },
-      { "month": 6, "path": "/wallpapers/summer.jpg" }
-    ],
-    "url": "https://source.unsplash.com/random/1920x1080",
-    "url_refresh": "first_boot" | "daily" | "weekly"
-  }
-}
-```
-
-Wallpaper is rendered as the bottom-most compositor layer before any glass surfaces.
-The compositor reads the image, uploads to a VkImage, and draws it scaled-to-fill.
-
----
-
-## Desktop
-
-```
-Right-click on empty desktop: glass context menu appears at cursor position
-Items:
-  • Change Wallpaper   → opens wallpaper picker dialog
-  • Open Launcher      → same as Super key
-  • Settings           → opens system settings app
-```
-
----
-
-## Design Token Summary (Zig constants in theme.zig)
-
-```zig
-pub const dark = Theme{
-    // Backgrounds
-    .base          = color(0x0a0b0f),
-    .surface       = color(0x12141f),
-    .surface_1     = color(0x1a1d2e),
-    .surface_2     = color(0x222540),
-
-    // Glass
-    .glass         = rgba(255, 255, 255, 0.06),
-    .glass_md      = rgba(255, 255, 255, 0.10),
-    .glass_hi      = rgba(255, 255, 255, 0.15),
-    .border        = rgba(255, 255, 255, 0.15),
-    .border_dim    = rgba(255, 255, 255, 0.07),
-
-    // Accent
-    .accent        = color(0x00d4ff),
-    .accent_dim    = color(0x0099bb),
-    .accent_glow   = rgba(0, 212, 255, 0.25),
-
-    // Text
-    .text_primary   = color(0xe8eaf0),
-    .text_secondary = color(0x9ba3b5),
-    .text_disabled  = color(0x4d5568),
-    .text_on_accent = color(0x0a0b0f),
-
-    // Semantic
-    .success       = color(0x00e676),
-    .warning       = color(0xffab00),
-    .error         = color(0xff5252),
-
-    // Shadow
-    .shadow        = rgba(0, 0, 0, 0.50),
-};
-```
+| crystal-comp code, state, and damage lists | fixed | 7 MB |
+| crystal-shell code and state | fixed | 5 MB |
+| Glyph cache (two faces, bounded) | fixed | 2 MB |
+| Icon cache (bounded) | fixed | 1 MB |
+| Notification history (50, text only) | fixed | 0.1 MB |
+| Scanout buffers (two XRGB8888) | pixels, per screen | 16.6 MB |
+| Shadow framebuffer (DRM backend today) | pixels, per screen | 8.3 MB |
+| Wallpaper buffer | pixels, per screen | 8.3 MB |
+| Glass cache (wallpaper blur at ¼ scale) | pixels, per screen | 0.5 MB |
+| Shell surfaces (taskbar plus one open panel, double-buffered) | pixels, per screen | 4.3 MB |
+| **Estimate** | | **≈ 53 MB** |
+
+**Estimate against the ceiling**
+
+| Screens | Estimate | Ceiling |
+|---|---|---|
+| 1 × 720p | 34 MB | 92 MB |
+| **1 × 1080p** | **53 MB** | **128 MB** |
+| 2 × 1080p (v3) | 91 MB | 192 MB |
+| 1 × 1440p | 82 MB | 178 MB |
+| Phone, 1170×2532 | 95 MB | 155 MB |
+| 1 × 4K | 167 MB | 320 MB |
+| 2 × 4K (v3) | 319 MB | 576 MB |
+
+The gap between the estimate and the ceiling is headroom for real-world
+overhead (allocator slack, the shell's per-window state, transient blur
+scratch). Exceeding the ceiling is a bug, like an idle wakeup.
+
+For scale, Windows XP's minimum was 128 MB of RAM for the entire system.
+
+## Cursor
+
+A classic arrow: white fill, a 1px dark outline, and a soft 1px-offset
+shadow, 12×19 logical px.
+
+## After v1
+
+These optimizations are not part of v1. The v1 budget above already
+includes the memory they would save.
+
+- **Drop the shadow framebuffer.** Repaint damage straight into the back
+  buffer, using buffer age. Saves one frame per screen (33 MB at 4K).
+- **Draw procedural wallpapers on demand** into damaged regions instead of
+  keeping a full wallpaper buffer. Saves another frame per screen.
+- **Release buffers on screens that are off.** Free the shadow framebuffer
+  and glass cache while a screen is blanked or the lid is closed.
+- **Hardware cursor plane.** Use the DRM cursor plane where the device has
+  one, so pointer motion alone redraws nothing.

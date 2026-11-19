@@ -1,0 +1,90 @@
+# Crystal Desktop
+
+Standalone GPL-3.0-or-later Rust workspace inside LunaOS, with its own
+`Cargo.toml`, lock file, and toolchain. Run commands from this directory.
+LunaOS root rules (`cargo xtask`, no crates.io) do not apply here.
+Background, build, and run instructions: `README.md`.
+
+## Priorities
+
+1. Energy: an idle desktop makes zero wakeups.
+2. Memory: every resident buffer must be needed.
+3. Everything else.
+
+The higher priority wins a trade-off. Say so in the change description.
+
+## Rules
+
+- Event loops block in `crystal_sys::poll::wait` on real descriptors. No
+  sleep loops, short read timeouts, or `WouldBlock` retries.
+- Timers only for real deadlines: clock minute, running animation,
+  idle blank, restart backoff, capture delay. Otherwise wait with `None`.
+- Cross-thread wakeups use `crystal_sys::poll::Waker` (eventfd).
+- Draw only damage (`Canvas::set_clip`). A blur region touched by damage is
+  recomposed whole.
+- Render only after the previous frame completes, and never while blanked
+  or on an inactive VT. Do not commit unchanged content.
+- Sample status at most once a minute. Prefer inotify, D-Bus signals, and
+  netlink.
+- Animations must be disabled entirely by `animations = false` and
+  `--no-animations`.
+- Reap every child process.
+- No full-frame allocations per frame. Fill shared memory in place
+  (`shm::pixel_memfd`, `shm::Mapping`). Bound every cache and queue.
+- One poll set, not a thread per object.
+- Never `mmap` peer memory. Read client `wl_shm` pools with positioned I/O.
+- No new third-party crates. The allowlist (`png`, `ttf-parser`,
+  `serde_json`) is closed and enforced by `crystal-acceptance --audit-lock`.
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `crystal-sys` | The only OS boundary: Linux in `src/linux/`, LunaOS stubs in `src/luna/` |
+| `crystal-comp` | Compositor: desktop core, inner Wayland server, nested/DRM/headless backends |
+| `crystal-wayland`, `crystal-protocol-gen` | Wayland wire format and protocol code generation |
+| `crystal-renderer` | Software canvas, glass, shapes, fonts, images |
+| `crystal-ui` | App framework: Wayland client, D-Bus, widgets |
+| `crystal-config` | Shared configuration |
+| `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
+| `crystal-onyx`, `crystal-lattice`, `crystal-refract` | Terminal, files, settings |
+| `crystal-acceptance` | Goldens, lock audit, portability checks |
+
+- New OS APIs: declare in `crystal-sys/src/lib.rs`, implement in `linux/`,
+  stub in `luna/` with `luna_gap!`, add to the `parity` test, and document in
+  `PORTING.md`. Other crates may not use `std::os`, `extern`, or inline asm.
+- The compositor core never branches on the backend. Backend code goes
+  behind `crystal_comp::desktop::Backend`.
+- Widgets go in `crystal-ui`, never in an app. Colours come only from the
+  adaptive theme tokens. There is no light or dark mode.
+- Write framework code as the apps need it. Borrow no UI code.
+
+## Design
+
+The specs in `plan/` and `web-demo/index.html` are the source of truth.
+Keep code, spec, and demo in step.
+
+- `plan/ui_design_spec.md`: look, adaptive colours, windows, shell, phone
+  layout, menus, budgets
+- `plan/settings_design_spec.md`, `lattice_design_spec.md`,
+  `tray_widgets_design_spec.md`, `onyx_design_spec.md`: the apps
+- `plan/crystal_ui_framework.md`: the app framework
+- `plan/build_prompts.md`: implementation order
+- `plan/plan_details.md`: historical Zig/Vulkan plan. Ignore it.
+
+## Verify
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p crystal-acceptance -- --audit-lock
+cargo run -p crystal-acceptance -- --golden-dir DIR [--update]   # live Wayland session
+```
+
+Build output goes to the LunaOS top-level `target/`. Do not hard-code
+`target/debug`.
+
+Idle check: in a nested session left alone,
+`grep voluntary_ctxt_switches /proc/$(pgrep -n crystal-comp)/status` must not
+grow over 10 s. The shell may wake once on the minute.

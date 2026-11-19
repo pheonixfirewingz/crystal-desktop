@@ -22,6 +22,18 @@ pub const WNOHANG: i32 = 1;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
 pub const IN_MOVED_TO: u32 = 0x80;
 pub const IN_CREATE: u32 = 0x100;
+pub const POLLIN: i16 = 0x1;
+pub const POLLERR: i16 = 0x8;
+pub const POLLHUP: i16 = 0x10;
+pub const EFD_NONBLOCK: i32 = 0o4_000;
+pub const EFD_CLOEXEC: i32 = 0o2_000_000;
+pub const PROT_READ: i32 = 1;
+pub const PROT_WRITE: i32 = 2;
+pub const MAP_SHARED: i32 = 1;
+pub const SYS_PIDFD_OPEN: i64 = 434;
+pub const SIG_BLOCK: i32 = 0;
+pub const SFD_NONBLOCK: i32 = 0o4_000;
+pub const SFD_CLOEXEC: i32 = 0o2_000_000;
 
 #[repr(C)]
 pub struct Iovec {
@@ -60,6 +72,19 @@ pub struct WinSize {
     pub columns: u16,
     pub pixel_width: u16,
     pub pixel_height: u16,
+}
+
+#[repr(C)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// glibc `sigset_t`: 1024 signal bits.
+#[repr(C)]
+pub struct SigSet {
+    pub bits: [u64; 16],
 }
 
 #[repr(C)]
@@ -105,6 +130,22 @@ unsafe extern "C" {
     pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     pub fn time(value: *mut i64) -> i64;
     pub fn localtime_r(value: *const i64, result: *mut Tm) -> *mut Tm;
+    pub fn poll(fds: *mut PollFd, count: u64, timeout_ms: i32) -> i32;
+    pub fn eventfd(initial: u32, flags: i32) -> i32;
+    pub fn mmap(
+        address: *mut u8,
+        length: usize,
+        protection: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut u8;
+    pub fn munmap(address: *mut u8, length: usize) -> i32;
+    pub fn syscall(number: i64, ...) -> i64;
+    pub fn sigemptyset(set: *mut SigSet) -> i32;
+    pub fn sigaddset(set: *mut SigSet, signal: i32) -> i32;
+    pub fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+    pub fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
 }
 
 /// Converts the conventional negative syscall result into `io::Error`.
@@ -114,6 +155,29 @@ pub fn cvt(result: i32) -> io::Result<i32> {
     } else {
         Ok(result)
     }
+}
+
+/// `MAP_FAILED`.
+pub const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+
+/// Linux `_IOC` request encoding for x86_64.
+pub const fn ioc(direction: usize, kind: u8, number: u8, size: usize) -> usize {
+    (direction << 30) | (size << 16) | ((kind as usize) << 8) | number as usize
+}
+pub const IOC_WRITE: usize = 1;
+pub const IOC_READ: usize = 2;
+
+/// Issues one ioctl whose argument is a pointer to `value`.
+pub fn ioctl_ptr<T>(fd: i32, request: usize, value: &mut T) -> io::Result<()> {
+    // SAFETY: `value` is a live, exclusively borrowed object of the type the
+    // request encodes; the kernel reads or writes at most its size.
+    cvt(unsafe { ioctl(fd, request, std::ptr::from_mut(value)) }).map(|_| ())
+}
+
+/// Issues one ioctl whose argument is a plain integer.
+pub fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
+    // SAFETY: the request takes an integer argument by value.
+    cvt(unsafe { ioctl(fd, request, value) }).map(|_| ())
 }
 
 /// Rounds a control-message length up to `cmsghdr` alignment.

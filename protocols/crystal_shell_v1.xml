@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="crystal_shell_v1">
+  <copyright>
+    Crystal Desktop private trusted shell protocol (GPL-3.0-or-later).
+  </copyright>
+  <interface name="crystal_shell_v1" version="1">
+    <description summary="trusted shell management protocol">
+      Private interface advertised only to the trusted crystal-shell peer.
+    </description>
+    <request name="activate">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+    </request>
+    <request name="minimize">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+    </request>
+    <request name="close">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+    </request>
+    <request name="move_to_workspace">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="workspace" type="uint"/>
+    </request>
+    <request name="set_maximized">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="maximized" type="uint"/>
+    </request>
+    <request name="set_fullscreen">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="fullscreen" type="uint"/>
+    </request>
+    <request name="set_role">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="role" type="uint"/>
+    </request>
+    <request name="reserve_edge">
+      <arg name="edge" type="uint"/>
+      <arg name="size" type="uint"/>
+    </request>
+    <request name="ready"/>
+    <request name="set_workspace">
+      <arg name="workspace" type="uint"/>
+    </request>
+    <request name="toggle_start"/>
+    <request name="set_position">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+    <request name="logout"/>
+    <event name="windows_clear"/>
+    <event name="window">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="workspace" type="uint"/>
+      <arg name="minimized" type="uint"/>
+      <arg name="title" type="string"/>
+      <arg name="app_id" type="string"/>
+      <arg name="maximized" type="uint"/>
+      <arg name="fullscreen" type="uint"/>
+    </event>
+    <event name="state">
+      <arg name="workspace" type="uint"/>
+      <arg name="focus_client_lo" type="uint"/>
+      <arg name="focus_client_hi" type="uint"/>
+      <arg name="focus_surface" type="uint"/>
+      <arg name="output_width" type="uint"/>
+      <arg name="output_height" type="uint"/>
+      <arg name="launcher_visible" type="uint"/>
+      <arg name="launcher_query" type="string"/>
+      <arg name="launcher_selection" type="uint"/>
+      <arg name="launcher_activation_lo" type="uint"/>
+      <arg name="launcher_activation_hi" type="uint"/>
+    </event>
+  </interface>
+</protocol>

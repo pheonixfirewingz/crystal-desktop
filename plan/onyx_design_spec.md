@@ -1,16 +1,16 @@
 # Onyx (Terminal) — UI Design Specification
 
-Onyx is the official, GPU-accelerated terminal emulator for the Crystal Desktop environment.
+Onyx is the official terminal emulator for the Crystal Desktop environment.
 
 ## Overall Layout
 - **Style**: Chromeless, edge-to-edge text. The terminal grid sits entirely flush against the window frame without chunky internal borders or padding.
-- **Background**: Semi-transparent glass (`Glass-md`). This provides a subtle blur and dark tint that lets the wallpaper bleed through while maintaining perfect text legibility and contrast.
+- **Background**: Terminal glass, the one exception to the reading layer. The whole window, title bar included, is one even layer: the `window` colour at 72% over the blur, with no line under the title bar. More of the desktop shows through than in other apps. That trades a little legibility for the classic see-through terminal look, which is acceptable for a terminal. Users who want something else can install another terminal. With blur off or in power saver, it is the solid window colour.
 
 ## Tab Management
 - **Style**: Multi-tab support. Tabs are rendered inside the client area at the very top as "floating glass pills".
 - **Visibility**: The tab bar is **completely hidden** when only one terminal session is open, maximizing vertical space.
 - **New Tab**: Because the '+' button is hidden when there is only one tab, users can open a new tab via a Right-Click Context Menu ("New Tab") or the `Ctrl+Shift+T` keyboard shortcut. This reveals the tab bar.
-- **Active State**: The active tab has a subtle cyan glow/border to indicate focus.
+- **Active State**: The active tab has a 1px `accent` ring to indicate focus.
 - **Closing**: Tabs have an 'X' button that only appears on hover or when the tab is active. Users can also middle-click anywhere on the pill to close the tab.
 
 ## Scrollbar
@@ -18,6 +18,10 @@ Onyx is the official, GPU-accelerated terminal emulator for the Crystal Desktop 
 - **Style**: A thin, custom scrollbar thumb that appears only during scroll events and fades out afterward, ensuring it never permanently eats into the terminal grid's column count.
 
 ## Typography & Colors
-- **Font**: JetBrains Mono (monospace).
-- **Cursor**: Block cursor matching the system accent color (Cyan).
-- **Colors**: Standard ANSI colors utilizing the Crystal theme palette (e.g., success green for directories, accent cyan for prompts).
+- **Font**: Geist Mono, falling back to JetBrains Mono.
+- **Cursor**: Block cursor in the system `accent` colour.
+- **Colors**: Standard ANSI colors from Crystal's adaptive palette (e.g., success green for directories, `accent` for prompts).
+
+## Phone
+
+On phone screens Onyx fills the screen with no title bar. Tabs stay as pills at the top.

@@ -1,11 +1,10 @@
 //! Onyx terminal emulator: raw Linux PTY, bounded terminal state, and Crystal UI.
-use crystal_client::{Canvas, Event, Window};
+use crystal_sys::fd::AsFd;
+use crystal_ui::client::{Canvas, Event, GlassKind, GlassRegion, Rect, Theme, Window, rgba};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::sync::mpsc;
-use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -28,7 +27,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut window = Window::connect_with_app_id("Onyx Terminal", "crystal.onyx", (500, 332))?;
-    window.set_nonblocking(true)?;
     let mut sessions = (0..initial_tabs)
         .map(|_| Session::new(90, 52, command.as_deref()))
         .collect::<io::Result<Vec<_>>>()?;
@@ -42,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut searching = false;
     let mut dirty = false;
     let mut configured = false;
+    let mut awaiting_frame = false;
     let (mut app_config, _) =
         crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
     let mut config_watcher = crystal_config::ConfigWatcher::new(app_config.path())?;
@@ -52,10 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dirty = true;
         }
         for (index, session) in sessions.iter_mut().enumerate() {
-            while let Ok(bytes) = session.receiver.try_recv() {
-                session.terminal.feed(&bytes);
-                dirty |= index == active;
-            }
+            dirty |= session.pump()? && index == active;
         }
         if let Some(text) = window.take_clipboard_text()? {
             sessions[active].pty.master().write_all(text.as_bytes())?;
@@ -73,7 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     dirty = true;
                 }
+                Event::Theme(_) => dirty = true,
                 Event::Close => running = false,
+                Event::Frame => awaiting_frame = false,
                 Event::Modifiers { depressed, .. } => modifiers = depressed,
                 Event::PointerEnter { x, y, .. } | Event::PointerMotion { x, y, .. } => {
                     pointer = (x, y);
@@ -171,7 +169,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
         }
-        if dirty && configured {
+        // Redraw at most once per compositor frame: heavy output coalesces
+        // into one frame instead of one buffer per read.
+        if dirty && configured && !awaiting_frame {
+            awaiting_frame = true;
             render(
                 &mut window,
                 &sessions[active].terminal,
@@ -186,7 +187,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             dirty = false;
         }
-        std::thread::sleep(Duration::from_millis(4));
+        if !running {
+            break;
+        }
+        let mut fds = sessions
+            .iter()
+            .filter(|session| session.alive)
+            .map(|session| session.pty.master().as_fd())
+            .collect::<Vec<_>>();
+        fds.push(config_watcher.as_fd());
+        window.wait(&fds, None)?;
     }
     Ok(())
 }
@@ -194,36 +204,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct Session {
     pty: Pty,
     terminal: Terminal,
-    receiver: mpsc::Receiver<Vec<u8>>,
+    /// The child still holds the PTY open; a hung-up master is no longer
+    /// polled (it would report readiness forever) but its output stays
+    /// visible.
+    alive: bool,
 }
 
 impl Session {
     fn new(columns: usize, rows: usize, command: Option<&str>) -> io::Result<Self> {
-        let pty = Pty::spawn(columns as u16, rows as u16, command)?;
-        let mut reader = pty.master().try_clone()?;
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = [0u8; 8192];
-            loop {
-                match reader.read(&mut bytes) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        if sender.send(bytes[..count].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
         Ok(Self {
-            pty,
+            pty: Pty::spawn(columns as u16, rows as u16, command)?,
             terminal: Terminal::new(columns, rows),
-            receiver,
+            alive: true,
         })
+    }
+
+    /// Feeds everything the PTY has buffered; returns whether output arrived.
+    fn pump(&mut self) -> io::Result<bool> {
+        let mut bytes = [0u8; 8192];
+        let mut received = false;
+        while self.alive {
+            match self.pty.master().read(&mut bytes) {
+                Ok(0) => self.alive = false,
+                Ok(count) => {
+                    self.terminal.feed(&bytes[..count]);
+                    received = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                // EIO: every slave descriptor closed because the child exited.
+                Err(_) => self.alive = false,
+            }
+        }
+        Ok(received)
     }
 }
 
@@ -527,37 +540,52 @@ fn render(
     height: u32,
     view: ViewState<'_>,
 ) -> io::Result<()> {
+    let tokens = window.tokens();
     let palette = [
-        0xff0b0f18, 0xffe06c75, 0xff98c379, 0xffe5c07b, 0xff61afef, 0xffc678dd, 0xff56b6c2,
-        0xffd7dae0, 0xff5c6370, 0xffff7a85, 0xffb5e890, 0xffffd68a, 0xff7dc4ff, 0xffe49bff,
-        0xff72d5df, 0xffffffff,
+        tokens.window_onyx,
+        0xffe06c75,
+        0xff98c379,
+        0xffe5c07b,
+        0xff61afef,
+        0xffc678dd,
+        0xff56b6c2,
+        tokens.text,
+        0xff5c6370,
+        0xffff7a85,
+        0xffb5e890,
+        0xffffd68a,
+        0xff7dc4ff,
+        0xffe49bff,
+        0xff72d5df,
+        tokens.text,
     ];
-    let mut canvas = Canvas::new(width, height, 0xff0b0f18);
-    canvas.fill_rect(0, 0, width, 30, 0xff1b2132);
+    let mut canvas = Canvas::new(width, height, tokens.window_onyx);
+    canvas.blend_rect(0, 0, width, 30, tokens.window_glass);
+    canvas.blend_rect(0, 29, width, 1, tokens.edge);
     for tab in 0..view.tab_count {
         let x = 12 + tab as i32 * 106;
-        canvas.fill_rect(
+        canvas.blend_rect(
             x,
             6,
             98,
             24,
             if tab == view.active_tab {
-                0xff293249
+                tokens.window_panel
             } else {
-                0xff1e2536
+                tokens.hover
             },
         );
         if tab == view.active_tab {
-            canvas.fill_rect(x, 28, 98, 2, 0xff00d4ff);
+            canvas.fill_rect(x, 28, 98, 2, tokens.accent);
         }
         canvas.text(
             x + 12,
             13,
             &format!("SHELL {}", tab + 1),
             if tab == view.active_tab {
-                0xffe7edf7
+                tokens.text
             } else {
-                0xff8390a8
+                tokens.text_2
             },
             1,
         );
@@ -594,7 +622,17 @@ fn render(
             let selected = selection.is_some_and(|(start, end)| (start..=end).contains(&index));
             let search_match = matches.iter().any(|range| range.contains(&column));
             if selected || search_match {
-                canvas.fill_rect(x, y, 6, 8, if selected { 0xff28536a } else { 0xff6a5528 });
+                canvas.blend_rect(
+                    x,
+                    y,
+                    6,
+                    8,
+                    if selected {
+                        rgba(tokens.accent & 0xff_ffff, 96)
+                    } else {
+                        rgba(tokens.warn & 0xff_ffff, 96)
+                    },
+                );
             } else if background != 0 {
                 canvas.fill_rect(x, y, 6, 8, palette[background as usize]);
             }
@@ -609,13 +647,31 @@ fn render(
     }
     let cursor_x = 12 + terminal.cursor.0 as i32 * 6;
     let cursor_y = 38 + terminal.cursor.1 as i32 * 8;
-    canvas.fill_rect(cursor_x, cursor_y + 7, 5, 1, 0xff00d4ff);
+    canvas.fill_rect(cursor_x, cursor_y + 7, 5, 1, tokens.accent);
     if let Some(query) = active_search {
-        canvas.fill_rect(0, height.saturating_sub(30) as i32, width, 30, 0xff1b2132);
-        canvas.text(12, height.saturating_sub(20) as i32, "FIND:", 0xff00d4ff, 1);
-        canvas.text(54, height.saturating_sub(20) as i32, query, 0xffe7edf7, 1);
+        let find_y = height.saturating_sub(30) as i32;
+        canvas.blend_rect(0, find_y, width, 30, tokens.window_glass);
+        canvas.blend_rect(0, find_y, width, 1, tokens.edge);
+        canvas.text(
+            12,
+            height.saturating_sub(20) as i32,
+            "FIND:",
+            tokens.accent,
+            1,
+        );
+        canvas.text(54, height.saturating_sub(20) as i32, query, tokens.text, 1);
     }
-    window.draw(width, height, canvas.pixels())
+    window.set_glass_regions(&[GlassRegion {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        radius: Theme::WINDOW_RADIUS,
+        kind: GlassKind::Onyx,
+    }])?;
+    window.draw_argb(width, height, canvas.pixels())
 }
 
 fn key_bytes(key: u32, modifiers: u32) -> Option<Vec<u8>> {
@@ -691,6 +747,7 @@ fn key_ascii(key: u32, shifted: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parses_cursor_color_clear_and_scrollback() {

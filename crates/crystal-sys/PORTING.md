@@ -62,38 +62,45 @@ Native syscall names refer to `LUNA_SYSCALL_*` in
 | `pty::Pty::{spawn, master, resize}` + `Drop` | onyx | `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`, `fork`, `setsid`, `TIOCSCTTY`, `dup2`, `execvp`, `TIOCSWINSZ`, `kill(SIGHUP)`, `waitpid(WNOHANG)` | A PTY object pair over the kernel line discipline (`luna-kernel/src/term/pty.rs`); `TASK_CREATE` (`FORK_PROCESS` + `REPLACE_IMAGE`, or `SPAWN_PROCESS`); session and controlling-terminal assignment (`TASK_SESSION`, `TERMINAL_FOREGROUND_GROUP`); `OBJECT_QUERY(SET, TERMINAL_WINDOW_SIZE)`; `SIGNAL_CONTROL` to send `SIGHUP`; and a `WAIT_SET` `WAIT_ONE` on the task handle with `wait_flags::NONBLOCK` to reap it | **Gap:** the line discipline exists, but there is no user-visible PTY allocation (`posix_openpt`/`ptsname`) or `TIOCSCTTY` equivalent |
 | `watch::DirectoryWatcher::{new, changed}` | config (live `config.json` reload) | `inotify_init1(IN_NONBLOCK \| IN_CLOEXEC)` watching `IN_CLOSE_WRITE \| IN_MOVED_TO \| IN_CREATE` | A directory change-notification object that reports `wait_events::READABLE` in a `WAIT_SET` | **Gap:** no change notification. Interim fallback: poll `OBJECT_TIMESTAMPS`/`BASIC_METADATA` |
 | `time::local_time` | shell (panel clock and date) | `time` + `localtime_r` | `OBJECT_QUERY(Handle::SYSTEM_CLOCK, CLOCK_SAMPLE)` with `clock_kind::REALTIME`, then libc `localtime_r` | Available, but libc v1 provides UTC only (no timezone database) |
+| `poll::wait` / `poll::PollFd` | every event loop (comp, inner, nested, drm, shell, client apps) | `poll(2)` on readability; `EINTR` reports zero ready | `WAIT_SET` `CREATE`/`REGISTER(wait_events::READABLE \| HANGUP)`/`WAIT` with `timeout_ns` (libc already maps `poll` onto wait sets) | **Gap:** wait sets exist natively, but the descriptors Crystal waits on (UNIX sockets, PTYs, change notification) do not |
+| `poll::Waker::{new, wake, drain}` | inner (`Bell` wakes client threads and the compositor), shell (D-Bus thread) | nonblocking `eventfd` | A signalable event object registrable in a `WAIT_SET` | **Gap:** no user-visible event object |
+| `shm::Mapping` / `shm::pixel_memfd` | nested (`wl_shm` buffers), drm (dumb buffers), client and shell (buffer fill) | `mmap(MAP_SHARED)`/`munmap` | `MEMORY_MAP` of a shareable memory object without `COPY_ON_WRITE` | **Gap:** no shared object mapping (see gap 3) |
+| `process::exit_notifier` | comp (shell supervision) | `pidfd_open` | A task handle registered in a `WAIT_SET` for exit | Wait sets exist; **gap:** task handles are not yet waitable from Crystal's descriptor model |
+| `signal::SignalStream::{new, read}` | drm (VT release/acquire, `SIGTERM`/`SIGINT`/`SIGHUP`) | `pthread_sigmask` + `signalfd` | `SIGNAL_CONTROL(SET_DISPOSITION)` with delivery queued to a waitable object, drained with `TAKE_PENDING` | **Gap:** no waitable signal queue |
+| `drm::Card` (`outputs`, `create_framebuffer`, `set_crtc`, `page_flip`, `read_flip_events`, `set_master`, `save_crtc`/`restore_crtc`), `drm::Framebuffer` | drm | Legacy KMS ioctls on `/dev/dri/cardN`: `GETRESOURCES`/`GETCONNECTOR`/`GETENCODER`, dumb buffers + `ADDFB`, `SETCRTC`, `PAGE_FLIP` with event, `SET`/`DROP_MASTER` | A display-controller object: mode list, scan-out buffers, mode set and power-down, vblank-synchronized flip completion as `wait_events::READABLE` | **Gap:** LunaOS has no display driver |
+| `input::InputDevice` (`open`, `name`, `supports`, `has_property`, `abs_range`, `grab`, `read`) | drm (keyboards, mice, touchpads) | evdev `EVIOCGBIT`/`EVIOCGPROP`/`EVIOCGABS`/`EVIOCGNAME`/`EVIOCGRAB`, nonblocking `input_event` reads | A keyboard/pointer event-stream object with capability queries | **Gap:** `luna-module-i8042-keyboard` exists without a user device; no pointer driver |
+| `vt::Console` (`open_controlling`, `enter_graphics`, `acknowledge_release`/`acknowledge_acquire`, `switch_to`, `restore`) | drm | `/dev/tty` VT ioctls: `KDSETMODE`, `KDGKBMODE`/`KDSKBMODE`, `VT_SETMODE(VT_PROCESS)` with `SIGUSR1`/`SIGUSR2`, `VT_RELDISP`, `VT_ACTIVATE` | A seat/session-switch service | **Gap:** no session switching |
 | `std::time::Instant` (portable `std`, not in crystal-sys) | core, comp, shell, client, onyx, lattice | `clock_gettime(CLOCK_MONOTONIC)` | `CLOCK_SAMPLE` with `clock_kind::MONOTONIC` (HPET-backed) | Available in libc |
 
 ### Readiness and event loops
 
-Crystal does not use `poll`/`epoll` today. Each connection runs on its own
-thread, using blocking reads with `set_read_timeout`, nonblocking sockets
-(`set_nonblocking`), and `WouldBlock` retries. On LunaOS these become socket
-timeouts and nonblocking flags in `SocketControl` options. When an event loop
-is introduced, add one `crystal-sys::poll` API and back it with
-`WAIT_SET` (`CREATE`, `REGISTER` with `wait_events::{READABLE, WRITABLE,
-HANGUP}`, and `WAIT` with `timeout_ns`). Luna libc already translates
-`poll`/`select` onto wait sets.
+Every Crystal loop sleeps in `poll::wait` on real descriptors. Cross-thread
+changes ring a `poll::Waker`. Nothing polls on a timer: energy use while idle
+is a design requirement (see `CLAUDE.md`). The inner Wayland server still
+runs one blocking thread per client, and each thread waits on its socket and
+its own waker. On LunaOS, `poll::wait` maps directly onto a `WAIT_SET`, and
+`Waker` needs a signalable event object.
 
-### Not yet part of the boundary
+### Direct-session devices
 
-The DRM/KMS and evdev backend (delivery step 9), signals other than PTY
-hang-up, and explicit `mmap` are not implemented anywhere in Crystal today.
-Pixel data reaches shared memory through `FileExt` positioned I/O, not
-mappings. Add them to `crystal-sys` in the same style when they land:
+The `drm` backend (delivery step 9) uses `drm`, `input`, `vt`, and `signal`.
+Their LunaOS backing needs:
 
-- **`mmap` of shared buffers:** `MEMORY_MAP` with a memory-object handle and
-  shared, non-copy-on-write semantics. The kernel VM (`mem/vm.rs`) has
-  `MapFlags::{READ, WRITE, COPY_ON_WRITE}` but no shared object mapping.
-- **Display scan-out:** a framebuffer or display-controller object exposing
-  mode set, page flip, and vblank as a `wait_events::READABLE` source. The
+- **Display scan-out:** a framebuffer or display-controller object with mode
+  enumeration, CPU-mappable scan-out buffers, mode set and power-down, and
+  page flip with vblank completion as a `wait_events::READABLE` source. The
   `LUNA_SYSCALL_MODULE_LOAD` driver model would host it. LunaOS has no
   display driver yet.
-- **Input devices:** a keyboard/pointer event-stream object. The
+- **Input devices:** a keyboard/pointer event-stream object with capability
+  queries (key, relative, absolute axes, touchpad properties). The
   `luna-module-i8042-keyboard` driver exists but has no user-space event
-  device; pointer input is absent.
-- **VT switching and session signals:** `SIGNAL_CONTROL`
-  (`SET_DISPOSITION`, `TAKE_PENDING`) plus a seat or session-switch service.
+  device, and pointer input is absent.
+- **Session switching and signals:** `SIGNAL_CONTROL` (`SET_DISPOSITION`,
+  `TAKE_PENDING`) delivered to a waitable object, plus a seat or
+  session-switch service replacing the Linux VT ioctls.
+- **Shared mappings:** `MEMORY_MAP` with a memory-object handle and shared,
+  non-copy-on-write semantics. The kernel VM (`mem/vm.rs`) has
+  `MapFlags::{READ, WRITE, COPY_ON_WRITE}` but no shared object mapping.
 
 ## LunaOS gaps blocking a Crystal port
 

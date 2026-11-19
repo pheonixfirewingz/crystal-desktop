@@ -4,15 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Crystal compositor: desktop core, inner Wayland server, and nested/DRM/headless backends"
 
 [dependencies]
 crystal-sys = { path = "../crystal-sys" }
 crystal-config = { path = "../crystal-config" }
-crystal-core = { path = "../crystal-core" }
-crystal-inner = { path = "../crystal-inner" }
-crystal-nested = { path = "../crystal-nested" }
 crystal-renderer = { path = "../crystal-renderer" }
 crystal-wayland = { path = "../crystal-wayland" }
+
+[dev-dependencies]
+crystal-protocol-gen = { path = "../crystal-protocol-gen" }
 
 [lints]
 workspace = true

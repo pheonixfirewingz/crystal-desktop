@@ -1,8 +1,11 @@
 //! Linux implementation of the Crystal OS boundary.
 
+pub mod drm;
 mod ffi;
+pub mod input;
 pub mod net;
 pub mod pty;
+pub mod vt;
 
 pub mod fd {
     pub use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -21,7 +24,63 @@ pub mod shm {
     use std::ffi::CString;
     use std::fs::File;
     use std::io;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+
+    /// A `MAP_SHARED` read-write mapping, unmapped on drop.
+    pub struct Mapping {
+        address: *mut u8,
+        length: usize,
+    }
+
+    // SAFETY: the mapping is plain shared memory owned by this value; access
+    // goes through `&self`/`&mut self` borrows like any byte buffer.
+    unsafe impl Send for Mapping {}
+    // SAFETY: shared references only expose immutable byte views.
+    unsafe impl Sync for Mapping {}
+
+    impl Mapping {
+        pub fn new(fd: BorrowedFd<'_>, length: usize, offset: u64) -> io::Result<Self> {
+            if length == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty mapping"));
+            }
+            let offset = i64::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mapping offset"))?;
+            // SAFETY: a null hint with a live descriptor asks the kernel for a
+            // fresh region; failure is reported as MAP_FAILED.
+            let address = unsafe {
+                ffi::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    ffi::PROT_READ | ffi::PROT_WRITE,
+                    ffi::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    offset,
+                )
+            };
+            if address == ffi::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { address, length })
+        }
+
+        pub fn bytes(&self) -> &[u8] {
+            // SAFETY: the region is mapped readable for `length` bytes while
+            // `self` lives.
+            unsafe { std::slice::from_raw_parts(self.address, self.length) }
+        }
+
+        pub fn bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: as in `bytes`, and `&mut self` makes the view unique.
+            unsafe { std::slice::from_raw_parts_mut(self.address, self.length) }
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: address/length describe a mapping created by `new`.
+            unsafe { ffi::munmap(self.address, self.length) };
+        }
+    }
 
     pub fn memfd(name: &str) -> io::Result<File> {
         let name = CString::new(name)
@@ -95,6 +154,180 @@ pub mod process {
         // SAFETY: getuid takes no arguments and cannot fail.
         unsafe { ffi::getuid() }
     }
+
+    pub fn exit_notifier(child: &Child) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+        let fd = unsafe { ffi::syscall(ffi::SYS_PIDFD_OPEN, child.id() as i64, 0i64) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+    }
+}
+
+pub mod poll {
+    use super::ffi;
+    use crate::poll::{MAX_FDS, PollFd};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+    use std::time::Duration;
+
+    pub fn wait(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<usize> {
+        if fds.len() > MAX_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many poll fds",
+            ));
+        }
+        let mut raw = [const {
+            ffi::PollFd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }
+        }; MAX_FDS];
+        for (slot, entry) in raw.iter_mut().zip(fds.iter()) {
+            slot.fd = entry.fd.as_raw_fd();
+            slot.events = ffi::POLLIN;
+        }
+        // Round up so a sub-millisecond deadline sleeps instead of spinning.
+        let milliseconds = timeout.map_or(-1, |timeout| {
+            i32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+        });
+        // SAFETY: raw holds fds.len() initialized pollfd entries.
+        let ready = unsafe { ffi::poll(raw.as_mut_ptr(), fds.len() as u64, milliseconds) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            for entry in fds.iter_mut() {
+                entry.ready = false;
+            }
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok(0)
+            } else {
+                Err(error)
+            };
+        }
+        for (slot, entry) in raw.iter().zip(fds.iter_mut()) {
+            entry.ready = slot.revents & (ffi::POLLIN | ffi::POLLERR | ffi::POLLHUP) != 0;
+        }
+        Ok(ready as usize)
+    }
+
+    /// Nonblocking eventfd counter.
+    pub struct Waker {
+        file: File,
+    }
+
+    impl Waker {
+        pub fn new() -> io::Result<Self> {
+            // SAFETY: eventfd has no pointer arguments and returns a new fd.
+            let fd = ffi::cvt(unsafe { ffi::eventfd(0, ffi::EFD_NONBLOCK | ffi::EFD_CLOEXEC) })?;
+            // SAFETY: fd is uniquely owned after a successful eventfd call.
+            Ok(Self {
+                file: unsafe { File::from_raw_fd(fd) },
+            })
+        }
+
+        pub fn wake(&self) {
+            // A full counter (EAGAIN) is already readable, so the wake is not lost.
+            let _ = (&self.file).write(&1u64.to_ne_bytes());
+        }
+
+        pub fn drain(&self) -> bool {
+            let mut value = [0u8; 8];
+            matches!((&self.file).read(&mut value), Ok(8))
+        }
+    }
+
+    impl AsFd for Waker {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.file.as_fd()
+        }
+    }
+}
+
+pub mod signal {
+    use super::ffi;
+    use crate::signal::Signal;
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::fd::{AsFd, BorrowedFd, FromRawFd};
+
+    fn number(signal: Signal) -> i32 {
+        match signal {
+            Signal::Hangup => 1,
+            Signal::Interrupt => 2,
+            Signal::User1 => 10,
+            Signal::User2 => 12,
+            Signal::Terminate => 15,
+        }
+    }
+
+    pub struct SignalStream {
+        file: File,
+    }
+
+    impl SignalStream {
+        pub fn new(signals: &[Signal]) -> io::Result<Self> {
+            let mut set = ffi::SigSet { bits: [0; 16] };
+            // SAFETY: set is a valid sigset_t for every call below.
+            unsafe {
+                ffi::sigemptyset(&mut set);
+                for signal in signals {
+                    ffi::sigaddset(&mut set, number(*signal));
+                }
+            }
+            // SAFETY: set is initialized; a null old-mask pointer is allowed.
+            let result =
+                unsafe { ffi::pthread_sigmask(ffi::SIG_BLOCK, &set, std::ptr::null_mut()) };
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result));
+            }
+            // SAFETY: -1 requests a new signalfd for the initialized mask.
+            let fd =
+                ffi::cvt(unsafe { ffi::signalfd(-1, &set, ffi::SFD_NONBLOCK | ffi::SFD_CLOEXEC) })?;
+            // SAFETY: fd is uniquely owned after a successful signalfd call.
+            Ok(Self {
+                file: unsafe { File::from_raw_fd(fd) },
+            })
+        }
+
+        pub fn read(&mut self) -> io::Result<Option<Signal>> {
+            // `signalfd_siginfo` is 128 bytes; `ssi_signo` is the first field.
+            let mut info = [0u8; 128];
+            loop {
+                match self.file.read(&mut info) {
+                    Ok(128) => {
+                        let signo = i32::from_ne_bytes(info[..4].try_into().unwrap());
+                        let signal = [
+                            Signal::Hangup,
+                            Signal::Interrupt,
+                            Signal::User1,
+                            Signal::User2,
+                            Signal::Terminate,
+                        ]
+                        .into_iter()
+                        .find(|signal| number(*signal) == signo);
+                        if signal.is_some() {
+                            return Ok(signal);
+                        }
+                    }
+                    Ok(_) => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    impl AsFd for SignalStream {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.file.as_fd()
+        }
+    }
 }
 
 pub mod watch {
@@ -109,6 +342,12 @@ pub mod watch {
     /// renamed into one directory.
     pub struct DirectoryWatcher {
         file: File,
+    }
+
+    impl std::os::fd::AsFd for DirectoryWatcher {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.file.as_fd()
+        }
     }
 
     impl DirectoryWatcher {
@@ -208,6 +447,52 @@ mod tests {
         std::fs::write(directory.join("config.json"), b"{}").unwrap();
         assert!(watcher.changed().unwrap());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn waker_wakes_poll_once_until_drained() {
+        use crate::poll::PollFd;
+        use std::os::fd::AsFd;
+        let waker = poll::Waker::new().unwrap();
+        let mut fds = [PollFd::readable(waker.as_fd())];
+        let timeout = Some(std::time::Duration::ZERO);
+        assert_eq!(poll::wait(&mut fds, timeout).unwrap(), 0);
+        waker.wake();
+        waker.wake();
+        assert_eq!(poll::wait(&mut fds, timeout).unwrap(), 1);
+        assert!(fds[0].is_ready());
+        assert!(waker.drain());
+        assert!(!waker.drain());
+        assert_eq!(poll::wait(&mut fds, timeout).unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_mapping_sees_file_writes() {
+        use fs::FileExt;
+        use std::os::fd::AsFd;
+        let file = shm::memfd("crystal-sys-map").unwrap();
+        file.set_len(4096).unwrap();
+        let mut mapping = shm::Mapping::new(file.as_fd(), 4096, 0).unwrap();
+        file.write_all_at(b"xy", 10).unwrap();
+        assert_eq!(&mapping.bytes()[10..12], b"xy");
+        mapping.bytes_mut()[0] = 7;
+        let mut byte = [0u8];
+        file.read_exact_at(&mut byte, 0).unwrap();
+        assert_eq!(byte[0], 7);
+    }
+
+    #[test]
+    fn exit_notifier_becomes_readable() {
+        use crate::poll::PollFd;
+        use std::os::fd::AsFd;
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let notifier = process::exit_notifier(&child).unwrap();
+        let mut fds = [PollFd::readable(notifier.as_fd())];
+        assert_eq!(
+            poll::wait(&mut fds, Some(std::time::Duration::from_secs(5))).unwrap(),
+            1
+        );
+        child.wait().unwrap();
     }
 
     #[test]

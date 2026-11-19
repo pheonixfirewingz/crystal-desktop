@@ -1,0 +1,132 @@
+//! Linux virtual-terminal control for a compositor started from a VT login.
+
+use super::ffi;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const KDSETMODE: usize = 0x4b3a;
+const KDGKBMODE: usize = 0x4b44;
+const KDSKBMODE: usize = 0x4b45;
+const VT_SETMODE: usize = 0x5602;
+const VT_RELDISP: usize = 0x5605;
+const VT_ACTIVATE: usize = 0x5606;
+const KD_TEXT: usize = 0;
+const KD_GRAPHICS: usize = 1;
+const K_OFF: usize = 4;
+const VT_AUTO: i8 = 0;
+const VT_PROCESS: i8 = 1;
+const VT_ACKACQ: usize = 2;
+const TTY_MAJOR: u64 = 4;
+const SIGUSR1: i16 = 10;
+const SIGUSR2: i16 = 12;
+
+#[repr(C)]
+#[derive(Default)]
+struct VtMode {
+    mode: i8,
+    waitv: i8,
+    relsig: i16,
+    acqsig: i16,
+    frsig: i16,
+}
+
+/// The controlling virtual terminal. While in graphics mode the kernel stops
+/// drawing the text console, keyboard input stops reaching the TTY, and VT
+/// switches are negotiated through `SIGUSR1` (release) and `SIGUSR2`
+/// (acquire). Dropping the console restores text mode.
+pub struct Console {
+    file: File,
+    number: u16,
+    saved_keyboard_mode: Option<i32>,
+}
+
+impl Console {
+    /// Opens `/dev/tty` and verifies it is a Linux VT (`/dev/ttyN`).
+    pub fn open_controlling() -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(ffi::O_CLOEXEC | ffi::O_NOCTTY)
+            .open("/dev/tty")?;
+        let device = file.metadata()?.rdev();
+        // glibc major()/minor() for the dev_t encoding.
+        let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
+        let minor = (device & 0xff) | ((device >> 12) & !0xff);
+        if major != TTY_MAJOR || !(1..=63).contains(&minor) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the controlling terminal is not a Linux virtual terminal",
+            ));
+        }
+        Ok(Self {
+            file,
+            number: minor as u16,
+            saved_keyboard_mode: None,
+        })
+    }
+
+    pub fn number(&self) -> u16 {
+        self.number
+    }
+
+    pub fn enter_graphics(&mut self) -> io::Result<()> {
+        let fd = self.file.as_raw_fd();
+        if self.saved_keyboard_mode.is_none() {
+            let mut mode = 0i32;
+            ffi::ioctl_ptr(fd, KDGKBMODE, &mut mode)?;
+            self.saved_keyboard_mode = Some(mode);
+        }
+        ffi::ioctl_int(fd, KDSKBMODE, K_OFF)?;
+        ffi::ioctl_int(fd, KDSETMODE, KD_GRAPHICS)?;
+        let mut mode = VtMode {
+            mode: VT_PROCESS,
+            relsig: SIGUSR1,
+            acqsig: SIGUSR2,
+            ..VtMode::default()
+        };
+        ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode)
+    }
+
+    pub fn acknowledge_release(&self) -> io::Result<()> {
+        ffi::ioctl_int(self.file.as_raw_fd(), VT_RELDISP, 1)
+    }
+
+    pub fn acknowledge_acquire(&self) -> io::Result<()> {
+        ffi::ioctl_int(self.file.as_raw_fd(), VT_RELDISP, VT_ACKACQ)
+    }
+
+    pub fn switch_to(&self, number: u16) -> io::Result<()> {
+        ffi::ioctl_int(self.file.as_raw_fd(), VT_ACTIVATE, usize::from(number))
+    }
+
+    /// Returns the VT to automatic switching, text mode, and its original
+    /// keyboard mode. Safe to call more than once.
+    pub fn restore(&mut self) {
+        let fd = self.file.as_raw_fd();
+        let mut mode = VtMode {
+            mode: VT_AUTO,
+            ..VtMode::default()
+        };
+        let _ = ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode);
+        let _ = ffi::ioctl_int(fd, KDSETMODE, KD_TEXT);
+        if let Some(saved) = self.saved_keyboard_mode.take() {
+            let _ = ffi::ioctl_int(fd, KDSKBMODE, saved as usize);
+        }
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vt_mode_matches_the_kernel_layout() {
+        assert_eq!(std::mem::size_of::<super::VtMode>(), 8);
+    }
+}

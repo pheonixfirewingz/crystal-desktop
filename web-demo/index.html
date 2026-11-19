@@ -3,733 +3,118 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Crystal Desktop — UI Demo</title>
-  <meta name="description" content="Interactive design system demo for Crystal Desktop — a from-scratch Linux desktop environment built in Zig. Glassmorphism + deep space aesthetic." />
+  <title>Crystal Desktop</title>
+  <meta name="description" content="Interactive design reference for Crystal, the frosted-glass LunaOS desktop with Hyprland-style tiling, floating windows, and iOS-style notifications." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300..700&amp;family=Geist+Mono:wght@400;500&amp;display=swap" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" />
   <link rel="stylesheet" href="style.css" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='none' stroke='%2300d4ff' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%2300d4ff' opacity='0.6'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpolygon fill='%23b9d3fb' points='12,1.5 4.5,7 12,9'/%3E%3Cpolygon fill='%2386b2f4' points='12,1.5 19.5,7 12,9'/%3E%3Cpolygon fill='%235c95ef' points='4.5,7 12,9 12,18 4.5,16.5'/%3E%3Cpolygon fill='%230a66e8' points='19.5,7 12,9 12,18 19.5,16.5'/%3E%3Cpolygon fill='%230957c6' points='4.5,16.5 12,18 12,22.5'/%3E%3Cpolygon fill='%230747a3' points='19.5,16.5 12,18 12,22.5'/%3E%3C/svg%3E" />
 </head>
 <body>
 
-<!-- ============================================================
-     SITE NAVIGATION
-     ============================================================ -->
-<nav class="site-nav" id="site-nav" aria-label="Main navigation">
-  <a class="nav-brand" href="#demo">
-    <svg class="logo-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" stroke="#00d4ff" stroke-width="1.5" fill="rgba(0,212,255,0.1)"/>
-      <circle cx="12" cy="12" r="3.5" fill="#00d4ff" opacity="0.7"/>
-      <line x1="12" y1="2" x2="12" y2="9" stroke="#00d4ff" stroke-width="1" opacity="0.4"/>
-      <line x1="12" y1="15" x2="12" y2="22" stroke="#00d4ff" stroke-width="1" opacity="0.4"/>
-    </svg>
-    Crystal
-  </a>
+<header class="stage-bar">
+  <div class="brand"><svg class="crystal" viewBox="0 0 24 24" aria-hidden="true"><polygon class="f1" points="12,1.5 4.5,7 12,9"/><polygon class="f2" points="12,1.5 19.5,7 12,9"/><polygon class="f3" points="4.5,7 12,9 12,18 4.5,16.5"/><polygon class="f4" points="19.5,7 12,9 12,18 19.5,16.5"/><polygon class="f5" points="4.5,16.5 12,18 12,22.5"/><polygon class="f6" points="19.5,16.5 12,18 12,22.5"/></svg>Crystal <small>design demo</small></div>
 
-  <nav class="nav-links" aria-label="Page sections">
-    <a href="#demo"       class="active" id="nav-demo">Desktop</a>
-    <a href="#components" id="nav-components">Components</a>
-    <a href="#tokens"     id="nav-tokens">Tokens</a>
-    <a href="#decorations" id="nav-decorations">Windows</a>
-  </nav>
+  <div class="stage-controls">
+    <label class="ctl-group" for="res-select">Screen
+      <select id="res-select">
+        <option value="phone">Phone · 390×844 @3x</option>
+        <option value="hd">720p · 1280×720</option>
+        <option value="fhd" selected>1080p · 1920×1080</option>
+        <option value="qhd">1440p · 2560×1440 @1.25x</option>
+        <option value="uhd">4K · 3840×2160 @2x</option>
+      </select>
+    </label>
 
-  <div class="nav-controls">
-    <div class="blur-control" title="Adjust glass blur intensity">
-      <span>Blur</span>
-      <input type="range" id="blur-slider" min="0" max="2" step="0.1" value="1"
-             aria-label="Glass blur intensity" />
+    <label class="ctl-group" for="screens-select">× <select id="screens-select" aria-label="Number of screens (memory numbers only)" title="Number of screens. Multiple screens arrive in v3; this changes the memory numbers only.">
+        <option value="1">1 screen</option><option value="2">2 screens (v3)</option><option value="3">3 screens (v3)</option>
+      </select></label>
+
+    <div class="seg" role="radiogroup" aria-label="Window layout">
+      <label><input type="radio" name="layout-stage" value="tiling" id="layout-stage-tiling" data-layout-radio checked /><span>Tiling</span></label>
+      <label><input type="radio" name="layout-stage" value="floating" id="layout-stage-floating" data-layout-radio /><span>Floating</span></label>
     </div>
-    <button class="nav-btn active" id="anim-btn" title="Toggle animations">⚡ Anim</button>
-    <button class="nav-btn" id="theme-btn" title="Toggle light/dark mode">☀ Light</button>
-  </div>
-</nav>
 
-
-<!-- ============================================================
-     HERO — DESKTOP DEMO
-     ============================================================ -->
-<section class="demo-section" id="demo">
-  <p class="section-label">Interactive Demo</p>
-  <h1 class="section-title">Crystal Desktop</h1>
-  <p class="section-subtitle">
-    A glassmorphism Linux desktop environment built from scratch in Zig.
-    Click the dock, open apps, right-click the desktop.
-  </p>
-
-  <!-- Hint bar -->
-  <div style="display:flex;gap:16px;flex-wrap:wrap;justify-content:center;font-size:11px;color:var(--text-disabled);">
-    <span>🖱 Right-click desktop → context menu</span>
-    <span>⊞ Click ⬡ or press <kbd style="background:var(--surface-2);padding:1px 5px;border-radius:3px;color:var(--text-secondary)">Super</kbd> → launcher</span>
-    <span>📌 Click dock icons → open windows</span>
-    <span>🔔 Wait 5s → notification</span>
+    <label class="check" for="opt-glass"><input type="checkbox" id="opt-glass" checked /> Glass</label>
+    <label class="check" for="opt-anim"><input type="checkbox" id="opt-anim" checked /> Motion</label>
+    <label class="check" for="opt-damage"><input type="checkbox" id="opt-damage" /> Show repaints</label>
+    <label class="ctl-group" for="opt-wall" title="Test: darken or brighten the wallpaper to see text and cards adapt">Wallpaper brightness <input type="range" id="opt-wall" min="-90" max="90" value="0" step="5" /></label>
+    <button class="chip-btn" id="send-notif" type="button">Send notification</button>
+    <button class="chip-btn" id="open-keys" type="button">Shortcuts</button>
   </div>
 
-  <!-- Browser chrome frame -->
-  <div class="demo-frame">
-    <div class="demo-frame-bar" aria-hidden="true">
-      <div class="demo-frame-dot dot-red"></div>
-      <div class="demo-frame-dot dot-amber"></div>
-      <div class="demo-frame-dot dot-green"></div>
-      <div class="demo-frame-title">Crystal Desktop — Simulation</div>
-    </div>
-
-    <!-- THE DESKTOP -->
-    <div class="crystal-desktop" id="crystal-desktop" role="application" aria-label="Crystal Desktop simulation">
-      <!-- Wallpaper -->
-      <div class="desktop-wallpaper" aria-hidden="true"></div>
-
-      <!-- Desktop Icons (Lattice Mode) -->
-      <div class="desktop-icons" id="desktop-icons" aria-label="Desktop icons">
-        <div class="file-item" style="position:absolute; top: 20px; left: 20px;" tabindex="0">
-          <div class="file-icon">🗑️</div>
-          <div class="file-name" style="color:white;text-shadow:0 1px 2px rgba(0,0,0,0.8);">Trash</div>
-        </div>
-        <div class="file-item" style="position:absolute; top: 100px; left: 20px;" tabindex="0">
-          <div class="file-icon">📁</div>
-          <div class="file-name" style="color:white;text-shadow:0 1px 2px rgba(0,0,0,0.8);">Projects</div>
-        </div>
-        <div class="file-item" style="position:absolute; top: 180px; left: 20px;" tabindex="0">
-          <div class="file-icon">📄</div>
-          <div class="file-name" style="color:white;text-shadow:0 1px 2px rgba(0,0,0,0.8);">notes.txt</div>
-        </div>
-      </div>
-
-      <!-- Notification zone -->
-      <div class="notification-zone" id="notification-zone" aria-live="polite"></div>
-
-      <!-- Context menu -->
-      <div class="crystal-context-menu" id="context-menu" style="display:none;" role="menu" aria-label="Desktop context menu">
-        <div class="ctx-item" role="menuitem" data-action="wallpaper">
-          <span class="ctx-icon">🖼</span> Change Wallpaper
-        </div>
-        <div class="ctx-item" role="menuitem" data-action="launcher">
-          <span class="ctx-icon">⬡</span> Open Launcher
-        </div>
-        <div class="ctx-separator" role="separator"></div>
-        <div class="ctx-item" role="menuitem" data-action="settings">
-          <span class="ctx-icon">⚙</span> Settings
-        </div>
-      </div>
-
-      <!-- Terminal Context menu -->
-      <div class="crystal-context-menu" id="term-context-menu" style="display:none;" role="menu" aria-label="Terminal context menu">
-        <div class="ctx-item" role="menuitem" data-action="new-tab">
-          <span class="ctx-icon">+</span> New Tab
-        </div>
-        <div class="ctx-separator" role="separator"></div>
-        <div class="ctx-item" role="menuitem" data-action="copy">
-          <span class="ctx-icon">📋</span> Copy
-        </div>
-        <div class="ctx-item" role="menuitem" data-action="paste">
-          <span class="ctx-icon">📝</span> Paste
-        </div>
-      </div>
-
-      <!-- File Context menu -->
-      <div class="crystal-context-menu" id="file-context-menu" style="display:none;" role="menu" aria-label="File context menu">
-        <div class="ctx-item" role="menuitem" data-action="open">
-          <span class="ctx-icon">🚀</span> Open
-        </div>
-        <div class="ctx-item" role="menuitem" data-action="new-tab">
-          <span class="ctx-icon">↗</span> Open in New Tab
-        </div>
-        <div class="ctx-separator" role="separator"></div>
-        <div class="ctx-item" role="menuitem" data-action="copy">
-          <span class="ctx-icon">📋</span> Copy
-        </div>
-        <div class="ctx-item" role="menuitem" data-action="delete" style="color:var(--error);">
-          <span class="ctx-icon">🗑</span> Delete
-        </div>
-      </div>
-
-      <!-- Lattice Background Context menu -->
-      <div class="crystal-context-menu" id="lattice-context-menu" style="display:none;" role="menu" aria-label="Lattice context menu">
-        <div class="ctx-item" role="menuitem" data-action="new-folder">
-          <span class="ctx-icon">📁</span> New Folder
-        </div>
-        <div class="ctx-item" role="menuitem" data-action="new-file">
-          <span class="ctx-icon">📄</span> New File
-        </div>
-        <div class="ctx-separator" role="separator"></div>
-        <div class="ctx-item" role="menuitem" data-action="paste">
-          <span class="ctx-icon">📝</span> Paste
-        </div>
-        <div class="ctx-item" role="menuitem" data-action="properties">
-          <span class="ctx-icon">ℹ️</span> Properties
-        </div>
-      </div>
-
-      <!-- Windows layer -->
-      <div id="windows-layer" aria-label="Application windows"></div>
-
-      <!-- Launcher overlay -->
-      <div class="launcher-overlay hidden" id="launcher" role="dialog" aria-modal="true" aria-label="App launcher">
-        <div class="launcher-search-wrap">
-          <span class="launcher-search-icon" aria-hidden="true">⌕</span>
-          <input class="launcher-search" id="launcher-input" type="text"
-                 placeholder="Search apps…" aria-label="Search applications" autocomplete="off" />
-        </div>
-
-        <div class="launcher-section-label">Applications</div>
-
-        <div class="launcher-grid" id="launcher-grid" role="list">
-          <!-- Populated by JS -->
-        </div>
-      </div>
-
-      <!-- Desktop panel -->
-      <div class="crystal-panel" id="crystal-panel" role="toolbar" aria-label="Desktop panel">
-        <!-- Left: Workspace Indicator -->
-        <div class="panel-left">
-          <div class="workspace-indicator" id="workspace-indicator" role="tablist" aria-label="Workspaces">
-            <div class="ws-dot active" role="tab" aria-selected="true" data-ws="0" title="Workspace 1"></div>
-            <div class="ws-dot" role="tab" aria-selected="false" data-ws="1" title="Workspace 2"></div>
-            <div class="ws-dot" role="tab" aria-selected="false" data-ws="2" title="Workspace 3"></div>
-          </div>
-        </div>
-
-        <!-- Center: App dock -->
-        <div class="panel-center">
-          <div class="dock" id="dock" role="toolbar" aria-label="App dock">
-            <button class="launcher-btn" id="launcher-btn"
-                    title="App Launcher (Super)" aria-label="Open app launcher">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-                <polygon points="12,2 21,7 21,17 12,22 3,17 3,7"
-                         stroke="currentColor" stroke-width="1.5" fill="rgba(0,212,255,0.15)"/>
-                <circle cx="12" cy="12" r="3" fill="currentColor" opacity="0.8"/>
-              </svg>
-            </button>
-            <!-- Populated by JS -->
-          </div>
-        </div>
-
-        <!-- Right: Tray + Clock -->
-        <div class="panel-right" style="position:relative;">
-          <div class="tray-icon" id="tray-vol" title="Volume" aria-label="Volume">🔊</div>
-          <div class="tray-icon" id="tray-net" title="Network" aria-label="Network">📡</div>
-          <div class="tray-icon" id="tray-bat" title="Battery" aria-label="Battery">🔋</div>
-          <div class="panel-clock" aria-live="polite" aria-atomic="true">
-            <div class="clock-time" id="clock-time">--:--</div>
-            <div class="clock-date" id="clock-date">--- --</div>
-          </div>
-
-          <!-- Tray Popups -->
-          <div class="tray-popup hidden" id="popup-vol">
-            <div class="tray-popup-title">Sound</div>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span>🔈</span>
-              <input type="range" class="crystal-slider" style="flex:1;" value="65">
-              <span>🔊</span>
-            </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;">
-              <span style="font-size:12px;color:var(--text-secondary);">Mute</span>
-              <div class="crystal-toggle"><div class="toggle-knob"></div></div>
-            </div>
-          </div>
-
-          <div class="tray-popup hidden" id="popup-net">
-            <div class="tray-popup-title">Network</div>
-            <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:12px;">
-              <div class="tray-item active"><span class="ti-icon">📡</span> <span class="ti-name">crystal-home</span></div>
-              <div class="tray-item"><span class="ti-icon">🔒</span> <span class="ti-name">crystal-guest</span></div>
-            </div>
-            <div style="border-top:1px solid rgba(255,255,255,0.1);padding-top:12px;display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-size:12px;color:var(--text-secondary);">Wi-Fi Enabled</span>
-              <div class="crystal-toggle active"><div class="toggle-knob"></div></div>
-            </div>
-          </div>
-
-          <div class="tray-popup hidden" id="popup-bat">
-            <div class="tray-popup-title">Battery</div>
-            <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
-              <span style="font-size:24px;">🔋</span>
-              <div>
-                <div style="font-weight:bold;font-size:14px;">84%</div>
-                <div style="font-size:11px;color:var(--text-secondary);">4 hrs 12 mins remaining</div>
-              </div>
-            </div>
-            <div style="border-top:1px solid rgba(255,255,255,0.1);padding-top:12px;display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-size:12px;color:var(--text-secondary);">Power Saver</span>
-              <div class="crystal-toggle"><div class="toggle-knob"></div></div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div><!-- /crystal-desktop -->
-  </div><!-- /demo-frame -->
-</section>
-
-
-<!-- ============================================================
-     COMPONENT GALLERY
-     ============================================================ -->
-<section class="site-section full-bleed-section" id="components" style="padding-left:var(--s8);padding-right:var(--s8);">
-  <div class="section-header" style="max-width:1100px;margin:0 auto var(--s12);">
-    <div class="section-tag">Component Gallery</div>
-    <h2 class="section-title">crystal-ui Widgets</h2>
-    <p class="section-desc">Every interactive element in the Crystal Desktop design system. All rendered in Vulkan on the real OS.</p>
+  <div class="readout" aria-live="polite">
+    <span title="Estimated Crystal memory / ceiling for these screens">Memory <b id="ro-budget">53 / 128 MB</b></span>
+    <span>Repaints <b id="ro-repaints">0</b> <span id="ro-last"></span></span>
   </div>
+</header>
 
-  <div class="component-grid" style="max-width:1100px;margin:0 auto;">
+<main class="stage" id="stage">
+  <div class="desk-frame" id="desk-frame">
+    <div class="desk" id="desk" data-layout="tiling" data-wall="aurora" role="application" aria-label="Crystal desktop" tabindex="-1">
+      <div class="wallpaper" aria-hidden="true"></div>
+      <div class="wallpaper-shift" aria-hidden="true"></div>
 
-    <!-- Buttons -->
-    <div class="component-card">
-      <div class="card-title">Buttons</div>
-      <div class="card-demo" style="flex-direction:column;align-items:flex-start;gap:12px;">
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn btn-primary" id="btn-primary">Primary</button>
-          <button class="btn btn-secondary">Secondary</button>
-          <button class="btn btn-ghost">Ghost</button>
-          <button class="btn btn-danger">Danger</button>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button class="btn btn-primary btn-sm">Small</button>
-          <button class="btn btn-primary">Default</button>
-          <button class="btn btn-primary btn-lg">Large</button>
-        </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn btn-primary" disabled>Disabled</button>
-          <button class="btn btn-secondary" disabled>Disabled</button>
-        </div>
+      <div class="desk-icons" id="desk-icons"></div>
+
+      <div class="layers" id="layers"></div>
+      <div class="snap-preview" id="snap-preview"></div>
+
+      <!-- Phone only: iOS-style status strip. Left opens notifications, right opens quick settings. -->
+      <div class="status-strip glass" id="status-strip">
+        <button type="button" id="ss-left" aria-label="Open notification centre"><span id="ss-time">9:41</span></button>
+        <button type="button" id="ss-right" aria-label="Open quick settings"></button>
       </div>
-    </div>
 
-    <!-- Text Inputs -->
-    <div class="component-card">
-      <div class="card-title">Text Inputs</div>
-      <div class="card-demo" style="flex-direction:column;gap:10px;width:100%;">
-        <input class="crystal-input" type="text" placeholder="Default input…" id="demo-input-1" />
-        <input class="crystal-input" type="text" placeholder="Focused (click me)" id="demo-input-2" />
-        <input class="crystal-input error" type="text" value="Invalid value" id="demo-input-error" />
-        <input class="crystal-input" type="text" placeholder="Disabled input" disabled />
-      </div>
-    </div>
+      <nav class="taskbar glass" id="taskbar" aria-label="Taskbar">
+        <div class="tb-left">
+          <div class="ws-switch" id="ws-switch" role="tablist" aria-label="Workspaces"></div>
+          <div class="tb-sep"></div>
+          <button class="tb-btn mode-pill" id="mode-pill" type="button" aria-label="Toggle tiling and floating"></button>
+        </div>
+        <div class="tb-center" id="tb-center">
+          <button class="tb-btn start-btn" id="start-btn" type="button" aria-label="Start" aria-haspopup="dialog">
+            <svg class="crystal" viewBox="0 0 24 24" aria-hidden="true"><polygon class="f1" points="12,1.5 4.5,7 12,9"/><polygon class="f2" points="12,1.5 19.5,7 12,9"/><polygon class="f3" points="4.5,7 12,9 12,18 4.5,16.5"/><polygon class="f4" points="19.5,7 12,9 12,18 19.5,16.5"/><polygon class="f5" points="4.5,16.5 12,18 12,22.5"/><polygon class="f6" points="19.5,16.5 12,18 12,22.5"/></svg>
+          </button>
+          <div id="tb-apps" style="display:flex;gap:2px"></div>
+        </div>
+        <div class="tb-right">
+          <button class="tb-btn tray" id="tray-btn" type="button" aria-label="Quick settings"></button>
+          <button class="tb-btn clock-btn" id="clock-btn" type="button" aria-label="Notification centre">
+            <span class="badge" id="nc-badge" hidden>0</span>
+            <span class="cl"><span class="t" id="clock-t">--:--</span><span class="d" id="clock-d">---</span></span>
+          </button>
+        </div>
+      </nav>
 
-    <!-- List / Menu Items -->
-    <div class="component-card">
-      <div class="card-title">List Items</div>
-      <div class="crystal-list" id="demo-list">
-        <div class="list-item selected" role="option" aria-selected="true">
-          <span class="list-icon">📁</span>
-          <span class="list-label">Documents</span>
-          <span class="list-meta">248 files</span>
-        </div>
-        <div class="list-item" role="option" aria-selected="false">
-          <span class="list-icon">🎵</span>
-          <span class="list-label">Music</span>
-          <span class="list-meta">1.2 GB</span>
-        </div>
-        <div class="list-item" role="option" aria-selected="false">
-          <span class="list-icon">🖼</span>
-          <span class="list-label">Pictures</span>
-          <span class="list-meta">4.8 GB</span>
-        </div>
-        <div class="list-item" role="option" aria-selected="false">
-          <span class="list-icon">💾</span>
-          <span class="list-label">Downloads</span>
-          <span class="list-meta">890 MB</span>
-        </div>
-      </div>
-    </div>
+      <section class="pop start glass" id="start" role="dialog" aria-label="Start"></section>
+      <section class="pop qs glass" id="qs" role="dialog" aria-label="Quick settings"></section>
 
-    <!-- Lattice Elements -->
-    <div class="component-card">
-      <div class="card-title">Lattice Elements</div>
-      <div class="card-demo" style="flex-direction:column;gap:12px;width:100%;align-items:stretch;">
-        <div class="lattice-breadcrumb" style="background:var(--surface-1);padding:4px 8px;border-radius:var(--r-md);border:1px solid var(--border-dim);width:fit-content;">
-          <span class="bc-item">Home</span>
-          <span class="bc-sep">/</span>
-          <span class="bc-item">Documents</span>
-          <span class="bc-sep">/</span>
-          <span class="bc-item active">Projects</span>
-        </div>
-        
-        <div style="display:flex;gap:12px;">
-          <!-- Sidebar preview -->
-          <div style="background:var(--surface-1);border:1px solid var(--border-dim);border-radius:var(--r-md);flex:1;padding:4px 0;">
-            <div class="ls-section"><span class="ls-chevron">⌄</span> Quick Access</div>
-            <div class="ls-item active"><span class="ls-icon">🏠</span> Home</div>
-            <div class="ls-item"><span class="ls-icon">📄</span> Documents</div>
-          </div>
-          
-          <!-- Grid preview -->
-          <div style="background:var(--surface-1);border:1px solid var(--border-dim);border-radius:var(--r-md);flex:1;display:flex;gap:4px;padding:8px;align-items:flex-start;">
-            <div class="lattice-file" style="flex:1"><div class="lf-icon">📁</div><div class="lf-name">docs</div></div>
-            <div class="lattice-file selected" style="flex:1"><div class="lf-icon">📄</div><div class="lf-name">config</div></div>
-          </div>
-        </div>
-      </div>
-    </div>
+      <div class="nc-scrim" id="nc-scrim"></div>
+      <section class="pop from-top nc glass" id="nc" role="dialog" aria-label="Notification centre"></section>
 
-    <!-- Context Menu -->
-    <div class="component-card">
-      <div class="card-title">Context Menu</div>
-      <div class="demo-context" role="menu">
-        <div class="ctx-item" role="menuitem">
-          <span class="ctx-icon">📋</span> Copy
-        </div>
-        <div class="ctx-item" role="menuitem">
-          <span class="ctx-icon">✂</span> Cut
-        </div>
-        <div class="ctx-item" role="menuitem">
-          <span class="ctx-icon">📌</span> Paste
-        </div>
-        <div class="ctx-separator" role="separator"></div>
-        <div class="ctx-item" role="menuitem">
-          <span class="ctx-icon">🔗</span> Share
-        </div>
-        <div class="ctx-item" role="menuitem" style="color:var(--error)">
-          <span class="ctx-icon">🗑</span> Delete
-        </div>
-      </div>
-    </div>
+      <div class="pop ctx glass" id="ctx" role="menu"></div>
 
-    <!-- Toggles & Badges -->
-    <div class="component-card">
-      <div class="card-title">Toggles &amp; Badges</div>
-      <div class="card-demo" style="flex-direction:column;gap:14px;width:100%;">
-        <div style="display:flex;gap:16px;flex-wrap:wrap;">
-          <label class="crystal-toggle" id="toggle-1" aria-label="Animations toggle">
-            <div class="toggle-track on" id="toggle-track-1"><div class="toggle-thumb"></div></div>
-            <span class="toggle-label">Animations</span>
-          </label>
-          <label class="crystal-toggle" id="toggle-2" aria-label="Blur toggle">
-            <div class="toggle-track" id="toggle-track-2"><div class="toggle-thumb"></div></div>
-            <span class="toggle-label">Blur</span>
-          </label>
-          <label class="crystal-toggle" id="toggle-3" aria-label="Notifications toggle">
-            <div class="toggle-track on" id="toggle-track-3"><div class="toggle-thumb"></div></div>
-            <span class="toggle-label">Notifications</span>
-          </label>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <span class="badge badge-accent">Info</span>
-          <span class="badge badge-success">Online</span>
-          <span class="badge badge-warning">Pending</span>
-          <span class="badge badge-error">Error</span>
-        </div>
-      </div>
-    </div>
+      <!-- Phone only: iOS-style home bar and app switcher. -->
+      <div class="home-ind" id="home-ind" role="button" tabindex="0" aria-label="Home bar. Swipe up to go home, tap for the app switcher."><span></span></div>
+      <div class="switcher" id="switcher" role="dialog" aria-label="App switcher"></div>
 
-    <!-- Progress & Slider -->
-    <div class="component-card">
-      <div class="card-title">Progress &amp; Slider</div>
-      <div class="card-demo" style="flex-direction:column;gap:14px;width:100%;">
-        <div>
-          <div style="font-size:var(--text-xs);color:var(--text-secondary);margin-bottom:6px;">Downloading update… 72%</div>
-          <div class="progress-track">
-            <div class="progress-fill" id="demo-progress" style="width:72%"></div>
-          </div>
-        </div>
-        <div>
-          <div style="font-size:var(--text-xs);color:var(--text-secondary);margin-bottom:6px;">GPU Usage 45%</div>
-          <div class="progress-track">
-            <div class="progress-fill" style="width:45%;background:linear-gradient(90deg,var(--success),#00a854)"></div>
-          </div>
-        </div>
-        <div>
-          <div style="font-size:var(--text-xs);color:var(--text-secondary);margin-bottom:6px;">Volume</div>
-          <input class="crystal-slider" type="range" min="0" max="100" value="70"
-                 id="demo-slider" aria-label="Volume slider" />
-        </div>
-      </div>
-    </div>
-
-    <!-- Notification Card -->
-    <div class="component-card">
-      <div class="card-title">Notification</div>
-      <div class="demo-notif" role="alert">
-        <div class="notif-row">
-          <div class="notif-icon" style="background:rgba(0,212,255,0.15);">⬡</div>
-          <div class="notif-title">Crystal Desktop</div>
-          <div class="notif-time">now</div>
-        </div>
-        <div class="notif-body">System update available — v0.1.0 → v0.2.0</div>
-        <div class="notif-progress"></div>
-      </div>
-      <div style="margin-top:10px;" class="demo-notif" role="alert">
-        <div class="notif-row">
-          <div class="notif-icon" style="background:rgba(0,230,118,0.15);">📁</div>
-          <div class="notif-title">crystal-files</div>
-          <div class="notif-time">2m ago</div>
-        </div>
-        <div class="notif-body">Download complete — wallpaper-june.jpg</div>
-      </div>
-    </div>
-
-    <!-- Tooltip demo -->
-    <div class="component-card">
-      <div class="card-title">Tooltips</div>
-      <div class="card-demo" style="gap:20px;padding:var(--s8) 0;">
-        <div class="tooltip-wrap">
-          <button class="btn btn-secondary">Hover me</button>
-          <div class="tooltip">Opens a new file</div>
-        </div>
-        <div class="tooltip-wrap">
-          <button class="btn btn-primary">Save</button>
-          <div class="tooltip">Ctrl+S</div>
-        </div>
-        <div class="tooltip-wrap">
-          <button class="btn btn-danger">Delete</button>
-          <div class="tooltip">This cannot be undone</div>
-        </div>
-      </div>
-    </div>
-
-  </div><!-- /component-grid -->
-</section>
-
-
-<!-- ============================================================
-     WINDOW DECORATIONS
-     ============================================================ -->
-<section class="site-section" id="decorations">
-  <div class="section-header">
-    <div class="section-tag">Server-Side Decorations</div>
-    <h2 class="section-title">Window Anatomy</h2>
-    <p class="section-desc">
-      Crystal enforces server-side decorations via <code style="color:var(--accent);font-size:11px;">zxdg_decoration_manager_v1</code>.
-      The compositor owns the title bar — apps never draw chrome.
-    </p>
-  </div>
-
-  <div style="max-width:600px;margin:0 auto;display:flex;flex-direction:column;gap:24px;">
-
-    <!-- Focused window -->
-    <div>
-      <div style="font-size:var(--text-xs);color:var(--text-disabled);margin-bottom:8px;letter-spacing:2px;">FOCUSED — active glow ring</div>
-      <div class="deco-demo">
-        <div class="deco-titlebar">
-          <span class="deco-icon">⬛</span>
-          <span class="deco-title">crystal-term — ~/projects/crystal-desktop</span>
-          <div class="deco-controls">
-            <span class="deco-btn min" title="Minimize">–</span>
-            <span class="deco-btn max" title="Maximize">□</span>
-            <span class="deco-btn cls" title="Close">×</span>
-          </div>
-        </div>
-        <div class="deco-body">
-          <span style="color:var(--text-disabled);font-size:12px;">Window content area (rendered by app)</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- Unfocused window -->
-    <div>
-      <div style="font-size:var(--text-xs);color:var(--text-disabled);margin-bottom:8px;letter-spacing:2px;">UNFOCUSED — dimmed title, no glow</div>
-      <div class="deco-demo" style="border-color:var(--border-dim);box-shadow:0 8px 32px var(--shadow);">
-        <div class="deco-titlebar">
-          <span class="deco-icon">📁</span>
-          <span class="deco-title" style="color:var(--text-disabled);">crystal-files — /home/digitech</span>
-          <div class="deco-controls">
-            <span class="deco-btn min">–</span>
-            <span class="deco-btn max">□</span>
-            <span class="deco-btn cls">×</span>
-          </div>
-        </div>
-        <div class="deco-body">
-          <span style="color:var(--text-disabled);font-size:12px;">Window content area (rendered by app)</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- Annotations -->
-    <div class="component-card" style="font-size:var(--text-xs);color:var(--text-secondary);line-height:2;">
-      <div class="card-title">Title Bar Spec</div>
-      <table style="width:100%;border-collapse:collapse;">
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;width:140px;">Height</td>
-          <td style="color:var(--text-primary);">28px</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Layout</td>
-          <td style="color:var(--text-primary);">icon + title → grow → [– □ ×]</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Controls</td>
-          <td style="color:var(--text-primary);">Text symbols, color on hover</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Minimize hover</td>
-          <td style="color:var(--warning);">#ffab00 amber</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Maximize hover</td>
-          <td style="color:var(--success);">#00e676 green</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Close hover</td>
-          <td style="color:var(--error);">#ff5252 red</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Focus ring</td>
-          <td style="color:var(--accent);">2px #00d4ff + glow shadow</td>
-        </tr>
-        <tr>
-          <td style="color:var(--text-disabled);padding:3px 0;">Protocol</td>
-          <td><code style="color:var(--accent);">zxdg_decoration_manager_v1</code></td>
-        </tr>
-      </table>
+      <div class="banner-slot" id="banner-slot" aria-live="polite"></div>
+      <div class="osd glass" id="osd" aria-live="polite"></div>
+      <div class="damage-layer" id="damage-layer"></div>
     </div>
   </div>
-</section>
+</main>
 
-
-<!-- ============================================================
-     DESIGN TOKENS
-     ============================================================ -->
-<section class="site-section full-bleed-section" id="tokens" style="padding-left:var(--s8);padding-right:var(--s8);">
-  <div style="max-width:1100px;margin:0 auto;">
-    <div class="section-header">
-      <div class="section-tag">Design System</div>
-      <h2 class="section-title">Design Tokens</h2>
-      <p class="section-desc">All visual values are defined as CSS custom properties and Zig constants in <code style="color:var(--accent);font-size:11px;">theme.zig</code>.</p>
-    </div>
-
-    <!-- Tabs -->
-    <div class="tabs">
-      <button class="tab-btn active" data-tab="colors"     id="tab-colors"    >Colors</button>
-      <button class="tab-btn"        data-tab="typography" id="tab-typography">Typography</button>
-      <button class="tab-btn"        data-tab="spacing"    id="tab-spacing"   >Spacing</button>
-      <button class="tab-btn"        data-tab="radii"      id="tab-radii"     >Radii</button>
-    </div>
-
-    <!-- Colors Tab -->
-    <div id="tab-panel-colors">
-      <div class="token-section-title">Dark Mode</div>
-      <div class="color-grid" id="color-grid-dark">
-        <!-- JS populated -->
-      </div>
-      <div class="token-section-title">Light Mode</div>
-      <div class="color-grid" id="color-grid-light">
-        <!-- JS populated -->
-      </div>
-    </div>
-
-    <!-- Typography Tab -->
-    <div id="tab-panel-typography" style="display:none;">
-      <div class="token-section-title">Type Scale — JetBrains Mono</div>
-      <div class="type-scale">
-        <div class="type-row">
-          <span class="type-label">text-xs</span>
-          <span class="type-sample" style="font-size:11px;">The quick brown fox jumps over the lazy dog</span>
-          <span class="type-size">11px</span>
-        </div>
-        <div class="type-row">
-          <span class="type-label">text-sm</span>
-          <span class="type-sample" style="font-size:12px;">The quick brown fox jumps over the lazy dog</span>
-          <span class="type-size">12px</span>
-        </div>
-        <div class="type-row">
-          <span class="type-label">text-base</span>
-          <span class="type-sample" style="font-size:13px;">The quick brown fox jumps over the lazy dog</span>
-          <span class="type-size">13px</span>
-        </div>
-        <div class="type-row">
-          <span class="type-label">text-md</span>
-          <span class="type-sample" style="font-size:15px;">The quick brown fox jumps</span>
-          <span class="type-size">15px</span>
-        </div>
-        <div class="type-row">
-          <span class="type-label">text-lg</span>
-          <span class="type-sample" style="font-size:18px;">Crystal Desktop</span>
-          <span class="type-size">18px</span>
-        </div>
-        <div class="type-row">
-          <span class="type-label">text-xl</span>
-          <span class="type-sample" style="font-size:22px;color:var(--accent);">Crystal</span>
-          <span class="type-size">22px</span>
-        </div>
-        <div class="type-row">
-          <span class="type-label">text-2xl</span>
-          <span class="type-sample" style="font-size:28px;font-weight:700;">Crystal</span>
-          <span class="type-size">28px</span>
-        </div>
-      </div>
-
-      <div class="token-section-title">Font Weights</div>
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <div style="font-size:16px;font-weight:300;color:var(--text-secondary);">Light 300 — Window titles at rest</div>
-        <div style="font-size:16px;font-weight:400;color:var(--text-primary);">Regular 400 — Body text, labels</div>
-        <div style="font-size:16px;font-weight:500;color:var(--text-primary);">Medium 500 — Notification titles</div>
-        <div style="font-size:16px;font-weight:600;color:var(--text-primary);">Semibold 600 — Section headers</div>
-        <div style="font-size:16px;font-weight:700;color:var(--accent);">Bold 700 — Display text</div>
-      </div>
-    </div>
-
-    <!-- Spacing Tab -->
-    <div id="tab-panel-spacing" style="display:none;">
-      <div class="token-section-title">Spacing Scale (4px grid)</div>
-      <div class="spacing-grid">
-        <div class="spacing-row"><span class="spacing-token">--s1</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:4px"></div></div><span class="spacing-value">4px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s2</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:8px"></div></div><span class="spacing-value">8px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s3</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:12px"></div></div><span class="spacing-value">12px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s4</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:16px"></div></div><span class="spacing-value">16px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s6</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:24px"></div></div><span class="spacing-value">24px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s8</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:32px"></div></div><span class="spacing-value">32px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s12</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:48px"></div></div><span class="spacing-value">48px</span></div>
-        <div class="spacing-row"><span class="spacing-token">--s16</span><div class="spacing-bar-wrap"><div class="spacing-bar" style="width:64px"></div></div><span class="spacing-value">64px</span></div>
-      </div>
-    </div>
-
-    <!-- Radii Tab -->
-    <div id="tab-panel-radii" style="display:none;">
-      <div class="token-section-title">Corner Radii</div>
-      <div class="radius-grid">
-        <div class="radius-item">
-          <div class="radius-preview" style="border-radius:4px;"></div>
-          <div class="radius-label">--r-sm<br>4px<br><span style="color:var(--text-disabled)">inputs</span></div>
-        </div>
-        <div class="radius-item">
-          <div class="radius-preview" style="border-radius:8px;"></div>
-          <div class="radius-label">--r-md<br>8px<br><span style="color:var(--text-disabled)">buttons</span></div>
-        </div>
-        <div class="radius-item">
-          <div class="radius-preview" style="border-radius:12px;"></div>
-          <div class="radius-label">--r-lg<br>12px<br><span style="color:var(--text-disabled)">windows</span></div>
-        </div>
-        <div class="radius-item">
-          <div class="radius-preview" style="border-radius:16px;"></div>
-          <div class="radius-label">--r-xl<br>16px<br><span style="color:var(--text-disabled)">dialogs</span></div>
-        </div>
-        <div class="radius-item">
-          <div class="radius-preview" style="border-radius:9999px;"></div>
-          <div class="radius-label">--r-full<br>∞<br><span style="color:var(--text-disabled)">pills</span></div>
-        </div>
-      </div>
-
-      <div class="token-section-title" style="margin-top:var(--s8);">Shadow System</div>
-      <div style="display:flex;flex-direction:column;gap:16px;">
-        <div style="background:var(--surface-1);padding:var(--s6);border-radius:var(--r-lg);box-shadow:0 8px 32px rgba(0,0,0,0.5);">
-          <span style="font-size:var(--text-xs);color:var(--text-secondary);">Universal shadow — all floating surfaces</span><br>
-          <code style="font-size:var(--text-xs);color:var(--accent);">0 8px 32px rgba(0,0,0,0.5)</code>
-        </div>
-        <div style="background:var(--surface-1);padding:var(--s6);border-radius:var(--r-lg);box-shadow:0 0 0 2px #00d4ff, 0 0 24px rgba(0,212,255,0.25),0 8px 32px rgba(0,0,0,0.5);">
-          <span style="font-size:var(--text-xs);color:var(--text-secondary);">Focused window glow</span><br>
-          <code style="font-size:var(--text-xs);color:var(--accent);">0 0 0 2px #00d4ff, 0 0 24px rgba(0,212,255,0.25)</code>
-        </div>
-      </div>
-    </div>
-
+<dialog class="keys" id="keys-dialog" aria-labelledby="keys-title">
+  <div class="keys-head">
+    <h2 id="keys-title">Keyboard shortcuts</h2>
+    <button class="icon-btn" type="button" id="keys-close" aria-label="Close shortcuts">✕</button>
   </div>
-</section>
-
-
-<!-- ============================================================
-     FOOTER
-     ============================================================ -->
-<footer>
-  <div class="footer-brand">
-    ⬡ Crystal Desktop
-  </div>
-  <p class="footer-desc">
-    A Linux desktop environment built from scratch in Zig.<br>
-    Compositor · GUI framework · Shell · Terminal · File manager.
-  </p>
-  <div class="footer-badges">
-    <span class="badge badge-accent">Zig 0.14</span>
-    <span class="badge badge-success">Vulkan</span>
-    <span class="badge badge-warning">In Development</span>
-  </div>
-</footer>
+  <div class="keys-body" id="keys-body"></div>
+</dialog>
 
 <script src="app.js"></script>
 </body>

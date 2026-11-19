@@ -77,15 +77,19 @@ const CASES: &[Case] = &[
         arguments: &["--open-battery-popup"],
     },
     Case {
-        name: "light-theme",
+        name: "snow-desktop",
         arguments: &[],
     },
     Case {
-        name: "light-launcher",
+        name: "midnight-desktop",
+        arguments: &[],
+    },
+    Case {
+        name: "midnight-launcher",
         arguments: &["--open-launcher"],
     },
     Case {
-        name: "light-refract",
+        name: "midnight-refract",
         arguments: &["--debug-app", "target/debug/crystal-refract"],
     },
     Case {
@@ -243,6 +247,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
+/// Workspace binaries live beside this runner wherever the target directory
+/// is configured (LunaOS builds into its own top-level `target/`).
+fn binary(name: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|runner| runner.parent().map(|directory| directory.join(name)))
+        .unwrap_or_else(|| Path::new("target/debug").join(name))
+}
+
 fn run_cases(
     cases: &[&Case],
     golden_dir: &Path,
@@ -259,18 +272,25 @@ fn run_cases(
             let capture = temporary.join(format!("{}{suffix}.ppm", case.name));
             let config_home = temporary.join(format!("config-{}", case.name));
             fs::create_dir_all(&config_home)?;
-            if case.name.starts_with("light-") {
+            if case.name.starts_with("snow-") {
                 let crystal_config = config_home.join("crystal");
                 fs::create_dir_all(&crystal_config)?;
                 fs::write(
-                crystal_config.join("config.json"),
-                b"{\"schema_version\":1,\"theme\":\"light\",\"accent\":\"#36cff5\",\"wallpaper\":null,\"blur\":8,\"animations\":false,\"keyboard_layout\":\"gb\"}\n",
-            )?;
+                    crystal_config.join("config.json"),
+                    b"{\"schema_version\":1,\"accent\":\"system\",\"wallpaper\":\"snow\",\"blur\":28,\"animations\":false,\"keyboard_layout\":\"gb\"}\n",
+                )?;
+            } else if case.name.starts_with("midnight-") {
+                let crystal_config = config_home.join("crystal");
+                fs::create_dir_all(&crystal_config)?;
+                fs::write(
+                    crystal_config.join("config.json"),
+                    b"{\"schema_version\":1,\"accent\":\"system\",\"wallpaper\":\"midnight\",\"blur\":28,\"animations\":false,\"keyboard_layout\":\"gb\"}\n",
+                )?;
             }
             let lattice_fixture = (case.name == "lattice-menu")
                 .then(|| create_lattice_fixture(temporary))
                 .transpose()?;
-            let mut command = Command::new("target/debug/crystal-comp");
+            let mut command = Command::new(binary("crystal-comp"));
             let fixed_size = format!("{width}x{height}");
             command
                 .args([
@@ -288,7 +308,11 @@ fn run_cases(
                     "--deterministic",
                     "--no-animations",
                 ])
-                .args(case.arguments)
+                .args(case.arguments.iter().map(|argument| {
+                    argument
+                        .strip_prefix("target/debug/")
+                        .map_or_else(|| PathBuf::from(argument), binary)
+                }))
                 .env("XDG_CONFIG_HOME", &config_home)
                 .env("LC_ALL", "en_GB.UTF-8");
             if let Some(path) = lattice_fixture.as_deref() {

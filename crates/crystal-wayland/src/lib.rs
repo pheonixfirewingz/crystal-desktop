@@ -5,8 +5,13 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crystal_sys::fd::{BorrowedFd, OwnedFd};
+use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::net::UnixStream;
+use crystal_sys::poll::PollFd;
+
+/// Bytes read per `recvmsg`. Messages larger than this arrive in fragments
+/// that the decoder reassembles, so the buffer only bounds syscall batching.
+const RECEIVE_CHUNK: usize = 16 * 1024;
 
 pub const HEADER_LEN: usize = 8;
 pub const MAX_MESSAGE_LEN: usize = u16::MAX as usize;
@@ -85,6 +90,15 @@ impl Decoder {
         Ok(Some((sender, word as u16)))
     }
 
+    /// Reports whether the buffered bytes and descriptors hold one complete
+    /// frame of the header's size.
+    pub fn complete(&self, expected_fds: usize) -> bool {
+        self.bytes.len() >= HEADER_LEN
+            && self.bytes.len()
+                >= (u32::from_ne_bytes(self.bytes[4..8].try_into().unwrap()) >> 16) as usize
+            && self.fds.len() >= expected_fds
+    }
+
     /// Decodes one complete frame. `expected_fds` comes from protocol metadata.
     pub fn next(&mut self, expected_fds: usize) -> Result<Option<Message>, WireError> {
         if self.bytes.len() < HEADER_LEN {
@@ -108,6 +122,10 @@ impl Decoder {
         }
         let body = self.bytes[HEADER_LEN..size].to_vec();
         self.bytes.drain(..size);
+        if self.bytes.is_empty() && self.bytes.capacity() > 4 * RECEIVE_CHUNK {
+            // Return memory after a burst of large requests.
+            self.bytes = Vec::new();
+        }
         let fds = self.fds.drain(..expected_fds).collect();
         Ok(Some(Message {
             sender_id,
@@ -234,6 +252,7 @@ impl<'a> Reader<'a> {
 pub struct Connection {
     stream: UnixStream,
     decoder: Decoder,
+    scratch: Vec<u8>,
     fd_events: HashMap<(u32, u16), usize>,
     trace_role: Option<String>,
     interfaces: HashMap<u32, &'static str>,
@@ -250,6 +269,7 @@ impl Connection {
         Ok(Self {
             stream,
             decoder: Decoder::new(8),
+            scratch: Vec::new(),
             fd_events: HashMap::new(),
             trace_role: inner_trace_enabled().then(|| "inner".into()),
             interfaces: HashMap::new(),
@@ -309,30 +329,100 @@ impl Connection {
         }
         crystal_send_fd(&self.stream, &bytes, fd)
     }
+    /// Receives one message, blocking (or failing with `WouldBlock` on a
+    /// nonblocking socket) until a complete frame is available.
     pub fn receive(&mut self) -> io::Result<Message> {
         loop {
-            if let Some(key) = self.decoder.peek_header().map_err(io::Error::other)? {
-                let expected = self.fd_events.get(&key).copied().unwrap_or(0);
-                if let Some(message) = self.decoder.next(expected).map_err(io::Error::other)? {
-                    if let Some(role) = self.trace_role.as_deref() {
-                        eprintln!(
-                            "{role} <- object={} interface={} opcode={} bytes={} fds={}",
-                            message.sender_id,
-                            self.interfaces
-                                .get(&message.sender_id)
-                                .copied()
-                                .unwrap_or("unknown"),
-                            message.opcode,
-                            message.body.len() + HEADER_LEN,
-                            message.fds.len()
-                        );
-                    }
-                    return Ok(message);
-                }
+            if let Some(message) = self.decode_buffered()? {
+                return Ok(message);
             }
-            let (bytes, fds) = crystal_recv(&self.stream)?;
-            self.decoder.push(&bytes, fds);
+            self.fill()?;
         }
+    }
+
+    /// Returns a message only if one is already available without sleeping:
+    /// a buffered frame, or data the socket reports readable right now.
+    pub fn try_receive(&mut self) -> io::Result<Option<Message>> {
+        loop {
+            if let Some(message) = self.decode_buffered()? {
+                return Ok(Some(message));
+            }
+            let mut fds = [PollFd::readable(self.stream.as_fd())];
+            if crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::ZERO))? == 0 {
+                return Ok(None);
+            }
+            match self.fill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reports whether a complete frame is already buffered, in which case
+    /// the caller must dispatch it instead of sleeping on the socket.
+    pub fn has_buffered_message(&self) -> bool {
+        match self.decoder.peek_header() {
+            Ok(Some(key)) => {
+                let expected = self.fd_events.get(&key).copied().unwrap_or(0);
+                self.decoder.complete(expected)
+            }
+            Ok(None) => false,
+            // Let the next receive surface the protocol error.
+            Err(_) => true,
+        }
+    }
+
+    fn decode_buffered(&mut self) -> io::Result<Option<Message>> {
+        let Some(key) = self.decoder.peek_header().map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let expected = self.fd_events.get(&key).copied().unwrap_or(0);
+        let Some(message) = self.decoder.next(expected).map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        if let Some(role) = self.trace_role.as_deref() {
+            eprintln!(
+                "{role} <- object={} interface={} opcode={} bytes={} fds={}",
+                message.sender_id,
+                self.interfaces
+                    .get(&message.sender_id)
+                    .copied()
+                    .unwrap_or("unknown"),
+                message.opcode,
+                message.body.len() + HEADER_LEN,
+                message.fds.len()
+            );
+        }
+        Ok(Some(message))
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        if self.scratch.len() != RECEIVE_CHUNK {
+            self.scratch.resize(RECEIVE_CHUNK, 0);
+        }
+        let mut fds = Vec::new();
+        let received = crystal_sys::net::recv_with_fds(&self.stream, &mut self.scratch, &mut fds)?;
+        if received.bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Wayland peer closed",
+            ));
+        }
+        if received.control_truncated {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated Wayland ancillary data",
+            ));
+        }
+        self.decoder.push(&self.scratch[..received.bytes], fds);
+        Ok(())
+    }
+}
+
+impl AsFd for Connection {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
     }
 }
 
@@ -355,26 +445,6 @@ fn check_complete(sent: usize, expected: usize) -> io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn crystal_recv(stream: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
-    let mut bytes = vec![0u8; 65536];
-    let mut fds = Vec::new();
-    let received = crystal_sys::net::recv_with_fds(stream, &mut bytes, &mut fds)?;
-    if received.bytes == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Wayland peer closed",
-        ));
-    }
-    if received.control_truncated {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated Wayland ancillary data",
-        ));
-    }
-    bytes.truncate(received.bytes);
-    Ok((bytes, fds))
 }
 
 #[cfg(test)]
@@ -471,5 +541,20 @@ mod tests {
         assert_eq!(first.body, 9u32.to_ne_bytes());
         let second = receiver.receive().unwrap();
         assert_eq!((second.sender_id, second.fds.len()), (4, 0));
+    }
+
+    #[test]
+    fn try_receive_never_blocks_and_reports_buffered_frames() {
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut sender = Connection::from_stream(left).unwrap();
+        let mut receiver = Connection::from_stream(right).unwrap();
+        assert!(receiver.try_receive().unwrap().is_none());
+        sender.send(5, 0, Arguments::new()).unwrap();
+        sender.send(6, 0, Arguments::new()).unwrap();
+        assert_eq!(receiver.try_receive().unwrap().unwrap().sender_id, 5);
+        assert!(receiver.has_buffered_message());
+        assert_eq!(receiver.try_receive().unwrap().unwrap().sender_id, 6);
+        assert!(!receiver.has_buffered_message());
+        assert!(receiver.try_receive().unwrap().is_none());
     }
 }

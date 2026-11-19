@@ -1,8 +1,45 @@
+//! Font discovery, text run layout with kerning, analytical glyph
+//! rasterization via [`crate::PathFiller`], and a shared 2 MB LRU glyph cache.
+
+use crate::path::{AlphaMask, Path, PathFiller, Transform2D};
+use crate::{Canvas, Rect};
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
+
+/// Shared glyph cache byte budget across both UI and monospace faces (2 MB).
+pub const GLYPH_CACHE_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Which font face in [`SoftwareFont`] a text run uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontFace {
+    Ui,
+    Mono,
+}
+
+/// One positioned glyph inside a laid-out [`TextRun`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionedGlyph {
+    pub glyph_id: u16,
+    pub x: i32,
+    pub y: i32,
+    pub advance: i32,
+}
+
+/// A laid-out horizontal run of glyphs ready to be drawn via [`SoftwareFont::draw_run`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextRun {
+    pub face: FontFace,
+    pub pixel_size: u16,
+    pub baseline: i32,
+    pub ascender: i32,
+    pub descender: i32,
+    pub line_height: i32,
+    pub width: i32,
+    pub glyphs: Vec<PositionedGlyph>,
+}
 
 #[derive(Clone)]
 struct GlyphMask {
@@ -10,35 +47,388 @@ struct GlyphMask {
     height: u32,
     left: i32,
     top: i32,
-    advance: i32,
     alpha: Arc<[u8]>,
 }
 
+type GlyphKey = (FontFace, u16, u16);
+
+struct LruNode {
+    key: GlyphKey,
+    mask: GlyphMask,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+const ENTRY_OVERHEAD: usize =
+    std::mem::size_of::<Option<LruNode>>() + std::mem::size_of::<(GlyphKey, usize)>();
+
+struct GlyphCache {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    index: HashMap<GlyphKey, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl GlyphCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn budget(&self) -> usize {
+        self.max_bytes
+    }
+
+    fn set_budget(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        while self.bytes > self.max_bytes {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        if self.index.is_empty() {
+            self.nodes.clear();
+            self.free.clear();
+        }
+    }
+
+    fn get(&mut self, key: &GlyphKey) -> Option<GlyphMask> {
+        let slot = *self.index.get(key)?;
+        self.promote(slot);
+        Some(self.nodes[slot].as_ref()?.mask.clone())
+    }
+
+    fn insert(&mut self, key: GlyphKey, mask: GlyphMask) {
+        if let Some(&slot) = self.index.get(&key) {
+            self.promote(slot);
+            return;
+        }
+        let entry_bytes = mask.alpha.len() + ENTRY_OVERHEAD;
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        while self.bytes + entry_bytes > self.max_bytes {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        let old_head = self.head;
+        let node = LruNode {
+            key,
+            mask,
+            bytes: entry_bytes,
+            prev: None,
+            next: old_head,
+        };
+        let slot = if let Some(free_slot) = self.free.pop() {
+            self.nodes[free_slot] = Some(node);
+            free_slot
+        } else {
+            let new_slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            new_slot
+        };
+        if let Some(h) = old_head
+            && let Some(head_node) = self.nodes[h].as_mut()
+        {
+            head_node.prev = Some(slot);
+        }
+        self.head = Some(slot);
+        if self.tail.is_none() {
+            self.tail = Some(slot);
+        }
+        self.index.insert(key, slot);
+        self.bytes += entry_bytes;
+    }
+
+    fn promote(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        let Some(node) = self.nodes[slot].as_ref() else {
+            return;
+        };
+        let prev = node.prev;
+        let next = node.next;
+
+        if let Some(p) = prev
+            && let Some(prev_node) = self.nodes[p].as_mut()
+        {
+            prev_node.next = next;
+        }
+        if let Some(n) = next
+            && let Some(next_node) = self.nodes[n].as_mut()
+        {
+            next_node.prev = prev;
+        } else {
+            self.tail = prev;
+        }
+
+        let old_head = self.head;
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head
+            && let Some(head_node) = self.nodes[h].as_mut()
+        {
+            head_node.prev = Some(slot);
+        }
+        self.head = Some(slot);
+        if self.tail.is_none() {
+            self.tail = Some(slot);
+        }
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(slot) = self.tail else {
+            return false;
+        };
+        let Some(node) = self.nodes[slot].take() else {
+            return false;
+        };
+        self.index.remove(&node.key);
+        self.bytes = self.bytes.saturating_sub(node.bytes);
+        self.free.push(slot);
+        self.tail = node.prev;
+        if let Some(p) = node.prev
+            && let Some(prev_node) = self.nodes[p].as_mut()
+        {
+            prev_node.next = None;
+        } else {
+            self.head = None;
+        }
+        true
+    }
+}
+
+/// Software font rasterizer supporting UI and monospace faces with a shared
+/// bounded LRU glyph cache.
 pub struct SoftwareFont {
-    data: Arc<[u8]>,
-    cache: HashMap<(u16, u16), GlyphMask>,
+    ui: Arc<[u8]>,
+    mono: Option<Arc<[u8]>>,
+    cache: GlyphCache,
+    raw_path: Path,
+    filler: PathFiller,
+    mask_scratch: AlphaMask,
 }
 
 impl SoftwareFont {
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> io::Result<Self> {
-        let data = data.into();
-        Face::parse(&data, 0)
+        let ui = data.into();
+        Face::parse(&ui, 0)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid TTF/OTF font"))?;
         Ok(Self {
-            data,
-            cache: HashMap::new(),
+            ui,
+            mono: None,
+            cache: GlyphCache::new(GLYPH_CACHE_BUDGET),
+            raw_path: Path::new(),
+            filler: PathFiller::new(),
+            mask_scratch: AlphaMask::default(),
         })
     }
 
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn from_faces(ui: impl Into<Arc<[u8]>>, mono: Option<Arc<[u8]>>) -> io::Result<Self> {
+        let mut font = Self::from_bytes(ui)?;
+        if let Some(mono_bytes) = mono {
+            Face::parse(&mono_bytes, 0).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid monospace TTF/OTF font")
+            })?;
+            font.mono = Some(mono_bytes);
+        }
+        Ok(font)
+    }
+
+    pub fn open(path: &FsPath) -> io::Result<Self> {
         Self::from_bytes(Arc::<[u8]>::from(std::fs::read(path)?))
     }
 
+    pub fn open_faces(ui_path: &FsPath, mono_path: Option<&FsPath>) -> io::Result<Self> {
+        let ui = Arc::<[u8]>::from(std::fs::read(ui_path)?);
+        let mono = mono_path
+            .map(|p| std::fs::read(p).map(Arc::<[u8]>::from))
+            .transpose()?;
+        Self::from_faces(ui, mono)
+    }
+
     pub fn open_default() -> io::Result<Self> {
-        let path = default_font_path().ok_or_else(|| {
+        let ui_path = default_font_path().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no supported system font found")
         })?;
-        Self::open(&path)
+        let mono_bytes = default_mono_font_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(Arc::<[u8]>::from)
+            .filter(|bytes| Face::parse(bytes, 0).is_ok());
+        Self::from_faces(Arc::<[u8]>::from(std::fs::read(&ui_path)?), mono_bytes)
+    }
+
+    pub fn with_cache_budget(mut self, max_bytes: usize) -> Self {
+        self.cache.set_budget(max_bytes);
+        self
+    }
+
+    pub fn has_mono_face(&self) -> bool {
+        self.mono.is_some()
+    }
+
+    fn face_bytes(&self, face: FontFace) -> &[u8] {
+        match face {
+            FontFace::Ui => &self.ui,
+            FontFace::Mono => self.mono.as_deref().unwrap_or(&self.ui),
+        }
+    }
+
+    /// Lays out `text` in `face` at `pixel_size`, returning glyph ids, relative
+    /// offsets, and kerning-adjusted advances without rasterizing glyphs.
+    pub fn layout(&self, text: &str, face: FontFace, pixel_size: u16) -> TextRun {
+        let Ok(parsed) = Face::parse(self.face_bytes(face), 0) else {
+            return TextRun {
+                face,
+                pixel_size,
+                baseline: 0,
+                ascender: 0,
+                descender: 0,
+                line_height: 0,
+                width: 0,
+                glyphs: Vec::new(),
+            };
+        };
+        if pixel_size == 0 {
+            return TextRun {
+                face,
+                pixel_size,
+                baseline: 0,
+                ascender: 0,
+                descender: 0,
+                line_height: 0,
+                width: 0,
+                glyphs: Vec::new(),
+            };
+        }
+        let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em());
+        let ascender = (f32::from(parsed.ascender()) * scale).ceil() as i32;
+        let descender = (f32::from(parsed.descender()) * scale).floor() as i32;
+        let line_gap = (f32::from(parsed.line_gap()) * scale).round() as i32;
+        let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
+
+        let mut x = 0i32;
+        let mut previous = None;
+        let mut glyphs = Vec::with_capacity(text.len());
+        for character in text.chars() {
+            let Some(glyph) = parsed
+                .glyph_index(character)
+                .or_else(|| parsed.glyph_index('\u{fffd}'))
+            else {
+                continue;
+            };
+            if let Some(left) = previous {
+                x += kerning(&parsed, left, glyph, scale);
+            }
+            let advance =
+                (f32::from(parsed.glyph_hor_advance(glyph).unwrap_or(0)) * scale).round() as i32;
+            glyphs.push(PositionedGlyph {
+                glyph_id: glyph.0,
+                x,
+                y: 0,
+                advance,
+            });
+            x += advance;
+            previous = Some(glyph);
+        }
+
+        TextRun {
+            face,
+            pixel_size,
+            baseline: ascender,
+            ascender,
+            descender,
+            line_height,
+            width: x,
+            glyphs,
+        }
+    }
+
+    /// Blends a laid-out [`TextRun`] at `(x, top)` onto `canvas` with
+    /// gamma-correct coverage, returning the final pen X coordinate (`x + run.width`).
+    pub fn draw_run(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        top: i32,
+        run: &TextRun,
+        color: u32,
+    ) -> i32 {
+        if run.pixel_size == 0 || run.glyphs.is_empty() {
+            return x + run.width;
+        }
+        let baseline = top + run.baseline;
+        for positioned in &run.glyphs {
+            let mask = self.glyph_mask(run.face, GlyphId(positioned.glyph_id), run.pixel_size);
+            if mask.width > 0 && mask.height > 0 {
+                canvas.blit_mask_gamma(
+                    x + positioned.x + mask.left,
+                    baseline + positioned.y - mask.top,
+                    mask.width,
+                    mask.height,
+                    &mask.alpha,
+                    color,
+                );
+            }
+        }
+        x + run.width
+    }
+
+    /// Advance width of `text` in `face` at `pixel_size`, matching [`Self::layout`].
+    pub fn measure_face(&self, text: &str, face: FontFace, pixel_size: u16) -> i32 {
+        let Ok(parsed) = Face::parse(self.face_bytes(face), 0) else {
+            return 0;
+        };
+        if pixel_size == 0 {
+            return 0;
+        }
+        let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em());
+        let mut width = 0;
+        let mut previous = None;
+        for character in text.chars() {
+            let Some(glyph) = parsed
+                .glyph_index(character)
+                .or_else(|| parsed.glyph_index('\u{fffd}'))
+            else {
+                continue;
+            };
+            if let Some(left) = previous {
+                width += kerning(&parsed, left, glyph, scale);
+            }
+            width +=
+                (f32::from(parsed.glyph_hor_advance(glyph).unwrap_or(0)) * scale).round() as i32;
+            previous = Some(glyph);
+        }
+        width
+    }
+
+    /// Advance width of `text` in [`FontFace::Ui`] at `pixel_size`, matching
+    /// [`Self::draw`] and [`Self::layout`].
+    pub fn measure(&mut self, text: &str, pixel_size: u16) -> i32 {
+        self.measure_face(text, FontFace::Ui, pixel_size)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -47,7 +437,30 @@ impl SoftwareFont {
         pixels: &mut [u32],
         width: u32,
         height: u32,
-        mut x: i32,
+        x: i32,
+        top: i32,
+        text: &str,
+        color: u32,
+        pixel_size: u16,
+    ) -> i32 {
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.draw_clipped(pixels, width, height, clip, x, top, text, color, pixel_size)
+    }
+
+    /// Like [`Self::draw`], but touches only pixels inside `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_clipped(
+        &mut self,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+        clip: Rect,
+        x: i32,
         top: i32,
         text: &str,
         color: u32,
@@ -56,145 +469,111 @@ impl SoftwareFont {
         if pixels.len() != width as usize * height as usize || pixel_size == 0 {
             return x;
         }
-        let Ok(face) = Face::parse(&self.data, 0) else {
+        let mut canvas = Canvas::new(pixels, width, height);
+        canvas.set_clip(clip);
+        let clip = canvas.clip();
+        if clip.width == 0 || clip.height == 0 {
             return x;
-        };
-        let scale = f32::from(pixel_size) / f32::from(face.units_per_em());
-        let baseline = top + (f32::from(face.ascender()) * scale).ceil() as i32;
-        let mut previous = None;
-        for character in text.chars() {
-            let glyph = face
-                .glyph_index(character)
-                .or_else(|| face.glyph_index('\u{fffd}'));
-            let Some(glyph) = glyph else {
-                continue;
-            };
-            if let Some(left) = previous {
-                x += kerning(&face, left, glyph, scale);
-            }
-            let key = (glyph.0, pixel_size);
-            let mask = self
-                .cache
-                .entry(key)
-                .or_insert_with(|| rasterize_glyph(&face, glyph, pixel_size));
-            blend_mask(
-                pixels,
-                width,
-                height,
-                x + mask.left,
-                baseline - mask.top,
-                mask,
-                color,
-            );
-            x += mask.advance;
-            previous = Some(glyph);
         }
-        x
+        let run = self.layout(text, FontFace::Ui, pixel_size);
+        self.draw_run(&mut canvas, x, top, &run, color)
+    }
+
+    fn glyph_mask(&mut self, face: FontFace, glyph: GlyphId, pixel_size: u16) -> GlyphMask {
+        let key = (face, glyph.0, pixel_size);
+        if let Some(cached) = self.cache.get(&key) {
+            return cached;
+        }
+        let mask = self.rasterize_glyph(face, glyph, pixel_size);
+        self.cache.insert(key, mask.clone());
+        mask
+    }
+
+    fn rasterize_glyph(&mut self, face: FontFace, glyph: GlyphId, pixel_size: u16) -> GlyphMask {
+        let face_bytes: &[u8] = match face {
+            FontFace::Ui => &self.ui,
+            FontFace::Mono => self.mono.as_deref().unwrap_or(&self.ui),
+        };
+        let Ok(parsed) = Face::parse(face_bytes, 0) else {
+            return empty_mask();
+        };
+        let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em());
+        self.raw_path.clear();
+        let Some(bounds) = parsed.outline_glyph(glyph, &mut PathOutline(&mut self.raw_path)) else {
+            return empty_mask();
+        };
+        let left = (f32::from(bounds.x_min) * scale).floor() as i32 - 1;
+        let right = (f32::from(bounds.x_max) * scale).ceil() as i32 + 1;
+        let bottom = (f32::from(bounds.y_min) * scale).floor() as i32 - 1;
+        let top = (f32::from(bounds.y_max) * scale).ceil() as i32 + 1;
+        let width = right.saturating_sub(left) as u32;
+        let height = top.saturating_sub(bottom) as u32;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return GlyphMask {
+                width: 0,
+                height: 0,
+                left,
+                top,
+                alpha: Arc::from([]),
+            };
+        }
+        self.mask_scratch.resize(width, height);
+        let transform = Transform2D::scale_translate(scale, -scale, -left as f32, top as f32);
+        self.filler
+            .fill_mask_transformed(&self.raw_path, transform, &mut self.mask_scratch);
+        GlyphMask {
+            width,
+            height,
+            left,
+            top,
+            alpha: Arc::from(self.mask_scratch.pixels()),
+        }
     }
 
     pub fn cached_glyphs(&self) -> usize {
         self.cache.len()
     }
+
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.bytes()
+    }
+
+    pub fn cache_budget(&self) -> usize {
+        self.cache.budget()
+    }
 }
 
-pub fn default_font_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("CRYSTAL_FONT").map(PathBuf::from)
-        && path.is_file()
-    {
-        return Some(path);
-    }
-    [
-        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|path| path.is_file())
-}
-
-fn rasterize_glyph(face: &Face<'_>, glyph: GlyphId, pixel_size: u16) -> GlyphMask {
-    let scale = f32::from(pixel_size) / f32::from(face.units_per_em());
-    let advance = (f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * scale).round() as i32;
-    let mut outline = FlattenedOutline::default();
-    let Some(bounds) = face.outline_glyph(glyph, &mut outline) else {
-        return GlyphMask {
-            width: 0,
-            height: 0,
-            left: 0,
-            top: 0,
-            advance,
-            alpha: Arc::from([]),
-        };
-    };
-    outline.finish_contour();
-    let left = (f32::from(bounds.x_min) * scale).floor() as i32 - 1;
-    let right = (f32::from(bounds.x_max) * scale).ceil() as i32 + 1;
-    let bottom = (f32::from(bounds.y_min) * scale).floor() as i32 - 1;
-    let top = (f32::from(bounds.y_max) * scale).ceil() as i32 + 1;
-    let width = right.saturating_sub(left) as u32;
-    let height = top.saturating_sub(bottom) as u32;
-    if width == 0 || height == 0 || width > 4096 || height > 4096 {
-        return GlyphMask {
-            width: 0,
-            height: 0,
-            left,
-            top,
-            advance,
-            alpha: Arc::from([]),
-        };
-    }
-    let contours = outline
-        .contours
-        .into_iter()
-        .map(|contour| {
-            contour
-                .into_iter()
-                .map(|point| Point {
-                    x: point.x * scale - left as f32,
-                    y: top as f32 - point.y * scale,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let mut alpha = vec![0u8; width as usize * height as usize];
-    const SAMPLES: [(f32, f32); 16] = [
-        (0.125, 0.125),
-        (0.375, 0.125),
-        (0.625, 0.125),
-        (0.875, 0.125),
-        (0.125, 0.375),
-        (0.375, 0.375),
-        (0.625, 0.375),
-        (0.875, 0.375),
-        (0.125, 0.625),
-        (0.375, 0.625),
-        (0.625, 0.625),
-        (0.875, 0.625),
-        (0.125, 0.875),
-        (0.375, 0.875),
-        (0.625, 0.875),
-        (0.875, 0.875),
-    ];
-    for y in 0..height {
-        for x in 0..width {
-            let covered = SAMPLES
-                .iter()
-                .filter(|(sample_x, sample_y)| {
-                    winding_contains(&contours, x as f32 + sample_x, y as f32 + sample_y)
-                })
-                .count();
-            alpha[(y * width + x) as usize] = ((covered * 255 + 8) / 16) as u8;
-        }
-    }
+fn empty_mask() -> GlyphMask {
     GlyphMask {
-        width,
-        height,
-        left,
-        top,
-        advance,
-        alpha: alpha.into(),
+        width: 0,
+        height: 0,
+        left: 0,
+        top: 0,
+        alpha: Arc::from([]),
+    }
+}
+
+struct PathOutline<'a>(&'a mut Path);
+
+impl OutlineBuilder for PathOutline<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.quad_to(x1, y1, x, y);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.cubic_to(x1, y1, x2, y2, x, y);
+    }
+
+    fn close(&mut self) {
+        self.0.close();
     }
 }
 
@@ -210,173 +589,166 @@ fn kerning(face: &Face<'_>, left: GlyphId, right: GlyphId, scale: f32) -> i32 {
     (f32::from(value) * scale).round() as i32
 }
 
-#[derive(Clone, Copy, Default)]
-struct Point {
-    x: f32,
-    y: f32,
+const UI_GEIST: &[&str] = &[
+    "Geist-Regular.ttf",
+    "Geist-Regular.otf",
+    "Geist[wght].ttf",
+    "geist/Geist-Regular.ttf",
+    "geist/Geist-Regular.otf",
+    "geist/Geist[wght].ttf",
+    "Geist/Geist-Regular.ttf",
+    "Geist/Geist-Regular.otf",
+    "Geist/Geist[wght].ttf",
+    "geist-font/Geist-Regular.ttf",
+    "geist-font/Geist-Regular.otf",
+    "TTF/Geist-Regular.ttf",
+    "TTF/Geist[wght].ttf",
+    "OTF/Geist-Regular.otf",
+    "truetype/geist/Geist-Regular.ttf",
+    "opentype/geist/Geist-Regular.otf",
+];
+
+const UI_ADWAITA: &[&str] = &[
+    "Adwaita/AdwaitaSans-Regular.ttf",
+    "adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+    "adwaita/AdwaitaSans-Regular.ttf",
+    "truetype/adwaita/AdwaitaSans-Regular.ttf",
+];
+
+const UI_CANTARELL: &[&str] = &[
+    "cantarell/Cantarell-Regular.otf",
+    "cantarell/Cantarell-VF.otf",
+    "OTF/Cantarell-Regular.otf",
+    "OTF/Cantarell-VF.otf",
+    "opentype/cantarell/Cantarell-Regular.otf",
+    "abattis-cantarell-fonts/Cantarell-Regular.otf",
+    "abattis-cantarell-vf-fonts/Cantarell-VF.otf",
+];
+
+const UI_DEJAVU: &[&str] = &[
+    "TTF/DejaVuSans.ttf",
+    "truetype/dejavu/DejaVuSans.ttf",
+    "dejavu/DejaVuSans.ttf",
+    "dejavu-sans-fonts/DejaVuSans.ttf",
+];
+
+const UI_LIBERATION: &[&str] = &[
+    "liberation/LiberationSans-Regular.ttf",
+    "liberation-sans/LiberationSans-Regular.ttf",
+    "truetype/liberation/LiberationSans-Regular.ttf",
+];
+
+const MONO_GEIST: &[&str] = &[
+    "GeistMono-Regular.ttf",
+    "GeistMono-Regular.otf",
+    "GeistMono[wght].ttf",
+    "geist-mono/GeistMono-Regular.ttf",
+    "geist-mono/GeistMono-Regular.otf",
+    "geist-mono/GeistMono[wght].ttf",
+    "GeistMono/GeistMono-Regular.ttf",
+    "GeistMono/GeistMono-Regular.otf",
+    "geist/GeistMono-Regular.ttf",
+    "geist/GeistMono-Regular.otf",
+    "TTF/GeistMono-Regular.ttf",
+    "OTF/GeistMono-Regular.otf",
+    "truetype/geist-mono/GeistMono-Regular.ttf",
+    "opentype/geist-mono/GeistMono-Regular.otf",
+];
+
+const MONO_JETBRAINS: &[&str] = &[
+    "TTF/JetBrainsMono-Regular.ttf",
+    "TTF/JetBrainsMonoNL-Regular.ttf",
+    "jetbrains-mono/JetBrainsMono-Regular.ttf",
+    "jetbrains-mono-fonts/JetBrainsMono-Regular.ttf",
+    "truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+];
+
+const MONO_DEJAVU: &[&str] = &[
+    "TTF/DejaVuSansMono.ttf",
+    "truetype/dejavu/DejaVuSansMono.ttf",
+    "dejavu/DejaVuSansMono.ttf",
+    "dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+];
+
+const MONO_FALLBACK: &[&str] = &[
+    "Adwaita/AdwaitaMono-Regular.ttf",
+    "liberation/LiberationMono-Regular.ttf",
+];
+
+fn font_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(xdg).join("fonts"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(home).join(".local/share/fonts"));
+    }
+    roots.push(PathBuf::from("/usr/local/share/fonts"));
+    roots.push(PathBuf::from("/usr/share/fonts"));
+    roots
 }
 
-#[derive(Default)]
-struct FlattenedOutline {
-    contours: Vec<Vec<Point>>,
-    current: Vec<Point>,
-    cursor: Point,
-}
-
-impl FlattenedOutline {
-    fn finish_contour(&mut self) {
-        if self.current.len() >= 2 {
-            if self
-                .current
-                .first()
-                .zip(self.current.last())
-                .is_some_and(|(first, last)| {
-                    (first.x - last.x).abs() > f32::EPSILON
-                        || (first.y - last.y).abs() > f32::EPSILON
-                })
-            {
-                self.current.push(self.current[0]);
+fn resolve_font_path(
+    override_path: Option<&FsPath>,
+    search_roots: &[PathBuf],
+    families: &[&[&str]],
+) -> Option<PathBuf> {
+    if let Some(path) = override_path
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+    for family in families {
+        for root in search_roots {
+            for relative in *family {
+                let candidate = root.join(relative);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
-            self.contours.push(std::mem::take(&mut self.current));
-        } else {
-            self.current.clear();
         }
     }
+    None
 }
 
-impl OutlineBuilder for FlattenedOutline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.finish_contour();
-        self.cursor = Point { x, y };
-        self.current.push(self.cursor);
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.cursor = Point { x, y };
-        self.current.push(self.cursor);
-    }
-
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let start = self.cursor;
-        let control = Point { x: x1, y: y1 };
-        let end = Point { x, y };
-        let steps = curve_steps(&[start, control, end]);
-        for step in 1..=steps {
-            let t = step as f32 / steps as f32;
-            let inverse = 1.0 - t;
-            self.current.push(Point {
-                x: inverse * inverse * start.x + 2.0 * inverse * t * control.x + t * t * end.x,
-                y: inverse * inverse * start.y + 2.0 * inverse * t * control.y + t * t * end.y,
-            });
-        }
-        self.cursor = end;
-    }
-
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        let start = self.cursor;
-        let first = Point { x: x1, y: y1 };
-        let second = Point { x: x2, y: y2 };
-        let end = Point { x, y };
-        let steps = curve_steps(&[start, first, second, end]);
-        for step in 1..=steps {
-            let t = step as f32 / steps as f32;
-            let inverse = 1.0 - t;
-            self.current.push(Point {
-                x: inverse.powi(3) * start.x
-                    + 3.0 * inverse * inverse * t * first.x
-                    + 3.0 * inverse * t * t * second.x
-                    + t.powi(3) * end.x,
-                y: inverse.powi(3) * start.y
-                    + 3.0 * inverse * inverse * t * first.y
-                    + 3.0 * inverse * t * t * second.y
-                    + t.powi(3) * end.y,
-            });
-        }
-        self.cursor = end;
-    }
-
-    fn close(&mut self) {
-        self.finish_contour();
-    }
+/// Returns the default UI font path: `CRYSTAL_FONT` (if set and valid), then
+/// Geist, Adwaita Sans, Cantarell, DejaVu Sans, and Liberation Sans.
+pub fn default_font_path() -> Option<PathBuf> {
+    let override_path = std::env::var_os("CRYSTAL_FONT").map(PathBuf::from);
+    let roots = font_search_roots();
+    resolve_font_path(
+        override_path.as_deref(),
+        &roots,
+        &[UI_GEIST, UI_ADWAITA, UI_CANTARELL, UI_DEJAVU, UI_LIBERATION],
+    )
 }
 
-fn curve_steps(points: &[Point]) -> usize {
-    let length = points
-        .windows(2)
-        .map(|edge| (edge[1].x - edge[0].x).hypot(edge[1].y - edge[0].y))
-        .sum::<f32>();
-    (length / 32.0).ceil().clamp(4.0, 48.0) as usize
-}
-
-fn winding_contains(contours: &[Vec<Point>], x: f32, y: f32) -> bool {
-    let mut winding = 0i32;
-    for contour in contours {
-        for edge in contour.windows(2) {
-            let (start, end) = (edge[0], edge[1]);
-            let side = (end.x - start.x) * (y - start.y) - (x - start.x) * (end.y - start.y);
-            if start.y <= y && end.y > y && side > 0.0 {
-                winding += 1;
-            } else if start.y > y && end.y <= y && side < 0.0 {
-                winding -= 1;
-            }
-        }
-    }
-    winding != 0
-}
-
-#[allow(clippy::too_many_arguments)]
-fn blend_mask(
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    mask: &GlyphMask,
-    color: u32,
-) {
-    for row in 0..mask.height {
-        let target_y = y + row as i32;
-        if !(0..height as i32).contains(&target_y) {
-            continue;
-        }
-        for column in 0..mask.width {
-            let target_x = x + column as i32;
-            if !(0..width as i32).contains(&target_x) {
-                continue;
-            }
-            let coverage = u32::from(mask.alpha[(row * mask.width + column) as usize]);
-            if coverage == 0 {
-                continue;
-            }
-            let scale = |channel: u32| (channel * coverage + 127) / 255;
-            let source = (scale((color >> 24) & 255) << 24)
-                | (scale((color >> 16) & 255) << 16)
-                | (scale((color >> 8) & 255) << 8)
-                | scale(color & 255);
-            let index = target_y as usize * width as usize + target_x as usize;
-            pixels[index] = super::over(source, pixels[index]);
-        }
-    }
+/// Returns the default monospace font path: Geist Mono, then JetBrains Mono,
+/// DejaVu Sans Mono, and Adwaita/Liberation Mono.
+pub fn default_mono_font_path() -> Option<PathBuf> {
+    let roots = font_search_roots();
+    resolve_font_path(
+        None,
+        &roots,
+        &[MONO_GEIST, MONO_JETBRAINS, MONO_DEJAVU, MONO_FALLBACK],
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn flattened_curves_close_and_generate_winding_area() {
-        let mut outline = FlattenedOutline::default();
-        outline.move_to(0.0, 0.0);
-        outline.quad_to(50.0, 100.0, 100.0, 0.0);
-        outline.line_to(0.0, 0.0);
-        outline.close();
-        assert!(outline.contours[0].len() > 5);
-        assert!(winding_contains(&outline.contours, 50.0, 20.0));
-        assert!(!winding_contains(&outline.contours, 50.0, 80.0));
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "crystal-renderer-font-{}-{}-{n}",
+            std::process::id(),
+            name
+        ))
     }
 
     #[test]
-    fn installed_font_rasterizes_antialiased_cached_glyphs() {
+    fn installed_font_rasterizes_antialiased_cached_glyphs_within_budget() {
         let Some(path) = default_font_path() else {
             return;
         };
@@ -390,7 +762,172 @@ mod tests {
             channel > 0x10 && channel < 0xff
         }));
         let cached = font.cached_glyphs();
+        let bytes_before = font.cache_bytes();
+        assert!(bytes_before > 0 && bytes_before <= GLYPH_CACHE_BUDGET);
         font.draw(&mut pixels, 160, 48, 4, 4, "Crystal AV", 0xffffffff, 20);
         assert_eq!(font.cached_glyphs(), cached);
+        assert_eq!(font.cache_bytes(), bytes_before);
+    }
+
+    #[test]
+    fn layout_and_measure_match_and_draw_run_matches_pen_advance() {
+        let Some(path) = default_font_path() else {
+            return;
+        };
+        let mut font = SoftwareFont::open(&path).unwrap();
+        let text = "AVATAR Crystal 0123456789";
+        let run = font.layout(text, FontFace::Ui, 18);
+        assert_eq!(run.width, font.measure_face(text, FontFace::Ui, 18));
+        assert_eq!(run.width, font.measure(text, 18));
+        assert_eq!(run.glyphs.len(), text.chars().count());
+
+        let mut pixels = vec![0xff12_1418; 320 * 48];
+        let mut canvas = Canvas::new(&mut pixels, 320, 48);
+        let end = font.draw_run(&mut canvas, 10, 6, &run, 0xffff_ffff);
+        assert_eq!(end, 10 + run.width);
+    }
+
+    #[test]
+    fn glyph_cache_never_exceeds_two_megabyte_budget() {
+        let Some(ui_path) = default_font_path() else {
+            return;
+        };
+        let mono_path = default_mono_font_path();
+        let mut font = SoftwareFont::open_faces(&ui_path, mono_path.as_deref()).unwrap();
+        assert_eq!(font.cache_budget(), GLYPH_CACHE_BUDGET);
+
+        let mut pixels = vec![0xff00_0000; 512 * 256];
+        let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%&*()";
+        let mut max_observed = 0usize;
+        for &size in &[16u16, 28, 48, 72, 96, 128, 140] {
+            for &face in &[FontFace::Ui, FontFace::Mono] {
+                let run = font.layout(sample, face, size);
+                let mut canvas = Canvas::new(&mut pixels, 512, 256);
+                font.draw_run(&mut canvas, 4, 4, &run, 0xffff_ffff);
+                let bytes = font.cache_bytes();
+                assert!(
+                    bytes <= GLYPH_CACHE_BUDGET,
+                    "cache bytes {bytes} exceeded 2 MB budget at size {size}"
+                );
+                max_observed = max_observed.max(bytes);
+            }
+        }
+        assert!(max_observed > 200_000);
+    }
+
+    #[test]
+    fn lru_evicts_least_recently_used_entries_when_budget_is_tight() {
+        let mut cache = GlyphCache::new(ENTRY_OVERHEAD * 2 + 20);
+        let mk = |byte: u8| GlyphMask {
+            width: 3,
+            height: 3,
+            left: 0,
+            top: 3,
+            alpha: Arc::from([byte; 9]),
+        };
+        let k1 = (FontFace::Ui, 1, 16);
+        let k2 = (FontFace::Mono, 2, 16);
+        let k3 = (FontFace::Ui, 3, 16);
+
+        cache.insert(k1, mk(1));
+        cache.insert(k2, mk(2));
+        assert_eq!(cache.len(), 2);
+        // Touch k1 so k2 becomes the least-recently-used entry.
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k3, mk(3));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.bytes() <= cache.budget());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+
+        // Oversized entry is rejected cleanly without corrupting existing items.
+        let huge = GlyphMask {
+            width: 20,
+            height: 20,
+            left: 0,
+            top: 20,
+            alpha: Arc::from([255; 400]),
+        };
+        cache.insert((FontFace::Ui, 4, 40), huge);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.bytes() <= cache.budget());
+    }
+
+    #[test]
+    fn font_lookup_follows_spec_priority_for_ui_and_mono() {
+        let root_a = unique_temp_dir("roots-a");
+        let root_b = unique_temp_dir("roots-b");
+        std::fs::create_dir_all(root_a.join("TTF")).unwrap();
+        std::fs::create_dir_all(root_b.join("Adwaita")).unwrap();
+        std::fs::create_dir_all(root_b.join("cantarell")).unwrap();
+        std::fs::create_dir_all(root_b.join("geist")).unwrap();
+        std::fs::create_dir_all(root_b.join("geist-mono")).unwrap();
+
+        let override_file = root_a.join("custom.ttf");
+        let dejavu = root_a.join("TTF/DejaVuSans.ttf");
+        let cantarell = root_b.join("cantarell/Cantarell-Regular.otf");
+        let adwaita = root_b.join("Adwaita/AdwaitaSans-Regular.ttf");
+        let geist = root_b.join("geist/Geist-Regular.ttf");
+
+        let dejavu_mono = root_a.join("TTF/DejaVuSansMono.ttf");
+        let jetbrains = root_a.join("TTF/JetBrainsMono-Regular.ttf");
+        let geist_mono = root_b.join("geist-mono/GeistMono-Regular.ttf");
+
+        for file in [
+            &override_file,
+            &dejavu,
+            &cantarell,
+            &adwaita,
+            &geist,
+            &dejavu_mono,
+            &jetbrains,
+            &geist_mono,
+        ] {
+            std::fs::write(file, b"font").unwrap();
+        }
+
+        let roots = vec![root_a.clone(), root_b.clone()];
+        let ui_families: &[&[&str]] =
+            &[UI_GEIST, UI_ADWAITA, UI_CANTARELL, UI_DEJAVU, UI_LIBERATION];
+        assert_eq!(
+            resolve_font_path(Some(&override_file), &roots, ui_families),
+            Some(override_file.clone())
+        );
+        assert_eq!(
+            resolve_font_path(None, &roots, ui_families),
+            Some(geist.clone())
+        );
+        std::fs::remove_file(&geist).unwrap();
+        assert_eq!(
+            resolve_font_path(None, &roots, ui_families),
+            Some(adwaita.clone())
+        );
+        std::fs::remove_file(&adwaita).unwrap();
+        assert_eq!(
+            resolve_font_path(None, &roots, ui_families),
+            Some(cantarell.clone())
+        );
+        std::fs::remove_file(&cantarell).unwrap();
+        assert_eq!(resolve_font_path(None, &roots, ui_families), Some(dejavu));
+
+        let mono_families: &[&[&str]] = &[MONO_GEIST, MONO_JETBRAINS, MONO_DEJAVU, MONO_FALLBACK];
+        assert_eq!(
+            resolve_font_path(None, &roots, mono_families),
+            Some(geist_mono.clone())
+        );
+        std::fs::remove_file(&geist_mono).unwrap();
+        assert_eq!(
+            resolve_font_path(None, &roots, mono_families),
+            Some(jetbrains.clone())
+        );
+        std::fs::remove_file(&jetbrains).unwrap();
+        assert_eq!(
+            resolve_font_path(None, &roots, mono_families),
+            Some(dejavu_mono)
+        );
+
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
     }
 }

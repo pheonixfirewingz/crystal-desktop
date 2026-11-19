@@ -1,81 +1,61 @@
 //! Deterministic premultiplied-ARGB software rendering.
 
 mod font;
+mod glass;
 mod image;
-pub use font::{SoftwareFont, default_font_path};
+mod path;
+mod shape;
+mod theme;
+pub use font::{
+    FontFace, GLYPH_CACHE_BUDGET, PositionedGlyph, SoftwareFont, TextRun, default_font_path,
+    default_mono_font_path,
+};
+pub use glass::{
+    DEFAULT_BLUR_RADIUS, DEFAULT_SATURATION, GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET,
+    GLASS_SHADOW_SPREAD, GlassCache, GlassColors, GlassKind, GlassMask, GlassRegion,
+    MAX_GLASS_REGIONS,
+};
 pub use image::{ArgbImage, decode_png, open_png, scale_argb_contain, scale_argb_cover};
+pub use path::{
+    AlphaMask, CornerRadii, FLATTEN_TOLERANCE, InnerStroke, Path, PathFiller, Transform2D,
+};
+pub use shape::icon;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+pub use theme::{
+    ACCENT_PRESETS, AccentPreset, SIDE_HYSTERESIS, SIDE_THRESHOLD, Side, THEME_FLAG_CUSTOM_ACCENT,
+    THEME_FLAG_GLASS, THEME_SCALE, ThemeWire, Tokens, middle_factor, pick_side, rgb_luma,
+};
 
-/// Renderer-owned design tokens shared by compositor chrome and shell clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Theme {
-    pub base: u32,
-    pub surface: u32,
-    pub surface_1: u32,
-    pub surface_2: u32,
-    pub glass: u32,
-    pub glass_medium: u32,
-    pub glass_high: u32,
-    pub border: u32,
-    pub border_dim: u32,
-    pub accent: u32,
-    pub accent_glow: u32,
-    pub text_primary: u32,
-    pub text_secondary: u32,
-    pub text_disabled: u32,
-    pub success: u32,
-    pub warning: u32,
-    pub error: u32,
+/// Geometry, blur, and animation constants shared by the compositor chrome,
+/// the shell, and `crystal-ui`. Adaptive color tokens live in [`Tokens`].
+pub struct Theme;
+
+/// Premultiplies an RGB color with `alpha` (0–255).
+pub const fn rgba(rgb: u32, alpha: u32) -> u32 {
+    const fn channel(rgb: u32, alpha: u32, shift: u32) -> u32 {
+        ((((rgb >> shift) & 255) * alpha + 127) / 255) << shift
+    }
+    (alpha << 24) | channel(rgb, alpha, 16) | channel(rgb, alpha, 8) | channel(rgb, alpha, 0)
 }
 
 impl Theme {
-    pub const DARK: Self = Self {
-        base: 0xff0a0b0f,
-        surface: 0xff12141f,
-        surface_1: 0xff1a1d2e,
-        surface_2: 0xff222540,
-        glass: 0x0fffffff,
-        glass_medium: 0x1affffff,
-        glass_high: 0x26ffffff,
-        border: 0x26ffffff,
-        border_dim: 0x12ffffff,
-        accent: 0xff00d4ff,
-        accent_glow: 0x4000d4ff,
-        text_primary: 0xffe8eaf0,
-        text_secondary: 0xff9ba3b5,
-        text_disabled: 0xff4d5568,
-        success: 0xff00e676,
-        warning: 0xffffab00,
-        error: 0xffff5252,
-    };
-    pub const LIGHT: Self = Self {
-        base: 0xfff0f4ff,
-        surface: 0xffffffff,
-        surface_1: 0xffe8eef8,
-        surface_2: 0xffdde5f5,
-        glass: 0xb3ffffff,
-        glass_medium: 0xd9ffffff,
-        glass_high: 0xf2ffffff,
-        border: 0x1a000000,
-        border_dim: 0x0d000000,
-        accent: 0xff00a9cc,
-        accent_glow: 0x4000a9cc,
-        text_primary: 0xff1a1d2e,
-        text_secondary: 0xff4d5568,
-        text_disabled: 0xff9ba3b5,
-        success: 0xff00b85f,
-        warning: 0xffd99100,
-        error: 0xffe64545,
-    };
-
     pub const SPACING: u32 = 4;
-    pub const WINDOW_RADIUS: u32 = 12;
-    pub const TITLEBAR_HEIGHT: u32 = 28;
-    pub const PANEL_HEIGHT: u32 = 48;
-    pub const BLUR_LARGE: u32 = 20;
-    pub const ANIMATION_FAST_MS: u64 = 100;
-    pub const ANIMATION_BASE_MS: u64 = 150;
-    pub const ANIMATION_MID_MS: u64 = 220;
+    pub const WINDOW_RADIUS: u32 = 10;
+    pub const MENU_RADIUS: u32 = 12;
+    pub const DOCK_RADIUS: u32 = 18;
+    pub const CONTROL_RADIUS: u32 = 8;
+    pub const TITLEBAR_HEIGHT: u32 = 36;
+    pub const CONTROL_WIDTH: u32 = 46;
+    pub const TOP_BAR_HEIGHT: u32 = 32;
+    pub const DOCK_HEIGHT: u32 = 60;
+    pub const DOCK_MARGIN: u32 = 10;
+    /// Space the dock reserves at the bottom edge for maximized windows.
+    pub const DOCK_RESERVE: u32 = Self::DOCK_HEIGHT + Self::DOCK_MARGIN * 2;
+    pub const BLUR_RADIUS: u32 = glass::DEFAULT_BLUR_RADIUS;
+    pub const SATURATION: f32 = glass::DEFAULT_SATURATION;
+    pub const ANIMATION_FAST_MS: u64 = 120;
+    pub const ANIMATION_BASE_MS: u64 = 160;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,47 +77,32 @@ pub struct DecorationLayout {
 
 impl DecorationLayout {
     pub fn new(content: Rect, maximized: bool) -> Self {
-        let border = if maximized { 0 } else { 2 };
+        let border = if maximized { 0 } else { 1 };
         let title_height = Theme::TITLEBAR_HEIGHT;
         let frame = Rect {
             x: content.x - border,
-            y: content.y - title_height as i32,
+            y: content.y - title_height as i32 - border,
             width: content.width + border as u32 * 2,
-            height: content.height + title_height + border as u32,
+            height: content.height + title_height + border as u32 * 2,
         };
-        let button = 22u32;
-        let gap = 2i32;
-        let right = frame.x + frame.width as i32 - border - 6;
-        let y = frame.y + 3;
-        let close = Rect {
-            x: right - button as i32,
-            y,
-            width: button,
-            height: button,
+        let titlebar = Rect {
+            x: frame.x,
+            y: frame.y,
+            width: frame.width,
+            height: title_height + border as u32,
         };
-        let maximize = Rect {
-            x: close.x - gap - button as i32,
-            y,
-            width: button,
-            height: button,
-        };
-        let minimize = Rect {
-            x: maximize.x - gap - button as i32,
-            y,
-            width: button,
-            height: button,
+        let zone = |index: i32| Rect {
+            x: frame.x + frame.width as i32 - Theme::CONTROL_WIDTH as i32 * index,
+            y: frame.y,
+            width: Theme::CONTROL_WIDTH,
+            height: titlebar.height,
         };
         Self {
             frame,
-            titlebar: Rect {
-                x: frame.x,
-                y: frame.y,
-                width: frame.width,
-                height: title_height,
-            },
-            minimize,
-            maximize,
-            close,
+            titlebar,
+            minimize: zone(3),
+            maximize: zone(2),
+            close: zone(1),
         }
     }
 
@@ -187,12 +152,25 @@ impl Rect {
     }
 }
 
+const INLINE_DAMAGE_CAP: usize = 16;
+const EMPTY_RECT: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+};
+
 pub struct Canvas<'a> {
     pixels: &'a mut [u32],
     width: u32,
     height: u32,
-    damage: Vec<Rect>,
+    clip: Rect,
+    damage_inline: [Rect; INLINE_DAMAGE_CAP],
+    damage_len: usize,
+    damage_overflow: Vec<Rect>,
 }
+
+pub(crate) const MAX_BLUR_CACHE_ENTRIES: usize = 16;
 
 #[derive(Default)]
 pub struct BlurCache {
@@ -222,31 +200,68 @@ impl<'a> Canvas<'a> {
             pixels,
             width,
             height,
-            damage: Vec::new(),
+            clip: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            damage_inline: [EMPTY_RECT; INLINE_DAMAGE_CAP],
+            damage_len: 0,
+            damage_overflow: Vec::new(),
         }
     }
-    pub fn fill(&mut self, rect: Rect, argb: u32) {
-        let Some(r) = rect.intersect(Rect {
+    pub(crate) fn push_damage(&mut self, rect: Rect) {
+        if self.damage_overflow.is_empty() {
+            if self.damage_len < INLINE_DAMAGE_CAP {
+                self.damage_inline[self.damage_len] = rect;
+                self.damage_len += 1;
+            } else {
+                self.damage_overflow.reserve(INLINE_DAMAGE_CAP * 2);
+                self.damage_overflow.extend_from_slice(&self.damage_inline);
+                self.damage_overflow.push(rect);
+            }
+        } else {
+            self.damage_overflow.push(rect);
+        }
+    }
+    pub fn clear_damage(&mut self) {
+        self.damage_len = 0;
+        self.damage_overflow.clear();
+    }
+    /// Restricts every following operation to `rect` (within the canvas).
+    /// Compositors redraw only damaged regions this way.
+    pub fn set_clip(&mut self, rect: Rect) {
+        self.clip = rect.intersect(self.bounds()).unwrap_or(Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
+    }
+    pub fn clip(&self) -> Rect {
+        self.clip
+    }
+    fn bounds(&self) -> Rect {
+        Rect {
             x: 0,
             y: 0,
             width: self.width,
             height: self.height,
-        }) else {
+        }
+    }
+    pub fn fill(&mut self, rect: Rect, argb: u32) {
+        let Some(r) = rect.intersect(self.clip) else {
             return;
         };
         for y in r.y as usize..(r.y as usize + r.height as usize) {
             let row = y * self.width as usize;
             self.pixels[row + r.x as usize..row + r.x as usize + r.width as usize].fill(argb);
         }
-        self.damage.push(r);
+        self.push_damage(r);
     }
     pub fn blend(&mut self, rect: Rect, src: u32) {
-        let Some(r) = rect.intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        let Some(r) = rect.intersect(self.clip) else {
             return;
         };
         for y in r.y..r.y + r.height as i32 {
@@ -255,15 +270,16 @@ impl<'a> Canvas<'a> {
                 self.pixels[i] = over(src, self.pixels[i]);
             }
         }
-        self.damage.push(r);
+        self.push_damage(r);
     }
+    /// Blurs `rect` in place. Blur reads its whole source region, so it
+    /// runs only when `rect` touches the clip, and then on the full `rect`:
+    /// callers must make clip regions cover any blur region they touch.
     pub fn blur(&mut self, rect: Rect, radius: u32, cache: &mut BlurCache) {
-        let Some(target) = rect.intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        if rect.intersect(self.clip).is_none() {
+            return;
+        }
+        let Some(target) = rect.intersect(self.bounds()) else {
             return;
         };
         if radius == 0 {
@@ -278,7 +294,10 @@ impl<'a> Canvas<'a> {
             cache.hits += 1;
             entry.pixels.clone()
         } else {
-            let pixels = downsampled_blur(&source, target.width, target.height, radius.min(64));
+            let pixels = glass::frosted_blur(&source, target.width, target.height, radius.min(64));
+            if cache.entries.len() >= MAX_BLUR_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
+                cache.entries.clear();
+            }
             cache.entries.insert(
                 key,
                 CachedBlur {
@@ -289,15 +308,10 @@ impl<'a> Canvas<'a> {
             pixels
         };
         copy_into_region(self.pixels, self.width, target, &blurred);
-        self.damage.push(target);
+        self.push_damage(target);
     }
     pub fn linear_gradient(&mut self, rect: Rect, start: u32, end: u32, vertical: bool) {
-        let Some(target) = rect.intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        let Some(target) = rect.intersect(self.clip) else {
             return;
         };
         let span = if vertical { rect.height } else { rect.width }.max(1);
@@ -308,53 +322,61 @@ impl<'a> Canvas<'a> {
                 self.pixels[y as usize * self.width as usize + x as usize] = color;
             }
         }
-        self.damage.push(target);
+        self.push_damage(target);
+    }
+    /// Fills `path` using non-zero winding and analytical scanline coverage,
+    /// clipped to the current damage clip.
+    pub fn fill_path(&mut self, path: &Path, color: u32) {
+        path::with_scratch(|_, filler| filler.fill_canvas(path, self, color));
+    }
+    /// Fills `path` after applying `transform` before flattening, clipped to
+    /// the current damage clip.
+    pub fn fill_path_transformed(&mut self, path: &Path, transform: Transform2D, color: u32) {
+        path::with_scratch(|_, filler| {
+            filler.fill_canvas_transformed(path, transform, self, color)
+        });
     }
     pub fn rounded_fill(&mut self, rect: Rect, radius: u32, color: u32) {
-        self.rounded_shape(rect, radius, 0, color);
+        self.rounded_fill_corners(rect, CornerRadii::uniform(radius as f32), color);
+    }
+    pub fn rounded_fill_corners(&mut self, rect: Rect, radii: CornerRadii, color: u32) {
+        path::with_scratch(|path, filler| {
+            path.push_rounded_rect(rect, radii);
+            filler.fill_canvas(path, self, color);
+        });
     }
     pub fn rounded_border(&mut self, rect: Rect, radius: u32, thickness: u32, color: u32) {
         if thickness > 0 {
-            self.rounded_shape(rect, radius, thickness, color);
+            self.rounded_border_corners(
+                rect,
+                CornerRadii::uniform(radius as f32),
+                thickness as f32,
+                color,
+            );
         }
     }
-    fn rounded_shape(&mut self, rect: Rect, radius: u32, border: u32, color: u32) {
-        let Some(target) = rect.intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+    pub fn rounded_border_corners(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        thickness: f32,
+        color: u32,
+    ) {
+        if thickness <= 0.0 {
             return;
-        };
-        for y in target.y..target.y + target.height as i32 {
-            for x in target.x..target.x + target.width as i32 {
-                let outer = rounded_coverage(rect, radius, x, y);
-                let inner = if border == 0 {
-                    0
-                } else {
-                    let inset = border.min(rect.width / 2).min(rect.height / 2);
-                    rounded_coverage(
-                        Rect {
-                            x: rect.x + inset as i32,
-                            y: rect.y + inset as i32,
-                            width: rect.width.saturating_sub(inset * 2),
-                            height: rect.height.saturating_sub(inset * 2),
-                        },
-                        radius.saturating_sub(inset),
-                        x,
-                        y,
-                    )
-                };
-                let coverage = outer.saturating_sub(inner);
-                if coverage == 0 {
-                    continue;
-                }
-                let index = y as usize * self.width as usize + x as usize;
-                self.pixels[index] = over(scale_argb(color, coverage), self.pixels[index]);
-            }
         }
-        self.damage.push(target);
+        path::with_scratch(|path, filler| {
+            path.push_rounded_border(rect, radii, thickness);
+            filler.fill_canvas(path, self, color);
+        });
+    }
+    /// Strokes a 1px inner edge (`Top`, `Bottom`, or `Full` ring) inside
+    /// `rect` following `radii`.
+    pub fn inner_stroke(&mut self, rect: Rect, radii: CornerRadii, edge: InnerStroke, color: u32) {
+        path::with_scratch(|path, filler| {
+            path.push_inner_stroke(rect, radii, edge);
+            filler.fill_canvas(path, self, color);
+        });
     }
     pub fn shadow(&mut self, rect: Rect, radius: u32, blur: u32, offset: (i32, i32), color: u32) {
         let blur = blur.clamp(1, 64);
@@ -369,12 +391,7 @@ impl<'a> Canvas<'a> {
             width: shape.width.saturating_add(blur * 2),
             height: shape.height.saturating_add(blur * 2),
         };
-        let Some(target) = expanded.intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        let Some(target) = expanded.intersect(self.clip) else {
             return;
         };
         for y in target.y..target.y + target.height as i32 {
@@ -394,10 +411,264 @@ impl<'a> Canvas<'a> {
                 self.pixels[index] = over(scale_argb(color, coverage), self.pixels[index]);
             }
         }
-        self.damage.push(target);
+        self.push_damage(target);
+    }
+    /// Draws a Gaussian drop shadow with per-corner `radii`, `blur`, `spread`,
+    /// and `offset` outside `rect`, leaving the interior of `rect` untouched.
+    pub fn shadow_spread(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        blur: u32,
+        spread: i32,
+        offset: (i32, i32),
+        color: u32,
+    ) {
+        if (color >> 24) == 0 || rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let w_s = rect.width as i64 + i64::from(spread) * 2;
+        let h_s = rect.height as i64 + i64::from(spread) * 2;
+        if w_s <= 0 || h_s <= 0 {
+            return;
+        }
+        let shape = Rect {
+            x: rect.x + offset.0 - spread,
+            y: rect.y + offset.1 - spread,
+            width: w_s as u32,
+            height: h_s as u32,
+        };
+        let rect_radii = radii.clamp_to(rect.width as f32, rect.height as f32);
+        let shape_radii = if spread < 0 {
+            rect_radii.inset((-spread) as f32)
+        } else if spread > 0 {
+            let s = spread as f32;
+            CornerRadii::new(
+                if rect_radii.top_left > 0.0 {
+                    rect_radii.top_left + s
+                } else {
+                    0.0
+                },
+                if rect_radii.top_right > 0.0 {
+                    rect_radii.top_right + s
+                } else {
+                    0.0
+                },
+                if rect_radii.bottom_right > 0.0 {
+                    rect_radii.bottom_right + s
+                } else {
+                    0.0
+                },
+                if rect_radii.bottom_left > 0.0 {
+                    rect_radii.bottom_left + s
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            rect_radii
+        }
+        .clamp_to(shape.width as f32, shape.height as f32);
+
+        let blur = blur.clamp(1, 64);
+        let expanded = Rect {
+            x: shape.x - blur as i32,
+            y: shape.y - blur as i32,
+            width: shape.width.saturating_add(blur * 2),
+            height: shape.height.saturating_add(blur * 2),
+        };
+        let Some(target) = expanded.intersect(self.clip) else {
+            return;
+        };
+
+        let sigma = blur as f32 * 0.5;
+        let inv_sigma_sqrt2 = 1.0 / (sigma * std::f32::consts::SQRT_2);
+        let tail = 0.5 * erfc_approx(blur as f32 * inv_sigma_sqrt2);
+        let inv_norm = 1.0 / (1.0 - tail);
+
+        for y in target.y..target.y + target.height as i32 {
+            let py = y as f32 + 0.5;
+            let row = y as usize * self.width as usize;
+            for x in target.x..target.x + target.width as i32 {
+                let px = x as f32 + 0.5;
+                let d_rect = rounded_distance_corners(rect, rect_radii, px, py);
+                let outside = (d_rect + 0.5).clamp(0.0, 1.0);
+                if outside <= 0.0 {
+                    continue;
+                }
+                let d_shape = rounded_distance_corners(shape, shape_radii, px, py);
+                if d_shape >= blur as f32 {
+                    continue;
+                }
+                let raw = 0.5 * erfc_approx(d_shape * inv_sigma_sqrt2);
+                let strength = ((raw - tail) * inv_norm).clamp(0.0, 1.0) * outside;
+                let coverage = (strength * 255.0 + 0.5) as u8;
+                if coverage == 0 {
+                    continue;
+                }
+                let index = row + x as usize;
+                self.pixels[index] = over(scale_argb(color, coverage), self.pixels[index]);
+            }
+        }
+        self.push_damage(target);
     }
     pub fn damage(&self) -> &[Rect] {
-        &self.damage
+        if self.damage_overflow.is_empty() {
+            &self.damage_inline[..self.damage_len]
+        } else {
+            &self.damage_overflow
+        }
+    }
+    /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with a
+    /// premultiplied ARGB `color`, clipped to the current damage clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_mask(&mut self, x: i32, y: i32, width: u32, height: u32, mask: &[u8], color: u32) {
+        if width == 0 || height == 0 || mask.len() != width as usize * height as usize {
+            return;
+        }
+        let Some(target) = (Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .intersect(self.clip) else {
+            return;
+        };
+        let opaque_src = (color >> 24) == 255;
+        let src_x = (target.x - x) as usize;
+        let src_y = (target.y - y) as usize;
+        for row in 0..target.height as usize {
+            let m_row = (src_y + row) * width as usize + src_x;
+            let p_row = (target.y as usize + row) * self.width as usize + target.x as usize;
+            for column in 0..target.width as usize {
+                let coverage = mask[m_row + column];
+                if coverage == 0 {
+                    continue;
+                }
+                let idx = p_row + column;
+                self.pixels[idx] = if coverage == 255 && opaque_src {
+                    color
+                } else {
+                    over(scale_argb(color, coverage), self.pixels[idx])
+                };
+            }
+        }
+        self.push_damage(target);
+    }
+    pub fn blit_alpha_mask(&mut self, x: i32, y: i32, mask: &AlphaMask, color: u32) {
+        self.blit_mask(x, y, mask.width(), mask.height(), mask.pixels(), color);
+    }
+    /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with
+    /// premultiplied ARGB `color` using gamma-correct linear-light blending,
+    /// clipped to the current damage clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_mask_gamma(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        mask: &[u8],
+        color: u32,
+    ) {
+        if width == 0 || height == 0 || mask.len() != width as usize * height as usize {
+            return;
+        }
+        let sa = (color >> 24) & 255;
+        if sa == 0 {
+            return;
+        }
+        let Some(target) = (Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .intersect(self.clip) else {
+            return;
+        };
+        let lut = gamma_lut();
+        let (sr, sg, sb) = if sa == 255 {
+            (
+                ((color >> 16) & 255) as u8,
+                ((color >> 8) & 255) as u8,
+                (color & 255) as u8,
+            )
+        } else {
+            let unpremul = |c: u32| ((c * 255 + sa / 2) / sa).min(255) as u8;
+            (
+                unpremul((color >> 16) & 255),
+                unpremul((color >> 8) & 255),
+                unpremul(color & 255),
+            )
+        };
+        let sa_f = sa as f32 / 255.0;
+        let sr_lin = lut.to_linear[sr as usize];
+        let sg_lin = lut.to_linear[sg as usize];
+        let sb_lin = lut.to_linear[sb as usize];
+
+        let src_x = (target.x - x) as usize;
+        let src_y = (target.y - y) as usize;
+        for row in 0..target.height as usize {
+            let m_row = (src_y + row) * width as usize + src_x;
+            let p_row = (target.y as usize + row) * self.width as usize + target.x as usize;
+            for column in 0..target.width as usize {
+                let coverage = mask[m_row + column];
+                if coverage == 0 {
+                    continue;
+                }
+                let idx = p_row + column;
+                if coverage == 255 && sa == 255 {
+                    self.pixels[idx] = color;
+                    continue;
+                }
+                let alpha = (f32::from(coverage) / 255.0) * sa_f;
+                let dst = self.pixels[idx];
+                let da = dst >> 24;
+                self.pixels[idx] = if da == 255 {
+                    let inv = 1.0 - alpha;
+                    let dr = lut.to_linear[((dst >> 16) & 255) as usize];
+                    let dg = lut.to_linear[((dst >> 8) & 255) as usize];
+                    let db = lut.to_linear[(dst & 255) as usize];
+                    0xff00_0000
+                        | (u32::from(lut.srgb(sr_lin * alpha + dr * inv)) << 16)
+                        | (u32::from(lut.srgb(sg_lin * alpha + dg * inv)) << 8)
+                        | u32::from(lut.srgb(sb_lin * alpha + db * inv))
+                } else if da == 0 {
+                    let out_a = (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                    (out_a << 24)
+                        | (((u32::from(sr) * out_a + 127) / 255) << 16)
+                        | (((u32::from(sg) * out_a + 127) / 255) << 8)
+                        | ((u32::from(sb) * out_a + 127) / 255)
+                } else {
+                    let da_f = da as f32 / 255.0;
+                    let inv = 1.0 - alpha;
+                    let out_a_f = alpha + da_f * inv;
+                    if out_a_f <= 0.0 {
+                        0
+                    } else {
+                        let unpremul = |c: u32| ((c * 255 + da / 2) / da).min(255) as usize;
+                        let dr = lut.to_linear[unpremul((dst >> 16) & 255)];
+                        let dg = lut.to_linear[unpremul((dst >> 8) & 255)];
+                        let db = lut.to_linear[unpremul(dst & 255)];
+                        let inv_out_a = 1.0 / out_a_f;
+                        let out_r =
+                            u32::from(lut.srgb((sr_lin * alpha + dr * da_f * inv) * inv_out_a));
+                        let out_g =
+                            u32::from(lut.srgb((sg_lin * alpha + dg * da_f * inv) * inv_out_a));
+                        let out_b =
+                            u32::from(lut.srgb((sb_lin * alpha + db * da_f * inv) * inv_out_a));
+                        let out_a = (out_a_f * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                        (out_a << 24)
+                            | (((out_r * out_a + 127) / 255) << 16)
+                            | (((out_g * out_a + 127) / 255) << 8)
+                            | ((out_b * out_a + 127) / 255)
+                    }
+                };
+            }
+        }
+        self.push_damage(target);
     }
     pub fn blit_xrgb(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32]) {
         if source.len() != width as usize * height as usize {
@@ -409,12 +680,7 @@ impl<'a> Canvas<'a> {
             width,
             height,
         })
-        .intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        .intersect(self.clip) else {
             return;
         };
         let source_x = (target.x - x) as usize;
@@ -426,7 +692,70 @@ impl<'a> Canvas<'a> {
                 self.pixels[dst + column] = source[src + column] | 0xff00_0000;
             }
         }
-        self.damage.push(target);
+        self.push_damage(target);
+    }
+    /// Blits window content whose bottom corners are rounded by `radius`:
+    /// corner pixels outside the curve are blended by coverage so whatever
+    /// lies beneath shows through.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_window(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        source: &[u32],
+        argb: bool,
+        radius: u32,
+    ) {
+        if source.len() != width as usize * height as usize {
+            return;
+        }
+        let Some(target) = (Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .intersect(self.clip) else {
+            return;
+        };
+        let radius = radius.min(width / 2).min(height / 2);
+        // The rounded shape extends above the content so only the bottom
+        // corners curve.
+        let shape = Rect {
+            x,
+            y: y - radius as i32,
+            width,
+            height: height + radius,
+        };
+        let corner_top = y + height as i32 - radius as i32;
+        for row in target.y..target.y + target.height as i32 {
+            let source_row = (row - y) as usize * width as usize;
+            let destination_row = row as usize * self.width as usize;
+            for column in target.x..target.x + target.width as i32 {
+                let mut pixel = source[source_row + (column - x) as usize];
+                if !argb {
+                    pixel |= 0xff00_0000;
+                }
+                let in_corner = row >= corner_top
+                    && (column < x + radius as i32 || column >= x + (width - radius) as i32);
+                if in_corner {
+                    let coverage = rounded_coverage(shape, radius, column, row);
+                    if coverage == 0 {
+                        continue;
+                    }
+                    pixel = scale_argb(pixel, coverage);
+                }
+                let index = destination_row + column as usize;
+                self.pixels[index] = if pixel >> 24 == 255 {
+                    pixel
+                } else {
+                    over(pixel, self.pixels[index])
+                };
+            }
+        }
+        self.push_damage(target);
     }
     pub fn blit_argb(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32]) {
         if source.len() != width as usize * height as usize {
@@ -438,12 +767,7 @@ impl<'a> Canvas<'a> {
             width,
             height,
         })
-        .intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        .intersect(self.clip) else {
             return;
         };
         let source_x = (target.x - x) as usize;
@@ -455,7 +779,7 @@ impl<'a> Canvas<'a> {
                 self.pixels[dst + column] = over(source[src + column], self.pixels[dst + column]);
             }
         }
-        self.damage.push(target);
+        self.push_damage(target);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn blit_scaled_argb(
@@ -482,12 +806,7 @@ impl<'a> Canvas<'a> {
             width: target_width,
             height: target_height,
         })
-        .intersect(Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }) else {
+        .intersect(self.clip) else {
             return;
         };
         for destination_y in target.y..target.y + target.height as i32 {
@@ -510,7 +829,7 @@ impl<'a> Canvas<'a> {
                 self.pixels[index] = over(sampled, self.pixels[index]);
             }
         }
-        self.damage.push(target);
+        self.push_damage(target);
     }
 }
 
@@ -521,6 +840,16 @@ fn rounded_coverage(rect: Rect, radius: u32, x: i32, y: i32) -> u8 {
         .iter()
         .filter(|(sample_x, sample_y)| {
             rounded_distance(rect, radius, x as f32 + sample_x, y as f32 + sample_y) <= 0.0
+        })
+        .count();
+    ((covered * 255 + 2) / 4) as u8
+}
+
+pub(crate) fn rounded_corners_coverage(rect: Rect, radii: CornerRadii, x: i32, y: i32) -> u8 {
+    let covered = COVERAGE_SAMPLES
+        .iter()
+        .filter(|(sample_x, sample_y)| {
+            rounded_distance_corners(rect, radii, x as f32 + sample_x, y as f32 + sample_y) <= 0.0
         })
         .count();
     ((covered * 255 + 2) / 4) as u8
@@ -538,6 +867,93 @@ fn rounded_distance(rect: Rect, radius: u32, x: f32, y: f32) -> f32 {
     let qx = (x - center_x).abs() - (half_width - radius);
     let qy = (y - center_y).abs() - (half_height - radius);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+fn rounded_distance_corners(rect: Rect, radii: CornerRadii, x: f32, y: f32) -> f32 {
+    if rect.width == 0 || rect.height == 0 {
+        return f32::INFINITY;
+    }
+    let x0 = rect.x as f32;
+    let y0 = rect.y as f32;
+    let x1 = x0 + rect.width as f32;
+    let y1 = y0 + rect.height as f32;
+    let r = radii.clamp_to(rect.width as f32, rect.height as f32);
+
+    let dx = (x0 - x).max(x - x1);
+    let dy = (y0 - y).max(y - y1);
+    let d_box = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0);
+
+    let tl = r.top_left;
+    if tl > 0.0 && x < x0 + tl && y < y0 + tl {
+        return d_box.max((x - (x0 + tl)).hypot(y - (y0 + tl)) - tl);
+    }
+    let tr = r.top_right;
+    if tr > 0.0 && x > x1 - tr && y < y0 + tr {
+        return d_box.max((x - (x1 - tr)).hypot(y - (y0 + tr)) - tr);
+    }
+    let br = r.bottom_right;
+    if br > 0.0 && x > x1 - br && y > y1 - br {
+        return d_box.max((x - (x1 - br)).hypot(y - (y1 - br)) - br);
+    }
+    let bl = r.bottom_left;
+    if bl > 0.0 && x < x0 + bl && y > y1 - bl {
+        return d_box.max((x - (x0 + bl)).hypot(y - (y1 - bl)) - bl);
+    }
+    d_box
+}
+
+/// Complementary error function approximation (Abramowitz & Stegun 7.1.26).
+fn erfc_approx(x: f32) -> f32 {
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    let poly = t
+        * (0.254_829_6
+            + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
+    let res = poly * (-ax * ax).exp();
+    if x < 0.0 { 2.0 - res } else { res }
+}
+
+const SRGB_LUT_SIZE: usize = 4096;
+
+struct GammaLut {
+    to_linear: [f32; 256],
+    to_srgb: [u8; SRGB_LUT_SIZE],
+}
+
+impl GammaLut {
+    fn build() -> Self {
+        let mut to_linear = [0.0f32; 256];
+        for (i, slot) in to_linear.iter_mut().enumerate() {
+            let u = i as f32 / 255.0;
+            *slot = if u <= 0.04045 {
+                u / 12.92
+            } else {
+                ((u + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        let mut to_srgb = [0u8; SRGB_LUT_SIZE];
+        for (i, slot) in to_srgb.iter_mut().enumerate() {
+            let l = i as f32 / (SRGB_LUT_SIZE - 1) as f32;
+            let s = if l <= 0.003_130_8 {
+                l * 12.92
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        Self { to_linear, to_srgb }
+    }
+
+    #[inline]
+    fn srgb(&self, linear: f32) -> u8 {
+        let index = ((linear.clamp(0.0, 1.0) * (SRGB_LUT_SIZE - 1) as f32) + 0.5) as usize;
+        self.to_srgb[index]
+    }
+}
+
+fn gamma_lut() -> &'static GammaLut {
+    static LUT: OnceLock<GammaLut> = OnceLock::new();
+    LUT.get_or_init(GammaLut::build)
 }
 
 fn scale_argb(color: u32, coverage: u8) -> u32 {
@@ -609,77 +1025,6 @@ fn pixel_signature(pixels: &[u32], radius: u32) -> u64 {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash
-}
-
-fn downsampled_blur(source: &[u32], width: u32, height: u32, radius: u32) -> Vec<u32> {
-    let small_width = width.div_ceil(2);
-    let small_height = height.div_ceil(2);
-    let mut small = vec![0; small_width as usize * small_height as usize];
-    for y in 0..small_height {
-        for x in 0..small_width {
-            let mut sums = [0u32; 4];
-            let mut count = 0;
-            for offset_y in 0..2 {
-                for offset_x in 0..2 {
-                    let source_x = x * 2 + offset_x;
-                    let source_y = y * 2 + offset_y;
-                    if source_x >= width || source_y >= height {
-                        continue;
-                    }
-                    let pixel = source[(source_y * width + source_x) as usize];
-                    sums[0] += (pixel >> 24) & 255;
-                    sums[1] += (pixel >> 16) & 255;
-                    sums[2] += (pixel >> 8) & 255;
-                    sums[3] += pixel & 255;
-                    count += 1;
-                }
-            }
-            small[(y * small_width + x) as usize] = pack_average(sums, count);
-        }
-    }
-    let radius = radius.div_ceil(2).max(1);
-    let horizontal = box_blur_pass(&small, small_width, small_height, radius, true);
-    let vertical = box_blur_pass(&horizontal, small_width, small_height, radius, false);
-    let mut output = vec![0; width as usize * height as usize];
-    for y in 0..height {
-        for x in 0..width {
-            output[(y * width + x) as usize] = vertical[((y / 2) * small_width + x / 2) as usize];
-        }
-    }
-    output
-}
-
-fn box_blur_pass(
-    source: &[u32],
-    width: u32,
-    height: u32,
-    radius: u32,
-    horizontal: bool,
-) -> Vec<u32> {
-    let mut output = vec![0; source.len()];
-    for y in 0..height {
-        for x in 0..width {
-            let (center, limit) = if horizontal { (x, width) } else { (y, height) };
-            let start = center.saturating_sub(radius);
-            let end = center.saturating_add(radius).min(limit - 1);
-            let mut sums = [0u32; 4];
-            let count = end - start + 1;
-            for position in start..=end {
-                let index = if horizontal {
-                    (y * width + position) as usize
-                } else {
-                    (position * width + x) as usize
-                };
-                let pixel = source[index];
-                sums[0] += (pixel >> 24) & 255;
-                sums[1] += (pixel >> 16) & 255;
-                sums[2] += (pixel >> 8) & 255;
-                sums[3] += pixel & 255;
-            }
-            output[(y * width + x) as usize] = pack_average(sums, count);
-        }
-    }
-    output
 }
 
 fn pack_average(sums: [u32; 4], count: u32) -> u32 {
@@ -857,12 +1202,15 @@ mod tests {
         assert_eq!(
             layout.frame,
             Rect {
-                x: 98,
-                y: 52,
-                width: 404,
-                height: 270
+                x: 99,
+                y: 43,
+                width: 402,
+                height: 278
             }
         );
+        // Windows 11 order, flush with the frame's right edge.
+        assert_eq!(layout.close.x + layout.close.width as i32, 501);
+        assert!(layout.minimize.x < layout.maximize.x && layout.maximize.x < layout.close.x);
         for (rect, control) in [
             (layout.minimize, DecorationControl::Minimize),
             (layout.maximize, DecorationControl::Maximize),
@@ -890,11 +1238,85 @@ mod tests {
             layout.frame,
             Rect {
                 x: 0,
-                y: 20,
+                y: 12,
                 width: 800,
-                height: 432
+                height: 440
             }
         );
-        assert_eq!(layout.titlebar.height, 28);
+        assert_eq!(layout.titlebar.height, Theme::TITLEBAR_HEIGHT);
+    }
+
+    #[test]
+    fn gamma_lut_round_trips_every_srgb_byte_and_blends_linearly() {
+        let lut = gamma_lut();
+        for c in 0..=255u8 {
+            assert_eq!(lut.srgb(lut.to_linear[c as usize]), c, "byte {c}");
+        }
+        let mut pixels = vec![0xff00_0000; 4];
+        let mut canvas = Canvas::new(&mut pixels, 2, 2);
+        canvas.blit_mask(0, 0, 1, 1, &[128], 0xffff_ffff);
+        canvas.blit_mask_gamma(1, 0, 1, 1, &[128], 0xffff_ffff);
+        let linear_naive = pixels[0] & 255;
+        let gamma_correct = pixels[1] & 255;
+        assert_eq!(linear_naive, 128);
+        assert!(
+            (185..=190).contains(&gamma_correct),
+            "gamma midpoint={gamma_correct}"
+        );
+
+        let mut on_white = vec![0xffff_ffff; 2];
+        let mut c2 = Canvas::new(&mut on_white, 2, 1);
+        c2.blit_mask_gamma(0, 0, 1, 1, &[128], 0xff00_0000);
+        let black_on_white = on_white[0] & 255;
+        assert!(
+            (185..=190).contains(&black_on_white),
+            "black-on-white midpoint={black_on_white}"
+        );
+    }
+
+    #[test]
+    fn mask_blitting_clips_and_tracks_damage() {
+        let mut pixels = vec![0xff10_2030; 16];
+        let mask = [255u8, 128, 64, 255];
+        let mut canvas = Canvas::new(&mut pixels, 4, 4);
+        canvas.set_clip(Rect {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        });
+        canvas.blit_mask(2, 2, 2, 2, &mask, 0xffff_0000);
+        assert_eq!(
+            canvas.damage(),
+            &[Rect {
+                x: 2,
+                y: 2,
+                width: 1,
+                height: 1
+            }]
+        );
+        assert_eq!(pixels[2 * 4 + 2], 0xffff_0000);
+        assert_eq!(pixels[2 * 4 + 3], 0xff10_2030);
+        assert_eq!(pixels[3 * 4 + 2], 0xff10_2030);
+    }
+
+    #[test]
+    fn damage_spills_past_inline_capacity_without_losing_rects() {
+        let mut pixels = vec![0u32; 64];
+        let mut canvas = Canvas::new(&mut pixels, 8, 8);
+        for i in 0..20 {
+            canvas.fill(
+                Rect {
+                    x: i % 8,
+                    y: i / 8,
+                    width: 1,
+                    height: 1,
+                },
+                0xff00_00ff,
+            );
+        }
+        assert_eq!(canvas.damage().len(), 20);
+        canvas.clear_damage();
+        assert!(canvas.damage().is_empty());
     }
 }
