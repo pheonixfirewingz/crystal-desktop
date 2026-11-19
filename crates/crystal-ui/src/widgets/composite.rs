@@ -401,3 +401,36 @@ pub fn workspace_pill<Msg>(number: u32, active: bool, occupied: bool, msg: Msg) 
     pill.layout.min_width = if active { 36.0 } else { 24.0 };
     pill
 }
+
+/// Full-width phone status strip: `PHONE_STATUS_HEIGHT` (36px) tall, flush
+/// edge-to-edge (`Radii::ZERO`), `22px` horizontal padding, non-floating glass,
+/// holding a `left` slot and a `right` slot with `SpaceBetween`.
+pub fn status_strip<Msg>(left: Node<Msg>, right: Node<Msg>) -> Node<Msg> {
+    Node::panel_box(
+        PanelBox::new(
+            Node::row(
+                Row::new(vec![left, right])
+                    .with_align(Align::Center)
+                    .with_justify(Justify::SpaceBetween),
+            )
+            .fill_width(),
+        )
+        .with_radii(Radii::ZERO)
+        .with_padding(Insets::xy(22.0, 0.0))
+        .with_glass(WidgetGlass::Glass { floating: false }),
+    )
+    .height_px(crystal_renderer::Theme::PHONE_STATUS_HEIGHT as f32)
+    .fill_width()
+}
+
+/// Interactive cluster inside [`status_strip`]: ghost press feedback, `8px`
+/// corners, `6px` horizontal padding, `PHONE_STATUS_HEIGHT` tall.
+pub fn status_strip_button<Msg>(content: Node<Msg>) -> Node<Msg> {
+    Node::panel_box(
+        PanelBox::new(content)
+            .pressable(PressStyle::Ghost)
+            .with_radii(Radii::uniform(8.0))
+            .with_padding(Insets::xy(6.0, 0.0)),
+    )
+    .height_px(crystal_renderer::Theme::PHONE_STATUS_HEIGHT as f32)
+}

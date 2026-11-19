@@ -3,7 +3,7 @@
   <copyright>
     Crystal Desktop adaptive theme broadcast protocol (GPL-3.0-or-later).
   </copyright>
-  <interface name="crystal_theme_v1" version="1">
+  <interface name="crystal_theme_v1" version="2">
     <description summary="adaptive theme token broadcast">
       Publishes the compositor's derived adaptive theme parameters to Crystal
       clients on bind and whenever the values change.
@@ -13,6 +13,7 @@
         - luma: measured wallpaper mean luminance L in micro-units (0..=1_000_000)
         - accent: configured 0x00RRGGBB when flags bit 1 is set, else 0
         - flags: bit 0 = glass_enabled, bit 1 = custom_accent
+        - layout (since 2): 0 = desktop, 1 = compact/phone
     </description>
     <request name="destroy" type="destructor"/>
     <event name="tokens">
@@ -29,6 +30,9 @@
       <arg name="luma" type="uint"/>
       <arg name="accent" type="uint"/>
       <arg name="flags" type="uint"/>
+    </event>
+    <event name="layout" since="2">
+      <arg name="layout" type="uint"/>
     </event>
   </interface>
 </protocol>

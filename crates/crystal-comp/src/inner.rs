@@ -1,6 +1,7 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
 use crate::desktop::InputEvent;
-use crate::wm::{self, Direction, LayoutMode, OsdKind, SnapTarget, WindowManager};
+use crate::phone::{self, CardSource, HomeGesture, Switcher, SwitcherAction, SwitcherScene};
+use crate::wm::{self, Direction, LayoutMode, OsdKind, PhoneDrag, SnapTarget, WindowManager};
 use crystal_renderer::{
     DecorationControl, DecorationLayout, GlassRegion, Rect, Theme, ThemeWire, Tokens,
 };
@@ -65,6 +66,8 @@ pub mod protocol {
     pub const PANEL_START_SEARCH: u32 = 1;
     pub const PANEL_QUICK_SETTINGS: u32 = 2;
     pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
+    /// Sent when the compositor opens the phone app switcher (it draws the
+    /// switcher itself); the shell closes its panels and banner.
     pub const PANEL_SWITCHER: u32 = 4;
     pub const PANEL_CLOSE: u32 = 5;
     pub const PANEL_MENU: u32 = 6;
@@ -94,15 +97,25 @@ pub mod protocol {
         (SHELL_EVT_WINDOW_MENU, "window_menu"),
     ];
 
-    pub const CRYSTAL_THEME_VERSION: u32 = 1;
+    pub const CRYSTAL_THEME_VERSION: u32 = 2;
     pub const THEME_REQ_DESTROY: u16 = 0;
     pub const THEME_EVT_TOKENS: u16 = 0;
     pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
+    /// Since version 2: the output's layout (0 desktop, 1 compact/phone).
+    pub const THEME_EVT_LAYOUT: u16 = 2;
+    pub const LAYOUT_DESKTOP: u32 = 0;
+    pub const LAYOUT_COMPACT: u32 = 1;
     pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
     pub const THEME_EVENTS: &[(u16, &str)] = &[
         (THEME_EVT_TOKENS, "tokens"),
         (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
+        (THEME_EVT_LAYOUT, "layout"),
     ];
+
+    /// `crystal_shell_v1.state` phone values.
+    pub const PHONE_OFF: u32 = 0;
+    pub const PHONE_APP: u32 = 1;
+    pub const PHONE_HOME: u32 = 2;
 
     pub const CRYSTAL_GLASS_VERSION: u32 = 1;
     pub const GLASS_REQ_SET_REGIONS: u16 = 0;
@@ -233,6 +246,10 @@ struct InputHub {
     logout_requested: bool,
     restore_positions: HashMap<(u64, u32), (i32, i32)>,
     wm: WindowManager,
+    /// The phone app switcher while it is open.
+    switcher: Option<Switcher>,
+    /// Where a press on the phone home bar started, while the swipe lasts.
+    home_swipe: Option<(f64, f64)>,
 }
 
 #[derive(Clone)]
@@ -315,6 +332,11 @@ pub struct SurfaceSnapshot {
     pub floating: bool,
     pub focused: bool,
     pub decoration_hover: Option<DecorationControl>,
+    /// Drawn without a title bar or radius (phone layout).
+    pub flat: bool,
+    /// Drawn scaled to its rectangle (the phone app following a home bar
+    /// swipe) instead of cropped.
+    pub scaled: bool,
     pub x: i32,
     pub y: i32,
     pub workspace: u8,
@@ -328,6 +350,8 @@ pub struct SurfaceSnapshot {
 struct ThemeHub {
     global: ThemeWire,
     surfaces: HashMap<(u64, u32), ThemeWire>,
+    /// The output uses the phone layout; apps get `Compact`.
+    compact: bool,
 }
 
 impl Default for ThemeHub {
@@ -335,6 +359,7 @@ impl Default for ThemeHub {
         Self {
             global: ThemeWire::from_tokens(&Tokens::default()),
             surfaces: HashMap::new(),
+            compact: false,
         }
     }
 }
@@ -567,16 +592,18 @@ impl InnerServer {
         let pointer_y = input.pointer_y as i32;
         let mut surfaces = Vec::with_capacity(raw_surfaces.len());
         for surface in raw_surfaces.iter() {
+            let id = (surface.client_id, surface.surface_id);
             if surface.kind == SurfaceKind::Application
-                && (surface.minimized || !input.wm.is_workspace_visible_at(surface.workspace, now))
+                && (surface.minimized || !input.wm.shows_window_at(id, surface.workspace, now))
             {
                 continue;
             }
             let mut snapshot = surface.clone();
             if snapshot.kind == SurfaceKind::Application {
-                let id = (snapshot.client_id, snapshot.surface_id);
                 snapshot.tiled = input.wm.is_window_tiled(id);
                 snapshot.floating = input.wm.window(id).is_some_and(|w| w.floating);
+                snapshot.flat = input.wm.is_phone();
+                snapshot.scaled = input.wm.phone_drag().is_some_and(PhoneDrag::scales);
                 if let Some(rect) = input.wm.display_content_rect_at(id, output.0, now) {
                     snapshot.x = rect.x;
                     snapshot.y = rect.y;
@@ -586,7 +613,8 @@ impl InnerServer {
             }
             snapshot.focused = focus == Some((snapshot.client_id, snapshot.surface_id));
             snapshot.decoration_hover = (snapshot.kind == SurfaceKind::Application
-                && !snapshot.fullscreen)
+                && !snapshot.fullscreen
+                && !snapshot.flat)
                 .then(|| {
                     DecorationLayout::for_window(
                         Rect {
@@ -701,10 +729,83 @@ impl InnerServer {
             .map(|pill| (pill.kind, pill.text.to_owned()))
     }
     pub fn tick_animations(&self, now: Instant) -> bool {
-        self.input.lock().unwrap().wm.tick(now)
+        let mut hub = self.input.lock().unwrap();
+        let mut changed = hub.wm.tick(now);
+        let InputHub { switcher, wm, .. } = &mut *hub;
+        if let Some(open) = switcher.as_mut() {
+            // Apps that went away by themselves lose their card.
+            changed |= open.retain(|id| wm.contains(id));
+            changed |= open.tick(now);
+            if open.finished() {
+                // The last card closed: the switcher goes home.
+                hub.switcher = None;
+                phone_go_home(&mut hub);
+                changed = true;
+            }
+        }
+        if changed {
+            drop(hub);
+            self.bell.ring_clients();
+        }
+        changed
     }
     pub fn wake_timeout(&self, now: Instant) -> Option<Duration> {
-        self.input.lock().unwrap().wm.wake_timeout(now)
+        let hub = self.input.lock().unwrap();
+        let switcher = hub
+            .switcher
+            .as_ref()
+            .and_then(|open| open.wake_at(now))
+            .map(|at| at.saturating_duration_since(now));
+        [hub.wm.wake_timeout(now), switcher]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+    /// The phone app switcher's scene while it is open.
+    pub fn switcher_scene(&self) -> Option<SwitcherScene> {
+        let now = Instant::now();
+        self.input
+            .lock()
+            .unwrap()
+            .switcher
+            .as_ref()
+            .map(|open| open.scene(now))
+    }
+    /// Whether the output is currently in phone layout (`width < 640`).
+    pub fn is_phone(&self) -> bool {
+        self.input.lock().unwrap().wm.is_phone()
+    }
+    /// Whether the phone home bar shows: an app is in front, not full
+    /// screen, and the switcher is closed.
+    pub fn home_bar_visible(&self) -> bool {
+        let hub = self.input.lock().unwrap();
+        hub.switcher.is_none()
+            && hub
+                .wm
+                .phone_front()
+                .and_then(|id| hub.wm.window(id))
+                .is_some_and(|w| !w.fullscreen)
+    }
+    /// Shows the phone home screen (`crystal-comp --open home`).
+    pub fn phone_go_home(&self) {
+        let mut hub = self.input.lock().unwrap();
+        if hub.wm.is_phone() {
+            hub.switcher = None;
+            phone_go_home(&mut hub);
+            drop(hub);
+            self.bell.ring_clients();
+        }
+    }
+    /// Opens the phone app switcher (`crystal-comp --open switcher`).
+    pub fn phone_open_switcher(&self) {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let surfaces = self.surfaces.lock().unwrap();
+        let mut hub = self.input.lock().unwrap();
+        sync_surfaces_into_wm(&mut hub, &surfaces);
+        open_switcher(&mut hub, &surfaces, output);
+        drop(hub);
+        drop(surfaces);
+        self.bell.ring_clients();
     }
     pub fn window_action(&self, client: u64, surface: u32, action: WindowAction) -> bool {
         let applied = self.apply_window_action(client, surface, action);
@@ -728,6 +829,7 @@ impl InnerServer {
         let id = (client, surface);
         match action {
             WindowAction::Activate => {
+                hub.switcher = None;
                 surfaces[index].minimized = false;
                 let ws = surfaces[index].workspace;
                 hub.wm.set_workspace(ws, output, reserved, now);
@@ -757,8 +859,10 @@ impl InnerServer {
             WindowAction::Close => queue_input(&mut hub, client, RoutedInput::Close { surface }),
             WindowAction::MoveToWorkspace(workspace) => {
                 let target = workspace.min(wm::MAX_WORKSPACE);
+                if !hub.wm.move_to_workspace(id, target, output, reserved, now) {
+                    return false;
+                }
                 surfaces[index].workspace = target;
-                hub.wm.move_to_workspace(id, target, output, reserved, now);
                 if hub.keyboard_focus == Some(id) && target != hub.active_workspace {
                     let next = hub.wm.focused();
                     set_keyboard_focus(&mut hub, next);
@@ -766,6 +870,9 @@ impl InnerServer {
                 sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             }
             WindowAction::Maximize(value) => {
+                if hub.wm.is_phone() {
+                    return false;
+                }
                 surfaces[index].maximized = value;
                 if let Some(w) = hub.wm.window_mut(id) {
                     w.maximized = value;
@@ -821,11 +928,24 @@ impl InnerServer {
     pub fn set_output_size(&self, width: u32, height: u32) {
         let size = (u64::from(width) << 32) | u64::from(height);
         if self.output_size.swap(size, Ordering::AcqRel) != size {
+            let phone = wm::is_phone_output((width, height));
+            self.theme.lock().unwrap().compact = phone;
             let mut surfaces = self.surfaces.lock().unwrap();
             let mut hub = self.input.lock().unwrap();
             let reserved = (hub.reserved_top, hub.reserved_bottom);
-            hub.wm
-                .relayout_all((width, height), reserved, Instant::now());
+            let now = Instant::now();
+            if !hub.wm.set_phone(phone, (width, height), reserved, now) {
+                hub.wm.relayout_all((width, height), reserved, now);
+            }
+            if !phone {
+                hub.switcher = None;
+                hub.home_swipe = None;
+            } else if hub.switcher.is_some() {
+                // The cards were cut for the old size.
+                hub.switcher = None;
+            }
+            let focus = hub.wm.focused();
+            set_keyboard_focus(&mut hub, focus);
             sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             drop(hub);
             drop(surfaces);
@@ -845,6 +965,10 @@ impl InnerServer {
         let input = self.input.lock().unwrap();
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let reserved = (input.reserved_top, input.reserved_bottom);
+        if input.wm.is_phone() {
+            let area = wm::phone_area(output);
+            return (area.width, area.height);
+        }
         if input.wm.layout_mode() == LayoutMode::Tiling
             && let Some(last_tiled) = input
                 .wm
@@ -897,10 +1021,22 @@ impl InnerServer {
         let mut hub = self.input.lock().unwrap();
         sync_surfaces_into_wm(&mut hub, &surfaces);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
+        if hub.switcher.is_some() {
+            route_switcher_input(&mut hub, &mut surfaces, event, now);
+            return;
+        }
         match event {
             InputEvent::PointerMotion { x, y } => {
                 hub.pointer_x = x;
                 hub.pointer_y = y;
+                if let Some((start_x, start_y)) = hub.home_swipe {
+                    // The front app follows the finger.
+                    hub.wm.set_phone_drag(Some(PhoneDrag {
+                        dx: x - start_x,
+                        dy: start_y - y,
+                    }));
+                    return;
+                }
                 if hub.active_panel.is_some() {
                     // Modal shell panel: only shell popovers see the pointer.
                     let hit = hit_surface(&surfaces, &hub.wm, hub.active_workspace, x, y, true);
@@ -1092,6 +1228,35 @@ impl InnerServer {
             }
             InputEvent::PointerButton { button, pressed } => {
                 hub.super_tap = false;
+                if let Some((start_x, start_y)) = hub.home_swipe {
+                    if !pressed {
+                        hub.home_swipe = None;
+                        hub.wm.set_phone_drag(None);
+                        let gesture = phone::resolve_home_swipe(
+                            hub.pointer_x - start_x,
+                            start_y - hub.pointer_y,
+                        );
+                        apply_home_gesture(&mut hub, &mut surfaces, gesture, output);
+                    }
+                    return;
+                }
+                const BTN_LEFT_PRESS: u32 = 0x110;
+                if button == BTN_LEFT_PRESS
+                    && pressed
+                    && hub.active_panel.is_none()
+                    && hub.wm.is_phone()
+                    && hub.pointer_y
+                        >= f64::from(output.1.saturating_sub(Theme::PHONE_HOME_BAR_HEIGHT))
+                    && hub
+                        .wm
+                        .phone_front()
+                        .and_then(|id| hub.wm.window(id))
+                        .is_some_and(|w| !w.fullscreen)
+                {
+                    hub.home_swipe = Some((hub.pointer_x, hub.pointer_y));
+                    update_pointer_focus(&mut hub, None);
+                    return;
+                }
                 if hub.active_panel.is_some() {
                     match hub.pointer_focus {
                         Some((client, _)) => queue_input(
@@ -1146,7 +1311,7 @@ impl InnerServer {
                         return;
                     }
                 }
-                if button == BTN_RIGHT && pressed {
+                if button == BTN_RIGHT && pressed && !hub.wm.is_phone() {
                     let px = hub_pointer_x(&hub);
                     let py = hub_pointer_y(&hub);
                     let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, px, py);
@@ -1239,6 +1404,15 @@ impl InnerServer {
                         let id = (client, surface);
                         hub.wm.set_focused(Some(id));
                         set_keyboard_focus(&mut hub, Some(id));
+                        if hub.wm.is_phone() {
+                            // Phone apps have no title bar, borders, or drags.
+                            queue_input(
+                                &mut hub,
+                                client,
+                                RoutedInput::PointerButton { button, pressed },
+                            );
+                            return;
+                        }
                         let window = surfaces.last().expect("raised window must exist");
                         let tiled = hub.wm.is_window_tiled(id);
                         let layout = DecorationLayout::for_window(
@@ -1563,9 +1737,11 @@ impl InnerServer {
                             if let Some(w) = hub.wm.window_mut((client, surface)) {
                                 w.fullscreen = next_full;
                             }
-                            let active_ws = hub.active_workspace;
-                            hub.wm
-                                .relayout_workspace(active_ws, output, reserved, now, false);
+                            let ws = hub
+                                .wm
+                                .window((client, surface))
+                                .map_or(hub.active_workspace, |w| w.workspace);
+                            hub.wm.relayout_workspace(ws, output, reserved, now, false);
                             queue_input(
                                 &mut hub,
                                 client,
@@ -1601,8 +1777,13 @@ impl InnerServer {
                         return;
                     }
                     if key == 15 {
-                        hub.active_panel = Some(protocol::PANEL_SWITCHER);
-                        hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+                        // Super+Tab: the phone app switcher (it closes from
+                        // `route_switcher_input`).
+                        open_switcher(&mut hub, &surfaces, output);
+                        return;
+                    }
+                    if hub.wm.is_phone() && Direction::from_evdev(key).is_some() {
+                        // No focus moves, swaps, or snaps on a phone.
                         return;
                     }
                     if hub.keyboard_grab.is_none()
@@ -1687,6 +1868,8 @@ impl InnerServer {
                 hub.dragging = None;
                 hub.swap_dragging = None;
                 hub.resizing = None;
+                hub.home_swipe = None;
+                hub.wm.set_phone_drag(None);
                 hub.super_down = false;
                 hub.shift_down = false;
                 hub.wm.set_snap_preview(None);
@@ -1849,7 +2032,14 @@ fn hit_surface(
         .enumerate()
         .filter(|(_, surface)| match surface.kind {
             SurfaceKind::Application => {
-                !modal && surface.workspace == workspace && !surface.minimized
+                let id = (surface.client_id, surface.surface_id);
+                !modal
+                    && !surface.minimized
+                    && if wm.is_phone() {
+                        wm.shows_window(id, surface.workspace)
+                    } else {
+                        surface.workspace == workspace
+                    }
             }
             SurfaceKind::Popup => !modal,
             SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
@@ -1869,7 +2059,10 @@ fn hit_surface(
         .rev()
         .map(|(_, surface)| surface)
         .find(|surface| {
-            let bounds = if surface.kind == SurfaceKind::Application && !surface.fullscreen {
+            let bounds = if surface.kind == SurfaceKind::Application
+                && !surface.fullscreen
+                && !wm.is_phone()
+            {
                 let tiled = wm.is_window_tiled((surface.client_id, surface.surface_id));
                 DecorationLayout::for_window(
                     Rect {
@@ -2013,6 +2206,156 @@ fn cancel_drag(clipboard: &mut ClipboardHub) {
 /// Super tap and Super+R: open Start (`panel` is `PANEL_START` or
 /// `PANEL_START_SEARCH`), or close it when it is already open. The shell
 /// owns Start itself and confirms with `set_active_panel`.
+/// Shows the phone home screen: nothing has focus, every app stays open.
+fn phone_go_home(hub: &mut InputHub) {
+    hub.wm.phone_go_home();
+    set_keyboard_focus(hub, None);
+}
+
+/// Brings phone app `id` to the front.
+fn phone_activate(hub: &mut InputHub, surfaces: &mut Vec<SurfaceSnapshot>, id: (u64, u32)) {
+    if let Some(index) = surfaces
+        .iter()
+        .position(|s| (s.client_id, s.surface_id) == id)
+    {
+        surfaces[index].minimized = false;
+        let window = surfaces.remove(index);
+        surfaces.push(window);
+    }
+    hub.wm.set_focused(Some(id));
+    set_keyboard_focus(hub, Some(id));
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+fn apply_home_gesture(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    gesture: HomeGesture,
+    output: (u32, u32),
+) {
+    match gesture {
+        HomeGesture::Home => phone_go_home(hub),
+        HomeGesture::Switcher => open_switcher(hub, surfaces, output),
+        HomeGesture::Previous | HomeGesture::Next => {
+            let step = if gesture == HomeGesture::Next { 1 } else { -1 };
+            if let Some(id) = hub.wm.phone_cycle(step) {
+                phone_activate(hub, surfaces, id);
+            }
+        }
+    }
+}
+
+/// Opens the phone app switcher: closes shell panels and builds one card
+/// per open app from its last frame, scaled once.
+fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], output: (u32, u32)) {
+    if !hub.wm.is_phone() || hub.switcher.is_some() {
+        return;
+    }
+    close_panel(hub);
+    hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+    hub.home_swipe = None;
+    hub.wm.set_phone_drag(None);
+    let sources: Vec<CardSource<'_>> = hub
+        .wm
+        .phone_recent()
+        .into_iter()
+        .filter_map(|id| {
+            surfaces
+                .iter()
+                .find(|s| s.kind == SurfaceKind::Application && (s.client_id, s.surface_id) == id)
+                .map(|s| CardSource {
+                    id,
+                    app_id: &s.app_id,
+                    title: &s.title,
+                    pixels: &s.pixels,
+                    buffer_size: s.buffer_size,
+                    argb: s.argb,
+                })
+        })
+        .collect();
+    let animations = hub.wm.animations_enabled();
+    hub.switcher = Some(Switcher::open(
+        &sources,
+        output,
+        wm::phone_area(output),
+        animations,
+    ));
+    update_pointer_focus(hub, None);
+}
+
+/// Input while the switcher is open: it takes the pointer and keyboard.
+fn route_switcher_input(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    event: InputEvent,
+    now: Instant,
+) {
+    let Some(switcher) = hub.switcher.as_mut() else {
+        return;
+    };
+    let action = match event {
+        InputEvent::PointerMotion { x, y } => {
+            hub.pointer_x = x;
+            hub.pointer_y = y;
+            switcher.motion(x, y);
+            SwitcherAction::None
+        }
+        InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        } => switcher.press(hub.pointer_x, hub.pointer_y),
+        InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        } => switcher.release(now),
+        InputEvent::PointerAxis { value, .. } if value.abs() > 0.01 => {
+            switcher.step(if value > 0.0 { 1 } else { -1 });
+            SwitcherAction::None
+        }
+        InputEvent::Key { key, pressed } => {
+            if matches!(key, 42 | 54) {
+                hub.shift_down = pressed;
+            }
+            if matches!(key, 100 | 125 | 126) {
+                hub.super_down = pressed;
+                hub.super_tap = false;
+                return;
+            }
+            match (pressed, key) {
+                (false, _) => SwitcherAction::None,
+                // Super+Tab again returns to the app.
+                (true, 15) if hub.super_down => SwitcherAction::Return,
+                (true, _) => switcher.key(key, now),
+            }
+        }
+        InputEvent::Focus(false) => {
+            hub.super_down = false;
+            hub.shift_down = false;
+            SwitcherAction::None
+        }
+        _ => SwitcherAction::None,
+    };
+    match action {
+        SwitcherAction::None => {}
+        SwitcherAction::Open(id) => {
+            hub.switcher = None;
+            phone_activate(hub, surfaces, id);
+        }
+        SwitcherAction::Close(id) => {
+            queue_input(hub, id.0, RoutedInput::Close { surface: id.1 });
+            if hub.switcher.as_ref().is_some_and(Switcher::finished) {
+                hub.switcher = None;
+                phone_go_home(hub);
+            }
+        }
+        SwitcherAction::Home => {
+            hub.switcher = None;
+            phone_go_home(hub);
+        }
+        SwitcherAction::Return => hub.switcher = None,
+    }
+}
+
 fn toggle_start(hub: &mut InputHub, panel: u32) {
     let open = matches!(
         hub.active_panel,
@@ -2198,8 +2541,10 @@ enum Object {
         last_state: Option<ShellState>,
     },
     CrystalTheme {
+        version: u32,
         last_state: Option<ThemeWire>,
         last_surfaces: HashMap<u32, ThemeWire>,
+        last_layout: Option<bool>,
     },
     CrystalGlass,
 }
@@ -2269,6 +2614,7 @@ struct ShellState {
     output_size: u64,
     layout_mode: LayoutMode,
     workspace_occupancy: u16,
+    phone: u32,
 }
 
 /// Wakes sleeping client threads and the compositor when shared state
@@ -2674,11 +3020,13 @@ fn dispatch(
                     Object::CrystalShell { last_state: None }
                 }
                 (GLOBAL_CRYSTAL_THEME, "crystal_theme_v1")
-                    if version == protocol::CRYSTAL_THEME_VERSION =>
+                    if (1..=protocol::CRYSTAL_THEME_VERSION).contains(&version) =>
                 {
                     Object::CrystalTheme {
+                        version,
                         last_state: None,
                         last_surfaces: HashMap::new(),
+                        last_layout: None,
                     }
                 }
                 (GLOBAL_CRYSTAL_GLASS, "crystal_glass_v1")
@@ -3187,9 +3535,10 @@ fn dispatch(
                 }
             }
             9..=12 => {
+                let is_phone = context.input.lock().unwrap().wm.is_phone();
                 match message.opcode {
-                    9 => *maximized = true,
-                    10 => *maximized = false,
+                    9 if !is_phone => *maximized = true,
+                    10 if !is_phone => *maximized = false,
                     11 => *fullscreen = true,
                     12 => *fullscreen = false,
                     _ => {}
@@ -3883,7 +4232,7 @@ fn dispatch(
                     let next_focus = input.wm.focused();
                     set_keyboard_focus(&mut input, next_focus);
                     sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
-                } else {
+                } else if !input.wm.is_phone() {
                     input.active_workspace = target;
                 }
                 return Ok(());
@@ -3947,6 +4296,7 @@ fn dispatch(
             let id = (client, surface);
             match message.opcode {
                 protocol::SHELL_REQ_ACTIVATE => {
+                    input.switcher = None;
                     surfaces[index].minimized = false;
                     let ws = surfaces[index].workspace;
                     input.wm.set_workspace(ws, output, reserved, now);
@@ -3979,19 +4329,24 @@ fn dispatch(
                 }
                 protocol::SHELL_REQ_MOVE_TO_WORKSPACE => {
                     let target = reader.uint()?.min(u32::from(wm::MAX_WORKSPACE)) as u8;
-                    surfaces[index].workspace = target;
-                    input
+                    if input
                         .wm
-                        .move_to_workspace(id, target, output, reserved, now);
-                    if input.keyboard_focus == Some(id) && target != input.active_workspace {
-                        let next = input.wm.focused();
-                        set_keyboard_focus(&mut input, next);
+                        .move_to_workspace(id, target, output, reserved, now)
+                    {
+                        surfaces[index].workspace = target;
+                        if input.keyboard_focus == Some(id) && target != input.active_workspace {
+                            let next = input.wm.focused();
+                            set_keyboard_focus(&mut input, next);
+                        }
+                        sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                     }
-                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 }
                 protocol::SHELL_REQ_SET_MAXIMIZED | protocol::SHELL_REQ_SET_FULLSCREEN => {
                     let value = reader.uint()? != 0;
                     if message.opcode == protocol::SHELL_REQ_SET_MAXIMIZED {
+                        if input.wm.is_phone() {
+                            return Ok(());
+                        }
                         surfaces[index].maximized = value;
                         if let Some(w) = input.wm.window_mut(id) {
                             w.maximized = value;
@@ -4084,24 +4439,31 @@ fn configure_window(
     let packed = context.output_size.load(Ordering::Acquire);
     let width = (packed >> 32) as i32;
     let height = packed as u32 as i32;
+    let (is_phone, area) = {
+        let input = context.input.lock().unwrap();
+        (
+            input.wm.is_phone(),
+            wm::work_area(
+                (width as u32, height as u32),
+                (input.reserved_top, input.reserved_bottom),
+            ),
+        )
+    };
+    let effective_maximized = maximized && !is_phone;
     let mut states = Vec::new();
-    if maximized {
+    if effective_maximized {
         states.extend(1u32.to_ne_bytes());
     }
     if fullscreen {
         states.extend(2u32.to_ne_bytes());
     }
     states.extend(4u32.to_ne_bytes());
-    let area = {
-        let input = context.input.lock().unwrap();
-        wm::work_area(
-            (width as u32, height as u32),
-            (input.reserved_top, input.reserved_bottom),
-        )
-    };
+    let phone = wm::phone_area((width as u32, height as u32));
     let (configured_width, configured_height) = if fullscreen {
         (width, height)
-    } else if maximized {
+    } else if is_phone {
+        (phone.width as i32, phone.height as i32)
+    } else if effective_maximized {
         (
             area.width as i32,
             area.height.saturating_sub(Theme::TITLEBAR_HEIGHT) as i32,
@@ -4130,7 +4492,9 @@ fn configure_window(
     let mut input = context.input.lock().unwrap();
     let key = (context.client_id, surface);
     if let Some(w) = input.wm.window_mut(key) {
-        w.maximized = maximized;
+        if !is_phone {
+            w.maximized = effective_maximized;
+        }
         w.fullscreen = fullscreen;
         let ws = w.workspace;
         let reserved = (input.reserved_top, input.reserved_bottom);
@@ -4146,9 +4510,17 @@ fn configure_window(
         .iter_mut()
         .find(|window| window.client_id == context.client_id && window.surface_id == surface)
     {
-        window.maximized = maximized;
+        if !is_phone {
+            window.maximized = effective_maximized;
+        }
         window.fullscreen = fullscreen;
-        if maximized || fullscreen {
+        if is_phone {
+            (window.x, window.y) = if fullscreen {
+                (0, 0)
+            } else {
+                (phone.x, phone.y)
+            };
+        } else if effective_maximized || fullscreen {
             input
                 .restore_positions
                 .entry(key)
@@ -4189,6 +4561,10 @@ fn configured_size_for_new_window(
     output: (u32, u32),
     reserved: (u32, u32),
 ) -> (u32, u32) {
+    if wm.is_phone() {
+        let area = wm::phone_area(output);
+        return (area.width, area.height);
+    }
     let float_size = initial_window_size(output, reserved);
     match wm.layout_mode() {
         LayoutMode::Floating => float_size,
@@ -4491,10 +4867,14 @@ fn commit_buffer(
             } else {
                 let mode = input.wm.layout_mode();
                 let is_resizing = input.resizing.is_some();
+                let is_phone = input.wm.is_phone();
                 if let Some(w) = input.wm.window_mut(id) {
-                    w.maximized = maximized;
+                    if !is_phone {
+                        w.maximized = maximized;
+                    }
                     w.fullscreen = fullscreen;
-                    if w.is_floating(mode)
+                    if !is_phone
+                        && w.is_floating(mode)
                         && !maximized
                         && !fullscreen
                         && w.snapped.is_none()
@@ -4516,7 +4896,7 @@ fn commit_buffer(
                 }
             }
             if let Some(target) = input.wm.target_content_rect(id)
-                && (input.wm.is_window_tiled(id) || maximized || fullscreen)
+                && (input.wm.is_window_tiled(id) || maximized || fullscreen || input.wm.is_phone())
             {
                 position = (target.x, target.y);
             }
@@ -4539,6 +4919,8 @@ fn commit_buffer(
         floating,
         focused: false,
         decoration_hover: None,
+        flat: false,
+        scaled: false,
         x: position.0,
         y: position.1,
         workspace: placement.map_or(workspace, |value| value.2),
@@ -4558,6 +4940,7 @@ fn commit_buffer(
         true
     };
     if inserted && kind == SurfaceKind::Application {
+        input.switcher = None;
         input.wm.set_focused(Some(id));
         set_keyboard_focus(&mut input, Some(id));
     }
@@ -4953,6 +5336,13 @@ fn send_shell_state(
     let workspace = input.active_workspace;
     let focus = input.keyboard_focus;
     let layout_mode = input.wm.layout_mode();
+    let phone = if !input.wm.is_phone() {
+        protocol::PHONE_OFF
+    } else if input.wm.phone_front().is_some() {
+        protocol::PHONE_APP
+    } else {
+        protocol::PHONE_HOME
+    };
     let panel_events: Vec<u32> = input.panel_requests.drain(..).collect();
     let menu_events: Vec<(u64, u32, i32, i32)> = input.window_menu_requests.drain(..).collect();
     drop(input);
@@ -4969,6 +5359,7 @@ fn send_shell_state(
             output_size,
             layout_mode,
             workspace_occupancy,
+            phone,
         };
         if last_state.as_ref() != Some(&state) {
             connection.send(*id, protocol::SHELL_EVT_WINDOWS_CLEAR, Arguments::new())?;
@@ -5001,7 +5392,8 @@ fn send_shell_state(
                     .uint((output_size >> 32) as u32)
                     .uint(output_size as u32)
                     .uint(layout_mode.as_u32())
-                    .uint(u32::from(workspace_occupancy)),
+                    .uint(u32::from(workspace_occupancy))
+                    .uint(phone),
             )?;
             *last_state = Some(state);
         }
@@ -5033,7 +5425,7 @@ fn send_theme_state(
     objects: &mut HashMap<u32, Object>,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
-    let (global, owned_surfaces) = {
+    let (global, owned_surfaces, compact) = {
         let theme = context.theme.lock().unwrap();
         let owned = theme
             .surfaces
@@ -5042,7 +5434,7 @@ fn send_theme_state(
                 (client == context.client_id).then_some((surface, wire))
             })
             .collect::<Vec<_>>();
-        (theme.global, owned)
+        (theme.global, owned, theme.compact)
     };
     let live_surfaces = objects
         .iter()
@@ -5050,12 +5442,27 @@ fn send_theme_state(
         .collect::<HashSet<_>>();
     for (&id, object) in objects.iter_mut() {
         let Object::CrystalTheme {
+            version,
             last_state,
             last_surfaces,
+            last_layout,
         } = object
         else {
             continue;
         };
+        if *version >= 2 && *last_layout != Some(compact) {
+            let layout = if compact {
+                protocol::LAYOUT_COMPACT
+            } else {
+                protocol::LAYOUT_DESKTOP
+            };
+            connection.send(
+                id,
+                protocol::THEME_EVT_LAYOUT,
+                Arguments::new().uint(layout),
+            )?;
+            *last_layout = Some(compact);
+        }
         if *last_state != Some(global) {
             connection.send(
                 id,
@@ -5820,6 +6227,8 @@ mod tests {
             floating: true,
             focused: false,
             decoration_hover: None,
+            flat: false,
+            scaled: false,
             x: 48,
             y: 60,
             workspace: 0,
@@ -6004,6 +6413,8 @@ mod tests {
             floating: false,
             focused: false,
             decoration_hover: None,
+            flat: false,
+            scaled: false,
             x: 0,
             y: 0,
             workspace: 0,
@@ -6222,6 +6633,8 @@ mod tests {
                 floating: false,
                 focused: false,
                 decoration_hover: None,
+                flat: false,
+                scaled: false,
                 x: 0,
                 y: 0,
                 workspace: 0,
@@ -6245,6 +6658,8 @@ mod tests {
                 floating: false,
                 focused: false,
                 decoration_hover: None,
+                flat: false,
+                scaled: false,
                 x: 200,
                 y: 0,
                 workspace: 0,
@@ -6647,6 +7062,8 @@ mod tests {
             floating: false,
             focused: false,
             decoration_hover: None,
+            flat: false,
+            scaled: false,
             x: 10,
             y: 20,
             workspace: 0,
@@ -6823,6 +7240,8 @@ mod tests {
             floating: false,
             focused: false,
             decoration_hover: None,
+            flat: false,
+            scaled: false,
             x: rect.x,
             y: rect.y,
             workspace: 0,
@@ -7069,9 +7488,18 @@ mod tests {
         let initial = client.receive().unwrap();
         assert_eq!(
             (initial.sender_id, initial.opcode),
+            (5, protocol::THEME_EVT_LAYOUT)
+        );
+        assert_eq!(
+            Reader::new(&initial.body).uint().unwrap(),
+            protocol::LAYOUT_DESKTOP
+        );
+        let initial_tokens = client.receive().unwrap();
+        assert_eq!(
+            (initial_tokens.sender_id, initial_tokens.opcode),
             (5, protocol::THEME_EVT_TOKENS)
         );
-        let mut r = Reader::new(&initial.body);
+        let mut r = Reader::new(&initial_tokens.body);
         assert_eq!(r.uint().unwrap(), 0); // Bright
         assert_eq!(client.receive().unwrap().sender_id, 6);
         assert_eq!(client.receive().unwrap().sender_id, 1);
@@ -7082,16 +7510,26 @@ mod tests {
         assert_eq!(client.receive().unwrap().sender_id, 7);
         assert_eq!(client.receive().unwrap().sender_id, 1);
 
-        // Change global theme to Dim with custom accent -> exactly one event.
+        // Change global theme to Dim with custom accent and compact layout -> layout + tokens events.
         let dim = ThemeWire::from_tokens(&Tokens::derive(0.12, None, Some(0x7b_5cff), false));
         {
             let mut guard = theme.lock().unwrap();
             guard.global = dim;
+            guard.compact = true;
             guard.surfaces.insert((19, 4), dim);
             guard.surfaces.insert((999, 4), dim);
         }
         bell.ring_clients();
         client.send(1, 0, Arguments::new().new_id(8)).unwrap();
+        let ev_layout = client.receive().unwrap();
+        assert_eq!(
+            (ev_layout.sender_id, ev_layout.opcode),
+            (5, protocol::THEME_EVT_LAYOUT)
+        );
+        assert_eq!(
+            Reader::new(&ev_layout.body).uint().unwrap(),
+            protocol::LAYOUT_COMPACT
+        );
         let ev1 = client.receive().unwrap();
         assert_eq!((ev1.sender_id, ev1.opcode), (5, protocol::THEME_EVT_TOKENS));
         let mut r1 = Reader::new(&ev1.body);
@@ -7268,6 +7706,8 @@ mod tests {
             floating: false,
             focused: false,
             decoration_hover: None,
+            flat: false,
+            scaled: false,
             x: 11,
             y: 41,
             workspace: 0,
@@ -7291,6 +7731,8 @@ mod tests {
             floating: false,
             focused: false,
             decoration_hover: None,
+            flat: false,
+            scaled: false,
             x: 406,
             y: 41,
             workspace: 0,
@@ -7368,7 +7810,7 @@ mod tests {
             Some((OsdKind::Floating, "Window floats".into()))
         );
 
-        // Super+A (30), Super+N (49), Super+Tab (15) queue panel requests; Esc (1) closes open panel.
+        // Super+A (30), Super+N (49) queue panel requests; Super+Tab (15) does nothing on desktop; Esc (1) closes open panel.
         server.forward_input(InputEvent::Key {
             key: 30,
             pressed: true,
@@ -7389,7 +7831,7 @@ mod tests {
             key: 15,
             pressed: true,
         });
-        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_SWITCHER));
+        assert_eq!(server.take_panel_request(), None);
         server.forward_input(InputEvent::Key {
             key: 100,
             pressed: false,
@@ -7475,5 +7917,248 @@ mod tests {
             server.take_window_menu_request(),
             Some((1, 10, title_x, title_y))
         );
+    }
+
+    #[test]
+    fn phone_layout_gestures_switcher_and_desktop_restore() {
+        let alpha = SurfaceSnapshot {
+            client_id: 1,
+            surface_id: 10,
+            width: 500,
+            height: 400,
+            buffer_size: (500, 400),
+            pixels: vec![0xff11_2233; 500 * 400].into(),
+            title: "Onyx".into(),
+            app_id: "crystal.onyx".into(),
+            maximized: false,
+            fullscreen: false,
+            tiled: true,
+            floating: false,
+            focused: false,
+            decoration_hover: None,
+            flat: false,
+            scaled: false,
+            x: 11,
+            y: 41,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+            glass_regions: Arc::from([]),
+        };
+        let beta = SurfaceSnapshot {
+            client_id: 2,
+            surface_id: 10,
+            width: 500,
+            height: 400,
+            buffer_size: (500, 400),
+            pixels: vec![0xff44_5566; 500 * 400].into(),
+            title: "Lattice".into(),
+            app_id: "crystal.lattice".into(),
+            maximized: false,
+            fullscreen: false,
+            tiled: true,
+            floating: false,
+            focused: true,
+            decoration_hover: None,
+            flat: false,
+            scaled: false,
+            x: 650,
+            y: 41,
+            workspace: 2,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+            glass_regions: Arc::from([]),
+        };
+        let server = test_server(vec![alpha, beta]);
+        server.set_output_size(1280, 720);
+        server.set_animations_enabled(false);
+        {
+            let shared = server.surfaces.lock().unwrap();
+            let mut hub = server.input.lock().unwrap();
+            sync_surfaces_into_wm(&mut hub, &shared);
+            hub.wm
+                .set_workspace(2, (1280, 720), (0, 64), Instant::now());
+            hub.active_workspace = 2;
+            hub.wm.set_focused(Some((2, 10)));
+            set_keyboard_focus(&mut hub, Some((2, 10)));
+        }
+
+        // Resize to phone width (390×844): enters phone mode, full-screen flat app.
+        server.set_output_size(390, 844);
+        assert!(server.is_phone());
+        assert_eq!(server.new_window_size(), (390, 784));
+        let phone_surfaces = server.surfaces();
+        assert_eq!(phone_surfaces.len(), 1);
+        assert_eq!(phone_surfaces[0].client_id, 2);
+        assert!(phone_surfaces[0].flat);
+        assert_eq!(
+            (
+                phone_surfaces[0].x,
+                phone_surfaces[0].y,
+                phone_surfaces[0].width,
+                phone_surfaces[0].height
+            ),
+            (0, 36, 390, 784)
+        );
+        assert!(server.home_bar_visible());
+
+        // Super+1, Super+V, Super+Shift+Space do nothing on phone.
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 2,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 47,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 57,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: false,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: false,
+        });
+        assert_eq!(server.layout_mode(), LayoutMode::Tiling);
+        assert_eq!(server.debug_state().workspace, 2);
+        assert_eq!(server.osd_pill(), None);
+
+        // Home bar drag up scales the front app; short release goes home.
+        server.forward_input(InputEvent::PointerMotion { x: 195.0, y: 832.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerMotion { x: 195.0, y: 760.0 });
+        let dragged = server.surfaces();
+        assert_eq!(dragged.len(), 1);
+        assert!(dragged[0].scaled);
+        assert!(dragged[0].width < 390 && dragged[0].height < 784);
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        assert!(server.surfaces().is_empty());
+        assert!(!server.home_bar_visible());
+
+        // Super+Tab opens switcher, arrow moves, Enter activates Onyx (client 1).
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 15,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: false,
+        });
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_SWITCHER));
+        let scene = server.switcher_scene().unwrap();
+        assert_eq!(scene.cards.len(), 2);
+        assert_eq!(scene.cards[0].app_id, "crystal.lattice");
+        assert_eq!(scene.cards[1].app_id, "crystal.onyx");
+
+        // Super+Tab again returns without changing front app, then reopen via home bar tap.
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 15,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: false,
+        });
+        assert!(server.switcher_scene().is_none());
+
+        // Open switcher again via Super+Tab, select second card (Right arrow), Enter opens Onyx.
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 15,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: false,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 106,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 28,
+            pressed: true,
+        });
+        assert!(server.switcher_scene().is_none());
+        assert_eq!(server.surfaces()[0].client_id, 1);
+        assert!(server.home_bar_visible());
+
+        // Sideways swipe on home bar switches to next app (Lattice).
+        server.forward_input(InputEvent::PointerMotion { x: 195.0, y: 832.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerMotion { x: 110.0, y: 832.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        assert_eq!(server.surfaces()[0].client_id, 2);
+
+        // Long swipe up opens switcher; Delete closes Lattice and drops to Onyx, second Delete goes home.
+        server.forward_input(InputEvent::PointerMotion { x: 195.0, y: 832.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerMotion { x: 195.0, y: 650.0 });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        });
+        assert!(server.switcher_scene().is_some());
+        server.forward_input(InputEvent::Key {
+            key: 111,
+            pressed: true,
+        });
+        assert_eq!(server.switcher_scene().unwrap().cards.len(), 1);
+        server.forward_input(InputEvent::Key {
+            key: 111,
+            pressed: true,
+        });
+        assert!(server.switcher_scene().is_none());
+        assert!(!server.home_bar_visible());
+
+        // Resizing back to desktop (1280×720) restores workspace 2 and tiling mode.
+        server.set_output_size(1280, 720);
+        assert!(!server.is_phone());
+        assert_eq!(server.debug_state().workspace, 2);
+        assert_eq!(server.layout_mode(), LayoutMode::Tiling);
+        let desktop_surfaces = server.surfaces();
+        assert_eq!(desktop_surfaces.len(), 1);
+        assert!(!desktop_surfaces[0].flat);
+        assert!(desktop_surfaces[0].tiled);
     }
 }

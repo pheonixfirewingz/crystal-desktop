@@ -93,8 +93,14 @@ pub mod protocol {
     pub const PANEL_START_SEARCH: u32 = 1;
     pub const PANEL_QUICK_SETTINGS: u32 = 2;
     pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
+    pub const PANEL_SWITCHER: u32 = 4;
     pub const PANEL_CLOSE: u32 = 5;
     pub const PANEL_MENU: u32 = 6;
+
+    /// `state.phone` modes.
+    pub const PHONE_OFF: u32 = 0;
+    pub const PHONE_APP: u32 = 1;
+    pub const PHONE_HOME: u32 = 2;
 
     /// `crystal_shell_v1` surface roles.
     pub const ROLE_WALLPAPER: u32 = 0;
@@ -106,14 +112,16 @@ pub mod protocol {
     /// `reserve_edge` edges.
     pub const EDGE_BOTTOM: u32 = 3;
 
-    pub const CRYSTAL_THEME_VERSION: u32 = 1;
+    pub const CRYSTAL_THEME_VERSION: u32 = 2;
     pub const THEME_REQ_DESTROY: u16 = 0;
     pub const THEME_EVT_TOKENS: u16 = 0;
     pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
+    pub const THEME_EVT_LAYOUT: u16 = 2;
     pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
     pub const THEME_EVENTS: &[(u16, &str)] = &[
         (THEME_EVT_TOKENS, "tokens"),
         (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
+        (THEME_EVT_LAYOUT, "layout"),
     ];
 }
 
@@ -125,6 +133,7 @@ pub const QUICK: SurfaceId = SurfaceId(3);
 pub const MENU: SurfaceId = SurfaceId(4);
 pub const BANNER: SurfaceId = SurfaceId(5);
 pub const CENTRE: SurfaceId = SurfaceId(6);
+pub const STATUS_STRIP: SurfaceId = SurfaceId(7);
 
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
@@ -134,6 +143,11 @@ pub const SHADOW_BOTTOM: i32 = 36;
 /// Taskbar surface height: the 48px bar 8px above the bottom edge, plus
 /// room above it for the bar's shadow.
 pub const TASKBAR_SURFACE_HEIGHT: u32 = 72;
+/// Phone dock surface height: the 56px dock 8px above the bottom edge, plus
+/// room above it for the dock's shadow.
+pub const PHONE_TASKBAR_SURFACE_HEIGHT: u32 = 80;
+/// Phone dock slide animation duration.
+const DOCK_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_DOCK_MS);
 /// Popovers rise this far while they fade in.
 const POPOVER_RISE: f32 = 8.0;
 
@@ -307,6 +321,11 @@ pub struct Shell {
     pub workspace: u32,
     pub occupancy: u16,
     pub layout: u32,
+    pub phone: u32,
+    phone_initialized: bool,
+    status_strip_mapped: bool,
+    dock_fade: Fade,
+    dock_y: Option<i32>,
     pub output: (u32, u32),
     pub status: Status,
     uevents: Option<crystal_sys::uevent::UeventSocket>,
@@ -469,6 +488,7 @@ impl Shell {
                     self.apply_quick_from_config();
                     self.status.refresh_sink();
                     self.status.refresh_backlight();
+                    self.invalidate_chrome(cx);
                 }
             }
             Err(error) => {
@@ -500,10 +520,45 @@ impl Shell {
         }
     }
 
-    fn place_taskbar(&self, cx: &mut UpdateCx) {
-        let (width, height) = self.output;
-        cx.resize_surface(TASKBAR, width.max(1), TASKBAR_SURFACE_HEIGHT);
-        cx.place_surface(TASKBAR, 0, height as i32 - TASKBAR_SURFACE_HEIGHT as i32);
+    pub fn taskbar_surface_height(&self) -> u32 {
+        if self.compact() {
+            PHONE_TASKBAR_SURFACE_HEIGHT
+        } else {
+            TASKBAR_SURFACE_HEIGHT
+        }
+    }
+
+    fn place_taskbar(&mut self, cx: &mut UpdateCx) {
+        let width = self.output.0.max(1);
+        cx.resize_surface(TASKBAR, width, self.taskbar_surface_height());
+        self.dock_y = None;
+    }
+
+    fn sync_status_strip(&mut self, cx: &mut UpdateCx) {
+        if self.compact() {
+            let size = (self.output.0.max(1), Theme::PHONE_STATUS_HEIGHT);
+            if !self.status_strip_mapped {
+                self.status_strip_mapped = true;
+                cx.open_surface(
+                    STATUS_STRIP,
+                    Self::shell_spec(protocol::ROLE_PANEL, size, (0, 0)),
+                );
+            } else {
+                cx.resize_surface(STATUS_STRIP, size.0, size.1);
+                cx.place_surface(STATUS_STRIP, 0, 0);
+            }
+            cx.invalidate_surface(STATUS_STRIP, Redraw::View);
+        } else if self.status_strip_mapped {
+            self.status_strip_mapped = false;
+            cx.close_surface(STATUS_STRIP);
+        }
+    }
+
+    fn invalidate_chrome(&self, cx: &mut UpdateCx) {
+        cx.invalidate_surface(TASKBAR, Redraw::View);
+        if self.status_strip_mapped {
+            cx.invalidate_surface(STATUS_STRIP, Redraw::View);
+        }
     }
 
     fn sync_wallpaper(&mut self, cx: &mut UpdateCx) {
@@ -522,17 +577,19 @@ impl Shell {
 
     /// Where a popover's surface goes, `away` (0–1) of the way through its
     /// opening motion from the end: Start and Quick Settings sit 8px above
-    /// the taskbar and rise into place; the centre sits at the top centre
-    /// and drops into place.
+    /// the taskbar/dock and rise into place (on phones Quick Settings sits
+    /// under the top status strip); the centre sits at the top and drops into
+    /// place.
     fn popover_fit(&self, panel: Panel, away: f32) -> Fit {
+        let compact = self.compact();
         let (width, height) = (self.output.0 as i32, self.output.1 as i32);
         let panel_width = self.popover_surface_width(panel) as i32 - SHADOW_SIDE * 2;
         let x = match panel {
             Panel::Start | Panel::Centre => (width - panel_width) / 2,
             Panel::Quick => width - Theme::TASKBAR_MARGIN as i32 - panel_width,
         };
-        if panel == Panel::Centre {
-            let top = if self.compact() {
+        if panel == Panel::Centre || (panel == Panel::Quick && compact) {
+            let top = if compact {
                 notify::COMPACT_CENTRE_TOP
             } else {
                 notify::TOP
@@ -543,11 +600,14 @@ impl Shell {
                 from_bottom: false,
             };
         }
+        let reserve = if compact {
+            Theme::PHONE_TASKBAR_RESERVE
+        } else {
+            Theme::TASKBAR_RESERVE
+        };
         Fit {
             x: x - SHADOW_SIDE,
-            y: height - Theme::TASKBAR_RESERVE as i32
-                + SHADOW_BOTTOM
-                + (away * POPOVER_RISE).round() as i32,
+            y: height - reserve as i32 + SHADOW_BOTTOM + (away * POPOVER_RISE).round() as i32,
             from_bottom: true,
         }
     }
@@ -621,8 +681,8 @@ impl Shell {
             cx.close_surface(MENU);
         }
         if changed {
-            // The Start and clock buttons show their panel's state.
-            cx.invalidate_surface(TASKBAR, Redraw::View);
+            // The Start and status/clock buttons show their panel's state.
+            self.invalidate_chrome(cx);
         }
         self.animate(now, cx);
         self.sync_panel(cx, false);
@@ -641,7 +701,7 @@ impl Shell {
             self.banner_fade = Fade::settled(0.0);
         }
         cx.invalidate_surface(CENTRE, Redraw::View);
-        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.invalidate_chrome(cx);
     }
 
     /// Applies every running motion and schedules the next frame while any
@@ -649,7 +709,33 @@ impl Shell {
     fn animate(&mut self, now: Instant, cx: &mut UpdateCx) {
         let popovers = self.animate_popovers(now, cx);
         let banner = self.animate_banner(now, cx);
-        self.next_frame = (popovers || banner).then(|| now + self.motion_policy().frame_interval());
+        let dock = self.animate_dock(now, cx);
+        self.next_frame =
+            (popovers || banner || dock).then(|| now + self.motion_policy().frame_interval());
+    }
+
+    /// Slides the phone dock in and out between the home screen and apps.
+    /// Returns whether the dock still moves.
+    fn animate_dock(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
+        if self.output.0 == 0 {
+            return false;
+        }
+        let surface_h = self.taskbar_surface_height() as i32;
+        let visible_y = self.output.1 as i32 - surface_h;
+        let (y, opacity, running) = if !self.compact() {
+            (visible_y, 1.0, false)
+        } else {
+            let value = self.dock_fade.value(now);
+            let running = self.dock_fade.running(now);
+            let y = visible_y + ((1.0 - value) * surface_h as f32).round() as i32;
+            (y, value, running)
+        };
+        if self.dock_y != Some(y) {
+            self.dock_y = Some(y);
+            cx.place_surface(TASKBAR, 0, y);
+        }
+        cx.set_surface_opacity(TASKBAR, opacity);
+        running
     }
 
     /// Applies the popovers' current fade and rise; unmaps finished ones.
@@ -854,7 +940,7 @@ impl Shell {
     /// Redraws what shows the list: the badge, the centre while open, and
     /// the banner (which leaves when its notification is gone).
     fn after_list_change(&mut self, cx: &mut UpdateCx) {
-        cx.invalidate_surface(TASKBAR, Redraw::View);
+        self.invalidate_chrome(cx);
         if self.panel() == Some(Panel::Centre) {
             cx.invalidate_surface(CENTRE, Redraw::View);
         }
@@ -914,14 +1000,18 @@ impl Shell {
         self.close_all(cx);
         let key = notification.app;
         let windows: Vec<Window> = self.taskbar_windows(&key).into_iter().cloned().collect();
-        let target = windows
-            .iter()
-            .rev()
-            .find(|window| window.workspace == self.workspace)
-            .or(windows.last());
+        let target = if self.compact() {
+            windows.last()
+        } else {
+            windows
+                .iter()
+                .rev()
+                .find(|window| window.workspace == self.workspace)
+                .or(windows.last())
+        };
         match target {
             Some(window) => {
-                if window.workspace != self.workspace {
+                if !self.compact() && window.workspace != self.workspace {
                     self.request(
                         cx,
                         protocol::SHELL_REQ_SET_WORKSPACE,
@@ -1005,17 +1095,78 @@ impl Shell {
         let output = (reader.uint()?, reader.uint()?);
         let layout = reader.uint()?;
         let occupancy = reader.uint()? as u16;
+        let phone = reader.uint()?;
+        let prev_phone = self.phone;
+        let prev_compact = self.compact();
         let output_changed = output != self.output;
         self.workspace = workspace;
         self.focus = focus;
         self.layout = layout;
         self.occupancy = occupancy;
+        self.phone = phone;
         if output_changed {
             self.output = output;
             self.place_taskbar(cx);
+            self.sync_status_strip(cx);
             self.sync_wallpaper(cx);
-            let now = Instant::now();
+            if prev_compact != self.compact() {
+                self.close_menu(cx);
+            }
+            let popover_sizes = [
+                (
+                    START,
+                    self.start_popover.mapped,
+                    self.popover_surface_width(Panel::Start),
+                ),
+                (
+                    QUICK,
+                    self.quick_popover.mapped,
+                    self.popover_surface_width(Panel::Quick),
+                ),
+                (
+                    CENTRE,
+                    self.centre_popover.mapped,
+                    self.popover_surface_width(Panel::Centre),
+                ),
+            ];
+            for (id, mapped, width) in popover_sizes {
+                if mapped {
+                    cx.resize_surface(id, width, 1);
+                    cx.invalidate_surface(id, Redraw::View);
+                }
+            }
+            if self.banner_mapped {
+                let width = notify::widths(self.output.0, self.compact()).0;
+                cx.resize_surface(BANNER, width + SHADOW_SIDE as u32 * 2, 1);
+                cx.invalidate_surface(BANNER, Redraw::View);
+            }
+        }
+        let now = Instant::now();
+        let target_dock = if phone == protocol::PHONE_APP {
+            0.0
+        } else {
+            1.0
+        };
+        if !self.phone_initialized {
+            self.phone_initialized = true;
+            self.dock_fade = Fade::settled(target_dock);
+        } else if phone != prev_phone {
+            let between_home_and_app = matches!(
+                (prev_phone, phone),
+                (protocol::PHONE_APP, protocol::PHONE_HOME)
+                    | (protocol::PHONE_HOME, protocol::PHONE_APP)
+            );
+            let duration = if between_home_and_app {
+                self.motion_duration(DOCK_DURATION)
+            } else {
+                Duration::ZERO
+            };
+            self.dock_fade.retarget(target_dock, now, duration);
+        }
+        if output_changed || phone != prev_phone {
             self.animate(now, cx);
+        }
+        if output_changed {
             if let Some(panel) = self.pending_open.take() {
                 let panel = match panel.as_str() {
                     "quick-settings" => Panel::Quick,
@@ -1077,8 +1228,17 @@ impl Shell {
                     self.set_panel(Some(Panel::Centre), cx);
                 }
             }
-            // The phone switcher (step 7) is not built yet; closing keeps
-            // input un-modal.
+            protocol::PANEL_SWITCHER => {
+                self.close_all(cx);
+                if self.notifications.banner.is_some() {
+                    self.notifications.banner = None;
+                    self.banner_fade = Fade::settled(0.0);
+                }
+                if self.banner_mapped {
+                    self.banner_mapped = false;
+                    cx.close_surface(BANNER);
+                }
+            }
             _ => self.close_all(cx),
         }
         self.sync_panel(cx, true);
@@ -1108,6 +1268,18 @@ impl Shell {
 
     fn taskbar_click(&mut self, key: &str, cx: &mut UpdateCx) {
         let windows: Vec<Window> = self.taskbar_windows(key).into_iter().cloned().collect();
+        if self.compact() {
+            self.close_all(cx);
+            match windows.last() {
+                Some(window) => self.request(
+                    cx,
+                    protocol::SHELL_REQ_ACTIVATE,
+                    window_args(window.client, window.surface),
+                ),
+                None => self.launch_id(key, &[]),
+            }
+            return;
+        }
         let here: Vec<&Window> = windows
             .iter()
             .filter(|window| window.workspace == self.workspace)
@@ -1222,6 +1394,7 @@ impl Shell {
                 start::Action::ChangeWallpaper => self.launch_id("crystal.refract", &[]),
                 start::Action::DoNotDisturb => {
                     self.save_quick(|quick| quick.do_not_disturb = !quick.do_not_disturb);
+                    self.invalidate_chrome(cx);
                 }
                 start::Action::PowerSaver => {
                     self.save_quick(|quick| quick.power_saver = !quick.power_saver);
@@ -1234,11 +1407,21 @@ impl Shell {
     fn power_menu(&mut self, from: Panel, cx: &mut UpdateCx) {
         let base = self.popover_fit(from, 0.0);
         let width = self.popover_surface_width(from) as i32;
-        // Right-aligned with the panel, just above its footer.
-        let fit = Fit {
-            x: base.x + width - SHADOW_SIDE * 2 - menu::WIDTH as i32 - 12,
-            y: base.y - SHADOW_BOTTOM - 48 + SHADOW_BOTTOM,
-            from_bottom: true,
+        // Right-aligned with the panel, just above its footer (or below
+        // the top status strip when Quick Settings sits at the top on phones).
+        let x = base.x + width - SHADOW_SIDE * 2 - menu::WIDTH as i32 - 12;
+        let fit = if base.from_bottom {
+            Fit {
+                x,
+                y: base.y - 48,
+                from_bottom: true,
+            }
+        } else {
+            Fit {
+                x,
+                y: base.y + 8,
+                from_bottom: false,
+            }
         };
         self.open_menu(menu::power(fit), cx);
     }
@@ -1343,6 +1526,7 @@ impl App for Shell {
             MENU => menu::view(self),
             BANNER => notify::banner_view(self),
             CENTRE => notify::centre_view(self),
+            STATUS_STRIP => taskbar::status_strip_view(self),
             _ => taskbar::view(self),
         }
     }
@@ -1392,6 +1576,9 @@ impl App for Shell {
         }
         match msg {
             Msg::Workspace(index) => {
+                if self.compact() {
+                    return Redraw::None;
+                }
                 self.request(
                     cx,
                     protocol::SHELL_REQ_SET_WORKSPACE,
@@ -1399,6 +1586,9 @@ impl App for Shell {
                 );
             }
             Msg::WorkspaceStep(step) => {
+                if self.compact() {
+                    return Redraw::None;
+                }
                 let next = (self.workspace as i32 + step).clamp(0, 8) as u32;
                 if next != self.workspace {
                     self.request(
@@ -1453,6 +1643,7 @@ impl App for Shell {
                     Toggle::PowerSaver => quick.power_saver = !quick.power_saver,
                 });
                 cx.set_motion_policy(self.motion_policy());
+                self.invalidate_chrome(cx);
                 if self.panel() == Some(Panel::Centre) {
                     cx.invalidate_surface(CENTRE, Redraw::View);
                 }
@@ -1661,7 +1852,11 @@ impl App for Shell {
                     self.uevents_armed = false;
                 }
                 if self.refresh_device_status(power, backlight) {
-                    Redraw::View
+                    self.invalidate_chrome(cx);
+                    if self.panel() == Some(Panel::Quick) {
+                        cx.invalidate_surface(QUICK, Redraw::View);
+                    }
+                    Redraw::None
                 } else {
                     Redraw::None
                 }
@@ -1756,7 +1951,7 @@ impl App for Shell {
         }
         self.check_auto_saver();
         if changed {
-            cx.invalidate_surface(TASKBAR, Redraw::View);
+            self.invalidate_chrome(cx);
             cx.invalidate_surface(QUICK, Redraw::View);
         }
         if self.panel() == Some(Panel::Centre) {
@@ -1802,6 +1997,11 @@ fn main() -> Result<()> {
         workspace: 0,
         occupancy: 0,
         layout: LAYOUT_TILING,
+        phone: protocol::PHONE_OFF,
+        phone_initialized: false,
+        status_strip_mapped: false,
+        dock_fade: Fade::settled(1.0),
+        dock_y: None,
         output: (0, 0),
         status: Status::read(),
         uevents: (!deterministic)

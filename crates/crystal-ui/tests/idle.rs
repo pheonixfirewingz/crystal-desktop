@@ -23,13 +23,15 @@ use crystal_ui::text::TextStyle;
 use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{Button, Chip, Divider, Icon, IconButton, Label};
-use crystal_ui::{App, Redraw, RunOptions, RunStats, Source, SourceSet, UpdateCx, ViewCx};
+use crystal_ui::{
+    App, Breakpoint, Redraw, RunOptions, RunStats, Source, SourceSet, UpdateCx, ViewCx,
+};
 use crystal_wayland::{Arguments, Connection, Reader};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static SOCKET_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -244,6 +246,8 @@ impl MockWaylandServer {
                 if let Some(s) = self.surfaces.get_mut(&wl_surface) {
                     if title == "Panel" {
                         s.configure_size = (320, 120);
+                    } else if title == "Wide" {
+                        s.configure_size = (800, 320);
                     }
                     s.title = title;
                 }
@@ -385,6 +389,22 @@ impl MockWaylandServer {
                 .uint(wire.luma)
                 .uint(wire.accent)
                 .uint(wire.flags),
+        )
+    }
+
+    fn send_layout(&mut self, compact: bool) -> io::Result<()> {
+        if self.theme_id == 0 {
+            return Ok(());
+        }
+        let value = if compact {
+            protocol::LAYOUT_COMPACT
+        } else {
+            protocol::LAYOUT_DESKTOP
+        };
+        self.conn.as_mut().unwrap().send(
+            self.theme_id,
+            protocol::THEME_EVT_LAYOUT,
+            Arguments::new().uint(value),
         )
     }
 }
@@ -682,6 +702,143 @@ fn one_run_loop_drives_multiple_surfaces_with_independent_trees() {
 
     assert_eq!(server.surfaces[&main_wl].commit_count, 1);
     assert_eq!(server.surfaces[&panel_wl].commit_count, 2);
+
+    quit_waker.wake();
+    client_thread
+        .join()
+        .expect("join client thread")
+        .expect("run_with_options clean exit");
+}
+
+struct LayoutTestApp {
+    quit_waker: Arc<Waker>,
+    observed: Arc<Mutex<Vec<(SurfaceId, Breakpoint, bool)>>>,
+}
+
+impl App for LayoutTestApp {
+    type Msg = TestMsg;
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    fn view(&self, _cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
+        Node::label(Label::new("layout"))
+    }
+
+    fn view_surface(&self, surface: SurfaceId, cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
+        self.observed
+            .lock()
+            .unwrap()
+            .push((surface, cx.breakpoint(), cx.is_compact()));
+        Node::label(Label::new(if cx.is_compact() {
+            "compact"
+        } else {
+            "desktop"
+        }))
+    }
+
+    fn sources(&self) -> SourceSet<'_> {
+        SourceSet::single(Source::new(1, self.quit_waker.as_fd()))
+    }
+
+    fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+        if id == 1 {
+            let _ = self.quit_waker.drain();
+            cx.quit();
+        }
+        Redraw::None
+    }
+}
+
+#[test]
+fn layout_event_overrides_surface_width_breakpoint() {
+    assert_eq!(Breakpoint::from_logical_width(639.0), Breakpoint::Compact);
+    assert_eq!(Breakpoint::from_logical_width(640.0), Breakpoint::Desktop);
+
+    let mut server = MockWaylandServer::bind("layout").expect("bind mock Wayland socket");
+    let sock_path = server.path().to_path_buf();
+    let quit_waker = Arc::new(Waker::new().expect("create quit waker"));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+
+    let app_waker = Arc::clone(&quit_waker);
+    let app_observed = Arc::clone(&observed);
+    let wide_id = SurfaceId(1);
+    let client_thread = std::thread::spawn(move || {
+        let options = RunOptions {
+            wayland_socket: Some(sock_path),
+            extra_surfaces: vec![(
+                wide_id,
+                SurfaceSpec::toplevel("Wide", "crystal.test.wide", (800, 320)),
+            )],
+            scale: Scale::ONE,
+            font_override: None,
+            stats: None,
+            stream: None,
+        };
+        crystal_ui::run_with_options(
+            SurfaceSpec::toplevel("Narrow", "crystal.test.narrow", (480, 320)),
+            options,
+            LayoutTestApp {
+                quit_waker: app_waker,
+                observed: app_observed,
+            },
+        )
+    });
+
+    let wait_commits = |server: &mut MockWaylandServer, target: u64| {
+        let start = Instant::now();
+        while server.total_commits < target {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for {target} commits (at {})",
+                server.total_commits
+            );
+            server.pump(Duration::from_millis(20)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        server.pump(Duration::from_millis(10)).unwrap();
+    };
+
+    // Initial frames without a `layout` event fall back to each surface's own width:
+    // Narrow (480) -> Compact, Wide (800) -> Desktop.
+    wait_commits(&mut server, 2);
+    {
+        let log = observed.lock().unwrap();
+        assert!(log.contains(&(SurfaceId::PRIMARY, Breakpoint::Compact, true)));
+        assert!(log.contains(&(wide_id, Breakpoint::Desktop, false)));
+    }
+    observed.lock().unwrap().clear();
+
+    // `LAYOUT_COMPACT` switches the 800px surface to Compact, leaving the already-Compact
+    // 480px surface alone (1 commit total).
+    server.send_layout(true).expect("send compact layout");
+    wait_commits(&mut server, 3);
+    assert_eq!(server.total_commits, 3);
+    {
+        let log = observed.lock().unwrap();
+        assert_eq!(log.as_slice(), &[(wide_id, Breakpoint::Compact, true)]);
+    }
+    observed.lock().unwrap().clear();
+
+    // Sending `LAYOUT_COMPACT` again is a no-op (0 commits).
+    server
+        .send_layout(true)
+        .expect("send duplicate compact layout");
+    std::thread::sleep(Duration::from_millis(60));
+    server.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(server.total_commits, 3);
+    assert!(observed.lock().unwrap().is_empty());
+
+    // `LAYOUT_DESKTOP` switches both 480px and 800px surfaces to Desktop (2 commits).
+    server.send_layout(false).expect("send desktop layout");
+    wait_commits(&mut server, 5);
+    assert_eq!(server.total_commits, 5);
+    {
+        let log = observed.lock().unwrap();
+        assert!(log.contains(&(SurfaceId::PRIMARY, Breakpoint::Desktop, false)));
+        assert!(log.contains(&(wide_id, Breakpoint::Desktop, false)));
+    }
 
     quit_waker.wake();
     client_thread

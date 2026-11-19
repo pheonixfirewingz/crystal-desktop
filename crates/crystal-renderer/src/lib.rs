@@ -15,7 +15,9 @@ pub use glass::{
     GLASS_SHADOW_SPREAD, GlassCache, GlassColors, GlassKind, GlassMask, GlassRegion,
     MAX_GLASS_REGIONS,
 };
-pub use image::{ArgbImage, decode_png, open_png, scale_argb_contain, scale_argb_cover};
+pub use image::{
+    ArgbImage, decode_png, open_png, scale_argb_contain, scale_argb_cover, scale_pixels,
+};
 pub use path::{
     AlphaMask, CornerRadii, FLATTEN_TOLERANCE, InnerStroke, Path, PathFiller, Transform2D,
 };
@@ -60,6 +62,20 @@ impl Theme {
     /// Phone taskbar (home-screen dock) height and radius.
     pub const PHONE_TASKBAR_HEIGHT: u32 = 56;
     pub const PHONE_TASKBAR_RADIUS: u32 = 22;
+    /// Phone dock reserve: the 56px dock 8px above the bottom edge, plus
+    /// the 8px gap Start keeps above it.
+    pub const PHONE_TASKBAR_RESERVE: u32 = Self::PHONE_TASKBAR_HEIGHT + Self::TASKBAR_MARGIN * 2;
+    /// Phone status strip at the top edge.
+    pub const PHONE_STATUS_HEIGHT: u32 = 36;
+    /// Phone home bar: a 134×5 pill centred in a 24px strip at the bottom.
+    pub const PHONE_HOME_BAR_HEIGHT: u32 = 24;
+    pub const PHONE_HOME_BAR_PILL: (u32, u32) = (134, 5);
+    /// App switcher cards: 66% of the screen width, 22px radius.
+    pub const PHONE_CARD_WIDTH_PERCENT: u32 = 66;
+    pub const PHONE_CARD_RADIUS: u32 = 22;
+    pub const PHONE_CARD_GAP: u32 = 14;
+    /// Logical widths below this use the phone layout.
+    pub const PHONE_MAX_WIDTH: u32 = 640;
     pub const BLUR_RADIUS: u32 = glass::DEFAULT_BLUR_RADIUS;
     pub const SATURATION: f32 = glass::DEFAULT_SATURATION;
     pub const ANIMATION_FAST_MS: u64 = 120;
@@ -67,6 +83,10 @@ impl Theme {
     pub const ANIMATION_TILING_MS: u64 = 200;
     pub const ANIMATION_WORKSPACE_MS: u64 = 240;
     pub const OSD_DURATION_MS: u64 = 1100;
+    /// Phone dock hide and show.
+    pub const ANIMATION_DOCK_MS: u64 = 220;
+    /// Switcher card closing (fly up).
+    pub const ANIMATION_CARD_CLOSE_MS: u64 = 200;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -902,6 +922,84 @@ impl<'a> Canvas<'a> {
                     bilinear_sample(source, source_width, source_height, source_x, source_y);
                 let index = destination_y as usize * self.width as usize + destination_x as usize;
                 self.pixels[index] = over(sampled, self.pixels[index]);
+            }
+        }
+        self.push_damage(target);
+    }
+
+    /// Draws `source` (`source_width`×`source_height`) scaled into the
+    /// `target_width`×`target_height` rectangle at `(x, y)` with bilinear
+    /// sampling and all four corners rounded by `radius`. Opaque (XRGB)
+    /// sources are drawn solid; translucent (ARGB) sources composite over
+    /// `backdrop` when given. At equal sizes the copy is exact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_scaled_rounded(
+        &mut self,
+        x: i32,
+        y: i32,
+        target_width: u32,
+        target_height: u32,
+        source_width: u32,
+        source_height: u32,
+        source: &[u32],
+        argb: bool,
+        radius: u32,
+        backdrop: Option<u32>,
+    ) {
+        if source.len() != source_width as usize * source_height as usize
+            || source_width == 0
+            || source_height == 0
+            || target_width == 0
+            || target_height == 0
+        {
+            return;
+        }
+        let shape = Rect {
+            x,
+            y,
+            width: target_width,
+            height: target_height,
+        };
+        let Some(target) = shape.intersect(self.clip) else {
+            return;
+        };
+        let radius = radius.min(target_width / 2).min(target_height / 2) as i32;
+        let step_x = if target_width > 1 {
+            (source_width - 1) as f32 / (target_width - 1) as f32
+        } else {
+            0.0
+        };
+        let step_y = if target_height > 1 {
+            (source_height - 1) as f32 / (target_height - 1) as f32
+        } else {
+            0.0
+        };
+        let right = x + target_width as i32;
+        let bottom = y + target_height as i32;
+        for row in target.y..target.y + target.height as i32 {
+            let local_y = (row - y) as f32 * step_y;
+            let vertical_corner = row < y + radius || row >= bottom - radius;
+            for column in target.x..target.x + target.width as i32 {
+                let local_x = (column - x) as f32 * step_x;
+                let mut pixel = if step_x == 1.0 && step_y == 1.0 {
+                    source[local_y as usize * source_width as usize + local_x as usize]
+                } else {
+                    bilinear_sample(source, source_width, source_height, local_x, local_y)
+                };
+                if !argb {
+                    pixel |= 0xff00_0000;
+                } else if let Some(bg) = backdrop {
+                    pixel = over(pixel, bg);
+                }
+                if vertical_corner && (column < x + radius || column >= right - radius) {
+                    let coverage = rounded_coverage(shape, radius as u32, column, row);
+                    if coverage == 0 {
+                        continue;
+                    }
+                    pixel = scale_argb(pixel, coverage);
+                }
+                let index = row as usize * self.width as usize + column as usize;
+                self.pixels[index] = over(pixel, self.pixels[index]);
             }
         }
         self.push_damage(target);

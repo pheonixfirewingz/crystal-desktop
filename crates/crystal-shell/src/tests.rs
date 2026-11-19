@@ -71,6 +71,11 @@ fn test_shell(name: &str) -> Shell {
         workspace: 0,
         occupancy: 0b10_0001,
         layout: LAYOUT_TILING,
+        phone: protocol::PHONE_OFF,
+        phone_initialized: false,
+        status_strip_mapped: false,
+        dock_fade: Fade::settled(1.0),
+        dock_y: None,
         output: (1920, 1080),
         status,
         uevents: None,
@@ -661,4 +666,303 @@ fn relative_times_and_app_names_resolve() {
         notify::resolve_app(&shell.apps, " "),
         ("system".into(), "Crystal".into())
     );
+}
+
+fn state_body(
+    workspace: u32,
+    focus: (u64, u32),
+    output: (u32, u32),
+    layout: u32,
+    occupancy: u16,
+    phone: u32,
+) -> Vec<u8> {
+    [
+        workspace,
+        focus.0 as u32,
+        (focus.0 >> 32) as u32,
+        focus.1,
+        output.0,
+        output.1,
+        layout,
+        u32::from(occupancy),
+        phone,
+    ]
+    .into_iter()
+    .flat_map(u32::to_ne_bytes)
+    .collect()
+}
+
+#[test]
+fn phone_status_strip_dock_and_panel_fits() {
+    let mut shell = test_shell("phone-layout");
+    shell.windows.push(Window {
+        client: 99,
+        surface: 5,
+        workspace: 4,
+        minimized: false,
+        title: "Files".into(),
+        app_id: "crystal.lattice".into(),
+        floating: false,
+    });
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell
+        .on_state(
+            &state_body(
+                0,
+                (7, 3),
+                (390, 844),
+                LAYOUT_TILING,
+                0b10_0001,
+                protocol::PHONE_HOME,
+            ),
+            &mut cx,
+        )
+        .unwrap();
+    assert!(cx.opened().contains(&STATUS_STRIP));
+    assert!(shell.compact());
+    assert_eq!(shell.taskbar_surface_height(), PHONE_TASKBAR_SURFACE_HEIGHT);
+    assert_eq!(
+        shell.dock_y,
+        Some(844 - PHONE_TASKBAR_SURFACE_HEIGHT as i32)
+    );
+
+    // Status strip: time + unread count on left opens notifications; right opens Quick Settings.
+    if let Some(mut strip) = surface((390, Theme::PHONE_STATUS_HEIGHT), Tokens::default()) {
+        strip.render_node(taskbar::status_strip_view(&shell));
+        assert!(labels(&strip).iter().any(|text| text == "09:41"));
+        assert!(matches!(
+            click(&mut strip, 35.0, 18.0, PointerButton::Left)[..],
+            [Msg::ClockButton]
+        ));
+        assert!(matches!(
+            click(&mut strip, 355.0, 18.0, PointerButton::Left)[..],
+            [Msg::StatusButton]
+        ));
+
+        let mut unread_cx = UpdateCx::detached(TASKBAR);
+        shell.apply_notification_events([show(1, "Onyx", "Alert")], &mut unread_cx);
+        shell.save_quick(|quick| quick.do_not_disturb = true);
+        strip.render_node(taskbar::status_strip_view(&shell));
+        assert!(labels(&strip).iter().any(|text| text == "09:41  •1"));
+        let mut has_moon = false;
+        strip.surface.tree.visit_preorder(|node| {
+            if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::Icon(icon)) =
+                &node.kind
+                && icon.name == crystal_ui::icon::IconName::Moon
+            {
+                has_moon = true;
+            }
+        });
+        assert!(has_moon);
+    }
+
+    // Phone dock: 56px tall, 22px radius, no workspace pills or layout diagram.
+    if let Some(mut dock) = surface((390, PHONE_TASKBAR_SURFACE_HEIGHT), Tokens::default()) {
+        dock.render_node(taskbar::view(&shell));
+        assert!(labels(&dock).is_empty());
+        let mut has_diagram = false;
+        let mut has_dock_radius = false;
+        dock.surface.tree.visit_preorder(|node| {
+            if matches!(
+                node.kind,
+                crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::Diagram(_))
+            ) {
+                has_diagram = true;
+            }
+            if let crystal_ui::tree::NodeKind::Container(crystal_ui::layout::ContainerKind::Box(
+                props,
+            )) = &node.kind
+                && (props.radii.max_radius() - Theme::PHONE_TASKBAR_RADIUS as f32).abs() < 0.1
+            {
+                has_dock_radius = true;
+            }
+        });
+        assert!(!has_diagram);
+        assert!(has_dock_radius);
+        // 3 apps + Start = 178px centered inside 390px -> x starts at 106.
+        assert!(matches!(
+            click(&mut dock, 126.0, 44.0, PointerButton::Left)[..],
+            [Msg::StartButton]
+        ));
+        assert!(matches!(
+            &click(&mut dock, 170.0, 44.0, PointerButton::Left)[..],
+            [Msg::TaskbarApp(key)] if key == "crystal.onyx"
+        ));
+    }
+
+    // Panel geometry: Start above 72px dock reserve, Quick Settings top-anchored under status strip.
+    assert_eq!(
+        shell.popover_surface_width(Panel::Quick),
+        (390 - 16) + SHADOW_SIDE as u32 * 2
+    );
+    let quick_fit = shell.popover_fit(Panel::Quick, 0.0);
+    assert!(!quick_fit.from_bottom);
+    assert_eq!(quick_fit.x, 8 - SHADOW_SIDE);
+    assert_eq!(quick_fit.y, notify::COMPACT_CENTRE_TOP - SHADOW_TOP);
+
+    let start_fit = shell.popover_fit(Panel::Start, 0.0);
+    assert!(start_fit.from_bottom);
+    assert_eq!(start_fit.x, 8 - SHADOW_SIDE);
+    assert_eq!(
+        start_fit.y,
+        844 - Theme::PHONE_TASKBAR_RESERVE as i32 + SHADOW_BOTTOM
+    );
+
+    let mut p_cx = UpdateCx::detached(QUICK);
+    shell.power_menu(Panel::Quick, &mut p_cx);
+    let power_fit = shell.menu.as_ref().unwrap().fit;
+    assert!(!power_fit.from_bottom);
+    assert!(power_fit.y + SHADOW_TOP >= Theme::PHONE_STATUS_HEIGHT as i32);
+
+    // Desktop menu stays between phone status strip and dock.
+    let top_menu = menu::desktop(&shell, 200, 0);
+    assert_eq!(
+        top_menu.fit.y + SHADOW_TOP,
+        Theme::PHONE_STATUS_HEIGHT as i32 + 8
+    );
+    let bottom_menu = menu::desktop(&shell, 200, 844);
+    assert!(
+        bottom_menu.fit.y + SHADOW_TOP + bottom_menu.height()
+            <= 844 - Theme::PHONE_TASKBAR_RESERVE as i32
+    );
+
+    // Start on phone wraps its idle body in vertical scroll.
+    if let Some(mut start) = surface(
+        (shell.popover_surface_width(Panel::Start), 460),
+        Tokens::default(),
+    ) {
+        shell.start.recent = vec![];
+        start.render_node(start::view(&shell));
+        let mut has_scroll = false;
+        start.surface.tree.visit_preorder(|node| {
+            if matches!(
+                node.kind,
+                crystal_ui::tree::NodeKind::Container(crystal_ui::layout::ContainerKind::Scroll(_))
+            ) {
+                has_scroll = true;
+            }
+        });
+        assert!(has_scroll);
+    }
+
+    // Phone taskbar click and notification activation ignore workspaces (flat app list).
+    let mut app_cx = UpdateCx::detached(TASKBAR);
+    shell.taskbar_click("crystal.lattice", &mut app_cx);
+    let reqs = app_cx.shell_requests();
+    assert!(
+        reqs.iter()
+            .any(|(op, _)| *op == protocol::SHELL_REQ_ACTIVATE)
+    );
+    assert!(
+        !reqs
+            .iter()
+            .any(|(op, _)| *op == protocol::SHELL_REQ_SET_WORKSPACE)
+    );
+
+    let mut ws_cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::Workspace(2), &mut ws_cx);
+    shell.update(Msg::WorkspaceStep(1), &mut ws_cx);
+    assert!(ws_cx.shell_requests().is_empty());
+}
+
+#[test]
+fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
+    let mut shell = test_shell("phone-dock");
+    shell.animations_env = true;
+
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell
+        .on_state(
+            &state_body(
+                0,
+                (0, 0),
+                (390, 844),
+                LAYOUT_TILING,
+                0,
+                protocol::PHONE_HOME,
+            ),
+            &mut cx,
+        )
+        .unwrap();
+    assert!(shell.next_frame.is_none());
+    assert_eq!(
+        shell.dock_y,
+        Some(844 - PHONE_TASKBAR_SURFACE_HEIGHT as i32)
+    );
+
+    // Entering an app slides the dock off-screen over `ANIMATION_DOCK_MS`.
+    shell
+        .on_state(
+            &state_body(0, (7, 3), (390, 844), LAYOUT_TILING, 0, protocol::PHONE_APP),
+            &mut cx,
+        )
+        .unwrap();
+    assert!(shell.next_frame.is_some());
+    let mid = Instant::now() + Duration::from_millis(Theme::ANIMATION_DOCK_MS / 2);
+    shell.on_deadline(mid, &mut cx);
+    let y_mid = shell.dock_y.unwrap();
+    assert!(y_mid > 844 - PHONE_TASKBAR_SURFACE_HEIGHT as i32 && y_mid <= 844);
+
+    let done = Instant::now() + Duration::from_millis(Theme::ANIMATION_DOCK_MS + 40);
+    shell.on_deadline(done, &mut cx);
+    assert_eq!(shell.dock_y, Some(844));
+    assert!(shell.next_frame.is_none());
+
+    // Returning home slides the dock back into view.
+    shell
+        .on_state(
+            &state_body(
+                0,
+                (0, 0),
+                (390, 844),
+                LAYOUT_TILING,
+                0,
+                protocol::PHONE_HOME,
+            ),
+            &mut cx,
+        )
+        .unwrap();
+    assert!(shell.next_frame.is_some());
+    let back = Instant::now() + Duration::from_millis(Theme::ANIMATION_DOCK_MS + 40);
+    shell.on_deadline(back, &mut cx);
+    assert_eq!(
+        shell.dock_y,
+        Some(844 - PHONE_TASKBAR_SURFACE_HEIGHT as i32)
+    );
+    assert!(shell.next_frame.is_none());
+
+    // Opening the switcher closes any open panel and clears any live banner immediately.
+    let mut panel_cx = UpdateCx::detached(TASKBAR);
+    shell.set_panel(Some(Panel::Start), &mut panel_cx);
+    shell.apply_notification_events([show(10, "Onyx", "Banner")], &mut panel_cx);
+    assert_eq!(shell.panel(), Some(Panel::Start));
+    assert!(shell.notifications.banner.is_some());
+    shell.banner_mapped = true;
+
+    let mut sw_cx = UpdateCx::detached(TASKBAR);
+    shell.on_open_panel(protocol::PANEL_SWITCHER, &mut sw_cx);
+    assert_eq!(shell.panel(), None);
+    assert!(shell.notifications.banner.is_none());
+    assert!(!shell.banner_mapped);
+    assert!(sw_cx.closed().contains(&BANNER));
+
+    // Resizing back to desktop closes the status strip and places the desktop taskbar with no dock slide.
+    let mut desk_cx = UpdateCx::detached(TASKBAR);
+    shell
+        .on_state(
+            &state_body(
+                0,
+                (7, 3),
+                (1920, 1080),
+                LAYOUT_TILING,
+                0,
+                protocol::PHONE_OFF,
+            ),
+            &mut desk_cx,
+        )
+        .unwrap();
+    assert!(!shell.compact());
+    assert!(desk_cx.closed().contains(&STATUS_STRIP));
+    assert_eq!(shell.dock_y, Some(1080 - TASKBAR_SURFACE_HEIGHT as i32));
+    assert!(shell.next_frame.is_none());
 }

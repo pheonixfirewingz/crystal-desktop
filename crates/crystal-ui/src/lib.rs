@@ -30,7 +30,8 @@ use client::{RuntimeEvent, WaylandRuntime};
 pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use crystal_renderer::{Canvas, GlassRegion, Tokens};
 use crystal_sys::fd::BorrowedFd;
-use event::{Breakpoint, InputState, Key, KeyEvent, Modifiers, PointerButton};
+pub use event::Breakpoint;
+use event::{InputState, Key, KeyEvent, Modifiers, PointerButton};
 use geom::{DamageList, Point, Scale, Size};
 use icon::IconCache;
 use layout::{Axis, layout_tree, natural_size, paint_tree};
@@ -247,6 +248,17 @@ impl UpdateCx {
             .collect()
     }
 
+    /// `crystal_shell_v1` requests queued by the app (tests).
+    pub fn shell_requests(&self) -> Vec<(u16, Vec<WireArg>)> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                SurfaceAction::ShellRequest(opcode, args) => Some((*opcode, args.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn open_surface(&mut self, id: SurfaceId, spec: SurfaceSpec) {
         self.actions.push(SurfaceAction::Open(id, spec));
     }
@@ -429,6 +441,7 @@ pub struct SurfaceState<Msg> {
     pub motion_policy: MotionPolicy,
     pub viewport_px: (u32, u32),
     pub scale: Scale,
+    output_breakpoint: Option<Breakpoint>,
     pub argb: bool,
     pub clear_color: Option<u32>,
     pub configured: bool,
@@ -458,6 +471,7 @@ impl<Msg> SurfaceState<Msg> {
             motion_policy: MotionPolicy::default(),
             viewport_px: (w, h),
             scale,
+            output_breakpoint: None,
             argb,
             clear_color: None,
             configured: false,
@@ -481,7 +495,20 @@ impl<Msg> SurfaceState<Msg> {
     }
 
     pub fn breakpoint(&self) -> Breakpoint {
-        Breakpoint::from_logical_width(self.viewport_logical().width)
+        self.output_breakpoint
+            .unwrap_or_else(|| Breakpoint::from_logical_width(self.viewport_logical().width))
+    }
+
+    pub fn set_output_breakpoint(&mut self, breakpoint: Option<Breakpoint>) -> bool {
+        let prev = self.breakpoint();
+        if self.output_breakpoint != breakpoint {
+            self.output_breakpoint = breakpoint;
+            if self.breakpoint() != prev {
+                self.view_dirty = true;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn pixels(&self) -> &[u32] {
@@ -803,6 +830,7 @@ pub fn run_with_options<A: App>(
     };
     let mut icons = IconCache::new();
     let initial_tokens = runtime.tokens();
+    let initial_breakpoint = runtime.compact().map(breakpoint_from_compact);
 
     let mut surfaces: BTreeMap<SurfaceId, SurfaceState<A::Msg>> = BTreeMap::new();
     let mut init_list = vec![(SurfaceId::PRIMARY, primary)];
@@ -819,6 +847,7 @@ pub fn run_with_options<A: App>(
             .max(1);
         let mut st = SurfaceState::new(id, phys_w, phys_h, options.scale, spec.argb);
         st.apply_tokens(initial_tokens);
+        st.set_output_breakpoint(initial_breakpoint);
         if matches!(
             spec.role,
             SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }
@@ -896,6 +925,12 @@ pub fn run_with_options<A: App>(
                 } => {
                     if let Some(st) = surfaces.get_mut(&sid) {
                         st.apply_tokens(tokens);
+                    }
+                }
+                RuntimeEvent::Layout { compact } => {
+                    let bp = breakpoint_from_compact(compact);
+                    for st in surfaces.values_mut() {
+                        st.set_output_breakpoint(Some(bp));
                     }
                 }
                 RuntimeEvent::Close { surface } | RuntimeEvent::PopupDone { surface } => {
@@ -1340,6 +1375,14 @@ fn apply_update_cx<Msg>(
     pending_actions.extend(cx.actions);
 }
 
+fn breakpoint_from_compact(compact: bool) -> Breakpoint {
+    if compact {
+        Breakpoint::Compact
+    } else {
+        Breakpoint::Desktop
+    }
+}
+
 fn process_surface_actions<Msg>(
     runtime: &mut WaylandRuntime,
     surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>,
@@ -1348,6 +1391,7 @@ fn process_surface_actions<Msg>(
     scale: Scale,
 ) -> io::Result<()> {
     let tokens = runtime.tokens();
+    let output_breakpoint = runtime.compact().map(breakpoint_from_compact);
     for action in pending_actions.drain(..) {
         match action {
             SurfaceAction::Open(id, spec) => {
@@ -1357,6 +1401,7 @@ fn process_surface_actions<Msg>(
                     let ph = scale.to_physical_u32(spec.initial_size.1 as f32).max(1);
                     let mut st = SurfaceState::new(id, pw, ph, scale, spec.argb);
                     st.apply_tokens(tokens);
+                    st.set_output_breakpoint(output_breakpoint);
                     if matches!(
                         spec.role,
                         SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }

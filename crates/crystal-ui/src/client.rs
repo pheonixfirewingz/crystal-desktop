@@ -10,14 +10,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod protocol {
-    pub const CRYSTAL_THEME_VERSION: u32 = 1;
+    pub const CRYSTAL_THEME_VERSION: u32 = 2;
     pub const THEME_REQ_DESTROY: u16 = 0;
     pub const THEME_EVT_TOKENS: u16 = 0;
     pub const THEME_EVT_SURFACE_TOKENS: u16 = 1;
+    pub const THEME_EVT_LAYOUT: u16 = 2;
+    pub const LAYOUT_DESKTOP: u32 = 0;
+    pub const LAYOUT_COMPACT: u32 = 1;
     pub const THEME_REQUESTS: &[(u16, &str)] = &[(THEME_REQ_DESTROY, "destroy")];
     pub const THEME_EVENTS: &[(u16, &str)] = &[
         (THEME_EVT_TOKENS, "tokens"),
         (THEME_EVT_SURFACE_TOKENS, "surface_tokens"),
+        (THEME_EVT_LAYOUT, "layout"),
     ];
 
     pub const CRYSTAL_GLASS_VERSION: u32 = 1;
@@ -62,6 +66,7 @@ pub enum Event {
         height: u32,
     },
     Theme(Tokens),
+    Layout(bool),
     Close,
     PointerEnter {
         x: f64,
@@ -131,6 +136,7 @@ pub struct Window {
     crystal_theme: bool,
     crystal_glass: bool,
     tokens: Tokens,
+    compact: Option<bool>,
 }
 
 struct PendingPaste {
@@ -251,11 +257,16 @@ impl Window {
             crystal_theme,
             crystal_glass,
             tokens: Tokens::default(),
+            compact: None,
         })
     }
 
     pub fn tokens(&self) -> Tokens {
         self.tokens
+    }
+
+    pub fn compact(&self) -> Option<bool> {
+        self.compact
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -505,6 +516,18 @@ impl Window {
                 {
                     self.tokens = tokens;
                     return Ok(Some(Event::Theme(tokens)));
+                }
+            }
+            (CRYSTAL_THEME, protocol::THEME_EVT_LAYOUT) if self.crystal_theme => {
+                let mut reader = Reader::new(&message.body);
+                let compact = match reader.uint()? {
+                    protocol::LAYOUT_DESKTOP => false,
+                    protocol::LAYOUT_COMPACT => true,
+                    _ => return Ok(None),
+                };
+                if self.compact != Some(compact) {
+                    self.compact = Some(compact);
+                    return Ok(Some(Event::Layout(compact)));
                 }
             }
             _ => return Ok(Some(Event::Other)),
@@ -875,6 +898,9 @@ pub enum RuntimeEvent {
         surface: Option<SurfaceId>,
         tokens: Tokens,
     },
+    Layout {
+        compact: bool,
+    },
     Close {
         surface: SurfaceId,
     },
@@ -1036,6 +1062,7 @@ pub struct WaylandRuntime {
     crystal_glass: bool,
     crystal_shell: bool,
     tokens: Tokens,
+    compact: Option<bool>,
 }
 
 impl WaylandRuntime {
@@ -1153,7 +1180,13 @@ impl WaylandRuntime {
             crystal_glass,
             crystal_shell,
             tokens: Tokens::default(),
+            compact: None,
         })
+    }
+
+    /// Whether the compositor granted `crystal_theme_v1` compact layout (`None` before first event).
+    pub fn compact(&self) -> Option<bool> {
+        self.compact
     }
 
     /// Whether the compositor granted `crystal_shell_v1` (trusted shell).
@@ -2040,6 +2073,18 @@ impl WaylandRuntime {
                         surface: Some(sid),
                         tokens,
                     }));
+                }
+            }
+            (CRYSTAL_THEME, protocol::THEME_EVT_LAYOUT) if self.crystal_theme => {
+                let mut reader = Reader::new(&message.body);
+                let compact = match reader.uint()? {
+                    protocol::LAYOUT_DESKTOP => false,
+                    protocol::LAYOUT_COMPACT => true,
+                    _ => return Ok(None),
+                };
+                if self.compact != Some(compact) {
+                    self.compact = Some(compact);
+                    return Ok(Some(RuntimeEvent::Layout { compact }));
                 }
             }
             _ => {}

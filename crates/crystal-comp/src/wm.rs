@@ -2,6 +2,12 @@
 //! floating layout, edge and keyboard snapping, tile swapping, directional
 //! focus, workspaces 1–9, and deadline-driven animations (200 ms tiling
 //! relayout glide, 240 ms workspace horizontal slide, 1.1 s OSD pill).
+//!
+//! On outputs narrower than 640px the phone layout replaces all of that
+//! (`plan/ui_design_spec.md`, "Phone layout"): one flat list of windows,
+//! the focused one full screen between the status strip and the home bar,
+//! and the home screen when nothing has focus. Workspaces, floating, and the
+//! desktop layout mode are kept untouched for when the screen grows.
 
 use crystal_renderer::{DecorationLayout, Rect, Theme};
 use std::collections::HashMap;
@@ -248,6 +254,60 @@ pub fn interpolate_rect(from: Rect, to: Rect, t: f32) -> Rect {
     }
 }
 
+/// Whether an output this size (compositor pixels) uses the phone layout.
+pub const fn is_phone_output(output: (u32, u32)) -> bool {
+    output.0 > 0 && output.0 < Theme::PHONE_MAX_WIDTH
+}
+
+/// The phone app area: full width, between the 36px status strip and the
+/// 24px home bar.
+pub fn phone_area(output: (u32, u32)) -> Rect {
+    work_area(
+        output,
+        (Theme::PHONE_STATUS_HEIGHT, Theme::PHONE_HOME_BAR_HEIGHT),
+    )
+}
+
+/// Finger travel on the phone home bar, in pixels (`dy` grows upward). The
+/// front app follows it: up shrinks and raises the app, sideways slides it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhoneDrag {
+    pub dx: f64,
+    pub dy: f64,
+}
+
+impl PhoneDrag {
+    /// Where the front app's `rect` is drawn while the finger is at this
+    /// offset (`web-demo/app.js`, home bar `pointermove`).
+    pub fn apply(self, rect: Rect) -> Rect {
+        if self.dy > 0.0 && self.dy > self.dx.abs() {
+            let scale = (1.0 - self.dy / 700.0).max(0.6);
+            let width = (f64::from(rect.width) * scale).round().max(1.0);
+            let height = (f64::from(rect.height) * scale).round().max(1.0);
+            let centre_x = f64::from(rect.x) + f64::from(rect.width) / 2.0;
+            let centre_y = f64::from(rect.y) + f64::from(rect.height) / 2.0 - self.dy * 0.4;
+            Rect {
+                x: (centre_x - width / 2.0).round() as i32,
+                y: (centre_y - height / 2.0).round() as i32,
+                width: width as u32,
+                height: height as u32,
+            }
+        } else if self.dx.abs() > self.dy.max(0.0) {
+            Rect {
+                x: rect.x + self.dx.round() as i32,
+                ..rect
+            }
+        } else {
+            rect
+        }
+    }
+
+    /// Whether [`Self::apply`] changes the size (the buffer is then scaled).
+    pub fn scales(self) -> bool {
+        self.dy > 0.0 && self.dy > self.dx.abs()
+    }
+}
+
 /// Usable desktop area between reserved top and bottom edges.
 pub fn work_area(output: (u32, u32), reserved: (u32, u32)) -> Rect {
     let top = reserved.0.min(output.1 / 2);
@@ -462,6 +522,11 @@ pub struct WindowManager {
     glides: HashMap<WindowId, RectGlide>,
     osd_pill: Option<OsdPill>,
     snap_preview: Option<Rect>,
+    /// Phone layout: one full-screen app (the focused one) or the home
+    /// screen (no focus).
+    phone: bool,
+    /// Home-bar finger travel the front app follows, while a swipe lasts.
+    phone_drag: Option<PhoneDrag>,
 }
 
 impl Default for WindowManager {
@@ -484,6 +549,120 @@ impl WindowManager {
             glides: HashMap::new(),
             osd_pill: None,
             snap_preview: None,
+            phone: false,
+            phone_drag: None,
+        }
+    }
+
+    pub const fn is_phone(&self) -> bool {
+        self.phone
+    }
+
+    /// Enters or leaves the phone layout. Workspaces, floating flags, and
+    /// the layout mode are kept for when the screen is desktop-sized again.
+    pub fn set_phone(
+        &mut self,
+        phone: bool,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if self.phone == phone {
+            return false;
+        }
+        self.phone = phone;
+        self.glides.clear();
+        self.workspace_slide = None;
+        self.snap_preview = None;
+        self.osd_pill = None;
+        self.phone_drag = None;
+        if phone
+            && self
+                .focused
+                .and_then(|id| self.window(id))
+                .is_some_and(|w| w.minimized)
+        {
+            self.focused = None;
+        } else if !phone {
+            let active_ws = self.active_workspace;
+            let focus_ok = self
+                .focused
+                .and_then(|id| self.window(id))
+                .is_some_and(|w| !w.minimized && w.workspace == active_ws);
+            if !focus_ok {
+                self.focused = self.top_window(active_ws);
+            }
+        }
+        self.relayout_all(output, reserved, now);
+        true
+    }
+
+    /// The app in front on a phone; `None` on the home screen or a desktop.
+    pub fn phone_front(&self) -> Option<WindowId> {
+        if !self.phone {
+            return None;
+        }
+        self.focused
+            .filter(|&id| self.window(id).is_some_and(|w| !w.minimized))
+    }
+
+    /// Open phone apps, most recently used first (the switcher's order).
+    pub fn phone_recent(&self) -> Vec<WindowId> {
+        let mut open: Vec<&ManagedWindow> = self.windows.iter().filter(|w| !w.minimized).collect();
+        open.sort_by_key(|w| std::cmp::Reverse(w.z_order));
+        open.into_iter().map(|w| w.id).collect()
+    }
+
+    /// Brings the previous (`step < 0`) or next open app to the front (a
+    /// sideways swipe on the home bar). Returns the new front app.
+    pub fn phone_cycle(&mut self, step: i32) -> Option<WindowId> {
+        let open: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|w| !w.minimized)
+            .map(|w| w.id)
+            .collect();
+        let current = self.phone_front()?;
+        if open.len() < 2 || step == 0 {
+            return None;
+        }
+        let index = open.iter().position(|&id| id == current)? as i32;
+        let next = open[(index + step.signum()).rem_euclid(open.len() as i32) as usize];
+        self.set_focused(Some(next));
+        Some(next)
+    }
+
+    /// Shows the phone home screen. Every app stays open.
+    pub fn phone_go_home(&mut self) {
+        self.focused = None;
+        self.phone_drag = None;
+    }
+
+    pub const fn phone_drag(&self) -> Option<PhoneDrag> {
+        self.phone_drag
+    }
+
+    pub fn set_phone_drag(&mut self, drag: Option<PhoneDrag>) {
+        self.phone_drag = drag;
+    }
+
+    /// Whether window `id` (on `workspace`) is drawn and takes input now:
+    /// on a phone only the front app, on a desktop the active workspace.
+    pub fn shows_window(&self, id: WindowId, workspace: u8) -> bool {
+        if self.phone {
+            self.phone_front() == Some(id)
+        } else {
+            workspace == self.active_workspace
+        }
+    }
+
+    /// Like [`Self::shows_window`], but includes the workspace that is
+    /// sliding out.
+    pub fn shows_window_at(&self, id: WindowId, workspace: u8, now: Instant) -> bool {
+        if self.phone {
+            self.phone_front() == Some(id)
+        } else {
+            self.is_workspace_visible_at(workspace, now)
         }
     }
 
@@ -557,13 +736,17 @@ impl WindowManager {
     }
 
     pub fn is_window_tiled(&self, id: WindowId) -> bool {
-        self.window(id)
-            .is_some_and(|w| w.is_tiled(self.layout_mode))
+        !self.phone
+            && self
+                .window(id)
+                .is_some_and(|w| w.is_tiled(self.layout_mode))
     }
 
     pub fn is_window_floating(&self, id: WindowId) -> bool {
-        self.window(id)
-            .is_none_or(|w| w.is_floating(self.layout_mode))
+        !self.phone
+            && self
+                .window(id)
+                .is_none_or(|w| w.is_floating(self.layout_mode))
     }
 
     pub fn flip_for_workspace(&self, workspace: u8) -> bool {
@@ -616,6 +799,8 @@ impl WindowManager {
         };
         let rank = if w.fullscreen {
             2
+        } else if self.phone {
+            0
         } else if w.is_floating(self.layout_mode) {
             1
         } else {
@@ -632,6 +817,9 @@ impl WindowManager {
         reserved: (u32, u32),
         initial_content_size: (u32, u32),
     ) -> Rect {
+        if self.phone {
+            return phone_area(output);
+        }
         let area = work_area(output, reserved);
         match self.layout_mode {
             LayoutMode::Tiling => {
@@ -764,7 +952,10 @@ impl WindowManager {
         self.glides.remove(&id);
         if self.focused == Some(id) {
             self.focused = None;
-            self.focused = self.top_window(self.active_workspace);
+            // On a phone, closing the app in front returns home.
+            if !self.phone {
+                self.focused = self.top_window(self.active_workspace);
+            }
         }
         self.relayout_workspace(ws, output, reserved, now, true);
         true
@@ -786,7 +977,7 @@ impl WindowManager {
         reserved: (u32, u32),
         now: Instant,
     ) -> bool {
-        if self.layout_mode == mode {
+        if self.layout_mode == mode || self.phone {
             return false;
         }
         match mode {
@@ -845,7 +1036,7 @@ impl WindowManager {
         reserved: (u32, u32),
         now: Instant,
     ) -> bool {
-        if self.layout_mode != LayoutMode::Tiling {
+        if self.layout_mode != LayoutMode::Tiling || self.phone {
             return false;
         }
         let area = work_area(output, reserved);
@@ -921,7 +1112,7 @@ impl WindowManager {
     /// Flips the first split direction on the active workspace (`Super+J`).
     pub fn toggle_split(&mut self, output: (u32, u32), reserved: (u32, u32), now: Instant) -> bool {
         let ws = self.active_workspace as usize;
-        if ws >= WORKSPACE_COUNT {
+        if ws >= WORKSPACE_COUNT || self.phone {
             return false;
         }
         self.flip_split[ws] = !self.flip_split[ws];
@@ -938,7 +1129,7 @@ impl WindowManager {
         now: Instant,
     ) -> bool {
         let target = workspace.min(MAX_WORKSPACE);
-        if target == self.active_workspace {
+        if target == self.active_workspace || self.phone {
             return false;
         }
         let from = self.active_workspace;
@@ -988,6 +1179,9 @@ impl WindowManager {
         now: Instant,
     ) -> bool {
         let target = workspace.min(MAX_WORKSPACE);
+        if self.phone {
+            return false;
+        }
         let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
@@ -1013,6 +1207,9 @@ impl WindowManager {
 
     /// Moves focus to the nearest neighbor in `dir` on the active workspace (`Super+Arrows`).
     pub fn focus_direction(&mut self, dir: Direction) -> Option<WindowId> {
+        if self.phone {
+            return None;
+        }
         let from = self
             .focused
             .or_else(|| self.top_window(self.active_workspace))?;
@@ -1187,6 +1384,16 @@ impl WindowManager {
             width: output.0.max(1),
             height: output.1.max(1),
         };
+        if self.phone {
+            let phone = phone_area(output);
+            for w in &mut self.windows {
+                if w.workspace == workspace && !w.minimized {
+                    w.target_frame = if w.fullscreen { full_output } else { phone };
+                    self.glides.remove(&w.id);
+                }
+            }
+            return;
+        }
         let mode = self.layout_mode;
         let flip = self.flip_for_workspace(workspace);
         let tiled_indices: Vec<usize> = self
@@ -1262,6 +1469,10 @@ impl WindowManager {
     /// Returns the window's target client content rectangle (for `xdg_toplevel.configure`).
     pub fn target_content_rect(&self, id: WindowId) -> Option<Rect> {
         let w = self.window(id)?;
+        if self.phone {
+            // Phone apps have no title bar: the content is the frame.
+            return Some(w.target_frame);
+        }
         let flat = w.fullscreen || (w.maximized && w.is_floating(self.layout_mode));
         Some(DecorationLayout::content_for_frame(
             w.target_frame,
@@ -1280,6 +1491,12 @@ impl WindowManager {
     ) -> Option<Rect> {
         let w = self.window(id)?;
         let frame = self.display_frame_at(id, now)?;
+        if self.phone {
+            return Some(match self.phone_drag {
+                Some(drag) if self.phone_front() == Some(id) => drag.apply(frame),
+                _ => frame,
+            });
+        }
         let flat = w.fullscreen || (w.maximized && w.is_floating(self.layout_mode));
         let mut content =
             DecorationLayout::content_for_frame(frame, flat && !w.fullscreen, w.fullscreen);
@@ -1682,5 +1899,98 @@ mod tests {
         assert!(!wm.is_workspace_visible_at(0, done));
         assert!(wm.is_workspace_visible_at(8, done));
         assert_eq!(wm.wake_timeout(done), None);
+    }
+
+    #[test]
+    fn phone_mode_blocks_workspaces_and_floating_and_restores_desktop_state() {
+        const PHONE: (u32, u32) = (390, 844);
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let float_a = Rect {
+            x: 140,
+            y: 110,
+            width: 600,
+            height: 420,
+        };
+        let float_b = Rect {
+            x: 240,
+            y: 180,
+            width: 520,
+            height: 360,
+        };
+        wm.set_layout_mode(LayoutMode::Floating, FHD, RESERVE, t0);
+        wm.insert_window((1, 1), float_a, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), float_b, FHD, RESERVE, t0);
+        assert!(wm.move_to_workspace((2, 1), 2, FHD, RESERVE, t0));
+        assert!(wm.set_workspace(2, FHD, RESERVE, t0));
+        assert_eq!(wm.focused(), Some((2, 1)));
+
+        // Enter phone mode: no workspaces or floating; one full-screen app.
+        assert!(wm.set_phone(true, PHONE, (0, 0), t0));
+        assert!(wm.is_phone());
+        assert_eq!(
+            phone_area(PHONE),
+            Rect {
+                x: 0,
+                y: 36,
+                width: 390,
+                height: 784,
+            }
+        );
+        assert_eq!(wm.target_content_rect((2, 1)), Some(phone_area(PHONE)));
+        assert!(!wm.is_window_floating((2, 1)));
+        assert!(!wm.is_window_tiled((2, 1)));
+
+        // Desktop-only actions do nothing in phone mode.
+        assert!(!wm.set_workspace(0, PHONE, (0, 0), t0));
+        assert!(!wm.move_to_workspace((2, 1), 4, PHONE, (0, 0), t0));
+        assert!(!wm.set_layout_mode(LayoutMode::Tiling, PHONE, (0, 0), t0));
+        assert_eq!(
+            wm.toggle_layout_mode(PHONE, (0, 0), t0),
+            LayoutMode::Floating
+        );
+        assert!(!wm.toggle_window_float((2, 1), PHONE, (0, 0), t0));
+        assert!(!wm.toggle_split(PHONE, (0, 0), t0));
+        assert_eq!(wm.focus_direction(Direction::Left), None);
+        assert!(!wm.step_workspace(-1, PHONE, (0, 0), t0));
+
+        // Both windows are visible in one flat list, cycle, and go home.
+        assert_eq!(wm.phone_recent(), vec![(2, 1), (1, 1)]);
+        assert_eq!(wm.phone_cycle(1), Some((1, 1)));
+        assert_eq!(wm.phone_front(), Some((1, 1)));
+        assert_eq!(wm.phone_cycle(-1), Some((2, 1)));
+        assert_eq!(wm.phone_front(), Some((2, 1)));
+
+        let drag_up = PhoneDrag { dx: 0.0, dy: 140.0 };
+        assert!(drag_up.scales());
+        let orig = phone_area(PHONE);
+        let scaled = drag_up.apply(orig);
+        assert!(scaled.width < 390 && scaled.height < 784);
+        let orig_center_y = orig.y + orig.height as i32 / 2;
+        let scaled_center_y = scaled.y + scaled.height as i32 / 2;
+        assert!(scaled_center_y < orig_center_y);
+
+        let drag_side = PhoneDrag { dx: 70.0, dy: 10.0 };
+        assert!(!drag_side.scales());
+        assert_eq!(drag_side.apply(phone_area(PHONE)).x, 70);
+
+        // Return home, then return to desktop: workspace 2, layout, and float frames come back.
+        wm.phone_go_home();
+        assert_eq!(wm.phone_front(), None);
+        assert!(wm.set_phone(false, FHD, RESERVE, t0));
+        assert!(!wm.is_phone());
+        assert_eq!(wm.active_workspace(), 2);
+        assert_eq!(wm.layout_mode(), LayoutMode::Floating);
+        assert_eq!(wm.focused(), Some((2, 1)));
+        assert_eq!(wm.window((1, 1)).unwrap().workspace, 0);
+        assert_eq!(wm.window((2, 1)).unwrap().workspace, 2);
+        assert_eq!(wm.window((1, 1)).unwrap().float_frame, float_a);
+        assert_eq!(wm.window((2, 1)).unwrap().float_frame, float_b);
+
+        // Removing the front app on phone returns home instead of focusing another app.
+        assert!(wm.set_phone(true, PHONE, (0, 0), t0));
+        wm.set_focused(Some((1, 1)));
+        assert!(wm.remove_window((1, 1), PHONE, (0, 0), t0));
+        assert_eq!(wm.phone_front(), None);
     }
 }

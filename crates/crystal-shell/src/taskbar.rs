@@ -3,7 +3,10 @@
 //! the left and right ones equally wide so the centre group stays centred:
 //! workspaces and the layout button; Start and the apps; status and clock.
 
-use crate::{LAYOUT_TILING, Msg, Panel, SHADOW_BOTTOM, SHADOW_SIDE, Shell, TASKBAR_SURFACE_HEIGHT};
+use crate::{
+    LAYOUT_TILING, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, SHADOW_BOTTOM, SHADOW_SIDE, Shell,
+    TASKBAR_SURFACE_HEIGHT,
+};
 use crystal_renderer::Theme;
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
@@ -12,8 +15,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Badge, Diagram, DiagramKind, Divider, Icon, Label, Logo, taskbar_app, taskbar_button,
-    workspace_pill,
+    Badge, Diagram, DiagramKind, Divider, Icon, Label, Logo, status_strip, status_strip_button,
+    taskbar_app, taskbar_button, workspace_pill,
 };
 
 /// Workspaces always shown; higher ones appear while occupied or active.
@@ -174,6 +177,64 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         return Node::column(Column::new(Vec::new()));
     }
     let items = items(shell);
+    let compact = shell.compact();
+
+    // Centre: Start and the apps.
+    let focused_key = shell
+        .windows
+        .iter()
+        .find(|window| {
+            window.id() == shell.focus && (compact || window.workspace == shell.workspace)
+        })
+        .map(
+            |window| match crate::apps::app_for_window(&shell.apps, &window.app_id) {
+                Some(app) => app.id.clone(),
+                None => window.app_id.to_lowercase(),
+            },
+        );
+    let mut centre = vec![
+        taskbar_button(
+            Node::logo(Logo::new(22.0)),
+            0.0,
+            shell.panel() == Some(Panel::Start),
+        )
+        .width_px(BUTTON)
+        .on_click(Msg::StartButton),
+    ];
+    for item in &items {
+        let running = !shell.taskbar_windows(&item.key).is_empty();
+        let focused = focused_key.as_deref() == Some(item.key.as_str());
+        centre.push(
+            taskbar_app(item.glyph, item.color, running, focused)
+                .on_click(Msg::TaskbarApp(item.key.clone()))
+                .on_middle(Msg::TaskbarNew(item.key.clone()))
+                .on_secondary(Msg::TaskbarMenu(item.key.clone())),
+        );
+    }
+
+    if compact {
+        let dock_row = Node::row(
+            Row::new(centre)
+                .with_gap(GAP)
+                .with_align(Align::Center)
+                .with_justify(Justify::Center),
+        )
+        .fill_width();
+        let bar = Node::panel_box(
+            PanelBox::new(dock_row)
+                .with_radii(Radii::uniform(Theme::PHONE_TASKBAR_RADIUS as f32))
+                .with_padding(Insets::xy(PADDING, 0.0))
+                .with_glass(WidgetGlass::Glass { floating: true }),
+        )
+        .height_px(Theme::PHONE_TASKBAR_HEIGHT as f32)
+        .fill_width();
+        let margin = Theme::TASKBAR_MARGIN as f32;
+        let top = PHONE_TASKBAR_SURFACE_HEIGHT as f32 - Theme::PHONE_TASKBAR_HEIGHT as f32 - margin;
+        return Node::column(
+            Column::new(vec![bar]).with_padding(Insets::new(top, margin, margin, margin)),
+        );
+    }
+
     let side = side_width(shell, items.len());
 
     // Left: workspaces, divider, layout button.
@@ -221,36 +282,6 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     )
     .width_px(side);
 
-    // Centre: Start and the apps.
-    let focused_key = shell
-        .windows
-        .iter()
-        .find(|window| window.id() == shell.focus && window.workspace == shell.workspace)
-        .map(
-            |window| match crate::apps::app_for_window(&shell.apps, &window.app_id) {
-                Some(app) => app.id.clone(),
-                None => window.app_id.to_lowercase(),
-            },
-        );
-    let mut centre = vec![
-        taskbar_button(
-            Node::logo(Logo::new(22.0)),
-            0.0,
-            shell.panel() == Some(Panel::Start),
-        )
-        .width_px(BUTTON)
-        .on_click(Msg::StartButton),
-    ];
-    for item in &items {
-        let running = !shell.taskbar_windows(&item.key).is_empty();
-        let focused = focused_key.as_deref() == Some(item.key.as_str());
-        centre.push(
-            taskbar_app(item.glyph, item.color, running, focused)
-                .on_click(Msg::TaskbarApp(item.key.clone()))
-                .on_middle(Msg::TaskbarNew(item.key.clone()))
-                .on_secondary(Msg::TaskbarMenu(item.key.clone())),
-        );
-    }
     let centre = Node::row(Row::new(centre).with_gap(GAP).with_align(Align::Center));
 
     // Right: status and clock.
@@ -277,20 +308,81 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     Node::column(Column::new(vec![bar]).with_padding(Insets::new(top, margin, margin, margin)))
 }
 
+/// Top status strip shown on phones (`PHONE_STATUS_HEIGHT`): time (+ unread
+/// dot/count) on the left opening the notification centre, DND/Wi-Fi/battery
+/// on the right opening Quick Settings.
+pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
+    if shell.output.0 == 0 {
+        return Node::column(Column::new(Vec::new()));
+    }
+    let time_text = if shell.unread() > 0 {
+        format!("{}  •{}", shell.status.clock, shell.unread())
+    } else {
+        shell.status.clock.clone()
+    };
+    let left = status_strip_button(Node::row(
+        Row::new(vec![Node::label(
+            Label::new(time_text).with_style(
+                TextStyle::caption()
+                    .with_size(13.0)
+                    .with_weight(FontWeight::Semibold)
+                    .with_tabular(true),
+            ),
+        )])
+        .with_align(Align::Center),
+    ))
+    .on_click(Msg::ClockButton);
+
+    let quick = shell.quick();
+    let mut right_icons = Vec::new();
+    if quick.do_not_disturb {
+        right_icons.push(small_icon(IconName::Moon, ColorToken::Text2, false));
+    }
+    right_icons.push(small_icon(
+        IconName::Wifi,
+        ColorToken::Text,
+        !quick.wifi || shell.status.network.is_none(),
+    ));
+    if let Some(battery) = shell.status.battery {
+        right_icons.push(small_icon(
+            battery_icon(battery.percent),
+            ColorToken::Text,
+            false,
+        ));
+    }
+    let right = status_strip_button(Node::row(
+        Row::new(right_icons)
+            .with_gap(6.0)
+            .with_align(Align::Center),
+    ))
+    .on_click(Msg::StatusButton);
+
+    status_strip(left, right)
+}
+
 /// Where an app's right-click menu goes: centred over its cell, 8px above
-/// the taskbar.
+/// the taskbar or phone dock.
 pub fn app_menu_fit(shell: &Shell, key: &str) -> crystal_ui::Fit {
     let items = items(shell);
     let index = items.iter().position(|item| item.key == key).unwrap_or(0);
-    let side = side_width(shell, items.len());
-    let cell_x =
-        Theme::TASKBAR_MARGIN as f32 + PADDING + side + BUTTON + GAP + index as f32 * (CELL + GAP);
+    let cell_x = if shell.compact() {
+        let centre_start = (shell.output.0 as f32 - centre_width(items.len())) * 0.5;
+        centre_start + BUTTON + GAP + index as f32 * (CELL + GAP)
+    } else {
+        let side = side_width(shell, items.len());
+        Theme::TASKBAR_MARGIN as f32 + PADDING + side + BUTTON + GAP + index as f32 * (CELL + GAP)
+    };
     let centre = cell_x + CELL * 0.5;
     let x = (centre - crate::menu::WIDTH * 0.5).round() as i32 - SHADOW_SIDE;
     let max_x = shell.output.0 as i32 - crate::menu::WIDTH as i32 - 8 - SHADOW_SIDE;
+    let reserve = if shell.compact() {
+        Theme::PHONE_TASKBAR_RESERVE
+    } else {
+        Theme::TASKBAR_RESERVE
+    };
     crystal_ui::Fit {
         x: x.clamp(8 - SHADOW_SIDE, max_x.max(8 - SHADOW_SIDE)),
-        y: shell.output.1 as i32 - Theme::TASKBAR_RESERVE as i32 + SHADOW_BOTTOM,
+        y: shell.output.1 as i32 - reserve as i32 + SHADOW_BOTTOM,
         from_bottom: true,
     }
 }

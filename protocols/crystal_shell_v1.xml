@@ -101,6 +101,7 @@
       <arg name="output_height" type="uint"/>
       <arg name="layout_mode" type="uint"/>
       <arg name="workspace_occupancy" type="uint"/>
+      <arg name="phone" type="uint"/>
     </event>
     <event name="open_panel">
       <description summary="open or close a shell panel">

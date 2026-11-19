@@ -156,6 +156,38 @@ pub fn scale_argb_contain(image: &ArgbImage, target_width: u32, target_height: u
     output
 }
 
+/// Scales a `width`×`height` pixel buffer to `target_width`×`target_height`
+/// with bilinear sampling. Opaque (XRGB) sources come out solid.
+pub fn scale_pixels(
+    source: &[u32],
+    width: u32,
+    height: u32,
+    target_width: u32,
+    target_height: u32,
+    argb: bool,
+) -> Vec<u32> {
+    if target_width == 0
+        || target_height == 0
+        || width == 0
+        || height == 0
+        || source.len() != width as usize * height as usize
+    {
+        return Vec::new();
+    }
+    let scale_x = width as f32 / target_width as f32;
+    let scale_y = height as f32 / target_height as f32;
+    let mut output = Vec::with_capacity(target_width as usize * target_height as usize);
+    for y in 0..target_height {
+        let source_y = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (height - 1) as f32);
+        for x in 0..target_width {
+            let source_x = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (width - 1) as f32);
+            let pixel = super::bilinear_sample(source, width, height, source_x, source_y);
+            output.push(if argb { pixel } else { pixel | 0xff00_0000 });
+        }
+    }
+    output
+}
+
 fn premultiply(red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
     let alpha_u32 = u32::from(alpha);
     let scale = |channel: u8| (u32::from(channel) * alpha_u32 + 127) / 255;

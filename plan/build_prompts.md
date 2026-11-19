@@ -35,10 +35,10 @@ prompt says "replace" or "extend", never "create", for these pieces.
 
 | Crate | Today | Replaced or extended in |
 |---|---|---|
-| `crystal-renderer` | `Canvas` (fill, blend, gradient, `rounded_fill`, `rounded_border`, `shadow`, blits, damage clip), `BlurCache`; `glass.rs` (¼-scale box blur, saturation, `glass_rim`, `GLASS_ALPHA`); `shape.rs` (SDF `circle`/`line`/`arc`/`polygon` and an `icon` module: status icons, window controls, Start logo, cursor); `font.rs` (`SoftwareFont`, 16-sample supersampled glyphs, kerning, **unbounded** glyph `HashMap`, no Geist lookup); adaptive `Tokens` and the spec's geometry constants (30px title bar, 40px controls, 12px window radius, 48px taskbar with a 64px reserve, no top bar or dock), the Crystal logo | 1, 2, 4, 5 |
-| `crystal-comp` | `desktop.rs` (`DesktopState`, layers, decorations, `set_light_theme`, `Backend`, headless backend), `wm.rs` (tiling/floating layout, workspaces 1–9), `inner.rs` (the inner Wayland server: protocol and input plumbing, keys, the hand-written `crystal_shell_v1` with `set_active_panel` and the keyboard grab for shell panels; only the Super tap of Start), `nested.rs`, `drm/` | 2, 4, 5, 7 |
-| `crystal-ui` | `client.rs` (multi-surface `WaylandRuntime`: xdg toplevels and popups, trusted-shell surfaces, `crystal_shell_v1` requests and events, one-shot buffers, opacity, clipboard), the `App` trait and run loop (`init`, `on_key`, `on_protocol`, `on_buffer_press`, sources, deadlines, content-fitted shell surfaces), retained tree with node-level interactions (click, right/middle click, wheel, drag), layout, text, icons, `pulse` (PulseAudio sink control and subscription), `dbus`. Widgets: Label, Icon, Button, IconButton, Chip, Divider, Slider, Badge, SearchField, Diagram, Logo, Indicator, Avatar, pressable `PanelBox` styles, and builders for the popover, menu rows, toggle tiles, slider rows, radio cards, tile grid, list rows, and taskbar items | 6 onward |
-| `crystal-shell` | one `crystal_ui::App`: taskbar (`taskbar.rs`), Start with search and recent files (`start.rs`, `recent.rs`), Quick Settings (`quick.rs`), power/app/desktop menus (`menu.rs`), the top-centre notification banner and the notification centre (`notify.rs`, history 50), event-driven status (`status.rs`: uevents, PulseAudio subscription, minute sampling for network), procedural wallpapers (`wallpaper.rs`), app discovery (`apps.rs`) | 6, 7, 9 |
+| `crystal-renderer` | `Canvas` (fill, blend, gradient, `rounded_fill`, `rounded_border`, `shadow`, blits, `blit_scaled_rounded`, damage clip), `scale_pixels`, `BlurCache`; `glass.rs` (¼-scale box blur, saturation, `glass_rim`, `GLASS_ALPHA`); `shape.rs` (SDF `circle`/`line`/`arc`/`polygon` and an `icon` module: status icons, window controls, Start logo, cursor); `font.rs` (`SoftwareFont`, 16-sample supersampled glyphs, kerning, **unbounded** glyph `HashMap`, no Geist lookup); adaptive `Tokens` and the spec's geometry constants (desktop chrome + phone status strip, 56px/22px dock, home bar, switcher cards, and `PHONE_MAX_WIDTH = 640`), the Crystal logo | 1, 2, 4, 5, 7 |
+| `crystal-comp` | `desktop.rs` (`DesktopState`, layers, decorations, home bar, snapshot switcher composition, `set_light_theme`, `Backend`, headless backend), `wm.rs` (tiling/floating layout, workspaces 1–9, phone single-app mode), `phone.rs` (home bar gestures and snapshot app switcher), `inner.rs` (the inner Wayland server: protocol and input plumbing, keys, `crystal_shell_v1` with `state.phone` and `set_active_panel`, `crystal_theme_v1` v2 `layout`), `nested.rs`, `drm/` | 2, 4, 5, 7 |
+| `crystal-ui` | `client.rs` (multi-surface `WaylandRuntime`: xdg toplevels and popups, trusted-shell surfaces, `crystal_shell_v1` requests and events, `crystal_theme_v1` v2 `layout`, one-shot buffers, opacity, clipboard), the `App` trait and run loop (`init`, `on_key`, `on_protocol`, `on_buffer_press`, sources, deadlines, content-fitted shell surfaces, compositor-driven `Breakpoint`), retained tree with node-level interactions (click, right/middle click, wheel, drag), layout, text, icons, `pulse` (PulseAudio sink control and subscription), `dbus`. Widgets: Label, Icon, Button, IconButton, Chip, Divider, Slider, Badge, SearchField, Diagram, Logo, Indicator, Avatar, pressable `PanelBox` styles, and builders for the popover, menu rows, toggle tiles, slider rows, radio cards, tile grid, list rows, taskbar items, and phone status strip | 6 onward |
+| `crystal-shell` | one `crystal_ui::App`: desktop taskbar & phone 56px dock + 36px status strip (`taskbar.rs`), Start with search and recent files (`start.rs`, `recent.rs`), Quick Settings (`quick.rs`), power/app/desktop menus (`menu.rs`), the top-centre notification banner and the notification centre (`notify.rs`, history 50), event-driven status (`status.rs`: uevents, PulseAudio subscription, minute sampling for network), procedural wallpapers (`wallpaper.rs`), app discovery (`apps.rs`) | 6, 7, 9 |
 | `crystal-config` | schema v1: `accent`, `wallpaper`, `blur`, `animations`, `keyboard_layout`, the Quick Settings state shared with Refract (`wifi`, `bluetooth`, `do_not_disturb`, `power_saver`, `volume`, `brightness`), and the notification settings (`banner_seconds`, `muted_apps`) | 11 |
 | `crystal-sys` | fd, fs, unix sockets, shm, poll + `Waker`, pipe, process, signal, drm, input, vt, pty, `watch::DirectoryWatcher` (inotify), `uevent::UeventSocket` (netlink kernel uevents), time. No backlight write or radio (rfkill) API yet | 10, 11 |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract` | working apps drawn with `crystal_ui::client::Canvas` (bitmap text, literal colors). Lattice has tabs and freedesktop Trash; Refract also has an atomic command-line config editor; Onyx has find | 8, 10, 11 |
@@ -107,69 +107,6 @@ Then report what changed, what you verified, and anything left undone.
 ```
 
 ---
-
-## 6. Notifications
-
-```text
-Goal: replace notify.rs's top-right card stack with the spec's
-notifications: one banner at the top centre and the notification centre.
-The D-Bus service already exists in crystal-ui::dbus.
-
-Build:
-1. The banner: top centre, 10 px from the edge, 380 px, 20 px radius,
-   glass, 30 px app glyph, app name, "now", bold title, two-line body.
-   One deadline timer (3/5/8 s from config, default 5). Hover pauses it.
-   Swipe up or ✕ dismisses it to the centre, and a click opens the app
-   and removes it. A new banner replaces the current one, which goes to
-   the centre. Do not disturb sends notifications straight to the centre
-   and counts them on the badge. 280 ms enter, 220 ms exit.
-2. The centre, from the clock button or Super+N: 420 px, 26 px radius,
-   glass, light scrim; large clock (52 px light) and date, a Do not
-   disturb pill, Clear all, and app groups that collapse into stacks and
-   expand ("N more from App", "Show less", "Clear"). The empty state is a
-   bell and "No notifications". Opening it clears the badge. Relative
-   times are computed when it opens, with no ticking.
-3. History bounded at 50, text only. Per-app allow switches (from Refract)
-   drop notifications without waking the shell's UI. Notify bursts
-   coalesce into one wakeup.
-4. Add --open centre for goldens.
-
-Acceptance: no per-frame work while a banner waits. A 20-notification
-burst costs one banner surface. Matches the web demo.
-```
-
-## 7. Phone layout
-
-```text
-Goal: implement "Phone layout" from the spec for outputs narrower than
-640 logical px. Test it nested with crystal-comp --fixed-size at a phone
-size (e.g. --fixed-size 390x844).
-
-Build:
-1. No workspaces and no floating. One full-screen app at a time with no
-   title bar and no radius. Super+1..9, Super+V, and Super+Shift+Space do
-   nothing. The desktop's workspace and layout choices are kept for
-   larger screens.
-2. Status strip (36 px, glass): time and unread count on the left (opens
-   the centre), Do not disturb, Wi-Fi, and battery on the right (opens
-   Quick Settings).
-3. Home screen with the dock (56 px, 22 px radius). The dock slides away
-   (220 ms) and the home bar (134×5 in a 24 px strip, text at 70%)
-   appears while an app is in front. Panels span the width minus 8 px.
-4. Home bar gestures: short swipe up (24–140 px) goes home, a long swipe
-   or tap opens the switcher, a sideways swipe (> 60 px) moves to the
-   previous or next app. The app follows the finger. Super+Tab toggles
-   the switcher.
-5. Switcher: cards from each app's last frame (66% of the width, 22 px
-   radius), scaled once on open and freed on close. Tap opens, swipe up
-   closes, Escape returns, arrows/Enter/Delete from the keyboard.
-6. crystal-ui reports Compact to apps so they switch to their phone
-   layouts.
-7. Add --open switcher and --open home for goldens.
-
-Acceptance: matches the web demo with ?res=phone. Nothing in the switcher
-redraws live.
-```
 
 ## 8. Onyx on crystal-ui
 

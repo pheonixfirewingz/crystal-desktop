@@ -332,6 +332,8 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     );
     let body = if shell.start.searching() {
         search_body(shell, compact)
+    } else if compact {
+        Node::scroll(Scroll::vertical(idle_body(shell, compact)))
     } else {
         idle_body(shell, compact)
     }

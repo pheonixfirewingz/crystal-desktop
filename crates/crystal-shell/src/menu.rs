@@ -53,7 +53,7 @@ fn item(icon: IconName, label: &str, action: Action) -> Entry {
 }
 
 impl Menu {
-    fn height(&self) -> i32 {
+    pub fn height(&self) -> i32 {
         self.entries
             .iter()
             .map(|entry| match entry {
@@ -160,9 +160,19 @@ pub fn desktop(shell: &Shell, x: i32, y: i32) -> Menu {
         },
     };
     let (width, height) = (shell.output.0 as i32, shell.output.1 as i32);
-    let bottom = height - Theme::TASKBAR_RESERVE as i32;
+    let top = if shell.compact() {
+        Theme::PHONE_STATUS_HEIGHT as i32 + 8
+    } else {
+        8
+    };
+    let bottom = height
+        - if shell.compact() {
+            Theme::PHONE_TASKBAR_RESERVE as i32
+        } else {
+            Theme::TASKBAR_RESERVE as i32
+        };
     let x = x.clamp(8, (width - WIDTH as i32 - 8).max(8));
-    let y = y.clamp(8, (bottom - menu.height()).max(8));
+    let y = y.clamp(top, (bottom - menu.height()).max(top));
     menu.fit = Fit {
         x: x - SHADOW_SIDE,
         y: y - SHADOW_TOP,

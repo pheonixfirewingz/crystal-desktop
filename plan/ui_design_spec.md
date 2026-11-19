@@ -5,12 +5,11 @@ This spec is the source of truth for Crystal's look, layout, and behavior.
 browser. When the two disagree, fix whichever one is wrong. Do not let them
 drift apart.
 
-> **Migration note.** The window manager, taskbar, Start, and Quick
-> Settings follow this spec. Notifications (still top-right cards), the
-> phone layout, menus, and the apps still draw the earlier design. This spec
-> replaces all of that. `plan/build_prompts.md` is the step-by-step plan for building it,
-> starting with the from-scratch app framework described in
-> `plan/crystal_ui_framework.md`.
+> **Migration note.** The window manager, taskbar, Start, Quick
+> Settings, notifications, and the phone layout follow this spec. Menus and
+> the apps still draw the earlier design. `plan/build_prompts.md` is the
+> step-by-step plan for building it, starting with the from-scratch app
+> framework described in `plan/crystal_ui_framework.md`.
 
 ## Goal
 

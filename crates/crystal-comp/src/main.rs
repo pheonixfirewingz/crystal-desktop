@@ -21,7 +21,7 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless] [--size W
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
 [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--debug-overlay] \
-[--open start|quick-settings|centre] [--open-desktop-menu] \
+[--open start|quick-settings|centre|switcher|home] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic]";
 
 #[derive(Default)]
@@ -40,8 +40,8 @@ struct Options {
     no_animations: bool,
     deterministic: bool,
     open_desktop_menu: bool,
-    /// Shell panel opened at startup for goldens (`start`, `quick-settings`,
-    /// `centre`).
+    /// Panel or view opened at startup for goldens (`start`,
+    /// `quick-settings`, `centre`, `switcher`, `home`).
     open_panel: Option<String>,
     startup_notifications: Vec<String>,
     wait_for_notification: bool,
@@ -96,8 +96,13 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             "--deterministic" => options.deterministic = true,
             "--open" => {
                 let panel = value("--open")?;
-                if !matches!(panel.as_str(), "start" | "quick-settings" | "centre") {
-                    return Err("--open takes start, quick-settings, or centre".into());
+                if !matches!(
+                    panel.as_str(),
+                    "start" | "quick-settings" | "centre" | "switcher" | "home"
+                ) {
+                    return Err(
+                        "--open takes start, quick-settings, centre, switcher, or home".into(),
+                    );
                 }
                 options.open_panel = Some(panel);
             }
@@ -240,7 +245,9 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<ShellP
     if options.open_desktop_menu {
         command.env("CRYSTAL_OPEN_DESKTOP_MENU", "1");
     }
-    if let Some(panel) = options.open_panel.as_deref() {
+    if let Some(panel) = options.open_panel.as_deref()
+        && matches!(panel, "start" | "quick-settings" | "centre")
+    {
         command.env("CRYSTAL_OPEN_PANEL", panel);
     }
     if !options.startup_notifications.is_empty() {
@@ -349,73 +356,121 @@ enum Capture {
 }
 
 impl Scenario<'_> {
-    /// Applies `--maximize-debug-app` and friends once the debug app maps.
+    /// Applies `--maximize-debug-app`, `--open switcher`, `--open home`, and
+    /// friends once the surfaces they act on have mapped. Returns whether
+    /// inner surface state changed.
     fn apply(
         &mut self,
         inner: &InnerServer,
         surfaces: &[SurfaceSnapshot],
-    ) -> Result<(), Box<dyn std::error::Error>> {
+        shell: bool,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         if self.applied {
-            return Ok(());
+            return Ok(false);
         }
-        // Wait until the app has drawn at the size Crystal configured.
-        let configured = inner.new_window_size();
-        let Some(surface) = surfaces.iter().find(|surface| {
-            surface.kind == SurfaceKind::Application
-                && (surface.width, surface.height) == configured
-        }) else {
-            return Ok(());
-        };
-        if self.options.maximize_debug_app {
-            inner.window_action(
-                surface.client_id,
-                surface.surface_id,
-                crystal_comp::inner::WindowAction::Maximize(true),
-            );
-        }
-        if self.options.unfocus_debug_app {
-            inner.clear_window_focus();
-        }
-        if let Some(control) = self.options.decoration_hover.as_deref() {
-            let layout = crystal_renderer::DecorationLayout::for_window(
-                crystal_renderer::Rect {
-                    x: surface.x,
-                    y: surface.y,
-                    width: surface.width,
-                    height: surface.height,
-                },
-                surface.maximized && !surface.tiled,
-                surface.tiled,
-            );
-            let rect = match control {
-                "minimize" => layout.minimize,
-                "maximize" => layout.maximize,
-                _ => layout.close,
+        if self.options.debug_app.is_some() {
+            // Wait until the app has drawn at the size Crystal configured.
+            let configured = inner.new_window_size();
+            let Some(surface) = surfaces.iter().find(|surface| {
+                surface.kind == SurfaceKind::Application
+                    && (surface.width, surface.height) == configured
+            }) else {
+                return Ok(false);
             };
-            inner.forward_input(InputEvent::PointerMotion {
-                x: f64::from(rect.x + 2),
-                y: f64::from(rect.y + 2),
-            });
+            if self.options.maximize_debug_app {
+                inner.window_action(
+                    surface.client_id,
+                    surface.surface_id,
+                    crystal_comp::inner::WindowAction::Maximize(true),
+                );
+            }
+            if self.options.unfocus_debug_app {
+                inner.clear_window_focus();
+            }
+            if let Some(control) = self.options.decoration_hover.as_deref() {
+                let layout = crystal_renderer::DecorationLayout::for_window(
+                    crystal_renderer::Rect {
+                        x: surface.x,
+                        y: surface.y,
+                        width: surface.width,
+                        height: surface.height,
+                    },
+                    surface.maximized && !surface.tiled,
+                    surface.tiled,
+                );
+                let rect = match control {
+                    "minimize" => layout.minimize,
+                    "maximize" => layout.maximize,
+                    _ => layout.close,
+                };
+                inner.forward_input(InputEvent::PointerMotion {
+                    x: f64::from(rect.x + 2),
+                    y: f64::from(rect.y + 2),
+                });
+            }
+        } else {
+            let ready = !shell
+                || (inner.shell_ready()
+                    && surfaces
+                        .iter()
+                        .any(|surface| surface.kind == SurfaceKind::Wallpaper));
+            if !ready {
+                return Ok(false);
+            }
+        }
+        match self.options.open_panel.as_deref() {
+            Some("switcher") => inner.phone_open_switcher(),
+            Some("home") => inner.phone_go_home(),
+            _ => {}
         }
         self.applied = true;
-        Ok(())
+        Ok(true)
     }
 
     /// Reports whether every surface the capture waits for is mapped.
-    fn ready(&self, inner: &InnerServer, surfaces: &[SurfaceSnapshot], shell: bool) -> bool {
+    fn ready(
+        &self,
+        inner: &InnerServer,
+        surfaces: &[SurfaceSnapshot],
+        shell: bool,
+        output_height: u32,
+    ) -> bool {
         let has = |kind| surfaces.iter().any(|surface| surface.kind == kind);
+        let opens_shell_panel = matches!(
+            self.options.open_panel.as_deref(),
+            Some("start" | "quick-settings" | "centre")
+        );
+        let status_strip_ready = !inner.is_phone()
+            || surfaces
+                .iter()
+                .any(|surface| surface.kind == SurfaceKind::Panel && surface.y == 0);
+        let phone_home_dock_ready = self.options.open_panel.as_deref() != Some("home")
+            || !inner.is_phone()
+            || surfaces.iter().any(|surface| {
+                surface.kind == SurfaceKind::Panel
+                    && surface.y > 0
+                    && surface.y < output_height as i32
+            });
         let shell_ready = !shell
             || (has(SurfaceKind::Panel)
                 && inner.shell_ready()
-                && (self.options.open_panel.is_none() || has(SurfaceKind::TrayPopup))
+                && status_strip_ready
+                && phone_home_dock_ready
+                && (!opens_shell_panel || has(SurfaceKind::TrayPopup))
                 && ((!self.options.wait_for_notification
                     && self.options.startup_notifications.is_empty())
                     // The open centre lists notifications instead of a banner.
                     || self.options.open_panel.as_deref() == Some("centre")
                     || has(SurfaceKind::Notification)));
-        // `apply` runs first and marks the app as drawn at its configured size.
-        let app_ready = self.options.debug_app.is_none() || self.applied;
-        shell_ready && app_ready && self.started.elapsed() >= self.options.capture_delay
+        let switcher_ready = self.options.open_panel.as_deref() != Some("switcher")
+            || inner.switcher_scene().is_some();
+        let home_ready =
+            self.options.open_panel.as_deref() != Some("home") || !inner.home_bar_visible();
+        self.applied
+            && shell_ready
+            && switcher_ready
+            && home_ready
+            && self.started.elapsed() >= self.options.capture_delay
     }
 
     /// Time until a pending capture's delay expires.
@@ -441,6 +496,8 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
             tiled: surface.tiled,
             hovered_control: surface.decoration_hover,
             buffer_size: Some(surface.buffer_size),
+            flat: surface.flat,
+            scaled: surface.scaled,
         },
     );
     SurfaceLayer {
@@ -592,11 +649,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let capture_waiting = options.capture.is_some() && scenario.capture == Capture::Waiting;
         if inner.take_wakeup() || surfaces_changed || capture_waiting {
             surfaces_changed = false;
-            let surfaces = inner.surfaces();
-            scenario.apply(&inner, &surfaces)?;
+            let mut surfaces = inner.surfaces();
+            if scenario.apply(&inner, &surfaces, shell.enabled)? {
+                surfaces = inner.surfaces();
+            }
             if scenario.capture == Capture::Waiting
                 && options.capture.is_some()
-                && scenario.ready(&inner, &surfaces, shell.enabled)
+                && scenario.ready(&inner, &surfaces, shell.enabled, output_height)
             {
                 scenario.capture = Capture::Ready;
             }
@@ -605,6 +664,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_snap_preview(inner.snap_preview());
             desktop.set_osd_pill(inner.osd_pill());
             desktop.set_scrim(inner.scrim());
+            desktop.set_home_bar(inner.home_bar_visible());
+            desktop.set_switcher(inner.switcher_scene());
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
             desktop.set_debug_snapshot(DebugSnapshot {

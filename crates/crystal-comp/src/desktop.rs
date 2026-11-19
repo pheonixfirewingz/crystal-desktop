@@ -1,3 +1,4 @@
+use crate::phone::{self, SwitcherScene};
 use crate::wm::OsdKind;
 use crystal_renderer::{
     BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassKind,
@@ -35,6 +36,18 @@ pub struct DecorationMetadata {
     pub tiled: bool,
     pub hovered_control: Option<DecorationControl>,
     pub buffer_size: Option<(u32, u32)>,
+    /// No title bar, border, shadow, or radius (phone layout).
+    pub flat: bool,
+    /// The buffer is scaled to the layer's rectangle (the phone app
+    /// following a home bar swipe) and drawn as a rounded card.
+    pub scaled: bool,
+}
+
+impl DecorationMetadata {
+    /// Whether the server draws a title bar and frame.
+    pub const fn has_chrome(&self) -> bool {
+        !self.fullscreen && !self.flat
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +94,10 @@ pub struct DesktopState {
     osd_pill: Option<(OsdKind, String)>,
     /// Dims everything below the shell's popovers (notification centre).
     scrim: bool,
+    /// The phone home bar pill at the bottom edge.
+    home_bar: bool,
+    /// The phone app switcher, drawn over everything instead of the layers.
+    switcher: Option<SwitcherScene>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,6 +145,8 @@ impl DesktopState {
             surface_tokens: HashMap::new(),
             surface_wires: HashMap::new(),
             snap_preview: None,
+            home_bar: false,
+            switcher: None,
             osd_pill: None,
             scrim: false,
         }
@@ -239,6 +258,10 @@ impl DesktopState {
             let new = layers.get(index);
             if !matches!((old, new), (Some(old), Some(new)) if same_layer(old, new)) {
                 layers_changed = true;
+                if self.switcher.is_some() {
+                    // The switcher covers every layer; nothing shows through.
+                    continue;
+                }
                 if let Some(layer) = old {
                     self.pending_damage.push(layer_damage(layer));
                 }
@@ -250,6 +273,9 @@ impl DesktopState {
         self.layers = layers;
         if wallpaper_changed {
             self.glass_cache_dirty = true;
+            if self.switcher.is_some() {
+                self.invalidate_full();
+            }
         }
         if layers_changed || self.glass_cache_dirty {
             self.ensure_glass_cache_and_theme();
@@ -352,6 +378,31 @@ impl DesktopState {
             self.snap_preview = preview;
         }
     }
+    /// The phone home bar's 24px strip at the bottom edge.
+    fn home_bar_strip(&self) -> Rect {
+        let height = Theme::PHONE_HOME_BAR_HEIGHT;
+        Rect {
+            x: 0,
+            y: self.output_size.1.saturating_sub(height) as i32,
+            width: self.output_size.0,
+            height,
+        }
+    }
+    /// Shows or hides the phone home bar.
+    pub fn set_home_bar(&mut self, visible: bool) {
+        if self.home_bar != visible {
+            self.home_bar = visible;
+            self.pending_damage.push(self.home_bar_strip());
+        }
+    }
+    /// Shows, changes, or hides the phone app switcher. Its scene changes
+    /// only on input and while a card flies away.
+    pub fn set_switcher(&mut self, scene: Option<SwitcherScene>) {
+        if self.switcher != scene {
+            self.switcher = scene;
+            self.invalidate_full();
+        }
+    }
     /// Shows or hides the scrim drawn under shell popovers and overlays.
     pub fn set_scrim(&mut self, scrim: bool) {
         if self.scrim != scrim {
@@ -451,6 +502,7 @@ impl DesktopState {
         );
         let buffer_age = backend.buffer_age();
         let labels = self.decoration_labels();
+        let switcher_labels = self.switcher_labels();
         let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
             let pill = self.osd_pill_rect(text);
             (pill.x + 50, pill.y + 17, text.clone(), self.tokens.text)
@@ -482,6 +534,20 @@ impl DesktopState {
                 }
                 if let Some((x, y, ref text, color)) = osd_label {
                     font.draw_clipped(backend.framebuffer(), w, h, *rect, x, y, text, color, 14);
+                }
+                for (x, y, text, color, size) in &switcher_labels {
+                    let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
+                    font.draw_clipped(
+                        backend.framebuffer(),
+                        w,
+                        h,
+                        *rect,
+                        x,
+                        *y,
+                        text,
+                        *color,
+                        *size,
+                    );
                 }
             }
         }
@@ -545,7 +611,7 @@ impl DesktopState {
     /// layer lies underneath), because live ¼-scale blur reads neighboring
     /// framebuffer pixels and must recompose whole when touched by damage.
     fn collect_live_blur_regions(&self) -> Vec<Rect> {
-        if !self.blur_enabled || self.blur_radius == 0 {
+        if !self.blur_enabled || self.blur_radius == 0 || self.switcher.is_some() {
             return Vec::new();
         }
         let cache_valid = self.glass_cache.is_valid();
@@ -553,8 +619,11 @@ impl DesktopState {
         for (idx, layer) in self.layers.iter().enumerate() {
             let bounds = layer_rect(layer);
             if layer.kind == LayerKind::Application {
-                let fullscreen = layer.decoration.as_ref().is_some_and(|d| d.fullscreen);
-                if !fullscreen {
+                let chrome = layer
+                    .decoration
+                    .as_ref()
+                    .is_none_or(DecorationMetadata::has_chrome);
+                if chrome {
                     let maximized = layer.decoration.as_ref().is_some_and(|d| d.maximized);
                     let tiled = layer.decoration.as_ref().is_some_and(|d| d.tiled);
                     let titlebar = DecorationLayout::for_window(bounds, maximized, tiled).titlebar;
@@ -594,13 +663,50 @@ impl DesktopState {
         regions
     }
 
+    /// Card names and the hint line: `(x, y, text, color, size)`, where `x`
+    /// is `None` for horizontally centred text.
+    fn switcher_labels(&self) -> Vec<(Option<i32>, i32, String, u32, u16)> {
+        let Some(scene) = self.switcher.as_ref() else {
+            return Vec::new();
+        };
+        let mut labels: Vec<_> = scene
+            .cards
+            .iter()
+            .map(|card| {
+                (
+                    Some(card.rect.x + 4 + 16 + 8),
+                    card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT,
+                    card.name.clone(),
+                    self.tokens.text,
+                    13,
+                )
+            })
+            .collect();
+        let (text, size) = if scene.empty {
+            (phone::EMPTY, 15)
+        } else {
+            (phone::HINT, 12)
+        };
+        labels.push((
+            None,
+            scene.text_y,
+            text.to_owned(),
+            self.tokens.text_2,
+            size,
+        ));
+        labels
+    }
+
     fn decoration_labels(&self) -> Vec<(i32, i32, String, u32)> {
+        if self.switcher.is_some() {
+            return Vec::new();
+        }
         self.layers
             .iter()
             .filter(|layer| layer.kind == LayerKind::Application)
             .filter_map(|layer| {
                 let metadata = layer.decoration.as_ref()?;
-                if metadata.fullscreen {
+                if !metadata.has_chrome() {
                     return None;
                 }
                 let decoration = DecorationLayout::for_window(
@@ -645,9 +751,22 @@ impl DesktopState {
         );
         let clip = canvas.clip();
         let blur = self.blur_enabled && self.blur_radius > 0;
+        if self.switcher.is_some() {
+            self.compose_switcher(canvas, blur);
+            icon::cursor(canvas, self.pointer_x as i32, self.pointer_y as i32, 1.0);
+            return;
+        }
         // The scrim goes under the first popover, notification, or overlay.
+        // The phone home bar sits above panels/apps, under the scrim and overlays.
+        let mut home_bar_pending = self.home_bar;
         let mut scrim_pending = self.scrim;
         for (idx, layer) in self.layers.iter().enumerate() {
+            if home_bar_pending
+                && matches!(layer.kind, LayerKind::Overlay | LayerKind::Notification)
+            {
+                self.draw_home_bar(canvas, tokens);
+                home_bar_pending = false;
+            }
             if scrim_pending && matches!(layer.kind, LayerKind::Overlay | LayerKind::Notification) {
                 canvas.blend(clip, tokens.scrim);
                 scrim_pending = false;
@@ -661,7 +780,9 @@ impl DesktopState {
                 let metadata = layer.decoration.as_ref().unwrap_or(&fallback);
                 let decoration =
                     DecorationLayout::for_window(rect, metadata.maximized, metadata.tiled);
-                let radius = if metadata.maximized || metadata.fullscreen {
+                let radius = if metadata.scaled {
+                    Theme::PHONE_CARD_RADIUS
+                } else if metadata.maximized || !metadata.has_chrome() {
                     0
                 } else {
                     Theme::WINDOW_RADIUS
@@ -670,7 +791,7 @@ impl DesktopState {
                     .glass_regions
                     .iter()
                     .any(|r| r.kind == GlassKind::Onyx);
-                if !metadata.fullscreen {
+                if metadata.has_chrome() {
                     let titlebar_under =
                         has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
                     draw_window_chrome(
@@ -686,7 +807,7 @@ impl DesktopState {
                         has_onyx_glass,
                     );
                 }
-                if blur {
+                if blur && !metadata.scaled {
                     for region in layer.glass_regions.iter() {
                         let global = Rect {
                             x: layer.x + region.rect.x,
@@ -744,6 +865,30 @@ impl DesktopState {
                     }
                 }
                 let (bw, bh) = metadata.buffer_size.unwrap_or((layer.width, layer.height));
+                if metadata.scaled {
+                    if blur && !layer.glass_regions.is_empty() && self.glass_cache.is_valid() {
+                        canvas.glass_backdrop_from_cache(
+                            rect,
+                            GlassMask::Corners(CornerRadii::uniform(radius as f32)),
+                            &mut self.glass_cache,
+                        );
+                    }
+                    canvas.shadow(rect, radius, 40, (0, 18), tokens.shadow);
+                    canvas.blit_scaled_rounded(
+                        layer.x,
+                        layer.y,
+                        layer.width,
+                        layer.height,
+                        bw,
+                        bh,
+                        &layer.pixels,
+                        layer.argb,
+                        radius,
+                        (!blur).then_some(tokens.window),
+                    );
+                    canvas.rounded_border(rect, radius, 1, tokens.edge);
+                    continue;
+                }
                 canvas.blit_window_buffer(
                     layer.x,
                     layer.y,
@@ -756,7 +901,7 @@ impl DesktopState {
                     radius,
                     tokens.window,
                 );
-                if !metadata.maximized && !metadata.fullscreen {
+                if !metadata.maximized && metadata.has_chrome() {
                     if metadata.focused && metadata.tiled {
                         canvas.rounded_border_corners(
                             decoration.frame,
@@ -820,6 +965,9 @@ impl DesktopState {
             } else {
                 canvas.blit_xrgb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
             }
+        }
+        if home_bar_pending {
+            self.draw_home_bar(canvas, tokens);
         }
         if scrim_pending {
             canvas.blend(clip, tokens.scrim);
@@ -887,6 +1035,90 @@ impl DesktopState {
                 clip,
                 crystal_renderer::rgba(tokens.accent & 0xff_ffff, 0x24),
             );
+        }
+    }
+}
+
+impl DesktopState {
+    fn draw_home_bar(&self, canvas: &mut Canvas<'_>, tokens: Tokens) {
+        let strip = self.home_bar_strip();
+        let (width, height) = Theme::PHONE_HOME_BAR_PILL;
+        let pill = Rect {
+            x: strip.x + (strip.width as i32 - width as i32) / 2,
+            y: strip.y + (strip.height as i32 - height as i32) / 2,
+            width,
+            height,
+        };
+        // `text` at 70%.
+        let alpha = (tokens.text >> 24) * 70 / 100;
+        canvas.rounded_fill(
+            pill,
+            3,
+            crystal_renderer::rgba(tokens.text & 0xff_ffff, alpha),
+        );
+    }
+
+    /// The app switcher: a blurred backdrop, then one card per app with its
+    /// glyph above it (names and the hint are text, drawn in `render`).
+    fn compose_switcher(&mut self, canvas: &mut Canvas<'_>, blur: bool) {
+        let Some(scene) = self.switcher.as_ref() else {
+            return;
+        };
+        let tokens = self.tokens;
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: self.output_size.0,
+            height: self.output_size.1,
+        };
+        let square = CornerRadii::uniform(0.0);
+        if blur && self.glass_cache.is_valid() {
+            canvas.glass_backdrop_from_cache(
+                screen,
+                GlassMask::Corners(square),
+                &mut self.glass_cache,
+            );
+            canvas.glass_tint(screen, square, tokens.glass_colors(false));
+        } else {
+            canvas.glass_tint(screen, square, tokens.glass_strong_colors(false));
+        }
+        let clip = canvas.clip();
+        for card in &scene.cards {
+            let label_y = card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT;
+            let bounds = Rect {
+                x: card.rect.x - 40,
+                y: label_y,
+                width: card.rect.width + 80,
+                height: card.rect.height + (card.rect.y - label_y) as u32 + 56,
+            };
+            if bounds.intersect(clip).is_none() {
+                continue;
+            }
+            let radius = Theme::PHONE_CARD_RADIUS;
+            canvas.shadow(card.rect, radius, 40, (0, 18), tokens.shadow);
+            canvas.blit_scaled_rounded(
+                card.rect.x,
+                card.rect.y,
+                card.rect.width,
+                card.rect.height,
+                card.size.0,
+                card.size.1,
+                &card.pixels,
+                true,
+                radius,
+                Some(tokens.window),
+            );
+            canvas.rounded_border(card.rect, radius, 1, tokens.edge);
+            if card.ring {
+                let ring = Rect {
+                    x: card.rect.x - 3,
+                    y: card.rect.y - 3,
+                    width: card.rect.width + 6,
+                    height: card.rect.height + 6,
+                };
+                canvas.rounded_border(ring, radius + 3, 2, tokens.accent);
+            }
+            icon::app_glyph(canvas, card.rect.x + 4, label_y, 16, &card.app_id, &tokens);
         }
     }
 }
@@ -1103,6 +1335,21 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
 /// (1px border, title bar) and the soft shadow around it.
 fn layer_damage(layer: &SurfaceLayer) -> Rect {
     if layer.kind == LayerKind::Application {
+        if let Some(decoration) = &layer.decoration {
+            if decoration.scaled {
+                const BLUR: u32 = 40;
+                const OFFSET_Y: i32 = 18;
+                return Rect {
+                    x: layer.x - BLUR as i32,
+                    y: layer.y - (BLUR as i32 - OFFSET_Y),
+                    width: layer.width.saturating_add(BLUR * 2),
+                    height: layer.height.saturating_add(BLUR * 2),
+                };
+            }
+            if !decoration.has_chrome() {
+                return layer_rect(layer);
+            }
+        }
         const SIDE: u32 = 1 + SHADOW_BLUR + 1;
         const TOP: u32 = Theme::TITLEBAR_HEIGHT + SIDE;
         const BOTTOM: u32 = SIDE + SHADOW_OFFSET as u32;
@@ -1795,5 +2042,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn switcher_does_not_redraw_live_and_frees_snapshots_on_close() {
+        let mut desktop = DesktopState::new(390, 844);
+        let wp = solid_wallpaper(390, 844, 0xff22_3344);
+        let app_pixels: Arc<[u32]> = vec![0xffaa_2222; 390 * 784].into();
+        let make_app = |pixels: Arc<[u32]>| SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 0,
+            y: 36,
+            width: 390,
+            height: 784,
+            pixels,
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: Some(DecorationMetadata {
+                focused: true,
+                title: "Onyx".into(),
+                app_id: "crystal.onyx".into(),
+                flat: true,
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: Arc::from([]),
+        };
+        desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
+        let mut backend = HeadlessBackend::new(390, 844).unwrap();
+        assert!(desktop.render(&mut backend).unwrap());
+
+        let snapshot_pixels: Arc<[u32]> = vec![0xff33_6699; 257 * 516].into();
+        let scene = SwitcherScene {
+            cards: vec![phone::SceneCard {
+                rect: Rect {
+                    x: 66,
+                    y: 164,
+                    width: 257,
+                    height: 516,
+                },
+                size: (257, 516),
+                pixels: Arc::clone(&snapshot_pixels),
+                app_id: "crystal.onyx".into(),
+                name: "Onyx".into(),
+                ring: false,
+            }],
+            text_y: 698,
+            empty: false,
+        };
+        desktop.set_switcher(Some(scene));
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(Arc::strong_count(&snapshot_pixels), 2);
+
+        // Updating the app's buffer behind the switcher produces zero damage.
+        let updated: Arc<[u32]> = vec![0xff11_8844; 390 * 784].into();
+        desktop.set_layers(vec![wp, make_app(updated)]);
+        assert!(!desktop.has_pending_damage());
+        assert!(!desktop.render(&mut backend).unwrap());
+
+        // Closing the switcher drops the snapshot reference and invalidates full.
+        desktop.set_switcher(None);
+        assert_eq!(Arc::strong_count(&snapshot_pixels), 1);
+        assert!(desktop.has_pending_damage());
+    }
+
+    #[test]
+    fn phone_home_bar_and_flat_app_draw_without_chrome() {
+        let mut desktop = DesktopState::new(390, 844);
+        let wp = solid_wallpaper(390, 844, 0xff22_3344);
+        let app = SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 0,
+            y: 36,
+            width: 390,
+            height: 784,
+            pixels: vec![0xff10_2030; 390 * 784].into(),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: Some(DecorationMetadata {
+                focused: true,
+                title: "Onyx".into(),
+                app_id: "crystal.onyx".into(),
+                flat: true,
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: Arc::from([]),
+        };
+        desktop.set_layers(vec![wp, app]);
+        let mut backend = HeadlessBackend::new(390, 844).unwrap();
+        assert!(desktop.render(&mut backend).unwrap());
+
+        // Flat app has no titlebar or edge border: top pixel is exact client colour.
+        let fb = backend.framebuffer();
+        assert_eq!(fb[36 * 390], 0xff10_2030);
+        assert_eq!(fb[36 * 390 + 195], 0xff10_2030);
+
+        // Enabling home bar damages only the 24px bottom strip and draws the 134×5 pill.
+        desktop.set_home_bar(true);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(
+            backend.last_damage(),
+            &[Rect {
+                x: 0,
+                y: 820,
+                width: 390,
+                height: 24,
+            }]
+        );
+        let fb = backend.framebuffer();
+        let pill_center = fb[(820 + 12) * 390 + 195];
+        assert_ne!(pill_center, 0xff22_3344);
+        // Outside the 134px pill stays untouched wallpaper.
+        assert_eq!(fb[(820 + 12) * 390 + 10], 0xff22_3344);
     }
 }
