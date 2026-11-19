@@ -1,0 +1,200 @@
+- generic [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]:
+      - text: Crystal
+      - generic [ref=e11]: design demo
+    - generic [ref=e12]:
+      - generic [ref=e13]:
+        - text: Screen
+        - combobox "Screen" [ref=e14]:
+          - option "Phone · 390×844 @3x"
+          - option "720p · 1280×720"
+          - option "1080p · 1920×1080" [selected]
+          - option "1440p · 2560×1440 @1.25x"
+          - option "4K · 3840×2160 @2x"
+      - generic [ref=e15]:
+        - text: ×
+        - combobox "Number of screens (memory numbers only)" [ref=e16]:
+          - option "1 screen" [selected]
+          - option "2 screens (v3)"
+          - option "3 screens (v3)"
+      - radiogroup "Window layout" [ref=e17]:
+        - generic [ref=e18]:
+          - radio "Tiling" [checked] [ref=e19] [cursor=pointer]
+          - generic [ref=e20]: Tiling
+        - generic [ref=e21]:
+          - radio "Floating" [ref=e22] [cursor=pointer]
+          - generic [ref=e23]: Floating
+      - generic [ref=e24] [cursor=pointer]:
+        - checkbox "Glass" [checked] [ref=e25]
+        - text: Glass
+      - generic [ref=e26] [cursor=pointer]:
+        - checkbox "Motion" [checked] [ref=e27]
+        - text: Motion
+      - generic [ref=e28] [cursor=pointer]:
+        - checkbox "Show repaints" [ref=e29]
+        - text: Show repaints
+      - 'generic "Test: darken or brighten the wallpaper to see text and cards adapt" [ref=e30]':
+        - text: Wallpaper brightness
+        - slider "Wallpaper brightness" [ref=e31]: "0"
+      - button "Send notification" [ref=e32] [cursor=pointer]
+      - button "Shortcuts" [ref=e33] [cursor=pointer]
+    - generic [ref=e34]:
+      - generic "Estimated Crystal memory / ceiling for these screens" [ref=e35]: Memory 53 / 128 MB
+      - generic [ref=e36]: Repaints 28 · last 21:44:57
+  - main [ref=e37]:
+    - application "Crystal desktop" [ref=e39]:
+      - generic [ref=e41]:
+        - button "Home" [ref=e42] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e44]: 
+        - button "Projects" [ref=e46] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e48]: 
+        - button "Trash" [ref=e50] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e52]: 
+        - button "Screenshots" [ref=e54] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e56]: 
+        - button "todo.txt" [ref=e58] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e60]: 
+      - generic [ref=e62]:
+        - generic [ref=e63]:
+          - generic [ref=e64]:
+            - generic [ref=e65]:
+              - generic [aria-hidden] [ref=e67]: 
+              - generic [ref=e68]: Lattice — Home
+              - button "Close" [ref=e70] [cursor=pointer]
+            - generic [ref=e74]:
+              - navigation "Places" [ref=e75]:
+                - button "Home" [ref=e77] [cursor=pointer]:
+                  - generic [aria-hidden] [ref=e78]: 
+                  - text: Home
+                - button "Desktop" [ref=e79] [cursor=pointer]:
+                  - generic [aria-hidden] [ref=e80]: 
+                  - text: Desktop
+                - button "Documents" [ref=e81] [cursor=pointer]:
+                  - generic [aria-hidden] [ref=e82]: 
+                  - text: Documents
+                - button "Downloads" [ref=e83] [cursor=pointer]:
+                  - generic [aria-hidden] [ref=e84]: 
+                  - text: Downloads
+                - button "Pictures" [ref=e85] [cursor=pointer]:
+                  - generic [aria-hidden] [ref=e86]: 
+                  - text: Pictures
+                - button "Trash" [ref=e87] [cursor=pointer]:
+                  - generic [aria-hidden] [ref=e88]: 
+                  - text: Trash
+              - generic [ref=e89]:
+                - generic [ref=e90]:
+                  - text: 
+                  - button "Home" [ref=e92] [cursor=pointer]
+                  - button "New folder" [ref=e93] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e94]: +
+                - listbox "Home" [ref=e95]:
+                  - generic [ref=e96]:
+                    - generic [ref=e97]:
+                      - button "Folders (4)" [expanded] [ref=e98] [cursor=pointer]:
+                        - generic [aria-hidden] [ref=e99]: 
+                        - generic [ref=e100]: Folders
+                        - generic [ref=e101]: (4)
+                        - emphasis [ref=e102]
+                      - generic [ref=e103]:
+                        - button "Documents" [ref=e104] [cursor=pointer]:
+                          - generic [aria-hidden] [ref=e106]: 
+                        - button "Downloads" [ref=e108] [cursor=pointer]:
+                          - generic [aria-hidden] [ref=e110]: 
+                        - button "Pictures" [ref=e112] [cursor=pointer]:
+                          - generic [aria-hidden] [ref=e114]: 
+                        - button "Projects" [ref=e116] [cursor=pointer]:
+                          - generic [aria-hidden] [ref=e118]: 
+                    - generic [ref=e120]:
+                      - button "Files (2)" [expanded] [ref=e121] [cursor=pointer]:
+                        - generic [aria-hidden] [ref=e122]: 
+                        - generic [ref=e123]: Files
+                        - generic [ref=e124]: (2)
+                        - emphasis [ref=e125]
+                      - generic [ref=e126]:
+                        - button "notes.txt" [active] [ref=e127] [cursor=pointer]:
+                          - generic [aria-hidden] [ref=e129]: 
+                        - button "plan.md" [ref=e131] [cursor=pointer]:
+                          - generic [aria-hidden] [ref=e133]: 
+          - generic [ref=e135]:
+            - generic [ref=e136]:
+              - generic [aria-hidden] [ref=e138]: 
+              - generic [ref=e139]: Onyx — ~
+              - button "Close" [ref=e141] [cursor=pointer]
+            - generic [ref=e145]:
+              - generic [ref=e146]:
+                - generic [ref=e147]: Onyx 0.1. Type help for commands.
+                - generic [ref=e148]: ~ ❯ crystal-info
+                - generic [ref=e149]: ▄ os LunaOS
+                - generic [ref=e150]: ███ desktop Crystal 0.1 (design build)
+                - generic [ref=e151]: █████ look adaptive · Aurora
+                - generic [ref=e152]: █████ screen 1920×1080 @1x
+                - generic [ref=e153]: ███ memory 53 of 128 MB
+                - generic [ref=e154]: ▀ idle 0 wakeups/s
+              - generic [ref=e155]:
+                - generic [ref=e156]: ~ ❯
+                - textbox "Terminal input" [ref=e157]
+        - text:                         
+      - text:  
+      - navigation "Taskbar" [ref=e158]:
+        - generic [ref=e159]:
+          - tablist "Workspaces" [ref=e160]:
+            - tab "1" [selected] [ref=e161] [cursor=pointer]
+            - tab "2" [ref=e162] [cursor=pointer]
+            - tab "3" [ref=e163] [cursor=pointer]
+            - tab "4" [ref=e164] [cursor=pointer]
+            - tab "5" [ref=e165] [cursor=pointer]
+          - button "Toggle tiling and floating" [ref=e167] [cursor=pointer]
+        - generic [ref=e172]:
+          - button "Start" [ref=e173] [cursor=pointer]
+          - generic [ref=e181]:
+            - button "Onyx" [ref=e182] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e184]: 
+            - button "Lattice" [ref=e185] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e187]: 
+            - button "Refract" [ref=e188] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e190]: 
+            - button "Beryl" [ref=e191] [cursor=pointer]:
+              - generic [aria-hidden] [ref=e193]: 
+        - generic [ref=e194]:
+          - button "Quick settings" [ref=e195] [cursor=pointer]:
+            - generic [aria-hidden] [ref=e209]: 
+            - generic [aria-hidden] [ref=e210]: 
+            - generic [aria-hidden] [ref=e211]: 
+            - generic [ref=e212]: 84%
+          - button "Notification centre" [ref=e200] [cursor=pointer]:
+            - generic [ref=e201]: "1"
+            - generic [ref=e202]:
+              - generic [ref=e203]: 21:44
+              - generic [ref=e204]: Thu 19 Nov
+      - menu [ref=e213]:
+        - generic [ref=e214]:
+          - button "Cut" [ref=e215] [cursor=pointer]:
+            - generic [aria-hidden] [ref=e216]: 
+          - button "Copy" [ref=e217] [cursor=pointer]:
+            - generic [aria-hidden] [ref=e218]: 
+          - button "Rename" [ref=e219] [cursor=pointer]:
+            - generic [aria-hidden] [ref=e220]: 
+          - button "Delete" [ref=e221] [cursor=pointer]:
+            - generic [aria-hidden] [ref=e222]: 
+        - separator [ref=e223]
+        - menuitem "Open Enter" [ref=e224] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e225]: 
+          - generic [ref=e226]: Open
+          - generic [ref=e227]: Enter
+        - menuitem "Open with" [ref=e228] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e229]: 
+          - generic [aria-hidden] [ref=e231]: 
+        - separator [ref=e232]
+        - menuitem "Compress to ZIP" [ref=e233] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e234]: 
+        - menuitem "Copy path Ctrl+⇧+C" [ref=e236] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e237]: 
+          - generic [ref=e238]: Copy path
+          - generic [ref=e239]: Ctrl+⇧+C
+        - separator [ref=e240]
+        - menuitem "Properties Alt+Enter" [ref=e241] [cursor=pointer]:
+          - generic [aria-hidden] [ref=e242]: 
+          - generic [ref=e243]: Properties
+          - generic [ref=e244]: Alt+Enter
+      - dialog

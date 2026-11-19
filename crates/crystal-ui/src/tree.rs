@@ -342,6 +342,12 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// Positions a child relative to its parent stack's content origin.
+    pub fn stack_position(mut self, point: Point) -> Self {
+        self.layout.stack_position = Some(point);
+        self
+    }
+
     pub fn layout(mut self, style: LayoutStyle) -> Self {
         self.layout = style;
         self
@@ -474,6 +480,7 @@ pub struct WidgetState {
     pub focused: bool,
     pub focus_visible: bool,
     pub scroll_offset: f32,
+    pub(crate) scroll_reveal: Option<(f32, f32)>,
     pub scroll_content_extent: f32,
     pub scroll_viewport_extent: f32,
     pub scrollbar_opacity: Tween,
@@ -489,6 +496,7 @@ impl Default for WidgetState {
             focused: false,
             focus_visible: false,
             scroll_offset: 0.0,
+            scroll_reveal: None,
             scroll_content_extent: 0.0,
             scroll_viewport_extent: 0.0,
             scrollbar_opacity: Tween::settled(0.0),

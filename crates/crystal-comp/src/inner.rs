@@ -1039,7 +1039,11 @@ impl InnerServer {
                 }
                 if hub.active_panel.is_some() {
                     // Modal shell panel: only shell popovers see the pointer.
-                    let hit = hit_surface(&surfaces, &hub.wm, hub.active_workspace, x, y, true);
+                    let hit = if hub.active_panel == Some(protocol::PANEL_MENU) {
+                        hit_menu(&surfaces, &hub)
+                    } else {
+                        hit_surface(&surfaces, &hub.wm, hub.active_workspace, x, y, true)
+                    };
                     update_pointer_focus(&mut hub, hit);
                     if let Some((client, _, local_x, local_y)) = hit {
                         queue_input(
@@ -1258,6 +1262,13 @@ impl InnerServer {
                     return;
                 }
                 if hub.active_panel.is_some() {
+                    if hub.active_panel == Some(protocol::PANEL_MENU) {
+                        // The menu owns its transparent dismiss area, too.
+                        // Refresh the hit even if the pointer has not moved
+                        // since the menu was mapped.
+                        let hit = hit_menu(&surfaces, &hub);
+                        update_pointer_focus(&mut hub, hit);
+                    }
                     match hub.pointer_focus {
                         Some((client, _)) => queue_input(
                             &mut hub,
@@ -2017,6 +2028,18 @@ fn hit_window(
     y: f64,
 ) -> Option<(u64, u32, f64, f64)> {
     hit_surface(surfaces, wm, workspace, x, y, false)
+}
+
+fn hit_menu(surfaces: &[SurfaceSnapshot], hub: &InputHub) -> Option<(u64, u32, f64, f64)> {
+    let (client, id) = hub.keyboard_grab?;
+    let menu = surfaces.iter().find(|surface| {
+        (surface.client_id, surface.surface_id) == (client, id)
+            && surface.kind == SurfaceKind::Overlay
+    })?;
+    let x = hub.pointer_x - f64::from(menu.x);
+    let y = hub.pointer_y - f64::from(menu.y);
+    (x >= 0.0 && x < f64::from(menu.width) && y >= 0.0 && y < f64::from(menu.height))
+        .then_some((client, id, x, y))
 }
 
 fn hit_surface(

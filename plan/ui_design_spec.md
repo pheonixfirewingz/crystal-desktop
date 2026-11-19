@@ -698,6 +698,10 @@ the same model in two ways.
   top named after the parent.
 - Tapping the scrim or Cancel closes the sheet.
 
+Both forms use Up/Down or Tab/Shift+Tab to move through enabled controls.
+Home and End select the first and last control. Enter or Space activates it.
+Right opens a submenu, Left or Backspace returns, and Escape dismisses.
+
 ### Menus
 
 | Where | Items |
@@ -710,6 +714,12 @@ the same model in two ways.
 | Desktop shortcut (Home, Projects, Trash) | Open · Open in new window · Empty Trash (Trash) · Properties |
 | Window title bar | Float/Tile · Maximize · Fullscreen · Move to workspace N · Close |
 | Taskbar app | New window · Close window(s) |
+
+Until Lattice supplies the native desktop layer, the shell shows View,
+Sort by, and New with disabled choices. Paste stays disabled. The web
+demo has a simulated desktop filesystem and can exercise these actions.
+Change wallpaper and Personalize share Refract's Personalization page
+until Refract gets its separate Wallpaper and Appearance pages.
 
 Paste shows the clipboard item's name ("Paste “notes.txt”") and is
 disabled when the clipboard is empty. A cut item is drawn at 50% opacity
@@ -753,6 +763,9 @@ The wallpaper sets the whole look, so the set covers both sides.
 | Tiling relayout | rectangles glide to their new place | 200ms |
 | Workspace switch | horizontal slide | 240ms |
 | Phone dock hide / show | slide | 220ms |
+| Action sheet | rise and fade in the scrim | 260ms (scrim 220ms) |
+| Action sheet subpage and PushStack | horizontal slide | 220ms |
+| Drawer | slide from left and fade in the scrim | 220ms |
 | Switcher card close | fly up | 200ms |
 | Hover | instant | — |
 

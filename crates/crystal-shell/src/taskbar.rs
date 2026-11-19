@@ -4,11 +4,10 @@
 //! workspaces and the layout button; Start and the apps; status and clock.
 
 use crate::{
-    LAYOUT_TILING, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, SHADOW_BOTTOM, SHADOW_SIDE, Shell,
-    TASKBAR_SURFACE_HEIGHT,
+    LAYOUT_TILING, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, Shell, TASKBAR_SURFACE_HEIGHT,
 };
 use crystal_renderer::Theme;
-use crystal_ui::geom::{Insets, Radii};
+use crystal_ui::geom::{Insets, Point, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
 use crystal_ui::text::{FontWeight, TextStyle};
@@ -204,12 +203,14 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     for item in &items {
         let running = !shell.taskbar_windows(&item.key).is_empty();
         let focused = focused_key.as_deref() == Some(item.key.as_str());
-        centre.push(
-            taskbar_app(item.glyph, item.color, running, focused)
-                .on_click(Msg::TaskbarApp(item.key.clone()))
-                .on_middle(Msg::TaskbarNew(item.key.clone()))
-                .on_secondary(Msg::TaskbarMenu(item.key.clone())),
-        );
+        let mut button = taskbar_app(item.glyph, item.color, running, focused)
+            .on_click(Msg::TaskbarApp(item.key.clone()))
+            .on_middle(Msg::TaskbarNew(item.key.clone()))
+            .on_secondary(Msg::TaskbarMenu(item.key.clone()));
+        if compact {
+            button = button.on_long_press(Msg::TaskbarMenu(item.key.clone()));
+        }
+        centre.push(button);
     }
 
     if compact {
@@ -362,7 +363,7 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
 
 /// Where an app's right-click menu goes: centred over its cell, 8px above
 /// the taskbar or phone dock.
-pub fn app_menu_fit(shell: &Shell, key: &str) -> crystal_ui::Fit {
+pub fn app_menu_anchor(shell: &Shell, key: &str) -> Point {
     let items = items(shell);
     let index = items.iter().position(|item| item.key == key).unwrap_or(0);
     let cell_x = if shell.compact() {
@@ -373,16 +374,8 @@ pub fn app_menu_fit(shell: &Shell, key: &str) -> crystal_ui::Fit {
         Theme::TASKBAR_MARGIN as f32 + PADDING + side + BUTTON + GAP + index as f32 * (CELL + GAP)
     };
     let centre = cell_x + CELL * 0.5;
-    let x = (centre - crate::menu::WIDTH * 0.5).round() as i32 - SHADOW_SIDE;
-    let max_x = shell.output.0 as i32 - crate::menu::WIDTH as i32 - 8 - SHADOW_SIDE;
-    let reserve = if shell.compact() {
-        Theme::PHONE_TASKBAR_RESERVE
-    } else {
-        Theme::TASKBAR_RESERVE
-    };
-    crystal_ui::Fit {
-        x: x.clamp(8 - SHADOW_SIDE, max_x.max(8 - SHADOW_SIDE)),
-        y: shell.output.1 as i32 - reserve as i32 + SHADOW_BOTTOM,
-        from_bottom: true,
-    }
+    Point::new(
+        centre,
+        shell.output.1.saturating_sub(Theme::TASKBAR_RESERVE) as f32,
+    )
 }

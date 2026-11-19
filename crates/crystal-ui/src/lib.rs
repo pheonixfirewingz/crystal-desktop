@@ -31,7 +31,7 @@ pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use crystal_renderer::{Canvas, GlassRegion, Tokens};
 use crystal_sys::fd::BorrowedFd;
 pub use event::Breakpoint;
-use event::{InputState, Key, KeyEvent, Modifiers, PointerButton};
+use event::{InputState, Key, KeyEvent, LongPress, Modifiers, PointerButton};
 use geom::{DamageList, Point, Scale, Size};
 use icon::IconCache;
 use layout::{Axis, layout_tree, natural_size, paint_tree};
@@ -443,6 +443,20 @@ pub trait App {
         _button: PointerButton,
         _x: f32,
         _y: f32,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        Redraw::None
+    }
+
+    /// Opts a raw buffer surface into the framework's long-press gesture.
+    fn buffer_has_long_press(&self, _surface: SurfaceId) -> bool {
+        false
+    }
+
+    fn on_buffer_long_press(
+        &mut self,
+        _surface: SurfaceId,
+        _point: Point,
         _cx: &mut UpdateCx,
     ) -> Redraw {
         Redraw::None
@@ -948,7 +962,8 @@ pub fn run_with_options<A: App>(
     let mut last_wait = client::WaitResult::default();
     let mut extra_source_ids: Vec<u32> = Vec::new();
     let mut buffer_surfaces: BTreeSet<SurfaceId> = BTreeSet::new();
-    let mut buffer_pointer = (0.0f32, 0.0f32);
+    let mut buffer_pointer = Point::ZERO;
+    let mut buffer_long_press: Option<(SurfaceId, LongPress)> = None;
     let mut modifiers = Modifiers::default();
     {
         let mut pending_actions = Vec::new();
@@ -1039,29 +1054,34 @@ pub fn run_with_options<A: App>(
                     }
                 }
                 RuntimeEvent::PointerEnter { surface, x, y }
+                | RuntimeEvent::PointerMotion { surface, x, y }
                     if buffer_surfaces.contains(&surface) =>
                 {
-                    let p = options.scale.to_logical_point(x as f32, y as f32);
-                    buffer_pointer = (p.x, p.y);
+                    buffer_pointer = options.scale.to_logical_point(x as f32, y as f32);
+                    if buffer_long_press.is_some_and(|(_, press)| press.moved(buffer_pointer)) {
+                        buffer_long_press = None;
+                    }
                 }
-                RuntimeEvent::PointerMotion { surface, x, y }
-                    if buffer_surfaces.contains(&surface) =>
-                {
-                    let p = options.scale.to_logical_point(x as f32, y as f32);
-                    buffer_pointer = (p.x, p.y);
+                RuntimeEvent::PointerLeave { surface } if buffer_surfaces.contains(&surface) => {
+                    buffer_long_press = None;
                 }
                 RuntimeEvent::PointerButton {
                     surface,
                     button,
                     pressed,
                 } if buffer_surfaces.contains(&surface) => {
+                    let button = PointerButton::from_raw(button);
+                    if button == PointerButton::Left {
+                        buffer_long_press = (pressed && app.buffer_has_long_press(surface))
+                            .then(|| (surface, LongPress::new(buffer_pointer, Instant::now())));
+                    }
                     if pressed {
                         let mut cx = UpdateCx::new(surface);
                         let redraw = app.on_buffer_press(
                             surface,
-                            PointerButton::from_raw(button),
-                            buffer_pointer.0,
-                            buffer_pointer.1,
+                            button,
+                            buffer_pointer.x,
+                            buffer_pointer.y,
                             &mut cx,
                         );
                         app_redraw = app_redraw.max(redraw);
@@ -1252,6 +1272,18 @@ pub fn run_with_options<A: App>(
             apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
         }
 
+        if let Some((surface, press)) = buffer_long_press
+            && now >= press.deadline
+        {
+            buffer_long_press = None;
+            if buffer_surfaces.contains(&surface) {
+                let mut cx = UpdateCx::new(surface);
+                app_redraw =
+                    app_redraw.max(app.on_buffer_long_press(surface, press.origin, &mut cx));
+                apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+            }
+        }
+
         let surface_ids: Vec<SurfaceId> = surfaces.keys().copied().collect();
         for sid in surface_ids {
             let lp_msgs = if let Some(st) = surfaces.get_mut(&sid) {
@@ -1372,6 +1404,9 @@ pub fn run_with_options<A: App>(
         // 6. Compute earliest deadline (None when completely idle).
         let now = Instant::now();
         let mut deadline = app.next_deadline();
+        if let Some((_, press)) = buffer_long_press {
+            deadline = Some(deadline.map_or(press.deadline, |d| d.min(press.deadline)));
+        }
         for st in surfaces.values() {
             if let Some(lp) = st.input.next_deadline() {
                 deadline = Some(deadline.map_or(lp, |d| d.min(lp)));

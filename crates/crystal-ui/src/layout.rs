@@ -2,7 +2,7 @@
 //! damage painting for `Row`, `Column`, `Grid`, `Stack`, `Scroll`, and `PanelBox`.
 
 use crate::event::Breakpoint;
-use crate::geom::{Constraints, Insets, Radii, Rect, Scale, Size};
+use crate::geom::{Constraints, Insets, Point, Radii, Rect, Scale, Size};
 use crate::icon::IconCache;
 use crate::text::TextEngine;
 use crate::theme::{ColorToken, Theme, WidgetGlass, with_alpha_factor};
@@ -70,6 +70,7 @@ pub struct LayoutStyle {
     pub padding: Insets,
     pub grow: f32,
     pub align_self: Option<Align>,
+    pub stack_position: Option<Point>,
 }
 
 impl LayoutStyle {
@@ -314,6 +315,7 @@ impl<Msg> Stack<Msg> {
 pub struct ScrollProps {
     pub axis: Axis,
     pub padding: Insets,
+    pub reveal: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -328,6 +330,7 @@ impl<Msg> Scroll<Msg> {
             props: ScrollProps {
                 axis: Axis::Vertical,
                 padding: Insets::ZERO,
+                reveal: None,
             },
             child,
         }
@@ -338,6 +341,7 @@ impl<Msg> Scroll<Msg> {
             props: ScrollProps {
                 axis: Axis::Horizontal,
                 padding: Insets::ZERO,
+                reveal: None,
             },
             child,
         }
@@ -345,6 +349,13 @@ impl<Msg> Scroll<Msg> {
 
     pub fn with_padding(mut self, padding: Insets) -> Self {
         self.props.padding = padding;
+        self
+    }
+
+    /// Scrolls just enough to show a new range along the scroll axis.
+    /// Repeating the same range leaves subsequent user scrolling alone.
+    pub fn with_reveal(mut self, range: Option<(f32, f32)>) -> Self {
+        self.props.reveal = range;
         self
     }
 }
@@ -964,15 +975,22 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
             let content = rect.inset(combine_insets(layout_pad, props.padding));
             for &child in &children {
                 let child_size = measure_node(tree, child, Constraints::loose(content.size()), cx);
-                let align_x = tree
-                    .node(child)
-                    .and_then(|n| n.layout.align_self)
-                    .unwrap_or(props.align_x);
-                let align_y = props.align_y;
-                let (cx_pos, cw) = align_span(content.x, content.width, child_size.width, align_x);
-                let (cy_pos, ch) =
-                    align_span(content.y, content.height, child_size.height, align_y);
-                arrange_node(tree, child, Rect::new(cx_pos, cy_pos, cw, ch), cx);
+                let child_style = tree.node(child).map(|node| node.layout).unwrap_or_default();
+                let bounds = if let Some(pos) = child_style.stack_position {
+                    Rect::new(
+                        content.x + pos.x,
+                        content.y + pos.y,
+                        child_size.width,
+                        child_size.height,
+                    )
+                } else {
+                    let align_x = child_style.align_self.unwrap_or(props.align_x);
+                    let (x, w) = align_span(content.x, content.width, child_size.width, align_x);
+                    let (y, h) =
+                        align_span(content.y, content.height, child_size.height, props.align_y);
+                    Rect::new(x, y, w, h)
+                };
+                arrange_node(tree, child, bounds, cx);
             }
         }
         NodeKind::Container(ContainerKind::Scroll(props)) => {
@@ -999,6 +1017,13 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                     let node = tree.node_mut(idx).unwrap();
                     node.state.scroll_content_extent = content_ext;
                     node.state.scroll_viewport_extent = view_ext;
+                    if props.reveal != node.state.scroll_reveal {
+                        node.state.scroll_reveal = props.reveal;
+                        if let Some((start, end)) = props.reveal {
+                            node.state.scroll_offset =
+                                node.state.scroll_offset.max(end - view_ext).min(start);
+                        }
+                    }
                     node.state.scroll_offset = node.state.scroll_offset.clamp(0.0, max_scroll);
                     node.state.scroll_offset
                 };

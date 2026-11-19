@@ -5,8 +5,18 @@ use crystal_ui::client::{GlassKind, GlassRegion, Rect, Theme};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return run_gui();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        match args.as_slice() {
+            [] => return run_gui(0),
+            [flag, page] if flag == "--page" => {
+                return run_gui(match page.as_str() {
+                    "display" => 0,
+                    "wallpaper" | "appearance" => 2,
+                    _ => return Err(format!("unknown Refract page: {page}").into()),
+                });
+            }
+            _ => {}
+        }
     }
     run_cli(args)
 }
@@ -118,7 +128,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
+fn run_gui(mut page: usize) -> Result<(), Box<dyn std::error::Error>> {
     use crystal_ui::client::Event;
     let (mut store, _) = ConfigStore::open_resilient(config_path()?)?;
     let mut config_watcher = crystal_config::ConfigWatcher::new(store.path())?;
@@ -127,7 +137,6 @@ fn run_gui() -> Result<(), Box<dyn std::error::Error>> {
         "crystal.refract",
         (500, 332),
     )?;
-    let mut page = 0usize;
     let mut pointer = (0.0, 0.0);
     let mut network = NetworkStatus::read();
     let system = SystemInfo::read();

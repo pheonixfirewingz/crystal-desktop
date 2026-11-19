@@ -26,7 +26,11 @@ use crystal_sys::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use crystal_sys::net::UnixStream;
 use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
+use crystal_ui::geom::{Point, Size};
 use crystal_ui::tree::Node;
+use crystal_ui::widgets::{
+    CONTEXT_MENU_MIN_WIDTH, MenuAnchor, MenuEvent, MenuResult, MenuSpec, MenuState,
+};
 use crystal_ui::{
     App, Fit, Redraw, RunOptions, Source, SourceSet, SurfaceId, SurfaceRoleSpec, SurfaceSpec,
     UpdateCx, ViewCx, WireArg,
@@ -172,6 +176,8 @@ pub struct Window {
     pub title: String,
     pub app_id: String,
     pub floating: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
 }
 
 impl Window {
@@ -219,7 +225,7 @@ pub enum Msg {
     Layout(u32),
     OpenSettings,
     QuickPower,
-    Menu(menu::Action),
+    Menu(MenuEvent),
     /// Banner: click, ✕, swipe `(dx, dy)`, pointer over (`true`) or off.
     BannerOpen,
     BannerDismiss,
@@ -341,7 +347,7 @@ pub struct Shell {
     quick_popover: Popover,
     centre_popover: Popover,
     pub start: start::StartState,
-    pub menu: Option<menu::Menu>,
+    pub menu: Option<MenuState<menu::Action>>,
     pub notifications: Notifications,
     /// The banner surface and its enter/exit motion (opacity 0–1).
     banner_mapped: bool,
@@ -1033,7 +1039,7 @@ impl Shell {
     /// keyboard (Start's search does).
     fn sync_panel(&mut self, cx: &mut UpdateCx, force: bool) {
         let (panel, keyboard) = match (self.menu.is_some(), self.panel()) {
-            (true, _) => (protocol::PANEL_MENU, false),
+            (true, _) => (protocol::PANEL_MENU, true),
             (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
             (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
             (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
@@ -1045,30 +1051,79 @@ impl Shell {
         self.sent_panel = Some((panel, keyboard));
         let mut args = vec![WireArg::Uint(panel)];
         args.push(if keyboard {
-            WireArg::Surface(START)
+            WireArg::Surface(if panel == protocol::PANEL_MENU {
+                MENU
+            } else {
+                START
+            })
         } else {
             WireArg::Uint(0)
         });
         self.request(cx, protocol::SHELL_REQ_SET_ACTIVE_PANEL, args);
     }
 
-    fn open_menu(&mut self, menu: menu::Menu, cx: &mut UpdateCx) {
+    fn open_menu(&mut self, spec: MenuSpec<menu::Action>, anchor: MenuAnchor, cx: &mut UpdateCx) {
+        if spec.items.is_empty() && spec.strip.is_empty() {
+            return;
+        }
         let mapped = self.menu.is_some();
-        let fit = menu.fit;
-        self.menu = Some(menu);
+        let breakpoint = if self.compact() {
+            crystal_ui::Breakpoint::Compact
+        } else {
+            crystal_ui::Breakpoint::Desktop
+        };
+        self.menu = Some(MenuState::new(
+            spec,
+            breakpoint,
+            anchor,
+            Instant::now(),
+            self.motion_policy(),
+        ));
         if !mapped {
             cx.open_surface(
                 MENU,
-                Self::shell_spec(
-                    protocol::ROLE_OVERLAY,
-                    (menu::WIDTH as u32 + SHADOW_SIDE as u32 * 2, 1),
-                    (fit.x, fit.y),
-                ),
+                Self::shell_spec(protocol::ROLE_OVERLAY, self.output, (0, 0)),
             );
         }
-        cx.fit_surface(MENU, fit);
         cx.invalidate_surface(MENU, Redraw::View);
         self.sync_panel(cx, false);
+    }
+
+    fn open_desktop_menu(&mut self, point: Point, cx: &mut UpdateCx) {
+        self.open_menu(menu::desktop(self), MenuAnchor::Point(point), cx);
+    }
+
+    fn apply_menu_result(&mut self, result: MenuResult<menu::Action>, cx: &mut UpdateCx) {
+        let action = match result {
+            MenuResult::Ignored => return,
+            MenuResult::Changed => {
+                cx.invalidate_surface(MENU, Redraw::View);
+                return;
+            }
+            MenuResult::Dismiss => {
+                self.close_menu(cx);
+                return;
+            }
+            MenuResult::Action(action) => action,
+        };
+        self.close_all(cx);
+        match action {
+            menu::Action::Power(power) => self.power(power, cx),
+            menu::Action::Launch(id) => self.launch_id(id, &[]),
+            menu::Action::Settings(page) => self.launch_id(
+                "crystal.refract",
+                [std::ffi::OsStr::new("--page"), std::ffi::OsStr::new(page)].as_slice(),
+            ),
+            menu::Action::NewWindow(key) => self.launch_id(&key, &[]),
+            menu::Action::CloseWindows(key) => self.close_app_windows(&key, cx),
+            menu::Action::Layout(mode) => self.set_layout(mode, cx),
+            menu::Action::Window { id, request, value } => {
+                let mut args = window_args(id.0, id.1);
+                args.extend(value.map(WireArg::Uint));
+                self.request(cx, request, args);
+            }
+            menu::Action::Unavailable => {}
+        }
     }
 
     fn close_menu(&mut self, cx: &mut UpdateCx) {
@@ -1097,7 +1152,6 @@ impl Shell {
         let occupancy = reader.uint()? as u16;
         let phone = reader.uint()?;
         let prev_phone = self.phone;
-        let prev_compact = self.compact();
         let output_changed = output != self.output;
         self.workspace = workspace;
         self.focus = focus;
@@ -1109,9 +1163,7 @@ impl Shell {
             self.place_taskbar(cx);
             self.sync_status_strip(cx);
             self.sync_wallpaper(cx);
-            if prev_compact != self.compact() {
-                self.close_menu(cx);
-            }
+            self.close_menu(cx);
             let popover_sizes = [
                 (
                     START,
@@ -1176,7 +1228,7 @@ impl Shell {
                 self.set_panel(Some(panel), cx);
             }
             if std::mem::take(&mut self.pending_desktop_menu) {
-                self.open_menu(menu::desktop(self, 132, 112), cx);
+                self.open_desktop_menu(Point::new(132.0, 112.0), cx);
             }
         }
         Ok(())
@@ -1190,8 +1242,8 @@ impl Shell {
         let minimized = reader.uint()? != 0;
         let title = reader.string()?.chars().take(256).collect();
         let app_id = reader.string()?.chars().take(256).collect();
-        let _maximized = reader.uint()?;
-        let _fullscreen = reader.uint()?;
+        let maximized = reader.uint()? != 0;
+        let fullscreen = reader.uint()? != 0;
         let floating = reader.uint()? != 0;
         if self.windows.len() < 512 {
             self.windows.push(Window {
@@ -1202,7 +1254,24 @@ impl Shell {
                 title,
                 app_id,
                 floating,
+                maximized,
+                fullscreen,
             });
+        }
+        Ok(())
+    }
+
+    fn on_window_menu(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let surface = reader.uint()?;
+        let point = Point::new(reader.int()? as f32, reader.int()? as f32);
+        if let Some(window) = self
+            .windows
+            .iter()
+            .find(|window| window.id() == (client, surface))
+        {
+            self.open_menu(menu::window(self, window), MenuAnchor::Point(point), cx);
         }
         Ok(())
     }
@@ -1409,21 +1478,19 @@ impl Shell {
         let width = self.popover_surface_width(from) as i32;
         // Right-aligned with the panel, just above its footer (or below
         // the top status strip when Quick Settings sits at the top on phones).
-        let x = base.x + width - SHADOW_SIDE * 2 - menu::WIDTH as i32 - 12;
-        let fit = if base.from_bottom {
-            Fit {
-                x,
-                y: base.y - 48,
-                from_bottom: true,
-            }
+        let right = (base.x + width - SHADOW_SIDE * 2 - 12) as f32;
+        let anchor = if base.from_bottom {
+            MenuAnchor::Above(Point::new(
+                right - CONTEXT_MENU_MIN_WIDTH * 0.5,
+                (base.y - 48) as f32,
+            ))
         } else {
-            Fit {
-                x,
-                y: base.y + 8,
-                from_bottom: false,
-            }
+            MenuAnchor::Point(Point::new(
+                right - CONTEXT_MENU_MIN_WIDTH,
+                (base.y + 8) as f32,
+            ))
         };
-        self.open_menu(menu::power(fit), cx);
+        self.open_menu(menu::power(), anchor, cx);
     }
 
     /// Battery at 15% or less turns Power saver on once per discharge.
@@ -1523,7 +1590,15 @@ impl App for Shell {
         match surface {
             START => start::view(self),
             QUICK => quick::view(self),
-            MENU => menu::view(self),
+            MENU => self.menu.as_ref().map_or_else(
+                || Node::column(crystal_ui::layout::Column::new(Vec::new())),
+                |menu| {
+                    menu.view(
+                        Size::new(self.output.0 as f32, self.output.1 as f32),
+                        Msg::Menu,
+                    )
+                },
+            ),
             BANNER => notify::banner_view(self),
             CENTRE => notify::centre_view(self),
             STATUS_STRIP => taskbar::status_strip_view(self),
@@ -1616,10 +1691,11 @@ impl App for Shell {
                 self.launch_id(&key, &[]);
             }
             Msg::TaskbarMenu(key) => {
-                let fit = taskbar::app_menu_fit(self, &key);
-                let windows = self.taskbar_windows(&key).len();
-                let launchable = self.apps.iter().any(|app| app.id == key);
-                self.open_menu(menu::taskbar_app(&key, windows, launchable, fit), cx);
+                self.open_menu(
+                    menu::taskbar_app(self, &key),
+                    MenuAnchor::Above(taskbar::app_menu_anchor(self, &key)),
+                    cx,
+                );
             }
             Msg::StatusButton => {
                 let open = self.panel() == Some(Panel::Quick);
@@ -1688,18 +1764,13 @@ impl App for Shell {
                 self.set_panel(None, cx);
                 self.launch_id("crystal.refract", &[]);
             }
-            Msg::Menu(action) => {
-                self.close_menu(cx);
-                match action {
-                    menu::Action::Power(power) => self.power(power, cx),
-                    menu::Action::Launch(id) => {
-                        self.close_all(cx);
-                        self.launch_id(id, &[]);
-                    }
-                    menu::Action::NewWindow(key) => self.launch_id(&key, &[]),
-                    menu::Action::CloseWindows(key) => self.close_app_windows(&key, cx),
-                    menu::Action::Layout(mode) => self.set_layout(mode, cx),
+            Msg::Menu(event) => {
+                let policy = self.motion_policy();
+                if let Some(menu) = &mut self.menu {
+                    let result = menu.update(event, Instant::now(), policy);
+                    self.apply_menu_result(result, cx);
                 }
+                return Redraw::None;
             }
             Msg::BannerOpen => {
                 if let Some(banner) = self.notifications.banner {
@@ -1770,9 +1841,23 @@ impl App for Shell {
         cx: &mut UpdateCx,
     ) -> Redraw {
         if surface == WALLPAPER && button == PointerButton::Right {
-            let menu = menu::desktop(self, x as i32, y as i32);
-            self.open_menu(menu, cx);
-            return Redraw::View;
+            self.open_desktop_menu(Point::new(x, y), cx);
+        }
+        Redraw::None
+    }
+
+    fn buffer_has_long_press(&self, surface: SurfaceId) -> bool {
+        surface == WALLPAPER && self.compact()
+    }
+
+    fn on_buffer_long_press(
+        &mut self,
+        surface: SurfaceId,
+        point: Point,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        if self.buffer_has_long_press(surface) {
+            self.open_desktop_menu(point, cx);
         }
         Redraw::None
     }
@@ -1789,7 +1874,7 @@ impl App for Shell {
                 .uint()
                 .map(|panel| self.on_open_panel(panel, cx))
                 .map_err(Into::into),
-            // The window menu is drawn by step 9.
+            protocol::SHELL_EVT_WINDOW_MENU => self.on_window_menu(body, cx),
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -1806,9 +1891,13 @@ impl App for Shell {
         if !key.pressed {
             return None;
         }
-        if self.menu.is_some() && key.key == Key::Escape {
-            self.close_menu(cx);
-            return Some(Redraw::View);
+        let policy = self.motion_policy();
+        if surface == MENU
+            && let Some(menu) = &mut self.menu
+        {
+            let result = menu.key(key, Instant::now(), policy);
+            self.apply_menu_result(result, cx);
+            return Some(Redraw::None);
         }
         if surface == START && self.panel() == Some(Panel::Start) {
             let redraw = self.on_start_key(key, cx);
@@ -1913,14 +2002,26 @@ impl App for Shell {
     fn next_deadline(&self) -> Option<Instant> {
         let banner = self.notifications.banner.and_then(|banner| banner.deadline);
         Some(
-            [self.next_frame, banner]
-                .into_iter()
-                .flatten()
-                .fold(self.next_minute, Instant::min),
+            [
+                self.next_frame,
+                banner,
+                self.menu
+                    .as_ref()
+                    .and_then(|menu| menu.next_deadline(self.motion_policy())),
+            ]
+            .into_iter()
+            .flatten()
+            .fold(self.next_minute, Instant::min),
         )
     }
 
     fn on_deadline(&mut self, now: Instant, cx: &mut UpdateCx) -> Redraw {
+        let policy = self.motion_policy();
+        if let Some(menu) = &mut self.menu
+            && menu.advance(now, policy)
+        {
+            cx.invalidate_surface(MENU, Redraw::View);
+        }
         if self.notifications.banner_due(now) {
             self.retire_banner(cx);
         }

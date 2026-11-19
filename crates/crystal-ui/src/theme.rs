@@ -40,6 +40,11 @@ pub enum ColorToken {
     Ok,
     Warn,
     Error,
+    /// The overlay scrim with its requested opacity in 8-bit units.
+    Scrim(u8),
+    DisabledText,
+    DisabledError,
+    DisabledHint,
     /// Per-app or per-category glyph color from `plan/ui_design_spec.md`
     /// (`#3d8bf2` Lattice, `#f0a01c` Beryl, etc.) — treated as icon data, not
     /// surface styling. Expects `0x00RRGGBB` or `0xAARRGGBB`.
@@ -77,6 +82,10 @@ impl ColorToken {
             Self::Ok => tokens.ok,
             Self::Warn => tokens.warn,
             Self::Error => tokens.error,
+            Self::Scrim(alpha) => crystal_renderer::Tokens::overlay_scrim(alpha),
+            Self::DisabledText => with_alpha_factor(tokens.text, 0.4),
+            Self::DisabledError => with_alpha_factor(tokens.error, 0.4),
+            Self::DisabledHint => with_alpha_factor(tokens.text_3, 0.4),
             Self::IconData(rgb) => {
                 if rgb <= 0xff_ffff {
                     0xff00_0000 | rgb

@@ -227,6 +227,11 @@ impl Default for Tokens {
 }
 
 impl Tokens {
+    /// Neutral black scrim used by modal overlays.
+    pub fn overlay_scrim(alpha: u8) -> u32 {
+        rgba_f([0, 0, 0], f32::from(alpha) / 255.0)
+    }
+
     /// Derives the complete token palette from measured wallpaper luminance
     /// `luma` (`0.0..=1.0`), `previous_side` (for `0.45`/`0.55` hysteresis),
     /// optional custom accent `0xRRGGBB`, and whether frosted glass is active.

@@ -900,6 +900,11 @@ kbd { font: 11px var(--font-mono); padding: 1px 6px; border-radius: 5px; backgro
 }
 .sheet.open { transform: none; pointer-events: auto; }
 .sheet-card { border-radius: 18px; overflow: auto; display: grid; scrollbar-width: none; }
+.sheet-card.sheet-push { animation: sheet-push 220ms var(--ease); }
+.sheet-card.sheet-pop { animation: sheet-pop 220ms var(--ease); }
+@keyframes sheet-push { from { transform: translateX(100%); } }
+@keyframes sheet-pop { from { transform: translateX(-100%); } }
+.sheet-strip button[aria-disabled="true"] { opacity: .4; }
 .sheet-head { display: flex; align-items: center; gap: 12px; padding: 14px 16px; box-shadow: inset 0 -1px 0 var(--edge); }
 .sheet-head .tile { width: 36px; height: 36px; font-size: 26px; color: var(--accent); }
 .sheet-head div { display: grid; min-width: 0; }

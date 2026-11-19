@@ -9,7 +9,9 @@ mod terminal;
 use crystal_config::{ConfigStore, ConfigWatcher};
 use crystal_sys::fd::AsFd;
 use crystal_ui::anim::MotionPolicy;
-use crystal_ui::event::{Key, KeyEvent, PointerButton};
+#[cfg(test)]
+use crystal_ui::event::PointerButton;
+use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};

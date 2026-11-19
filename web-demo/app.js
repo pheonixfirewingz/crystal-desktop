@@ -1036,7 +1036,7 @@ const sheetScrim = Object.assign(document.createElement('div'), { className: 'sh
 const sheetEl = Object.assign(document.createElement('div'), { className: 'sheet' });
 sheetEl.setAttribute('role', 'dialog');
 desk.append(sheetScrim, sheetEl);
-let ctxSpec = null, ctx2Items = [], sheetItems = [], sheetStack = [];
+let ctxSpec = null, ctx2Items = [], sheetItems = [], sheetStack = [], sheetBack = null;
 const normSpec = spec => Array.isArray(spec) ? { items: spec } : spec;
 /* Rows for a menu. Items the quick-action strip already offers are left out
    (one control per action), and stray dividers are collapsed. */
@@ -1063,7 +1063,7 @@ function showMenu(e, spec) {
 function showCtx(e, spec) {
   ctxSpec = normSpec(spec);
   hideSub();
-  ctxEl.innerHTML = (ctxSpec.strip ? `<div class="ctx-strip">${ctxSpec.strip.map((b, i) => `<button type="button" data-s="${i}" title="${esc(b.label)}${b.k ? ` (${b.k})` : ''}" aria-label="${esc(b.label)}">${svg(b.icon)}</button>`).join('')}</div><hr />` : '')
+  ctxEl.innerHTML = (ctxSpec.strip ? `<div class="ctx-strip">${ctxSpec.strip.map((b, i) => `<button type="button" data-s="${i}" ${b.disabled ? 'aria-disabled="true" class="disabled"' : ''} title="${esc(b.label)}${b.k ? ` (${b.k})` : ''}" aria-label="${esc(b.label)}">${svg(b.icon)}</button>`).join('')}</div><hr />` : '')
     + menuRows(ctxSpec.items, !!ctxSpec.strip);
   const p = local(e), r = R();
   ctxEl.style.left = '0px'; ctxEl.style.top = '0px';
@@ -1120,17 +1120,19 @@ function showSheet(spec) {
   sheetScrim.classList.add('open'); sheetEl.classList.add('open');
   dmgFull();
 }
-function renderSheet(items, back) {
+function renderSheet(items, back, direction) {
   sheetItems = items;
+  sheetBack = back;
   const groups = [[]];
   // The sheet's quick-action row already offers these, so skip their rows (iOS keeps sheets short).
   visibleRows(items, !!ctxSpec.strip && !back).forEach(([it, i]) => { if (it === '-') groups.push([]); else groups[groups.length - 1].push([it, i]); });
   const head = ctxSpec.title && !back ? `<div class="sheet-head">${ctxSpec.icon ? `<span class="tile">${svg(ctxSpec.icon)}</span>` : ''}<div><b>${esc(ctxSpec.title)}</b>${ctxSpec.sub ? `<small>${esc(ctxSpec.sub)}</small>` : ''}</div></div>` : '';
-  const strip = ctxSpec.strip && !back ? `<div class="sheet-strip">${ctxSpec.strip.map((b, i) => `<button type="button" data-s="${i}">${svg(b.icon)}<span>${esc(b.label)}</span></button>`).join('')}</div>` : '';
+  const strip = ctxSpec.strip && !back ? `<div class="sheet-strip">${ctxSpec.strip.map((b, i) => `<button type="button" data-s="${i}" ${b.disabled ? 'aria-disabled="true"' : ''}>${svg(b.icon)}<span>${esc(b.label)}</span></button>`).join('')}</div>` : '';
   const backRow = back ? `<div class="sheet-group"><button type="button" class="sheet-row back" data-back>${svg('back')}<span class="lbl">${esc(back)}</span></button></div>` : '';
   const rows = groups.filter(g => g.length).map(g => `<div class="sheet-group">${g.map(([it, i]) =>
     `<button type="button" class="sheet-row ${it.danger ? 'danger' : ''} ${it.disabled ? 'disabled' : ''}" data-i="${i}" ${it.disabled ? 'aria-disabled="true"' : ''}><span class="lbl">${esc(it.label)}</span><span class="r">${it.checked ? svg('check') : it.sub ? svg('chev') : it.icon ? svg(it.icon) : ''}</span></button>`).join('')}</div>`).join('');
   sheetEl.innerHTML = `<div class="sheet-card glass">${head}${strip}${backRow}${rows}</div><button type="button" class="sheet-cancel glass" data-cancel>Cancel</button>`;
+  if (direction) $('.sheet-card', sheetEl).classList.add(`sheet-${direction}`);
 }
 function hideSheet() {
   if (!sheetEl.classList.contains('open')) return;
@@ -1140,7 +1142,12 @@ sheetScrim.addEventListener('click', hideSheet);
 sheetEl.addEventListener('click', e => {
   const t = e.target;
   if (t.closest('[data-cancel]')) return hideSheet();
-  if (t.closest('[data-back]')) { const prev = sheetStack.pop(); renderSheet(prev.items, prev.back); return; }
+  if (t.closest('[data-back]')) {
+    const prev = sheetStack.pop();
+    renderSheet(prev.items, prev.back, 'pop');
+    if (e.detail === 0) $(`[data-i="${prev.index}"]`, sheetEl)?.focus();
+    return;
+  }
   const s2 = t.closest('[data-s]');
   if (s2) return runItem(ctxSpec.strip[+s2.dataset.s]);
   const b = t.closest('[data-i]');
@@ -1148,17 +1155,57 @@ sheetEl.addEventListener('click', e => {
   const it = sheetItems[+b.dataset.i];
   if (it.sub) {
     if (it.disabled) return;
-    sheetStack.push({ items: sheetItems, back: sheetStack.length ? ctxSpec.title || 'Back' : null });
-    renderSheet(it.sub, sheetStack.length > 1 ? 'Back' : ctxSpec.title || 'Back');
+    sheetStack.push({ items: sheetItems, back: sheetBack, index: +b.dataset.i });
+    renderSheet(it.sub, it.label, 'push');
+    if (e.detail === 0) $('[data-back]', sheetEl)?.focus();
     return;
   }
   runItem(it);
 });
 
+/* Keyboard navigation is local to the open menu and leaves Super shortcuts alone. */
+document.addEventListener('keydown', e => {
+  if (e.altKey || e.metaKey || e.ctrlKey) return;
+  const compactMenu = sheetEl.classList.contains('open');
+  if (!compactMenu && !ctxEl.classList.contains('open')) return;
+  const flyout = ctx2El.classList.contains('open');
+  const active = document.activeElement;
+  const panel = compactMenu ? sheetEl : flyout && !ctxEl.contains(active) ? ctx2El : ctxEl;
+  const buttons = $$('button:not([aria-disabled="true"])', panel);
+  const current = buttons.indexOf(active);
+  const key = e.key;
+  if (key === 'Escape') hideCtx();
+  else if (['ArrowDown', 'ArrowUp', 'Tab', 'Home', 'End'].includes(key)) {
+    const forward = key === 'ArrowDown' || (key === 'Tab' && !e.shiftKey);
+    const index = key === 'Home' ? 0 : key === 'End' ? buttons.length - 1
+      : forward ? (current + 1) % buttons.length : current <= 0 ? buttons.length - 1 : current - 1;
+    buttons[index]?.focus();
+  } else if (key === 'ArrowLeft' || key === 'Backspace') {
+    if (compactMenu) $('[data-back]', sheetEl)?.click();
+    else if (flyout) {
+      const parent = $('.sub-open', ctxEl);
+      hideSub();
+      parent?.focus();
+    }
+  } else if (key === 'ArrowRight' || key === 'Enter' || key === ' ') {
+    if (current >= 0) {
+      const b = buttons[current];
+      const item = (compactMenu ? sheetItems : panel === ctxEl ? ctxSpec.items : ctx2Items)[+b.dataset.i];
+      if (!compactMenu && panel === ctxEl && item?.sub) {
+        openSub(b, item);
+        $('button:not([aria-disabled="true"])', ctx2El)?.focus();
+      } else if (key !== 'ArrowRight' || item?.sub) b.click();
+    }
+  } else return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+
 /* Phone: long-press anywhere opens the menu for what is under the finger. */
 let lpTimer = 0, lpFired = false;
 desk.addEventListener('pointerdown', e => {
   if (!compact() || e.button !== 0) return;
+  lpFired = false;
   if (e.target.closest('.sheet, .sheet-scrim, .home-ind, .switcher, input, textarea, .start-btn')) return;
   const x0 = e.clientX, y0 = e.clientY, target = e.target;
   clearTimeout(lpTimer);
@@ -1167,13 +1214,15 @@ desk.addEventListener('pointerdown', e => {
     target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x0, clientY: y0 }));
   }, 480);
   const cancel = ev => {
-    if (ev.type === 'pointermove' && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 8) return;
+    if (ev.type === 'pointermove' && Math.hypot(ev.clientX - x0, ev.clientY - y0) <= 8) return;
     clearTimeout(lpTimer);
     removeEventListener('pointermove', cancel); removeEventListener('pointerup', cancel);
+    removeEventListener('pointercancel', cancel);
   };
   addEventListener('pointermove', cancel); addEventListener('pointerup', cancel);
+  addEventListener('pointercancel', cancel);
 });
-desk.addEventListener('click', e => { if (lpFired) { lpFired = false; e.stopPropagation(); e.preventDefault(); } }, true);
+desk.addEventListener('click', e => { if (lpFired && e.detail > 0) { lpFired = false; e.stopPropagation(); e.preventDefault(); } }, true);
 
 /* ───────────── Files: shared operations for Lattice and the desktop ───────────── */
 const KIND = { txt: 'Text document', md: 'Markdown document', png: 'PNG image', jpg: 'JPEG image', iso: 'Disc image file', zip: 'Compressed folder', ods: 'Spreadsheet' };

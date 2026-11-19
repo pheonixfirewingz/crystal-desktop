@@ -66,6 +66,8 @@ fn test_shell(name: &str) -> Shell {
             title: "Terminal".into(),
             app_id: "crystal.onyx".into(),
             floating: false,
+            maximized: false,
+            fullscreen: false,
         }],
         focus: (7, 3),
         workspace: 0,
@@ -291,17 +293,13 @@ fn start_and_quick_settings_render_and_take_input() {
 fn power_actions_never_touch_the_machine_outside_a_system_session() {
     let shell = test_shell("power");
     assert!(!shell.system_session);
-    let menu = menu::power(crystal_ui::Fit {
-        x: 0,
-        y: 0,
-        from_bottom: true,
-    });
+    let menu = menu::power();
     let labels: Vec<&str> = menu
-        .entries
+        .items
         .iter()
         .filter_map(|entry| match entry {
-            menu::Entry::Item { label, .. } => Some(label.as_str()),
-            menu::Entry::Separator => None,
+            crystal_ui::widgets::MenuItem::Action(action) => Some(action.label.as_str()),
+            _ => None,
         })
         .collect();
     assert_eq!(labels, ["Lock", "Sleep", "Restart", "Shut down"]);
@@ -703,6 +701,8 @@ fn phone_status_strip_dock_and_panel_fits() {
         title: "Files".into(),
         app_id: "crystal.lattice".into(),
         floating: false,
+        maximized: false,
+        fullscreen: false,
     });
     let mut cx = UpdateCx::detached(TASKBAR);
     shell
@@ -810,21 +810,11 @@ fn phone_status_strip_dock_and_panel_fits() {
 
     let mut p_cx = UpdateCx::detached(QUICK);
     shell.power_menu(Panel::Quick, &mut p_cx);
-    let power_fit = shell.menu.as_ref().unwrap().fit;
-    assert!(!power_fit.from_bottom);
-    assert!(power_fit.y + SHADOW_TOP >= Theme::PHONE_STATUS_HEIGHT as i32);
-
-    // Desktop menu stays between phone status strip and dock.
-    let top_menu = menu::desktop(&shell, 200, 0);
-    assert_eq!(
-        top_menu.fit.y + SHADOW_TOP,
-        Theme::PHONE_STATUS_HEIGHT as i32 + 8
-    );
-    let bottom_menu = menu::desktop(&shell, 200, 844);
-    assert!(
-        bottom_menu.fit.y + SHADOW_TOP + bottom_menu.height()
-            <= 844 - Theme::PHONE_TASKBAR_RESERVE as i32
-    );
+    assert!(shell.menu.is_some());
+    shell.close_menu(&mut p_cx);
+    assert!(shell.buffer_has_long_press(WALLPAPER));
+    shell.on_buffer_long_press(WALLPAPER, Point::new(200.0, 0.0), &mut p_cx);
+    assert!(shell.menu.is_some());
 
     // Start on phone wraps its idle body in vertical scroll.
     if let Some(mut start) = surface(

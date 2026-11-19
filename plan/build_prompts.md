@@ -109,35 +109,6 @@ Then report what changed, what you verified, and anything left undone.
 
 ---
 
-## 9. Menus and overlays
-
-```text
-Goal: add the shared menu system and overlays to crystal-ui, exactly as in
-the spec's "Context menus" section and the web demo.
-
-Build:
-1. MenuSpec { title, subtitle, icon, strip, items } with actions (label,
-   glyph, shortcut, checked, disabled, danger, in_strip), submenus, and
-   separators.
-2. ContextMenu (desktop): glass, 14 px radius, 6 px padding, 220–320 px
-   wide; the 44×34 icon strip with shortcut tooltips; 32 px rows; flyout
-   submenus that flip when there is no room; kept 8 px inside the screen.
-   Strip actions are never repeated as rows, and empty dividers collapse.
-3. ActionSheet (compact): rises from the bottom (260 ms) over a 30% scrim,
-   with a header, 60 px strip buttons, grouped 50 px rows (icon on the
-   right), a back row for submenus, and a separate Cancel.
-4. Long-press opens the compact form and swallows the following tap.
-5. Dialog (the Properties card, 340 px), Tooltip, OSD toast.
-6. The Drawer (slides from the left, scrim, 280 px or 80%) and the
-   PushStack (iOS list → detail with a back button).
-7. Use it in the shell: the window menu (from step 4), the taskbar app
-   menu, and the desktop menu (replacing popover.rs's three fixed items;
-   Lattice's desktop mode takes the desktop menu over in step 10).
-
-Acceptance: the same MenuSpec renders both forms. Goldens for both on both
-sides. Keyboard navigation through menus.
-```
-
 ## 10. Lattice on crystal-ui
 
 ```text

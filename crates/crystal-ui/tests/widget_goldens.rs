@@ -8,15 +8,17 @@
 
 use crystal_renderer::{SoftwareFont, Tokens};
 use crystal_ui::HeadlessSurface;
-use crystal_ui::event::{Breakpoint, Key};
-use crystal_ui::geom::{Insets, Radii, Scale};
+use crystal_ui::anim::MotionPolicy;
+use crystal_ui::event::{Breakpoint, Key, KeyEvent, Modifiers, PointerButton};
+use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Axis, Column, Grid, Justify, PanelBox, Row, Scroll, Stack};
 use crystal_ui::text::{TextEngine, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::{
-    Button, ButtonVariant, Chip, Divider, Icon, IconButton, IconButtonVariant, Label,
+    Button, ButtonVariant, Chip, Divider, Icon, IconButton, IconButtonVariant, Label, MenuAction,
+    MenuAnchor, MenuEvent, MenuItem, MenuResult, MenuSpec, MenuState,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -128,6 +130,185 @@ fn make_surface(width: u32, height: u32, luma: f32) -> HeadlessSurface<()> {
     // Use solid adaptive window backdrop so headless golden pixels are fully opaque and readable.
     surface.set_clear_color(Some(tokens.window));
     surface
+}
+
+fn menu_fixture() -> MenuSpec<&'static str> {
+    let action = |label, icon, msg| MenuAction::new(label, Some(icon), msg);
+    let mut strip = vec![
+        action("Cut", IconName::Scissors, "cut").with_shortcut("Ctrl+X"),
+        action("Copy", IconName::Copy, "copy").with_shortcut("Ctrl+C"),
+        action("Rename", IconName::ICursor, "rename").with_shortcut("F2"),
+        action("Delete", IconName::TrashCan, "delete")
+            .with_shortcut("Delete")
+            .destructive(),
+    ];
+    for action in &mut strip {
+        action.in_strip = true;
+    }
+    let mut preferred = action("Onyx", IconName::Terminal, "onyx");
+    preferred.checked = true;
+    let mut spec = MenuSpec::new(vec![
+        MenuItem::Separator,
+        strip[0].clone().into(),
+        MenuItem::Separator,
+        action("Open", IconName::FileLines, "open")
+            .with_shortcut("Enter")
+            .into(),
+        MenuItem::Submenu {
+            label: "Open with".into(),
+            glyph: Some(IconName::WindowRestore),
+            items: vec![
+                preferred.into(),
+                action("Beryl", IconName::PenToSquare, "beryl").into(),
+            ],
+        },
+        MenuItem::Separator,
+        action("Paste", IconName::Paste, "paste")
+            .with_shortcut("Ctrl+V")
+            .disabled()
+            .into(),
+        MenuItem::Separator,
+        strip[1].clone().into(),
+        MenuItem::Separator,
+        action("Properties", IconName::CircleInfo, "properties")
+            .with_shortcut("Alt+Enter")
+            .into(),
+        MenuItem::Separator,
+    ])
+    .with_header("notes.txt", IconName::FileLines);
+    spec.subtitle = Some("Text document".into());
+    spec.strip = strip;
+    spec
+}
+
+fn key(code: u32) -> KeyEvent {
+    KeyEvent::new(code, true, Modifiers::default())
+}
+
+#[test]
+fn golden_shared_menu_on_both_sides_and_breakpoints() {
+    for profile in PROFILES {
+        let height = if profile.expected_bp.is_compact() {
+            500
+        } else {
+            360
+        };
+        let mut surface = make_surface(profile.width, height, profile.luma);
+        let viewport = Size::new(profile.width as f32, height as f32);
+        let policy = MotionPolicy {
+            animations: false,
+            ..MotionPolicy::default()
+        };
+        let now = surface.now;
+        let mut menu = MenuState::new(
+            menu_fixture(),
+            profile.expected_bp,
+            MenuAnchor::Point(Point::new(viewport.width - 180.0, 32.0)),
+            now,
+            policy,
+        );
+        let form = if profile.expected_bp.is_compact() {
+            "action_sheet"
+        } else {
+            "context_menu"
+        };
+        surface.render_node(menu.view(viewport, |_| ()));
+        let mut labels = Vec::new();
+        surface.surface.tree.visit_preorder(|node| {
+            if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::Label(label)) =
+                &node.kind
+            {
+                labels.push(label.text.clone());
+            }
+        });
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|label| label.as_str() == "Cut")
+                .count(),
+            usize::from(profile.expected_bp.is_compact())
+        );
+        assert!(labels.iter().any(|label| label == "Open"));
+        assert_or_update_golden(
+            &format!("{form}_{}.png", profile.tag),
+            profile.width,
+            height,
+            surface.pixels(),
+        );
+
+        if !profile.expected_bp.is_compact() {
+            assert_eq!(menu.key(&key(102), now, policy), MenuResult::Changed);
+            let frame = surface.render_node(menu.view(viewport, |_| ()));
+            assert!(frame.damage.iter().all(|r| r.width < profile.width));
+            assert_or_update_golden(
+                &format!("menu_tooltip_{}.png", profile.tag),
+                profile.width,
+                height,
+                surface.pixels(),
+            );
+        }
+        assert_eq!(menu.key(&key(102), now, policy), MenuResult::Changed);
+        for _ in 0..5 {
+            assert_eq!(menu.key(&key(108), now, policy), MenuResult::Changed);
+        }
+        assert_eq!(menu.key(&key(106), now, policy), MenuResult::Changed);
+        surface.render_node(menu.view(viewport, |_| ()));
+        if !profile.expected_bp.is_compact() {
+            let [parent, flyout] = surface.surface.glass_regions() else {
+                panic!("expected two menu cards");
+            };
+            assert!(flyout.rect.x < parent.rect.x);
+            assert!(flyout.rect.x >= 8 && flyout.rect.y >= 8);
+        }
+        assert_or_update_golden(
+            &format!("menu_submenu_{}.png", profile.tag),
+            profile.width,
+            height,
+            surface.pixels(),
+        );
+        assert_eq!(menu.key(&key(105), now, policy), MenuResult::Changed);
+        assert_eq!(menu.key(&key(108), now, policy), MenuResult::Changed); // skip disabled Paste
+        assert_eq!(
+            menu.key(&key(28), now, policy),
+            MenuResult::Action("properties")
+        );
+        assert_eq!(menu.key(&key(1), now, policy), MenuResult::Dismiss);
+    }
+}
+
+#[test]
+fn compact_menu_opens_on_deadline_and_clicks_cancel() {
+    let font = SoftwareFont::from_bytes(synthetic_ui_ttf()).unwrap();
+    let mut surface = HeadlessSurface::new(390, 500, Scale::ONE, font);
+    let viewport = Size::new(390.0, 500.0);
+    let now = surface.now;
+    let policy = MotionPolicy::default();
+    let mut menu = MenuState::new(
+        menu_fixture(),
+        Breakpoint::Compact,
+        MenuAnchor::Point(Point::ZERO),
+        now,
+        policy,
+    );
+    assert!(menu.next_deadline(policy).is_some());
+    surface.render_node(menu.view(viewport, |event| event));
+    assert!(surface.surface.glass_regions().is_empty());
+    assert!(menu.advance(now + std::time::Duration::from_millis(260), policy));
+    assert_eq!(menu.next_deadline(policy), None);
+    surface.render_node(menu.view(viewport, |event| event));
+    assert!(!surface.surface.glass_regions().is_empty());
+
+    let click = |surface: &mut HeadlessSurface<MenuEvent>, x, y| {
+        surface.pointer_move(x, y);
+        surface.pointer_button(PointerButton::Left, true);
+        let events = surface.pointer_button(PointerButton::Left, false);
+        assert_eq!(events.len(), 1);
+        events[0]
+    };
+    let event = click(&mut surface, 195.0, 465.0);
+    assert_eq!(menu.update(event, now, policy), MenuResult::Dismiss);
+    let event = click(&mut surface, 10.0, 20.0);
+    assert_eq!(menu.update(event, now, policy), MenuResult::Dismiss);
 }
 
 fn wrap_card(child: Node<()>) -> Node<()> {

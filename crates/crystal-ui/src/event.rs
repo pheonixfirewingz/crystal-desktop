@@ -190,10 +190,28 @@ pub fn key_text(code: u32, shift: bool) -> Option<char> {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct LongPress {
+    pub origin: Point,
+    pub deadline: Instant,
+}
+
+impl LongPress {
+    pub fn new(origin: Point, now: Instant) -> Self {
+        Self {
+            origin,
+            deadline: now + LONG_PRESS_DURATION,
+        }
+    }
+
+    pub fn moved(self, point: Point) -> bool {
+        self.origin.distance_to(point) > LONG_PRESS_SLOP_PX
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PendingLongPress {
     target: WidgetId,
-    origin: Point,
-    deadline: Instant,
+    press: LongPress,
     fired: bool,
 }
 
@@ -279,7 +297,9 @@ impl InputState {
     /// Next input-driven deadline (`Some(deadline)` only while a primary press is
     /// held awaiting long-press; `None` whenever idle).
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.long_press.filter(|lp| !lp.fired).map(|lp| lp.deadline)
+        self.long_press
+            .filter(|lp| !lp.fired)
+            .map(|lp| lp.press.deadline)
     }
 
     /// Re-syncs hover/focus state after a tree reconcile (e.g. if a focused or
@@ -338,6 +358,9 @@ impl InputState {
     /// message, if any.
     pub fn pointer_leave<Msg: Clone>(&mut self, tree: &mut Tree<Msg>) -> Vec<Msg> {
         self.pointer = None;
+        if self.long_press.is_some_and(|press| !press.fired) {
+            self.long_press = None;
+        }
         if let Some(old) = self.hovered.take() {
             tree.set_hovered(old, false);
         }
@@ -370,7 +393,7 @@ impl InputState {
         self.pointer = Some(pos);
         if let Some(lp) = self.long_press.as_mut()
             && !lp.fired
-            && pos.distance_to(lp.origin) > LONG_PRESS_SLOP_PX
+            && lp.press.moved(pos)
         {
             self.long_press = None;
         }
@@ -427,8 +450,7 @@ impl InputState {
                     if tree.has_long_press(target) {
                         self.long_press = Some(PendingLongPress {
                             target,
-                            origin: pos,
-                            deadline: now + LONG_PRESS_DURATION,
+                            press: LongPress::new(pos, now),
                             fired: false,
                         });
                     } else {
@@ -550,12 +572,12 @@ impl InputState {
         let mut messages = Vec::new();
         if let Some(lp) = self.long_press.as_mut()
             && !lp.fired
-            && now >= lp.deadline
+            && now >= lp.press.deadline
         {
             lp.fired = true;
             self.swallow_next_click = true;
             messages.extend(tree.long_press_msg(lp.target));
-            messages.extend(tree.long_press_at_msg(lp.target, lp.origin));
+            messages.extend(tree.long_press_at_msg(lp.target, lp.press.origin));
         }
         messages
     }

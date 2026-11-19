@@ -1,0 +1,370 @@
+//! Shared overlay chrome and deadline-driven navigation.
+
+use crate::anim::{MotionPolicy, Tween};
+use crate::event::{Breakpoint, Key};
+use crate::geom::{Insets, Point, Radii, Size};
+use crate::icon::IconName;
+use crate::layout::{Align, Column, Justify, PanelBox, Row, Scroll, Stack};
+use crate::text::{FontWeight, TextAlign, TextStyle};
+use crate::theme::{ColorToken, WidgetGlass};
+use crate::tree::Node;
+use crate::widgets::menu::{control, glyph, header, text};
+use crate::widgets::{Button, Divider, Label};
+use std::time::{Duration, Instant};
+
+pub(super) fn glass<M>(child: Node<M>, radius: f32, padding: Insets) -> Node<M> {
+    Node::panel_box(
+        PanelBox::new(child)
+            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_radii(Radii::uniform(radius))
+            .with_padding(padding),
+    )
+}
+
+pub(super) fn placed<M>(node: Node<M>, x: f32, y: f32) -> Node<M> {
+    node.stack_position(Point::new(x, y))
+}
+
+pub(super) fn scrim<M>(opacity: f32, close: M) -> Node<M> {
+    Node::panel_box(
+        PanelBox::new(Node::column(Column::new(Vec::new())))
+            .with_background(ColorToken::Scrim((opacity * 255.0).round() as u8)),
+    )
+    .fill_width()
+    .fill_height()
+    .on_click(close)
+}
+
+pub struct Tooltip;
+
+impl Tooltip {
+    /// Add the returned node to a viewport-sized stack. `anchor` is the
+    /// middle of the triggering control's bottom edge.
+    pub fn view<M>(label: impl Into<String>, anchor: Point, viewport: Size) -> Node<M> {
+        let label = label.into();
+        let width =
+            (label.chars().count() as f32 * 7.0 + 16.0).min((viewport.width - 16.0).max(0.0));
+        let x = (anchor.x - width * 0.5).clamp(8.0, (viewport.width - width - 8.0).max(8.0));
+        let y = if anchor.y + 34.0 <= viewport.height {
+            anchor.y + 4.0
+        } else {
+            (anchor.y - 66.0).max(8.0)
+        };
+        let label = Node::label(
+            Label::new(label)
+                .with_style(TextStyle::caption().with_align(TextAlign::Center))
+                .ellipsis(true),
+        )
+        .fill_width();
+        placed(
+            glass(label, 8.0, Insets::xy(8.0, 0.0))
+                .width_px(width)
+                .height_px(26.0),
+            x,
+            y,
+        )
+    }
+}
+
+/// Properties card data. Supply fields in display order (type, location,
+/// size or contents, modified, and original location for trashed items).
+#[derive(Clone, Debug)]
+pub struct Dialog {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: Option<IconName>,
+    pub fields: Vec<(String, String)>,
+}
+
+impl Dialog {
+    pub fn view<M: Clone>(
+        &self,
+        viewport: Size,
+        breakpoint: Breakpoint,
+        dismiss: M,
+        inside: M,
+    ) -> Node<M> {
+        let width = (viewport.width - 16.0).max(0.0);
+        let (width, y) = if breakpoint == Breakpoint::Compact {
+            (width, 64.0_f32.min(viewport.height / 4.0))
+        } else {
+            (width.min(340.0), viewport.height * 0.18)
+        };
+        let mut fields = Vec::new();
+        for (i, (label, value)) in self.fields.iter().enumerate() {
+            if i > 0 {
+                fields.push(Node::divider(Divider::horizontal()));
+            }
+            fields.push(
+                Node::row(
+                    Row::new(vec![
+                        text(label, 13.5, ColorToken::Text),
+                        Node::label(
+                            Label::new(value)
+                                .secondary()
+                                .ellipsis(true)
+                                .align(TextAlign::End),
+                        )
+                        .grow(1.0),
+                    ])
+                    .with_align(Align::Center)
+                    .with_gap(12.0)
+                    .with_padding(Insets::xy(12.0, 0.0)),
+                )
+                .height_px(40.0),
+            );
+        }
+        let fields = Node::panel_box(
+            PanelBox::new(Node::column(Column::new(fields)))
+                .with_background(ColorToken::WindowPanel)
+                .with_border(ColorToken::Edge)
+                .with_radii(Radii::uniform(12.0)),
+        )
+        .fill_width();
+        let button = Node::row(
+            Row::new(vec![Node::button(
+                Button::new("Close").on_click(dismiss.clone()),
+            )])
+            .with_justify(Justify::End),
+        )
+        .fill_width();
+        let card = glass(
+            Node::column(
+                Column::new(vec![
+                    header(&self.title, self.subtitle.as_deref(), self.icon).height_px(36.0),
+                    fields,
+                    button,
+                ])
+                .with_gap(12.0),
+            ),
+            18.0,
+            Insets::all(16.0),
+        )
+        .width_px(width)
+        .on_hover(inside.clone(), inside);
+        Node::stack(
+            Stack::new(vec![
+                scrim(0.0, dismiss),
+                placed(card, (viewport.width - width) * 0.5, y),
+            ])
+            .with_align(Align::Stretch, Align::Stretch),
+        )
+    }
+
+    pub fn dismisses(key: Key) -> bool {
+        key == Key::Escape
+    }
+}
+
+pub const OSD_DURATION: Duration = Duration::from_millis(1100);
+
+/// A single passive on-screen display. Replacing it restarts its expiry.
+#[derive(Clone, Debug)]
+pub struct OsdToast {
+    text: String,
+    icon: IconName,
+    expires: Instant,
+}
+
+impl OsdToast {
+    pub fn new(text: impl Into<String>, icon: IconName, now: Instant) -> Self {
+        Self {
+            text: text.into(),
+            icon,
+            expires: now + OSD_DURATION,
+        }
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.expires
+    }
+
+    pub fn view<M>(&self, viewport: Size, now: Instant) -> Option<Node<M>> {
+        if now >= self.expires {
+            return None;
+        }
+        let content = Node::row(
+            Row::new(vec![
+                glyph(self.icon, 22.0, ColorToken::Text),
+                Node::label(
+                    Label::new(&self.text).ellipsis(true).with_style(
+                        TextStyle::body()
+                            .with_size(14.0)
+                            .with_weight(FontWeight::Semibold),
+                    ),
+                ),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center),
+        );
+        Some(
+            Node::stack(
+                Stack::new(vec![glass(content, 18.0, Insets::xy(20.0, 14.0))])
+                    .with_align(Align::Center, Align::Center)
+                    .with_padding(Insets::new(0.0, 0.0, viewport.height * 0.2, 0.0)),
+            )
+            .fill_width()
+            .fill_height(),
+        )
+    }
+}
+
+const NAVIGATION_DURATION: Duration = Duration::from_millis(220);
+
+/// Compact sidebar overlay. The host uses its animation deadline only
+/// while opening or closing, and drops the view once it is closed.
+#[derive(Clone, Copy, Debug)]
+pub struct Drawer {
+    motion: Tween,
+}
+
+impl Default for Drawer {
+    fn default() -> Self {
+        Self {
+            motion: Tween::settled(0.0),
+        }
+    }
+}
+
+impl Drawer {
+    pub fn set_open(&mut self, open: bool, now: Instant, policy: MotionPolicy) {
+        self.motion
+            .retarget(u8::from(open) as f32, now, NAVIGATION_DURATION, policy);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.motion.to > 0.0
+    }
+
+    pub fn next_deadline(&self, now: Instant, policy: MotionPolicy) -> Option<Instant> {
+        frame_deadline(self.motion, now, policy)
+    }
+
+    pub fn view<M: Clone>(
+        &self,
+        content: Node<M>,
+        viewport: Size,
+        now: Instant,
+        dismiss: M,
+        inside: M,
+    ) -> Option<Node<M>> {
+        let progress = self.motion.value(now);
+        if progress <= 0.0 && !self.is_open() {
+            return None;
+        }
+        let width = (viewport.width * 0.8).min(280.0);
+        let panel = Node::panel_box(
+            PanelBox::new(content)
+                .with_glass(WidgetGlass::Glass { floating: true })
+                .with_radii(Radii {
+                    top_left: 0.0,
+                    top_right: 18.0,
+                    bottom_left: 0.0,
+                    bottom_right: 18.0,
+                })
+                .with_padding(Insets::new(16.0, 8.0, 10.0, 8.0)),
+        )
+        .width_px(width)
+        .height_px(viewport.height)
+        .on_hover(inside.clone(), inside);
+        Some(Node::stack(
+            Stack::new(vec![
+                scrim(progress * 0.28, dismiss),
+                placed(panel, (progress - 1.0) * (width + 12.0), 0.0),
+            ])
+            .with_align(Align::Stretch, Align::Stretch),
+        ))
+    }
+
+    pub fn dismisses(key: Key) -> bool {
+        key == Key::Escape
+    }
+}
+
+const MAX_PUSH_PAGES: usize = 16;
+
+/// Stores page identifiers. Callers build the visible page on demand.
+#[derive(Clone, Debug)]
+pub struct PushStack<Page> {
+    root: Page,
+    pages: Vec<(Page, String)>,
+    motion: Tween,
+}
+
+impl<Page> PushStack<Page> {
+    pub fn new(root: Page) -> Self {
+        Self {
+            root,
+            pages: Vec::new(),
+            motion: Tween::settled(0.0),
+        }
+    }
+
+    pub fn current(&self) -> &Page {
+        self.pages.last().map_or(&self.root, |(page, _)| page)
+    }
+
+    /// `back_label` names the page the caller is leaving.
+    pub fn push(
+        &mut self,
+        page: Page,
+        back_label: impl Into<String>,
+        now: Instant,
+        policy: MotionPolicy,
+    ) -> bool {
+        if self.pages.len() >= MAX_PUSH_PAGES {
+            return false;
+        }
+        self.pages.push((page, back_label.into()));
+        self.motion = Tween::start(1.0, 0.0, now, NAVIGATION_DURATION, policy);
+        true
+    }
+
+    pub fn pop(&mut self, now: Instant, policy: MotionPolicy) -> bool {
+        if self.pages.pop().is_none() {
+            return false;
+        }
+        self.motion = Tween::start(-1.0, 0.0, now, NAVIGATION_DURATION, policy);
+        true
+    }
+
+    pub fn next_deadline(&self, now: Instant, policy: MotionPolicy) -> Option<Instant> {
+        frame_deadline(self.motion, now, policy)
+    }
+
+    pub fn view<M>(&self, content: Node<M>, viewport: Size, now: Instant, back: M) -> Node<M> {
+        let mut children = Vec::new();
+        let mut toolbar = 0.0;
+        if let Some((_, back_label)) = self.pages.last() {
+            let row = Node::row(
+                Row::new(vec![
+                    glyph(IconName::ChevronLeft, 14.0, ColorToken::Accent),
+                    text(back_label, 15.0, ColorToken::Accent),
+                ])
+                .with_align(Align::Center)
+                .with_gap(8.0),
+            );
+            children.push(control(row, 40.0, 8.0, Insets::xy(12.0, 0.0), false).on_click(back));
+            toolbar = 40.0;
+        }
+        children.push(
+            Node::scroll(Scroll::vertical(content.fill_width()))
+                .fill_width()
+                .height_px((viewport.height - toolbar).max(0.0)),
+        );
+        Node::stack(Stack::new(vec![placed(
+            Node::column(Column::new(children)).width_px(viewport.width),
+            self.motion.value(now) * viewport.width,
+            0.0,
+        )]))
+        .fill_width()
+        .fill_height()
+    }
+}
+
+fn frame_deadline(motion: Tween, now: Instant, policy: MotionPolicy) -> Option<Instant> {
+    motion
+        .end_time()
+        .filter(|&end| end > now)
+        .map(|end| end.min(now + policy.frame_interval()))
+}

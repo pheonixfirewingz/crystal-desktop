@@ -1,133 +1,136 @@
-//! Shell menus on one glass surface: the power menu (Start and Quick
-//! Settings), a taskbar app's menu, and the desktop menu. Step 9 replaces
-//! these with the full context-menu model.
+//! Item models for the shell's shared menus.
 
-use crate::{
-    LAYOUT_FLOATING, LAYOUT_TILING, Msg, Power, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell,
-};
-use crystal_renderer::Theme;
-use crystal_ui::Fit;
-use crystal_ui::geom::Insets;
-use crystal_ui::icon::IconName;
-use crystal_ui::layout::Column;
-use crystal_ui::tree::Node;
-use crystal_ui::widgets::{menu, menu_item, menu_separator};
-
-/// Menu width.
-pub const WIDTH: f32 = 220.0;
-const ROW: i32 = 32;
-const SEPARATOR: i32 = 9;
-const PADDING: i32 = 6;
+use crate::{LAYOUT_FLOATING, LAYOUT_TILING, Power, Shell, Window, protocol};
+use crystal_ui::icon::{IconName, app_glyph};
+use crystal_ui::widgets::{MenuAction, MenuItem, MenuSpec};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Power(Power),
     Launch(&'static str),
+    Settings(&'static str),
     NewWindow(String),
     CloseWindows(String),
     Layout(u32),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Entry {
-    Item {
-        icon: IconName,
-        label: String,
-        action: Action,
+    Window {
+        id: (u64, u32),
+        request: u16,
+        value: Option<u32>,
     },
-    Separator,
+    Unavailable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Menu {
-    pub entries: Vec<Entry>,
-    pub fit: Fit,
+fn item(icon: IconName, label: &str, action: Action) -> MenuAction<Action> {
+    MenuAction::new(label, Some(icon), action)
 }
 
-fn item(icon: IconName, label: &str, action: Action) -> Entry {
-    Entry::Item {
-        icon,
-        label: label.into(),
-        action,
-    }
+pub fn power() -> MenuSpec<Action> {
+    MenuSpec::new(vec![
+        item(IconName::Lock, "Lock", Action::Power(Power::Lock)).into(),
+        item(IconName::Moon, "Sleep", Action::Power(Power::Sleep)).into(),
+        MenuItem::Separator,
+        item(
+            IconName::RotateLeft,
+            "Restart",
+            Action::Power(Power::Restart),
+        )
+        .into(),
+        item(
+            IconName::PowerOff,
+            "Shut down",
+            Action::Power(Power::ShutDown),
+        )
+        .destructive()
+        .into(),
+    ])
+    .with_header("Power", IconName::PowerOff)
 }
 
-impl Menu {
-    pub fn height(&self) -> i32 {
-        self.entries
-            .iter()
-            .map(|entry| match entry {
-                Entry::Item { .. } => ROW,
-                Entry::Separator => SEPARATOR,
-            })
-            .sum::<i32>()
-            + PADDING * 2
-    }
-}
-
-/// Lock, Sleep, Restart, Shut down.
-pub fn power(fit: Fit) -> Menu {
-    Menu {
-        entries: vec![
-            item(IconName::Lock, "Lock", Action::Power(Power::Lock)),
-            item(IconName::Moon, "Sleep", Action::Power(Power::Sleep)),
-            item(
-                IconName::RotateLeft,
-                "Restart",
-                Action::Power(Power::Restart),
-            ),
-            item(
-                IconName::PowerOff,
-                "Shut down",
-                Action::Power(Power::ShutDown),
-            ),
-        ],
-        fit,
-    }
-}
-
-/// "New window" and "Close window(s)" for a taskbar app.
-pub fn taskbar_app(key: &str, windows: usize, launchable: bool, fit: Fit) -> Menu {
+pub fn taskbar_app(shell: &Shell, key: &str) -> MenuSpec<Action> {
+    let app = shell.apps.iter().find(|app| app.id == key);
+    let windows = shell.taskbar_windows(key).len();
     let mut entries = Vec::new();
-    if launchable {
-        entries.push(item(
-            IconName::Plus,
-            "New window",
-            Action::NewWindow(key.into()),
-        ));
+    if app.is_some() {
+        entries.push(item(IconName::Plus, "New window", Action::NewWindow(key.into())).into());
     }
     if windows > 0 {
-        entries.push(item(
-            IconName::Xmark,
-            if windows == 1 {
-                "Close window"
-            } else {
-                "Close windows"
-            },
-            Action::CloseWindows(key.into()),
-        ));
+        let label = if windows == 1 {
+            "Close window"
+        } else {
+            "Close windows"
+        };
+        entries.push(
+            item(IconName::Xmark, label, Action::CloseWindows(key.into()))
+                .destructive()
+                .into(),
+        );
     }
-    Menu { entries, fit }
+    MenuSpec::new(entries).with_header(app.map_or(key, |app| &app.name), app_glyph(key).0)
 }
 
-/// The empty-desktop menu at output position `(x, y)`, kept 8px inside
-/// the screen and clear of the taskbar.
-pub fn desktop(shell: &Shell, x: i32, y: i32) -> Menu {
+pub fn desktop(shell: &Shell) -> MenuSpec<Action> {
+    let unavailable = |label, glyph| {
+        MenuAction::new(label, glyph, Action::Unavailable)
+            .disabled()
+            .into()
+    };
+    let submenu = |label: &str, glyph, items| MenuItem::Submenu {
+        label: label.into(),
+        glyph: Some(glyph),
+        items,
+    };
+    // Lattice owns desktop icons and file operations when its desktop layer arrives.
     let mut entries = vec![
+        submenu(
+            "View",
+            IconName::TableCellsLarge,
+            vec![
+                unavailable("Large icons", None),
+                unavailable("Medium icons", None),
+                unavailable("Small icons", None),
+                MenuItem::Separator,
+                unavailable("Show desktop icons", None),
+            ],
+        ),
+        submenu(
+            "Sort by",
+            IconName::ArrowDownAZ,
+            vec![
+                unavailable("Name", None),
+                unavailable("Date modified", None),
+            ],
+        ),
+        MenuItem::Separator,
+        submenu(
+            "New",
+            IconName::Plus,
+            vec![
+                unavailable("Folder", Some(IconName::FolderPlus)),
+                unavailable("Text file", Some(IconName::FileCirclePlus)),
+            ],
+        ),
+        item(IconName::Paste, "Paste", Action::Unavailable)
+            .with_shortcut("Ctrl+V")
+            .disabled()
+            .into(),
+        MenuItem::Separator,
         item(
             IconName::Terminal,
             "Open terminal",
             Action::Launch("crystal.onyx"),
-        ),
+        )
+        .with_shortcut("Super+Q")
+        .into(),
         item(
             IconName::Folder,
             "Open files",
             Action::Launch("crystal.lattice"),
-        ),
-        Entry::Separator,
+        )
+        .with_shortcut("Super+E")
+        .into(),
     ];
     if !shell.compact() {
-        entries.push(if shell.layout == LAYOUT_TILING {
+        let layout = if shell.layout == LAYOUT_TILING {
             item(
                 IconName::Clone,
                 "Switch to floating",
@@ -139,70 +142,129 @@ pub fn desktop(shell: &Shell, x: i32, y: i32) -> Menu {
                 "Switch to tiling",
                 Action::Layout(LAYOUT_TILING),
             )
-        });
-    }
-    entries.push(item(
-        IconName::Image,
-        "Change wallpaper",
-        Action::Launch("crystal.refract"),
-    ));
-    entries.push(item(
-        IconName::Gear,
-        "Personalize",
-        Action::Launch("crystal.refract"),
-    ));
-    let mut menu = Menu {
-        entries,
-        fit: Fit {
-            x: 0,
-            y: 0,
-            from_bottom: false,
-        },
-    };
-    let (width, height) = (shell.output.0 as i32, shell.output.1 as i32);
-    let top = if shell.compact() {
-        Theme::PHONE_STATUS_HEIGHT as i32 + 8
-    } else {
-        8
-    };
-    let bottom = height
-        - if shell.compact() {
-            Theme::PHONE_TASKBAR_RESERVE as i32
-        } else {
-            Theme::TASKBAR_RESERVE as i32
         };
-    let x = x.clamp(8, (width - WIDTH as i32 - 8).max(8));
-    let y = y.clamp(top, (bottom - menu.height()).max(top));
-    menu.fit = Fit {
-        x: x - SHADOW_SIDE,
-        y: y - SHADOW_TOP,
-        from_bottom: false,
+        entries.push(layout.with_shortcut("Super+⇧+Space").into());
+    }
+    entries.extend([
+        MenuItem::Separator,
+        item(
+            IconName::Image,
+            "Change wallpaper",
+            Action::Settings("wallpaper"),
+        )
+        .into(),
+        item(
+            IconName::Display,
+            "Display settings",
+            Action::Settings("display"),
+        )
+        .into(),
+        item(
+            IconName::Gear,
+            "Personalize",
+            Action::Settings("appearance"),
+        )
+        .into(),
+    ]);
+    let mut spec = MenuSpec::new(entries).with_header("Desktop", IconName::Display);
+    let wallpaper = &shell.config.current().wallpaper;
+    let title = match wallpaper.as_str() {
+        "aurora" => "Aurora",
+        "midnight" => "Midnight",
+        "dusk" => "Dusk",
+        "ember" => "Ember",
+        "snow" => "Snow",
+        "nebula" => "Nebula",
+        _ => "Custom",
     };
-    menu
+    spec.subtitle = Some(format!("{title} wallpaper"));
+    spec
 }
 
-pub fn view(shell: &Shell) -> Node<Msg> {
-    let Some(current) = &shell.menu else {
-        return Node::column(Column::new(Vec::new()));
-    };
-    let rows = current
-        .entries
-        .iter()
-        .map(|entry| match entry {
-            Entry::Item {
+pub fn window(shell: &Shell, window: &Window) -> MenuSpec<Action> {
+    let id = window.id();
+    let request = |request, value| Action::Window { id, request, value };
+    let mut entries = Vec::new();
+    if shell.layout == LAYOUT_TILING && !shell.compact() {
+        let (label, icon) = if window.floating {
+            ("Tile window", IconName::TableColumns)
+        } else {
+            ("Float window", IconName::Clone)
+        };
+        entries.push(
+            item(
                 icon,
                 label,
-                action,
-            } => menu_item(Some(*icon), label, None, false, Msg::Menu(action.clone())),
-            Entry::Separator => menu_separator(),
-        })
-        .collect();
-    Node::column(
-        Column::new(vec![menu(rows, WIDTH)]).with_padding(Insets::new(
-            SHADOW_TOP as f32,
-            SHADOW_SIDE as f32,
-            SHADOW_BOTTOM as f32,
-            SHADOW_SIDE as f32,
-        )),
-    )
+                request(
+                    protocol::SHELL_REQ_SET_FLOATING,
+                    Some(u32::from(!window.floating)),
+                ),
+            )
+            .with_shortcut("Super+V")
+            .into(),
+        );
+    }
+    if (window.floating || shell.layout == LAYOUT_FLOATING) && !shell.compact() {
+        let (label, icon) = if window.maximized {
+            ("Restore", IconName::WindowRestore)
+        } else {
+            ("Maximize", IconName::Maximize)
+        };
+        entries.push(
+            item(
+                icon,
+                label,
+                request(
+                    protocol::SHELL_REQ_SET_MAXIMIZED,
+                    Some(u32::from(!window.maximized)),
+                ),
+            )
+            .into(),
+        );
+    }
+    let fullscreen = if window.fullscreen {
+        "Leave fullscreen"
+    } else {
+        "Fullscreen"
+    };
+    entries.push(
+        item(
+            IconName::Expand,
+            fullscreen,
+            request(
+                protocol::SHELL_REQ_SET_FULLSCREEN,
+                Some(u32::from(!window.fullscreen)),
+            ),
+        )
+        .with_shortcut("Super+F")
+        .into(),
+    );
+    entries.push(MenuItem::Separator);
+    for workspace in 0..crate::taskbar::workspace_count(shell) {
+        if workspace == window.workspace {
+            continue;
+        }
+        let number = workspace + 1;
+        entries.push(
+            MenuAction::new(
+                format!("Move to workspace {number}"),
+                None,
+                request(protocol::SHELL_REQ_MOVE_TO_WORKSPACE, Some(workspace)),
+            )
+            .with_shortcut(format!("Super+⇧+{number}"))
+            .into(),
+        );
+    }
+    entries.push(MenuItem::Separator);
+    entries.push(
+        item(
+            IconName::Xmark,
+            "Close",
+            request(protocol::SHELL_REQ_CLOSE, None),
+        )
+        .with_shortcut("Super+C")
+        .destructive()
+        .into(),
+    );
+    MenuSpec::new(entries).with_header(&window.title, app_glyph(&window.app_id).0)
 }
