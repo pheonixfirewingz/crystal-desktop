@@ -10,5 +10,8 @@ crystal-sys = { path = "../crystal-sys" }
 crystal-config = { path = "../crystal-config" }
 crystal-ui = { path = "../crystal-ui" }
 
+[dev-dependencies]
+crystal-renderer = { path = "../crystal-renderer" }
+
 [lints]
 workspace = true

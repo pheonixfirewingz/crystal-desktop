@@ -236,3 +236,28 @@ the Crystal config file, and running shells pick up changes through
 inotify. Other surfaces that change the same setting stay in sync: Wi-Fi,
 Bluetooth, volume, brightness, Do not disturb, and Power saver with Quick
 Settings, and the window layout with the taskbar button.
+
+## Native backend coverage
+
+The web demo uses representative data to show each layout. In a native session,
+Refract displays data from available services and marks missing values as
+unavailable. Telemetry such as app battery use, per-category storage, permission
+history, and update progress has no native provider yet.
+
+Wi-Fi requests a scan from the open page and joins saved supplicant profiles.
+Creating profiles and entering credentials are still pending. The Bluetooth
+page uses the adapter's existing name and scopes BlueZ discovery to its bus
+connection. Output volume, mute, and backlight can be applied live. Input
+audio and device selection need additional mixer support.
+
+Layout changes travel through the watched configuration to the trusted shell,
+which sends the compositor's layout request. The native wallpaper file
+control accepts a PNG path. Built-in thumbnails use the matching wallpaper's
+adaptive text colour. Custom wallpaper thumbnails and a graphical file
+chooser are pending.
+
+Preferences with no native consumer are saved for later use. Account
+administration, storage cleanup, and update actions need their respective
+services. The clock display uses the system's local time and the configured
+12- or 24-hour format. Changing the host time zone or time-sync service is
+outside the current backend.

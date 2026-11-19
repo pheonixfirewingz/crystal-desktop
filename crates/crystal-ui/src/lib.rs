@@ -13,6 +13,7 @@
 //! - Basic [`widgets`] (`Label`, `Icon`, `Button`, `IconButton`, `Chip`, `Divider`)
 
 pub mod anim;
+pub mod apps;
 pub mod client;
 pub mod dbus;
 pub mod event;
@@ -23,7 +24,9 @@ pub mod pulse;
 pub mod text;
 pub mod theme;
 pub mod tree;
+pub mod wallpaper;
 pub mod widgets;
+pub mod wifi;
 
 use anim::{Animator, MotionPolicy};
 use client::{RuntimeEvent, WaylandRuntime};
@@ -197,10 +200,12 @@ enum SurfaceAction {
     Place(SurfaceId, i32, i32),
     Resize(SurfaceId, u32, u32),
     Opacity(SurfaceId, f32),
+    Title(SurfaceId, String),
     Fit(SurfaceId, Fit),
     ShellRequest(u16, Vec<WireArg>),
     SetClipboard(String),
     RequestClipboard,
+    CancelClipboard,
 }
 
 /// Placement of a shell surface whose height follows its content: `x` and
@@ -218,6 +223,7 @@ pub struct Fit {
 pub struct UpdateCx {
     surface: SurfaceId,
     pointer: Option<crate::geom::Point>,
+    modifiers: Modifiers,
     breakpoint: Option<Breakpoint>,
     quit: bool,
     actions: Vec<SurfaceAction>,
@@ -232,6 +238,7 @@ impl UpdateCx {
         Self {
             surface,
             pointer: None,
+            modifiers: Modifiers::default(),
             breakpoint: None,
             quit: false,
             actions: Vec::new(),
@@ -247,6 +254,15 @@ impl UpdateCx {
     }
 
     /// Last pointer position on the surface that delivered this widget message.
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.actions
+            .push(SurfaceAction::Title(self.surface, title.into()));
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
     pub fn pointer(&self) -> Option<crate::geom::Point> {
         self.pointer
     }
@@ -370,6 +386,11 @@ impl UpdateCx {
         self.actions.push(SurfaceAction::RequestClipboard);
     }
 
+    /// Discards a pending paste when its intended editor is replaced.
+    pub fn cancel_clipboard(&mut self) {
+        self.actions.push(SurfaceAction::CancelClipboard);
+    }
+
     /// Clipboard payloads queued by the app (tests).
     pub fn clipboard_sets(&self) -> Vec<&str> {
         self.actions
@@ -390,6 +411,17 @@ impl UpdateCx {
 
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
         self.motion_policy = Some(policy);
+    }
+
+    /// Apply the shared text and transparency preferences to all app surfaces.
+    pub fn apply_accessibility(&mut self, config: &crystal_config::Config) {
+        self.set_text_scale(match config.preference("text_size", "Default") {
+            "Large" => 1.15,
+            "Larger" => 1.30,
+            _ => 1.0,
+        });
+        self.set_bold_text(config.preference("bold_text", "off") == "on");
+        self.set_reduce_transparency(config.blur == 0 || config.quick.power_saver);
     }
 
     pub fn set_text_scale(&mut self, scale: f32) {
@@ -442,6 +474,9 @@ pub trait App {
         Redraw::None
     }
 
+    /// Called after the primary surface receives its effective layout breakpoint.
+    fn on_breakpoint(&mut self, _breakpoint: Breakpoint, _cx: &mut UpdateCx) {}
+
     /// Called when an asynchronous clipboard read completes after
     /// [`UpdateCx::request_clipboard`].
     fn on_clipboard(&mut self, _text: String, _cx: &mut UpdateCx) -> Redraw {
@@ -491,6 +526,10 @@ pub trait App {
         _cx: &mut UpdateCx,
     ) -> Option<Redraw> {
         None
+    }
+
+    fn on_keyboard_focus(&mut self, _focused: bool, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
     }
 
     fn sources(&self) -> SourceSet<'_> {
@@ -551,12 +590,24 @@ pub struct SurfaceState<Msg> {
     fit_dirty: bool,
     placed: Option<(i32, i32)>,
     pixels: Vec<u32>,
+    direct_shm: bool,
     damage: DamageList,
     last_glass_regions: Vec<GlassRegion>,
 }
 
 impl<Msg> SurfaceState<Msg> {
     pub fn new(id: SurfaceId, width: u32, height: u32, scale: Scale, argb: bool) -> Self {
+        Self::new_surface(id, width, height, scale, argb, false)
+    }
+
+    fn new_surface(
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        scale: Scale,
+        argb: bool,
+        direct_shm: bool,
+    ) -> Self {
         let w = width.max(1);
         let h = height.max(1);
         Self {
@@ -578,7 +629,12 @@ impl<Msg> SurfaceState<Msg> {
             fit: None,
             fit_dirty: false,
             placed: None,
-            pixels: vec![0; w as usize * h as usize],
+            pixels: if direct_shm {
+                Vec::new()
+            } else {
+                vec![0; w as usize * h as usize]
+            },
+            direct_shm,
             damage: DamageList::new(),
             last_glass_regions: Vec::new(),
         }
@@ -624,7 +680,7 @@ impl<Msg> SurfaceState<Msg> {
         self.scale = scale;
         self.configured = true;
         let needed = w as usize * h as usize;
-        if self.pixels.len() != needed {
+        if !self.direct_shm && self.pixels.len() != needed {
             self.pixels.resize(needed, self.background_pixel());
         }
         if size_changed {
@@ -704,6 +760,23 @@ impl<Msg> SurfaceState<Msg> {
     where
         Msg: Clone,
     {
+        let mut pixels = std::mem::take(&mut self.pixels);
+        let frame = self.render_into(text, icons, now, &mut pixels, DamageList::new());
+        self.pixels = pixels;
+        frame
+    }
+
+    fn render_into(
+        &mut self,
+        text: &mut TextEngine,
+        icons: &mut IconCache,
+        now: Instant,
+        pixels: &mut [u32],
+        stale: DamageList,
+    ) -> RenderedFrame
+    where
+        Msg: Clone,
+    {
         let viewport = self.viewport_logical();
         let bp = self.breakpoint();
         self.tree.arm_pending_scrollbars(now, self.motion_policy);
@@ -719,11 +792,13 @@ impl<Msg> SurfaceState<Msg> {
 
         let bg = self.background_pixel();
         let damage_rects = self.damage.as_slice().to_vec();
-        if !damage_rects.is_empty() {
+        self.damage.extend(stale.as_slice().iter().copied());
+        self.damage.clip_to(bounds);
+        if !self.damage.as_slice().is_empty() {
             let (w, h) = self.viewport_px;
-            for &dmg in &damage_rects {
-                clear_rect(&mut self.pixels, w, dmg, bg);
-                let mut canvas = Canvas::new(&mut self.pixels, w, h);
+            for &dmg in self.damage.as_slice() {
+                clear_rect(pixels, w, dmg, bg);
+                let mut canvas = Canvas::new(pixels, w, h);
                 paint_tree(
                     &mut self.tree,
                     &mut canvas,
@@ -735,6 +810,17 @@ impl<Msg> SurfaceState<Msg> {
                     bp,
                     now,
                 );
+            }
+            if self.direct_shm && self.opacity < 1.0 {
+                let alpha = (self.opacity * 255.0).round() as u32;
+                for rect in self.damage.as_slice() {
+                    for y in rect.y as usize..rect.y as usize + rect.height as usize {
+                        let start = y * w as usize + rect.x as usize;
+                        for pixel in &mut pixels[start..start + rect.width as usize] {
+                            *pixel = client::scale_premultiplied(*pixel, alpha);
+                        }
+                    }
+                }
             }
             self.tree.clear_paint_flags();
             self.damage.clear();
@@ -914,6 +1000,10 @@ pub struct RunOptions {
     pub extra_surfaces: Vec<(SurfaceId, SurfaceSpec)>,
     pub scale: Scale,
     pub font_override: Option<Arc<[u8]>>,
+    /// Skip the companion monospace face in an app that uses only UI text.
+    pub ui_font_only: bool,
+    /// Paint the primary surface directly into released Wayland buffers.
+    pub direct_shm: bool,
     pub stats: Option<Arc<RunStats>>,
     /// An already-connected compositor socket (the trusted shell's inherited
     /// descriptor) used instead of `WAYLAND_DISPLAY`.
@@ -941,6 +1031,12 @@ pub fn run_with_options<A: App>(
         Some(bytes) => {
             TextEngine::from_font(crystal_renderer::SoftwareFont::from_bytes(bytes.clone())?)
         }
+        None if options.ui_font_only => {
+            let path = crystal_renderer::default_font_path().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no supported system font found")
+            })?;
+            TextEngine::from_font(crystal_renderer::SoftwareFont::open(&path)?)
+        }
         None => TextEngine::open_default()?,
     };
     let mut icons = IconCache::new();
@@ -960,7 +1056,14 @@ pub fn run_with_options<A: App>(
             .scale
             .to_physical_u32(spec.initial_size.1 as f32)
             .max(1);
-        let mut st = SurfaceState::new(id, phys_w, phys_h, options.scale, spec.argb);
+        let mut st = SurfaceState::new_surface(
+            id,
+            phys_w,
+            phys_h,
+            options.scale,
+            spec.argb,
+            id == SurfaceId::PRIMARY && options.direct_shm,
+        );
         st.apply_tokens(initial_tokens);
         st.set_output_breakpoint(initial_breakpoint);
         if matches!(
@@ -1028,6 +1131,10 @@ pub fn run_with_options<A: App>(
                         let viewport = st.viewport_logical();
                         let scale = st.scale;
                         let mut cx = UpdateCx::new(surface);
+                        cx.breakpoint = Some(st.breakpoint());
+                        if surface == SurfaceId::PRIMARY {
+                            app.on_breakpoint(st.breakpoint(), &mut cx);
+                        }
                         let redraw = app.on_configure(surface, viewport, scale, &text, &mut cx);
                         if let Some(st) = surfaces.get_mut(&surface) {
                             mark_one(st, redraw);
@@ -1056,6 +1163,10 @@ pub fn run_with_options<A: App>(
                     for st in surfaces.values_mut() {
                         st.set_output_breakpoint(Some(bp));
                     }
+                    let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                    cx.breakpoint = Some(bp);
+                    app.on_breakpoint(bp, &mut cx);
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Close { surface } | RuntimeEvent::PopupDone { surface } => {
                     let mut cx = UpdateCx::new(surface);
@@ -1215,7 +1326,16 @@ pub fn run_with_options<A: App>(
                         &mut running,
                     );
                 }
-                RuntimeEvent::KeyboardEnter { .. } | RuntimeEvent::KeyboardLeave { .. } => {}
+                RuntimeEvent::KeyboardEnter { surface }
+                | RuntimeEvent::KeyboardLeave { surface } => {
+                    let focused = matches!(ev, RuntimeEvent::KeyboardEnter { .. });
+                    let mut cx = UpdateCx::new(surface);
+                    let redraw = app.on_keyboard_focus(focused, &mut cx);
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        mark_one(st, redraw);
+                    }
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                }
                 RuntimeEvent::Modifiers { depressed, locked } => {
                     modifiers = Modifiers::from_wayland(depressed, locked);
                     for st in surfaces.values_mut() {
@@ -1264,12 +1384,25 @@ pub fn run_with_options<A: App>(
             break;
         }
 
-        // 1b. Drain any completed clipboard paste transfer.
-        if let Some(clip_text) = runtime.take_clipboard_text()? {
-            let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
-            let redraw = app.on_clipboard(clip_text, &mut cx);
-            app_redraw = app_redraw.max(redraw);
-            apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+        // Do not deliver an old paste if input requested a different one or
+        // removed its editor. The queued action drops the old read descriptor.
+        if !pending_actions.iter().any(|action| {
+            matches!(
+                action,
+                SurfaceAction::RequestClipboard | SurfaceAction::CancelClipboard
+            )
+        }) {
+            match runtime.take_clipboard_text() {
+                Ok(Some(clip_text)) => {
+                    let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                    let redraw = app.on_clipboard(clip_text, &mut cx);
+                    app_redraw = app_redraw.max(redraw);
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => return Err(error),
+            }
         }
 
         // 2. Dispatch ready App::sources().
@@ -1399,20 +1532,35 @@ pub fn run_with_options<A: App>(
             if !st.configured || st.frame_pending || !st.has_pending_work() {
                 continue;
             }
-            let frame = st.render(&mut text, &mut icons, now);
+            let (slot, frame) = if st.direct_shm {
+                let Some((slot, frame)) =
+                    runtime.paint_shm(sid, st.viewport_px, st.argb, |pixels, stale| {
+                        st.render_into(&mut text, &mut icons, now, pixels, stale)
+                    })?
+                else {
+                    continue;
+                };
+                (Some(slot), frame)
+            } else {
+                (None, st.render(&mut text, &mut icons, now))
+            };
             if frame.glass_regions_changed {
                 runtime.set_glass_regions(sid, st.glass_regions())?;
             }
             if !frame.damage.is_empty() {
-                runtime.commit_damage(
-                    sid,
-                    frame.width,
-                    frame.height,
-                    st.argb,
-                    st.pixels(),
-                    &frame.damage,
-                    st.opacity,
-                )?;
+                if let Some(slot) = slot {
+                    runtime.present_shm(sid, slot, &frame.damage)?;
+                } else {
+                    runtime.commit_damage(
+                        sid,
+                        frame.width,
+                        frame.height,
+                        st.argb,
+                        st.pixels(),
+                        &frame.damage,
+                        st.opacity,
+                    )?;
+                }
                 st.frame_pending = true;
                 if let Some(stats) = &options.stats {
                     stats.frames_committed.fetch_add(1, Ordering::Relaxed);
@@ -1474,6 +1622,7 @@ fn dispatch_messages<A: App>(
         let mut cx = UpdateCx::new(surface);
         if let Some(state) = surfaces.get(&surface) {
             cx.pointer = state.input.pointer();
+            cx.modifiers = state.input.modifiers();
             cx.breakpoint = Some(state.breakpoint());
         }
         let redraw = app.update(msg, &mut cx);
@@ -1610,6 +1759,7 @@ fn process_surface_actions<Msg>(
                     st.configure(pw, ph, scale);
                 }
             }
+            SurfaceAction::Title(id, title) => runtime.set_title(id, &title)?,
             SurfaceAction::Opacity(id, opacity) => {
                 if let Some(st) = surfaces.get_mut(&id) {
                     st.set_opacity(opacity);
@@ -1627,6 +1777,7 @@ fn process_surface_actions<Msg>(
             SurfaceAction::SetClipboard(text) => {
                 let _ = runtime.set_clipboard_text(&text);
             }
+            SurfaceAction::CancelClipboard => runtime.cancel_clipboard(),
             SurfaceAction::RequestClipboard => {
                 let _ = runtime.request_clipboard_text();
             }

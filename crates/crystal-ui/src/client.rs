@@ -1019,7 +1019,7 @@ impl ShmSlot {
 }
 
 /// `pixel` (premultiplied ARGB) with every channel scaled by `alpha`/255.
-fn scale_premultiplied(pixel: u32, alpha: u32) -> u32 {
+pub(crate) fn scale_premultiplied(pixel: u32, alpha: u32) -> u32 {
     let scale = |shift: u32| ((((pixel >> shift) & 255) * alpha + 127) / 255) << shift;
     scale(24) | scale(16) | scale(8) | scale(0)
 }
@@ -1458,6 +1458,18 @@ impl WaylandRuntime {
         self.connection.send(surf.wl_surface, 0, Arguments::new())
     }
 
+    pub(crate) fn set_title(&mut self, id: SurfaceId, title: &str) -> io::Result<()> {
+        if let Some(toplevel) = self
+            .surfaces
+            .get(&id)
+            .and_then(|surface| surface.xdg_toplevel)
+        {
+            self.connection
+                .send(toplevel, 2, Arguments::new().string(title))?;
+        }
+        Ok(())
+    }
+
     pub fn wl_surface_id(&self, id: SurfaceId) -> Option<u32> {
         self.surfaces.get(&id).map(|s| s.wl_surface)
     }
@@ -1514,8 +1526,6 @@ impl WaylandRuntime {
             return Ok(());
         }
 
-        // Allocate any new Wayland IDs up front before mutably borrowing `surfaces`.
-        let callback_id = self.allocate_id();
         let (wl_surface, chosen_slot) = {
             let surf = self
                 .surfaces
@@ -1542,64 +1552,7 @@ impl WaylandRuntime {
         };
 
         let buffer_id = if let Some(slot_idx) = chosen_slot {
-            let needs_alloc = {
-                let surf = self.surfaces.get(&id).unwrap();
-                surf.slots[slot_idx]
-                    .as_ref()
-                    .is_none_or(|s| s.width != width || s.height != height || s.argb != argb)
-            };
-            if needs_alloc {
-                let old_slot = self.surfaces.get_mut(&id).unwrap().slots[slot_idx].take();
-                if let Some(old) = old_slot {
-                    self.buffer_to_slot.remove(&old.buffer_id);
-                    let _ = self.connection.send(old.buffer_id, 0, Arguments::new());
-                    let _ = self.connection.send(old.pool_id, 1, Arguments::new());
-                }
-                let pool_id = self.allocate_id();
-                let new_buf_id = self.allocate_id();
-                let byte_len = expected * 4;
-                let file = crystal_sys::shm::memfd("crystal-ui-slot")?;
-                file.set_len(byte_len as u64)?;
-                let mapping = crystal_sys::shm::Mapping::new(file.as_fd(), byte_len, 0)?;
-                self.connection.send_fd(
-                    SHM,
-                    0,
-                    Arguments::new().new_id(pool_id).int(byte_len as i32),
-                    file.as_fd(),
-                )?;
-                self.connection.send(
-                    pool_id,
-                    0,
-                    Arguments::new()
-                        .new_id(new_buf_id)
-                        .int(0)
-                        .int(width as i32)
-                        .int(height as i32)
-                        .int((width * 4) as i32)
-                        .uint(u32::from(!argb)),
-                )?;
-                let mut pending_sync = DamageList::new();
-                pending_sync.push(Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                });
-                let slot = ShmSlot {
-                    pool_id,
-                    buffer_id: new_buf_id,
-                    _file: file,
-                    mapping,
-                    width,
-                    height,
-                    argb,
-                    busy: false,
-                    pending_sync,
-                };
-                self.buffer_to_slot.insert(new_buf_id, (id, slot_idx));
-                self.surfaces.get_mut(&id).unwrap().slots[slot_idx] = Some(slot);
-            }
-
+            self.ensure_slot(id, slot_idx, width, height, argb)?;
             let surf = self.surfaces.get_mut(&id).unwrap();
             let slot = surf.slots[slot_idx].as_mut().unwrap();
             slot.sync_damage(pixels, opacity);
@@ -1644,6 +1597,139 @@ impl WaylandRuntime {
             buf_id
         };
 
+        self.commit_slot(id, wl_surface, buffer_id, damage)
+    }
+
+    fn ensure_slot(
+        &mut self,
+        id: SurfaceId,
+        slot_idx: usize,
+        width: u32,
+        height: u32,
+        argb: bool,
+    ) -> io::Result<()> {
+        let needs_alloc = {
+            let surf = self.surfaces.get(&id).unwrap();
+            surf.slots[slot_idx]
+                .as_ref()
+                .is_none_or(|s| s.width != width || s.height != height || s.argb != argb)
+        };
+        if needs_alloc {
+            let old_slot = self.surfaces.get_mut(&id).unwrap().slots[slot_idx].take();
+            if let Some(old) = old_slot {
+                self.buffer_to_slot.remove(&old.buffer_id);
+                let _ = self.connection.send(old.buffer_id, 0, Arguments::new());
+                let _ = self.connection.send(old.pool_id, 1, Arguments::new());
+            }
+            let pool_id = self.allocate_id();
+            let new_buf_id = self.allocate_id();
+            let byte_len = width as usize * height as usize * 4;
+            let file = crystal_sys::shm::memfd("crystal-ui-slot")?;
+            file.set_len(byte_len as u64)?;
+            let mapping = crystal_sys::shm::Mapping::new(file.as_fd(), byte_len, 0)?;
+            self.connection.send_fd(
+                SHM,
+                0,
+                Arguments::new().new_id(pool_id).int(byte_len as i32),
+                file.as_fd(),
+            )?;
+            self.connection.send(
+                pool_id,
+                0,
+                Arguments::new()
+                    .new_id(new_buf_id)
+                    .int(0)
+                    .int(width as i32)
+                    .int(height as i32)
+                    .int((width * 4) as i32)
+                    .uint(u32::from(!argb)),
+            )?;
+            let mut pending_sync = DamageList::new();
+            pending_sync.push(Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            });
+            let slot = ShmSlot {
+                pool_id,
+                buffer_id: new_buf_id,
+                _file: file,
+                mapping,
+                width,
+                height,
+                argb,
+                busy: false,
+                pending_sync,
+            };
+            self.buffer_to_slot.insert(new_buf_id, (id, slot_idx));
+            self.surfaces.get_mut(&id).unwrap().slots[slot_idx] = Some(slot);
+        }
+
+        Ok(())
+    }
+
+    /// Paint into a released client-owned buffer. A second slot is only
+    /// allocated when the compositor still holds the first.
+    pub(crate) fn paint_shm<T>(
+        &mut self,
+        id: SurfaceId,
+        dimensions: (u32, u32),
+        argb: bool,
+        paint: impl FnOnce(&mut [u32], DamageList) -> T,
+    ) -> io::Result<Option<(usize, T)>> {
+        let (width, height) = dimensions;
+        let slots = &self.surfaces[&id].slots;
+        let idle = slots
+            .iter()
+            .position(|slot| {
+                slot.as_ref().is_some_and(|s| {
+                    !s.busy && (s.width, s.height, s.argb) == (width, height, argb)
+                })
+            })
+            .or_else(|| {
+                slots
+                    .iter()
+                    .position(|slot| slot.as_ref().is_none_or(|s| !s.busy))
+            });
+        let Some(index) = idle else { return Ok(None) };
+        self.ensure_slot(id, index, width, height, argb)?;
+        let slot = self.surfaces.get_mut(&id).unwrap().slots[index]
+            .as_mut()
+            .unwrap();
+        let stale = std::mem::take(&mut slot.pending_sync);
+        // SAFETY: every bit pattern is a valid u32; the memfd mapping starts
+        // on a page boundary and was sized for exactly width * height pixels.
+        let (prefix, pixels, suffix) = unsafe { slot.mapping.bytes_mut().align_to_mut::<u32>() };
+        assert!(prefix.is_empty() && suffix.is_empty());
+        Ok(Some((index, paint(pixels, stale))))
+    }
+
+    pub(crate) fn present_shm(
+        &mut self,
+        id: SurfaceId,
+        index: usize,
+        damage: &[Rect],
+    ) -> io::Result<()> {
+        let surface = self.surfaces.get_mut(&id).unwrap();
+        let wl_surface = surface.wl_surface;
+        let slot = surface.slots[index].as_mut().unwrap();
+        slot.busy = true;
+        let buffer = slot.buffer_id;
+        if let Some(other) = &mut surface.slots[1 - index] {
+            other.pending_sync.extend(damage.iter().copied());
+        }
+        self.commit_slot(id, wl_surface, buffer, damage)
+    }
+
+    fn commit_slot(
+        &mut self,
+        id: SurfaceId,
+        wl_surface: u32,
+        buffer_id: u32,
+        damage: &[Rect],
+    ) -> io::Result<()> {
+        let callback_id = self.allocate_id();
         self.connection.send(
             wl_surface,
             1,
@@ -1749,7 +1835,12 @@ impl WaylandRuntime {
         Ok(true)
     }
 
+    pub(crate) fn cancel_clipboard(&mut self) {
+        self.pending_paste = None;
+    }
+
     pub fn request_clipboard_text(&mut self) -> io::Result<bool> {
+        self.cancel_clipboard();
         let Some(offer) = self.selection_offer else {
             return Ok(false);
         };

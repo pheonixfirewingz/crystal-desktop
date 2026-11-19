@@ -9,7 +9,7 @@
 //! boundary and the banner's deadline, plus animation frames while a
 //! popover or the banner moves.
 
-mod apps;
+use crystal_ui::apps;
 mod menu;
 mod notify;
 mod quick;
@@ -17,7 +17,7 @@ mod recent;
 mod start;
 mod status;
 mod taskbar;
-mod wallpaper;
+use crystal_ui::wallpaper;
 
 use apps::AppEntry;
 use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
@@ -159,6 +159,8 @@ const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
 const SOURCE_PULSE: u32 = 3;
 const SOURCE_NOTIFY: u32 = 4;
+const SOURCE_WIFI: u32 = 5;
+const SOURCE_ROUTE: u32 = 6;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -334,6 +336,8 @@ pub struct Shell {
     dock_y: Option<i32>,
     pub output: (u32, u32),
     pub status: Status,
+    wifi_status: Option<crystal_ui::wifi::Status>,
+    route_status: Option<crystal_sys::route::Monitor>,
     uevents: Option<crystal_sys::uevent::UeventSocket>,
     /// Whether uevents wake the shell. After one batch the socket leaves the
     /// poll set until the next minute, so a chatty battery driver (some
@@ -464,13 +468,24 @@ impl Shell {
             if let Err(error) = self.config.save(config) {
                 eprintln!("crystal-shell: cannot save the configuration: {error}");
             }
+            self.apply_wifi_from_config();
             self.applied_quick = self.config.current().quick;
+        }
+    }
+
+    fn apply_wifi_from_config(&self) {
+        if self.quick().wifi != self.applied_quick.wifi
+            && let Some(status) = &self.wifi_status
+            && let Err(error) = status.set_connected(self.quick().wifi)
+        {
+            eprintln!("crystal-shell: failed to change Wi-Fi state: {error}");
         }
     }
 
     /// Applies volume and brightness that another program (Refract) wrote
     /// to the configuration.
     fn apply_quick_from_config(&mut self) {
+        self.apply_wifi_from_config();
         let quick = *self.quick();
         if quick.volume != self.applied_quick.volume
             && let Some(sink) = self.status.sink.clone()
@@ -487,11 +502,26 @@ impl Shell {
     }
 
     fn reload_config(&mut self, cx: &mut UpdateCx) {
+        let layout_before = self
+            .config
+            .current()
+            .preference("window_layout", "")
+            .to_owned();
         match self.config.reload() {
             Ok(changed) => {
                 self.config_error = None;
                 if changed {
                     self.apply_quick_from_config();
+                    let layout = self.config.current().preference("window_layout", "");
+                    if layout != layout_before {
+                        match layout {
+                            "Tiling" => self.set_layout(LAYOUT_TILING, cx),
+                            "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
+                            _ => {}
+                        }
+                    }
+                    self.status
+                        .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
                     self.status.refresh_sink();
                     self.status.refresh_backlight();
                     self.invalidate_chrome(cx);
@@ -504,6 +534,7 @@ impl Shell {
             }
         }
         cx.set_motion_policy(self.motion_policy());
+        cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         self.sync_config_error(cx);
         if self.panel() == Some(Panel::Centre) {
@@ -1155,6 +1186,9 @@ impl Shell {
         let output_changed = output != self.output;
         self.workspace = workspace;
         self.focus = focus;
+        if self.layout != layout && phone == 0 {
+            self.persist_layout(layout);
+        }
         self.layout = layout;
         self.occupancy = occupancy;
         self.phone = phone;
@@ -1315,7 +1349,6 @@ impl Shell {
 
     /// Values without an event source are sampled when a panel shows them.
     fn refresh_on_open(&mut self) {
-        self.status.refresh_network();
         if self.pulse.is_none() {
             self.status.refresh_sink();
         }
@@ -1398,11 +1431,31 @@ impl Shell {
         }
     }
 
+    fn persist_layout(&mut self, mode: u32) {
+        let layout = if mode == LAYOUT_FLOATING {
+            "Floating"
+        } else {
+            "Tiling"
+        };
+        if self.config.current().preference("window_layout", "Tiling") == layout {
+            return;
+        }
+        let _ = self.config.reload();
+        let mut config = self.config.current().clone();
+        config
+            .preferences
+            .insert("window_layout".into(), layout.into());
+        if let Err(error) = self.config.save(config) {
+            eprintln!("crystal-shell: cannot save window layout: {error}");
+        }
+    }
+
     fn set_layout(&mut self, mode: u32, cx: &mut UpdateCx) {
         if self.compact() {
             return;
         }
         self.layout = mode;
+        self.persist_layout(mode);
         self.request(
             cx,
             protocol::SHELL_REQ_SET_LAYOUT_MODE,
@@ -1493,16 +1546,23 @@ impl Shell {
         self.open_menu(menu::power(), anchor, cx);
     }
 
-    /// Battery at 15% or less turns Power saver on once per discharge.
+    /// Enable Power saver once per discharge at the configured threshold.
     fn check_auto_saver(&mut self) {
+        let threshold = self.config.current().preference("auto_saver", "15%");
+        let threshold = match threshold {
+            "10%" => 10,
+            "20%" => 20,
+            "Never" => return,
+            _ => 15,
+        };
         match self.status.battery {
-            Some(battery) if !battery.charging && battery.percent <= 15 => {
+            Some(battery) if !battery.charging && battery.percent <= threshold => {
                 if self.auto_saver_armed && !self.quick().power_saver {
                     self.save_quick(|quick| quick.power_saver = true);
                 }
                 self.auto_saver_armed = false;
             }
-            Some(battery) if battery.charging || battery.percent > 20 => {
+            Some(battery) if battery.charging || battery.percent > threshold.saturating_add(5) => {
                 self.auto_saver_armed = true;
             }
             _ => {}
@@ -1627,7 +1687,15 @@ impl App for Shell {
             ],
         );
         self.request(cx, protocol::SHELL_REQ_READY, Vec::new());
+        match self.config.current().preference("window_layout", "") {
+            "Tiling" => self.set_layout(LAYOUT_TILING, cx),
+            "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
+            _ => {}
+        }
+        self.status
+            .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
         cx.set_motion_policy(self.motion_policy());
+        cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         // Notifications passed by `crystal-comp --notification` (goldens).
         let startup = notify::startup_notifications();
@@ -1911,6 +1979,12 @@ impl App for Shell {
         let mut sources = SourceSet::new();
         sources.push(Source::new(SOURCE_CONFIG, self.config_watcher.as_fd()));
         sources.push(Source::new(SOURCE_NOTIFY, self.notification_waker.as_fd()));
+        if let Some(wifi) = &self.wifi_status {
+            sources.push(Source::new(SOURCE_WIFI, wifi.as_fd()));
+        }
+        if let Some(route) = &self.route_status {
+            sources.push(Source::new(SOURCE_ROUTE, route.as_fd()));
+        }
         if let Some(uevents) = self.uevents.as_ref().filter(|_| self.uevents_armed) {
             sources.push(Source::new(SOURCE_UEVENT, uevents.as_fd()));
         }
@@ -1934,6 +2008,38 @@ impl App for Shell {
                     Err(error) => eprintln!("crystal-shell: config watch failed: {error}"),
                 }
                 Redraw::View
+            }
+            SOURCE_WIFI | SOURCE_ROUTE => {
+                if source_id == SOURCE_WIFI {
+                    match self
+                        .wifi_status
+                        .as_mut()
+                        .map(crystal_ui::wifi::Status::ready)
+                    {
+                        Some(Ok(true)) => {}
+                        Some(Err(_)) => self.wifi_status = None,
+                        _ => return Redraw::None,
+                    }
+                } else {
+                    match self
+                        .route_status
+                        .as_mut()
+                        .map(crystal_sys::route::Monitor::changed)
+                    {
+                        Some(Ok(true)) => {}
+                        Some(Err(_)) => self.route_status = None,
+                        _ => return Redraw::None,
+                    }
+                }
+                let ssid = self
+                    .wifi_status
+                    .as_ref()
+                    .and_then(|wifi| wifi.ssid.as_deref());
+                if self.status.refresh_network(ssid) {
+                    self.invalidate_chrome(cx);
+                    cx.invalidate_surface(QUICK, Redraw::View);
+                }
+                Redraw::None
             }
             SOURCE_UEVENT => {
                 let (power, backlight) = self.drain_uevents();
@@ -2033,9 +2139,9 @@ impl App for Shell {
         }
         self.next_minute = next_minute_boundary();
         self.reap_children();
-        let mut changed = self.status.refresh_clock();
-        // No event source for these: sample once a minute, on the minute.
-        changed |= self.status.refresh_network();
+        let mut changed = self
+            .status
+            .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
         if self.uevents.is_some() {
             // Catch up on what arrived while uevents were disarmed.
             let (power, backlight) = self.drain_uevents();
@@ -2104,6 +2210,12 @@ fn main() -> Result<()> {
         dock_fade: Fade::settled(1.0),
         dock_y: None,
         output: (0, 0),
+        wifi_status: (!deterministic)
+            .then(|| crystal_ui::wifi::Status::open().ok())
+            .flatten(),
+        route_status: (!deterministic)
+            .then(|| crystal_sys::route::Monitor::open().ok())
+            .flatten(),
         status: Status::read(),
         uevents: (!deterministic)
             .then(|| crystal_sys::uevent::UeventSocket::open().ok())

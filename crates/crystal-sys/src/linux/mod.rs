@@ -649,3 +649,6 @@ mod directory_watcher_tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 }
+
+pub mod power;
+pub mod route;

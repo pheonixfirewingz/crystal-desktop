@@ -537,6 +537,7 @@ function minimize(w) {
 function closeWin(w) {
   const i = S.wins.indexOf(w);
   if (i < 0) return;
+  w.onClose?.();
   S.wins.splice(i, 1);
   dmg(w.rect);
   w.el.classList.add('closing');
@@ -1646,14 +1647,42 @@ APP_INIT.lattice = (w, opts) => {
 };
 
 APP_INIT.beryl = (w, opts) => {
-  const file = opts.file || 'notes.txt';
-  if (TEXT[file] === undefined) TEXT[file] = '';
-  w.body.innerHTML = `<textarea class="beryl" aria-label="${esc(file)}" spellcheck="false"></textarea>`;
+  let file = opts.file || 'notes.txt';
+  let saveTimer;
+  w.body.innerHTML = '<textarea class="beryl" spellcheck="false"></textarea>';
   const ta = $('textarea', w.body);
-  ta.value = TEXT[file];
-  ta.addEventListener('input', () => { TEXT[file] = ta.value; });
+  function load(name) {
+    file = name;
+    ta.value = TEXT[file] ?? '';
+    ta.setAttribute('aria-label', file);
+    setTitle(w, `${file} — Beryl`);
+  }
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    TEXT[file] = ta.value;
+  }
+  function armSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, 1000);
+  }
+  ta.addEventListener('input', armSave);
+  ta.addEventListener('keydown', e => {
+    if (saveTimer !== undefined) armSave();
+    if (!e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      save();
+      notify('beryl', 'Note saved', file);
+    } else if (e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      const name = prompt('Open note', '');
+      if (name) { save(); load(name); }
+    }
+  });
+  w.onClose = save;
   w.focusEl = ta;
-  setTitle(w, `${file} — Beryl`);
+  load(file);
 };
 
 /* Refract: macOS System Settings layout. Sidebar with search, account card and
@@ -1669,7 +1698,7 @@ const PAGES = [
   '-',
   ['appearance', 'Appearance', 'appearance', 'var(--text)', '', 'adaptive theme dark light accent colour glass blur motion animation'],
   ['windows', 'Desktop & Windows', 'tiling', 'var(--text)', '', 'tiling floating layout hyprland workspaces gaps snap'],
-  ['wallpaper', 'Wallpaper', 'image', '#17a2e6', '', 'background aurora midnight dusk ember snow nebula'],
+  ['wallpaper', 'Wallpaper', 'image', '#17a2e6', '', 'dark background aurora midnight dusk ember snow nebula'],
   ['display', 'Displays', 'monitor', '#2f7cf0', '', 'resolution scale brightness night light refresh screens memory'],
   ['accessibility', 'Accessibility', 'access', '#2f7cf0', '', 'text size bold contrast transparency motion pointer sticky keys screen reader'],
   '-',

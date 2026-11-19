@@ -508,6 +508,8 @@ fn unchanged_window_makes_zero_wakeups_over_10_seconds() {
             extra_surfaces: Vec::new(),
             scale: Scale::ONE,
             font_override: None,
+            ui_font_only: false,
+            direct_shm: true,
             stats: Some(app_stats),
             stream: None,
         };
@@ -625,6 +627,8 @@ fn one_run_loop_drives_multiple_surfaces_with_independent_trees() {
             )],
             scale: Scale::ONE,
             font_override: None,
+            ui_font_only: false,
+            direct_shm: false,
             stats: Some(app_stats),
             stream: None,
         };
@@ -773,6 +777,8 @@ fn layout_event_overrides_surface_width_breakpoint() {
             )],
             scale: Scale::ONE,
             font_override: None,
+            ui_font_only: false,
+            direct_shm: false,
             stats: None,
             stream: None,
         };

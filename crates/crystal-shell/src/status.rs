@@ -22,13 +22,7 @@ pub struct Status {
     pub date: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Battery {
-    pub percent: u8,
-    pub charging: bool,
-    /// Estimated minutes until empty while discharging.
-    pub minutes_left: Option<u32>,
-}
+use crystal_sys::power::{Battery, battery, brightness};
 
 fn deterministic() -> bool {
     std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
@@ -45,19 +39,19 @@ impl Status {
             clock: String::new(),
             date: String::new(),
         };
-        status.refresh_clock();
+        status.refresh_clock(true);
         status.refresh_power();
         status.refresh_backlight();
-        status.refresh_network();
+        status.refresh_network(None);
         status.refresh_sink();
         status
     }
 
-    pub fn refresh_clock(&mut self) -> bool {
+    pub fn refresh_clock(&mut self, h24: bool) -> bool {
         let (clock, date) = if deterministic() {
             ("09:41".to_owned(), "Thu 19 Nov".to_owned())
         } else {
-            (local_clock(), local_date())
+            (local_clock(h24), local_date())
         };
         let changed = clock != self.clock || date != self.date;
         self.clock = clock;
@@ -71,6 +65,7 @@ impl Status {
                 percent: 84,
                 charging: false,
                 minutes_left: Some(370),
+                health_percent: Some(96),
             })
         } else {
             battery()
@@ -87,11 +82,17 @@ impl Status {
         std::mem::replace(&mut self.brightness, brightness) != self.brightness
     }
 
-    pub fn refresh_network(&mut self) -> bool {
+    pub fn refresh_network(&mut self, ssid: Option<&str>) -> bool {
         let network = if deterministic() {
             Some("crystal-home".to_owned())
         } else {
-            network_status()
+            ssid.map(str::to_owned).or_else(|| {
+                crystal_sys::route::links()
+                    .ok()?
+                    .iter()
+                    .any(|link| link.ethernet && link.up)
+                    .then(|| "Wired".to_owned())
+            })
         };
         std::mem::replace(&mut self.network, network) != self.network
     }
@@ -140,167 +141,28 @@ impl Status {
     }
 }
 
-fn network_status() -> Option<String> {
-    wpa_supplicant_status().or_else(|| network_link_up().then(|| "Wired".into()))
-}
-
-fn network_link_up() -> bool {
-    std::fs::read_dir("/sys/class/net")
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() != "lo")
-        .any(|entry| {
-            std::fs::read_to_string(entry.path().join("operstate"))
-                .is_ok_and(|state| state.trim() == "up")
-        })
-}
-
-fn wpa_supplicant_status() -> Option<String> {
-    let control_directory = std::env::var_os("CRYSTAL_WPA_CTRL")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/run/wpa_supplicant"));
-    wpa_supplicant_status_in(&control_directory)
-}
-
-fn wpa_supplicant_status_in(control_directory: &std::path::Path) -> Option<String> {
-    use crystal_sys::net::UnixDatagram;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SOCKET_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-    let interfaces = std::fs::read_dir(control_directory).ok()?;
-    for interface in interfaces.filter_map(Result::ok) {
-        if !interface
-            .file_type()
-            .is_ok_and(|kind| crystal_sys::fs::is_socket(&kind))
-        {
-            continue;
-        }
-        let control = interface.path();
-        let sequence = SOCKET_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let local = std::env::temp_dir().join(format!(
-            "crystal-wpa-{}-{sequence}.sock",
-            std::process::id()
-        ));
-        let socket = match UnixDatagram::bind(&local) {
-            Ok(socket) => socket,
-            Err(_) => continue,
-        };
-        let _cleanup = SocketCleanup(local);
-        socket
-            .set_read_timeout(Some(std::time::Duration::from_millis(40)))
-            .ok()?;
-        if socket.connect(&control).is_err() || socket.send(b"STATUS").is_err() {
-            continue;
-        }
-        let mut response = [0u8; 4096];
-        let Ok(length) = socket.recv(&mut response) else {
-            continue;
-        };
-        if let Some(status) = std::str::from_utf8(&response[..length])
-            .ok()
-            .and_then(parse_wpa_status)
-        {
-            return Some(status);
-        }
-    }
-    None
-}
-
-fn parse_wpa_status(status: &str) -> Option<String> {
-    status
-        .lines()
-        .any(|line| line == "wpa_state=COMPLETED")
-        .then(|| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("ssid="))
-                .filter(|ssid| !ssid.is_empty())
-                .map_or_else(|| "Wi-Fi".into(), str::to_owned)
-        })
-}
-
-struct SocketCleanup(std::path::PathBuf);
-
-impl Drop for SocketCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn battery() -> Option<Battery> {
-    std::fs::read_dir("/sys/class/power_supply")
-        .ok()?
-        .filter_map(Result::ok)
-        .find_map(|entry| {
-            let read = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok();
-            let number = |name: &str| read(name)?.trim().parse::<u64>().ok();
-            if read("type")?.trim() != "Battery" {
-                return None;
-            }
-            let percent = read("capacity")?.trim().parse::<u8>().ok()?.min(100);
-            let charging = read("status").is_some_and(|status| {
-                matches!(status.trim(), "Charging" | "Full" | "Not charging")
-            });
-            // Energy (µWh / µW) or charge (µAh / µA) over the present rate.
-            let minutes_left = (!charging)
-                .then(|| {
-                    let (amount, rate) = number("energy_now")
-                        .zip(number("power_now"))
-                        .or_else(|| number("charge_now").zip(number("current_now")))?;
-                    (rate > 0).then(|| (amount * 60 / rate) as u32)
-                })
-                .flatten();
-            Some(Battery {
-                percent,
-                charging,
-                minutes_left,
-            })
-        })
-}
-
-fn local_clock() -> String {
+fn local_clock(h24: bool) -> String {
     let Some(local) = crystal_sys::time::local_time() else {
         return "--:--".into();
     };
-    format!("{:02}:{:02}", local.hour, local.minute)
+    if h24 {
+        format!("{:02}:{:02}", local.hour, local.minute)
+    } else {
+        format!(
+            "{}:{:02} {}",
+            (local.hour + 11) % 12 + 1,
+            local.minute,
+            if local.hour < 12 { "AM" } else { "PM" }
+        )
+    }
 }
 
-/// The first `/sys/class/backlight` device: `(directory, brightness, max)`.
-fn backlight_device() -> Option<(std::path::PathBuf, u32, u32)> {
-    let entry = std::fs::read_dir("/sys/class/backlight")
-        .ok()?
-        .filter_map(Result::ok)
-        .next()?;
-    let read = |name: &str| -> Option<u32> {
-        std::fs::read_to_string(entry.path().join(name))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
-    };
-    let max = read("max_brightness")?.max(1);
-    Some((entry.path(), read("brightness")?.min(max), max))
-}
-
-/// Screen brightness in percent, when a backlight is present.
-fn brightness() -> Option<u8> {
-    let (_, current, max) = backlight_device()?;
-    Some((u64::from(current) * 100 / u64::from(max)) as u8)
-}
-
-/// Sets the backlight. Writing needs permission on the sysfs node (for
-/// example a udev rule granting the `video` group); failures are returned.
 pub fn set_brightness(percent: u8) -> std::io::Result<()> {
     if deterministic() {
-        return Ok(());
+        Ok(())
+    } else {
+        crystal_sys::power::set_brightness(percent)
     }
-    let (path, _, max) = backlight_device()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no backlight"))?;
-    // Never switch the panel fully off from a slider.
-    let value = (u64::from(max) * u64::from(percent.clamp(1, 100)) / 100).max(1);
-    std::fs::write(path.join("brightness"), value.to_string())
 }
 
 fn local_date() -> String {
@@ -401,6 +263,7 @@ mod tests {
                 percent: 84,
                 charging: false,
                 minutes_left: Some(370),
+                health_percent: Some(96),
             }),
             brightness: None,
             clock: String::new(),
@@ -414,13 +277,14 @@ mod tests {
             percent: 40,
             charging: true,
             minutes_left: None,
+            health_percent: None,
         });
         assert_eq!(status.battery_line().as_deref(), Some("40% · charging"));
     }
 
     #[test]
     fn local_clock_is_always_a_fixed_width_value() {
-        let clock = local_clock();
+        let clock = local_clock(true);
         assert_eq!(clock.len(), 5);
         assert_eq!(clock.as_bytes()[2], b':');
     }
@@ -428,9 +292,14 @@ mod tests {
     #[test]
     fn reads_connected_ssid_from_wpa_status() {
         assert_eq!(
-            parse_wpa_status("bssid=00:11\nssid=Crystal Lab\nwpa_state=COMPLETED\n"),
+            crystal_ui::wifi::connected_ssid(
+                "bssid=00:11\nssid=Crystal Lab\nwpa_state=COMPLETED\n"
+            ),
             Some("Crystal Lab".into())
         );
-        assert_eq!(parse_wpa_status("wpa_state=SCANNING\n"), None);
+        assert_eq!(
+            crystal_ui::wifi::connected_ssid("wpa_state=SCANNING\n"),
+            None
+        );
     }
 }

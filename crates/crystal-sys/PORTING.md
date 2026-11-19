@@ -161,3 +161,12 @@ leave both paths intact on a destination conflict. `fs::path_from_bytes`
 decodes raw filesystem path bytes for freedesktop Trash metadata without a
 UTF-8 conversion. `DirectoryWatcher` also subscribes to deletes, moves out,
 attribute changes, and moves or deletions of the watched directory.
+
+`power::{battery, brightness, set_brightness}` reads the Linux
+`power_supply` and `backlight` classes and writes the first backlight's
+brightness. LunaOS needs battery telemetry and a display backlight service.
+
+`route::{Monitor, links, hostname}` provides a pollable Linux rtnetlink
+subscription for link and IPv4/IPv6 address changes, a bounded interface
+snapshot via `getifaddrs`, and the host name via `gethostname`.
+LunaOS needs equivalent snapshots and a network event stream.

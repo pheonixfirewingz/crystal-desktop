@@ -475,3 +475,42 @@ pub mod vt {
         }
     }
 }
+
+pub mod power {
+    use std::io;
+    pub fn battery() -> Option<crate::power::Battery> {
+        luna_gap!("battery state and discharge rate")
+    }
+    pub fn brightness() -> Option<u8> {
+        luna_gap!("reading the display backlight")
+    }
+    pub fn set_brightness(_percent: u8) -> io::Result<()> {
+        luna_gap!("setting the display backlight")
+    }
+}
+
+pub mod route {
+    use std::io;
+    pub struct Monitor {
+        _private: (),
+    }
+    impl std::os::fd::AsFd for Monitor {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a waitable network notification descriptor")
+        }
+    }
+    impl Monitor {
+        pub fn open() -> io::Result<Self> {
+            luna_gap!("network link and address notifications")
+        }
+        pub fn changed(&mut self) -> io::Result<bool> {
+            luna_gap!("draining network notifications")
+        }
+    }
+    pub fn links() -> io::Result<Vec<crate::route::Link>> {
+        luna_gap!("network link and address snapshot")
+    }
+    pub fn hostname() -> io::Result<String> {
+        luna_gap!("reading the hostname")
+    }
+}

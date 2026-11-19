@@ -19,10 +19,11 @@ fn test_shell(name: &str) -> Shell {
             volumes: vec![39_322, 39_322],
             muted: false,
         }),
-        battery: Some(status::Battery {
+        battery: Some(crystal_sys::power::Battery {
             percent: 84,
             charging: false,
             minutes_left: Some(370),
+            health_percent: Some(96),
         }),
         brightness: Some(80),
         clock: String::new(),
@@ -80,6 +81,8 @@ fn test_shell(name: &str) -> Shell {
         dock_y: None,
         output: (1920, 1080),
         status,
+        wifi_status: None,
+        route_status: None,
         uevents: None,
         uevents_armed: true,
         pulse: None,

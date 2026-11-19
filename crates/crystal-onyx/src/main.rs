@@ -169,7 +169,7 @@ impl OnyxApp {
                 reduce_motion: false,
                 power_saver: cfg.quick.power_saver,
             });
-            cx.set_reduce_transparency(cfg.quick.power_saver || cfg.blur == 0);
+            cx.apply_accessibility(cfg);
         } else if self.no_animations {
             cx.set_motion_policy(MotionPolicy {
                 animations: false,

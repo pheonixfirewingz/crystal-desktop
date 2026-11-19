@@ -1,0 +1,621 @@
+//! Shared building blocks for inset settings pages.
+use crate::geom::{Insets, Radii};
+use crate::icon::IconName;
+use crate::layout::{Align, Column, PanelBox, PressStyle, Row, Scroll, Stack};
+use crate::text::{FontWeight, TextStyle, TextWrap};
+use crate::theme::{ColorToken, WidgetGlass};
+use crate::tree::Node;
+use crate::widgets::{Button, Divider, Icon, Label};
+
+pub fn group<M>(rows: Vec<Node<M>>) -> Node<M> {
+    let rows = rows
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, row)| {
+            (i != 0)
+                .then(|| Node::divider(Divider::horizontal().with_inset(14.0)))
+                .into_iter()
+                .chain([row])
+        })
+        .collect();
+    Node::panel_box(
+        PanelBox::new(Node::column(Column::new(rows)))
+            .with_glass(WidgetGlass::Panel)
+            .with_radii(Radii::uniform(14.0)),
+    )
+    .fill_width()
+}
+
+pub fn value<M>(value: impl Into<String>) -> Node<M> {
+    Node::label(
+        Label::new(value)
+            .secondary()
+            .with_style(TextStyle::body().with_ellipsis(true)),
+    )
+}
+
+pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
+    Node::row(
+        Row::new(vec![
+            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
+                .grow(1.0),
+            control,
+        ])
+        .with_align(Align::Center)
+        .with_gap(10.0),
+    )
+    .padding(Insets::xy(14.0, 0.0))
+    .height_px(44.0)
+    .fill_width()
+}
+
+pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
+    Node::column(Column::new(vec![Node::label(Label::new(label)), control]).with_gap(8.0))
+        .padding(Insets::xy(14.0, 9.0))
+        .fill_width()
+}
+
+pub fn footnote<M>(text: &str) -> Node<M> {
+    let mut node = Node::label(
+        Label::new(text).secondary().with_style(
+            TextStyle::caption()
+                .with_size(11.5)
+                .with_wrap(TextWrap::Word),
+        ),
+    )
+    .padding(Insets::xy(6.0, 0.0));
+    node.layout.max_width = Some(400.0);
+    node
+}
+
+pub fn hero<M>(graphic: Node<M>, title: &str, subtitle: &str) -> Node<M> {
+    Node::column(
+        Column::new(vec![
+            graphic,
+            Node::label(
+                Label::new(title).with_style(
+                    TextStyle::body()
+                        .with_size(24.0)
+                        .with_weight(FontWeight::Bold),
+                ),
+            ),
+            value(subtitle),
+        ])
+        .with_align(Align::Center)
+        .with_gap(6.0),
+    )
+    .fill_width()
+}
+
+pub fn switch<M>(on: bool, msg: M) -> Node<M> {
+    let knob = Node::panel_box(
+        PanelBox::new(Node::column(Column::new(vec![])))
+            .with_background(if on {
+                ColorToken::OnAccent
+            } else {
+                ColorToken::Text2
+            })
+            .with_radii(Radii::uniform(8.0)),
+    )
+    .width_px(16.0)
+    .height_px(16.0);
+    Node::panel_box(
+        PanelBox::new(
+            Node::stack(
+                Stack::new(vec![knob])
+                    .with_align(if on { Align::End } else { Align::Start }, Align::Center),
+            )
+            .fill_width()
+            .fill_height(),
+        )
+        .with_background(if on {
+            ColorToken::Accent
+        } else {
+            ColorToken::Press
+        })
+        .with_radii(Radii::uniform(12.0))
+        .with_padding(Insets::all(3.0)),
+    )
+    .width_px(38.0)
+    .height_px(22.0)
+    .on_click(msg)
+}
+
+pub fn select<M>(current: &str, open: M) -> Node<M> {
+    Node::button(
+        Button::new(current)
+            .with_icon(IconName::ChevronRight)
+            .on_click(open),
+    )
+    .height_px(30.0)
+}
+
+pub fn category<M>(
+    name: &str,
+    icon: IconName,
+    color: ColorToken,
+    selected: bool,
+    phone: bool,
+    msg: M,
+) -> Node<M> {
+    let fg = if selected {
+        ColorToken::OnAccent
+    } else {
+        ColorToken::Text
+    };
+    let mut children = vec![
+        Node::icon(
+            Icon::new(icon)
+                .with_size(if phone { 17.0 } else { 15.0 })
+                .with_box_size(20.0)
+                .with_color(if selected { fg } else { color }),
+        ),
+        Node::label(
+            Label::new(name)
+                .with_color(fg)
+                .with_style(TextStyle::body().with_ellipsis(true)),
+        )
+        .grow(1.0),
+    ];
+    if phone {
+        children.push(Node::icon(
+            Icon::new(IconName::ChevronRight)
+                .with_size(10.0)
+                .with_color(ColorToken::Text3),
+        ));
+    }
+    Node::panel_box(
+        PanelBox::new(Node::row(
+            Row::new(children).with_align(Align::Center).with_gap(8.0),
+        ))
+        .pressable(if selected {
+            PressStyle::Accent
+        } else {
+            PressStyle::Hover
+        })
+        .with_padding(Insets::xy(if phone { 14.0 } else { 8.0 }, 0.0))
+        .with_radii(Radii::uniform(8.0)),
+    )
+    .height_px(if phone { 46.0 } else { 30.0 })
+    .fill_width()
+    .on_click(msg)
+}
+
+pub fn sidebar<M>(content: Node<M>) -> Node<M> {
+    Node::row(Row::new(vec![
+        Node::scroll(Scroll::vertical(content))
+            .grow(1.0)
+            .fill_height(),
+        Node::divider(Divider::vertical()).fill_height(),
+    ]))
+    .width_px(220.0)
+    .fill_height()
+    .glass(WidgetGlass::Sidebar)
+}
+
+pub fn toolbar_back<M>(label: &str, msg: M) -> Node<M> {
+    let content = Node::row(
+        Row::new(vec![
+            Node::icon(
+                Icon::new(IconName::ChevronLeft)
+                    .with_size(12.0)
+                    .with_color(ColorToken::Accent),
+            ),
+            Node::label(Label::new(label).with_color(ColorToken::Accent)),
+        ])
+        .with_gap(4.0)
+        .with_align(Align::Center),
+    );
+    Node::panel_box(
+        PanelBox::new(content)
+            .pressable(PressStyle::Hover)
+            .with_radii(Radii::uniform(8.0))
+            .with_padding(Insets::xy(5.0, 0.0)),
+    )
+    .height_px(32.0)
+    .on_click(msg)
+}
+
+pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> {
+    let title = Node::label(
+        Label::new(title).with_style(
+            TextStyle::body()
+                .with_size(if compact { 16.0 } else { 15.0 })
+                .with_weight(FontWeight::Semibold)
+                .with_ellipsis(true),
+        ),
+    );
+    let leading = Node::row(Row::new(leading).with_align(Align::Center).with_gap(4.0));
+    let bar = if compact {
+        Node::stack(
+            Stack::new(vec![
+                title,
+                Node::stack(Stack::new(vec![leading]).with_align(Align::Start, Align::Center))
+                    .fill_width(),
+            ])
+            .with_align(Align::Center, Align::Center),
+        )
+    } else {
+        Node::row(
+            Row::new(vec![leading, title])
+                .with_align(Align::Center)
+                .with_gap(8.0),
+        )
+    };
+    bar.padding(Insets::xy(12.0, 0.0))
+        .height_px(44.0)
+        .fill_width()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Meter {
+    Gauge(f32),
+    Segments(Vec<(f32, ColorToken)>),
+    Signal(u8),
+}
+
+impl crate::widgets::CustomWidget for Meter {
+    fn tag(&self) -> u64 {
+        0x534d
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn diff(
+        &self,
+        next: &dyn crate::widgets::CustomWidget,
+        _: crate::geom::Rect,
+    ) -> crate::widgets::CustomDiff {
+        use crate::widgets::CustomDiff;
+        if next.as_any().downcast_ref::<Self>() == Some(self) {
+            CustomDiff::None
+        } else {
+            CustomDiff::PaintAll
+        }
+    }
+    fn measure(
+        &self,
+        c: crate::geom::Constraints,
+        _: crate::geom::Scale,
+        _: crate::event::Breakpoint,
+        _: &crate::text::TextEngine,
+        _: &crate::theme::Theme,
+    ) -> crate::geom::Size {
+        c.constrain(crate::geom::Size::new(32.0, 12.0))
+    }
+    fn paint(
+        &self,
+        canvas: &mut crystal_renderer::Canvas<'_>,
+        rect: crate::geom::Rect,
+        scale: crate::geom::Scale,
+        _: crate::event::Breakpoint,
+        _: &crate::tree::WidgetState,
+        theme: &crate::theme::Theme,
+        _: &mut crate::text::TextEngine,
+        _: &mut crate::icon::IconCache,
+    ) {
+        use crate::geom::Rect;
+        let mut fill = |x, y, w, h, token| {
+            canvas.rounded_fill(
+                scale.to_physical_rect(Rect::new(rect.x + x, rect.y + y, w, h)),
+                scale.to_physical_u32(2.0),
+                theme.color(token),
+            );
+        };
+        match self {
+            Self::Gauge(level) => {
+                fill(0.0, 2.0, rect.width, 8.0, ColorToken::Press);
+                fill(0.0, 2.0, rect.width * level, 8.0, ColorToken::Accent);
+                fill(
+                    rect.width * 0.45,
+                    0.0,
+                    rect.width * 0.10,
+                    12.0,
+                    ColorToken::Edge,
+                );
+                fill(
+                    (rect.width - 4.0).max(0.0) * level,
+                    0.0,
+                    4.0,
+                    12.0,
+                    ColorToken::Text,
+                );
+            }
+            Self::Segments(segments) => {
+                fill(0.0, 2.0, rect.width, 8.0, ColorToken::Press);
+                let mut start: f32 = 0.0;
+                for &(fraction, color) in segments {
+                    let fraction = fraction.clamp(0.0, 1.0 - start);
+                    fill(rect.width * start, 2.0, rect.width * fraction, 8.0, color);
+                    start += fraction;
+                }
+            }
+            Self::Signal(level) => {
+                for i in 0..4 {
+                    let height = f32::from(i + 1) * 3.0;
+                    fill(
+                        f32::from(i) * 5.0,
+                        12.0 - height,
+                        3.0,
+                        height,
+                        if i < *level {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::Press
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn gauge<M>(level: f32) -> Node<M> {
+    Node::custom(std::sync::Arc::new(Meter::Gauge(level.clamp(0.0, 1.0))))
+        .fill_width()
+        .height_px(12.0)
+}
+
+pub fn segmented_bar<M>(segments: &[(f32, ColorToken)]) -> Node<M> {
+    Node::custom(std::sync::Arc::new(Meter::Segments(
+        segments.iter().copied().take(16).collect(),
+    )))
+    .fill_width()
+    .height_px(12.0)
+}
+
+pub fn usage_bar<M>(fraction: f32) -> Node<M> {
+    segmented_bar(&[(fraction, ColorToken::Accent)])
+}
+
+pub fn signal_bars<M>(level: u8) -> Node<M> {
+    Node::custom(std::sync::Arc::new(Meter::Signal(level)))
+        .width_px(19.0)
+        .height_px(12.0)
+}
+
+pub fn segmented<M>(options: impl IntoIterator<Item = (&'static str, bool, M)>) -> Node<M> {
+    Node::row(
+        Row::new(
+            options
+                .into_iter()
+                .map(|(label, selected, msg)| {
+                    let button = Button::new(label).on_click(msg);
+                    Node::button(if selected { button.primary() } else { button }).grow(1.0)
+                })
+                .collect(),
+        )
+        .with_gap(4.0),
+    )
+}
+
+/// Accent choices are theme inputs, resolved to the resulting theme's accent.
+pub fn swatches<M>(current: &str, select: impl Fn(&'static str) -> M) -> Node<M> {
+    let choices = [
+        ("system", None),
+        ("#7b5cff", Some(0x7b5cff)),
+        ("#d9407a", Some(0xd9407a)),
+        ("#e0702a", Some(0xe0702a)),
+        ("#16a072", Some(0x16a072)),
+        ("#5b6474", Some(0x5b6474)),
+    ];
+    Node::row(
+        Row::new(
+            choices
+                .into_iter()
+                .map(|(id, rgb)| {
+                    let dot = Node::panel_box(
+                        PanelBox::new(Node::column(Column::new(vec![])))
+                            .with_background(ColorToken::AccentChoice(rgb))
+                            .with_radii(Radii::uniform(12.0)),
+                    )
+                    .width_px(24.0)
+                    .height_px(24.0);
+                    Node::panel_box(
+                        PanelBox::new(dot)
+                            .with_padding(Insets::all(2.0))
+                            .with_radii(Radii::uniform(14.0))
+                            .pressable(PressStyle::Field)
+                            .selected(current == id),
+                    )
+                    .width_px(28.0)
+                    .height_px(28.0)
+                    .on_click(select(id))
+                })
+                .collect(),
+        )
+        .with_gap(5.0),
+    )
+}
+
+const THUMB_WIDTH: u32 = 96;
+const THUMB_HEIGHT: u32 = 48;
+
+#[derive(Debug)]
+struct WallpaperPreview {
+    preset: crystal_config::WallpaperPreset,
+    label: String,
+}
+
+impl WallpaperPreview {
+    fn sample(&self) -> &(Vec<u32>, crate::theme::Tokens) {
+        // The six lazily generated thumbnails share a fixed 108 KiB budget.
+        static CACHE: [std::sync::OnceLock<(Vec<u32>, crate::theme::Tokens)>; 6] =
+            [const { std::sync::OnceLock::new() }; 6];
+        CACHE[self.preset as usize].get_or_init(|| {
+            let pixels = crate::wallpaper::pixels(THUMB_WIDTH, THUMB_HEIGHT, self.preset.as_str());
+            let luma = pixels
+                .iter()
+                .map(|&pixel| {
+                    crystal_renderer::rgb_luma([
+                        (pixel >> 16) as u8,
+                        (pixel >> 8) as u8,
+                        pixel as u8,
+                    ])
+                })
+                .sum::<f32>()
+                / pixels.len() as f32;
+            (pixels, crate::theme::Tokens::derive(luma, None, None, true))
+        })
+    }
+}
+
+impl crate::widgets::CustomWidget for WallpaperPreview {
+    fn tag(&self) -> u64 {
+        0x5750
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn diff(
+        &self,
+        next: &dyn crate::widgets::CustomWidget,
+        _: crate::geom::Rect,
+    ) -> crate::widgets::CustomDiff {
+        use crate::widgets::CustomDiff;
+        match next.as_any().downcast_ref::<Self>() {
+            Some(next) if next.preset == self.preset && next.label == self.label => {
+                CustomDiff::None
+            }
+            _ => CustomDiff::PaintAll,
+        }
+    }
+    fn measure(
+        &self,
+        c: crate::geom::Constraints,
+        _: crate::geom::Scale,
+        _: crate::event::Breakpoint,
+        _: &crate::text::TextEngine,
+        _: &crate::theme::Theme,
+    ) -> crate::geom::Size {
+        c.constrain(crate::geom::Size::new(128.0, 64.0))
+    }
+    fn paint(
+        &self,
+        canvas: &mut crystal_renderer::Canvas<'_>,
+        rect: crate::geom::Rect,
+        scale: crate::geom::Scale,
+        _: crate::event::Breakpoint,
+        _: &crate::tree::WidgetState,
+        theme: &crate::theme::Theme,
+        text: &mut crate::text::TextEngine,
+        _: &mut crate::icon::IconCache,
+    ) {
+        let (pixels, tokens) = self.sample();
+        let px = scale.to_physical_rect(rect);
+        canvas.blit_scaled_rounded(
+            px.x,
+            px.y,
+            px.width,
+            px.height,
+            THUMB_WIDTH,
+            THUMB_HEIGHT,
+            pixels,
+            false,
+            scale.to_physical_u32(10.0),
+            None,
+        );
+        if !self.label.is_empty() {
+            let style = TextStyle::caption()
+                .with_weight(FontWeight::Semibold)
+                .with_ellipsis(true)
+                .with_size(12.0 * theme.text_scale());
+            let label = crate::geom::Rect::new(
+                rect.x + 8.0,
+                rect.y + rect.height - 22.0,
+                (rect.width - 16.0).max(0.0),
+                20.0,
+            );
+            let layout = text.layout_text(&self.label, style, Some(label.width), scale);
+            text.draw_layout(
+                canvas,
+                scale.to_physical_rect(label),
+                &layout,
+                style.align,
+                tokens.text,
+            );
+        }
+    }
+}
+
+pub fn wallpaper_tile<M>(
+    preset: crystal_config::WallpaperPreset,
+    label: &str,
+    selected: bool,
+    msg: M,
+) -> Node<M> {
+    Node::panel_box(
+        PanelBox::new(
+            Node::custom(std::sync::Arc::new(WallpaperPreview {
+                preset,
+                label: label.into(),
+            }))
+            .fill_width()
+            .height_px(68.0),
+        )
+        .with_radii(Radii::uniform(12.0))
+        .pressable(PressStyle::Field)
+        .selected(selected)
+        .with_padding(Insets::all(2.0)),
+    )
+    .fill_width()
+    .on_click(msg)
+}
+
+pub fn wallpaper_preview<M>(configured: &str) -> Node<M> {
+    if let Some(preset) = crystal_config::WallpaperPreset::parse(configured) {
+        Node::custom(std::sync::Arc::new(WallpaperPreview {
+            preset,
+            label: String::new(),
+        }))
+        .width_px(192.0)
+        .height_px(90.0)
+    } else {
+        Node::icon(Icon::new(IconName::Image).with_size(48.0))
+    }
+}
+
+/// One-level push navigation for compact settings. The host builds the list
+/// when there is no detail and otherwise builds the selected detail only.
+pub struct PushStack<T> {
+    detail: Option<T>,
+}
+
+impl<T> PushStack<T> {
+    pub fn new(detail: Option<T>) -> Self {
+        Self { detail }
+    }
+
+    pub fn detail(&self) -> Option<&T> {
+        self.detail.as_ref()
+    }
+
+    pub fn push(&mut self, detail: T) {
+        self.detail = Some(detail);
+    }
+
+    pub fn pop(&mut self) {
+        self.detail = None;
+    }
+}
+
+pub fn icon_row<M>(label: &str, icon: IconName, color: ColorToken, control: Node<M>) -> Node<M> {
+    Node::row(
+        Row::new(vec![
+            Node::icon(
+                Icon::new(icon)
+                    .with_size(16.0)
+                    .with_box_size(20.0)
+                    .with_color(color),
+            ),
+            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
+                .grow(1.0),
+            control,
+        ])
+        .with_align(Align::Center)
+        .with_gap(8.0),
+    )
+    .padding(Insets::xy(14.0, 0.0))
+    .height_px(44.0)
+    .fill_width()
+}

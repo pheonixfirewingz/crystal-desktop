@@ -47,7 +47,7 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-ui` | App framework: Wayland client, D-Bus, widgets |
 | `crystal-config` | Shared configuration |
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
-| `crystal-onyx`, `crystal-lattice`, `crystal-refract` | Terminal, files, settings |
+| `crystal-onyx`, `crystal-lattice`, `crystal-refract`, `crystal-beryl` | Terminal, files, settings, notes |
 | `crystal-acceptance` | Goldens, lock audit, portability checks |
 
 - New OS APIs: declare in `crystal-sys/src/lib.rs`, implement in `linux/`,

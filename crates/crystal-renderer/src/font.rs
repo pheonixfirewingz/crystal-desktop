@@ -231,6 +231,42 @@ impl GlyphCache {
     }
 }
 
+/// Shared outline data for measuring text without a second glyph cache.
+#[derive(Clone, Debug)]
+pub struct FontMeasure(Arc<[u8]>);
+
+impl FontMeasure {
+    /// Byte offsets and pen positions after each character in a run.
+    pub fn positions<'a>(
+        &'a self,
+        text: &'a str,
+        pixel_size: u16,
+    ) -> impl Iterator<Item = (usize, i32)> + 'a {
+        let face = Face::parse(&self.0, 0).expect("validated font");
+        let scale = f32::from(pixel_size) / f32::from(face.units_per_em());
+        let mut previous = None;
+        let mut width = 0;
+        text.char_indices().map(move |(offset, ch)| {
+            let (character, count) = match ch {
+                '\t' => (' ', 4),
+                '\r' | '\n' => (' ', 0),
+                _ => (ch, 1),
+            };
+            if let Some(glyph) = resolve_glyph(&face, character, false) {
+                for _ in 0..count {
+                    if let Some(left) = previous {
+                        width += kerning(&face, left, glyph, scale);
+                    }
+                    width += (f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * scale).round()
+                        as i32;
+                    previous = Some(glyph);
+                }
+            }
+            (offset + ch.len_utf8(), width)
+        })
+    }
+}
+
 /// Software font rasterizer supporting UI and monospace faces with a shared
 /// bounded LRU glyph cache.
 pub struct SoftwareFont {
@@ -243,6 +279,10 @@ pub struct SoftwareFont {
 }
 
 impl SoftwareFont {
+    pub fn ui_measure(&self) -> FontMeasure {
+        FontMeasure(self.ui.clone())
+    }
+
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> io::Result<Self> {
         let ui = data.into();
         Face::parse(&ui, 0)

@@ -5,6 +5,7 @@ members = [
     "crates/crystal-protocol-gen",
     "crates/crystal-renderer",
     "crates/crystal-config",
+    "crates/crystal-beryl",
     "crates/crystal-ui",
     "crates/crystal-shell",
     "crates/crystal-refract",

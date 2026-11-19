@@ -69,6 +69,8 @@ pub struct Config {
     pub quick: QuickSettings,
     /// Refract › Notifications: banner time and per-app Allow switches.
     pub notifications: NotificationSettings,
+    /// Additional settings whose consumers can be implemented independently.
+    pub preferences: std::collections::BTreeMap<String, String>,
 }
 
 /// Banner times Refract offers, in seconds.
@@ -159,6 +161,7 @@ impl Default for Config {
             keyboard_layout: "gb".into(),
             quick: QuickSettings::default(),
             notifications: NotificationSettings::default(),
+            preferences: Default::default(),
         }
     }
 }
@@ -240,6 +243,27 @@ impl Config {
         }
         let quick = parse_quick(object)?;
         let notifications = parse_notifications(object)?;
+        let preferences = match object.get("preferences") {
+            None => Default::default(),
+            Some(Value::Object(values)) if values.len() <= 128 => values
+                .iter()
+                .map(|(key, value)| {
+                    let value = value
+                        .as_str()
+                        .filter(|value| value.len() <= 512)
+                        .ok_or(ConfigError::Invalid("invalid preference value"))?;
+                    if key.is_empty() || key.len() > 64 {
+                        return Err(ConfigError::Invalid("invalid preference key"));
+                    }
+                    Ok((key.clone(), value.to_owned()))
+                })
+                .collect::<Result<_, _>>()?,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "preferences must be an object with at most 128 entries",
+                ));
+            }
+        };
         Ok(Self {
             schema_version,
             accent,
@@ -250,6 +274,7 @@ impl Config {
             keyboard_layout,
             quick,
             notifications,
+            preferences,
         })
     }
 
@@ -270,6 +295,7 @@ impl Config {
             "brightness": self.quick.brightness,
             "banner_seconds": self.notifications.banner_seconds,
             "muted_apps": self.notifications.muted_apps,
+            "preferences": self.preferences,
         });
         let mut bytes = serde_json::to_vec_pretty(&value)?;
         bytes.push(b'\n');
@@ -382,6 +408,10 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
 }
 
 impl Config {
+    pub fn preference<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.preferences.get(key).map_or(default, String::as_str)
+    }
+
     /// The accent as `0xRRGGBB`, or `None` for the adaptive system accent.
     pub fn accent_rgb(&self) -> Option<u32> {
         self.accent

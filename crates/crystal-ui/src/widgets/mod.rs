@@ -10,6 +10,7 @@ pub mod composite;
 pub mod controls;
 pub mod custom;
 pub mod divider;
+mod editor;
 pub mod icon;
 pub mod icon_button;
 pub mod label;
@@ -31,6 +32,7 @@ pub use controls::{
 };
 pub use custom::{Custom, CustomDiff, CustomWidget};
 pub use divider::Divider;
+pub use editor::{EditResult, EditorPointer, TextArea, TextField};
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
 pub use label::Label;
@@ -415,3 +417,5 @@ pub(crate) fn paint_icon_and_label(
 
 mod file_views;
 pub use file_views::{Breadcrumb, GridView, InlineRename, ListView, SubGroup};
+
+pub mod settings;

@@ -283,15 +283,16 @@ fn call_and_wait(
     body: &[u8],
 ) -> io::Result<Message> {
     let call_serial = *serial;
-    let fields = vec![
-        (FIELD_PATH, 'o', FieldValue::Text(path.into())),
-        (FIELD_INTERFACE, 's', FieldValue::Text(interface.into())),
-        (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
-        (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
-        (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
-    ];
     let mut writer = stream;
-    writer.write_all(&encode_message(METHOD_CALL, call_serial, &fields, body))?;
+    writer.write_all(&method(
+        call_serial,
+        path,
+        interface,
+        member,
+        destination,
+        signature,
+        body,
+    ))?;
     *serial = serial.wrapping_add(1).max(1);
     loop {
         let reply = read_message(reader)?;
@@ -677,4 +678,71 @@ mod tests {
         assert_eq!(notification_progress(&body), Some(100));
         assert_eq!(notification_progress(b"not a hint"), None);
     }
+}
+
+mod bluez;
+pub use bluez::{Bluetooth, BluetoothDevice};
+
+pub fn send_test_notification() -> io::Result<()> {
+    send_notification(
+        "crystal.refract",
+        "Test notification",
+        "Refract sent a test notification.",
+    )
+}
+
+pub fn send_notification(app_id: &str, summary: &str, message: &str) -> io::Result<()> {
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(io::Error::other)?;
+    let stream = UnixStream::connect(session_bus_path(&address)?)?;
+    authenticate(&stream)?;
+    // D-Bus processes queued calls in order. No reply is needed by the UI.
+    let mut writer = &stream;
+    writer.write_all(&method(
+        1,
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        "org.freedesktop.DBus",
+        "",
+        &[],
+    ))?;
+    let mut body = Vec::new();
+    put_string(&mut body, app_id);
+    put_u32(&mut body, 4, 0);
+    for text in ["", summary, message] {
+        put_string(&mut body, text);
+    }
+    put_u32(&mut body, 4, 0); // actions
+    put_u32(&mut body, 4, 0); // hints
+    align(&mut body, 8);
+    put_u32(&mut body, 4, u32::MAX); // server decides expiration
+    writer.write_all(&method(
+        2,
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        "org.freedesktop.Notifications",
+        "susssasa{sv}i",
+        &body,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn method(
+    serial: u32,
+    path: &str,
+    interface: &str,
+    member: &str,
+    destination: &str,
+    signature: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let fields = [
+        (FIELD_PATH, 'o', FieldValue::Text(path.into())),
+        (FIELD_INTERFACE, 's', FieldValue::Text(interface.into())),
+        (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
+        (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
+        (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
+    ];
+    encode_message(METHOD_CALL, serial, &fields, body)
 }

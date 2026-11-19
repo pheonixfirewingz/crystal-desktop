@@ -1,0 +1,14 @@
+[package]
+name = "crystal-beryl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-ui = { path = "../crystal-ui" }
+crystal-config = { path = "../crystal-config" }
+
+[lints]
+workspace = true

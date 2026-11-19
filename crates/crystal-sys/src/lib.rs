@@ -317,6 +317,32 @@ pub mod watch {
 
 /// Kernel device events: power supply, backlight, and hot-plug changes
 /// arrive as readiness on one descriptor instead of being polled.
+pub mod route {
+    pub use crate::platform::route::{Monitor, hostname, links};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Link {
+        pub name: String,
+        pub up: bool,
+        pub ethernet: bool,
+        pub addresses: Vec<std::net::IpAddr>,
+    }
+}
+
+pub mod power {
+    pub use crate::platform::power::{battery, brightness, set_brightness};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Battery {
+        pub percent: u8,
+        pub charging: bool,
+        /// Estimated minutes until empty while discharging.
+        pub minutes_left: Option<u32>,
+        /// Full charge as a percentage of the design capacity, when reported.
+        pub health_percent: Option<u8>,
+    }
+}
+
 pub mod uevent {
     /// A nonblocking subscription to kernel uevents. Register it with
     /// [`crate::poll::wait`] and drain it with `read` until `None`. If the
@@ -434,6 +460,13 @@ mod parity {
                 b::watch::DirectoryWatcher::new;
             let _: fn(&mut b::watch::DirectoryWatcher) -> io::Result<bool> =
                 b::watch::DirectoryWatcher::changed;
+            let _: fn() -> io::Result<Vec<crate::route::Link>> = b::route::links;
+            let _: fn() -> io::Result<String> = b::route::hostname;
+            let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;
+            let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
+            let _: fn() -> Option<crate::power::Battery> = b::power::battery;
+            let _: fn() -> Option<u8> = b::power::brightness;
+            let _: fn(u8) -> io::Result<()> = b::power::set_brightness;
             let _: fn() -> Option<crate::time::LocalTime> = b::time::local_time;
             let _: fn() -> io::Result<b::uevent::UeventSocket> = b::uevent::UeventSocket::open;
             let _: fn(&mut b::uevent::UeventSocket) -> io::Result<Option<crate::uevent::Uevent>> =

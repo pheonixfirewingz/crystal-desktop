@@ -114,6 +114,7 @@ impl Lattice {
     fn apply_motion(&mut self, cx: &mut UpdateCx) {
         self.motion.animations = self.config.current().motion_enabled() && !self.no_animations;
         cx.set_motion_policy(self.motion);
+        cx.apply_accessibility(self.config.current());
     }
 
     fn path(&self) -> &Path {

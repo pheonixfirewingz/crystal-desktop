@@ -1,6 +1,6 @@
 //! Installed applications: XDG desktop-entry discovery, `Exec` parsing,
 //! and launching. Every app is drawn as one Font Awesome glyph
-//! (`crystal_ui::icon::app_glyph`); desktop-entry icon images are not loaded.
+//! (`crate::icon::app_glyph`); desktop-entry icon images are not loaded.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
@@ -14,9 +14,8 @@ pub struct AppEntry {
 
 /// Crystal's own apps, pinned to the taskbar and Start in the spec's order
 /// (Onyx, Lattice, Refract, Beryl). Their binaries are found beside
-/// `crystal-shell`, so development builds work without installed desktop
-/// files. An app whose binary is missing (Beryl, until it is built) is not
-/// listed, so no pinned button is dead.
+/// the running Crystal program, so development builds work without desktop
+/// files.
 pub fn builtin_apps() -> Vec<AppEntry> {
     [
         ("crystal.onyx", "Onyx", "Terminal", "crystal-onyx"),
@@ -25,7 +24,6 @@ pub fn builtin_apps() -> Vec<AppEntry> {
         ("crystal.beryl", "Beryl", "Notes", "crystal-beryl"),
     ]
     .into_iter()
-    .filter(|(_, _, _, binary)| *binary != "crystal-beryl" || sibling(binary).is_some())
     .map(|(id, name, kind, binary)| AppEntry {
         id: id.into(),
         name: name.into(),
@@ -35,7 +33,7 @@ pub fn builtin_apps() -> Vec<AppEntry> {
     .collect()
 }
 
-/// A Crystal binary installed beside the running shell.
+/// A Crystal binary installed beside the running program.
 fn sibling(binary: &str) -> Option<std::path::PathBuf> {
     let mut path = std::env::current_exe().ok()?;
     path.set_file_name(binary);
@@ -91,6 +89,9 @@ pub fn matching_apps(apps: &[AppEntry], query: &str) -> Vec<usize> {
 }
 
 pub fn discover_apps() -> Vec<AppEntry> {
+    const MAX_APPS: usize = 256;
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_DESKTOP_FILE: u64 = 64 * 1024;
     let mut apps = builtin_apps();
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
         return apps;
@@ -107,11 +108,14 @@ pub fn discover_apps() -> Vec<AppEntry> {
 
     let mut seen = std::collections::HashSet::new();
     let builtin = apps.len();
-    for directory in directories {
+    'directories: for directory in directories {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.flatten() {
+            if apps.len() >= MAX_APPS || seen.len() >= MAX_ENTRIES {
+                break 'directories;
+            }
             let path = entry.path();
             if path.extension().and_then(|value| value.to_str()) != Some("desktop") {
                 continue;
@@ -122,9 +126,19 @@ pub fn discover_apps() -> Vec<AppEntry> {
             if !seen.insert(id.to_owned()) {
                 continue;
             }
-            let Ok(contents) = std::fs::read_to_string(&path) else {
+            use std::io::Read;
+            let Ok(file) = std::fs::File::open(&path) else {
                 continue;
             };
+            let mut contents = String::new();
+            if file
+                .take(MAX_DESKTOP_FILE + 1)
+                .read_to_string(&mut contents)
+                .is_err()
+                || contents.len() as u64 > MAX_DESKTOP_FILE
+            {
+                continue;
+            }
             if let Some(mut app) = parse_desktop_entry(&contents) {
                 app.id = id.trim_end_matches(".desktop").to_owned();
                 if !apps[..builtin].iter().any(|known| known.id == app.id) {
@@ -144,6 +158,7 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
     let mut application = false;
     let mut hidden = false;
     let mut kind = None;
+    let mut category = None;
     for line in contents.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -161,6 +176,15 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
             "Exec" => exec = Some(value),
             "Type" => application = value == "Application",
             "GenericName" => kind = Some(value.to_owned()),
+            "Categories" => {
+                category = value.split(';').find_map(|item| match item {
+                    "TerminalEmulator" => Some("Terminal"),
+                    "FileManager" => Some("Files"),
+                    "TextEditor" => Some("Text Editor"),
+                    "WebBrowser" => Some("Web Browser"),
+                    _ => None,
+                })
+            }
             "Hidden" | "NoDisplay" if value.eq_ignore_ascii_case("true") => hidden = true,
             _ => {}
         }
@@ -170,7 +194,10 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
     (application && !hidden).then_some(AppEntry {
         id: String::new(),
         name,
-        kind: kind.unwrap_or_else(|| "App".into()),
+        kind: category
+            .map(str::to_owned)
+            .or(kind)
+            .unwrap_or_else(|| "App".into()),
         command,
     })
 }

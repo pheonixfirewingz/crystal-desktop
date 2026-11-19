@@ -36,6 +36,8 @@ pub enum ColorToken {
     Halo,
     Accent,
     OnAccent,
+    /// Preview of replacing the current accent input.
+    AccentChoice(Option<u32>),
     CloseHover,
     Ok,
     Warn,
@@ -78,6 +80,16 @@ impl ColorToken {
             Self::Halo => tokens.halo,
             Self::Accent => tokens.accent,
             Self::OnAccent => tokens.on_accent,
+            Self::AccentChoice(rgb) => {
+                Tokens::from_side(
+                    tokens.side,
+                    tokens.k,
+                    tokens.luma,
+                    rgb,
+                    tokens.glass_enabled,
+                )
+                .accent
+            }
             Self::CloseHover => tokens.close_hover,
             Self::Ok => tokens.ok,
             Self::Warn => tokens.warn,

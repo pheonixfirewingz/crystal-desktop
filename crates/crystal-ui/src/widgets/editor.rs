@@ -1,0 +1,1002 @@
+//! Plain-text editing and viewport rendering shared by TextArea and TextField.
+
+use super::{CustomDiff, CustomWidget};
+use crate::event::{Breakpoint, Key, KeyEvent};
+use crate::geom::{Constraints, Point, Rect, Scale, Size};
+use crate::icon::IconCache;
+use crate::text::TextEngine;
+use crate::theme::{Theme, WidgetGlass, with_alpha_factor};
+use crate::tree::{Node, WidgetState};
+use crate::{Redraw, UpdateCx};
+use crystal_renderer::{Canvas, FontFace, FontMeasure};
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const HISTORY_STEPS: usize = 100;
+const CHECKPOINT_ROWS: usize = 128;
+// Width alone cannot bound a run of zero-advance characters.
+const MAX_ROW_BYTES: usize = 4096;
+const BLINK: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug)]
+pub enum EditorPointer {
+    Press(Point),
+    Drag(Point),
+    Scroll(i32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditResult {
+    pub redraw: bool,
+    pub changed: bool,
+}
+
+impl EditResult {
+    pub fn redraw(self) -> Redraw {
+        if self.redraw {
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    anchor: usize,
+    caret: usize,
+}
+
+impl Selection {
+    fn range(self) -> Range<usize> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+}
+
+#[derive(Debug)]
+struct Change {
+    offset: usize,
+    removed: String,
+    inserted: String,
+    before: Selection,
+    after: Selection,
+}
+
+impl Change {
+    fn bytes(&self) -> usize {
+        self.removed.len() + self.inserted.len()
+    }
+}
+
+#[derive(Debug)]
+struct Metrics {
+    font: FontMeasure,
+    scale: Scale,
+    size: u16,
+    line_height: i32,
+    width: i32,
+    height: i32,
+    inset: (i32, i32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+impl Line {
+    fn is_last(self, len: usize) -> bool {
+        self.next > len
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    text: String,
+    limit: usize,
+    multiline: bool,
+    selection: Selection,
+    row_hint: Option<usize>,
+    preferred_x: Option<i32>,
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    history_bytes: usize,
+    metrics: Option<Metrics>,
+    checkpoints: Vec<usize>,
+    top: usize,
+    left: i32,
+    revision: u64,
+    dirty_row: Option<usize>,
+    caret_rect: Option<Rect>,
+    focused: bool,
+    steady_caret: bool,
+    visible: bool,
+    next_blink: Option<Instant>,
+    stop_blink: Option<Instant>,
+}
+
+impl State {
+    fn new(text: String, limit: usize, multiline: bool) -> Self {
+        assert!(text.len() <= limit);
+        Self {
+            text,
+            limit,
+            multiline,
+            selection: Selection::default(),
+            row_hint: None,
+            preferred_x: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            history_bytes: 0,
+            metrics: None,
+            checkpoints: vec![0],
+            top: 0,
+            left: 0,
+            revision: 0,
+            dirty_row: None,
+            caret_rect: None,
+            focused: false,
+            steady_caret: false,
+            visible: false,
+            next_blink: None,
+            stop_blink: None,
+        }
+    }
+
+    fn line(&self, start: usize) -> Line {
+        let tail = &self.text[start..];
+        if !self.multiline {
+            return Line {
+                start,
+                end: self.text.len(),
+                next: self.text.len() + 1,
+            };
+        }
+        if let Some(newline) = ["\n", "\r\n"]
+            .into_iter()
+            .find(|prefix| tail.starts_with(prefix))
+        {
+            return Line {
+                start,
+                end: start,
+                next: start + newline.len(),
+            };
+        }
+        let mut last_fit = 0;
+        let mut word_break = 0;
+        if let Some(m) = &self.metrics {
+            for (offset, width) in m.font.positions(tail, m.size) {
+                let ch = tail[..offset].chars().next_back().unwrap();
+                if ch == '\n' {
+                    let next = start + offset;
+                    let end = next
+                        - if tail[..offset].ends_with("\r\n") {
+                            2
+                        } else {
+                            1
+                        };
+                    return Line { start, end, next };
+                }
+                if (width > m.width || offset > MAX_ROW_BYTES) && last_fit > 0 {
+                    let end = start + if word_break > 0 { word_break } else { last_fit };
+                    return Line {
+                        start,
+                        end,
+                        next: end,
+                    };
+                }
+                last_fit = offset;
+                if ch.is_whitespace() {
+                    word_break = offset;
+                }
+            }
+        }
+        Line {
+            start,
+            end: self.text.len(),
+            next: self.text.len() + 1,
+        }
+    }
+
+    fn visit_next(&mut self, row: usize, line: Line) {
+        if row.is_multiple_of(CHECKPOINT_ROWS)
+            && self.checkpoints.len() == row / CHECKPOINT_ROWS
+            && !line.is_last(self.text.len())
+        {
+            self.checkpoints.push(line.next);
+        }
+    }
+
+    fn row(&mut self, target: usize) -> (usize, Line) {
+        let checkpoint = (target / CHECKPOINT_ROWS).min(self.checkpoints.len() - 1);
+        let mut row = checkpoint * CHECKPOINT_ROWS;
+        let mut line = self.line(self.checkpoints[checkpoint]);
+        while row < target && !line.is_last(self.text.len()) {
+            row += 1;
+            self.visit_next(row, line);
+            line = self.line(line.next);
+        }
+        (row, line)
+    }
+
+    fn caret_line(&mut self) -> (usize, Line) {
+        let caret = self.selection.caret;
+        if let Some(hint) = self.row_hint {
+            let (row, line) = self.row(hint);
+            if (line.start..=line.end).contains(&caret) {
+                return (row, line);
+            }
+        }
+        self.line_at(caret)
+    }
+
+    fn line_at(&mut self, offset: usize) -> (usize, Line) {
+        let checkpoint = self.checkpoints.partition_point(|&start| start <= offset) - 1;
+        let mut row = checkpoint * CHECKPOINT_ROWS;
+        let mut line = self.line(self.checkpoints[checkpoint]);
+        while line.next <= offset {
+            row += 1;
+            self.visit_next(row, line);
+            line = self.line(line.next);
+        }
+        (row, line)
+    }
+
+    fn x(&self, line: Line, offset: usize) -> i32 {
+        self.metrics.as_ref().map_or(0, |m| {
+            m.font
+                .positions(&self.text[line.start..offset.min(line.end)], m.size)
+                .last()
+                .map_or(0, |(_, x)| x)
+        })
+    }
+
+    fn offset(&self, line: Line, target: i32) -> usize {
+        let Some(m) = &self.metrics else {
+            return line.start;
+        };
+        let mut previous = (0, 0);
+        for (offset, x) in m.font.positions(&self.text[line.start..line.end], m.size) {
+            if target < previous.1 + (x - previous.1) / 2 {
+                break;
+            }
+            previous = (offset, x);
+        }
+        line.start + previous.0
+    }
+
+    fn visible_rows(&self) -> usize {
+        self.metrics
+            .as_ref()
+            .map_or(1, |m| (m.height / m.line_height).max(1) as usize)
+    }
+
+    fn reveal(&mut self) {
+        if self.metrics.is_none() {
+            return;
+        }
+        let (row, line) = self.caret_line();
+        self.top = self
+            .top
+            .min(row)
+            .max((row + 1).saturating_sub(self.visible_rows()));
+        if !self.multiline {
+            let x = self.x(line, self.selection.caret);
+            let width = self.metrics.as_ref().unwrap().width;
+            self.left = self.left.min(x).max(x - width + 1);
+        }
+    }
+
+    fn select(&mut self, offset: usize, extend: bool, hint: Option<usize>) {
+        self.selection.caret = offset;
+        if !extend {
+            self.selection.anchor = offset;
+        }
+        self.row_hint = hint;
+        self.reveal();
+    }
+
+    fn replace(&mut self, range: Range<usize>, inserted: &str) -> bool {
+        if &self.text[range.clone()] == inserted
+            || self.text.len() - range.len() + inserted.len() > self.limit
+        {
+            return false;
+        }
+        let offset = range.start;
+        let end = offset + inserted.len();
+        let change = Change {
+            offset,
+            removed: self.text[range].to_owned(),
+            inserted: inserted.to_owned(),
+            before: self.selection,
+            after: Selection {
+                anchor: end,
+                caret: end,
+            },
+        };
+        for redo in self.redo.drain(..) {
+            self.history_bytes -= redo.bytes();
+        }
+        self.apply(&change, false);
+        self.history_bytes += change.bytes();
+        self.undo.push_back(change);
+        // Retain at least the newest edit, including a whole-document replacement.
+        while self.undo.len() > HISTORY_STEPS
+            || (self.undo.len() > 1 && self.history_bytes > self.limit * 2)
+        {
+            self.history_bytes -= self.undo.pop_front().unwrap().bytes();
+        }
+        true
+    }
+
+    fn apply(&mut self, change: &Change, reverse: bool) {
+        let (removed, inserted, selection) = if reverse {
+            (&change.inserted, &change.removed, change.before)
+        } else {
+            (&change.removed, &change.inserted, change.after)
+        };
+        let start = change.offset;
+        let row = self.line_at(start).0.saturating_sub(1);
+        self.dirty_row = Some(self.dirty_row.map_or(row, |old| old.min(row)));
+
+        let next_len = self.text.len() - removed.len() + inserted.len();
+        if self.text.capacity() < next_len {
+            let capacity = (self.text.len().saturating_mul(2))
+                .min(self.limit)
+                .max(next_len);
+            self.text.reserve_exact(capacity - self.text.len());
+        }
+        self.text
+            .replace_range(start..start + removed.len(), inserted);
+        // A word may now fit on the preceding visual row.
+        let keep = self.checkpoints.partition_point(|&offset| offset < start);
+        self.checkpoints.truncate(keep.saturating_sub(1).max(1));
+        self.row_hint = None;
+        self.preferred_x = None;
+        self.selection = selection;
+        self.reveal();
+    }
+
+    fn history(&mut self, redo: bool) -> bool {
+        if redo {
+            let Some(change) = self.redo.pop() else {
+                return false;
+            };
+            self.apply(&change, false);
+            self.undo.push_back(change);
+        } else {
+            let Some(change) = self.undo.pop_back() else {
+                return false;
+            };
+            self.apply(&change, true);
+            self.redo.push(change);
+        }
+        true
+    }
+
+    fn horizontal(&self, right: bool, word: bool) -> usize {
+        let caret = self.selection.caret;
+        fn distance(mut chars: impl Iterator<Item = char>, word: bool) -> usize {
+            if !word {
+                return chars.next().map_or(0, char::len_utf8);
+            }
+            let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+            let mut chars = chars.peekable();
+            let mut bytes = 0;
+            while chars.peek().is_some_and(|&ch| !is_word(ch)) {
+                bytes += chars.next().unwrap().len_utf8();
+            }
+            while chars.peek().is_some_and(|&ch| is_word(ch)) {
+                bytes += chars.next().unwrap().len_utf8();
+            }
+            bytes
+        }
+        let bytes = if right {
+            let tail = &self.text[caret..];
+            if !word && tail.starts_with("\r\n") {
+                2
+            } else {
+                distance(tail.chars(), word)
+            }
+        } else {
+            let head = &self.text[..caret];
+            if !word && head.ends_with("\r\n") {
+                2
+            } else {
+                distance(head.chars().rev(), word)
+            }
+        };
+        if right { caret + bytes } else { caret - bytes }
+    }
+
+    fn activity(&mut self, now: Instant) {
+        self.visible = self.focused;
+        self.next_blink = (self.focused && !self.steady_caret).then_some(now + BLINK);
+        self.stop_blink = self.next_blink.map(|_| now + Duration::from_secs(10));
+    }
+
+    fn finish(&mut self, changed: bool) -> EditResult {
+        self.revision = self.revision.wrapping_add(u64::from(changed));
+        self.activity(Instant::now());
+        EditResult {
+            redraw: true,
+            changed,
+        }
+    }
+}
+
+/// A retained, soft-wrapping editor. The byte limit bounds document storage
+/// and large undo transactions. The node shares the editor's document.
+#[derive(Clone, Debug)]
+pub struct TextArea(Arc<Mutex<State>>);
+
+impl TextArea {
+    pub fn new(text: String, byte_limit: usize) -> Self {
+        Self(Arc::new(Mutex::new(State::new(text, byte_limit, true))))
+    }
+
+    pub fn with_text<T>(&self, read: impl FnOnce(&str) -> T) -> T {
+        read(&self.0.lock().unwrap().text)
+    }
+
+    pub fn node<Msg: Clone>(
+        &self,
+        press: fn(Point) -> Msg,
+        drag: fn(Point) -> Msg,
+        up: Msg,
+        down: Msg,
+    ) -> Node<Msg> {
+        let mut state = self.0.lock().unwrap();
+        let selection = state.selection.range();
+        let caret_row = state.caret_line().0;
+        let selection_rows = (!selection.is_empty())
+            .then(|| state.line_at(selection.start).0..=state.line_at(selection.end - 1).0);
+        Node::custom(Arc::new(EditorPaint {
+            editor: self.clone(),
+            revision: state.revision,
+            visible: state.visible,
+            selection: state.selection,
+            selection_rows,
+            caret_row,
+            viewport: (state.top, state.left),
+        }))
+        .fill_width()
+        .fill_height()
+        .glass(WidgetGlass::Read)
+        .on_scroll(up, down)
+        .on_pointer_down(press)
+        .on_pointer_drag(drag)
+    }
+
+    pub fn pointer(&self, event: EditorPointer, extend: bool) -> Redraw {
+        let mut state = self.0.lock().unwrap();
+        let Some(m) = &state.metrics else {
+            return Redraw::None;
+        };
+        match event {
+            EditorPointer::Scroll(rows) if state.multiline => {
+                let target = state.top.saturating_add_signed(rows as isize);
+                let last_visible = target + state.visible_rows() - 1;
+                let (end, _) = state.row(last_visible);
+                state.top = target.min((end + 1).saturating_sub(state.visible_rows()));
+            }
+            EditorPointer::Scroll(_) => return Redraw::None,
+            EditorPointer::Press(p) | EditorPointer::Drag(p) => {
+                let x = m.scale.to_physical_i32(p.x) - m.inset.0 + state.left;
+                let y = m.scale.to_physical_i32(p.y) - m.inset.1;
+                let row = state
+                    .top
+                    .saturating_add_signed(y.div_euclid(m.line_height) as isize);
+                let (row, line) = state.row(row);
+                let offset = state.offset(line, x);
+                state.preferred_x = None;
+                state.select(
+                    offset,
+                    extend || matches!(event, EditorPointer::Drag(_)),
+                    Some(row),
+                );
+            }
+        }
+        state.finish(false).redraw()
+    }
+
+    pub fn paste(&self, text: &str) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        if text.len() > state.limit {
+            return EditResult::default();
+        }
+        let text = if state.multiline {
+            text
+        } else {
+            text.split(['\r', '\n']).next().unwrap_or_default()
+        };
+        let range = state.selection.range();
+        if state.replace(range, text) {
+            state.finish(true)
+        } else {
+            EditResult::default()
+        }
+    }
+
+    pub fn key(&self, key: &KeyEvent, cx: &mut UpdateCx) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        if !key.pressed || key.modifiers.alt || key.modifiers.super_key {
+            return EditResult::default();
+        }
+        let ctrl = key.modifiers.ctrl;
+        let shift = key.modifiers.shift;
+        let range = state.selection.range();
+        let caret = state.selection.caret;
+        let mut changed = false;
+        let mut vertical = false;
+        match key.key {
+            Key::Raw(30) if ctrl => {
+                state.selection.anchor = 0;
+                let end = state.text.len();
+                state.select(end, true, None);
+            }
+            Key::Raw(46 | 45) if ctrl => {
+                if range.is_empty() {
+                    return EditResult::default();
+                }
+                cx.set_clipboard(&state.text[range.clone()]);
+                if key.code == 45 {
+                    changed = state.replace(range, "");
+                }
+            }
+            Key::Raw(47) if ctrl => cx.request_clipboard(),
+            Key::Raw(44) if ctrl => changed = state.history(shift),
+            Key::Raw(21) if ctrl => changed = state.history(true),
+            Key::Left | Key::Right => {
+                let right = key.key == Key::Right;
+                let offset = if !shift && !range.is_empty() {
+                    if right { range.end } else { range.start }
+                } else {
+                    state.horizontal(right, ctrl)
+                };
+                state.select(offset, shift, None);
+            }
+            Key::Home | Key::End => {
+                let (row, line) = state.caret_line();
+                let end = key.key == Key::End;
+                let offset = match (ctrl, end) {
+                    (true, false) => 0,
+                    (true, true) => state.text.len(),
+                    (false, false) => line.start,
+                    (false, true) => line.end,
+                };
+                state.select(offset, shift, (!ctrl).then_some(row));
+            }
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown if state.multiline => {
+                let (row, line) = state.caret_line();
+                let x = state.preferred_x.unwrap_or_else(|| state.x(line, caret));
+                let page = state.visible_rows();
+                let target = match key.key {
+                    Key::Up => row.saturating_sub(1),
+                    Key::Down => row + 1,
+                    Key::PageUp => row.saturating_sub(page),
+                    _ => row + page,
+                };
+                let (row, line) = state.row(target);
+                let offset = state.offset(line, x);
+                state.select(offset, shift, Some(row));
+                state.preferred_x = Some(x);
+                vertical = true;
+            }
+            Key::Backspace | Key::Delete => {
+                let range = if range.is_empty() {
+                    let other = state.horizontal(key.key == Key::Delete, ctrl);
+                    caret.min(other)..caret.max(other)
+                } else {
+                    range
+                };
+                changed = state.replace(range, "");
+            }
+            _ if !ctrl => {
+                let ch = match key.key {
+                    Key::Enter if state.multiline => '\n',
+                    Key::Tab if state.multiline => '\t',
+                    _ => match key.text {
+                        Some(ch) if !ch.is_control() => ch,
+                        _ => return EditResult::default(),
+                    },
+                };
+                changed = state.replace(range, ch.encode_utf8(&mut [0; 4]));
+            }
+            _ => return EditResult::default(),
+        }
+        if !vertical {
+            state.preferred_x = None;
+        }
+        state.finish(changed)
+    }
+
+    pub fn set_focus(&self, focused: bool) {
+        let mut state = self.0.lock().unwrap();
+        if state.focused != focused {
+            state.focused = focused;
+            state.activity(Instant::now());
+        }
+    }
+
+    pub fn set_steady_caret(&self, steady: bool) {
+        let mut state = self.0.lock().unwrap();
+        if state.steady_caret != steady {
+            state.steady_caret = steady;
+            state.next_blink = None;
+            state.visible = state.focused;
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.0.lock().unwrap().next_blink
+    }
+
+    pub fn tick(&self, now: Instant) -> Redraw {
+        let mut state = self.0.lock().unwrap();
+        if state.next_blink.is_none_or(|next| now < next) {
+            return Redraw::None;
+        }
+        let was_visible = state.visible;
+        if state.stop_blink.is_some_and(|stop| now >= stop) {
+            state.next_blink = None;
+            state.visible = state.focused;
+        } else {
+            state.visible = !state.visible;
+            state.next_blink = state.stop_blink.map(|stop| (now + BLINK).min(stop));
+        }
+        if state.visible == was_visible {
+            Redraw::None
+        } else {
+            Redraw::View
+        }
+    }
+}
+
+/// Single-line variant of the shared editing widget.
+pub struct TextField(TextArea);
+
+impl TextField {
+    pub fn new(text: String) -> Self {
+        let end = text.floor_char_boundary(4096.min(text.len()));
+        let text = text[..end]
+            .split(['\r', '\n'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        Self(TextArea(Arc::new(Mutex::new(State::new(
+            text, 4096, false,
+        )))))
+    }
+}
+
+impl std::ops::Deref for TextField {
+    type Target = TextArea;
+
+    fn deref(&self) -> &TextArea {
+        &self.0
+    }
+}
+
+#[derive(Debug)]
+struct EditorPaint {
+    editor: TextArea,
+    revision: u64,
+    visible: bool,
+    selection: Selection,
+    selection_rows: Option<std::ops::RangeInclusive<usize>>,
+    caret_row: usize,
+    viewport: (usize, i32),
+}
+
+impl CustomWidget for EditorPaint {
+    fn tag(&self) -> u64 {
+        0x424552594c
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn diff(&self, next: &dyn CustomWidget, rect: Rect) -> CustomDiff {
+        let Some(next) = next.as_any().downcast_ref::<Self>() else {
+            return CustomDiff::Layout;
+        };
+        if !Arc::ptr_eq(&self.editor.0, &next.editor.0) || self.viewport != next.viewport {
+            return CustomDiff::PaintAll;
+        }
+        let state = next.editor.0.lock().unwrap();
+        let Some(m) = &state.metrics else {
+            return CustomDiff::PaintAll;
+        };
+        let caret_moved =
+            self.selection.caret != next.selection.caret || self.caret_row != next.caret_row;
+        let mut damage = Vec::new();
+        let y = |row: usize| {
+            m.scale.to_logical_f32(
+                (m.inset.1 + (row as i32 - next.viewport.0 as i32) * m.line_height) as f32,
+            )
+        };
+        let bounds = Rect::new(0.0, 0.0, rect.width, rect.height);
+        let mut damage_rows = |start, end: Option<usize>| {
+            let top = y(start);
+            let bottom = end.map_or(rect.height, y);
+            if let Some(rect) = bounds.intersect(Rect::new(0.0, top, rect.width, bottom - top)) {
+                damage.push(rect);
+            }
+        };
+        if self.revision != next.revision {
+            damage_rows(state.dirty_row.unwrap_or(next.viewport.0), None);
+        }
+        if self.revision != next.revision
+            || self.selection != next.selection
+            || self.selection_rows != next.selection_rows
+        {
+            for rows in [&self.selection_rows, &next.selection_rows]
+                .into_iter()
+                .flatten()
+            {
+                damage_rows(*rows.start(), Some(*rows.end() + 1));
+            }
+        }
+        if caret_moved {
+            damage_rows(self.caret_row, Some(self.caret_row + 1));
+            damage_rows(next.caret_row, Some(next.caret_row + 1));
+        } else if self.visible != next.visible
+            && let Some(caret) = state.caret_rect
+        {
+            damage.push(caret);
+        }
+        if damage.is_empty() {
+            CustomDiff::None
+        } else {
+            CustomDiff::Damage(damage)
+        }
+    }
+
+    fn measure(
+        &self,
+        constraints: Constraints,
+        _: Scale,
+        _: Breakpoint,
+        _: &TextEngine,
+        _: &Theme,
+    ) -> Size {
+        constraints.constrain(Size::new(160.0, 34.0))
+    }
+
+    fn paint(
+        &self,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        scale: Scale,
+        _: Breakpoint,
+        _: &WidgetState,
+        theme: &Theme,
+        text: &mut TextEngine,
+        _: &mut IconCache,
+    ) {
+        let mut state = self.editor.0.lock().unwrap();
+        // Coalesced input may change state while the current tree waits for
+        // presentation. Build geometry only for the current viewport.
+        state.dirty_row = None;
+        let full = scale.to_physical_rect(rect);
+        let size = scale.to_physical_u32(13.5 * theme.text_scale()).max(1) as u16;
+        let line_height = scale.to_physical_i32(21.6 * theme.text_scale()).max(1);
+        let inset = if state.multiline {
+            (20.0, 16.0)
+        } else {
+            (8.0, 6.0)
+        };
+        let inset = (
+            scale.to_physical_i32(inset.0),
+            scale.to_physical_i32(inset.1),
+        );
+        let width = (full.width as i32 - 2 * inset.0).max(1);
+        let height = (full.height as i32 - 2 * inset.1).max(1);
+        if state.metrics.as_ref().is_none_or(|m| {
+            m.width != width || m.height != height || m.size != size || m.scale != scale
+        }) {
+            state.metrics = Some(Metrics {
+                font: text.font().ui_measure(),
+                scale,
+                size,
+                line_height,
+                width,
+                height,
+                inset,
+            });
+            state.checkpoints.truncate(1);
+            state.row_hint = None;
+            state.reveal();
+        }
+        let area = crystal_renderer::Rect {
+            x: full.x + inset.0,
+            y: full.y + inset.1,
+            width: (width + 1) as u32,
+            height: height as u32,
+        };
+        let clip = canvas.clip();
+        let Some(clipped) = clip.intersect(area) else {
+            return;
+        };
+        canvas.set_clip(clipped);
+        let caret = state.selection.caret;
+        let selection = state.selection.range();
+        let (caret_row, caret_line) = state.caret_line();
+        let top = state.top;
+        let x = area.x - state.left;
+        let caret_x = x + state.x(caret_line, caret);
+        let caret_y = area.y + (caret_row as i32 - top as i32) * line_height;
+        let caret_px = crystal_renderer::Rect {
+            x: caret_x,
+            y: caret_y,
+            width: 1,
+            height: line_height as u32,
+        };
+        state.caret_rect = caret_px.intersect(area).map(|r| {
+            let logical = |v| scale.to_logical_f32(v as f32);
+            Rect::new(
+                logical(r.x - full.x),
+                logical(r.y - full.y),
+                logical(r.width as i32),
+                logical(r.height as i32),
+            )
+        });
+        let first = top + ((clipped.y - area.y) / line_height) as usize;
+        let (mut row, mut line) = state.row(first);
+        loop {
+            let y = area.y + (row - top) as i32 * line_height;
+            if y >= clipped.y + clipped.height as i32 {
+                break;
+            }
+            if selection.start < line.next && selection.end > line.start {
+                let start = state.x(line, selection.start.max(line.start));
+                let mut end = state.x(line, selection.end);
+                if line.next > line.end && selection.end > line.end {
+                    end += 4;
+                }
+                canvas.blend(
+                    crystal_renderer::Rect {
+                        x: x + start,
+                        y,
+                        width: (end - start).max(0) as u32,
+                        height: line_height as u32,
+                    },
+                    with_alpha_factor(theme.tokens().accent, 0.30),
+                );
+            }
+            let line_text = &state.text[line.start..line.end];
+            let line_text = if line_text.contains('\t') {
+                std::borrow::Cow::Owned(line_text.replace('\t', "    "))
+            } else {
+                line_text.into()
+            };
+            let run = text
+                .font()
+                .layout_with_options(&line_text, FontFace::Ui, size, false);
+            text.font_mut().draw_run(
+                canvas,
+                x,
+                y + ((line_height - run.line_height) / 2).max(0),
+                &run,
+                theme.tokens().text,
+            );
+            if line.is_last(state.text.len()) {
+                break;
+            }
+            row += 1;
+            state.visit_next(row, line);
+            line = state.line(line.next);
+        }
+        if state.visible {
+            canvas.blend(caret_px, theme.tokens().accent);
+        }
+        canvas.set_clip(clip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::SurfaceId;
+    use crate::event::Modifiers;
+
+    fn press(editor: &TextArea, code: u32, ctrl: bool, shift: bool) -> EditResult {
+        editor.key(
+            &KeyEvent::new(
+                code,
+                true,
+                Modifiers {
+                    ctrl,
+                    shift,
+                    ..Modifiers::default()
+                },
+            ),
+            &mut UpdateCx::detached(SurfaceId::PRIMARY),
+        )
+    }
+
+    #[test]
+    fn edits_utf8_and_crlf_and_preserves_history_across_selection() {
+        let editor = TextArea::new("café\r\nnext".into(), 1024);
+        press(&editor, 107, true, false); // Ctrl+End
+        press(&editor, 105, true, true); // Select the last word
+        assert!(editor.paste("λ").changed);
+        assert_eq!(editor.with_text(str::to_owned), "café\r\nλ");
+        assert!(press(&editor, 44, true, false).changed); // Undo
+        assert_eq!(editor.with_text(str::to_owned), "café\r\nnext");
+        assert!(press(&editor, 44, true, true).changed); // Redo
+        press(&editor, 105, false, false);
+        press(&editor, 14, false, false); // Backspace past CRLF
+        assert_eq!(editor.with_text(str::to_owned), "caféλ");
+    }
+
+    #[test]
+    fn history_retains_the_last_hundred_small_edits() {
+        let editor = TextArea::new(String::new(), 1024);
+        for _ in 0..105 {
+            assert!(editor.paste("x").changed);
+        }
+        for _ in 0..100 {
+            assert!(press(&editor, 44, true, false).changed);
+        }
+        assert!(!press(&editor, 44, true, false).changed);
+        assert_eq!(editor.with_text(str::len), 5);
+        for _ in 0..100 {
+            assert!(press(&editor, 21, true, false).changed);
+        }
+        assert_eq!(editor.with_text(str::len), 105);
+    }
+
+    #[test]
+    fn caret_damage_and_wrapped_navigation() {
+        let editor = TextArea::new(
+            "Wrap this text with Unicode café and a trailing newline.\n".repeat(12),
+            4096,
+        );
+        let view = || {
+            editor.node(
+                EditorPointer::Press,
+                EditorPointer::Drag,
+                EditorPointer::Scroll(-3),
+                EditorPointer::Scroll(3),
+            )
+        };
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let mut surface = crate::HeadlessSurface::new(200, 150, Scale::ONE, font);
+        editor.set_focus(true);
+        surface.render_node(view());
+        let (first_blink, stop) = {
+            let state = editor.0.lock().unwrap();
+            (state.next_blink.unwrap(), state.stop_blink.unwrap())
+        };
+        assert_eq!(editor.tick(first_blink), Redraw::View);
+        let frame = surface.render_node(view());
+        assert_eq!(frame.damage.len(), 1);
+        assert_eq!(frame.damage[0].width, 1);
+        editor.tick(stop);
+        assert_eq!(editor.deadline(), None);
+
+        press(&editor, 107, true, false);
+        surface.render_node(view());
+        {
+            let mut state = editor.0.lock().unwrap();
+            let (row, line) = state.caret_line();
+            assert_eq!(line.start, state.text.len());
+            assert!(row > 12);
+            assert!(row >= state.top && row < state.top + state.visible_rows());
+        }
+        editor.set_steady_caret(true);
+        press(&editor, 103, false, false);
+        assert_eq!(editor.deadline(), None);
+        editor.set_focus(false);
+        assert_eq!(editor.deadline(), None);
+    }
+}
