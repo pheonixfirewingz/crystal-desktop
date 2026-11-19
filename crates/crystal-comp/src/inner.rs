@@ -1,5 +1,6 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
 use crate::desktop::InputEvent;
+use crate::wm::{self, Direction, LayoutMode, OsdKind, SnapTarget, WindowManager};
 use crystal_renderer::{
     DecorationControl, DecorationLayout, GlassRegion, Rect, Theme, ThemeWire, Tokens,
 };
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const MAX_OBJECTS: usize = 4096;
 /// Client id of the trusted shell connection.
@@ -50,10 +52,21 @@ pub mod protocol {
     pub const SHELL_REQ_TOGGLE_START: u16 = 10;
     pub const SHELL_REQ_SET_POSITION: u16 = 11;
     pub const SHELL_REQ_LOGOUT: u16 = 12;
+    pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
+    pub const SHELL_REQ_SET_FLOATING: u16 = 14;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
     pub const SHELL_EVT_STATE: u16 = 2;
+    pub const SHELL_EVT_OPEN_PANEL: u16 = 3;
+    pub const SHELL_EVT_WINDOW_MENU: u16 = 4;
+
+    pub const PANEL_START: u32 = 0;
+    pub const PANEL_START_SEARCH: u32 = 1;
+    pub const PANEL_QUICK_SETTINGS: u32 = 2;
+    pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
+    pub const PANEL_SWITCHER: u32 = 4;
+    pub const PANEL_CLOSE: u32 = 5;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -69,11 +82,15 @@ pub mod protocol {
         (SHELL_REQ_TOGGLE_START, "toggle_start"),
         (SHELL_REQ_SET_POSITION, "set_position"),
         (SHELL_REQ_LOGOUT, "logout"),
+        (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
+        (SHELL_REQ_SET_FLOATING, "set_floating"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
         (SHELL_EVT_WINDOW, "window"),
         (SHELL_EVT_STATE, "state"),
+        (SHELL_EVT_OPEN_PANEL, "open_panel"),
+        (SHELL_EVT_WINDOW_MENU, "window_menu"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 1;
@@ -171,16 +188,31 @@ struct ResizeDrag {
     bottom: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MoveDrag {
+    client: u64,
+    surface: u32,
+    offset_x: f64,
+    offset_y: f64,
+    start_x: f64,
+    start_y: f64,
+    moved: bool,
+    snap_target: Option<SnapTarget>,
+}
+
 #[derive(Default)]
 struct InputHub {
     queues: HashMap<u64, VecDeque<RoutedInput>>,
     pointer_focus: Option<(u64, u32)>,
     keyboard_focus: Option<(u64, u32)>,
-    dragging: Option<(u64, u32, f64, f64)>,
+    dragging: Option<MoveDrag>,
+    swap_dragging: Option<(u64, u32)>,
     resizing: Option<ResizeDrag>,
     pressed_decoration: Option<(u64, u32, DecorationControl)>,
+    last_titlebar_click: Option<(u64, u32, Instant, f64, f64)>,
     active_workspace: u8,
     super_down: bool,
+    shift_down: bool,
     pointer_x: f64,
     pointer_y: f64,
     launcher_visible: bool,
@@ -188,6 +220,10 @@ struct InputHub {
     launcher_selection: u32,
     launcher_activation: u64,
     terminal_requested: bool,
+    files_requested: bool,
+    active_panel: Option<u32>,
+    panel_requests: VecDeque<u32>,
+    window_menu_requests: VecDeque<(u64, u32, i32, i32)>,
     reserved_bottom: u32,
     reserved_top: u32,
     shell_ready: bool,
@@ -196,6 +232,7 @@ struct InputHub {
     super_tap: bool,
     logout_requested: bool,
     restore_positions: HashMap<(u64, u32), (i32, i32)>,
+    wm: WindowManager,
 }
 
 #[derive(Clone)]
@@ -268,11 +305,14 @@ pub struct SurfaceSnapshot {
     pub surface_id: u32,
     pub width: u32,
     pub height: u32,
+    pub buffer_size: (u32, u32),
     pub pixels: Arc<[u32]>,
     pub title: String,
     pub app_id: String,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub tiled: bool,
+    pub floating: bool,
     pub focused: bool,
     pub decoration_hover: Option<DecorationControl>,
     pub x: i32,
@@ -322,6 +362,7 @@ pub struct WindowInfo {
     pub minimized: bool,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub floating: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowAction {
@@ -331,6 +372,7 @@ pub enum WindowAction {
     MoveToWorkspace(u8),
     Maximize(bool),
     Fullscreen(bool),
+    SetFloating(bool),
 }
 
 pub struct InnerServer {
@@ -515,61 +557,83 @@ impl InnerServer {
         &self.path
     }
     pub fn surfaces(&self) -> Vec<SurfaceSnapshot> {
-        let input = self.input.lock().unwrap();
-        let workspace = input.active_workspace;
+        let now = Instant::now();
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let raw_surfaces = self.surfaces.lock().unwrap();
+        let mut input = self.input.lock().unwrap();
+        sync_surfaces_into_wm(&mut input, &raw_surfaces);
         let focus = input.keyboard_focus;
-        let mut surfaces = self
-            .surfaces
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|surface| {
-                surface.kind != SurfaceKind::Application
-                    || (surface.workspace == workspace && !surface.minimized)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for surface in &mut surfaces {
-            surface.focused = focus == Some((surface.client_id, surface.surface_id));
-            surface.decoration_hover = (surface.kind == SurfaceKind::Application)
+        let pointer_x = input.pointer_x as i32;
+        let pointer_y = input.pointer_y as i32;
+        let mut surfaces = Vec::with_capacity(raw_surfaces.len());
+        for surface in raw_surfaces.iter() {
+            if surface.kind == SurfaceKind::Application
+                && (surface.minimized || !input.wm.is_workspace_visible_at(surface.workspace, now))
+            {
+                continue;
+            }
+            let mut snapshot = surface.clone();
+            if snapshot.kind == SurfaceKind::Application {
+                let id = (snapshot.client_id, snapshot.surface_id);
+                snapshot.tiled = input.wm.is_window_tiled(id);
+                snapshot.floating = input.wm.window(id).is_some_and(|w| w.floating);
+                if let Some(rect) = input.wm.display_content_rect_at(id, output.0, now) {
+                    snapshot.x = rect.x;
+                    snapshot.y = rect.y;
+                    snapshot.width = rect.width;
+                    snapshot.height = rect.height;
+                }
+            }
+            snapshot.focused = focus == Some((snapshot.client_id, snapshot.surface_id));
+            snapshot.decoration_hover = (snapshot.kind == SurfaceKind::Application
+                && !snapshot.fullscreen)
                 .then(|| {
-                    DecorationLayout::new(
+                    DecorationLayout::for_window(
                         Rect {
-                            x: surface.x,
-                            y: surface.y,
-                            width: surface.width,
-                            height: surface.height,
+                            x: snapshot.x,
+                            y: snapshot.y,
+                            width: snapshot.width,
+                            height: snapshot.height,
                         },
-                        surface.maximized,
+                        snapshot.maximized && !snapshot.tiled,
+                        snapshot.tiled,
                     )
-                    .control_at(input.pointer_x as i32, input.pointer_y as i32)
+                    .control_at(pointer_x, pointer_y)
                 })
                 .flatten();
+            surfaces.push(snapshot);
         }
-        surfaces.sort_by_key(|surface| kind_rank(surface.kind));
+        surfaces.sort_by_key(|surface| surface_stack_key(&input.wm, surface));
+        drop(input);
+        drop(raw_surfaces);
         surfaces
     }
     pub fn windows(&self) -> Vec<WindowInfo> {
-        self.surfaces
-            .lock()
-            .unwrap()
+        let raw_surfaces = self.surfaces.lock().unwrap();
+        let input = self.input.lock().unwrap();
+        raw_surfaces
             .iter()
             .filter(|window| window.kind == SurfaceKind::Application)
-            .map(|window| WindowInfo {
-                client_id: window.client_id,
-                surface_id: window.surface_id,
-                title: window.title.clone(),
-                app_id: window.app_id.clone(),
-                workspace: window.workspace,
-                minimized: window.minimized,
-                maximized: window.maximized,
-                fullscreen: window.fullscreen,
+            .map(|window| {
+                let id = (window.client_id, window.surface_id);
+                let floating = input.wm.window(id).map_or(window.floating, |w| w.floating);
+                WindowInfo {
+                    client_id: window.client_id,
+                    surface_id: window.surface_id,
+                    title: window.title.clone(),
+                    app_id: window.app_id.clone(),
+                    workspace: window.workspace,
+                    minimized: window.minimized,
+                    maximized: window.maximized,
+                    fullscreen: window.fullscreen,
+                    floating,
+                }
             })
             .collect()
     }
     pub fn debug_state(&self) -> DebugState {
-        let input = self.input.lock().unwrap();
         let surfaces = self.surfaces.lock().unwrap();
+        let input = self.input.lock().unwrap();
         let focused_window = input
             .keyboard_focus
             .and_then(|(client, surface)| {
@@ -589,12 +653,67 @@ impl InnerServer {
             protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
         }
     }
+    pub fn layout_mode(&self) -> LayoutMode {
+        self.input.lock().unwrap().wm.layout_mode()
+    }
+    pub fn set_layout_mode(&self, mode: LayoutMode) {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let now = Instant::now();
+        let mut surfaces = self.surfaces.lock().unwrap();
+        let mut hub = self.input.lock().unwrap();
+        sync_surfaces_into_wm(&mut hub, &surfaces);
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
+        if hub.wm.set_layout_mode(mode, output, reserved, now) {
+            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+            drop(hub);
+            drop(surfaces);
+            self.bell.ring_clients();
+        }
+    }
+    pub fn set_animations_enabled(&self, enabled: bool) {
+        self.input
+            .lock()
+            .unwrap()
+            .wm
+            .set_animations_enabled(enabled);
+    }
+    pub fn workspace_occupancy(&self) -> u16 {
+        let surfaces = self.surfaces.lock().unwrap();
+        let hub = self.input.lock().unwrap();
+        let mut mask = hub.wm.workspace_occupancy();
+        for s in surfaces.iter() {
+            if s.kind == SurfaceKind::Application && (s.workspace as usize) < wm::WORKSPACE_COUNT {
+                mask |= 1u16 << s.workspace;
+            }
+        }
+        mask
+    }
+    pub fn snap_preview(&self) -> Option<Rect> {
+        self.input.lock().unwrap().wm.snap_preview()
+    }
+    pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
+        let now = Instant::now();
+        self.input
+            .lock()
+            .unwrap()
+            .wm
+            .osd_pill(now)
+            .map(|pill| (pill.kind, pill.text.to_owned()))
+    }
+    pub fn tick_animations(&self, now: Instant) -> bool {
+        self.input.lock().unwrap().wm.tick(now)
+    }
+    pub fn wake_timeout(&self, now: Instant) -> Option<Duration> {
+        self.input.lock().unwrap().wm.wake_timeout(now)
+    }
     pub fn window_action(&self, client: u64, surface: u32, action: WindowAction) -> bool {
         let applied = self.apply_window_action(client, surface, action);
         self.bell.ring_clients();
         applied
     }
     fn apply_window_action(&self, client: u64, surface: u32, action: WindowAction) -> bool {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let now = Instant::now();
         let mut surfaces = self.surfaces.lock().unwrap();
         let Some(index) = surfaces
             .iter()
@@ -604,42 +723,95 @@ impl InnerServer {
             return false;
         };
         let mut hub = self.input.lock().unwrap();
+        sync_surfaces_into_wm(&mut hub, &surfaces);
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
+        let id = (client, surface);
         match action {
             WindowAction::Activate => {
                 surfaces[index].minimized = false;
-                hub.active_workspace = surfaces[index].workspace;
+                let ws = surfaces[index].workspace;
+                hub.wm.set_workspace(ws, output, reserved, now);
+                hub.active_workspace = hub.wm.active_workspace();
+                hub.wm.set_focused(Some(id));
                 let window = surfaces.remove(index);
                 surfaces.push(window);
-                set_keyboard_focus(&mut hub, Some((client, surface)));
+                set_keyboard_focus(&mut hub, Some(id));
+                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             }
-            WindowAction::Minimize => surfaces[index].minimized = true,
+            WindowAction::Minimize => {
+                surfaces[index].minimized = true;
+                if let Some(w) = hub.wm.window_mut(id) {
+                    w.minimized = true;
+                }
+                let ws = surfaces[index].workspace;
+                let active_ws = hub.active_workspace;
+                hub.wm
+                    .relayout_workspace(ws, output, reserved, now, ws == active_ws);
+                if hub.keyboard_focus == Some(id) {
+                    let next = hub.wm.top_window(hub.active_workspace);
+                    hub.wm.set_focused(next);
+                    set_keyboard_focus(&mut hub, next);
+                }
+                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+            }
             WindowAction::Close => queue_input(&mut hub, client, RoutedInput::Close { surface }),
             WindowAction::MoveToWorkspace(workspace) => {
-                surfaces[index].workspace = workspace.min(2)
+                let target = workspace.min(wm::MAX_WORKSPACE);
+                surfaces[index].workspace = target;
+                hub.wm.move_to_workspace(id, target, output, reserved, now);
+                if hub.keyboard_focus == Some(id) && target != hub.active_workspace {
+                    let next = hub.wm.focused();
+                    set_keyboard_focus(&mut hub, next);
+                }
+                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             }
-            WindowAction::Maximize(value) => queue_input(
-                &mut hub,
-                client,
-                RoutedInput::WindowState {
-                    surface,
-                    maximized: Some(value),
-                    fullscreen: None,
-                },
-            ),
-            WindowAction::Fullscreen(value) => queue_input(
-                &mut hub,
-                client,
-                RoutedInput::WindowState {
-                    surface,
-                    maximized: None,
-                    fullscreen: Some(value),
-                },
-            ),
+            WindowAction::Maximize(value) => {
+                surfaces[index].maximized = value;
+                if let Some(w) = hub.wm.window_mut(id) {
+                    w.maximized = value;
+                }
+                hub.wm
+                    .relayout_workspace(surfaces[index].workspace, output, reserved, now, false);
+                queue_input(
+                    &mut hub,
+                    client,
+                    RoutedInput::WindowState {
+                        surface,
+                        maximized: Some(value),
+                        fullscreen: None,
+                    },
+                );
+            }
+            WindowAction::Fullscreen(value) => {
+                surfaces[index].fullscreen = value;
+                if let Some(w) = hub.wm.window_mut(id) {
+                    w.fullscreen = value;
+                }
+                hub.wm
+                    .relayout_workspace(surfaces[index].workspace, output, reserved, now, false);
+                queue_input(
+                    &mut hub,
+                    client,
+                    RoutedInput::WindowState {
+                        surface,
+                        maximized: None,
+                        fullscreen: Some(value),
+                    },
+                );
+            }
+            WindowAction::SetFloating(value) => {
+                if hub.wm.set_window_floating(id, value, output, reserved, now) {
+                    sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                }
+            }
         }
         true
     }
     pub fn clear_window_focus(&self) {
-        set_keyboard_focus(&mut self.input.lock().unwrap(), None);
+        let mut hub = self.input.lock().unwrap();
+        hub.wm.set_focused(None);
+        set_keyboard_focus(&mut hub, None);
+        drop(hub);
         self.bell.ring_clients();
     }
     pub fn presented(&self) {
@@ -649,6 +821,14 @@ impl InnerServer {
     pub fn set_output_size(&self, width: u32, height: u32) {
         let size = (u64::from(width) << 32) | u64::from(height);
         if self.output_size.swap(size, Ordering::AcqRel) != size {
+            let mut surfaces = self.surfaces.lock().unwrap();
+            let mut hub = self.input.lock().unwrap();
+            let reserved = (hub.reserved_top, hub.reserved_bottom);
+            hub.wm
+                .relayout_all((width, height), reserved, Instant::now());
+            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+            drop(hub);
+            drop(surfaces);
             self.bell.ring_clients();
         }
     }
@@ -667,10 +847,24 @@ impl InnerServer {
     /// Content size new toplevels are configured with right now.
     pub fn new_window_size(&self) -> (u32, u32) {
         let input = self.input.lock().unwrap();
-        initial_window_size(
-            unpack_size(self.output_size.load(Ordering::Acquire)),
-            (input.reserved_top, input.reserved_bottom),
-        )
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let reserved = (input.reserved_top, input.reserved_bottom);
+        if input.wm.layout_mode() == LayoutMode::Tiling
+            && let Some(last_tiled) = input
+                .wm
+                .windows()
+                .iter()
+                .rev()
+                .find(|w| {
+                    w.workspace == input.active_workspace
+                        && !w.minimized
+                        && w.is_tiled(LayoutMode::Tiling)
+                })
+                .and_then(|w| input.wm.target_content_rect(w.id))
+        {
+            return (last_tiled.width, last_tiled.height);
+        }
+        configured_size_for_new_window(&input.wm, output, reserved)
     }
     /// The shell asked to end the session.
     pub fn take_logout_request(&self) -> bool {
@@ -678,6 +872,15 @@ impl InnerServer {
     }
     pub fn take_terminal_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().terminal_requested)
+    }
+    pub fn take_files_request(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().files_requested)
+    }
+    pub fn take_panel_request(&self) -> Option<u32> {
+        self.input.lock().unwrap().panel_requests.pop_front()
+    }
+    pub fn take_window_menu_request(&self) -> Option<(u64, u32, i32, i32)> {
+        self.input.lock().unwrap().window_menu_requests.pop_front()
     }
     pub fn shell_ready(&self) -> bool {
         self.input.lock().unwrap().shell_ready
@@ -687,15 +890,19 @@ impl InnerServer {
         self.bell.ring_clients();
     }
     fn route_input(&self, event: InputEvent) {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let now = Instant::now();
         let mut surfaces = self.surfaces.lock().unwrap();
         let mut hub = self.input.lock().unwrap();
+        sync_surfaces_into_wm(&mut hub, &surfaces);
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
         match event {
             InputEvent::PointerMotion { x, y } => {
                 hub.pointer_x = x;
                 hub.pointer_y = y;
                 if hub.launcher_visible {
                     // Modal start menu: only the shell overlay sees the pointer.
-                    let hit = hit_surface(&surfaces, hub.active_workspace, x, y, true);
+                    let hit = hit_surface(&surfaces, &hub.wm, hub.active_workspace, x, y, true);
                     update_pointer_focus(&mut hub, hit);
                     if let Some((client, _, local_x, local_y)) = hit {
                         queue_input(
@@ -722,11 +929,21 @@ impl InnerServer {
                             surface.x = x as i32;
                             surface.y = y as i32;
                         }
-                        let hit = hit_window(&surfaces, hub.active_workspace, x, y);
+                        let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y);
                         route_drag_motion(&mut clipboard, hit);
                         update_pointer_focus(&mut hub, None);
                         return;
                     }
+                }
+                if let Some((drag_client, drag_surface)) = hub.swap_dragging {
+                    let hovered = hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y)
+                        .map(|(c, s, _, _)| (c, s))
+                        .filter(|&other| {
+                            other != (drag_client, drag_surface) && hub.wm.is_window_tiled(other)
+                        });
+                    let preview = hovered.and_then(|id| hub.wm.window(id).map(|w| w.target_frame));
+                    hub.wm.set_snap_preview(preview);
+                    return;
                 }
                 if let Some(resize) = hub.resizing {
                     let dx = (x - resize.start_x).round() as i32;
@@ -749,23 +966,38 @@ impl InnerServer {
                     if resize.bottom {
                         height += dy;
                     }
-                    if width < 160 {
+                    if width < wm::MIN_CONTENT_WIDTH as i32 {
                         if resize.left {
-                            new_x -= 160 - width;
+                            new_x -= wm::MIN_CONTENT_WIDTH as i32 - width;
                         }
-                        width = 160;
+                        width = wm::MIN_CONTENT_WIDTH as i32;
                     }
-                    if height < 100 {
+                    if height < wm::MIN_CONTENT_HEIGHT as i32 {
                         if resize.top {
-                            new_y -= 100 - height;
+                            new_y -= wm::MIN_CONTENT_HEIGHT as i32 - height;
                         }
-                        height = 100;
+                        height = wm::MIN_CONTENT_HEIGHT as i32;
                     }
                     if let Some(window) = surfaces.iter_mut().find(|window| {
                         window.client_id == resize.client && window.surface_id == resize.surface
                     }) {
                         window.x = new_x;
                         window.y = new_y;
+                    }
+                    let frame = DecorationLayout::frame_for_content(
+                        Rect {
+                            x: new_x,
+                            y: new_y,
+                            width: width as u32,
+                            height: height as u32,
+                        },
+                        false,
+                        false,
+                    );
+                    if let Some(w) = hub.wm.window_mut((resize.client, resize.surface)) {
+                        w.float_frame = frame;
+                        w.target_frame = frame;
+                        w.snapped = None;
                     }
                     queue_input(
                         &mut hub,
@@ -778,17 +1010,72 @@ impl InnerServer {
                     );
                     return;
                 }
-                if let Some((client, surface, offset_x, offset_y)) = hub.dragging {
-                    if let Some(window) = surfaces
-                        .iter_mut()
-                        .find(|window| window.client_id == client && window.surface_id == surface)
-                    {
-                        window.x = (x - offset_x) as i32;
-                        window.y = (y - offset_y) as i32;
+                if let Some(mut drag) = hub.dragging {
+                    if !drag.moved {
+                        if (x - drag.start_x).hypot(y - drag.start_y) < 4.0 {
+                            return;
+                        }
+                        drag.moved = true;
+                        hub.last_titlebar_click = None;
+                        let id = (drag.client, drag.surface);
+                        let was_maximized = hub.wm.window(id).is_some_and(|w| w.maximized);
+                        if was_maximized {
+                            if let Some(w) = hub.wm.window_mut(id) {
+                                w.maximized = false;
+                                w.snapped = None;
+                            }
+                            if let Some(window) = surfaces.iter_mut().find(|window| {
+                                window.client_id == drag.client && window.surface_id == drag.surface
+                            }) {
+                                let old_w = f64::from(window.width.max(1));
+                                window.maximized = false;
+                                drag.offset_x = f64::from(window.width) * (drag.offset_x / old_w);
+                            }
+                            queue_input(
+                                &mut hub,
+                                drag.client,
+                                RoutedInput::WindowState {
+                                    surface: drag.surface,
+                                    maximized: Some(false),
+                                    fullscreen: None,
+                                },
+                            );
+                        }
                     }
+                    let new_x = (x - drag.offset_x) as i32;
+                    let new_y = (y - drag.offset_y) as i32;
+                    let mut size = (300u32, 120u32);
+                    if let Some(window) = surfaces.iter_mut().find(|window| {
+                        window.client_id == drag.client && window.surface_id == drag.surface
+                    }) {
+                        window.x = new_x;
+                        window.y = new_y;
+                        size = (window.width, window.height);
+                    }
+                    let frame = DecorationLayout::frame_for_content(
+                        Rect {
+                            x: new_x,
+                            y: new_y,
+                            width: size.0,
+                            height: size.1,
+                        },
+                        false,
+                        false,
+                    );
+                    if let Some(w) = hub.wm.window_mut((drag.client, drag.surface)) {
+                        w.float_frame = frame;
+                        w.target_frame = frame;
+                        w.snapped = None;
+                    }
+                    let area = wm::work_area(output, reserved);
+                    let target = wm::snap_target_at(area, x, y);
+                    drag.snap_target = target;
+                    hub.dragging = Some(drag);
+                    hub.wm
+                        .set_snap_preview(target.map(|t| wm::snap_rect(area, t)));
                     return;
                 }
-                let hit = hit_window(&surfaces, hub.active_workspace, x, y);
+                let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, x, y);
                 let content = hit.filter(|(_, _, _, local_y)| *local_y >= 0.0);
                 update_pointer_focus(&mut hub, content);
                 if let Some((client, _, local_x, local_y)) = content {
@@ -818,6 +1105,7 @@ impl InnerServer {
                     return;
                 }
                 const BTN_LEFT: u32 = 0x110;
+                const BTN_RIGHT: u32 = 0x111;
                 if button == BTN_LEFT && !pressed {
                     let mut clipboard = self.clipboard.lock().unwrap();
                     if let Some(drag) = clipboard.drag.as_mut()
@@ -857,13 +1145,72 @@ impl InnerServer {
                         return;
                     }
                 }
+                if button == BTN_RIGHT && pressed {
+                    let px = hub_pointer_x(&hub);
+                    let py = hub_pointer_y(&hub);
+                    let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, px, py);
+                    if let Some((client, surface, _, _)) = hit
+                        && let Some(index) = surfaces.iter().position(|window| {
+                            window.client_id == client
+                                && window.surface_id == surface
+                                && window.kind == SurfaceKind::Application
+                        })
+                    {
+                        let window = surfaces.remove(index);
+                        surfaces.push(window);
+                        hub.wm.set_focused(Some((client, surface)));
+                        set_keyboard_focus(&mut hub, Some((client, surface)));
+                        let window = surfaces.last().expect("raised window must exist");
+                        let id = (client, surface);
+                        let tiled = hub.wm.is_window_tiled(id);
+                        if hub.super_down && !tiled && !window.maximized && !window.fullscreen {
+                            hub.resizing = Some(ResizeDrag {
+                                client,
+                                surface,
+                                start_x: px,
+                                start_y: py,
+                                window_x: window.x,
+                                window_y: window.y,
+                                width: window.width,
+                                height: window.height,
+                                left: false,
+                                right: true,
+                                top: false,
+                                bottom: true,
+                            });
+                            update_pointer_focus(&mut hub, None);
+                            return;
+                        }
+                        if !hub.super_down && !window.fullscreen {
+                            let layout = DecorationLayout::for_window(
+                                Rect {
+                                    x: window.x,
+                                    y: window.y,
+                                    width: window.width,
+                                    height: window.height,
+                                },
+                                window.maximized && !tiled,
+                                tiled,
+                            );
+                            if layout.draggable_at(px as i32, py as i32)
+                                || layout.control_at(px as i32, py as i32).is_some()
+                            {
+                                hub.window_menu_requests
+                                    .push_back((client, surface, px as i32, py as i32));
+                                update_pointer_focus(&mut hub, None);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if button == BTN_RIGHT && !pressed && hub.resizing.is_some() {
+                    hub.resizing = None;
+                    return;
+                }
                 if button == BTN_LEFT && pressed {
-                    let hit = hit_window(
-                        &surfaces,
-                        hub.active_workspace,
-                        hub_pointer_x(&hub),
-                        hub_pointer_y(&hub),
-                    );
+                    let px = hub_pointer_x(&hub);
+                    let py = hub_pointer_y(&hub);
+                    let hit = hit_window(&surfaces, &hub.wm, hub.active_workspace, px, py);
                     if let Some((client, surface, local_x, local_y)) = hit {
                         if let Some(index) = surfaces.iter().position(|window| {
                             window.client_id == client && window.surface_id == surface
@@ -888,69 +1235,151 @@ impl InnerServer {
                             let window = surfaces.remove(index);
                             surfaces.push(window);
                         }
-                        set_keyboard_focus(&mut hub, Some((client, surface)));
+                        let id = (client, surface);
+                        hub.wm.set_focused(Some(id));
+                        set_keyboard_focus(&mut hub, Some(id));
                         let window = surfaces.last().expect("raised window must exist");
-                        let layout = DecorationLayout::new(
+                        let tiled = hub.wm.is_window_tiled(id);
+                        let layout = DecorationLayout::for_window(
                             Rect {
                                 x: window.x,
                                 y: window.y,
                                 width: window.width,
                                 height: window.height,
                             },
-                            window.maximized,
+                            window.maximized && !tiled,
+                            tiled,
                         );
-                        if let Some(control) =
-                            layout.control_at(hub.pointer_x as i32, hub.pointer_y as i32)
+                        if !window.fullscreen
+                            && let Some(control) = layout.control_at(px as i32, py as i32)
                         {
                             hub.pressed_decoration = Some((client, surface, control));
                             update_pointer_focus(&mut hub, None);
                             return;
                         }
-                        let left = local_x <= 6.0;
-                        let right = local_x >= f64::from(window.width) - 6.0;
-                        let top = local_y <= 4.0 - f64::from(Theme::TITLEBAR_HEIGHT);
-                        let bottom = local_y >= f64::from(window.height) - 6.0;
-                        if !window.maximized && (left || right || top || bottom) {
-                            hub.resizing = Some(ResizeDrag {
-                                client,
-                                surface,
-                                start_x: hub.pointer_x,
-                                start_y: hub.pointer_y,
-                                window_x: window.x,
-                                window_y: window.y,
-                                width: window.width,
-                                height: window.height,
-                                left,
-                                right,
-                                top,
-                                bottom,
-                            });
-                            update_pointer_focus(&mut hub, None);
-                            return;
-                        }
-                        if layout.draggable_at(hub.pointer_x as i32, hub.pointer_y as i32) {
-                            hub.dragging = Some((client, surface, local_x, local_y));
-                            update_pointer_focus(&mut hub, None);
-                            return;
+                        if tiled {
+                            if hub.super_down
+                                || (!window.fullscreen && layout.draggable_at(px as i32, py as i32))
+                            {
+                                hub.swap_dragging = Some(id);
+                                update_pointer_focus(&mut hub, None);
+                                return;
+                            }
+                        } else {
+                            let corner_handle = local_x
+                                >= f64::from(window.width) - f64::from(wm::RESIZE_HANDLE_SIZE)
+                                && local_y
+                                    >= f64::from(window.height) - f64::from(wm::RESIZE_HANDLE_SIZE);
+                            let left = local_x <= 6.0;
+                            let right = corner_handle || local_x >= f64::from(window.width) - 6.0;
+                            let top = local_y <= 4.0 - f64::from(Theme::TITLEBAR_HEIGHT);
+                            let bottom = corner_handle || local_y >= f64::from(window.height) - 6.0;
+                            if !hub.super_down
+                                && !window.maximized
+                                && !window.fullscreen
+                                && (left || right || top || bottom)
+                            {
+                                hub.resizing = Some(ResizeDrag {
+                                    client,
+                                    surface,
+                                    start_x: px,
+                                    start_y: py,
+                                    window_x: window.x,
+                                    window_y: window.y,
+                                    width: window.width,
+                                    height: window.height,
+                                    left,
+                                    right,
+                                    top,
+                                    bottom,
+                                });
+                                update_pointer_focus(&mut hub, None);
+                                return;
+                            }
+                            if !hub.super_down
+                                && !window.fullscreen
+                                && layout.draggable_at(px as i32, py as i32)
+                            {
+                                if let Some((last_c, last_s, last_at, last_x, last_y)) =
+                                    hub.last_titlebar_click
+                                    && (last_c, last_s) == id
+                                    && now.saturating_duration_since(last_at)
+                                        <= Duration::from_millis(400)
+                                    && (px - last_x).hypot(py - last_y) <= 6.0
+                                {
+                                    hub.last_titlebar_click = None;
+                                    let next_max = !window.maximized;
+                                    toggle_floating_maximize(
+                                        &mut hub,
+                                        &mut surfaces,
+                                        id,
+                                        next_max,
+                                        output,
+                                        now,
+                                    );
+                                    update_pointer_focus(&mut hub, None);
+                                    return;
+                                }
+                                hub.last_titlebar_click = Some((client, surface, now, px, py));
+                            }
+                            if hub.super_down
+                                || (!window.fullscreen && layout.draggable_at(px as i32, py as i32))
+                            {
+                                hub.dragging = Some(MoveDrag {
+                                    client,
+                                    surface,
+                                    offset_x: local_x,
+                                    offset_y: local_y,
+                                    start_x: px,
+                                    start_y: py,
+                                    moved: false,
+                                    snap_target: None,
+                                });
+                                update_pointer_focus(&mut hub, None);
+                                return;
+                            }
                         }
                     }
                 }
                 if button == BTN_LEFT && !pressed {
+                    if let Some((drag_client, drag_surface)) = hub.swap_dragging.take() {
+                        hub.wm.set_snap_preview(None);
+                        let px = hub_pointer_x(&hub);
+                        let py = hub_pointer_y(&hub);
+                        if let Some((other_c, other_s, _, _)) =
+                            hit_window(&surfaces, &hub.wm, hub.active_workspace, px, py)
+                            && (other_c, other_s) != (drag_client, drag_surface)
+                            && hub.wm.is_window_tiled((other_c, other_s))
+                            && hub.wm.swap_windows(
+                                (drag_client, drag_surface),
+                                (other_c, other_s),
+                                output,
+                                reserved,
+                                now,
+                            )
+                        {
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
+                    }
                     if let Some((client, surface, control)) = hub.pressed_decoration.take() {
+                        let id = (client, surface);
+                        let tiled = hub.wm.is_window_tiled(id);
                         let release_matches = surfaces
                             .iter()
                             .find(|window| {
                                 window.client_id == client && window.surface_id == surface
                             })
                             .is_some_and(|window| {
-                                DecorationLayout::new(
+                                DecorationLayout::for_window(
                                     Rect {
                                         x: window.x,
                                         y: window.y,
                                         width: window.width,
                                         height: window.height,
                                     },
-                                    window.maximized,
+                                    window.maximized && !tiled,
+                                    tiled,
                                 )
                                 .control_at(hub.pointer_x as i32, hub.pointer_y as i32)
                                     == Some(control)
@@ -963,7 +1392,14 @@ impl InnerServer {
                                     }) {
                                         window.minimized = true;
                                     }
+                                    if let Some(w) = hub.wm.window_mut(id) {
+                                        w.minimized = true;
+                                    }
+                                    let active_ws = hub.active_workspace;
+                                    hub.wm
+                                        .relayout_workspace(active_ws, output, reserved, now, true);
                                     set_keyboard_focus(&mut hub, None);
+                                    sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                                 }
                                 DecorationControl::Maximize => {
                                     let maximized = surfaces
@@ -973,14 +1409,13 @@ impl InnerServer {
                                                 && window.surface_id == surface
                                         })
                                         .is_some_and(|window| window.maximized);
-                                    queue_input(
+                                    toggle_floating_maximize(
                                         &mut hub,
-                                        client,
-                                        RoutedInput::WindowState {
-                                            surface,
-                                            maximized: Some(!maximized),
-                                            fullscreen: None,
-                                        },
+                                        &mut surfaces,
+                                        id,
+                                        !maximized,
+                                        output,
+                                        now,
                                     );
                                 }
                                 DecorationControl::Close => {
@@ -992,7 +1427,28 @@ impl InnerServer {
                         hub.resizing = None;
                         return;
                     }
-                    hub.dragging = None;
+                    if let Some(drag) = hub.dragging.take() {
+                        hub.wm.set_snap_preview(None);
+                        if let Some(target) = drag.snap_target {
+                            let id = (drag.client, drag.surface);
+                            if hub.wm.snap_window(id, target, output, reserved, now) {
+                                if target == SnapTarget::Maximize {
+                                    queue_input(
+                                        &mut hub,
+                                        drag.client,
+                                        RoutedInput::WindowState {
+                                            surface: drag.surface,
+                                            maximized: Some(true),
+                                            fullscreen: None,
+                                        },
+                                    );
+                                }
+                                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                            }
+                        }
+                        hub.resizing = None;
+                        return;
+                    }
                     hub.resizing = None;
                 }
                 if let Some((client, _)) = hub.pointer_focus {
@@ -1004,16 +1460,37 @@ impl InnerServer {
                 }
             }
             InputEvent::PointerAxis { axis, value } => {
+                if hub.super_down && value.abs() > 0.01 {
+                    let delta = if value > 0.0 { 1 } else { -1 };
+                    if hub.wm.step_workspace(delta, output, reserved, now) {
+                        hub.active_workspace = hub.wm.active_workspace();
+                        hub.pointer_focus = None;
+                        let next_focus = hub.wm.focused();
+                        set_keyboard_focus(&mut hub, next_focus);
+                        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                    }
+                    return;
+                }
                 if let Some((client, _)) = hub.pointer_focus {
                     queue_input(&mut hub, client, RoutedInput::PointerAxis { axis, value });
                 }
             }
             InputEvent::Key { key, pressed } => {
-                if key == 125 || key == 126 {
+                if matches!(key, 42 | 54) {
+                    hub.shift_down = pressed;
+                }
+                if matches!(key, 100 | 125 | 126) {
                     if pressed && !hub.super_down {
                         hub.super_tap = true;
                     } else if !pressed && std::mem::take(&mut hub.super_tap) {
                         toggle_launcher(&mut hub);
+                        let panel = if hub.launcher_visible {
+                            protocol::PANEL_START
+                        } else {
+                            protocol::PANEL_CLOSE
+                        };
+                        hub.active_panel = hub.launcher_visible.then_some(protocol::PANEL_START);
+                        hub.panel_requests.push_back(panel);
                     }
                     hub.super_down = pressed;
                     return;
@@ -1021,24 +1498,182 @@ impl InnerServer {
                 if pressed {
                     hub.super_tap = false;
                 }
-                if pressed && hub.super_down && (2..=4).contains(&key) {
-                    hub.active_workspace = (key - 2) as u8;
-                    hub.pointer_focus = None;
-                    set_keyboard_focus(&mut hub, None);
-                    return;
-                }
-                if pressed && hub.super_down && key == 19 {
-                    toggle_launcher(&mut hub);
-                    return;
-                }
-                if pressed && hub.super_down && key == 20 && !hub.launcher_visible {
-                    hub.terminal_requested = true;
-                    return;
+                if pressed && hub.super_down {
+                    if (2..=10).contains(&key) {
+                        let target_ws = (key - 2) as u8;
+                        if hub.shift_down {
+                            if let Some(focused) = hub.keyboard_focus
+                                && hub
+                                    .wm
+                                    .move_to_workspace(focused, target_ws, output, reserved, now)
+                            {
+                                let next_focus = hub.wm.focused();
+                                set_keyboard_focus(&mut hub, next_focus);
+                                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                            }
+                        } else if hub.wm.set_workspace(target_ws, output, reserved, now) {
+                            hub.active_workspace = hub.wm.active_workspace();
+                            hub.pointer_focus = None;
+                            let next_focus = hub.wm.focused();
+                            set_keyboard_focus(&mut hub, next_focus);
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
+                    }
+                    if key == 19 {
+                        toggle_launcher(&mut hub);
+                        let panel = if hub.launcher_visible {
+                            protocol::PANEL_START_SEARCH
+                        } else {
+                            protocol::PANEL_CLOSE
+                        };
+                        hub.active_panel =
+                            hub.launcher_visible.then_some(protocol::PANEL_START_SEARCH);
+                        hub.panel_requests.push_back(panel);
+                        return;
+                    }
+                    if key == 16 && !hub.launcher_visible {
+                        hub.terminal_requested = true;
+                        return;
+                    }
+                    if key == 18 && !hub.launcher_visible {
+                        hub.files_requested = true;
+                        return;
+                    }
+                    if key == 46 {
+                        if let Some((client, surface)) = hub.keyboard_focus {
+                            queue_input(&mut hub, client, RoutedInput::Close { surface });
+                        }
+                        return;
+                    }
+                    if key == 47 {
+                        if let Some(focused) = hub.keyboard_focus
+                            && hub.wm.toggle_window_float(focused, output, reserved, now)
+                        {
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
+                    }
+                    if key == 36 {
+                        if hub.wm.toggle_split(output, reserved, now) {
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
+                    }
+                    if key == 33 {
+                        if let Some((client, surface)) = hub.keyboard_focus {
+                            let next_full = surfaces
+                                .iter()
+                                .find(|w| w.client_id == client && w.surface_id == surface)
+                                .is_some_and(|w| !w.fullscreen);
+                            if let Some(w) = surfaces
+                                .iter_mut()
+                                .find(|w| w.client_id == client && w.surface_id == surface)
+                            {
+                                w.fullscreen = next_full;
+                            }
+                            if let Some(w) = hub.wm.window_mut((client, surface)) {
+                                w.fullscreen = next_full;
+                            }
+                            let active_ws = hub.active_workspace;
+                            hub.wm
+                                .relayout_workspace(active_ws, output, reserved, now, false);
+                            queue_input(
+                                &mut hub,
+                                client,
+                                RoutedInput::WindowState {
+                                    surface,
+                                    maximized: None,
+                                    fullscreen: Some(next_full),
+                                },
+                            );
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
+                    }
+                    if key == 57 && hub.shift_down {
+                        hub.wm.toggle_layout_mode(output, reserved, now);
+                        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        return;
+                    }
+                    if key == 30 {
+                        hub.launcher_visible = false;
+                        hub.active_panel = (hub.active_panel
+                            != Some(protocol::PANEL_QUICK_SETTINGS))
+                        .then_some(protocol::PANEL_QUICK_SETTINGS);
+                        let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
+                        hub.panel_requests.push_back(panel);
+                        return;
+                    }
+                    if key == 49 {
+                        hub.launcher_visible = false;
+                        hub.active_panel = (hub.active_panel
+                            != Some(protocol::PANEL_NOTIFICATION_CENTRE))
+                        .then_some(protocol::PANEL_NOTIFICATION_CENTRE);
+                        let panel = hub.active_panel.unwrap_or(protocol::PANEL_CLOSE);
+                        hub.panel_requests.push_back(panel);
+                        return;
+                    }
+                    if key == 15 {
+                        hub.launcher_visible = false;
+                        hub.active_panel = Some(protocol::PANEL_SWITCHER);
+                        hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+                        return;
+                    }
+                    if !hub.launcher_visible
+                        && let Some(dir) = Direction::from_evdev(key)
+                    {
+                        if hub.shift_down {
+                            if let Some(focused) = hub
+                                .keyboard_focus
+                                .or_else(|| hub.wm.top_window(hub.active_workspace))
+                            {
+                                if hub.wm.is_window_tiled(focused) {
+                                    if hub.wm.swap_direction(dir, output, reserved, now) {
+                                        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                                    }
+                                } else if hub
+                                    .wm
+                                    .snap_floating_direction(focused, dir, output, reserved, now)
+                                {
+                                    let max_state = hub.wm.window(focused).map(|w| w.maximized);
+                                    if let Some(max) = max_state {
+                                        queue_input(
+                                            &mut hub,
+                                            focused.0,
+                                            RoutedInput::WindowState {
+                                                surface: focused.1,
+                                                maximized: Some(max),
+                                                fullscreen: None,
+                                            },
+                                        );
+                                    }
+                                    let next_focus = hub.wm.focused();
+                                    set_keyboard_focus(&mut hub, next_focus);
+                                    sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                                }
+                            }
+                        } else if let Some((client, surface)) = hub.wm.focus_direction(dir) {
+                            if let Some(idx) = surfaces
+                                .iter()
+                                .position(|w| w.client_id == client && w.surface_id == surface)
+                            {
+                                let w = surfaces.remove(idx);
+                                surfaces.push(w);
+                            }
+                            set_keyboard_focus(&mut hub, Some((client, surface)));
+                        }
+                        return;
+                    }
                 }
                 if hub.launcher_visible {
                     if pressed {
                         match key {
-                            1 => hub.launcher_visible = false,
+                            1 => {
+                                hub.launcher_visible = false;
+                                hub.active_panel = None;
+                                hub.panel_requests.push_back(protocol::PANEL_CLOSE);
+                            }
                             14 => {
                                 hub.launcher_query.pop();
                                 hub.launcher_selection = 0;
@@ -1047,6 +1682,7 @@ impl InnerServer {
                                 hub.launcher_activation =
                                     hub.launcher_activation.wrapping_add(1).max(1);
                                 hub.launcher_visible = false;
+                                hub.active_panel = None;
                             }
                             103 => {
                                 hub.launcher_selection = hub.launcher_selection.saturating_sub(1);
@@ -1066,10 +1702,8 @@ impl InnerServer {
                     }
                     return;
                 }
-                if pressed && hub.super_down && key == 16 {
-                    if let Some((client, surface)) = hub.keyboard_focus {
-                        queue_input(&mut hub, client, RoutedInput::Close { surface });
-                    }
+                if pressed && key == 1 && hub.active_panel.take().is_some() {
+                    hub.panel_requests.push_back(protocol::PANEL_CLOSE);
                     return;
                 }
                 if let Some((client, _)) = hub.keyboard_focus {
@@ -1082,6 +1716,7 @@ impl InnerServer {
                 locked,
                 group,
             } => {
+                hub.shift_down = (depressed & 1) != 0;
                 if let Some((client, _)) = hub.keyboard_focus {
                     queue_input(
                         &mut hub,
@@ -1097,8 +1732,11 @@ impl InnerServer {
             }
             InputEvent::Focus(false) => {
                 hub.dragging = None;
+                hub.swap_dragging = None;
                 hub.resizing = None;
                 hub.super_down = false;
+                hub.shift_down = false;
+                hub.wm.set_snap_preview(None);
                 set_keyboard_focus(&mut hub, None);
                 cancel_drag(&mut self.clipboard.lock().unwrap());
             }
@@ -1107,19 +1745,125 @@ impl InnerServer {
     }
 }
 
+fn toggle_floating_maximize(
+    hub: &mut InputHub,
+    _surfaces: &mut [SurfaceSnapshot],
+    id: (u64, u32),
+    maximized: bool,
+    _output: (u32, u32),
+    _now: Instant,
+) {
+    queue_input(
+        hub,
+        id.0,
+        RoutedInput::WindowState {
+            surface: id.1,
+            maximized: Some(maximized),
+            fullscreen: None,
+        },
+    );
+}
+
+fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+    for surface in surfaces {
+        if surface.kind != SurfaceKind::Application {
+            continue;
+        }
+        let id = (surface.client_id, surface.surface_id);
+        if !hub.wm.contains(id) {
+            let flat_max = surface.maximized && !surface.tiled;
+            let frame = DecorationLayout::frame_for_content(
+                Rect {
+                    x: surface.x,
+                    y: surface.y,
+                    width: surface.width,
+                    height: surface.height,
+                },
+                flat_max,
+                surface.fullscreen,
+            );
+            hub.wm.adopt_window(
+                id,
+                surface.workspace,
+                frame,
+                surface.minimized,
+                surface.maximized,
+                surface.fullscreen,
+                surface.floating,
+            );
+        } else if let Some(w) = hub.wm.window_mut(id) {
+            w.minimized = surface.minimized;
+            w.maximized = surface.maximized;
+            w.fullscreen = surface.fullscreen;
+            w.workspace = surface.workspace;
+        }
+    }
+    if hub.keyboard_focus.is_none() {
+        hub.keyboard_focus = hub.wm.focused();
+    } else if hub.wm.focused() != hub.keyboard_focus {
+        hub.wm.set_focused(hub.keyboard_focus);
+    }
+}
+
+fn sync_wm_to_surfaces_and_configure(hub: &mut InputHub, surfaces: &mut [SurfaceSnapshot]) {
+    let mode = hub.wm.layout_mode();
+    for surface in surfaces.iter_mut() {
+        if surface.kind != SurfaceKind::Application {
+            continue;
+        }
+        let id = (surface.client_id, surface.surface_id);
+        let Some(w) = hub.wm.window(id).cloned() else {
+            continue;
+        };
+        surface.workspace = w.workspace;
+        surface.minimized = w.minimized;
+        surface.maximized = w.maximized;
+        surface.fullscreen = w.fullscreen;
+        surface.tiled = w.is_tiled(mode);
+        surface.floating = w.floating;
+        if w.minimized {
+            continue;
+        }
+        if let Some(target) = hub.wm.target_content_rect(id) {
+            surface.x = target.x;
+            surface.y = target.y;
+            if (surface.width, surface.height) != (target.width, target.height) {
+                queue_input(
+                    hub,
+                    surface.client_id,
+                    RoutedInput::Configure {
+                        surface: surface.surface_id,
+                        width: target.width,
+                        height: target.height,
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// Stacking rank shared by rendering (`InnerServer::surfaces`) and hit
 /// testing, so the pointer always reaches what is drawn on top.
-fn kind_rank(kind: SurfaceKind) -> u8 {
-    match kind {
-        SurfaceKind::Wallpaper => 0,
-        SurfaceKind::Desktop => 1,
-        SurfaceKind::Application => 2,
-        SurfaceKind::Subsurface => 3,
-        SurfaceKind::Popup => 4,
-        SurfaceKind::Panel => 5,
-        SurfaceKind::TrayPopup => 6,
-        SurfaceKind::Notification => 7,
-        SurfaceKind::Overlay => 8,
+/// In tiling mode, per-window floating windows sit above tiled windows,
+/// and fullscreen windows sit above the taskbar panel.
+fn surface_stack_key(wm: &WindowManager, surface: &SurfaceSnapshot) -> (u8, u8, u64) {
+    match surface.kind {
+        SurfaceKind::Wallpaper => (0, 0, 0),
+        SurfaceKind::Desktop => (1, 0, 0),
+        SurfaceKind::Application => {
+            let (sub_rank, z) = wm.stacking_key((surface.client_id, surface.surface_id));
+            if surface.fullscreen || sub_rank == 2 {
+                (5, 1, z)
+            } else {
+                (2, sub_rank, z)
+            }
+        }
+        SurfaceKind::Subsurface => (3, 0, 0),
+        SurfaceKind::Popup => (4, 0, 0),
+        SurfaceKind::Panel => (5, 0, 0),
+        SurfaceKind::TrayPopup => (6, 0, 0),
+        SurfaceKind::Notification => (7, 0, 0),
+        SurfaceKind::Overlay => (8, 0, 0),
     }
 }
 
@@ -1131,15 +1875,17 @@ fn kind_rank(kind: SurfaceKind) -> u8 {
 /// shell's overlay (the start menu) can be hit.
 fn hit_window(
     surfaces: &[SurfaceSnapshot],
+    wm: &WindowManager,
     workspace: u8,
     x: f64,
     y: f64,
 ) -> Option<(u64, u32, f64, f64)> {
-    hit_surface(surfaces, workspace, x, y, false)
+    hit_surface(surfaces, wm, workspace, x, y, false)
 }
 
 fn hit_surface(
     surfaces: &[SurfaceSnapshot],
+    wm: &WindowManager,
     workspace: u8,
     x: f64,
     y: f64,
@@ -1164,21 +1910,23 @@ fn hit_surface(
             SurfaceKind::Subsurface => false,
         })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|(index, surface)| (kind_rank(surface.kind), *index));
+    candidates.sort_by_key(|(index, surface)| (surface_stack_key(wm, surface), *index));
     candidates
         .into_iter()
         .rev()
         .map(|(_, surface)| surface)
         .find(|surface| {
-            let bounds = if surface.kind == SurfaceKind::Application {
-                DecorationLayout::new(
+            let bounds = if surface.kind == SurfaceKind::Application && !surface.fullscreen {
+                let tiled = wm.is_window_tiled((surface.client_id, surface.surface_id));
+                DecorationLayout::for_window(
                     Rect {
                         x: surface.x,
                         y: surface.y,
                         width: surface.width,
                         height: surface.height,
                     },
-                    surface.maximized,
+                    surface.maximized && !tiled,
+                    tiled,
                 )
                 .frame
             } else {
@@ -1567,6 +2315,8 @@ struct ShellState {
     launcher_query: String,
     launcher_selection: u32,
     launcher_activation: u64,
+    layout_mode: LayoutMode,
+    workspace_occupancy: u16,
 }
 
 /// Wakes sleeping client threads and the compositor when shared state
@@ -1768,12 +2518,29 @@ fn serve_client(
         }
     };
     bell.unregister(client_id);
-    shared
-        .lock()
-        .unwrap()
-        .retain(|surface| surface.client_id != client_id);
-    if trusted_shell {
-        input.lock().unwrap().shell_ready = false;
+    {
+        let output = unpack_size(output_size.load(Ordering::Acquire));
+        let now = Instant::now();
+        let mut surfaces = shared.lock().unwrap();
+        let mut hub = input.lock().unwrap();
+        let removed: Vec<(u64, u32)> = surfaces
+            .iter()
+            .filter(|s| s.client_id == client_id && s.kind == SurfaceKind::Application)
+            .map(|s| (s.client_id, s.surface_id))
+            .collect();
+        surfaces.retain(|surface| surface.client_id != client_id);
+        let reserved = (hub.reserved_top, hub.reserved_bottom);
+        for id in removed {
+            hub.wm.remove_window(id, output, reserved, now);
+        }
+        if hub.keyboard_focus.is_some_and(|(c, _)| c == client_id) {
+            let next = hub.wm.focused();
+            set_keyboard_focus(&mut hub, next);
+        }
+        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+        if trusted_shell {
+            hub.shell_ready = false;
+        }
     }
     let mut clipboard = clipboard.lock().unwrap();
     clipboard.devices.remove(&client_id);
@@ -2086,11 +2853,24 @@ fn dispatch(
             0 => {
                 let id = message.sender_id;
                 objects.remove(&id);
-                context
-                    .shared
-                    .lock()
-                    .unwrap()
-                    .retain(|s| !(s.client_id == context.client_id && s.surface_id == id));
+                {
+                    let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                    let now = Instant::now();
+                    let mut surfaces = context.shared.lock().unwrap();
+                    let mut hub = context.input.lock().unwrap();
+                    surfaces.retain(|s| !(s.client_id == context.client_id && s.surface_id == id));
+                    let reserved = (hub.reserved_top, hub.reserved_bottom);
+                    if hub
+                        .wm
+                        .remove_window((context.client_id, id), output, reserved, now)
+                    {
+                        if hub.keyboard_focus == Some((context.client_id, id)) {
+                            let next = hub.wm.focused();
+                            set_keyboard_focus(&mut hub, next);
+                        }
+                        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                    }
+                }
                 let mut clipboard = context.clipboard.lock().unwrap();
                 if clipboard.drag.as_ref().is_some_and(|drag| {
                     drag.origin_client == context.client_id && drag.origin_surface == id
@@ -2149,10 +2929,29 @@ fn dispatch(
                         regions,
                         context,
                     )?,
-                    Some(None) => context.shared.lock().unwrap().retain(|surface| {
-                        surface.client_id != context.client_id
-                            || surface.surface_id != message.sender_id
-                    }),
+                    Some(None) => {
+                        let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                        let now = Instant::now();
+                        let mut surfaces = context.shared.lock().unwrap();
+                        let mut hub = context.input.lock().unwrap();
+                        surfaces.retain(|surface| {
+                            surface.client_id != context.client_id
+                                || surface.surface_id != message.sender_id
+                        });
+                        let reserved = (hub.reserved_top, hub.reserved_bottom);
+                        if hub.wm.remove_window(
+                            (context.client_id, message.sender_id),
+                            output,
+                            reserved,
+                            now,
+                        ) {
+                            if hub.keyboard_focus == Some((context.client_id, message.sender_id)) {
+                                let next = hub.wm.focused();
+                                set_keyboard_focus(&mut hub, next);
+                            }
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                    }
                     None => {
                         if dirty_glass
                             && let Some(snapshot) =
@@ -2280,7 +3079,8 @@ fn dispatch(
                 );
                 let (initial_width, initial_height) = {
                     let input = context.input.lock().unwrap();
-                    initial_window_size(
+                    configured_size_for_new_window(
+                        &input.wm,
                         unpack_size(context.output_size.load(Ordering::Acquire)),
                         (input.reserved_top, input.reserved_bottom),
                     )
@@ -2411,10 +3211,27 @@ fn dispatch(
                     Some(Object::XdgSurface { _surface, .. }) => *_surface,
                     _ => return Err(protocol_error("minimized toplevel lost surface")),
                 };
-                if let Some(window) = context.shared.lock().unwrap().iter_mut().find(|window| {
+                let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                let now = Instant::now();
+                let mut surfaces = context.shared.lock().unwrap();
+                let mut hub = context.input.lock().unwrap();
+                if let Some(window) = surfaces.iter_mut().find(|window| {
                     window.client_id == context.client_id && window.surface_id == surface
                 }) {
                     window.minimized = true;
+                }
+                let ws = if let Some(w) = hub.wm.window_mut((context.client_id, surface)) {
+                    w.minimized = true;
+                    Some(w.workspace)
+                } else {
+                    None
+                };
+                if let Some(ws) = ws {
+                    let reserved = (hub.reserved_top, hub.reserved_bottom);
+                    let active_ws = hub.active_workspace;
+                    hub.wm
+                        .relayout_workspace(ws, output, reserved, now, ws == active_ws);
+                    sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                 }
             }
             9..=12 => {
@@ -3053,12 +3870,18 @@ fn dispatch(
                 if size > 256 {
                     return Err(protocol_error("invalid shell reserved size"));
                 }
+                let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                let now = Instant::now();
+                let mut surfaces = context.shared.lock().unwrap();
                 let mut input = context.input.lock().unwrap();
                 match edge {
                     0 => input.reserved_top = size,
                     3 => input.reserved_bottom = size,
                     _ => return Err(protocol_error("invalid shell reserved edge")),
                 }
+                let reserved = (input.reserved_top, input.reserved_bottom);
+                input.wm.relayout_all(output, reserved, now);
+                sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_SET_POSITION {
@@ -3095,15 +3918,47 @@ fn dispatch(
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_SET_WORKSPACE {
-                context.input.lock().unwrap().active_workspace = reader.uint()?.min(2) as u8;
+                let target = reader.uint()?.min(u32::from(wm::MAX_WORKSPACE)) as u8;
+                let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                let now = Instant::now();
+                let mut surfaces = context.shared.lock().unwrap();
+                let mut input = context.input.lock().unwrap();
+                sync_surfaces_into_wm(&mut input, &surfaces);
+                let reserved = (input.reserved_top, input.reserved_bottom);
+                if input.wm.set_workspace(target, output, reserved, now) {
+                    input.active_workspace = input.wm.active_workspace();
+                    input.pointer_focus = None;
+                    let next_focus = input.wm.focused();
+                    set_keyboard_focus(&mut input, next_focus);
+                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
+                } else {
+                    input.active_workspace = target;
+                }
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_TOGGLE_START {
                 toggle_launcher(&mut context.input.lock().unwrap());
                 return Ok(());
             }
+            if message.opcode == protocol::SHELL_REQ_SET_LAYOUT_MODE {
+                let Some(mode) = LayoutMode::from_u32(reader.uint()?) else {
+                    return Err(protocol_error("invalid crystal_shell_v1 layout mode"));
+                };
+                let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                let now = Instant::now();
+                let mut surfaces = context.shared.lock().unwrap();
+                let mut input = context.input.lock().unwrap();
+                sync_surfaces_into_wm(&mut input, &surfaces);
+                let reserved = (input.reserved_top, input.reserved_bottom);
+                if input.wm.set_layout_mode(mode, output, reserved, now) {
+                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
+                }
+                return Ok(());
+            }
             let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
             let surface = reader.uint()?;
+            let output = unpack_size(context.output_size.load(Ordering::Acquire));
+            let now = Instant::now();
             let mut surfaces = context.shared.lock().unwrap();
             let Some(index) = surfaces
                 .iter()
@@ -3112,23 +3967,73 @@ fn dispatch(
                 return Err(protocol_error("shell action targets an unknown window"));
             };
             let mut input = context.input.lock().unwrap();
+            sync_surfaces_into_wm(&mut input, &surfaces);
+            let reserved = (input.reserved_top, input.reserved_bottom);
+            let id = (client, surface);
             match message.opcode {
                 protocol::SHELL_REQ_ACTIVATE => {
                     surfaces[index].minimized = false;
-                    input.active_workspace = surfaces[index].workspace;
+                    let ws = surfaces[index].workspace;
+                    input.wm.set_workspace(ws, output, reserved, now);
+                    input.active_workspace = input.wm.active_workspace();
+                    input.wm.set_focused(Some(id));
                     let window = surfaces.remove(index);
                     surfaces.push(window);
-                    set_keyboard_focus(&mut input, Some((client, surface)));
+                    set_keyboard_focus(&mut input, Some(id));
+                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 }
-                protocol::SHELL_REQ_MINIMIZE => surfaces[index].minimized = true,
+                protocol::SHELL_REQ_MINIMIZE => {
+                    surfaces[index].minimized = true;
+                    if let Some(w) = input.wm.window_mut(id) {
+                        w.minimized = true;
+                    }
+                    let ws = surfaces[index].workspace;
+                    let active_ws = input.active_workspace;
+                    input
+                        .wm
+                        .relayout_workspace(ws, output, reserved, now, ws == active_ws);
+                    if input.keyboard_focus == Some(id) {
+                        let next = input.wm.top_window(input.active_workspace);
+                        input.wm.set_focused(next);
+                        set_keyboard_focus(&mut input, next);
+                    }
+                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
+                }
                 protocol::SHELL_REQ_CLOSE => {
                     queue_input(&mut input, client, RoutedInput::Close { surface })
                 }
                 protocol::SHELL_REQ_MOVE_TO_WORKSPACE => {
-                    surfaces[index].workspace = reader.uint()?.min(2) as u8
+                    let target = reader.uint()?.min(u32::from(wm::MAX_WORKSPACE)) as u8;
+                    surfaces[index].workspace = target;
+                    input
+                        .wm
+                        .move_to_workspace(id, target, output, reserved, now);
+                    if input.keyboard_focus == Some(id) && target != input.active_workspace {
+                        let next = input.wm.focused();
+                        set_keyboard_focus(&mut input, next);
+                    }
+                    sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 }
                 protocol::SHELL_REQ_SET_MAXIMIZED | protocol::SHELL_REQ_SET_FULLSCREEN => {
                     let value = reader.uint()? != 0;
+                    if message.opcode == protocol::SHELL_REQ_SET_MAXIMIZED {
+                        surfaces[index].maximized = value;
+                        if let Some(w) = input.wm.window_mut(id) {
+                            w.maximized = value;
+                        }
+                    } else {
+                        surfaces[index].fullscreen = value;
+                        if let Some(w) = input.wm.window_mut(id) {
+                            w.fullscreen = value;
+                        }
+                    }
+                    input.wm.relayout_workspace(
+                        surfaces[index].workspace,
+                        output,
+                        reserved,
+                        now,
+                        false,
+                    );
                     queue_input(
                         &mut input,
                         client,
@@ -3140,6 +4045,15 @@ fn dispatch(
                                 .then_some(value),
                         },
                     );
+                }
+                protocol::SHELL_REQ_SET_FLOATING => {
+                    let value = reader.uint()? != 0;
+                    if input
+                        .wm
+                        .set_window_floating(id, value, output, reserved, now)
+                    {
+                        sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
+                    }
                 }
                 _ => return Err(protocol_error("unsupported crystal_shell_v1 request")),
             }
@@ -3205,7 +4119,7 @@ fn configure_window(
     states.extend(4u32.to_ne_bytes());
     let area = {
         let input = context.input.lock().unwrap();
-        work_area(
+        wm::work_area(
             (width as u32, height as u32),
             (input.reserved_top, input.reserved_bottom),
         )
@@ -3239,11 +4153,26 @@ fn configure_window(
     connection.send(xdg_surface, 0, Arguments::new().uint(serial))?;
     let mut surfaces = context.shared.lock().unwrap();
     let mut input = context.input.lock().unwrap();
+    let key = (context.client_id, surface);
+    if let Some(w) = input.wm.window_mut(key) {
+        w.maximized = maximized;
+        w.fullscreen = fullscreen;
+        let ws = w.workspace;
+        let reserved = (input.reserved_top, input.reserved_bottom);
+        input.wm.relayout_workspace(
+            ws,
+            (width as u32, height as u32),
+            reserved,
+            Instant::now(),
+            false,
+        );
+    }
     if let Some(window) = surfaces
         .iter_mut()
         .find(|window| window.client_id == context.client_id && window.surface_id == surface)
     {
-        let key = (context.client_id, surface);
+        window.maximized = maximized;
+        window.fullscreen = fullscreen;
         if maximized || fullscreen {
             input
                 .restore_positions
@@ -3266,28 +4195,31 @@ fn unpack_size(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, packed as u32)
 }
 
-/// The part of the output windows may use: everything except the edges
-/// the shell reserved for its top bar and dock.
-fn work_area(output: (u32, u32), reserved: (u32, u32)) -> Rect {
-    let top = reserved.0.min(output.1 / 2);
-    let bottom = reserved.1.min(output.1 / 2);
-    Rect {
-        x: 0,
-        y: top as i32,
-        width: output.0,
-        height: output.1.saturating_sub(top + bottom).max(1),
-    }
-}
-
 /// Content size a new toplevel is first configured with: a comfortable
 /// share of the work area, capped so large screens do not get huge windows.
 pub fn initial_window_size(output: (u32, u32), reserved: (u32, u32)) -> (u32, u32) {
-    let area = work_area(output, reserved);
+    let area = wm::work_area(output, reserved);
     let width = (area.width * 62 / 100).clamp(1, 1100).min(area.width);
     let height = (area.height * 74 / 100)
         .saturating_sub(Theme::TITLEBAR_HEIGHT)
         .clamp(1, 760);
     (width, height)
+}
+
+fn configured_size_for_new_window(
+    wm: &WindowManager,
+    output: (u32, u32),
+    reserved: (u32, u32),
+) -> (u32, u32) {
+    let float_size = initial_window_size(output, reserved);
+    match wm.layout_mode() {
+        LayoutMode::Floating => float_size,
+        LayoutMode::Tiling => {
+            let frame = wm.next_window_frame(output, reserved, float_size);
+            let content = DecorationLayout::content_for_frame(frame, false, false);
+            (content.width, content.height)
+        }
+    }
 }
 
 /// Centres a new window's frame in `area`, cascading later windows.
@@ -3383,6 +4315,20 @@ fn commit_buffer(
         Some(SurfaceRole::DragIcon) => SurfaceKind::Overlay,
         _ => SurfaceKind::Application,
     };
+    let is_xdg_toplevel = role
+        .and_then(|role| match role {
+            SurfaceRole::Xdg(id) => objects.get(&id),
+            _ => None,
+        })
+        .is_some_and(|obj| {
+            matches!(
+                obj,
+                Object::XdgSurface {
+                    toplevel: Some(_),
+                    ..
+                }
+            )
+        });
     let (title, app_id, maximized, fullscreen) = role
         .and_then(|role| match role {
             SurfaceRole::Xdg(id) => Some(id),
@@ -3423,7 +4369,9 @@ fn commit_buffer(
                 && (surface.client_id != context.client_id || surface.surface_id != surface_id)
         })
         .count() as i32;
-    let output_height = context.output_size.load(Ordering::Acquire) as u32;
+    let output_packed = context.output_size.load(Ordering::Acquire);
+    let output = unpack_size(output_packed);
+    let output_height = output.1;
     let subsurface_position = role.and_then(|role| {
         let SurfaceRole::Subsurface(id) = role else {
             return None;
@@ -3467,14 +4415,14 @@ fn commit_buffer(
         SurfaceKind::Desktop => (0, 0),
         SurfaceKind::Panel => (0, output_height.saturating_sub(buffer.height) as i32),
         SurfaceKind::TrayPopup => {
-            let output_width = (context.output_size.load(Ordering::Acquire) >> 32) as u32;
+            let output_width = output.0;
             (
                 output_width.saturating_sub(buffer.width + 16) as i32,
                 output_height.saturating_sub(buffer.height + 64) as i32,
             )
         }
         SurfaceKind::Notification => {
-            let output_width = (context.output_size.load(Ordering::Acquire) >> 32) as u32;
+            let output_width = output.0;
             (output_width.saturating_sub(buffer.width + 16) as i32, 16)
         }
         SurfaceKind::Overlay => {
@@ -3487,16 +4435,13 @@ fn commit_buffer(
         }
         SurfaceKind::Application => {
             let input = context.input.lock().unwrap();
-            let area = work_area(
-                unpack_size(context.output_size.load(Ordering::Acquire)),
-                (input.reserved_top, input.reserved_bottom),
-            );
+            let area = wm::work_area(output, (input.reserved_top, input.reserved_bottom));
             centered_position(area, (buffer.width, buffer.height), index)
         }
         SurfaceKind::Subsurface => subsurface_position.unwrap_or((0, 0)),
         SurfaceKind::Popup => popup_position.unwrap_or((0, 0)),
     };
-    let position = match role {
+    let mut position = match role {
         Some(SurfaceRole::Shell(_)) => context
             .shell_positions
             .get(&surface_id)
@@ -3507,16 +4452,113 @@ fn commit_buffer(
         }
         _ => default_position,
     };
+    let mut surfaces = context.shared.lock().unwrap();
+    let mut input = context.input.lock().unwrap();
+    let id = (context.client_id, surface_id);
+    let mut tiled = false;
+    let mut floating = false;
+    if kind == SurfaceKind::Application {
+        let reserved = (input.reserved_top, input.reserved_bottom);
+        let now = Instant::now();
+        if is_xdg_toplevel {
+            if !input.wm.contains(id) {
+                let float_frame = DecorationLayout::frame_for_content(
+                    Rect {
+                        x: default_position.0,
+                        y: default_position.1,
+                        width: buffer.width,
+                        height: buffer.height,
+                    },
+                    maximized && input.wm.layout_mode() == LayoutMode::Floating,
+                    fullscreen,
+                );
+                input
+                    .wm
+                    .insert_window(id, float_frame, output, reserved, now);
+                if let Some(w) = input.wm.window_mut(id) {
+                    w.maximized = maximized;
+                    w.fullscreen = fullscreen;
+                }
+                if maximized || fullscreen {
+                    input
+                        .wm
+                        .relayout_workspace(workspace, output, reserved, now, false);
+                }
+                // Reconfigure any existing sibling tiles on this workspace whose geometry changed.
+                for other in surfaces.iter_mut() {
+                    if other.kind != SurfaceKind::Application
+                        || (other.client_id, other.surface_id) == id
+                    {
+                        continue;
+                    }
+                    let other_id = (other.client_id, other.surface_id);
+                    if let Some(target) = input.wm.target_content_rect(other_id) {
+                        other.x = target.x;
+                        other.y = target.y;
+                        if (other.width, other.height) != (target.width, target.height) {
+                            other.width = target.width;
+                            other.height = target.height;
+                            queue_input(
+                                &mut input,
+                                other.client_id,
+                                RoutedInput::Configure {
+                                    surface: other.surface_id,
+                                    width: target.width,
+                                    height: target.height,
+                                },
+                            );
+                        }
+                    }
+                }
+            } else {
+                let mode = input.wm.layout_mode();
+                let is_resizing = input.resizing.is_some();
+                if let Some(w) = input.wm.window_mut(id) {
+                    w.maximized = maximized;
+                    w.fullscreen = fullscreen;
+                    if w.is_floating(mode)
+                        && !maximized
+                        && !fullscreen
+                        && w.snapped.is_none()
+                        && !is_resizing
+                    {
+                        let frame = DecorationLayout::frame_for_content(
+                            Rect {
+                                x: position.0,
+                                y: position.1,
+                                width: buffer.width,
+                                height: buffer.height,
+                            },
+                            false,
+                            false,
+                        );
+                        w.float_frame = frame;
+                        w.target_frame = frame;
+                    }
+                }
+            }
+            if let Some(target) = input.wm.target_content_rect(id)
+                && (input.wm.is_window_tiled(id) || maximized || fullscreen)
+            {
+                position = (target.x, target.y);
+            }
+            tiled = input.wm.is_window_tiled(id);
+            floating = input.wm.window(id).is_some_and(|w| w.floating);
+        }
+    }
     let snapshot = SurfaceSnapshot {
         client_id: context.client_id,
         surface_id,
         width: buffer.width,
         height: buffer.height,
+        buffer_size: (buffer.width, buffer.height),
         pixels,
         title,
         app_id,
         maximized,
         fullscreen,
+        tiled,
+        floating,
         focused: false,
         decoration_hover: None,
         x: position.0,
@@ -3527,7 +4569,6 @@ fn commit_buffer(
         argb: buffer.argb,
         glass_regions,
     };
-    let mut surfaces = context.shared.lock().unwrap();
     let inserted = if let Some(old) = surfaces
         .iter_mut()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
@@ -3538,11 +4579,12 @@ fn commit_buffer(
         surfaces.push(snapshot);
         true
     };
-    drop(surfaces);
     if inserted && kind == SurfaceKind::Application {
-        let mut input = context.input.lock().unwrap();
-        set_keyboard_focus(&mut input, Some((context.client_id, surface_id)));
+        input.wm.set_focused(Some(id));
+        set_keyboard_focus(&mut input, Some(id));
     }
+    drop(input);
+    drop(surfaces);
     connection.send(buffer_id, 0, Arguments::new())?;
     Ok(())
 }
@@ -3896,41 +4938,51 @@ fn send_shell_state(
     objects: &mut HashMap<u32, Object>,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
-    let windows = context
-        .shared
-        .lock()
-        .unwrap()
+    let has_shell = objects
+        .values()
+        .any(|object| matches!(object, Object::CrystalShell { .. }));
+    if !has_shell {
+        return Ok(());
+    }
+    let raw_surfaces = context.shared.lock().unwrap();
+    let mut input = context.input.lock().unwrap();
+    sync_surfaces_into_wm(&mut input, &raw_surfaces);
+    let windows = raw_surfaces
         .iter()
         .filter(|window| window.kind == SurfaceKind::Application)
-        .map(|window| WindowInfo {
-            client_id: window.client_id,
-            surface_id: window.surface_id,
-            title: window.title.clone(),
-            app_id: window.app_id.clone(),
-            workspace: window.workspace,
-            minimized: window.minimized,
-            maximized: window.maximized,
-            fullscreen: window.fullscreen,
+        .map(|window| {
+            let id = (window.client_id, window.surface_id);
+            let floating = input.wm.window(id).map_or(window.floating, |w| w.floating);
+            WindowInfo {
+                client_id: window.client_id,
+                surface_id: window.surface_id,
+                title: window.title.clone(),
+                app_id: window.app_id.clone(),
+                workspace: window.workspace,
+                minimized: window.minimized,
+                maximized: window.maximized,
+                fullscreen: window.fullscreen,
+                floating,
+            }
         })
         .collect::<Vec<_>>();
-    let (
-        workspace,
-        focus,
-        launcher_visible,
-        launcher_query,
-        launcher_selection,
-        launcher_activation,
-    ) = {
-        let input = context.input.lock().unwrap();
-        (
-            input.active_workspace,
-            input.keyboard_focus,
-            input.launcher_visible,
-            input.launcher_query.clone(),
-            input.launcher_selection,
-            input.launcher_activation,
-        )
-    };
+    let mut workspace_occupancy = input.wm.workspace_occupancy();
+    for window in &windows {
+        if (window.workspace as usize) < wm::WORKSPACE_COUNT {
+            workspace_occupancy |= 1u16 << window.workspace;
+        }
+    }
+    let workspace = input.active_workspace;
+    let focus = input.keyboard_focus;
+    let launcher_visible = input.launcher_visible;
+    let launcher_query = input.launcher_query.clone();
+    let launcher_selection = input.launcher_selection;
+    let launcher_activation = input.launcher_activation;
+    let layout_mode = input.wm.layout_mode();
+    let panel_events: Vec<u32> = input.panel_requests.drain(..).collect();
+    let menu_events: Vec<(u64, u32, i32, i32)> = input.window_menu_requests.drain(..).collect();
+    drop(input);
+    drop(raw_surfaces);
     let output_size = context.output_size.load(Ordering::Acquire);
     for (id, object) in objects.iter_mut() {
         let Object::CrystalShell { last_state } = object else {
@@ -3945,45 +4997,68 @@ fn send_shell_state(
             launcher_query: launcher_query.clone(),
             launcher_selection,
             launcher_activation,
+            layout_mode,
+            workspace_occupancy,
         };
-        if last_state.as_ref() == Some(&state) {
-            continue;
-        }
-        connection.send(*id, protocol::SHELL_EVT_WINDOWS_CLEAR, Arguments::new())?;
-        for window in &windows {
+        if last_state.as_ref() != Some(&state) {
+            connection.send(*id, protocol::SHELL_EVT_WINDOWS_CLEAR, Arguments::new())?;
+            for window in &windows {
+                connection.send(
+                    *id,
+                    protocol::SHELL_EVT_WINDOW,
+                    Arguments::new()
+                        .uint(window.client_id as u32)
+                        .uint((window.client_id >> 32) as u32)
+                        .uint(window.surface_id)
+                        .uint(u32::from(window.workspace))
+                        .uint(u32::from(window.minimized))
+                        .string(&window.title)
+                        .string(&window.app_id)
+                        .uint(u32::from(window.maximized))
+                        .uint(u32::from(window.fullscreen))
+                        .uint(u32::from(window.floating)),
+                )?;
+            }
+            let (focus_client, focus_surface) = focus.unwrap_or((0, 0));
             connection.send(
                 *id,
-                protocol::SHELL_EVT_WINDOW,
+                protocol::SHELL_EVT_STATE,
                 Arguments::new()
-                    .uint(window.client_id as u32)
-                    .uint((window.client_id >> 32) as u32)
-                    .uint(window.surface_id)
-                    .uint(u32::from(window.workspace))
-                    .uint(u32::from(window.minimized))
-                    .string(&window.title)
-                    .string(&window.app_id)
-                    .uint(u32::from(window.maximized))
-                    .uint(u32::from(window.fullscreen)),
+                    .uint(u32::from(workspace))
+                    .uint(focus_client as u32)
+                    .uint((focus_client >> 32) as u32)
+                    .uint(focus_surface)
+                    .uint((output_size >> 32) as u32)
+                    .uint(output_size as u32)
+                    .uint(u32::from(launcher_visible))
+                    .string(&launcher_query)
+                    .uint(launcher_selection)
+                    .uint(launcher_activation as u32)
+                    .uint((launcher_activation >> 32) as u32)
+                    .uint(layout_mode.as_u32())
+                    .uint(u32::from(workspace_occupancy)),
+            )?;
+            *last_state = Some(state);
+        }
+        for &panel in &panel_events {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_OPEN_PANEL,
+                Arguments::new().uint(panel),
             )?;
         }
-        let (focus_client, focus_surface) = focus.unwrap_or((0, 0));
-        connection.send(
-            *id,
-            protocol::SHELL_EVT_STATE,
-            Arguments::new()
-                .uint(u32::from(workspace))
-                .uint(focus_client as u32)
-                .uint((focus_client >> 32) as u32)
-                .uint(focus_surface)
-                .uint((output_size >> 32) as u32)
-                .uint(output_size as u32)
-                .uint(u32::from(launcher_visible))
-                .string(&launcher_query)
-                .uint(launcher_selection)
-                .uint(launcher_activation as u32)
-                .uint((launcher_activation >> 32) as u32),
-        )?;
-        *last_state = Some(state);
+        for &(client, surface, x, y) in &menu_events {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_WINDOW_MENU,
+                Arguments::new()
+                    .uint(client as u32)
+                    .uint((client >> 32) as u32)
+                    .uint(surface)
+                    .int(x)
+                    .int(y),
+            )?;
+        }
     }
     Ok(())
 }
@@ -4554,7 +5629,7 @@ mod tests {
         let mut maximized_reader = Reader::new(&maximized.body);
         assert_eq!(maximized_reader.int().unwrap(), 800);
         // Output height minus the title bar (no shell reservations here).
-        assert_eq!(maximized_reader.int().unwrap(), 564);
+        assert_eq!(maximized_reader.int().unwrap(), 570);
         let maximized_configure = client.receive().unwrap();
         let mut maximized_serial = Reader::new(&maximized_configure.body);
         client
@@ -4770,11 +5845,14 @@ mod tests {
             surface_id: 2,
             width: 300,
             height: 120,
+            buffer_size: (300, 120),
             pixels: vec![0; 36_000].into(),
             title: "Move".into(),
             app_id: "test.move".into(),
             maximized: false,
             fullscreen: false,
+            tiled: false,
+            floating: true,
             focused: false,
             decoration_hover: None,
             x: 48,
@@ -4801,6 +5879,7 @@ mod tests {
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
         };
+        server.set_layout_mode(LayoutMode::Floating);
         server.forward_input(InputEvent::PointerMotion { x: 100.0, y: 35.0 });
         server.forward_input(InputEvent::PointerButton {
             button: 0x110,
@@ -4853,6 +5932,14 @@ mod tests {
                     }
                 )))
         );
+        server.surfaces.lock().unwrap()[0].maximized = false;
+        if let Some(w) = server.input.lock().unwrap().wm.window_mut((1, 2)) {
+            w.maximized = false;
+            if let Some(restored) = w.restore_frame.take() {
+                w.float_frame = restored;
+                w.target_frame = restored;
+            }
+        }
         server.forward_input(InputEvent::PointerMotion { x: 397.0, y: 259.0 });
         server.forward_input(InputEvent::PointerButton {
             button: 0x110,
@@ -4884,7 +5971,7 @@ mod tests {
             pressed: true,
         });
         server.forward_input(InputEvent::Key {
-            key: 16,
+            key: 46,
             pressed: true,
         });
         assert!(
@@ -4898,6 +5985,7 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event, RoutedInput::Close { surface: 2 })))
         );
+        server.set_animations_enabled(false);
         server.forward_input(InputEvent::Key {
             key: 3,
             pressed: true,
@@ -4933,22 +6021,31 @@ mod tests {
             pressed: true,
         });
         server.forward_input(InputEvent::Key {
-            key: 20,
+            key: 16,
             pressed: true,
         });
         assert!(server.take_terminal_request());
         assert!(!server.take_terminal_request());
+        server.forward_input(InputEvent::Key {
+            key: 18,
+            pressed: true,
+        });
+        assert!(server.take_files_request());
+        assert!(!server.take_files_request());
         assert!(!server.input.lock().unwrap().launcher_visible);
         server.surfaces.lock().unwrap().push(SurfaceSnapshot {
             client_id: u64::MAX,
             surface_id: 99,
             width: 800,
             height: 552,
+            buffer_size: (800, 552),
             pixels: vec![0; 800 * 552].into(),
             title: String::new(),
             app_id: String::new(),
             maximized: false,
             fullscreen: false,
+            tiled: false,
+            floating: false,
             focused: false,
             decoration_hover: None,
             x: 0,
@@ -5159,11 +6256,14 @@ mod tests {
                 surface_id: 7,
                 width: 100,
                 height: 100,
+                buffer_size: (100, 100),
                 pixels: vec![0; 10_000].into(),
                 title: "source".into(),
                 app_id: "test.source".into(),
                 maximized: false,
                 fullscreen: false,
+                tiled: false,
+                floating: false,
                 focused: false,
                 decoration_hover: None,
                 x: 0,
@@ -5179,11 +6279,14 @@ mod tests {
                 surface_id: 7,
                 width: 100,
                 height: 100,
+                buffer_size: (100, 100),
                 pixels: vec![0; 10_000].into(),
                 title: "target".into(),
                 app_id: "test.target".into(),
                 maximized: false,
                 fullscreen: false,
+                tiled: false,
+                floating: false,
                 focused: false,
                 decoration_hover: None,
                 x: 200,
@@ -5558,7 +6661,7 @@ mod tests {
             assert_eq!((toplevel.sender_id, toplevel.opcode), (8, 0));
             let mut configure = Reader::new(&toplevel.body);
             assert_eq!(configure.int().unwrap(), width as i32);
-            assert_eq!(configure.int().unwrap(), height as i32 - 36);
+            assert_eq!(configure.int().unwrap(), height as i32 - 30);
             let mut states = Vec::new();
             states.extend(1u32.to_ne_bytes());
             states.extend(4u32.to_ne_bytes());
@@ -5578,11 +6681,14 @@ mod tests {
             surface_id: 12,
             width: 40,
             height: 30,
+            buffer_size: (40, 30),
             pixels: vec![0; 1200].into(),
             title: "Shell Test".into(),
             app_id: "test.shell".into(),
             maximized: false,
             fullscreen: false,
+            tiled: false,
+            floating: false,
             focused: false,
             decoration_hover: None,
             x: 10,
@@ -5751,11 +6857,14 @@ mod tests {
             surface_id: id,
             width: rect.width,
             height: rect.height,
+            buffer_size: (rect.width, rect.height),
             pixels: pixels.into(),
             title: String::new(),
             app_id: String::new(),
             maximized: false,
             fullscreen: false,
+            tiled: false,
+            floating: false,
             focused: false,
             decoration_hover: None,
             x: rect.x,
@@ -5803,13 +6912,14 @@ mod tests {
             dock,
         );
         let surfaces = vec![dock, window];
+        let wm = WindowManager::new();
         // The panel draws above the window even though it was created first.
         assert_eq!(
-            hit_window(&surfaces, 0, 350.0, 470.0).unwrap().0,
+            hit_window(&surfaces, &wm, 0, 350.0, 470.0).unwrap().0,
             SHELL_CLIENT
         );
         // Its transparent half lets the click reach the window below.
-        assert_eq!(hit_window(&surfaces, 0, 250.0, 470.0).unwrap().0, 5);
+        assert_eq!(hit_window(&surfaces, &wm, 0, 250.0, 470.0).unwrap().0, 5);
     }
 
     #[test]
@@ -6161,5 +7271,231 @@ mod tests {
             .unwrap();
         let res = thread.join().unwrap();
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
+        let win1 = SurfaceSnapshot {
+            client_id: 1,
+            surface_id: 10,
+            width: 380,
+            height: 240,
+            buffer_size: (380, 240),
+            pixels: vec![0; 380 * 240].into(),
+            title: "Alpha".into(),
+            app_id: "crystal.onyx".into(),
+            maximized: false,
+            fullscreen: false,
+            tiled: true,
+            floating: false,
+            focused: false,
+            decoration_hover: None,
+            x: 11,
+            y: 41,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+            glass_regions: Vec::new().into(),
+        };
+        let win2 = SurfaceSnapshot {
+            client_id: 2,
+            surface_id: 20,
+            width: 380,
+            height: 240,
+            buffer_size: (380, 240),
+            pixels: vec![0; 380 * 240].into(),
+            title: "Beta".into(),
+            app_id: "crystal.lattice".into(),
+            maximized: false,
+            fullscreen: false,
+            tiled: true,
+            floating: false,
+            focused: false,
+            decoration_hover: None,
+            x: 406,
+            y: 41,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+            glass_regions: Vec::new().into(),
+        };
+        let server = test_server(vec![win1, win2]);
+        server.set_animations_enabled(false);
+        assert_eq!(server.layout_mode(), LayoutMode::Tiling);
+
+        // Trigger initial tiling relayout via Super+J (key 36) twice, using Right Alt (100) as Super.
+        server.forward_input(InputEvent::Key {
+            key: 100,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 36,
+            pressed: true,
+        });
+        // First Super+J flips split to vertical (top / bottom).
+        let vertical = server.surfaces();
+        assert_eq!(vertical.len(), 2);
+        assert_eq!(vertical[0].x, vertical[1].x);
+        assert!(vertical[0].y < vertical[1].y);
+
+        // Second Super+J flips split back to horizontal (left / right).
+        server.forward_input(InputEvent::Key {
+            key: 36,
+            pressed: true,
+        });
+        let horiz = server.surfaces();
+        assert!(horiz[0].x < horiz[1].x);
+        assert_eq!(horiz[0].y, horiz[1].y);
+
+        // Super+Right (106) moves focus from win1 (left) to win2 (right).
+        server.forward_input(InputEvent::Key {
+            key: 106,
+            pressed: true,
+        });
+        assert_eq!(server.debug_state().focused_window, "Beta");
+
+        // Super+Shift+Left (42 + 105) swaps win2 left with win1.
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 105,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: false,
+        });
+        let swapped = server.surfaces();
+        let beta = swapped.iter().find(|s| s.client_id == 2).unwrap();
+        let alpha = swapped.iter().find(|s| s.client_id == 1).unwrap();
+        assert!(beta.x < alpha.x);
+
+        // Super+V (47) floats the focused window (win2) above tiles.
+        server.forward_input(InputEvent::Key {
+            key: 47,
+            pressed: true,
+        });
+        let after_float = server.surfaces();
+        let beta_float = after_float.iter().find(|s| s.client_id == 2).unwrap();
+        let alpha_tile = after_float.iter().find(|s| s.client_id == 1).unwrap();
+        assert!(beta_float.floating && !beta_float.tiled);
+        assert!(alpha_tile.tiled);
+        assert_eq!(after_float.last().unwrap().client_id, 2);
+        assert_eq!(
+            server.osd_pill(),
+            Some((OsdKind::Floating, "Window floats".into()))
+        );
+
+        // Super+A (30), Super+N (49), Super+Tab (15) queue panel requests; Esc (1) closes open panel.
+        server.forward_input(InputEvent::Key {
+            key: 30,
+            pressed: true,
+        });
+        assert_eq!(
+            server.take_panel_request(),
+            Some(protocol::PANEL_QUICK_SETTINGS)
+        );
+        server.forward_input(InputEvent::Key {
+            key: 49,
+            pressed: true,
+        });
+        assert_eq!(
+            server.take_panel_request(),
+            Some(protocol::PANEL_NOTIFICATION_CENTRE)
+        );
+        server.forward_input(InputEvent::Key {
+            key: 15,
+            pressed: true,
+        });
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_SWITCHER));
+        server.forward_input(InputEvent::Key {
+            key: 100,
+            pressed: false,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 1,
+            pressed: true,
+        });
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
+
+        // Super+Shift+Space (125 + 42 + 57) switches global layout to Floating.
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 57,
+            pressed: true,
+        });
+        assert_eq!(server.layout_mode(), LayoutMode::Floating);
+        assert_eq!(
+            server.osd_pill(),
+            Some((OsdKind::Floating, "Floating windows".into()))
+        );
+
+        // Super+Shift+9 (key 10) moves focused window (win2) to workspace 9 (index 8).
+        server.forward_input(InputEvent::Key {
+            key: 10,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: false,
+        });
+        assert_eq!(server.workspace_occupancy(), (1 << 0) | (1 << 8));
+
+        // Super+9 (key 10) switches to workspace 9 (index 8).
+        server.forward_input(InputEvent::Key {
+            key: 10,
+            pressed: true,
+        });
+        assert_eq!(server.debug_state().workspace, 8);
+        assert_eq!(server.surfaces().len(), 1);
+        assert_eq!(server.surfaces()[0].client_id, 2);
+
+        // Super+Scroll steps back to workspace 8 (index 7), then Super+1 (key 2) returns to workspace 1 (index 0).
+        server.forward_input(InputEvent::PointerAxis {
+            axis: 0,
+            value: -10.0,
+        });
+        assert_eq!(server.debug_state().workspace, 7);
+        server.forward_input(InputEvent::Key {
+            key: 2,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::Key {
+            key: 125,
+            pressed: false,
+        });
+        assert_eq!(server.debug_state().workspace, 0);
+
+        // Right-click on win1's title bar requests a window menu from the shell.
+        let w1 = &server.surfaces()[0];
+        let title_x = w1.x + 60;
+        let title_y = w1.y - 15;
+        server.forward_input(InputEvent::PointerMotion {
+            x: f64::from(title_x),
+            y: f64::from(title_y),
+        });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x111,
+            pressed: true,
+        });
+        server.forward_input(InputEvent::PointerButton {
+            button: 0x111,
+            pressed: false,
+        });
+        assert_eq!(
+            server.take_window_menu_request(),
+            Some((1, 10, title_x, title_y))
+        );
     }
 }

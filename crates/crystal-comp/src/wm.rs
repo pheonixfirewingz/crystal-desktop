@@ -1,0 +1,1686 @@
+//! Pure window-management engine: Hyprland dwindle tiling, Windows-style
+//! floating layout, edge and keyboard snapping, tile swapping, directional
+//! focus, workspaces 1–9, and deadline-driven animations (200 ms tiling
+//! relayout glide, 240 ms workspace horizontal slide, 1.1 s OSD pill).
+
+use crystal_renderer::{DecorationLayout, Rect, Theme};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+pub const WORKSPACE_COUNT: usize = 9;
+pub const MAX_WORKSPACE: u8 = (WORKSPACE_COUNT - 1) as u8;
+pub const TILING_GAP: u32 = Theme::TILING_GAP;
+pub const SNAP_GAP: u32 = 8;
+pub const SNAP_EDGE_THRESHOLD: i32 = 6;
+pub const RESIZE_HANDLE_SIZE: i32 = 16;
+pub const MIN_CONTENT_WIDTH: u32 = 160;
+pub const MIN_CONTENT_HEIGHT: u32 = 100;
+pub const MIN_FRAME_WIDTH: u32 = MIN_CONTENT_WIDTH + 2;
+pub const MIN_FRAME_HEIGHT: u32 = MIN_CONTENT_HEIGHT + Theme::TITLEBAR_HEIGHT + 2;
+pub const TILING_GLIDE_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_TILING_MS);
+pub const WORKSPACE_SLIDE_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_WORKSPACE_MS);
+pub const OSD_PILL_DURATION: Duration = Duration::from_millis(Theme::OSD_DURATION_MS);
+pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+pub type WindowId = (u64, u32);
+
+/// Global workspace layout mode (`plan/ui_design_spec.md`, "Two layouts, one switch").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutMode {
+    #[default]
+    Tiling,
+    Floating,
+}
+
+impl LayoutMode {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Tiling => 0,
+            Self::Floating => 1,
+        }
+    }
+
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Tiling),
+            1 => Some(Self::Floating),
+            _ => None,
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Tiling => Self::Floating,
+            Self::Floating => Self::Tiling,
+        }
+    }
+
+    pub const fn pill_label(self) -> &'static str {
+        match self {
+            Self::Tiling => "Tiling",
+            Self::Floating => "Floating windows",
+        }
+    }
+}
+
+/// Cardinal direction for `Super+Arrows` focus and `Super+Shift+Arrows` swap/snap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub const fn from_evdev(key: u32) -> Option<Self> {
+        match key {
+            105 => Some(Self::Left),
+            106 => Some(Self::Right),
+            103 => Some(Self::Up),
+            108 => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// Floating window edge-snap target (`plan/ui_design_spec.md`, "Snapping (floating)").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapTarget {
+    Left,
+    Right,
+    Maximize,
+}
+
+/// Icon diagram kind for the 1.1 s on-screen layout confirmation pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsdKind {
+    Tiling,
+    Floating,
+}
+
+/// Active 1.1 s on-screen confirmation pill ("Tiling", "Floating windows",
+/// "Window floats", "Window tiled").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsdPill {
+    pub kind: OsdKind,
+    pub text: &'static str,
+    pub expires_at: Instant,
+}
+
+/// Active 240 ms horizontal workspace slide transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceSlide {
+    pub from: u8,
+    pub to: u8,
+    pub started_at: Instant,
+    pub duration: Duration,
+}
+
+impl WorkspaceSlide {
+    pub fn is_active(self, now: Instant) -> bool {
+        !self.duration.is_zero() && now.saturating_duration_since(self.started_at) < self.duration
+    }
+
+    pub fn progress(self, now: Instant) -> f32 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed >= self.duration {
+            return 1.0;
+        }
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        ease_out(t)
+    }
+
+    /// Horizontal pixel offsets `(dx_from, dx_to)` for the leaving and entering
+    /// workspaces across an output of `output_width` pixels.
+    pub fn offsets(self, output_width: u32, now: Instant) -> (i32, i32) {
+        let dir = if self.to > self.from { 1.0f32 } else { -1.0f32 };
+        let w = output_width as f32;
+        let p = self.progress(now);
+        let dx_from = (-dir * w * p).round() as i32;
+        let dx_to = (dir * w * (1.0 - p)).round() as i32;
+        (dx_from, dx_to)
+    }
+}
+
+/// Active 200 ms rectangle glide transition for tiling relayouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RectGlide {
+    pub from: Rect,
+    pub to: Rect,
+    pub started_at: Instant,
+    pub duration: Duration,
+}
+
+impl RectGlide {
+    pub fn is_active(self, now: Instant) -> bool {
+        !self.duration.is_zero() && now.saturating_duration_since(self.started_at) < self.duration
+    }
+
+    pub fn rect_at(self, now: Instant) -> Rect {
+        if !self.is_active(now) {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        interpolate_rect(self.from, self.to, t)
+    }
+}
+
+/// Crystal Desktop's single motion curve: `cubic-bezier(0.2, 0.8, 0.2, 1)`.
+pub fn ease_out(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let target_x = f64::from(t);
+    let (x1, y1, x2, y2) = (0.2f64, 0.8f64, 0.2f64, 1.0f64);
+    let sample_x = |u: f64| -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+    };
+    let sample_dx = |u: f64| -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    };
+    let sample_y = |u: f64| -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
+    };
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let mut u = target_x;
+    for _ in 0..8 {
+        let err = sample_x(u) - target_x;
+        if err.abs() < 1e-7 {
+            return sample_y(u) as f32;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        let next = u - err / dx;
+        u = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    for _ in 0..24 {
+        let err = sample_x(u) - target_x;
+        if err.abs() < 1e-7 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample_y(u) as f32
+}
+
+/// Interpolates between `from` and `to` using [`ease_out`].
+pub fn interpolate_rect(from: Rect, to: Rect, t: f32) -> Rect {
+    let e = ease_out(t.clamp(0.0, 1.0));
+    let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * e).round() as i32;
+    let lerp_u32 = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * e).round().max(1.0) as u32;
+    Rect {
+        x: lerp(from.x, to.x),
+        y: lerp(from.y, to.y),
+        width: lerp_u32(from.width, to.width),
+        height: lerp_u32(from.height, to.height),
+    }
+}
+
+/// Usable desktop area between reserved top and bottom edges.
+pub fn work_area(output: (u32, u32), reserved: (u32, u32)) -> Rect {
+    let top = reserved.0.min(output.1 / 2);
+    let bottom = reserved.1.min(output.1 / 2);
+    Rect {
+        x: 0,
+        y: top as i32,
+        width: output.0.max(1),
+        height: output.1.saturating_sub(top + bottom).max(1),
+    }
+}
+
+/// Hyprland dwindle tiling layout (`web-demo/app.js`, `dwindle()`).
+///
+/// Each new window splits the space of the previous one along its longer side,
+/// with `gap` px outer and inner gaps inside `area`. `flip_first` flips the
+/// first split orientation (`Super+J`).
+pub fn dwindle_rects(area: Rect, count: usize, flip_first: bool, gap: u32) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let g = f64::from(gap);
+    let outer_x = f64::from(area.x) + g;
+    let outer_y = f64::from(area.y) + g;
+    let outer_w = (f64::from(area.width) - 2.0 * g).max(1.0);
+    let outer_h = (f64::from(area.height) - g).max(1.0);
+
+    let mut out = Vec::with_capacity(count);
+    let mut rx = outer_x;
+    let mut ry = outer_y;
+    let mut rw = outer_w;
+    let mut rh = outer_h;
+
+    for depth in 0..count {
+        let remaining = count - depth;
+        if remaining == 1 {
+            out.push(round_rect(rx, ry, rw, rh));
+            break;
+        }
+        let mut horiz = rw >= rh;
+        if depth == 0 && flip_first {
+            horiz = !horiz;
+        }
+        if horiz {
+            let w1 = ((rw - g) / 2.0).max(1.0);
+            out.push(round_rect(rx, ry, w1, rh));
+            rx += w1 + g;
+            rw = (rw - w1 - g).max(1.0);
+        } else {
+            let h1 = ((rh - g) / 2.0).max(1.0);
+            out.push(round_rect(rx, ry, rw, h1));
+            ry += h1 + g;
+            rh = (rh - h1 - g).max(1.0);
+        }
+    }
+    out
+}
+
+fn round_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        width: w.round().max(1.0) as u32,
+        height: h.round().max(1.0) as u32,
+    }
+}
+
+/// Target frame rectangle for a floating snap zone (`web-demo/app.js`, `snapRect()`).
+pub fn snap_rect(area: Rect, target: SnapTarget) -> Rect {
+    match target {
+        SnapTarget::Maximize => area,
+        SnapTarget::Left => {
+            let g = f64::from(SNAP_GAP);
+            let half = ((f64::from(area.width) - 3.0 * g) / 2.0).max(1.0);
+            round_rect(
+                f64::from(area.x) + g,
+                f64::from(area.y) + g,
+                half,
+                (f64::from(area.height) - g).max(1.0),
+            )
+        }
+        SnapTarget::Right => {
+            let g = f64::from(SNAP_GAP);
+            let half = ((f64::from(area.width) - 3.0 * g) / 2.0).max(1.0);
+            round_rect(
+                f64::from(area.x) + 2.0 * g + half,
+                f64::from(area.y) + g,
+                half,
+                (f64::from(area.height) - g).max(1.0),
+            )
+        }
+    }
+}
+
+/// Detects whether pointer `(x, y)` touches a screen edge to trigger floating
+/// snap preview (`web-demo/app.js`, `startMove()`).
+pub fn snap_target_at(area: Rect, x: f64, y: f64) -> Option<SnapTarget> {
+    if x <= f64::from(area.x + SNAP_EDGE_THRESHOLD) {
+        Some(SnapTarget::Left)
+    } else if x >= f64::from(area.x + area.width as i32 - SNAP_EDGE_THRESHOLD) {
+        Some(SnapTarget::Right)
+    } else if y <= f64::from(area.y + SNAP_EDGE_THRESHOLD) {
+        Some(SnapTarget::Maximize)
+    } else {
+        None
+    }
+}
+
+/// Clamps a floating window's frame to stay reachable inside `area`
+/// (`web-demo/app.js`, `clampGeom()`).
+pub fn clamp_floating_frame(area: Rect, frame: Rect) -> Rect {
+    let min_w = MIN_FRAME_WIDTH.min(area.width);
+    let min_h = MIN_FRAME_HEIGHT.min(area.height);
+    let width = frame.width.clamp(min_w, area.width).max(1);
+    let height = frame.height.clamp(min_h, area.height).max(1);
+    let min_x = area.x - width as i32 + 120.min(width as i32);
+    let max_x = (area.x + area.width as i32 - 120.min(width as i32)).max(min_x);
+    let min_y = area.y;
+    let max_y = (area.y + area.height as i32 - 40.min(height as i32)).max(min_y);
+    Rect {
+        x: frame.x.clamp(min_x, max_x),
+        y: frame.y.clamp(min_y, max_y),
+        width,
+        height,
+    }
+}
+
+/// Finds the nearest neighbor window in `dir` from `from` (`web-demo/app.js`, `neighbor()`).
+pub fn neighbor_in_direction(
+    candidates: &[(WindowId, Rect)],
+    from: WindowId,
+    dir: Direction,
+) -> Option<WindowId> {
+    let &(_, from_rect) = candidates.iter().find(|(id, _)| *id == from)?;
+    let cx = f64::from(from_rect.x) + f64::from(from_rect.width) / 2.0;
+    let cy = f64::from(from_rect.y) + f64::from(from_rect.height) / 2.0;
+    let horiz = dir.is_horizontal();
+    let mut best: Option<(WindowId, f64)> = None;
+    for &(id, rect) in candidates {
+        if id == from {
+            continue;
+        }
+        let ox = f64::from(rect.x) + f64::from(rect.width) / 2.0;
+        let oy = f64::from(rect.y) + f64::from(rect.height) / 2.0;
+        let dx = ox - cx;
+        let dy = oy - cy;
+        let matches_dir = match dir {
+            Direction::Left => dx < -1.0,
+            Direction::Right => dx > 1.0,
+            Direction::Up => dy < -1.0,
+            Direction::Down => dy > 1.0,
+        };
+        if !matches_dir {
+            continue;
+        }
+        let dist = if horiz {
+            dx.abs() + 2.0 * dy.abs()
+        } else {
+            dy.abs() + 2.0 * dx.abs()
+        };
+        if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((id, dist));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+/// Per-window state owned by [`WindowManager`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedWindow {
+    pub id: WindowId,
+    pub workspace: u8,
+    /// Per-window float flag in tiling mode (`Super+V`).
+    pub floating: bool,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub z_order: u64,
+    /// Floating frame rectangle (including title bar and 1px border).
+    pub float_frame: Rect,
+    /// Floating frame remembered before the most recent Tiling -> Floating or snap/maximize.
+    pub remembered_float_frame: Rect,
+    /// Pre-maximize / pre-snap floating frame for `Super+Shift+Down` restore.
+    pub restore_frame: Option<Rect>,
+    /// Current target frame rectangle computed by the active layout mode.
+    pub target_frame: Rect,
+    /// Active floating snap state (`Left` or `Right` half).
+    pub snapped: Option<SnapTarget>,
+}
+
+impl ManagedWindow {
+    pub const fn is_floating(&self, mode: LayoutMode) -> bool {
+        matches!(mode, LayoutMode::Floating) || self.floating
+    }
+
+    pub const fn is_tiled(&self, mode: LayoutMode) -> bool {
+        matches!(mode, LayoutMode::Tiling) && !self.floating && !self.fullscreen
+    }
+}
+
+/// Pure window manager for Crystal Desktop.
+#[derive(Clone, Debug)]
+pub struct WindowManager {
+    layout_mode: LayoutMode,
+    active_workspace: u8,
+    flip_split: [bool; WORKSPACE_COUNT],
+    windows: Vec<ManagedWindow>,
+    focused: Option<WindowId>,
+    next_z: u64,
+    animations_enabled: bool,
+    workspace_slide: Option<WorkspaceSlide>,
+    glides: HashMap<WindowId, RectGlide>,
+    osd_pill: Option<OsdPill>,
+    snap_preview: Option<Rect>,
+}
+
+impl Default for WindowManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowManager {
+    pub fn new() -> Self {
+        Self {
+            layout_mode: LayoutMode::Tiling,
+            active_workspace: 0,
+            flip_split: [false; WORKSPACE_COUNT],
+            windows: Vec::new(),
+            focused: None,
+            next_z: 10,
+            animations_enabled: true,
+            workspace_slide: None,
+            glides: HashMap::new(),
+            osd_pill: None,
+            snap_preview: None,
+        }
+    }
+
+    pub const fn layout_mode(&self) -> LayoutMode {
+        self.layout_mode
+    }
+
+    pub const fn active_workspace(&self) -> u8 {
+        self.active_workspace
+    }
+
+    pub const fn focused(&self) -> Option<WindowId> {
+        self.focused
+    }
+
+    pub fn set_focused(&mut self, focus: Option<WindowId>) {
+        if let Some(id) = focus
+            && let Some(win) = self.windows.iter_mut().find(|w| w.id == id)
+        {
+            win.minimized = false;
+            self.next_z += 1;
+            win.z_order = self.next_z;
+            self.focused = Some(id);
+        } else {
+            self.focused = None;
+        }
+    }
+
+    pub const fn animations_enabled(&self) -> bool {
+        self.animations_enabled
+    }
+
+    pub fn set_animations_enabled(&mut self, enabled: bool) {
+        self.animations_enabled = enabled;
+        if !enabled {
+            self.glides.clear();
+            self.workspace_slide = None;
+        }
+    }
+
+    pub const fn snap_preview(&self) -> Option<Rect> {
+        self.snap_preview
+    }
+
+    pub fn set_snap_preview(&mut self, preview: Option<Rect>) {
+        self.snap_preview = preview;
+    }
+
+    pub fn osd_pill(&self, now: Instant) -> Option<&OsdPill> {
+        self.osd_pill.as_ref().filter(|pill| now < pill.expires_at)
+    }
+
+    pub const fn workspace_slide(&self) -> Option<WorkspaceSlide> {
+        self.workspace_slide
+    }
+
+    pub fn windows(&self) -> &[ManagedWindow] {
+        &self.windows
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<&ManagedWindow> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub fn window_mut(&mut self, id: WindowId) -> Option<&mut ManagedWindow> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        self.windows.iter().any(|w| w.id == id)
+    }
+
+    pub fn is_window_tiled(&self, id: WindowId) -> bool {
+        self.window(id)
+            .is_some_and(|w| w.is_tiled(self.layout_mode))
+    }
+
+    pub fn is_window_floating(&self, id: WindowId) -> bool {
+        self.window(id)
+            .is_none_or(|w| w.is_floating(self.layout_mode))
+    }
+
+    pub fn flip_for_workspace(&self, workspace: u8) -> bool {
+        self.flip_split
+            .get(workspace as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 9-bit bitmask of occupied workspaces (`bit w == 1` when workspace `w` has at least one window).
+    pub fn workspace_occupancy(&self) -> u16 {
+        let mut mask = 0u16;
+        for win in &self.windows {
+            if (win.workspace as usize) < WORKSPACE_COUNT {
+                mask |= 1u16 << win.workspace;
+            }
+        }
+        mask
+    }
+
+    /// Lists non-minimized windows on `workspace` in their layout order.
+    pub fn visible_on_workspace(&self, workspace: u8) -> Vec<&ManagedWindow> {
+        self.windows
+            .iter()
+            .filter(|w| w.workspace == workspace && !w.minimized)
+            .collect()
+    }
+
+    /// Returns the topmost focus candidate on `workspace` (`web-demo/app.js`, `topWin()`).
+    pub fn top_window(&self, workspace: u8) -> Option<WindowId> {
+        if let Some(focus) = self.focused
+            && let Some(w) = self.window(focus)
+            && w.workspace == workspace
+            && !w.minimized
+        {
+            return Some(focus);
+        }
+        self.windows
+            .iter()
+            .filter(|w| w.workspace == workspace && !w.minimized)
+            .max_by_key(|w| w.z_order)
+            .map(|w| w.id)
+    }
+
+    /// Stacking key for rendering and hit testing: tiled windows sit at rank 0,
+    /// floating windows sit above tiles at rank 1, and fullscreen windows sit at rank 2.
+    pub fn stacking_key(&self, id: WindowId) -> (u8, u64) {
+        let Some(w) = self.window(id) else {
+            return (1, 0);
+        };
+        let rank = if w.fullscreen {
+            2
+        } else if w.is_floating(self.layout_mode) {
+            1
+        } else {
+            0
+        };
+        (rank, w.z_order)
+    }
+
+    /// Computes the frame rectangle a newly added window would receive on the
+    /// active workspace.
+    pub fn next_window_frame(
+        &self,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        initial_content_size: (u32, u32),
+    ) -> Rect {
+        let area = work_area(output, reserved);
+        match self.layout_mode {
+            LayoutMode::Tiling => {
+                let tiled_count = self
+                    .windows
+                    .iter()
+                    .filter(|w| {
+                        w.workspace == self.active_workspace
+                            && !w.minimized
+                            && w.is_tiled(self.layout_mode)
+                    })
+                    .count();
+                let rects = dwindle_rects(
+                    area,
+                    tiled_count + 1,
+                    self.flip_for_workspace(self.active_workspace),
+                    TILING_GAP,
+                );
+                rects.last().copied().unwrap_or(area)
+            }
+            LayoutMode::Floating => {
+                let count_on_ws = self
+                    .windows
+                    .iter()
+                    .filter(|w| w.workspace == self.active_workspace)
+                    .count() as i32;
+                let frame_w = (initial_content_size.0 + 2).min(area.width);
+                let frame_h =
+                    (initial_content_size.1 + Theme::TITLEBAR_HEIGHT + 2).min(area.height);
+                let offset = (count_on_ws.rem_euclid(5)) * 28 - 40;
+                let gx = area.x + (area.width as i32 - frame_w as i32) / 2 + offset;
+                let gy = area.y + (area.height as i32 - frame_h as i32) / 2 + offset;
+                clamp_floating_frame(
+                    area,
+                    Rect {
+                        x: gx,
+                        y: gy,
+                        width: frame_w,
+                        height: frame_h,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Registers a window if not already present, returning `true` when newly inserted.
+    pub fn insert_window(
+        &mut self,
+        id: WindowId,
+        float_frame: Rect,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if self.contains(id) {
+            return false;
+        }
+        let area = work_area(output, reserved);
+        let clamped_float = clamp_floating_frame(area, float_frame);
+        self.next_z += 1;
+        let z = self.next_z;
+        let ws = self.active_workspace;
+        self.windows.push(ManagedWindow {
+            id,
+            workspace: ws,
+            floating: false,
+            maximized: false,
+            minimized: false,
+            fullscreen: false,
+            z_order: z,
+            float_frame: clamped_float,
+            remembered_float_frame: clamped_float,
+            restore_frame: None,
+            target_frame: clamped_float,
+            snapped: None,
+        });
+        self.focused = Some(id);
+        self.relayout_workspace(ws, output, reserved, now, false);
+        true
+    }
+
+    /// Adopts an existing window at its current frame without disturbing its
+    /// rectangle until the next layout or user action.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt_window(
+        &mut self,
+        id: WindowId,
+        workspace: u8,
+        frame: Rect,
+        minimized: bool,
+        maximized: bool,
+        fullscreen: bool,
+        floating: bool,
+    ) {
+        if self.contains(id) {
+            return;
+        }
+        self.next_z += 1;
+        self.windows.push(ManagedWindow {
+            id,
+            workspace: workspace.min(MAX_WORKSPACE),
+            floating,
+            maximized,
+            minimized,
+            fullscreen,
+            z_order: self.next_z,
+            float_frame: frame,
+            remembered_float_frame: frame,
+            restore_frame: None,
+            target_frame: frame,
+            snapped: None,
+        });
+        if self.focused.is_none() && !minimized && workspace == self.active_workspace {
+            self.focused = Some(id);
+        }
+    }
+
+    /// Removes a closed/destroyed window and relayouts its workspace.
+    pub fn remove_window(
+        &mut self,
+        id: WindowId,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        let ws = self.windows.remove(pos).workspace;
+        self.glides.remove(&id);
+        if self.focused == Some(id) {
+            self.focused = None;
+            self.focused = self.top_window(self.active_workspace);
+        }
+        self.relayout_workspace(ws, output, reserved, now, true);
+        true
+    }
+
+    /// Switches between [`LayoutMode::Tiling`] and [`LayoutMode::Floating`].
+    ///
+    /// - **Tiling → Floating:** every tiled window keeps its current tiled
+    ///   rectangle as its floating geometry (`float_frame = target_frame`),
+    ///   while `remembered_float_frame` preserves the previous floating geometry.
+    /// - **Floating → Tiling:** windows remember their floating geometry in
+    ///   `float_frame` / `remembered_float_frame` and glide into the dwindle
+    ///   layout over 200 ms.
+    /// - Confirms the switch with a 1.1 s `"Tiling"` / `"Floating windows"` OSD pill.
+    pub fn set_layout_mode(
+        &mut self,
+        mode: LayoutMode,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if self.layout_mode == mode {
+            return false;
+        }
+        match mode {
+            LayoutMode::Floating => {
+                for w in &mut self.windows {
+                    if !w.floating && !w.fullscreen {
+                        w.remembered_float_frame = w.float_frame;
+                        w.float_frame = w.target_frame;
+                        w.maximized = false;
+                        w.snapped = None;
+                    }
+                }
+                self.layout_mode = LayoutMode::Floating;
+                self.glides.clear();
+            }
+            LayoutMode::Tiling => {
+                for w in &mut self.windows {
+                    if !w.fullscreen && !w.maximized {
+                        w.remembered_float_frame = w.float_frame;
+                    }
+                }
+                self.layout_mode = LayoutMode::Tiling;
+                for ws in 0..WORKSPACE_COUNT as u8 {
+                    let animate = ws == self.active_workspace;
+                    self.relayout_workspace(ws, output, reserved, now, animate);
+                }
+            }
+        }
+        self.osd_pill = Some(OsdPill {
+            kind: match mode {
+                LayoutMode::Tiling => OsdKind::Tiling,
+                LayoutMode::Floating => OsdKind::Floating,
+            },
+            text: mode.pill_label(),
+            expires_at: now + OSD_PILL_DURATION,
+        });
+        true
+    }
+
+    pub fn toggle_layout_mode(
+        &mut self,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> LayoutMode {
+        let next = self.layout_mode.toggle();
+        self.set_layout_mode(next, output, reserved, now);
+        self.layout_mode
+    }
+
+    /// Toggles per-window float (`Super+V`) in tiling mode.
+    pub fn toggle_window_float(
+        &mut self,
+        id: WindowId,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if self.layout_mode != LayoutMode::Tiling {
+            return false;
+        }
+        let area = work_area(output, reserved);
+        self.next_z += 1;
+        let z = self.next_z;
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        w.floating = !w.floating;
+        let now_floating = w.floating;
+        let ws = w.workspace;
+        if now_floating {
+            let gw = w
+                .target_frame
+                .width
+                .min((area.width * 60 + 50) / 100)
+                .max(MIN_FRAME_WIDTH.min(area.width));
+            let gh = w
+                .target_frame
+                .height
+                .min((area.height * 70 + 50) / 100)
+                .max(MIN_FRAME_HEIGHT.min(area.height));
+            let gx = w.target_frame.x + (w.target_frame.width as i32 - gw as i32) / 2;
+            let gy = w.target_frame.y + (w.target_frame.height as i32 - gh as i32) / 2;
+            w.float_frame = clamp_floating_frame(
+                area,
+                Rect {
+                    x: gx,
+                    y: gy,
+                    width: gw,
+                    height: gh,
+                },
+            );
+            w.maximized = false;
+            w.snapped = None;
+        }
+        w.z_order = z;
+        self.relayout_workspace(ws, output, reserved, now, ws == self.active_workspace);
+        self.osd_pill = Some(OsdPill {
+            kind: if now_floating {
+                OsdKind::Floating
+            } else {
+                OsdKind::Tiling
+            },
+            text: if now_floating {
+                "Window floats"
+            } else {
+                "Window tiled"
+            },
+            expires_at: now + OSD_PILL_DURATION,
+        });
+        true
+    }
+
+    /// Sets per-window floating state explicitly (used by `crystal_shell_v1.set_floating`).
+    pub fn set_window_floating(
+        &mut self,
+        id: WindowId,
+        floating: bool,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let Some(current) = self.window(id).map(|w| w.floating) else {
+            return false;
+        };
+        if current == floating {
+            return false;
+        }
+        self.toggle_window_float(id, output, reserved, now)
+    }
+
+    /// Flips the first split direction on the active workspace (`Super+J`).
+    pub fn toggle_split(&mut self, output: (u32, u32), reserved: (u32, u32), now: Instant) -> bool {
+        let ws = self.active_workspace as usize;
+        if ws >= WORKSPACE_COUNT {
+            return false;
+        }
+        self.flip_split[ws] = !self.flip_split[ws];
+        self.relayout_workspace(self.active_workspace, output, reserved, now, true);
+        true
+    }
+
+    /// Switches to `workspace` (`0..=8`), starting a 240 ms horizontal slide.
+    pub fn set_workspace(
+        &mut self,
+        workspace: u8,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let target = workspace.min(MAX_WORKSPACE);
+        if target == self.active_workspace {
+            return false;
+        }
+        let from = self.active_workspace;
+        self.active_workspace = target;
+        self.relayout_workspace(target, output, reserved, now, false);
+        let duration = if self.animations_enabled {
+            WORKSPACE_SLIDE_DURATION
+        } else {
+            Duration::ZERO
+        };
+        self.workspace_slide = (!duration.is_zero()).then_some(WorkspaceSlide {
+            from,
+            to: target,
+            started_at: now,
+            duration,
+        });
+        self.focused = self.top_window(target);
+        true
+    }
+
+    /// Steps to the next (`delta > 0`) or previous (`delta < 0`) workspace (`Super+Scroll`).
+    pub fn step_workspace(
+        &mut self,
+        delta: i32,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let target = if delta > 0 {
+            (self.active_workspace + 1).min(MAX_WORKSPACE)
+        } else {
+            self.active_workspace.saturating_sub(1)
+        };
+        self.set_workspace(target, output, reserved, now)
+    }
+
+    /// Moves window `id` to `workspace` (`0..=8`, `Super+Shift+1..9`).
+    pub fn move_to_workspace(
+        &mut self,
+        id: WindowId,
+        workspace: u8,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let target = workspace.min(MAX_WORKSPACE);
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if w.workspace == target {
+            return false;
+        }
+        let from = w.workspace;
+        w.workspace = target;
+        self.relayout_workspace(from, output, reserved, now, from == self.active_workspace);
+        self.relayout_workspace(
+            target,
+            output,
+            reserved,
+            now,
+            target == self.active_workspace,
+        );
+        if self.focused == Some(id) && from == self.active_workspace {
+            self.focused = None;
+            self.focused = self.top_window(self.active_workspace);
+        }
+        true
+    }
+
+    /// Moves focus to the nearest neighbor in `dir` on the active workspace (`Super+Arrows`).
+    pub fn focus_direction(&mut self, dir: Direction) -> Option<WindowId> {
+        let from = self
+            .focused
+            .or_else(|| self.top_window(self.active_workspace))?;
+        let candidates: Vec<(WindowId, Rect)> = self
+            .windows
+            .iter()
+            .filter(|w| w.workspace == self.active_workspace && !w.minimized)
+            .map(|w| (w.id, w.target_frame))
+            .collect();
+        let target = neighbor_in_direction(&candidates, from, dir)?;
+        self.set_focused(Some(target));
+        Some(target)
+    }
+
+    /// Swaps two windows in the workspace order and relayouts (`Super+drag` or
+    /// titlebar drag in tiling mode).
+    pub fn swap_windows(
+        &mut self,
+        a: WindowId,
+        b: WindowId,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        if a == b {
+            return false;
+        }
+        let Some(ia) = self.windows.iter().position(|w| w.id == a) else {
+            return false;
+        };
+        let Some(ib) = self.windows.iter().position(|w| w.id == b) else {
+            return false;
+        };
+        let ws = self.windows[ia].workspace;
+        if self.windows[ib].workspace != ws {
+            return false;
+        }
+        self.windows.swap(ia, ib);
+        self.relayout_workspace(ws, output, reserved, now, ws == self.active_workspace);
+        true
+    }
+
+    /// Swaps the focused tiled window with its neighbor in `dir` (`Super+Shift+Arrows` in tiling mode).
+    pub fn swap_direction(
+        &mut self,
+        dir: Direction,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let Some(from) = self
+            .focused
+            .or_else(|| self.top_window(self.active_workspace))
+        else {
+            return false;
+        };
+        if !self.is_window_tiled(from) {
+            return false;
+        }
+        let candidates: Vec<(WindowId, Rect)> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                w.workspace == self.active_workspace && !w.minimized && w.is_tiled(self.layout_mode)
+            })
+            .map(|w| (w.id, w.target_frame))
+            .collect();
+        let Some(neighbor) = neighbor_in_direction(&candidates, from, dir) else {
+            return false;
+        };
+        self.swap_windows(from, neighbor, output, reserved, now)
+    }
+
+    /// Snaps a floating window to `target` (`Left`, `Right`, or `Maximize`).
+    pub fn snap_window(
+        &mut self,
+        id: WindowId,
+        target: SnapTarget,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let area = work_area(output, reserved);
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if !w.is_floating(self.layout_mode) {
+            return false;
+        }
+        if !w.maximized && w.snapped.is_none() {
+            w.restore_frame = Some(w.float_frame);
+        }
+        match target {
+            SnapTarget::Maximize => {
+                w.maximized = true;
+                w.snapped = None;
+                w.target_frame = area;
+            }
+            SnapTarget::Left | SnapTarget::Right => {
+                let rect = snap_rect(area, target);
+                w.maximized = false;
+                w.snapped = Some(target);
+                w.float_frame = rect;
+                w.target_frame = rect;
+            }
+        }
+        let ws = w.workspace;
+        self.relayout_workspace(ws, output, reserved, now, false);
+        true
+    }
+
+    /// Keyboard snap/maximize/restore/minimize for a floating window (`Super+Shift+Arrows` in floating mode):
+    /// - `Left` / `Right`: snap to left or right half
+    /// - `Up`: maximize
+    /// - `Down`: restore if maximized or snapped; otherwise minimize
+    pub fn snap_floating_direction(
+        &mut self,
+        id: WindowId,
+        dir: Direction,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let area = work_area(output, reserved);
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if !w.is_floating(self.layout_mode) {
+            return false;
+        }
+        match dir {
+            Direction::Left => self.snap_window(id, SnapTarget::Left, output, reserved, now),
+            Direction::Right => self.snap_window(id, SnapTarget::Right, output, reserved, now),
+            Direction::Up => self.snap_window(id, SnapTarget::Maximize, output, reserved, now),
+            Direction::Down => {
+                if w.maximized || w.snapped.is_some() {
+                    w.maximized = false;
+                    w.snapped = None;
+                    if let Some(restored) = w.restore_frame.take() {
+                        w.float_frame = clamp_floating_frame(area, restored);
+                    }
+                    w.target_frame = w.float_frame;
+                    let ws = w.workspace;
+                    self.relayout_workspace(ws, output, reserved, now, false);
+                } else {
+                    let ws = w.workspace;
+                    w.minimized = true;
+                    if self.focused == Some(id) {
+                        self.focused = None;
+                        self.focused = self.top_window(self.active_workspace);
+                    }
+                    self.relayout_workspace(ws, output, reserved, now, false);
+                }
+                true
+            }
+        }
+    }
+
+    /// Recomputes target frame rectangles for every visible window on `workspace`.
+    pub fn relayout_workspace(
+        &mut self,
+        workspace: u8,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+        animate: bool,
+    ) {
+        let area = work_area(output, reserved);
+        let full_output = Rect {
+            x: 0,
+            y: 0,
+            width: output.0.max(1),
+            height: output.1.max(1),
+        };
+        let mode = self.layout_mode;
+        let flip = self.flip_for_workspace(workspace);
+        let tiled_indices: Vec<usize> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.workspace == workspace && !w.minimized && w.is_tiled(mode))
+            .map(|(i, _)| i)
+            .collect();
+        let tile_rects = dwindle_rects(area, tiled_indices.len(), flip, TILING_GAP);
+        let should_glide = animate && self.animations_enabled && mode == LayoutMode::Tiling;
+
+        for (slot, &win_idx) in tiled_indices.iter().enumerate() {
+            let current_displayed = self.display_frame_at(self.windows[win_idx].id, now);
+            let next_target = tile_rects[slot];
+            let win_id = self.windows[win_idx].id;
+            self.windows[win_idx].target_frame = next_target;
+            if should_glide
+                && let Some(from) = current_displayed
+                && from != next_target
+            {
+                self.glides.insert(
+                    win_id,
+                    RectGlide {
+                        from,
+                        to: next_target,
+                        started_at: now,
+                        duration: TILING_GLIDE_DURATION,
+                    },
+                );
+            } else {
+                self.glides.remove(&win_id);
+            }
+        }
+
+        for w in &mut self.windows {
+            if w.workspace != workspace || w.minimized {
+                continue;
+            }
+            if w.fullscreen {
+                w.target_frame = full_output;
+                self.glides.remove(&w.id);
+            } else if w.is_floating(mode) {
+                if w.maximized {
+                    w.target_frame = area;
+                } else {
+                    w.target_frame = w.float_frame;
+                }
+                self.glides.remove(&w.id);
+            }
+        }
+    }
+
+    pub fn relayout_all(&mut self, output: (u32, u32), reserved: (u32, u32), now: Instant) {
+        for ws in 0..WORKSPACE_COUNT as u8 {
+            self.relayout_workspace(ws, output, reserved, now, false);
+        }
+    }
+
+    /// Returns the window's interpolated frame rectangle at `now` (including any
+    /// active 200 ms tiling glide).
+    pub fn display_frame_at(&self, id: WindowId, now: Instant) -> Option<Rect> {
+        let w = self.window(id)?;
+        if let Some(glide) = self.glides.get(&id)
+            && glide.is_active(now)
+        {
+            Some(glide.rect_at(now))
+        } else {
+            Some(w.target_frame)
+        }
+    }
+
+    /// Returns the window's target client content rectangle (for `xdg_toplevel.configure`).
+    pub fn target_content_rect(&self, id: WindowId) -> Option<Rect> {
+        let w = self.window(id)?;
+        let flat = w.fullscreen || (w.maximized && w.is_floating(self.layout_mode));
+        Some(DecorationLayout::content_for_frame(
+            w.target_frame,
+            flat && !w.fullscreen,
+            w.fullscreen,
+        ))
+    }
+
+    /// Returns the window's displayed client content rectangle at `now` (including
+    /// any active 200 ms glide and 240 ms workspace horizontal slide).
+    pub fn display_content_rect_at(
+        &self,
+        id: WindowId,
+        output_width: u32,
+        now: Instant,
+    ) -> Option<Rect> {
+        let w = self.window(id)?;
+        let frame = self.display_frame_at(id, now)?;
+        let flat = w.fullscreen || (w.maximized && w.is_floating(self.layout_mode));
+        let mut content =
+            DecorationLayout::content_for_frame(frame, flat && !w.fullscreen, w.fullscreen);
+        if let Some(slide) = self.workspace_slide
+            && slide.is_active(now)
+        {
+            let (dx_from, dx_to) = slide.offsets(output_width, now);
+            if w.workspace == slide.from {
+                content.x += dx_from;
+            } else if w.workspace == slide.to {
+                content.x += dx_to;
+            }
+        }
+        Some(content)
+    }
+
+    /// Whether a window on `workspace` should be drawn at `now` (either on the
+    /// active workspace or on the leaving workspace during a 240 ms slide).
+    pub fn is_workspace_visible_at(&self, workspace: u8, now: Instant) -> bool {
+        if workspace == self.active_workspace {
+            return true;
+        }
+        self.workspace_slide
+            .is_some_and(|slide| slide.is_active(now) && workspace == slide.from)
+    }
+
+    /// Prunes expired animations and OSD pills. Returns `true` if any visual state
+    /// changed or an animation is actively advancing.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(slide) = self.workspace_slide {
+            if slide.is_active(now) {
+                changed = true;
+            } else {
+                self.workspace_slide = None;
+                changed = true;
+            }
+        }
+        let before = self.glides.len();
+        self.glides.retain(|_, glide| glide.is_active(now));
+        if !self.glides.is_empty() || self.glides.len() != before {
+            changed = true;
+        }
+        if let Some(pill) = &self.osd_pill
+            && now >= pill.expires_at
+        {
+            self.osd_pill = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Earliest wakeup timeout for the compositor poll loop, or `None` when idle.
+    ///
+    /// - Active 200 ms glide or 240 ms workspace slide wakes on the next frame
+    ///   interval (`16 ms`, clamped to the animation's end).
+    /// - Static 1.1 s OSD pill wakes only once at its expiration deadline, with
+    ///   zero per-frame wakeups while it sits on screen.
+    pub fn wake_timeout(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |instant: Instant| {
+            earliest = Some(earliest.map_or(instant, |cur| cur.min(instant)));
+        };
+
+        if let Some(slide) = self.workspace_slide {
+            let end = slide.started_at + slide.duration;
+            if now >= end {
+                consider(now);
+            } else {
+                consider((now + FRAME_INTERVAL).min(end));
+            }
+        }
+        for glide in self.glides.values() {
+            let end = glide.started_at + glide.duration;
+            if now >= end {
+                consider(now);
+            } else {
+                consider((now + FRAME_INTERVAL).min(end));
+            }
+        }
+        if let Some(pill) = &self.osd_pill {
+            consider(pill.expires_at);
+        }
+        earliest.map(|at| at.saturating_duration_since(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FHD: (u32, u32) = (1920, 1080);
+    const RESERVE: (u32, u32) = (0, Theme::TASKBAR_RESERVE);
+
+    #[test]
+    fn dwindle_splits_along_longer_side_with_10px_gaps_and_flips_first_split() {
+        let area = work_area(FHD, RESERVE);
+        assert_eq!(
+            area,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1016
+            }
+        );
+
+        // 1 window: 10px outer gap on left/top/right, flush with the 64px taskbar reserve at bottom.
+        let one = dwindle_rects(area, 1, false, TILING_GAP);
+        assert_eq!(
+            one,
+            vec![Rect {
+                x: 10,
+                y: 10,
+                width: 1900,
+                height: 1006
+            }]
+        );
+
+        // 2 windows: horizontal split first (1900 >= 1006), 10px inner gap.
+        let two = dwindle_rects(area, 2, false, TILING_GAP);
+        assert_eq!(two.len(), 2);
+        assert_eq!(
+            two[0],
+            Rect {
+                x: 10,
+                y: 10,
+                width: 945,
+                height: 1006
+            }
+        );
+        assert_eq!(
+            two[1],
+            Rect {
+                x: 965,
+                y: 10,
+                width: 945,
+                height: 1006
+            }
+        );
+        assert_eq!(two[1].x - (two[0].x + two[0].width as i32), 10);
+
+        // 3 windows: second split is vertical on the right half (945 < 1006).
+        let three = dwindle_rects(area, 3, false, TILING_GAP);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0], two[0]);
+        assert_eq!(
+            three[1],
+            Rect {
+                x: 965,
+                y: 10,
+                width: 945,
+                height: 498
+            }
+        );
+        assert_eq!(
+            three[2],
+            Rect {
+                x: 965,
+                y: 518,
+                width: 945,
+                height: 498
+            }
+        );
+        assert_eq!(three[2].y - (three[1].y + three[1].height as i32), 10);
+
+        // Super+J flips the first split to vertical.
+        let flipped = dwindle_rects(area, 2, true, TILING_GAP);
+        assert_eq!(
+            flipped[0],
+            Rect {
+                x: 10,
+                y: 10,
+                width: 1900,
+                height: 498
+            }
+        );
+        assert_eq!(
+            flipped[1],
+            Rect {
+                x: 10,
+                y: 518,
+                width: 1900,
+                height: 498
+            }
+        );
+    }
+
+    #[test]
+    fn layout_switch_preserves_tiled_rects_in_floating_and_glides_200ms_to_tiling() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let f1 = Rect {
+            x: 100,
+            y: 100,
+            width: 600,
+            height: 400,
+        };
+        let f2 = Rect {
+            x: 300,
+            y: 180,
+            width: 640,
+            height: 420,
+        };
+        wm.insert_window((1, 1), f1, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), f2, FHD, RESERVE, t0);
+
+        let tile1 = wm.window((1, 1)).unwrap().target_frame;
+        let tile2 = wm.window((2, 1)).unwrap().target_frame;
+        assert_ne!(tile1, f1);
+        assert_ne!(tile2, f2);
+
+        // Tiling -> Floating: every window keeps its tiled rectangle as its floating geometry.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(wm.set_layout_mode(LayoutMode::Floating, FHD, RESERVE, t1));
+        assert_eq!(wm.window((1, 1)).unwrap().target_frame, tile1);
+        assert_eq!(wm.window((1, 1)).unwrap().float_frame, tile1);
+        assert_eq!(wm.window((2, 1)).unwrap().target_frame, tile2);
+        assert_eq!(wm.window((2, 1)).unwrap().float_frame, tile2);
+        assert_eq!(
+            wm.osd_pill(t1).map(|p| (p.kind, p.text)),
+            Some((OsdKind::Floating, "Floating windows"))
+        );
+
+        // Move window 1 in floating mode, then switch Floating -> Tiling:
+        // floating geometry is remembered and the window glides over 200 ms.
+        let custom_float = Rect {
+            x: 140,
+            y: 120,
+            width: 700,
+            height: 480,
+        };
+        wm.window_mut((1, 1)).unwrap().float_frame = custom_float;
+        wm.window_mut((1, 1)).unwrap().target_frame = custom_float;
+
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(wm.set_layout_mode(LayoutMode::Tiling, FHD, RESERVE, t2));
+        assert_eq!(
+            wm.window((1, 1)).unwrap().remembered_float_frame,
+            custom_float
+        );
+        assert_eq!(
+            wm.osd_pill(t2).map(|p| (p.kind, p.text)),
+            Some((OsdKind::Tiling, "Tiling"))
+        );
+
+        // At t2 + 100ms (halfway through 200ms glide), display_frame_at is between custom_float and tile1.
+        let mid = wm
+            .display_frame_at((1, 1), t2 + Duration::from_millis(100))
+            .unwrap();
+        assert!(mid.x < custom_float.x && mid.x > tile1.x);
+        assert_eq!(
+            wm.display_frame_at((1, 1), t2 + TILING_GLIDE_DURATION)
+                .unwrap(),
+            tile1
+        );
+
+        // OSD pill expires at 1.1s with no wakeups after.
+        let after_osd = t2 + OSD_PILL_DURATION;
+        wm.tick(after_osd);
+        assert!(wm.osd_pill(after_osd).is_none());
+        assert_eq!(wm.wake_timeout(after_osd), None);
+    }
+
+    #[test]
+    fn per_window_float_sits_above_tiles_and_retiles_remaining_windows() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let init = Rect {
+            x: 80,
+            y: 80,
+            width: 500,
+            height: 360,
+        };
+        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
+
+        assert!(wm.is_window_tiled((1, 1)));
+        assert!(wm.is_window_tiled((2, 1)));
+        assert_eq!(wm.stacking_key((1, 1)).0, 0);
+        assert_eq!(wm.stacking_key((2, 1)).0, 0);
+
+        // Float window 2 with Super+V: window 2 floats above window 1, and window 1 expands to full single tile.
+        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t0));
+        assert!(!wm.is_window_tiled((2, 1)));
+        assert!(wm.is_window_floating((2, 1)));
+        assert!(wm.stacking_key((2, 1)) > wm.stacking_key((1, 1)));
+        assert_eq!(
+            wm.window((1, 1)).unwrap().target_frame,
+            Rect {
+                x: 10,
+                y: 10,
+                width: 1900,
+                height: 1006
+            }
+        );
+    }
+
+    #[test]
+    fn directional_focus_and_tile_swap_work_across_splits() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let init = Rect {
+            x: 80,
+            y: 80,
+            width: 500,
+            height: 360,
+        };
+        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
+        wm.insert_window((3, 1), init, FHD, RESERVE, t0);
+
+        // Focus is on (3, 1) (bottom-right tile).
+        assert_eq!(wm.focused(), Some((3, 1)));
+        // Up focuses (2, 1) (top-right tile).
+        assert_eq!(wm.focus_direction(Direction::Up), Some((2, 1)));
+        // Left focuses (1, 1) (left tile).
+        assert_eq!(wm.focus_direction(Direction::Left), Some((1, 1)));
+
+        // Swap (1, 1) right with (2, 1).
+        let left_rect = wm.window((1, 1)).unwrap().target_frame;
+        let top_right_rect = wm.window((2, 1)).unwrap().target_frame;
+        assert!(wm.swap_direction(Direction::Right, FHD, RESERVE, t0));
+        assert_eq!(wm.window((2, 1)).unwrap().target_frame, left_rect);
+        assert_eq!(wm.window((1, 1)).unwrap().target_frame, top_right_rect);
+    }
+
+    #[test]
+    fn floating_edge_snapping_and_keyboard_snap_maximize_restore_minimize() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        wm.set_layout_mode(LayoutMode::Floating, FHD, RESERVE, t0);
+        let orig = Rect {
+            x: 200,
+            y: 150,
+            width: 640,
+            height: 440,
+        };
+        wm.insert_window((1, 1), orig, FHD, RESERVE, t0);
+        let area = work_area(FHD, RESERVE);
+
+        assert_eq!(snap_target_at(area, 3.0, 300.0), Some(SnapTarget::Left));
+        assert_eq!(snap_target_at(area, 1918.0, 300.0), Some(SnapTarget::Right));
+        assert_eq!(snap_target_at(area, 900.0, 4.0), Some(SnapTarget::Maximize));
+        assert_eq!(snap_target_at(area, 900.0, 300.0), None);
+
+        // Snap left via Super+Shift+Left.
+        assert!(wm.snap_floating_direction((1, 1), Direction::Left, FHD, RESERVE, t0));
+        assert_eq!(
+            wm.window((1, 1)).unwrap().target_frame,
+            snap_rect(area, SnapTarget::Left)
+        );
+
+        // Maximize via Super+Shift+Up.
+        assert!(wm.snap_floating_direction((1, 1), Direction::Up, FHD, RESERVE, t0));
+        assert!(wm.window((1, 1)).unwrap().maximized);
+        assert_eq!(wm.window((1, 1)).unwrap().target_frame, area);
+
+        // First Super+Shift+Down restores original floating geometry.
+        assert!(wm.snap_floating_direction((1, 1), Direction::Down, FHD, RESERVE, t0));
+        assert!(!wm.window((1, 1)).unwrap().maximized);
+        assert_eq!(wm.window((1, 1)).unwrap().target_frame, orig);
+
+        // Second Super+Shift+Down minimizes the window.
+        assert!(wm.snap_floating_direction((1, 1), Direction::Down, FHD, RESERVE, t0));
+        assert!(wm.window((1, 1)).unwrap().minimized);
+    }
+
+    #[test]
+    fn workspaces_1_to_9_track_occupancy_and_slide_horizontally_over_240ms() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let init = Rect {
+            x: 80,
+            y: 80,
+            width: 500,
+            height: 360,
+        };
+        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
+        assert_eq!(wm.workspace_occupancy(), 1 << 0);
+
+        // Move window to workspace 9 (index 8).
+        assert!(wm.move_to_workspace((1, 1), 8, FHD, RESERVE, t0));
+        assert_eq!(wm.workspace_occupancy(), 1 << 8);
+
+        // Switch to workspace 9 (index 8): 240 ms horizontal slide starts.
+        assert!(wm.set_workspace(8, FHD, RESERVE, t0));
+        assert_eq!(wm.active_workspace(), 8);
+        assert_eq!(wm.focused(), Some((1, 1)));
+        assert!(wm.is_workspace_visible_at(0, t0 + Duration::from_millis(100)));
+        assert!(wm.is_workspace_visible_at(8, t0 + Duration::from_millis(100)));
+
+        let slide = wm.workspace_slide().unwrap();
+        let (dx_from, dx_to) = slide.offsets(1920, t0 + Duration::from_millis(120));
+        assert!(dx_from < 0 && dx_to > 0);
+
+        // After 240 ms, only workspace 8 is visible and wake_timeout is None.
+        let done = t0 + WORKSPACE_SLIDE_DURATION;
+        wm.tick(done);
+        assert!(!wm.is_workspace_visible_at(0, done));
+        assert!(wm.is_workspace_visible_at(8, done));
+        assert_eq!(wm.wake_timeout(done), None);
+    }
+}

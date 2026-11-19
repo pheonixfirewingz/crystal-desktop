@@ -41,12 +41,18 @@ pub const fn rgba(rgb: u32, alpha: u32) -> u32 {
 
 impl Theme {
     pub const SPACING: u32 = 4;
-    pub const WINDOW_RADIUS: u32 = 10;
-    pub const MENU_RADIUS: u32 = 12;
+    pub const WINDOW_RADIUS: u32 = 12;
+    pub const MENU_RADIUS: u32 = 14;
+    pub const POPOVER_RADIUS: u32 = 18;
+    pub const TASKBAR_RADIUS: u32 = 16;
+    pub const TASKBAR_HEIGHT: u32 = 48;
+    pub const TASKBAR_MARGIN: u32 = 8;
+    pub const TASKBAR_RESERVE: u32 = Self::TASKBAR_HEIGHT + Self::TASKBAR_MARGIN * 2;
+    pub const TILING_GAP: u32 = 10;
     pub const DOCK_RADIUS: u32 = 18;
-    pub const CONTROL_RADIUS: u32 = 8;
-    pub const TITLEBAR_HEIGHT: u32 = 36;
-    pub const CONTROL_WIDTH: u32 = 46;
+    pub const CONTROL_RADIUS: u32 = 10;
+    pub const TITLEBAR_HEIGHT: u32 = 30;
+    pub const CONTROL_WIDTH: u32 = 40;
     pub const TOP_BAR_HEIGHT: u32 = 32;
     pub const DOCK_HEIGHT: u32 = 60;
     pub const DOCK_MARGIN: u32 = 10;
@@ -56,6 +62,9 @@ impl Theme {
     pub const SATURATION: f32 = glass::DEFAULT_SATURATION;
     pub const ANIMATION_FAST_MS: u64 = 120;
     pub const ANIMATION_BASE_MS: u64 = 160;
+    pub const ANIMATION_TILING_MS: u64 = 200;
+    pub const ANIMATION_WORKSPACE_MS: u64 = 240;
+    pub const OSD_DURATION_MS: u64 = 1100;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +82,15 @@ pub struct DecorationLayout {
     pub minimize: Rect,
     pub maximize: Rect,
     pub close: Rect,
+    pub tiled: bool,
 }
 
 impl DecorationLayout {
     pub fn new(content: Rect, maximized: bool) -> Self {
+        Self::for_window(content, maximized, false)
+    }
+
+    pub fn for_window(content: Rect, maximized: bool, tiled: bool) -> Self {
         let border = if maximized { 0 } else { 1 };
         let title_height = Theme::TITLEBAR_HEIGHT;
         let frame = Rect {
@@ -95,7 +109,7 @@ impl DecorationLayout {
             x: frame.x + frame.width as i32 - Theme::CONTROL_WIDTH as i32 * index,
             y: frame.y,
             width: Theme::CONTROL_WIDTH,
-            height: titlebar.height,
+            height: Theme::TITLEBAR_HEIGHT,
         };
         Self {
             frame,
@@ -103,7 +117,35 @@ impl DecorationLayout {
             minimize: zone(3),
             maximize: zone(2),
             close: zone(1),
+            tiled,
         }
+    }
+
+    /// Converts an outer window frame rectangle (including title bar and 1px
+    /// border) into the client surface content rectangle.
+    pub fn content_for_frame(frame: Rect, maximized: bool, fullscreen: bool) -> Rect {
+        if fullscreen {
+            return frame;
+        }
+        let border = if maximized { 0 } else { 1 };
+        let title_height = Theme::TITLEBAR_HEIGHT;
+        Rect {
+            x: frame.x + border,
+            y: frame.y + title_height as i32 + border,
+            width: frame.width.saturating_sub(border as u32 * 2).max(1),
+            height: frame
+                .height
+                .saturating_sub(title_height + border as u32 * 2)
+                .max(1),
+        }
+    }
+
+    /// Computes the outer frame rectangle for a client surface content rectangle.
+    pub fn frame_for_content(content: Rect, maximized: bool, fullscreen: bool) -> Rect {
+        if fullscreen {
+            return content;
+        }
+        Self::new(content, maximized).frame
     }
 
     pub fn control_at(self, x: i32, y: i32) -> Option<DecorationControl> {
@@ -111,9 +153,9 @@ impl DecorationLayout {
             |r: Rect| x >= r.x && y >= r.y && x < r.x + r.width as i32 && y < r.y + r.height as i32;
         if contains(self.close) {
             Some(DecorationControl::Close)
-        } else if contains(self.maximize) {
+        } else if !self.tiled && contains(self.maximize) {
             Some(DecorationControl::Maximize)
-        } else if contains(self.minimize) {
+        } else if !self.tiled && contains(self.minimize) {
             Some(DecorationControl::Minimize)
         } else {
             None
@@ -708,7 +750,32 @@ impl<'a> Canvas<'a> {
         argb: bool,
         radius: u32,
     ) {
-        if source.len() != width as usize * height as usize {
+        self.blit_window_buffer(x, y, width, height, width, height, source, argb, radius, 0);
+    }
+
+    /// Blits window content of `buffer_width × buffer_height` into a frame content
+    /// area of `width × height` (used while a window glides before its buffer
+    /// re-commits at the new size, filling any uncovered area with `fallback_color`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_window_buffer(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        buffer_width: u32,
+        buffer_height: u32,
+        source: &[u32],
+        argb: bool,
+        radius: u32,
+        fallback_color: u32,
+    ) {
+        if width == 0
+            || height == 0
+            || buffer_width == 0
+            || buffer_height == 0
+            || source.len() != buffer_width as usize * buffer_height as usize
+        {
             return;
         }
         let Some(target) = (Rect {
@@ -731,12 +798,18 @@ impl<'a> Canvas<'a> {
         };
         let corner_top = y + height as i32 - radius as i32;
         for row in target.y..target.y + target.height as i32 {
-            let source_row = (row - y) as usize * width as usize;
+            let local_y = (row - y) as u32;
             let destination_row = row as usize * self.width as usize;
             for column in target.x..target.x + target.width as i32 {
-                let mut pixel = source[source_row + (column - x) as usize];
-                if !argb {
-                    pixel |= 0xff00_0000;
+                let local_x = (column - x) as u32;
+                let mut pixel = if local_x < buffer_width && local_y < buffer_height {
+                    let p = source[local_y as usize * buffer_width as usize + local_x as usize];
+                    if argb { p } else { p | 0xff00_0000 }
+                } else {
+                    fallback_color
+                };
+                if pixel >> 24 == 0 {
+                    continue;
                 }
                 let in_corner = row >= corner_top
                     && (column < x + radius as i32 || column >= x + (width - radius) as i32);
@@ -1190,26 +1263,32 @@ mod tests {
 
     #[test]
     fn decoration_controls_are_disjoint_and_not_draggable() {
-        let layout = DecorationLayout::new(
-            Rect {
-                x: 100,
-                y: 80,
-                width: 400,
-                height: 240,
-            },
-            false,
-        );
+        let content = Rect {
+            x: 100,
+            y: 80,
+            width: 400,
+            height: 240,
+        };
+        let layout = DecorationLayout::new(content, false);
+        assert_eq!(Theme::TITLEBAR_HEIGHT, 30);
+        assert_eq!(Theme::CONTROL_WIDTH, 40);
+        assert_eq!(Theme::WINDOW_RADIUS, 12);
         assert_eq!(
             layout.frame,
             Rect {
                 x: 99,
-                y: 43,
+                y: 49,
                 width: 402,
-                height: 278
+                height: 272
             }
         );
-        // Windows 11 order, flush with the frame's right edge.
+        assert_eq!(
+            DecorationLayout::content_for_frame(layout.frame, false, false),
+            content
+        );
+        // Windows 11 order, 40x30 controls flush with the frame's right edge.
         assert_eq!(layout.close.x + layout.close.width as i32, 501);
+        assert_eq!((layout.close.width, layout.close.height), (40, 30));
         assert!(layout.minimize.x < layout.maximize.x && layout.maximize.x < layout.close.x);
         for (rect, control) in [
             (layout.minimize, DecorationControl::Minimize),
@@ -1221,6 +1300,22 @@ mod tests {
             assert!(!layout.draggable_at(point.0, point.1));
         }
         assert!(layout.draggable_at(layout.titlebar.x + 12, layout.titlebar.y + 12));
+
+        // Tiled windows show only Close; minimize/maximize regions are draggable for tile swap.
+        let tiled = DecorationLayout::for_window(content, false, true);
+        assert_eq!(
+            tiled.control_at(tiled.close.x + 1, tiled.close.y + 1),
+            Some(DecorationControl::Close)
+        );
+        assert_eq!(
+            tiled.control_at(tiled.maximize.x + 1, tiled.maximize.y + 1),
+            None
+        );
+        assert_eq!(
+            tiled.control_at(tiled.minimize.x + 1, tiled.minimize.y + 1),
+            None
+        );
+        assert!(tiled.draggable_at(tiled.maximize.x + 1, tiled.maximize.y + 1));
     }
 
     #[test]
@@ -1238,9 +1333,9 @@ mod tests {
             layout.frame,
             Rect {
                 x: 0,
-                y: 12,
+                y: 18,
                 width: 800,
-                height: 440
+                height: 434
             }
         );
         assert_eq!(layout.titlebar.height, Theme::TITLEBAR_HEIGHT);

@@ -1,6 +1,7 @@
+use crate::wm::OsdKind;
 use crystal_renderer::{
-    BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassMask,
-    GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme, ThemeWire, Tokens, icon,
+    BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassKind,
+    GlassMask, GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme, ThemeWire, Tokens, icon,
 };
 use crystal_sys::fd::{BorrowedFd, OwnedFd};
 use std::collections::HashMap;
@@ -31,7 +32,9 @@ pub struct DecorationMetadata {
     pub focused: bool,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub tiled: bool,
     pub hovered_control: Option<DecorationControl>,
+    pub buffer_size: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +77,8 @@ pub struct DesktopState {
     surface_sides: HashMap<(u64, u32), Side>,
     surface_tokens: HashMap<(u64, u32), Tokens>,
     surface_wires: HashMap<(u64, u32), ThemeWire>,
+    snap_preview: Option<Rect>,
+    osd_pill: Option<(OsdKind, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +125,8 @@ impl DesktopState {
             surface_sides: HashMap::new(),
             surface_tokens: HashMap::new(),
             surface_wires: HashMap::new(),
+            snap_preview: None,
+            osd_pill: None,
         }
     }
     pub fn set_damage_overlay(&mut self, enabled: bool) {
@@ -331,6 +338,43 @@ impl DesktopState {
         }
         self.debug = debug;
     }
+    pub fn set_snap_preview(&mut self, preview: Option<Rect>) {
+        if self.snap_preview != preview {
+            if let Some(old) = self.snap_preview {
+                self.pending_damage.push(old);
+            }
+            if let Some(new) = preview {
+                self.pending_damage.push(new);
+            }
+            self.snap_preview = preview;
+        }
+    }
+    pub fn set_osd_pill(&mut self, pill: Option<(OsdKind, String)>) {
+        if self.osd_pill != pill {
+            if let Some((_, ref old_text)) = self.osd_pill {
+                self.pending_damage
+                    .push(osd_pill_damage(self.osd_pill_rect(old_text)));
+            }
+            if let Some((_, ref new_text)) = pill {
+                self.pending_damage
+                    .push(osd_pill_damage(self.osd_pill_rect(new_text)));
+            }
+            self.osd_pill = pill;
+        }
+    }
+    fn osd_pill_rect(&self, text: &str) -> Rect {
+        let text_w = (text.chars().count() as u32).saturating_mul(8).max(40);
+        let width = 20 + 20 + 10 + text_w + 20;
+        let height = 48u32;
+        let x = (self.output_size.0 as i32 - width as i32) / 2;
+        let y = (self.output_size.1 as i32 * 2 / 5) - (height as i32 / 2);
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
     fn invalidate_full(&mut self) {
         self.pending_damage.push(Rect {
             x: 0,
@@ -397,6 +441,10 @@ impl DesktopState {
         );
         let buffer_age = backend.buffer_age();
         let labels = self.decoration_labels();
+        let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
+            let pill = self.osd_pill_rect(text);
+            (pill.x + 50, pill.y + 17, text.clone(), self.tokens.text)
+        });
         let mut canvas = Canvas::new(backend.framebuffer(), w, h);
         for rect in &damage {
             canvas.set_clip(*rect);
@@ -421,6 +469,9 @@ impl DesktopState {
                         *color,
                         13,
                     );
+                }
+                if let Some((x, y, ref text, color)) = osd_label {
+                    font.draw_clipped(backend.framebuffer(), w, h, *rect, x, y, text, color, 14);
                 }
             }
         }
@@ -492,10 +543,14 @@ impl DesktopState {
         for (idx, layer) in self.layers.iter().enumerate() {
             let bounds = layer_rect(layer);
             if layer.kind == LayerKind::Application {
-                let maximized = layer.decoration.as_ref().is_some_and(|d| d.maximized);
-                let titlebar = DecorationLayout::new(bounds, maximized).titlebar;
-                if !cache_valid || has_non_wallpaper_underneath(&self.layers, idx, titlebar) {
-                    regions.push(titlebar);
+                let fullscreen = layer.decoration.as_ref().is_some_and(|d| d.fullscreen);
+                if !fullscreen {
+                    let maximized = layer.decoration.as_ref().is_some_and(|d| d.maximized);
+                    let tiled = layer.decoration.as_ref().is_some_and(|d| d.tiled);
+                    let titlebar = DecorationLayout::for_window(bounds, maximized, tiled).titlebar;
+                    if !cache_valid || has_non_wallpaper_underneath(&self.layers, idx, titlebar) {
+                        regions.push(titlebar);
+                    }
                 }
             } else if matches!(
                 layer.kind,
@@ -520,6 +575,12 @@ impl DesktopState {
                 }
             }
         }
+        if let Some((_, ref text)) = self.osd_pill {
+            let pill = self.osd_pill_rect(text);
+            if !cache_valid || has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill) {
+                regions.push(pill);
+            }
+        }
         regions
     }
 
@@ -529,13 +590,25 @@ impl DesktopState {
             .filter(|layer| layer.kind == LayerKind::Application)
             .filter_map(|layer| {
                 let metadata = layer.decoration.as_ref()?;
-                let decoration = DecorationLayout::new(layer_rect(layer), metadata.maximized);
-                let title_x = decoration.titlebar.x + 14;
-                let available = (decoration.minimize.x - title_x - 8).max(0);
+                if metadata.fullscreen {
+                    return None;
+                }
+                let decoration = DecorationLayout::for_window(
+                    layer_rect(layer),
+                    metadata.maximized,
+                    metadata.tiled,
+                );
+                let title_x = decoration.titlebar.x + 10 + 16 + 7;
+                let controls_left = if metadata.tiled {
+                    decoration.close.x
+                } else {
+                    decoration.minimize.x
+                };
+                let available = (controls_left - title_x - 8).max(0);
                 let max_chars = (available / 7) as usize;
                 Some((
                     title_x,
-                    decoration.titlebar.y + (decoration.titlebar.height as i32 - 16) / 2,
+                    decoration.titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 14) / 2,
                     metadata.title.chars().take(max_chars).collect(),
                     if metadata.focused {
                         self.tokens.text
@@ -570,25 +643,33 @@ impl DesktopState {
             if layer.kind == LayerKind::Application {
                 let fallback = DecorationMetadata::default();
                 let metadata = layer.decoration.as_ref().unwrap_or(&fallback);
-                let decoration = DecorationLayout::new(rect, metadata.maximized);
-                let radius = if metadata.maximized {
+                let decoration =
+                    DecorationLayout::for_window(rect, metadata.maximized, metadata.tiled);
+                let radius = if metadata.maximized || metadata.fullscreen {
                     0
                 } else {
                     Theme::WINDOW_RADIUS
                 };
-                let titlebar_under =
-                    has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
-                draw_window_chrome(
-                    canvas,
-                    &tokens,
-                    &decoration,
-                    metadata,
-                    radius,
-                    blur.then_some(self.blur_radius),
-                    &mut self.blur_cache,
-                    &mut self.glass_cache,
-                    titlebar_under,
-                );
+                let has_onyx_glass = layer
+                    .glass_regions
+                    .iter()
+                    .any(|r| r.kind == GlassKind::Onyx);
+                if !metadata.fullscreen {
+                    let titlebar_under =
+                        has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
+                    draw_window_chrome(
+                        canvas,
+                        &tokens,
+                        &decoration,
+                        metadata,
+                        radius,
+                        blur.then_some(self.blur_radius),
+                        &mut self.blur_cache,
+                        &mut self.glass_cache,
+                        titlebar_under,
+                        has_onyx_glass,
+                    );
+                }
                 if blur {
                     for region in layer.glass_regions.iter() {
                         let global = Rect {
@@ -646,17 +727,30 @@ impl DesktopState {
                         }
                     }
                 }
-                canvas.blit_window(
+                let (bw, bh) = metadata.buffer_size.unwrap_or((layer.width, layer.height));
+                canvas.blit_window_buffer(
                     layer.x,
                     layer.y,
                     layer.width,
                     layer.height,
+                    bw,
+                    bh,
                     &layer.pixels,
                     layer.argb,
                     radius,
+                    tokens.window,
                 );
-                if !metadata.maximized {
-                    canvas.rounded_border(decoration.frame, radius, 1, tokens.edge);
+                if !metadata.maximized && !metadata.fullscreen {
+                    if metadata.focused && metadata.tiled {
+                        canvas.rounded_border_corners(
+                            decoration.frame,
+                            CornerRadii::uniform(radius as f32),
+                            1.5,
+                            tokens.accent,
+                        );
+                    } else {
+                        canvas.rounded_border(decoration.frame, radius, 1, tokens.edge);
+                    }
                 }
                 continue;
             }
@@ -711,6 +805,52 @@ impl DesktopState {
                 canvas.blit_xrgb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
             }
         }
+        if let Some(snap_rect) = self.snap_preview
+            && snap_rect.intersect(clip).is_some()
+        {
+            let rgb = tokens.accent & 0xff_ffff;
+            canvas.rounded_fill(
+                snap_rect,
+                Theme::WINDOW_RADIUS,
+                crystal_renderer::rgba(rgb, 46),
+            );
+            canvas.rounded_border(
+                snap_rect,
+                Theme::WINDOW_RADIUS,
+                2,
+                crystal_renderer::rgba(rgb, 153),
+            );
+        }
+        if let Some((kind, ref text)) = self.osd_pill {
+            let pill = self.osd_pill_rect(text);
+            if osd_pill_damage(pill).intersect(clip).is_some() {
+                let radii = CornerRadii::uniform(Theme::POPOVER_RADIUS as f32);
+                if blur {
+                    let mask = GlassMask::Corners(radii);
+                    if !has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill)
+                        && self.glass_cache.is_valid()
+                    {
+                        canvas.glass_backdrop_from_cache(pill, mask, &mut self.glass_cache);
+                    } else {
+                        canvas.glass_backdrop(pill, self.blur_radius, mask, &mut self.blur_cache);
+                    }
+                }
+                let colors = if blur {
+                    tokens.glass_colors(true)
+                } else {
+                    tokens.glass_strong_colors(true)
+                };
+                canvas.glass_tint(pill, radii, colors);
+                match kind {
+                    OsdKind::Tiling => {
+                        icon::layout_tiling(canvas, pill.x + 20, pill.y + 14, 20, tokens.text)
+                    }
+                    OsdKind::Floating => {
+                        icon::layout_floating(canvas, pill.x + 20, pill.y + 14, 20, tokens.text)
+                    }
+                }
+            }
+        }
         icon::cursor(canvas, self.pointer_x as i32, self.pointer_y as i32, 1.0);
         if self.debug_overlay {
             canvas.blend(
@@ -732,6 +872,16 @@ impl DesktopState {
     }
 }
 
+fn osd_pill_damage(pill: Rect) -> Rect {
+    const PAD: u32 = 36;
+    Rect {
+        x: pill.x - PAD as i32,
+        y: pill.y - PAD as i32,
+        width: pill.width.saturating_add(PAD * 2),
+        height: pill.height.saturating_add(PAD * 2 + 12),
+    }
+}
+
 fn has_non_wallpaper_underneath(layers: &[SurfaceLayer], layer_idx: usize, region: Rect) -> bool {
     layers[..layer_idx].iter().any(|under| {
         under.kind != LayerKind::Wallpaper && layer_damage(under).intersect(region).is_some()
@@ -748,7 +898,8 @@ fn layer_rect(layer: &SurfaceLayer) -> Rect {
 }
 
 /// Server-side window chrome drawn beneath the client buffer: shadow, the
-/// frosted title bar, and the Windows-style controls on the right.
+/// frosted 30 px title bar with a 16 px app glyph at x=10, a 1 px bottom edge
+/// divider, and the 40×30 Windows-style controls on the right.
 #[allow(clippy::too_many_arguments)]
 fn draw_window_chrome(
     canvas: &mut Canvas<'_>,
@@ -760,9 +911,11 @@ fn draw_window_chrome(
     cache: &mut BlurCache,
     glass_cache: &mut GlassCache,
     titlebar_under: bool,
+    has_onyx_glass: bool,
 ) {
     if !metadata.maximized {
-        let shadow = if metadata.focused {
+        // Focused floating windows get the full shadow; tiled or unfocused windows get ambient shadow.
+        let shadow = if metadata.focused && !metadata.tiled {
             tokens.shadow
         } else {
             crystal_renderer::rgba(tokens.shadow & 0xff_ffff, (tokens.shadow >> 24) / 2)
@@ -787,7 +940,11 @@ fn draw_window_chrome(
             canvas.glass_backdrop(titlebar, blur_radius, mask, cache);
         }
     }
-    let tint = tokens.window_glass;
+    let tint = if has_onyx_glass {
+        tokens.window_onyx
+    } else {
+        tokens.window_glass
+    };
     let tint_rect = Rect {
         height: titlebar.height + radius,
         ..titlebar
@@ -804,11 +961,31 @@ fn draw_window_chrome(
                 tokens.rim,
             );
         }
-        for (rect, control) in [
-            (decoration.minimize, DecorationControl::Minimize),
-            (decoration.maximize, DecorationControl::Maximize),
-            (decoration.close, DecorationControl::Close),
-        ] {
+        if !has_onyx_glass {
+            canvas.blend(
+                Rect {
+                    x: titlebar.x,
+                    y: titlebar.y + titlebar.height as i32 - 1,
+                    width: titlebar.width,
+                    height: 1,
+                },
+                tokens.edge,
+            );
+        }
+        let glyph_x = titlebar.x + 10;
+        let glyph_y = titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 16) / 2;
+        icon::app_glyph(canvas, glyph_x, glyph_y, 16, &metadata.app_id, tokens);
+
+        let controls: &[(Rect, DecorationControl)] = if metadata.tiled {
+            &[(decoration.close, DecorationControl::Close)]
+        } else {
+            &[
+                (decoration.minimize, DecorationControl::Minimize),
+                (decoration.maximize, DecorationControl::Maximize),
+                (decoration.close, DecorationControl::Close),
+            ]
+        };
+        for &(rect, control) in controls {
             let hovered = metadata.hovered_control == Some(control);
             if hovered {
                 let fill = if control == DecorationControl::Close {
@@ -828,12 +1005,12 @@ fn draw_window_chrome(
             }
             let color = if hovered && control == DecorationControl::Close {
                 0xffff_ffff
-            } else if metadata.focused {
+            } else if metadata.focused || hovered {
                 tokens.text
             } else {
                 tokens.text_2
             };
-            let glyph = 10;
+            let glyph = 12;
             let gx = rect.x + (rect.width - glyph) as i32 / 2;
             let gy = rect.y + (rect.height as i32 - glyph as i32) / 2;
             match control {
@@ -1537,5 +1714,67 @@ mod tests {
         desktop.handle_input(InputEvent::PointerMotion { x: 40.0, y: 72.0 });
         assert!(desktop.render(&mut backend).unwrap());
         assert!(desktop.blur_cache_hits() >= 1);
+    }
+
+    #[test]
+    fn window_drag_damage_covers_only_old_and_new_window_rects() {
+        let mut desktop = DesktopState::new(1280, 720);
+        let mut layers = vec![
+            solid_wallpaper(1280, 720, 0xffd0_d8e8),
+            SurfaceLayer {
+                client_id: 2,
+                surface_id: 1,
+                x: 160,
+                y: 120,
+                width: 320,
+                height: 200,
+                pixels: vec![0xff33_6699; 320 * 200].into(),
+                kind: LayerKind::Application,
+                argb: false,
+                decoration: Some(DecorationMetadata {
+                    focused: true,
+                    title: "Lattice".into(),
+                    app_id: "lattice".into(),
+                    ..DecorationMetadata::default()
+                }),
+                glass_regions: Arc::from([]),
+            },
+        ];
+        desktop.set_layers(layers.clone());
+        let mut backend = HeadlessBackend::new(1280, 720).unwrap();
+        desktop.handle_input(InputEvent::PointerMotion { x: 240.0, y: 105.0 });
+        assert!(desktop.render(&mut backend).unwrap());
+
+        for step in 1..=10 {
+            let old_rect = layer_damage(&layers[1]);
+            layers[1].x = 160 + step * 18;
+            layers[1].y = 120 + step * 8;
+            let new_rect = layer_damage(&layers[1]);
+            desktop.handle_input(InputEvent::PointerMotion {
+                x: f64::from(layers[1].x + 80),
+                y: f64::from(layers[1].y - 15),
+            });
+            desktop.set_layers(layers.clone());
+            assert!(desktop.render(&mut backend).unwrap());
+
+            let left = old_rect.x.min(new_rect.x);
+            let top = old_rect.y.min(new_rect.y);
+            let right =
+                (old_rect.x + old_rect.width as i32).max(new_rect.x + new_rect.width as i32);
+            let bottom =
+                (old_rect.y + old_rect.height as i32).max(new_rect.y + new_rect.height as i32);
+            let envelope = Rect {
+                x: left,
+                y: top,
+                width: (right - left) as u32,
+                height: (bottom - top) as u32,
+            };
+            for &rect in backend.last_damage() {
+                assert!(
+                    contains(envelope, rect),
+                    "damage rect {rect:?} exceeded old/new window envelope {envelope:?}"
+                );
+            }
+        }
     }
 }

@@ -306,19 +306,22 @@ pub mod icon {
 
     pub fn minimize(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
         let p = unit(x, y, size);
-        canvas.line(p(2.5, 8.0), p(13.5, 8.0), 1.1 * size as f32 / 10.0, color);
+        let stroke = 1.4 * size as f32 / 12.0;
+        canvas.line(p(2.5, 8.0), p(13.5, 8.0), stroke, color);
     }
 
     pub fn maximize(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
-        canvas.rounded_border(
+        let stroke = 1.4 * size as f32 / 12.0;
+        let radius = (size as f32 / 8.0).max(1.0);
+        canvas.rounded_border_corners(
             Rect {
                 x: x + (size as i32 * 2 / 16),
                 y: y + (size as i32 * 2 / 16),
                 width: size * 12 / 16,
                 height: size * 12 / 16,
             },
-            (size / 8).max(1),
-            1,
+            crate::CornerRadii::uniform(radius),
+            stroke,
             color,
         );
     }
@@ -326,28 +329,142 @@ pub mod icon {
     /// Two overlapping squares: the maximize control of a maximized window.
     pub fn restore(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
         let p = unit(x, y, size);
-        let width = 1.0f32.max(size as f32 / 16.0);
-        canvas.rounded_border(
+        let stroke = 1.4 * size as f32 / 12.0;
+        let radius = (size as f32 / 10.0).max(1.0);
+        canvas.rounded_border_corners(
             Rect {
                 x: x + (size * 2 / 16) as i32,
                 y: y + (size * 5 / 16) as i32,
                 width: size * 9 / 16,
                 height: size * 9 / 16,
             },
-            (size / 10).max(1),
-            1,
+            crate::CornerRadii::uniform(radius),
+            stroke,
             color,
         );
         // Only the back square's top and right edges show.
-        canvas.line(p(5.5, 2.5), p(13.5, 2.5), width, color);
-        canvas.line(p(13.5, 2.5), p(13.5, 10.5), width, color);
+        canvas.line(p(5.5, 2.5), p(13.5, 2.5), stroke, color);
+        canvas.line(p(13.5, 2.5), p(13.5, 10.5), stroke, color);
     }
 
     pub fn close(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
         let p = unit(x, y, size);
-        let width = 1.1 * size as f32 / 10.0;
-        canvas.line(p(3.0, 3.0), p(13.0, 13.0), width, color);
-        canvas.line(p(13.0, 3.0), p(3.0, 13.0), width, color);
+        let stroke = 1.4 * size as f32 / 12.0;
+        canvas.line(p(3.0, 3.0), p(13.0, 13.0), stroke, color);
+        canvas.line(p(13.0, 3.0), p(3.0, 13.0), stroke, color);
+    }
+
+    /// Tiling layout diagram: three tiles (left column + two stacked right tiles).
+    pub fn layout_tiling(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
+        let s = size as f32 / 24.0;
+        let stroke = (1.6 * s).max(1.0);
+        let r = crate::CornerRadii::uniform((2.0 * s).max(1.0));
+        let box_at = |bx: f32, by: f32, bw: f32, bh: f32| Rect {
+            x: x + (bx * s).round() as i32,
+            y: y + (by * s).round() as i32,
+            width: (bw * s).round().max(2.0) as u32,
+            height: (bh * s).round().max(2.0) as u32,
+        };
+        canvas.rounded_border_corners(box_at(3.0, 4.0, 8.0, 16.0), r, stroke, color);
+        canvas.rounded_border_corners(box_at(13.0, 4.0, 8.0, 7.0), r, stroke, color);
+        canvas.rounded_border_corners(box_at(13.0, 13.0, 8.0, 7.0), r, stroke, color);
+    }
+
+    /// Floating layout diagram: two overlapping windows.
+    pub fn layout_floating(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
+        let s = size as f32 / 24.0;
+        let stroke = (1.6 * s).max(1.0);
+        let r = crate::CornerRadii::uniform((2.0 * s).max(1.0));
+        let front = Rect {
+            x: x + (3.0 * s).round() as i32,
+            y: y + (8.0 * s).round() as i32,
+            width: (12.0 * s).round().max(2.0) as u32,
+            height: (10.0 * s).round().max(2.0) as u32,
+        };
+        canvas.rounded_border_corners(front, r, stroke, color);
+        let pt = |u: f32, v: f32| (x as f32 + u * s, y as f32 + v * s);
+        canvas.line(pt(9.0, 8.0), pt(9.0, 4.5), stroke, color);
+        canvas.line(pt(9.0, 4.5), pt(20.0, 4.5), stroke, color);
+        canvas.line(pt(20.0, 4.5), pt(20.0, 13.5), stroke, color);
+        canvas.line(pt(20.0, 13.5), pt(15.0, 13.5), stroke, color);
+    }
+
+    /// Draws the 16 px application glyph in the title bar at `(x, y)` using
+    /// the spec's per-app glyph and color table (`plan/ui_design_spec.md`, "Icons").
+    pub fn app_glyph(
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        y: i32,
+        size: u32,
+        app_id: &str,
+        tokens: &crate::Tokens,
+    ) {
+        let lower = app_id.to_ascii_lowercase();
+        let s = size as f32 / 16.0;
+        if lower.contains("onyx") || lower.contains("terminal") {
+            let color = tokens.text;
+            let p = unit(x, y, size);
+            let stroke = (1.7 * s).max(1.2);
+            canvas.line(p(2.5, 4.5), p(6.8, 8.0), stroke, color);
+            canvas.line(p(6.8, 8.0), p(2.5, 11.5), stroke, color);
+            canvas.line(p(8.5, 11.5), p(13.5, 11.5), stroke, color);
+        } else if lower.contains("lattice") || lower.contains("files") {
+            // Lattice: solid folder glyph in #3d8bf2.
+            let color = 0xff3d_8bf2;
+            let p = unit(x, y, size);
+            canvas.polygon(
+                &[
+                    p(1.5, 3.5),
+                    p(6.2, 3.5),
+                    p(7.6, 5.2),
+                    p(14.5, 5.2),
+                    p(14.5, 12.8),
+                    p(1.5, 12.8),
+                ],
+                color,
+            );
+        } else if lower.contains("refract") || lower.contains("settings") {
+            // Refract: solid gear glyph in text_2.
+            let color = tokens.text_2;
+            let p = unit(x, y, size);
+            let (cx, cy) = p(8.0, 8.0);
+            canvas.arc(cx, cy, 3.6 * s, 2.2 * s, (-PI, PI), color);
+            for i in 0..8 {
+                let angle = i as f32 * (PI * 0.25);
+                let (dx, dy) = (angle.cos(), angle.sin());
+                canvas.line(
+                    (cx + dx * 3.8 * s, cy + dy * 3.8 * s),
+                    (cx + dx * 6.0 * s, cy + dy * 6.0 * s),
+                    1.9 * s,
+                    color,
+                );
+            }
+        } else if lower.contains("beryl") || lower.contains("notes") {
+            // Beryl: pen-to-square glyph in #f0a01c.
+            let color = 0xfff0_a01c;
+            let p = unit(x, y, size);
+            let stroke = (1.6 * s).max(1.1);
+            canvas.line(p(2.5, 4.0), p(8.5, 4.0), stroke, color);
+            canvas.line(p(2.5, 4.0), p(2.5, 13.5), stroke, color);
+            canvas.line(p(2.5, 13.5), p(12.0, 13.5), stroke, color);
+            canvas.line(p(12.0, 7.5), p(12.0, 13.5), stroke, color);
+            canvas.line(p(7.0, 9.0), p(13.5, 2.5), stroke * 1.15, color);
+        } else {
+            // Generic application window glyph in text_2.
+            let color = tokens.text_2;
+            let r = crate::CornerRadii::uniform((2.0 * s).max(1.0));
+            canvas.rounded_border_corners(
+                Rect {
+                    x: x + (2.0 * s).round() as i32,
+                    y: y + (3.0 * s).round() as i32,
+                    width: (12.0 * s).round().max(2.0) as u32,
+                    height: (10.0 * s).round().max(2.0) as u32,
+                },
+                r,
+                (1.4 * s).max(1.0),
+                color,
+            );
+        }
     }
 
     pub fn chevron_right(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {

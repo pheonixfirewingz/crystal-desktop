@@ -43,10 +43,14 @@ pub mod protocol {
     pub const SHELL_REQ_TOGGLE_START: u16 = 10;
     pub const SHELL_REQ_SET_POSITION: u16 = 11;
     pub const SHELL_REQ_LOGOUT: u16 = 12;
+    pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
+    pub const SHELL_REQ_SET_FLOATING: u16 = 14;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
     pub const SHELL_EVT_STATE: u16 = 2;
+    pub const SHELL_EVT_OPEN_PANEL: u16 = 3;
+    pub const SHELL_EVT_WINDOW_MENU: u16 = 4;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -62,11 +66,15 @@ pub mod protocol {
         (SHELL_REQ_TOGGLE_START, "toggle_start"),
         (SHELL_REQ_SET_POSITION, "set_position"),
         (SHELL_REQ_LOGOUT, "logout"),
+        (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
+        (SHELL_REQ_SET_FLOATING, "set_floating"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
         (SHELL_EVT_WINDOW, "window"),
         (SHELL_EVT_STATE, "state"),
+        (SHELL_EVT_OPEN_PANEL, "open_panel"),
+        (SHELL_EVT_WINDOW_MENU, "window_menu"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 1;
@@ -1204,6 +1212,21 @@ fn main() -> Result<()> {
                 });
             }
             2 => shell.state(&message.body)?,
+            3 => {
+                let mut reader = Reader::new(&message.body);
+                match reader.uint()? {
+                    2 => {
+                        let open = shell.popover == Some(popover::Kind::QuickSettings);
+                        shell.set_popover((!open).then_some(popover::Kind::QuickSettings));
+                        if !open {
+                            shell.refresh_status();
+                        }
+                    }
+                    5 => shell.set_popover(None),
+                    _ => {}
+                }
+            }
+            4 => {}
             _ => return Err("invalid crystal_shell_v1 event".into()),
         }
     }

@@ -5,3 +5,4 @@ pub mod desktop;
 pub mod drm;
 pub mod inner;
 pub mod nested;
+pub mod wm;

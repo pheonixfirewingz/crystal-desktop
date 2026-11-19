@@ -59,6 +59,15 @@
       <arg name="y" type="int"/>
     </request>
     <request name="logout"/>
+    <request name="set_layout_mode">
+      <arg name="mode" type="uint"/>
+    </request>
+    <request name="set_floating">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="floating" type="uint"/>
+    </request>
     <event name="windows_clear"/>
     <event name="window">
       <arg name="client_lo" type="uint"/>
@@ -70,6 +79,7 @@
       <arg name="app_id" type="string"/>
       <arg name="maximized" type="uint"/>
       <arg name="fullscreen" type="uint"/>
+      <arg name="floating" type="uint"/>
     </event>
     <event name="state">
       <arg name="workspace" type="uint"/>
@@ -83,6 +93,18 @@
       <arg name="launcher_selection" type="uint"/>
       <arg name="launcher_activation_lo" type="uint"/>
       <arg name="launcher_activation_hi" type="uint"/>
+      <arg name="layout_mode" type="uint"/>
+      <arg name="workspace_occupancy" type="uint"/>
+    </event>
+    <event name="open_panel">
+      <arg name="panel" type="uint"/>
+    </event>
+    <event name="window_menu">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
     </event>
   </interface>
 </protocol>

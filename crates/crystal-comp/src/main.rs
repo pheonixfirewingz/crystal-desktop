@@ -368,14 +368,15 @@ impl Scenario<'_> {
             inner.clear_window_focus();
         }
         if let Some(control) = self.options.decoration_hover.as_deref() {
-            let layout = crystal_renderer::DecorationLayout::new(
+            let layout = crystal_renderer::DecorationLayout::for_window(
                 crystal_renderer::Rect {
                     x: surface.x,
                     y: surface.y,
                     width: surface.width,
                     height: surface.height,
                 },
-                surface.maximized,
+                surface.maximized && !surface.tiled,
+                surface.tiled,
             );
             let rect = match control {
                 "minimize" => layout.minimize,
@@ -426,7 +427,9 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
             title: surface.title,
             maximized: surface.maximized,
             fullscreen: surface.fullscreen,
+            tiled: surface.tiled,
             hovered_control: surface.decoration_hover,
+            buffer_size: Some(surface.buffer_size),
         },
     );
     SurfaceLayer {
@@ -465,6 +468,15 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let (width, height) = backend.size();
     inner.set_output_size(width, height);
     inner.set_launcher_visible(options.launcher_open);
+    if options.maximize_debug_app
+        || matches!(
+            options.decoration_hover.as_deref(),
+            Some("minimize" | "maximize")
+        )
+    {
+        inner.set_layout_mode(crystal_comp::wm::LayoutMode::Floating);
+        let _ = inner.tick_animations(Instant::now() + Duration::from_secs(2));
+    }
     println!("inner Wayland display: {}", inner.display_name());
     let mut shell = ShellSupervisor::start(&inner, options)?;
     let mut debug_child = options
@@ -495,6 +507,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         |desktop: &mut DesktopState, inner: &InnerServer, config: &crystal_config::Config| {
             desktop.set_blur_radius(config.blur_radius());
             desktop.set_accent(config.accent_rgb());
+            inner.set_animations_enabled(config.animations && !options.no_animations);
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
         };
@@ -524,7 +537,16 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .spawn()
             {
                 Ok(child) => launched.push(child),
-                Err(error) => eprintln!("failed to launch Onyx for Super+T: {error}"),
+                Err(error) => eprintln!("failed to launch Onyx for Super+Q: {error}"),
+            }
+        }
+        if inner.take_files_request() {
+            match Command::new(sibling_executable("crystal-lattice"))
+                .env("WAYLAND_DISPLAY", inner.display_name())
+                .spawn()
+            {
+                Ok(child) => launched.push(child),
+                Err(error) => eprintln!("failed to launch Lattice for Super+E: {error}"),
             }
         }
         let mut running = true;
@@ -550,6 +572,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if !running {
             break;
         }
+        if inner.tick_animations(Instant::now()) {
+            surfaces_changed = true;
+        }
         let (output_width, output_height) = backend.size();
         let output_scale = backend.scale().max(1);
         inner.set_output_size(output_width, output_height);
@@ -567,6 +592,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
             let debug = inner.debug_state();
             desktop.set_layers(surfaces.into_iter().map(layer).collect());
+            desktop.set_snap_preview(inner.snap_preview());
+            desktop.set_osd_pill(inner.osd_pill());
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
             desktop.set_debug_snapshot(DebugSnapshot {
@@ -598,6 +625,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         let timeout = [
             backend.wake_timeout(),
+            inner.wake_timeout(Instant::now()),
             shell
                 .restart_at
                 .map(|at| at.saturating_duration_since(Instant::now())),
