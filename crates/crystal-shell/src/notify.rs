@@ -1,123 +1,494 @@
-//! Notification cards at the top right, newest last, at most four on
-//! screen. Step 6 replaces them with the top-centre banner and the
-//! notification centre. Do not disturb hides the cards; the clock's badge
-//! still counts them.
+//! Notifications (`plan/ui_design_spec.md`, "Notifications"): one banner at
+//! the top centre and the notification centre.
+//!
+//! A notification is text in a bounded list (app, title, body, arrival
+//! time). The banner shows the newest one on a single surface: a new one
+//! replaces it, so a burst costs one surface and one rebuild. Its only
+//! timer is the banner deadline; hovering clears it. The centre exists only
+//! while open, and its relative times are fixed when it opens.
 
-use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
+use crate::apps::AppEntry;
+use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle};
 use crystal_ui::geom::{Insets, Radii};
-use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, PanelBox, Row};
-use crystal_ui::text::TextStyle;
+use crystal_ui::icon::{IconName, app_glyph};
+use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Scroll};
+use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{IconButton, Label};
+use crystal_ui::widgets::{
+    CardStyle, Label, NotificationContent, empty_state, notification_card, notification_stack,
+    pill_button, text_button,
+};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
-/// Card width.
-pub const WIDTH: f32 = 360.0;
-/// Cards on screen.
-pub const MAX_CARDS: usize = 4;
-/// Notifications kept (text only).
+/// Banner width (phones: the screen less 8px each side).
+pub const BANNER_WIDTH: u32 = 380;
+/// Centre width (phones: as the banner).
+pub const CENTRE_WIDTH: u32 = 420;
+/// Gap above the banner and the centre.
+pub const TOP: i32 = 10;
+/// Phones: gap above the banner, beside both, and above the centre.
+pub const COMPACT_SIDE: i32 = 8;
+pub const COMPACT_CENTRE_TOP: i32 = 40;
+/// Notifications kept (text only); the oldest are dropped.
 pub const MAX_HISTORY: usize = 50;
-/// Id of the invalid-configuration card.
+/// Id of the invalid-configuration notification.
 pub const CONFIG_ERROR: u32 = u32::MAX;
+/// Upward swipe that dismisses the banner.
+pub const SWIPE_DISMISS: f32 = 24.0;
+/// The banner drops from this far above while it enters and lifts this far
+/// while it leaves.
+pub const BANNER_DROP: f32 = 24.0;
+pub const BANNER_LIFT: f32 = 30.0;
+/// The centre slides down from this far above while it opens.
+pub const CENTRE_DROP: f32 = 10.0;
+/// Space below the centre (`max-height: calc(100% - 84px)`).
+const CENTRE_RESERVE: f32 = 84.0;
+const COMPACT_CENTRE_RESERVE: f32 = 120.0;
+/// Height of the centre above its list: padding, clock, date, bar, gaps.
+const CENTRE_HEADER: f32 = 166.0;
+
+const MAX_APP: usize = 64;
+const MAX_TITLE: usize = 200;
+const MAX_BODY: usize = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub id: u32,
+    /// Grouping and glyph key: the app's id, or the lower-cased app name.
+    pub app: String,
+    /// Shown name: the app's name, or the sender's app name.
+    pub app_name: String,
     pub summary: String,
     pub body: String,
+    pub at: Instant,
 }
 
-/// Applies one D-Bus notification event to the bounded history.
-pub fn apply(list: &mut Vec<Notification>, event: crystal_ui::dbus::NotificationEvent) {
-    match event {
-        crystal_ui::dbus::NotificationEvent::Show {
-            id, summary, body, ..
-        } => {
-            if let Some(existing) = list.iter_mut().find(|notification| notification.id == id) {
-                existing.summary = summary;
-                existing.body = body;
-            } else {
-                if list.len() == MAX_HISTORY {
-                    list.remove(0);
-                }
-                list.push(Notification { id, summary, body });
-            }
-        }
-        crystal_ui::dbus::NotificationEvent::Close { id } => {
-            list.retain(|notification| notification.id != id);
+/// The banner: which notification, and its deadline (`None` while hovered
+/// or leaving).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Banner {
+    pub id: u32,
+    pub deadline: Option<Instant>,
+    pub hovered: bool,
+    pub leaving: bool,
+}
+
+/// History, unread count, banner, and the centre's view state.
+#[derive(Debug)]
+pub struct Notifications {
+    /// Newest first, at most [`MAX_HISTORY`].
+    pub list: VecDeque<Notification>,
+    pub unread: u32,
+    pub banner: Option<Banner>,
+    /// Apps whose group is expanded in the centre.
+    pub expanded: Vec<String>,
+    /// The centre card under the pointer (it shows its ✕).
+    pub hovered: Option<u32>,
+    /// When the centre last opened: relative times are measured from here.
+    pub opened_at: Instant,
+    /// The centre's date line, read when it opens and on the minute.
+    pub date: String,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            list: VecDeque::with_capacity(MAX_HISTORY),
+            unread: 0,
+            banner: None,
+            expanded: Vec::new(),
+            hovered: None,
+            opened_at: Instant::now(),
+            date: String::new(),
         }
     }
 }
 
-/// Notifications passed by `crystal-comp --notification` (goldens).
+fn truncated(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
+/// The grouping key and shown name for a sender's `app_name`: a
+/// discovered app's id and name when the id, name, or executable matches.
+pub fn resolve_app(apps: &[AppEntry], app_name: &str) -> (String, String) {
+    let name = app_name.trim();
+    if name.is_empty() {
+        return ("system".into(), "Crystal".into());
+    }
+    let matches = |app: &&AppEntry| {
+        app.id.eq_ignore_ascii_case(name)
+            || app.name.eq_ignore_ascii_case(name)
+            || app.command.first().is_some_and(|command| {
+                std::path::Path::new(command)
+                    .file_name()
+                    .is_some_and(|file| file.eq_ignore_ascii_case(name))
+            })
+    };
+    match apps.iter().find(matches) {
+        Some(app) => (app.id.clone(), app.name.clone()),
+        None => (
+            truncated(&name.to_lowercase(), MAX_APP),
+            truncated(name, MAX_APP),
+        ),
+    }
+}
+
+/// Every name the D-Bus filter must drop for the muted `entries`: each
+/// entry, plus a matching app's id, name, and executable.
+pub fn muted_names(apps: &[AppEntry], entries: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in entries {
+        names.push(entry.clone());
+        for app in apps.iter().filter(|app| {
+            app.id.eq_ignore_ascii_case(entry) || app.name.eq_ignore_ascii_case(entry)
+        }) {
+            names.push(app.id.clone());
+            names.push(app.name.clone());
+            if let Some(file) = app
+                .command
+                .first()
+                .and_then(|command| std::path::Path::new(command).file_name())
+            {
+                names.push(file.to_string_lossy().into_owned());
+            }
+        }
+    }
+    names
+}
+
+/// Notifications passed by `crystal-comp --notification` (goldens), oldest
+/// first, as Crystal system notifications.
 pub fn startup_notifications() -> Vec<Notification> {
+    let now = Instant::now();
     std::env::var("CRYSTAL_STARTUP_NOTIFICATIONS")
         .ok()
         .map(|value| {
             value
                 .split('\u{1f}')
                 .filter(|summary| !summary.is_empty())
-                .take(MAX_CARDS)
+                .take(MAX_HISTORY)
                 .enumerate()
                 .map(|(index, summary)| Notification {
-                    id: index as u32 + 1,
+                    id: u32::MAX - 1 - index as u32,
+                    app: "system".into(),
+                    app_name: "Crystal".into(),
                     summary: summary.to_owned(),
                     body: "Crystal system notification".into(),
+                    at: now,
                 })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn card(id: u32, summary: &str, body: &str) -> Node<Msg> {
-    Node::panel_box(
-        PanelBox::new(Node::row(
-            Row::new(vec![
-                Node::column(Column::new(vec![
-                    Node::label(
-                        Label::new(summary).with_style(TextStyle::label().with_ellipsis(true)),
-                    ),
-                    Node::label(Label::new(body).wrap(Some(2)).ellipsis(true).secondary()),
-                ]))
-                .grow(1.0),
-                Node::icon_button(
-                    IconButton::new(IconName::Xmark, "Dismiss")
-                        .with_size(26.0)
-                        .with_icon_size(12.0)
-                        .on_click(Msg::Dismiss(id)),
-                ),
-            ])
-            .with_gap(12.0)
-            .with_align(Align::Start),
-        ))
-        .with_radii(Radii::uniform(18.0))
-        .with_padding(Insets::xy(14.0, 12.0))
-        .with_glass(WidgetGlass::Glass { floating: true }),
-    )
-    .fill_width()
+/// `now`, `5 min ago`, `2 h ago`.
+pub fn ago(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        "now".into()
+    } else if seconds < 3600 {
+        format!("{} min ago", seconds / 60)
+    } else {
+        format!("{} h ago", seconds / 3600)
+    }
 }
 
-pub fn view(shell: &Shell) -> Node<Msg> {
-    let mut cards: Vec<Node<Msg>> = Vec::new();
-    if let Some(error) = &shell.config_error_text() {
-        cards.push(card(CONFIG_ERROR, "Invalid Crystal configuration", error));
+impl Notifications {
+    pub fn get(&self, id: u32) -> Option<&Notification> {
+        self.list.iter().find(|notification| notification.id == id)
     }
-    let skip = shell
-        .notifications
-        .len()
-        .saturating_sub(MAX_CARDS - cards.len());
-    for notification in &shell.notifications[skip..] {
-        cards.push(card(
-            notification.id,
-            &notification.summary,
-            &notification.body,
-        ));
+
+    /// Adds `notification` as the newest (counting it as unread when
+    /// `unread`), or updates the one with its id in place. Returns whether
+    /// it was new.
+    pub fn push(&mut self, mut notification: Notification, unread: bool) -> bool {
+        notification.summary = truncated(&notification.summary, MAX_TITLE);
+        notification.body = truncated(&notification.body, MAX_BODY);
+        if let Some(existing) = self
+            .list
+            .iter_mut()
+            .find(|existing| existing.id == notification.id)
+        {
+            existing.summary = notification.summary;
+            existing.body = notification.body;
+            return false;
+        }
+        if self.list.len() == MAX_HISTORY {
+            self.list.pop_back();
+        }
+        self.list.push_front(notification);
+        self.unread = (self.unread + u32::from(unread)).min(self.list.len() as u32);
+        true
     }
-    Node::column(Column::new(cards).with_gap(8.0).with_padding(Insets::new(
-        SHADOW_TOP as f32,
-        SHADOW_SIDE as f32,
+
+    /// Removes one notification. The banner showing it leaves.
+    pub fn remove(&mut self, id: u32) -> Option<Notification> {
+        let index = self.list.iter().position(|item| item.id == id)?;
+        let removed = self.list.remove(index);
+        self.unread = self.unread.min(self.list.len() as u32);
+        self.prune();
+        removed
+    }
+
+    pub fn clear_app(&mut self, app: &str) {
+        self.list.retain(|notification| notification.app != app);
+        self.unread = self.unread.min(self.list.len() as u32);
+        self.prune();
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.unread = 0;
+        self.prune();
+    }
+
+    /// Forgets expanded groups and hover for notifications that are gone.
+    fn prune(&mut self) {
+        let list = &self.list;
+        self.expanded
+            .retain(|app| list.iter().any(|notification| &notification.app == app));
+        if self.hovered.is_some_and(|id| self.get(id).is_none()) {
+            self.hovered = None;
+        }
+    }
+
+    pub fn toggle_expanded(&mut self, app: &str, expanded: bool) {
+        self.expanded.retain(|other| other != app);
+        if expanded && self.list.iter().any(|notification| notification.app == app) {
+            self.expanded.push(app.to_owned());
+        }
+    }
+
+    /// Groups by app, newest first, ordered by each group's newest.
+    pub fn groups(&self) -> Vec<Vec<&Notification>> {
+        let mut groups: Vec<Vec<&Notification>> = Vec::new();
+        for notification in &self.list {
+            match groups
+                .iter_mut()
+                .find(|group| group[0].app == notification.app)
+            {
+                Some(group) => group.push(notification),
+                None => groups.push(vec![notification]),
+            }
+        }
+        groups
+    }
+
+    /// Whether the banner should leave now.
+    pub fn banner_due(&self, now: Instant) -> bool {
+        self.banner
+            .and_then(|banner| banner.deadline)
+            .is_some_and(|deadline| now >= deadline)
+    }
+}
+
+/// Banner and centre widths for an output of `width`.
+pub fn widths(width: u32, compact: bool) -> (u32, u32) {
+    if compact {
+        let width = width.saturating_sub(COMPACT_SIDE as u32 * 2).max(1);
+        (width, width)
+    } else {
+        (BANNER_WIDTH, CENTRE_WIDTH)
+    }
+}
+
+fn outer(content: Node<Msg>, overhang: f32) -> Node<Msg> {
+    Node::column(Column::new(vec![content]).with_padding(Insets::new(
+        SHADOW_TOP as f32 - overhang,
+        SHADOW_SIDE as f32 - overhang,
         SHADOW_BOTTOM as f32,
-        SHADOW_SIDE as f32,
+        SHADOW_SIDE as f32 - overhang,
     )))
+}
+
+fn content<'a>(notification: &'a Notification, when: &'a str) -> NotificationContent<'a> {
+    let (glyph, color) = app_glyph(&notification.app);
+    NotificationContent {
+        glyph,
+        color,
+        app: &notification.app_name,
+        when,
+        title: &notification.summary,
+        body: &notification.body,
+    }
+}
+
+/// The banner surface: the card in the surface's shadow margin, with the
+/// ✕ overhanging into it while hovered.
+pub fn banner_view(shell: &Shell) -> Node<Msg> {
+    let state = &shell.notifications;
+    let Some((banner, notification)) = state
+        .banner
+        .and_then(|banner| Some((banner, state.get(banner.id)?)))
+    else {
+        return Node::column(Column::new(Vec::new()));
+    };
+    let card = notification_card(
+        &content(notification, "now"),
+        CardStyle::Banner,
+        Msg::BannerOpen,
+        Some(Msg::BannerSwipe),
+        banner.hovered.then_some(Msg::BannerDismiss),
+    )
+    .on_hover(Msg::BannerHover(true), Msg::BannerHover(false))
+    .key("banner");
+    outer(card, crystal_ui::widgets::notification::CLOSE_OVERHANG)
+}
+
+fn centre_card(shell: &Shell, notification: &Notification, open: Msg) -> Node<Msg> {
+    let state = &shell.notifications;
+    let when = ago(state.opened_at.saturating_duration_since(notification.at));
+    let id = notification.id;
+    notification_card(
+        &content(notification, &when),
+        CardStyle::Centre,
+        open,
+        None,
+        (state.hovered == Some(id)).then_some(Msg::CardDismiss(id)),
+    )
+    .on_hover(Msg::CardHover(id), Msg::CardUnhover(id))
+    .key(format!("card-{id}"))
+}
+
+fn group_view(shell: &Shell, group: &[&Notification]) -> Node<Msg> {
+    let newest = group[0];
+    let app = &newest.app;
+    if group.len() == 1 {
+        return centre_card(shell, newest, Msg::CardOpen(newest.id));
+    }
+    let caption = |text: String| {
+        Label::new(text)
+            .with_style(TextStyle::caption().with_size(11.0))
+            .secondary()
+    };
+    if shell.notifications.expanded.contains(app) {
+        let mut rows = vec![
+            Node::row(
+                Row::new(vec![
+                    Node::label(
+                        Label::new(&newest.app_name)
+                            .with_style(
+                                TextStyle::caption()
+                                    .with_size(12.0)
+                                    .with_weight(FontWeight::Semibold)
+                                    .with_ellipsis(true),
+                            )
+                            .secondary(),
+                    )
+                    .grow(1.0),
+                    text_button("Show less", Msg::Collapse(app.clone())),
+                    text_button("Clear", Msg::ClearApp(app.clone())),
+                ])
+                .with_align(Align::Center)
+                .with_padding(Insets::xy(12.0, 0.0)),
+            )
+            .key(format!("head-{app}")),
+        ];
+        rows.extend(
+            group.iter().map(|notification| {
+                centre_card(shell, notification, Msg::CardOpen(notification.id))
+            }),
+        );
+        return Node::column(Column::new(rows).with_gap(6.0)).fill_width();
+    }
+    let more = group.len() - 1;
+    Node::column(
+        Column::new(vec![
+            notification_stack(centre_card(shell, newest, Msg::Expand(app.clone())), more),
+            Node::label(
+                caption(format!("{more} more from {}", newest.app_name)).align(TextAlign::Center),
+            )
+            .fill_width(),
+        ])
+        .with_gap(2.0),
+    )
+    .fill_width()
+    .key(format!("stack-{app}"))
+}
+
+/// The notification centre: clock and date, the Do not disturb and Clear
+/// all pills, and the grouped list (or the empty state).
+pub fn centre_view(shell: &Shell) -> Node<Msg> {
+    let state = &shell.notifications;
+    let header = Node::column(
+        Column::new(vec![
+            Node::label(
+                Label::new(&shell.status.clock).with_style(
+                    TextStyle::clock()
+                        .with_size(52.0)
+                        .with_weight(FontWeight::Light)
+                        .with_tabular(true)
+                        .with_line_height(1.0),
+                ),
+            ),
+            Node::label(
+                Label::new(&state.date)
+                    .with_style(
+                        TextStyle::body()
+                            .with_size(13.0)
+                            .with_weight(FontWeight::Medium),
+                    )
+                    .secondary(),
+            ),
+        ])
+        .with_gap(2.0)
+        .with_align(Align::Center)
+        .with_padding(Insets::new(4.0, 0.0, 6.0, 0.0)),
+    )
+    .fill_width();
+    let mut bar = vec![pill_button(
+        Some(IconName::Moon),
+        "Do not disturb",
+        shell.quick().do_not_disturb,
+        Msg::Toggle(Toggle::DoNotDisturb),
+    )];
+    if !state.list.is_empty() {
+        bar.push(pill_button(None, "Clear all", false, Msg::ClearAll));
+    }
+    let bar = Node::row(
+        Row::new(bar)
+            .with_align(Align::Center)
+            .with_justify(Justify::SpaceBetween)
+            .with_padding(Insets::xy(4.0, 0.0)),
+    )
+    .fill_width();
+    let list = if state.list.is_empty() {
+        empty_state(IconName::Bell, "No notifications")
+    } else {
+        let groups = state
+            .groups()
+            .iter()
+            .map(|group| group_view(shell, group))
+            .collect();
+        Node::column(
+            Column::new(groups)
+                .with_gap(10.0)
+                .with_padding(Insets::new(0.0, 0.0, 4.0, 0.0)),
+        )
+        .fill_width()
+    };
+    let reserve = if shell.compact() {
+        COMPACT_CENTRE_RESERVE
+    } else {
+        CENTRE_RESERVE
+    };
+    let mut list = Node::scroll(Scroll::vertical(list))
+        .fill_width()
+        .key("list");
+    list.layout.max_height = Some((shell.output.1 as f32 - reserve - CENTRE_HEADER).max(120.0));
+    let panel = Node::panel_box(
+        PanelBox::new(Node::column(
+            Column::new(vec![header, bar, list]).with_gap(12.0),
+        ))
+        .with_radii(Radii::uniform(26.0))
+        .with_padding(Insets::new(18.0, 14.0, 14.0, 14.0))
+        .with_glass(WidgetGlass::Glass { floating: true }),
+    )
+    .fill_width();
+    outer(panel, 0.0)
 }

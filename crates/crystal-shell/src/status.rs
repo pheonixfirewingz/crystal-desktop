@@ -310,28 +310,72 @@ fn local_date() -> String {
     format_date(local.year, local.month, local.day)
 }
 
-/// `Tue 27 Oct`. The weekday comes from the civil date (Monday = 0).
-fn format_date(year: i32, month: u32, day: u32) -> String {
-    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let month_index = month.clamp(1, 12);
+/// The full date for the notification centre: `Thursday 19 November`.
+pub fn long_date() -> String {
+    if deterministic() {
+        return "Thursday 19 November".into();
+    }
+    crystal_sys::time::local_time().map_or_else(String::new, |local| {
+        format_long_date(local.year, local.month, local.day)
+    })
+}
+
+const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Monday = 0, from the civil date.
+fn weekday(year: i32, month: u32, day: u32) -> usize {
+    let month = month.clamp(1, 12);
     // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
-    let y = i64::from(year) - i64::from(month_index <= 2);
+    let y = i64::from(year) - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let year_of_era = y - era * 400;
-    let shifted_month = (i64::from(month_index) + 9) % 12;
+    let shifted_month = (i64::from(month) + 9) % 12;
     let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
     // 1970-01-01 was a Thursday.
-    let weekday = (days + 3).rem_euclid(7) as usize;
+    (days + 3).rem_euclid(7) as usize
+}
+
+/// `Tue 27 Oct`.
+fn format_date(year: i32, month: u32, day: u32) -> String {
     format!(
         "{} {} {}",
-        WEEKDAYS[weekday],
+        &WEEKDAYS[weekday(year, month, day)][..3],
         day,
-        MONTHS[month_index as usize - 1]
+        &MONTHS[month.clamp(1, 12) as usize - 1][..3]
+    )
+}
+
+/// `Tuesday 27 October`.
+fn format_long_date(year: i32, month: u32, day: u32) -> String {
+    format!(
+        "{} {} {}",
+        WEEKDAYS[weekday(year, month, day)],
+        day,
+        MONTHS[month.clamp(1, 12) as usize - 1]
     )
 }
 
@@ -344,6 +388,8 @@ mod tests {
         assert_eq!(format_date(2026, 10, 27), "Tue 27 Oct");
         assert_eq!(format_date(2000, 2, 29), "Tue 29 Feb");
         assert_eq!(format_date(1970, 1, 1), "Thu 1 Jan");
+        assert_eq!(format_long_date(2026, 11, 19), "Thursday 19 November");
+        assert_eq!(format_long_date(2000, 2, 29), "Tuesday 29 February");
     }
 
     #[test]

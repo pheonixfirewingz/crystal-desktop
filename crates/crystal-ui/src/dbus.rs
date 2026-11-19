@@ -1,8 +1,11 @@
 //! Minimal D-Bus session-bus wire support used by Crystal's shell services.
+use crystal_sys::fd::AsFd;
 use crystal_sys::net::UnixStream;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 const METHOD_CALL: u8 = 1;
 const METHOD_RETURN: u8 = 2;
@@ -21,6 +24,8 @@ const FIELD_SIGNATURE: u8 = 8;
 pub enum NotificationEvent {
     Show {
         id: u32,
+        /// The sender's `app_name` argument (may be empty).
+        app: String,
         summary: String,
         body: String,
         progress: Option<u8>,
@@ -59,32 +64,80 @@ impl Message {
     }
 }
 
-/// Serves `org.freedesktop.Notifications` on a thread. Every event sent to
-/// `sender` (and the thread's exit) also wakes `waker`, so the receiving
-/// event loop can sleep on it.
+/// Most app names one [`NotificationFilter`] holds.
+pub const MAX_BLOCKED_APPS: usize = 256;
+
+/// App names whose notifications the service drops on its own thread, so a
+/// muted app never wakes the receiver. Names compare case-insensitively
+/// with the `app_name` of `Notify`.
+#[derive(Debug, Default)]
+pub struct NotificationFilter {
+    blocked: Mutex<Vec<String>>,
+}
+
+impl NotificationFilter {
+    /// Replaces the blocked names (at most [`MAX_BLOCKED_APPS`]).
+    pub fn set_blocked(&self, names: impl IntoIterator<Item = String>) {
+        let names = names
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .filter(|name| !name.is_empty())
+            .take(MAX_BLOCKED_APPS)
+            .collect();
+        *self
+            .blocked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = names;
+    }
+
+    pub fn allows(&self, app: &str) -> bool {
+        let blocked = self
+            .blocked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        blocked.is_empty() || !blocked.iter().any(|name| name.eq_ignore_ascii_case(app))
+    }
+}
+
+/// Serves `org.freedesktop.Notifications` on a thread. Events go to
+/// `sender`; `waker` is woken once per burst (when no further message is
+/// already waiting on the bus) and when the thread exits, so the receiving
+/// event loop sleeps on it and a burst of `Notify` calls wakes it once.
+/// Notifications from apps `filter` blocks are answered but never sent.
 pub fn spawn_notification_service(
     sender: Sender<NotificationEvent>,
     waker: std::sync::Arc<crystal_sys::poll::Waker>,
+    filter: std::sync::Arc<NotificationFilter>,
 ) -> std::thread::JoinHandle<io::Result<()>> {
     std::thread::spawn(move || {
-        let result = serve_notifications(&sender, &waker);
+        let result = serve_notifications(&sender, &waker, &filter);
         waker.wake();
         result
     })
 }
 
+/// Whether more bytes already wait on `stream` (a zero-timeout poll).
+fn more_waiting(stream: &UnixStream) -> io::Result<bool> {
+    let mut fds = [crystal_sys::poll::PollFd::readable(stream.as_fd())];
+    Ok(crystal_sys::poll::wait(&mut fds, Some(Duration::ZERO))? > 0)
+}
+
 fn serve_notifications(
     sender: &Sender<NotificationEvent>,
     waker: &crystal_sys::poll::Waker,
+    filter: &NotificationFilter,
 ) -> io::Result<()> {
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "session bus address is unset"))?;
     let path = session_bus_path(&address)?;
-    let mut stream = UnixStream::connect(path)?;
-    authenticate(&mut stream)?;
+    let stream = UnixStream::connect(path)?;
+    authenticate(&stream)?;
+    let mut reader = BufReader::with_capacity(16 * 1024, &stream);
+    let stream = &stream;
     let mut serial = 1;
     call_and_wait(
-        &mut stream,
+        stream,
+        &mut reader,
         &mut serial,
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
@@ -97,7 +150,8 @@ fn serve_notifications(
     put_string(&mut request_body, "org.freedesktop.Notifications");
     put_u32(&mut request_body, 4, 0);
     let reply = call_and_wait(
-        &mut stream,
+        stream,
+        &mut reader,
         &mut serial,
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
@@ -115,8 +169,13 @@ fn serve_notifications(
     }
 
     let mut next_id = 1u32;
+    let mut unwoken = false;
     loop {
-        let message = read_message(&mut stream)?;
+        if unwoken && reader.buffer().is_empty() && !more_waiting(stream)? {
+            waker.wake();
+            unwoken = false;
+        }
+        let message = read_message(&mut reader)?;
         if message.kind != METHOD_CALL
             || message.text(FIELD_PATH) != Some("/org/freedesktop/Notifications")
         {
@@ -126,7 +185,7 @@ fn serve_notifications(
         match message.text(FIELD_MEMBER).unwrap_or("") {
             "Notify" => {
                 let mut body = BodyReader::new(&message.body);
-                let _app_name = body.string()?;
+                let app = body.string()?.to_owned();
                 let replaces = body.uint()?;
                 let _icon = body.string()?;
                 let summary = body.string()?.to_owned();
@@ -139,15 +198,18 @@ fn serve_notifications(
                 } else {
                     replaces
                 };
-                let _ = sender.send(NotificationEvent::Show {
-                    id,
-                    summary,
-                    body: notification_body,
-                    progress,
-                });
-                waker.wake();
+                if filter.allows(&app) {
+                    let _ = sender.send(NotificationEvent::Show {
+                        id,
+                        app,
+                        summary,
+                        body: notification_body,
+                        progress,
+                    });
+                    unwoken = true;
+                }
                 send_return(
-                    &mut stream,
+                    stream,
                     &mut serial,
                     &message,
                     destination,
@@ -158,30 +220,23 @@ fn serve_notifications(
             "CloseNotification" => {
                 let id = BodyReader::new(&message.body).uint()?;
                 let _ = sender.send(NotificationEvent::Close { id });
-                waker.wake();
-                send_return(&mut stream, &mut serial, &message, destination, "", &[])?;
-                send_notification_closed(&mut stream, &mut serial, id, 3)?;
+                unwoken = true;
+                send_return(stream, &mut serial, &message, destination, "", &[])?;
+                send_notification_closed(stream, &mut serial, id, 3)?;
             }
             "GetCapabilities" => {
                 let body = string_array_body(&["body"]);
-                send_return(&mut stream, &mut serial, &message, destination, "as", &body)?;
+                send_return(stream, &mut serial, &message, destination, "as", &body)?;
             }
             "GetServerInformation" => {
                 let mut body = Vec::new();
                 for value in ["Crystal", "Crystal Desktop", "0.1.0", "1.2"] {
                     put_string(&mut body, value);
                 }
-                send_return(
-                    &mut stream,
-                    &mut serial,
-                    &message,
-                    destination,
-                    "ssss",
-                    &body,
-                )?;
+                send_return(stream, &mut serial, &message, destination, "ssss", &body)?;
             }
             _ => send_error(
-                &mut stream,
+                stream,
                 &mut serial,
                 &message,
                 destination,
@@ -217,7 +272,8 @@ fn notification_progress(body: &[u8]) -> Option<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn call_and_wait(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
+    reader: &mut impl BufRead,
     serial: &mut u32,
     path: &str,
     interface: &str,
@@ -234,10 +290,11 @@ fn call_and_wait(
         (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
         (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
     ];
-    stream.write_all(&encode_message(METHOD_CALL, call_serial, &fields, body))?;
+    let mut writer = stream;
+    writer.write_all(&encode_message(METHOD_CALL, call_serial, &fields, body))?;
     *serial = serial.wrapping_add(1).max(1);
     loop {
-        let reply = read_message(stream)?;
+        let reply = read_message(reader)?;
         if reply.uint(FIELD_REPLY_SERIAL) == Some(call_serial) {
             if reply.kind == ERROR {
                 return Err(io::Error::other(
@@ -250,7 +307,7 @@ fn call_and_wait(
 }
 
 fn send_return(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     serial: &mut u32,
     request: &Message,
     destination: &str,
@@ -262,13 +319,14 @@ fn send_return(
         (FIELD_DESTINATION, 's', FieldValue::Text(destination.into())),
         (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
     ];
-    stream.write_all(&encode_message(METHOD_RETURN, *serial, &fields, body))?;
+    let mut writer = stream;
+    writer.write_all(&encode_message(METHOD_RETURN, *serial, &fields, body))?;
     *serial = serial.wrapping_add(1).max(1);
     Ok(())
 }
 
 fn send_error(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     serial: &mut u32,
     request: &Message,
     destination: &str,
@@ -283,13 +341,14 @@ fn send_error(
     ];
     let mut body = Vec::new();
     put_string(&mut body, description);
-    stream.write_all(&encode_message(ERROR, *serial, &fields, &body))?;
+    let mut writer = stream;
+    writer.write_all(&encode_message(ERROR, *serial, &fields, &body))?;
     *serial = serial.wrapping_add(1).max(1);
     Ok(())
 }
 
 fn send_notification_closed(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     serial: &mut u32,
     id: u32,
     reason: u32,
@@ -314,19 +373,21 @@ fn send_notification_closed(
     ];
     let mut body = u32_body(id);
     put_u32(&mut body, 4, reason);
-    stream.write_all(&encode_message(SIGNAL, *serial, &fields, &body))?;
+    let mut writer = stream;
+    writer.write_all(&encode_message(SIGNAL, *serial, &fields, &body))?;
     *serial = serial.wrapping_add(1).max(1);
     Ok(())
 }
 
-fn authenticate(stream: &mut UnixStream) -> io::Result<()> {
+fn authenticate(stream: &UnixStream) -> io::Result<()> {
+    let mut stream = stream;
     let uid = crystal_sys::process::user_id().to_string();
     let encoded = uid
         .bytes()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     stream.write_all(format!("\0AUTH EXTERNAL {encoded}\r\n").as_bytes())?;
-    let response = read_auth_line(stream)?;
+    let response = read_auth_line(&mut stream)?;
     if !response.starts_with("OK ") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -336,7 +397,7 @@ fn authenticate(stream: &mut UnixStream) -> io::Result<()> {
     stream.write_all(b"BEGIN\r\n")
 }
 
-fn read_auth_line(stream: &mut UnixStream) -> io::Result<String> {
+fn read_auth_line(stream: &mut impl Read) -> io::Result<String> {
     let mut bytes = Vec::new();
     loop {
         let mut byte = [0];
@@ -577,6 +638,20 @@ mod tests {
         let mut body = BodyReader::new(&message.body);
         assert_eq!(body.string().unwrap(), "org.freedesktop.Notifications");
         assert_eq!(body.uint().unwrap(), 0);
+    }
+
+    #[test]
+    fn filter_drops_blocked_apps_case_insensitively_and_is_bounded() {
+        let filter = NotificationFilter::default();
+        assert!(filter.allows("Onyx"));
+        filter.set_blocked(["Onyx".to_owned(), String::new()]);
+        assert!(!filter.allows("onyx"));
+        assert!(!filter.allows("ONYX"));
+        assert!(filter.allows("lattice"));
+        filter.set_blocked((0..1000).map(|index| format!("app{index}")));
+        assert_eq!(filter.blocked.lock().unwrap().len(), MAX_BLOCKED_APPS);
+        filter.set_blocked(Vec::new());
+        assert!(filter.allows("onyx"));
     }
 
     #[test]

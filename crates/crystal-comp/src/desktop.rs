@@ -79,6 +79,8 @@ pub struct DesktopState {
     surface_wires: HashMap<(u64, u32), ThemeWire>,
     snap_preview: Option<Rect>,
     osd_pill: Option<(OsdKind, String)>,
+    /// Dims everything below the shell's popovers (notification centre).
+    scrim: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,6 +129,7 @@ impl DesktopState {
             surface_wires: HashMap::new(),
             snap_preview: None,
             osd_pill: None,
+            scrim: false,
         }
     }
     pub fn set_damage_overlay(&mut self, enabled: bool) {
@@ -347,6 +350,13 @@ impl DesktopState {
                 self.pending_damage.push(new);
             }
             self.snap_preview = preview;
+        }
+    }
+    /// Shows or hides the scrim drawn under shell popovers and overlays.
+    pub fn set_scrim(&mut self, scrim: bool) {
+        if self.scrim != scrim {
+            self.scrim = scrim;
+            self.invalidate_full();
         }
     }
     pub fn set_osd_pill(&mut self, pill: Option<(OsdKind, String)>) {
@@ -635,7 +645,13 @@ impl DesktopState {
         );
         let clip = canvas.clip();
         let blur = self.blur_enabled && self.blur_radius > 0;
+        // The scrim goes under the first popover, notification, or overlay.
+        let mut scrim_pending = self.scrim;
         for (idx, layer) in self.layers.iter().enumerate() {
+            if scrim_pending && matches!(layer.kind, LayerKind::Overlay | LayerKind::Notification) {
+                canvas.blend(clip, tokens.scrim);
+                scrim_pending = false;
+            }
             let rect = layer_rect(layer);
             if layer_damage(layer).intersect(clip).is_none() {
                 continue;
@@ -804,6 +820,9 @@ impl DesktopState {
             } else {
                 canvas.blit_xrgb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
             }
+        }
+        if scrim_pending {
+            canvas.blend(clip, tokens.scrim);
         }
         if let Some(snap_rect) = self.snap_preview
             && snap_rect.intersect(clip).is_some()

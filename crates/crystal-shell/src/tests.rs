@@ -80,12 +80,15 @@ fn test_shell(name: &str) -> Shell {
         dragging_volume: None,
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
+        centre_popover: Popover::new(CENTRE),
         start: start::StartState::default(),
         menu: None,
-        notifications: Vec::new(),
-        notify_mapped: false,
+        notifications: Notifications::default(),
+        banner_mapped: false,
+        banner_fade: Fade::settled(0.0),
         notification_rx: None,
         notification_waker: Arc::new(crystal_sys::poll::Waker::new().unwrap()),
+        notification_filter: Arc::new(crystal_ui::dbus::NotificationFilter::default()),
         notification_thread: None,
         children: Vec::new(),
         next_minute: next_minute_boundary(),
@@ -351,4 +354,311 @@ fn fades_are_timed_and_reversible() {
     assert!(middle > 0.5 && middle < 1.0);
     assert!(!fade.running(start + Duration::from_secs(1)));
     assert_eq!(fade.value(start + Duration::from_secs(1)), 1.0);
+}
+
+fn show(id: u32, app: &str, summary: &str) -> crystal_ui::dbus::NotificationEvent {
+    crystal_ui::dbus::NotificationEvent::Show {
+        id,
+        app: app.into(),
+        summary: summary.into(),
+        body: "body".into(),
+        progress: None,
+    }
+}
+
+fn labels(surface: &HeadlessSurface<Msg>) -> Vec<String> {
+    let mut labels = Vec::new();
+    surface.surface.tree.visit_preorder(|node| {
+        if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::Label(label)) =
+            &node.kind
+        {
+            labels.push(label.text.clone());
+        }
+    });
+    labels
+}
+
+#[test]
+fn a_notification_burst_costs_one_banner_surface_and_no_frames() {
+    let mut shell = test_shell("burst");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events((1..=20).map(|id| show(id, "Onyx", "Build")), &mut cx);
+    assert_eq!(cx.opened(), [BANNER]);
+    assert_eq!(shell.notifications.list.len(), 20);
+    assert_eq!(shell.notifications.unread, 20);
+    let banner = shell.notifications.banner.unwrap();
+    assert_eq!(banner.id, 20);
+    // Waiting costs one deadline and no animation frames.
+    assert!(shell.next_frame.is_none());
+    assert_eq!(
+        shell.next_deadline(),
+        banner.deadline.map(|d| d.min(shell.next_minute))
+    );
+    // The newest replaces the banner on the same surface.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events((21..=60).map(|id| show(id, "Onyx", "Build")), &mut cx);
+    assert!(cx.opened().is_empty());
+    assert_eq!(shell.notifications.banner.unwrap().id, 60);
+    // History is bounded; the oldest went.
+    assert_eq!(shell.notifications.list.len(), notify::MAX_HISTORY);
+    assert_eq!(shell.notifications.list.back().unwrap().id, 11);
+    assert_eq!(shell.notifications.unread, notify::MAX_HISTORY as u32);
+    // Grouped by the discovered app.
+    assert_eq!(shell.notifications.list[0].app, "crystal.onyx");
+    assert_eq!(shell.notifications.list[0].app_name, "Onyx");
+}
+
+#[test]
+fn hover_pauses_the_banner_and_its_deadline_sends_it_to_the_centre() {
+    let mut shell = test_shell("deadline");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(1, "lattice", "Copy complete")], &mut cx);
+    let deadline = shell.notifications.banner.unwrap().deadline.unwrap();
+    assert!(deadline > Instant::now() + Duration::from_secs(4));
+
+    shell.update(Msg::BannerHover(true), &mut UpdateCx::detached(BANNER));
+    assert_eq!(shell.notifications.banner.unwrap().deadline, None);
+    assert_eq!(shell.next_deadline(), Some(shell.next_minute));
+    shell.update(Msg::BannerHover(false), &mut UpdateCx::detached(BANNER));
+    let deadline = shell.notifications.banner.unwrap().deadline.unwrap();
+
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(deadline, &mut cx);
+    // Motion is off here, so the lift is instant.
+    assert_eq!(cx.closed(), [BANNER]);
+    assert!(shell.notifications.banner.is_none());
+    assert_eq!(shell.notifications.list.len(), 1);
+    assert_eq!(shell.unread(), 1);
+}
+
+#[test]
+fn swipes_dismiss_clicks_open_and_do_not_disturb_skips_the_banner() {
+    let mut shell = test_shell("swipe");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(1, "Onyx", "Build finished")], &mut cx);
+    shell.update(
+        Msg::BannerSwipe(0.0, -10.0),
+        &mut UpdateCx::detached(BANNER),
+    );
+    assert!(shell.notifications.banner.is_some());
+    let mut cx = UpdateCx::detached(BANNER);
+    shell.update(Msg::BannerSwipe(0.0, -30.0), &mut cx);
+    assert!(shell.notifications.banner.is_none());
+    assert_eq!(shell.notifications.list.len(), 1);
+
+    // A click opens the app and removes the notification.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(2, "Onyx", "Process exited")], &mut cx);
+    shell.update(Msg::BannerOpen, &mut UpdateCx::detached(BANNER));
+    assert!(shell.notifications.get(2).is_none());
+    assert!(shell.notifications.banner.is_none());
+    assert_eq!(shell.unread(), 1);
+
+    shell.save_quick(|quick| quick.do_not_disturb = true);
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(3, "Onyx", "Quiet")], &mut cx);
+    assert!(shell.notifications.banner.is_none());
+    assert!(cx.opened().is_empty());
+    assert_eq!(shell.unread(), 2);
+}
+
+#[test]
+fn muted_apps_are_dropped_before_the_shell_wakes() {
+    let mut shell = test_shell("muted");
+    let mut config = shell.config.current().clone();
+    config.notifications.set_allowed("crystal.lattice", false);
+    shell.config.save(config).unwrap();
+    shell.apply_notification_filter();
+    assert!(!shell.notification_filter.allows("Lattice"));
+    assert!(!shell.notification_filter.allows("crystal-lattice"));
+    assert!(shell.notification_filter.allows("Onyx"));
+    // Anything already queued is dropped by the shell too.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(1, "Lattice", "Copy complete")], &mut cx);
+    assert!(shell.notifications.list.is_empty());
+    assert!(shell.notifications.banner.is_none());
+}
+
+#[test]
+fn the_banner_shows_its_close_button_on_hover() {
+    let mut shell = test_shell("banner-view");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(1, "Onyx", "Build finished")], &mut cx);
+    let width = notify::BANNER_WIDTH + SHADOW_SIDE as u32 * 2;
+    let Some(mut banner) = surface((width, 140), Tokens::default()) else {
+        return;
+    };
+    banner.render_node(notify::banner_view(&shell));
+    assert_eq!(labels(&banner), ["Onyx", "now", "Build finished", "body"]);
+    let x = SHADOW_SIDE as f32 + 100.0;
+    let y = SHADOW_TOP as f32 + 30.0;
+    assert!(matches!(
+        banner.pointer_move(x, y)[..],
+        [Msg::BannerHover(true)]
+    ));
+    shell.update(Msg::BannerHover(true), &mut UpdateCx::detached(BANNER));
+    banner.render_node(notify::banner_view(&shell));
+    // The ✕ overhangs the card's top-left corner by 6px.
+    let close = (
+        SHADOW_SIDE as f32 - 6.0 + 11.0,
+        SHADOW_TOP as f32 - 6.0 + 11.0,
+    );
+    assert!(matches!(
+        click(&mut banner, close.0, close.1, PointerButton::Left)[..],
+        [Msg::BannerDismiss]
+    ));
+    assert!(matches!(
+        click(&mut banner, x, y, PointerButton::Left)[..],
+        [Msg::BannerOpen]
+    ));
+    assert!(matches!(
+        banner.pointer_leave()[..],
+        [Msg::BannerHover(false)]
+    ));
+}
+
+#[test]
+fn the_centre_groups_stacks_expands_and_clears_the_badge() {
+    let mut shell = test_shell("centre");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events(
+        [
+            show(1, "Onyx", "Build finished"),
+            show(2, "Lattice", "Copy complete"),
+            show(3, "Onyx", "Process exited"),
+            show(4, "Onyx", "Tests passed"),
+        ],
+        &mut cx,
+    );
+    assert_eq!(shell.unread(), 4);
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::ClockButton, &mut cx);
+    assert_eq!(shell.panel(), Some(Panel::Centre));
+    assert_eq!(shell.unread(), 0);
+    assert!(shell.notifications.banner.is_none());
+    assert!(cx.opened().contains(&CENTRE));
+    assert_eq!(shell.notifications.date, "Thursday 19 November");
+    // Relative times are fixed when the centre opens.
+    shell.notifications.list[3].at = shell.notifications.opened_at - Duration::from_secs(300);
+
+    let width = shell.popover_surface_width(Panel::Centre);
+    let Some(mut centre) = surface((width, 700), Tokens::default()) else {
+        return;
+    };
+    centre.render_node(notify::centre_view(&shell));
+    let text = labels(&centre);
+    for expected in [
+        "09:41",
+        "Thursday 19 November",
+        "Do not disturb",
+        "Clear all",
+        "Tests passed",
+        "2 more from Onyx",
+        "Copy complete",
+    ] {
+        assert!(text.iter().any(|label| label == expected), "{expected}");
+    }
+    // Only the stack's top card is drawn in full.
+    assert!(!text.iter().any(|label| label == "Process exited"));
+
+    shell.update(
+        Msg::Expand("crystal.onyx".into()),
+        &mut UpdateCx::detached(CENTRE),
+    );
+    centre.render_node(notify::centre_view(&shell));
+    let text = labels(&centre);
+    for expected in [
+        "Show less",
+        "Clear",
+        "Process exited",
+        "Build finished",
+        "5 min ago",
+    ] {
+        assert!(text.iter().any(|label| label == expected), "{expected}");
+    }
+
+    shell.update(
+        Msg::ClearApp("crystal.onyx".into()),
+        &mut UpdateCx::detached(CENTRE),
+    );
+    assert_eq!(shell.notifications.list.len(), 1);
+    assert!(shell.notifications.expanded.is_empty());
+    shell.update(Msg::ClearAll, &mut UpdateCx::detached(CENTRE));
+    centre.render_node(notify::centre_view(&shell));
+    let text = labels(&centre);
+    assert!(text.iter().any(|label| label == "No notifications"));
+    assert!(!text.iter().any(|label| label == "Clear all"));
+
+    // While the centre is open, new notifications skip the banner and badge.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(9, "Onyx", "Quiet")], &mut cx);
+    assert!(shell.notifications.banner.is_none());
+    assert_eq!(shell.unread(), 0);
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::ClockButton, &mut cx);
+    assert_eq!(shell.panel(), None);
+}
+
+#[test]
+fn clicking_a_collapsed_stack_expands_its_group() {
+    let mut shell = test_shell("stack-click");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([show(1, "Onyx", "One"), show(2, "Onyx", "Two")], &mut cx);
+    shell.update(Msg::ClockButton, &mut UpdateCx::detached(TASKBAR));
+    let width = shell.popover_surface_width(Panel::Centre);
+    let Some(mut centre) = surface((width, 700), Tokens::default()) else {
+        return;
+    };
+    centre.render_node(notify::centre_view(&shell));
+    let mut cards = Vec::new();
+    centre.surface.tree.visit_preorder(|node| {
+        if let crystal_ui::tree::NodeKind::Container(crystal_ui::layout::ContainerKind::Box(
+            props,
+        )) = &node.kind
+            && props.radii.max_radius() == 18.0
+        {
+            cards.push(node.cached_rect);
+        }
+    });
+    let card = cards[0];
+    let (x, y) = (card.x + card.width / 2.0, card.y + card.height / 2.0);
+    assert!(matches!(
+        &click(&mut centre, x, y, PointerButton::Left)[..],
+        [Msg::Expand(app)] if app == "crystal.onyx"
+    ));
+}
+
+#[test]
+fn config_errors_post_one_notification_and_withdraw_it() {
+    let mut shell = test_shell("config-error");
+    shell.config_error = Some("bad".into());
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.sync_config_error(&mut cx);
+    shell.sync_config_error(&mut cx);
+    assert_eq!(shell.notifications.list.len(), 1);
+    assert_eq!(shell.notifications.banner.unwrap().id, notify::CONFIG_ERROR);
+    shell.config_error = None;
+    shell.sync_config_error(&mut cx);
+    assert!(shell.notifications.list.is_empty());
+    assert!(shell.notifications.banner.is_none());
+}
+
+#[test]
+fn relative_times_and_app_names_resolve() {
+    assert_eq!(notify::ago(Duration::from_secs(59)), "now");
+    assert_eq!(notify::ago(Duration::from_secs(300)), "5 min ago");
+    assert_eq!(notify::ago(Duration::from_secs(7300)), "2 h ago");
+    let shell = test_shell("resolve");
+    assert_eq!(
+        notify::resolve_app(&shell.apps, "crystal-refract"),
+        ("crystal.refract".into(), "Refract".into())
+    );
+    assert_eq!(
+        notify::resolve_app(&shell.apps, "Firefox"),
+        ("firefox".into(), "Firefox".into())
+    );
+    assert_eq!(
+        notify::resolve_app(&shell.apps, " "),
+        ("system".into(), "Crystal".into())
+    );
 }

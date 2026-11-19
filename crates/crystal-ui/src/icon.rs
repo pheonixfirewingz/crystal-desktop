@@ -133,6 +133,15 @@ pub fn app_glyph(app_id: &str) -> (IconName, crate::theme::ColorToken) {
         (IconName::Gear, ColorToken::Text2)
     } else if id.contains("beryl") || id.contains("notes") {
         (IconName::PenToSquare, ColorToken::IconData(0xf0a01c))
+    } else if id == "system" || id == "crystal" {
+        (IconName::Bell, ColorToken::Accent)
+    } else if id == "power" || id == "battery" {
+        (
+            IconName::BatteryThreeQuarters,
+            ColorToken::IconData(0x22a85a),
+        )
+    } else if id == "network" {
+        (IconName::Wifi, ColorToken::IconData(0x2f8ae6))
     } else {
         (IconName::WindowRestore, ColorToken::Text2)
     }

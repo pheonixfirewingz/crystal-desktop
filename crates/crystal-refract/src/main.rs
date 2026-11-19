@@ -78,10 +78,33 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     .parse()?;
                 changed = true;
             }
+            "--banner-seconds" => {
+                let seconds: u8 = args
+                    .next()
+                    .ok_or("--banner-seconds requires 3, 5, or 8")?
+                    .parse()?;
+                if !crystal_config::BANNER_SECONDS.contains(&seconds) {
+                    return Err("--banner-seconds requires 3, 5, or 8".into());
+                }
+                config.notifications.banner_seconds = seconds;
+                changed = true;
+            }
+            "--notifications" => {
+                let app = args
+                    .next()
+                    .ok_or("--notifications requires an app and on or off")?;
+                let allowed = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err("--notifications requires an app and on or off".into()),
+                };
+                config.notifications.set_allowed(&app, allowed);
+                changed = true;
+            }
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100]"
+                    "crystal-refract [--show] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
                 );
                 return Ok(());
             }

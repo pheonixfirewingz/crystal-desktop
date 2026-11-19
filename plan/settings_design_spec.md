@@ -104,7 +104,8 @@ and where it matters, how the setting saves energy.
   time** (3, 5, or 8 seconds).
 - **Per app:** one row per app with its glyph and an Allow switch.
   Footnote: notifications from apps that are off are dropped without
-  waking the shell.
+  waking the shell. The banner time is `banner_seconds` and the apps that
+  are off are `muted_apps` in `config.json`.
 - **Grouping** (by app), **History** (50 newest), **Test notification**.
 
 ### Sound

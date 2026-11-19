@@ -878,6 +878,11 @@ impl InnerServer {
     pub fn take_window_menu_request(&self) -> Option<(u64, u32, i32, i32)> {
         self.input.lock().unwrap().window_menu_requests.pop_front()
     }
+    /// Whether the notification centre is open (the desktop draws its
+    /// scrim).
+    pub fn scrim(&self) -> bool {
+        self.input.lock().unwrap().active_panel == Some(protocol::PANEL_NOTIFICATION_CENTRE)
+    }
     pub fn shell_ready(&self) -> bool {
         self.input.lock().unwrap().shell_ready
     }

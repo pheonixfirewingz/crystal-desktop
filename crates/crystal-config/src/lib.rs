@@ -66,6 +66,54 @@ pub struct Config {
     pub keyboard_layout: String,
     /// Quick-control state shared by the shell's Quick Settings and Refract.
     pub quick: QuickSettings,
+    /// Refract › Notifications: banner time and per-app Allow switches.
+    pub notifications: NotificationSettings,
+}
+
+/// Banner times Refract offers, in seconds.
+pub const BANNER_SECONDS: [u8; 3] = [3, 5, 8];
+/// Most apps `muted_apps` may name.
+pub const MAX_MUTED_APPS: usize = 256;
+
+/// Notification preferences the shell reads and Refract writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationSettings {
+    /// How long a banner stays: 3, 5, or 8 seconds.
+    pub banner_seconds: u8,
+    /// Apps whose Allow switch is off (app ids or `app_name`s, compared
+    /// case-insensitively). Their notifications are dropped.
+    pub muted_apps: Vec<String>,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            banner_seconds: 5,
+            muted_apps: Vec::new(),
+        }
+    }
+}
+
+impl NotificationSettings {
+    pub fn banner_time(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.banner_seconds))
+    }
+
+    /// Turns `app`'s Allow switch on or off.
+    pub fn set_allowed(&mut self, app: &str, allowed: bool) {
+        self.muted_apps
+            .retain(|muted| !muted.eq_ignore_ascii_case(app));
+        if !allowed && self.muted_apps.len() < MAX_MUTED_APPS {
+            self.muted_apps.push(app.to_owned());
+        }
+    }
+
+    pub fn allowed(&self, app: &str) -> bool {
+        !self
+            .muted_apps
+            .iter()
+            .any(|muted| muted.eq_ignore_ascii_case(app))
+    }
 }
 
 /// State behind the Quick Settings tiles and sliders. The shell and Refract
@@ -108,6 +156,7 @@ impl Default for Config {
             animations: true,
             keyboard_layout: "gb".into(),
             quick: QuickSettings::default(),
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -179,6 +228,7 @@ impl Config {
             return Err(ConfigError::Invalid("keyboard_layout must be us or gb"));
         }
         let quick = parse_quick(object)?;
+        let notifications = parse_notifications(object)?;
         Ok(Self {
             schema_version,
             accent,
@@ -187,6 +237,7 @@ impl Config {
             animations,
             keyboard_layout,
             quick,
+            notifications,
         })
     }
 
@@ -204,6 +255,8 @@ impl Config {
             "power_saver": self.quick.power_saver,
             "volume": self.quick.volume,
             "brightness": self.quick.brightness,
+            "banner_seconds": self.notifications.banner_seconds,
+            "muted_apps": self.notifications.muted_apps,
         });
         let mut bytes = serde_json::to_vec_pretty(&value)?;
         bytes.push(b'\n');
@@ -245,6 +298,43 @@ fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings,
         power_saver: flag("power_saver", defaults.power_saver)?,
         volume: percent("volume", defaults.volume, 0)?,
         brightness: percent("brightness", defaults.brightness, MIN_BRIGHTNESS)?,
+    })
+}
+
+fn parse_notifications(
+    object: &serde_json::Map<String, Value>,
+) -> Result<NotificationSettings, ConfigError> {
+    let defaults = NotificationSettings::default();
+    let banner_seconds = match object.get("banner_seconds") {
+        None => defaults.banner_seconds,
+        Some(value) => value
+            .as_u64()
+            .and_then(|seconds| u8::try_from(seconds).ok())
+            .filter(|seconds| BANNER_SECONDS.contains(seconds))
+            .ok_or(ConfigError::Invalid("banner_seconds must be 3, 5, or 8"))?,
+    };
+    let muted_apps = match object.get("muted_apps") {
+        None => defaults.muted_apps,
+        Some(Value::Array(apps)) if apps.len() <= MAX_MUTED_APPS => apps
+            .iter()
+            .map(|app| {
+                app.as_str()
+                    .filter(|app| !app.is_empty() && app.len() <= 128)
+                    .map(str::to_owned)
+                    .ok_or(ConfigError::Invalid(
+                        "muted_apps must hold app names of 1–128 bytes",
+                    ))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err(ConfigError::Invalid(
+                "muted_apps must be a list of at most 256 app names",
+            ));
+        }
+    };
+    Ok(NotificationSettings {
+        banner_seconds,
+        muted_apps,
     })
 }
 
@@ -595,6 +685,30 @@ mod tests {
         assert!(Config::parse(br#"{"schema_version":1,"brightness":2}"#).is_err());
         assert!(Config::parse(br#"{"schema_version":1,"volume":101}"#).is_err());
         assert!(Config::parse(br#"{"schema_version":1,"wifi":"on"}"#).is_err());
+    }
+
+    #[test]
+    fn notification_settings_round_trip_and_validate() {
+        let mut config = Config::default();
+        assert_eq!(config.notifications.banner_seconds, 5);
+        config.notifications.banner_seconds = 8;
+        config.notifications.set_allowed("crystal.onyx", false);
+        config.notifications.set_allowed("Crystal.Onyx", false);
+        assert_eq!(config.notifications.muted_apps, ["Crystal.Onyx"]);
+        assert!(!config.notifications.allowed("crystal.onyx"));
+        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(parsed.notifications, config.notifications);
+        config.notifications.set_allowed("crystal.onyx", true);
+        assert!(config.notifications.muted_apps.is_empty());
+        assert_eq!(
+            Config::parse(br#"{"schema_version":1}"#)
+                .unwrap()
+                .notifications,
+            NotificationSettings::default()
+        );
+        assert!(Config::parse(br#"{"schema_version":1,"banner_seconds":4}"#).is_err());
+        assert!(Config::parse(br#"{"schema_version":1,"muted_apps":"onyx"}"#).is_err());
+        assert!(Config::parse(br#"{"schema_version":1,"muted_apps":[""]}"#).is_err());
     }
 
     #[test]

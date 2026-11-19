@@ -209,6 +209,8 @@ pub struct Tokens {
     pub text_2: u32,
     pub text_3: u32,
     pub halo: u32,
+    /// The light dimming behind the notification centre.
+    pub scrim: u32,
     pub accent: u32,
     pub on_accent: u32,
     pub close_hover: u32,
@@ -411,6 +413,7 @@ impl Tokens {
             text_2,
             text_3,
             halo,
+            scrim: rgba_f([0, 0, 0], 0.18),
             accent,
             on_accent,
             close_hover: 0xffc4_2b1c,
@@ -470,6 +473,7 @@ impl Tokens {
             && self.text_2 == other.text_2
             && self.text_3 == other.text_3
             && self.halo == other.halo
+            && self.scrim == other.scrim
             && self.accent == other.accent
             && self.on_accent == other.on_accent
             && self.close_hover == other.close_hover

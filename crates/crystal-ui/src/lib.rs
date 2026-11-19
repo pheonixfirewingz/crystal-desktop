@@ -220,6 +220,33 @@ impl UpdateCx {
         self.surface
     }
 
+    /// An action queue outside a run loop, for driving an [`App`] in tests.
+    pub fn detached(surface: SurfaceId) -> Self {
+        Self::new(surface)
+    }
+
+    /// Surfaces the queued actions open (tests).
+    pub fn opened(&self) -> Vec<SurfaceId> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                SurfaceAction::Open(id, _) | SurfaceAction::OpenBuffer(id, _) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Surfaces the queued actions close (tests).
+    pub fn closed(&self) -> Vec<SurfaceId> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                SurfaceAction::Close(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn open_surface(&mut self, id: SurfaceId, spec: SurfaceSpec) {
         self.actions.push(SurfaceAction::Open(id, spec));
     }
@@ -670,6 +697,10 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
             .pointer_button(&mut self.surface.tree, button, pressed, self.now)
     }
 
+    pub fn pointer_leave(&mut self) -> Vec<Msg> {
+        self.surface.input.pointer_leave(&mut self.surface.tree)
+    }
+
     pub fn scroll(&mut self, axis: Axis, delta: f32) -> bool {
         self.surface.input.pointer_axis(
             &mut self.surface.tree,
@@ -924,9 +955,18 @@ pub fn run_with_options<A: App>(
                     );
                 }
                 RuntimeEvent::PointerLeave { surface } => {
-                    if let Some(st) = surfaces.get_mut(&surface) {
-                        st.input.pointer_leave(&mut st.tree);
-                    }
+                    let msgs = match surfaces.get_mut(&surface) {
+                        Some(st) => st.input.pointer_leave(&mut st.tree),
+                        None => Vec::new(),
+                    };
+                    dispatch_messages(
+                        &mut app,
+                        surface,
+                        msgs,
+                        &mut surfaces,
+                        &mut pending_actions,
+                        &mut running,
+                    );
                 }
                 RuntimeEvent::PointerMotion { surface, x, y } => {
                     let msgs = if let Some(st) = surfaces.get_mut(&surface) {

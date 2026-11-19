@@ -16,6 +16,10 @@ pub const LONG_PRESS_DURATION: Duration = Duration::from_millis(480);
 /// Maximum pointer travel in logical pixels before a pending long-press cancels.
 pub const LONG_PRESS_SLOP_PX: f32 = 8.0;
 
+/// Primary-press travel in logical pixels past which a node with a swipe
+/// handler reports a swipe instead of a click.
+pub const SWIPE_SLOP_PX: f32 = 4.0;
+
 /// Maximum interval between two primary clicks to increment click count.
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(400);
 
@@ -214,6 +218,8 @@ pub struct InputState {
     last_click: Option<ClickRecord>,
     modifiers: Modifiers,
     dragging: Option<WidgetId>,
+    /// The innermost node with a hover handler under the pointer.
+    hover_region: Option<WidgetId>,
 }
 
 impl InputState {
@@ -310,6 +316,11 @@ impl InputState {
                     tree.set_hovered(new, true);
                 }
             }
+            // A rebuilt view keeps keyed regions; one that vanished left
+            // with its node, so nothing is sent for it.
+            self.hover_region = tree.hover_region(hit);
+        } else {
+            self.hover_region = None;
         }
         if let Some(focused) = self.focused {
             tree.set_focus_state(focused, true, self.focus_visible);
@@ -323,11 +334,35 @@ impl InputState {
         self.pointer_motion(tree, pos)
     }
 
-    pub fn pointer_leave<Msg>(&mut self, tree: &mut Tree<Msg>) {
+    /// The pointer left the surface; returns the hover region's leave
+    /// message, if any.
+    pub fn pointer_leave<Msg: Clone>(&mut self, tree: &mut Tree<Msg>) -> Vec<Msg> {
         self.pointer = None;
         if let Some(old) = self.hovered.take() {
             tree.set_hovered(old, false);
         }
+        self.set_hover_region(tree, None)
+    }
+
+    /// Moves the hover region, returning the old region's leave and the new
+    /// one's enter messages.
+    fn set_hover_region<Msg: Clone>(
+        &mut self,
+        tree: &Tree<Msg>,
+        region: Option<WidgetId>,
+    ) -> Vec<Msg> {
+        if region == self.hover_region {
+            return Vec::new();
+        }
+        let mut messages = Vec::new();
+        if let Some(old) = self.hover_region.take() {
+            messages.extend(tree.hover_msg(old, false));
+        }
+        if let Some(new) = region {
+            messages.extend(tree.hover_msg(new, true));
+        }
+        self.hover_region = region;
+        messages
     }
 
     /// Tracks hover; while a drag is held, returns its messages.
@@ -352,7 +387,8 @@ impl InputState {
                 tree.set_hovered(new, true);
             }
         }
-        Vec::new()
+        let region = tree.hover_region(hit);
+        self.set_hover_region(tree, region)
     }
 
     pub fn pointer_button<Msg: Clone>(
@@ -409,8 +445,16 @@ impl InputState {
         let was_long_pressed = pending_lp.is_some_and(|lp| lp.fired) || self.swallow_next_click;
         self.swallow_next_click = false;
 
-        if let Some((target, press_btn, _)) = self.pressed.take() {
+        if let Some((target, press_btn, origin)) = self.pressed.take() {
             tree.set_pressed(target, false);
+            if press_btn == button
+                && button == PointerButton::Left
+                && pos.distance_to(origin) > SWIPE_SLOP_PX
+                && let Some(swipe) = tree.swipe_handler(target)
+            {
+                messages.push(swipe(pos.x - origin.x, pos.y - origin.y));
+                return messages;
+            }
             if press_btn == button
                 && matches!(button, PointerButton::Right | PointerButton::Middle)
                 && tree.hit_test(pos) == Some(target)
@@ -630,6 +674,96 @@ mod tests {
             &Theme::default(),
         );
         tree
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum CardMsg {
+        Open,
+        Close,
+        Enter,
+        Leave,
+        Swipe(f32, f32),
+    }
+
+    /// A 200×80 card at (0, 0) with a 20×20 close button in its corner,
+    /// inside a 300×200 surface.
+    fn card_tree() -> Tree<CardMsg> {
+        use crate::layout::{PanelBox, Stack};
+        let mut tree = Tree::new();
+        let close = Node::panel_box(PanelBox::new(Node::column(Column::new(Vec::new()))))
+            .width_px(20.0)
+            .height_px(20.0)
+            .on_click(CardMsg::Close)
+            .key("close");
+        let card = Node::stack(Stack::new(vec![close]))
+            .width_px(200.0)
+            .height_px(80.0)
+            .on_click(CardMsg::Open)
+            .on_hover(CardMsg::Enter, CardMsg::Leave)
+            .on_swipe(CardMsg::Swipe)
+            .key("card");
+        tree.reconcile(Node::column(Column::new(vec![card])));
+        let font = crystal_renderer::SoftwareFont::from_bytes(minimal_ttf()).unwrap();
+        crate::layout::layout_tree(
+            &mut tree,
+            Size::new(300.0, 200.0),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            &TextEngine::from_font(font),
+            &Theme::default(),
+        );
+        tree
+    }
+
+    #[test]
+    fn hover_regions_include_descendants_and_end_on_leave() {
+        let mut tree = card_tree();
+        let mut input = InputState::new();
+        assert_eq!(
+            input.pointer_motion(&mut tree, Point::new(100.0, 40.0)),
+            vec![CardMsg::Enter]
+        );
+        // Onto the close button: still inside the card.
+        assert!(
+            input
+                .pointer_motion(&mut tree, Point::new(10.0, 10.0))
+                .is_empty()
+        );
+        assert_eq!(
+            input.pointer_motion(&mut tree, Point::new(250.0, 150.0)),
+            vec![CardMsg::Leave]
+        );
+        input.pointer_motion(&mut tree, Point::new(100.0, 40.0));
+        assert_eq!(input.pointer_leave(&mut tree), vec![CardMsg::Leave]);
+        assert!(input.pointer_leave(&mut tree).is_empty());
+    }
+
+    #[test]
+    fn a_press_that_travels_swipes_instead_of_clicking() {
+        let mut tree = card_tree();
+        let mut input = InputState::new();
+        let t0 = Instant::now();
+        input.pointer_motion(&mut tree, Point::new(100.0, 60.0));
+        input.pointer_button(&mut tree, PointerButton::Left, true, t0);
+        input.pointer_motion(&mut tree, Point::new(102.0, 30.0));
+        assert_eq!(
+            input.pointer_button(&mut tree, PointerButton::Left, false, t0),
+            vec![CardMsg::Swipe(2.0, -30.0)]
+        );
+        // Within the slop it is a click.
+        input.pointer_button(&mut tree, PointerButton::Left, true, t0);
+        input.pointer_motion(&mut tree, Point::new(103.0, 28.0));
+        assert_eq!(
+            input.pointer_button(&mut tree, PointerButton::Left, false, t0),
+            vec![CardMsg::Open]
+        );
+        // The close button has no swipe handler of its own.
+        input.pointer_motion(&mut tree, Point::new(10.0, 10.0));
+        input.pointer_button(&mut tree, PointerButton::Left, true, t0);
+        assert_eq!(
+            input.pointer_button(&mut tree, PointerButton::Left, false, t0),
+            vec![CardMsg::Close]
+        );
     }
 
     #[test]

@@ -164,7 +164,7 @@ fn clock_button(shell: &Shell) -> Node<Msg> {
     taskbar_button(
         Node::row(Row::new(children).with_gap(8.0).with_align(Align::Center)),
         10.0,
-        false,
+        shell.panel() == Some(Panel::Centre),
     )
     .on_click(Msg::ClockButton)
 }

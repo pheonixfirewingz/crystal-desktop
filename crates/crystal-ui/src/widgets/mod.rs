@@ -12,6 +12,7 @@ pub mod divider;
 pub mod icon;
 pub mod icon_button;
 pub mod label;
+pub mod notification;
 
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
@@ -27,6 +28,10 @@ pub use divider::Divider;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
 pub use label::Label;
+pub use notification::{
+    CardStyle, NotificationContent, empty_state, notification_card, notification_stack,
+    pill_button, text_button,
+};
 
 use crate::event::Breakpoint;
 use crate::geom::{Constraints, Rect, Scale, Size};
@@ -65,6 +70,13 @@ pub struct Interaction<Msg> {
     pub drag: Option<fn(f32) -> Msg>,
     /// Sent when a drag ends.
     pub drag_end: Option<Msg>,
+    /// Sent when the pointer enters (first) and leaves (second) this node,
+    /// counting its descendants as inside it.
+    pub hover: Option<(Msg, Msg)>,
+    /// A primary press released more than [`crate::event::SWIPE_SLOP_PX`]
+    /// from where it started: called with the travel `(dx, dy)` in logical
+    /// pixels, and sent instead of the click.
+    pub swipe: Option<fn(f32, f32) -> Msg>,
 }
 
 impl<Msg> Default for Interaction<Msg> {
@@ -79,6 +91,8 @@ impl<Msg> Default for Interaction<Msg> {
             scroll_down: None,
             drag: None,
             drag_end: None,
+            hover: None,
+            swipe: None,
         }
     }
 }
@@ -96,6 +110,8 @@ impl<Msg: Clone> Interaction<Msg> {
             scroll_down: self.scroll_down.clone().or(base.scroll_down),
             drag: self.drag.or(base.drag),
             drag_end: self.drag_end.clone().or(base.drag_end),
+            hover: self.hover.clone().or(base.hover),
+            swipe: self.swipe.or(base.swipe),
         }
     }
 }

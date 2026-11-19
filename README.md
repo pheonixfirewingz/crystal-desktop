@@ -101,7 +101,7 @@ Useful switches:
 --no-blur
 --no-animations
 --capture FILE.ppm --exit-after-capture
---open start|quick-settings        (open a shell panel at startup)
+--open start|quick-settings|centre (open a shell panel at startup)
 --open-desktop-menu
 ```
 
@@ -296,7 +296,7 @@ retained widget tree per surface. Its surfaces:
 While a panel is open the compositor sends pointer input only to shell
 popovers and closes the panel on any other click (`set_active_panel`).
 Popovers fade and rise over 160ms; `animations`, `--no-animations`, and Power
-saver make that instant. `--open start|quick-settings` and
+saver make that instant. `--open start|quick-settings|centre` and
 `--open-desktop-menu` open a panel at startup for goldens.
 
 Status values come from events: battery and backlight from kernel uevents
@@ -309,34 +309,52 @@ Wi-Fi and Bluetooth tiles record the user's choice; Crystal has no radio
 control API yet. Sleep, Restart, and Shut down act on the machine only in a
 DRM session; nested and headless sessions end the Crystal session instead.
 
-Notifications use a dedicated bounded ARGB shell role placed at the top-right,
-so they receive pointer input only inside their visible geometry. Up to four
-cards stack with transparent spacing, progress accents, and per-card click
-dismissal; removing the last card genuinely unmaps the surface. Repeat
-`--notification SUMMARY` to inject deterministic notification stacks while
-debugging or capturing golden frames.
+Notifications follow `plan/ui_design_spec.md`. One banner, 380px at the top
+centre, shows the newest notification on the shell's notification role; a new
+one replaces it on the same surface, so a burst costs one surface and one
+rebuild. The banner's only timer is its deadline (`banner_seconds`: 3, 5, or
+8; default 5). Hovering clears the deadline, leaving restarts it, and while it
+waits nothing redraws. When it expires, or on ✕ or an upward swipe, the banner
+lifts away (220ms; it drops in over 280ms) and unmaps; a click opens the app
+and removes the notification. Do not disturb skips the banner and only counts
+the notification on the clock's badge.
+
+The notification centre opens from the clock button or Super+N: 420px glass
+at the top centre over a light scrim the compositor draws, so no full-screen
+buffer exists. It shows a 52px clock and the date, a Do not disturb pill,
+Clear all, and the list grouped by app: larger groups collapse into a stack
+("N more from App") that expands with Show less and Clear. Opening it clears
+the badge; relative times are fixed when it opens. History is 50 text-only
+notifications. Repeat `--notification SUMMARY` to inject deterministic
+notifications while debugging or capturing golden frames; with
+`--open centre` they appear in the centre.
 
 The shell includes an in-tree D-Bus client/server wire implementation with
 EXTERNAL authentication, bounded little-endian framing, `Hello`, and
 `RequestName`. When the standard name is free it serves
 `org.freedesktop.Notifications` methods for `Notify`, `CloseNotification`,
 `GetCapabilities`, and `GetServerInformation`, emits `NotificationClosed`, and
-feeds live calls into the rendered stack. In a nested host session it never
+feeds live calls to the shell. Its thread drops notifications from apps in
+`muted_apps` (Refract's per-app Allow switches) without waking the shell, and
+it wakes the shell once per burst: only when no further message already waits
+on the bus. In a nested host session it never
 replaces an existing notification daemon; ownership conflicts are reported as
 an explicit unavailable state. `--wait-for-notification` delays frame capture
-until a live notification has mapped.
+until the banner has mapped.
 
 ## Configuration
 
 Shared schema-version-1 configuration lives at
 `$XDG_CONFIG_HOME/crystal/config.json`. It covers theme, accent, wallpaper,
-blur, animations, and `us`/`gb` keyboard layout. Writes use a same-directory
+blur, animations, `us`/`gb` keyboard layout, the Quick Settings state, the
+banner time (`banner_seconds`), and muted apps (`muted_apps`). Writes use a same-directory
 temporary file, fsync, atomic rename, and parent-directory fsync. The shell
 watches atomic replacements through inotify, applies theme changes live, keeps
 the last valid configuration after malformed edits, and displays a visible
 configuration-error notification. `crystal-refract` currently provides the
 command-line configuration editor, for example
-`crystal-refract --theme light --accent '#00d4ff' --blur 12 --wallpaper ~/Pictures/desktop.png`.
+`crystal-refract --accent '#00d4ff' --blur 12 --wallpaper ~/Pictures/desktop.png`
+or `crystal-refract --banner-seconds 8 --notifications crystal.onyx off`.
 The Refract GUI implements Display, Network, Personalization, Privacy, and
 About. It edits every supported schema-v1 setting, refreshes read-only
 wpa_supplicant/link state without storing credentials, states the enforced

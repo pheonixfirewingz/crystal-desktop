@@ -1,11 +1,13 @@
 //! Trusted Crystal desktop shell (`plan/ui_design_spec.md`): wallpaper,
-//! taskbar, Start, Quick Settings, menus, and notification cards.
+//! taskbar, Start, Quick Settings, menus, the notification banner, and the
+//! notification centre.
 //!
 //! The shell is one `crystal_ui::App` on the crystal-ui run loop: one poll
 //! set (compositor socket, config inotify, kernel uevents, PulseAudio
 //! subscription, the D-Bus notification waker, child exit notifiers) and
-//! one retained widget tree per surface. The only timer is the clock's
-//! minute boundary, plus a 160ms popover fade while one runs.
+//! one retained widget tree per surface. The timers are the clock's minute
+//! boundary and the banner's deadline, plus animation frames while a
+//! popover or the banner moves.
 
 mod apps;
 mod menu;
@@ -22,14 +24,14 @@ use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
 use crystal_renderer::Theme;
 use crystal_sys::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use crystal_sys::net::UnixStream;
-use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION};
+use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
 use crystal_ui::tree::Node;
 use crystal_ui::{
     App, Fit, Redraw, RunOptions, Source, SourceSet, SurfaceId, SurfaceRoleSpec, SurfaceSpec,
     UpdateCx, ViewCx, WireArg,
 };
-use notify::Notification;
+use notify::{Banner, Notification, Notifications};
 use status::Status;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -90,6 +92,7 @@ pub mod protocol {
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
     pub const PANEL_QUICK_SETTINGS: u32 = 2;
+    pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
     pub const PANEL_CLOSE: u32 = 5;
     pub const PANEL_MENU: u32 = 6;
 
@@ -120,7 +123,8 @@ pub const WALLPAPER: SurfaceId = SurfaceId(1);
 pub const START: SurfaceId = SurfaceId(2);
 pub const QUICK: SurfaceId = SurfaceId(3);
 pub const MENU: SurfaceId = SurfaceId(4);
-pub const NOTIFY: SurfaceId = SurfaceId(5);
+pub const BANNER: SurfaceId = SurfaceId(5);
+pub const CENTRE: SurfaceId = SurfaceId(6);
 
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
@@ -202,14 +206,32 @@ pub enum Msg {
     OpenSettings,
     QuickPower,
     Menu(menu::Action),
-    Dismiss(u32),
+    /// Banner: click, ✕, swipe `(dx, dy)`, pointer over (`true`) or off.
+    BannerOpen,
+    BannerDismiss,
+    BannerSwipe(f32, f32),
+    BannerHover(bool),
+    /// Centre cards by notification id.
+    CardOpen(u32),
+    CardDismiss(u32),
+    CardHover(u32),
+    CardUnhover(u32),
+    /// Centre groups by app.
+    Expand(String),
+    Collapse(String),
+    ClearApp(String),
+    ClearAll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Start,
     Quick,
+    /// The notification centre.
+    Centre,
 }
+
+const PANELS: [Panel; 3] = [Panel::Start, Panel::Quick, Panel::Centre];
 
 /// A popover surface's fade (opacity 0–1) and the 8px rise that goes with it.
 #[derive(Clone, Copy, Debug)]
@@ -298,12 +320,16 @@ pub struct Shell {
     pub dragging_volume: Option<u8>,
     start_popover: Popover,
     quick_popover: Popover,
+    centre_popover: Popover,
     pub start: start::StartState,
     pub menu: Option<menu::Menu>,
-    pub notifications: Vec<Notification>,
-    notify_mapped: bool,
+    pub notifications: Notifications,
+    /// The banner surface and its enter/exit motion (opacity 0–1).
+    banner_mapped: bool,
+    banner_fade: Fade,
     notification_rx: Option<Receiver<crystal_ui::dbus::NotificationEvent>>,
     notification_waker: Arc<crystal_sys::poll::Waker>,
+    notification_filter: Arc<crystal_ui::dbus::NotificationFilter>,
     notification_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     children: Vec<(std::process::Child, Option<OwnedFd>)>,
     next_minute: Instant,
@@ -356,18 +382,12 @@ impl Shell {
     }
 
     pub fn panel(&self) -> Option<Panel> {
-        if self.start_popover.open {
-            Some(Panel::Start)
-        } else if self.quick_popover.open {
-            Some(Panel::Quick)
-        } else {
-            None
-        }
+        PANELS.into_iter().find(|&panel| self.popover(panel).open)
     }
 
     /// Unread count for the clock button's badge.
     pub fn unread(&self) -> u32 {
-        self.notifications.len() as u32
+        self.notifications.unread
     }
 
     /// Shown brightness: the dragged value, the backlight, or the config.
@@ -458,7 +478,11 @@ impl Shell {
             }
         }
         cx.set_motion_policy(self.motion_policy());
-        self.sync_notifications(cx);
+        self.apply_notification_filter();
+        self.sync_config_error(cx);
+        if self.panel() == Some(Panel::Centre) {
+            cx.invalidate_surface(CENTRE, Redraw::View);
+        }
         self.sync_wallpaper(cx);
     }
 
@@ -496,28 +520,41 @@ impl Shell {
         self.wallpaper_applied = Some(wanted);
     }
 
-    /// Where a popover's surface goes: its bottom 8px above the taskbar.
-    fn popover_fit(&self, panel: Panel, rise: f32) -> Fit {
+    /// Where a popover's surface goes, `away` (0–1) of the way through its
+    /// opening motion from the end: Start and Quick Settings sit 8px above
+    /// the taskbar and rise into place; the centre sits at the top centre
+    /// and drops into place.
+    fn popover_fit(&self, panel: Panel, away: f32) -> Fit {
         let (width, height) = (self.output.0 as i32, self.output.1 as i32);
-        let panel_width = match panel {
-            Panel::Start if self.compact() => width - 16,
-            Panel::Start => Theme::START_WIDTH as i32,
-            Panel::Quick if self.compact() => width - 16,
-            Panel::Quick => Theme::QUICK_SETTINGS_WIDTH as i32,
-        };
+        let panel_width = self.popover_surface_width(panel) as i32 - SHADOW_SIDE * 2;
         let x = match panel {
-            Panel::Start => (width - panel_width) / 2,
+            Panel::Start | Panel::Centre => (width - panel_width) / 2,
             Panel::Quick => width - Theme::TASKBAR_MARGIN as i32 - panel_width,
         };
+        if panel == Panel::Centre {
+            let top = if self.compact() {
+                notify::COMPACT_CENTRE_TOP
+            } else {
+                notify::TOP
+            };
+            return Fit {
+                x: x - SHADOW_SIDE,
+                y: top - SHADOW_TOP - (away * notify::CENTRE_DROP).round() as i32,
+                from_bottom: false,
+            };
+        }
         Fit {
             x: x - SHADOW_SIDE,
-            y: height - Theme::TASKBAR_RESERVE as i32 + SHADOW_BOTTOM + rise.round() as i32,
+            y: height - Theme::TASKBAR_RESERVE as i32
+                + SHADOW_BOTTOM
+                + (away * POPOVER_RISE).round() as i32,
             from_bottom: true,
         }
     }
 
     pub fn popover_surface_width(&self, panel: Panel) -> u32 {
         let width = match panel {
+            Panel::Centre => notify::widths(self.output.0, self.compact()).1,
             _ if self.compact() => self.output.0.saturating_sub(16),
             Panel::Start => Theme::START_WIDTH,
             Panel::Quick => Theme::QUICK_SETTINGS_WIDTH,
@@ -525,10 +562,19 @@ impl Shell {
         width + SHADOW_SIDE as u32 * 2
     }
 
+    fn popover(&self, panel: Panel) -> &Popover {
+        match panel {
+            Panel::Start => &self.start_popover,
+            Panel::Quick => &self.quick_popover,
+            Panel::Centre => &self.centre_popover,
+        }
+    }
+
     fn popover_mut(&mut self, panel: Panel) -> &mut Popover {
         match panel {
             Panel::Start => &mut self.start_popover,
             Panel::Quick => &mut self.quick_popover,
+            Panel::Centre => &mut self.centre_popover,
         }
     }
 
@@ -539,13 +585,15 @@ impl Shell {
         } else {
             Duration::ZERO
         };
-        for which in [Panel::Start, Panel::Quick] {
+        let mut changed = false;
+        for which in PANELS {
             let open = panel == Some(which);
             let width = self.popover_surface_width(which);
             let popover = self.popover_mut(which);
             if popover.open == open {
                 continue;
             }
+            changed = true;
             popover.open = open;
             popover
                 .fade
@@ -561,22 +609,55 @@ impl Shell {
             if open && which == Panel::Start {
                 self.start.open(self.compact());
             }
+            if which == Panel::Centre {
+                if open {
+                    self.open_centre(now, cx);
+                } else {
+                    self.notifications.hovered = None;
+                }
+            }
         }
-        if panel.is_some() {
-            self.menu = None;
+        if panel.is_some() && self.menu.take().is_some() {
+            cx.close_surface(MENU);
         }
-        self.animate_popovers(now, cx);
+        if changed {
+            // The Start and clock buttons show their panel's state.
+            cx.invalidate_surface(TASKBAR, Redraw::View);
+        }
+        self.animate(now, cx);
         self.sync_panel(cx, false);
     }
 
+    /// Opening the centre clears the badge, fixes its relative times, and
+    /// sends the banner into it at once.
+    fn open_centre(&mut self, now: Instant, cx: &mut UpdateCx) {
+        let notifications = &mut self.notifications;
+        notifications.unread = 0;
+        notifications.opened_at = now;
+        notifications.hovered = None;
+        notifications.date = status::long_date();
+        if notifications.banner.is_some() {
+            notifications.banner = None;
+            self.banner_fade = Fade::settled(0.0);
+        }
+        cx.invalidate_surface(CENTRE, Redraw::View);
+        cx.invalidate_surface(TASKBAR, Redraw::View);
+    }
+
+    /// Applies every running motion and schedules the next frame while any
+    /// runs.
+    fn animate(&mut self, now: Instant, cx: &mut UpdateCx) {
+        let popovers = self.animate_popovers(now, cx);
+        let banner = self.animate_banner(now, cx);
+        self.next_frame = (popovers || banner).then(|| now + self.motion_policy().frame_interval());
+    }
+
     /// Applies the popovers' current fade and rise; unmaps finished ones.
-    fn animate_popovers(&mut self, now: Instant, cx: &mut UpdateCx) {
+    /// Returns whether one still moves.
+    fn animate_popovers(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
         let mut running_any = false;
-        for which in [Panel::Start, Panel::Quick] {
-            let popover = match which {
-                Panel::Start => &self.start_popover,
-                Panel::Quick => &self.quick_popover,
-            };
+        for which in PANELS {
+            let popover = self.popover(which);
             if !popover.mapped {
                 continue;
             }
@@ -589,9 +670,273 @@ impl Shell {
                 continue;
             }
             cx.set_surface_opacity(id, value);
-            cx.fit_surface(id, self.popover_fit(which, (1.0 - value) * POPOVER_RISE));
+            cx.fit_surface(id, self.popover_fit(which, 1.0 - value));
         }
-        self.next_frame = running_any.then(|| now + self.motion_policy().frame_interval());
+        running_any
+    }
+
+    // ── Banner ──────────────────────────────────────────────────────────
+
+    fn banner_time(&self) -> Duration {
+        self.config.current().notifications.banner_time()
+    }
+
+    fn motion_duration(&self, duration: Duration) -> Duration {
+        if self.animations() {
+            duration
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Shows notification `id` in the banner, replacing whatever it showed
+    /// (that one is already in the centre's list).
+    fn show_banner(&mut self, id: u32, cx: &mut UpdateCx) {
+        let now = Instant::now();
+        let hovered = self
+            .notifications
+            .banner
+            .is_some_and(|banner| banner.hovered && !banner.leaving);
+        self.notifications.banner = Some(Banner {
+            id,
+            deadline: (!hovered).then(|| now + self.banner_time()),
+            hovered,
+            leaving: false,
+        });
+        self.banner_fade = Fade::settled(0.0);
+        self.banner_fade
+            .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
+        cx.invalidate_surface(BANNER, Redraw::View);
+        self.animate(now, cx);
+    }
+
+    /// Sends the banner to the centre: it lifts away (220ms) and unmaps.
+    fn retire_banner(&mut self, cx: &mut UpdateCx) {
+        let now = Instant::now();
+        let duration = self.motion_duration(BANNER_OUT_DURATION);
+        let Some(banner) = self.notifications.banner.as_mut() else {
+            return;
+        };
+        if banner.leaving {
+            return;
+        }
+        banner.leaving = true;
+        banner.deadline = None;
+        self.banner_fade.retarget(0.0, now, duration);
+        self.animate(now, cx);
+    }
+
+    fn banner_fit(&self, value: f32, leaving: bool) -> Fit {
+        let compact = self.compact();
+        let width = notify::widths(self.output.0, compact).0 as i32;
+        let top = if compact {
+            notify::COMPACT_SIDE
+        } else {
+            notify::TOP
+        };
+        let travel = if leaving {
+            notify::BANNER_LIFT
+        } else {
+            notify::BANNER_DROP
+        };
+        Fit {
+            x: (self.output.0 as i32 - width) / 2 - SHADOW_SIDE,
+            y: top - SHADOW_TOP - ((1.0 - value) * travel).round() as i32,
+            from_bottom: false,
+        }
+    }
+
+    /// Maps, moves, fades, and unmaps the banner surface. Returns whether it
+    /// still moves. Nothing happens until the output size is known.
+    fn animate_banner(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
+        let Some(banner) = self.notifications.banner else {
+            if self.banner_mapped {
+                self.banner_mapped = false;
+                cx.close_surface(BANNER);
+            }
+            return false;
+        };
+        if self.output.0 == 0 {
+            return false;
+        }
+        let running = self.banner_fade.running(now);
+        if banner.leaving && !running {
+            self.notifications.banner = None;
+            self.banner_mapped = false;
+            cx.close_surface(BANNER);
+            return false;
+        }
+        if !self.banner_mapped {
+            self.banner_mapped = true;
+            let width = notify::widths(self.output.0, self.compact()).0;
+            cx.open_surface(
+                BANNER,
+                Self::shell_spec(
+                    protocol::ROLE_NOTIFICATION,
+                    (width + SHADOW_SIDE as u32 * 2, 1),
+                    (0, 0),
+                ),
+            );
+        }
+        let value = self.banner_fade.value(now);
+        cx.set_surface_opacity(BANNER, value);
+        cx.fit_surface(BANNER, self.banner_fit(value, banner.leaving));
+        running
+    }
+
+    // ── Notification events ─────────────────────────────────────────────
+
+    /// Applies a batch of D-Bus events: every new notification joins the
+    /// list, and only the newest becomes the banner.
+    fn apply_notification_events(
+        &mut self,
+        events: impl IntoIterator<Item = crystal_ui::dbus::NotificationEvent>,
+        cx: &mut UpdateCx,
+    ) {
+        let now = Instant::now();
+        let mut newest = None;
+        let mut changed = false;
+        for event in events {
+            match event {
+                crystal_ui::dbus::NotificationEvent::Show {
+                    id,
+                    app,
+                    summary,
+                    body,
+                    ..
+                } => {
+                    let (app, app_name) = notify::resolve_app(&self.apps, &app);
+                    if !self.config.current().notifications.allowed(&app) {
+                        continue;
+                    }
+                    let notification = Notification {
+                        id,
+                        app,
+                        app_name,
+                        summary,
+                        body,
+                        at: now,
+                    };
+                    let unread = self.panel() != Some(Panel::Centre);
+                    if self.notifications.push(notification, unread) {
+                        newest = Some(id);
+                    }
+                    changed = true;
+                }
+                crystal_ui::dbus::NotificationEvent::Close { id } => {
+                    changed |= self.notifications.remove(id).is_some();
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.after_list_change(cx);
+        if let Some(id) = newest
+            && self.panel() != Some(Panel::Centre)
+            && !self.quick().do_not_disturb
+        {
+            self.show_banner(id, cx);
+        }
+    }
+
+    /// Posts one notification from the shell itself.
+    fn post(&mut self, notification: Notification, cx: &mut UpdateCx) {
+        let id = notification.id;
+        let centre = self.panel() == Some(Panel::Centre);
+        self.notifications.push(notification, !centre);
+        self.after_list_change(cx);
+        if !centre && !self.quick().do_not_disturb {
+            self.show_banner(id, cx);
+        }
+    }
+
+    /// Redraws what shows the list: the badge, the centre while open, and
+    /// the banner (which leaves when its notification is gone).
+    fn after_list_change(&mut self, cx: &mut UpdateCx) {
+        cx.invalidate_surface(TASKBAR, Redraw::View);
+        if self.panel() == Some(Panel::Centre) {
+            cx.invalidate_surface(CENTRE, Redraw::View);
+        }
+        if let Some(banner) = self.notifications.banner {
+            if self.notifications.get(banner.id).is_none() {
+                self.retire_banner(cx);
+            } else {
+                cx.invalidate_surface(BANNER, Redraw::View);
+            }
+        }
+    }
+
+    /// The invalid-configuration notification follows the config error.
+    fn sync_config_error(&mut self, cx: &mut UpdateCx) {
+        let current = self
+            .notifications
+            .get(notify::CONFIG_ERROR)
+            .map(|notification| notification.body.clone());
+        match self.config_error.clone() {
+            Some(error) if current.as_deref() != Some(error.as_str()) => {
+                self.notifications.remove(notify::CONFIG_ERROR);
+                self.post(
+                    Notification {
+                        id: notify::CONFIG_ERROR,
+                        app: "system".into(),
+                        app_name: "Crystal".into(),
+                        summary: "Invalid Crystal configuration".into(),
+                        body: error,
+                        at: Instant::now(),
+                    },
+                    cx,
+                );
+            }
+            None if current.is_some() => {
+                self.notifications.remove(notify::CONFIG_ERROR);
+                self.after_list_change(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Hands the muted apps to the D-Bus thread, which drops their
+    /// notifications without waking the shell.
+    fn apply_notification_filter(&self) {
+        let muted = &self.config.current().notifications.muted_apps;
+        self.notification_filter
+            .set_blocked(notify::muted_names(&self.apps, muted));
+    }
+
+    /// Opens the app a notification came from: its newest window, or a new
+    /// one. Notifications from no known app open Refract.
+    fn open_notification(&mut self, id: u32, cx: &mut UpdateCx) {
+        let Some(notification) = self.notifications.remove(id) else {
+            return;
+        };
+        self.after_list_change(cx);
+        self.close_all(cx);
+        let key = notification.app;
+        let windows: Vec<Window> = self.taskbar_windows(&key).into_iter().cloned().collect();
+        let target = windows
+            .iter()
+            .rev()
+            .find(|window| window.workspace == self.workspace)
+            .or(windows.last());
+        match target {
+            Some(window) => {
+                if window.workspace != self.workspace {
+                    self.request(
+                        cx,
+                        protocol::SHELL_REQ_SET_WORKSPACE,
+                        vec![WireArg::Uint(window.workspace)],
+                    );
+                }
+                self.request(
+                    cx,
+                    protocol::SHELL_REQ_ACTIVATE,
+                    window_args(window.client, window.surface),
+                );
+            }
+            None if self.apps.iter().any(|app| app.id == key) => self.launch_id(&key, &[]),
+            None => self.launch_id("crystal.refract", &[]),
+        }
     }
 
     /// Tells the compositor which panel is open and whether it takes the
@@ -601,6 +946,7 @@ impl Shell {
             (true, _) => (protocol::PANEL_MENU, false),
             (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
             (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
+            (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
             (false, None) => (protocol::PANEL_CLOSE, false),
         };
         if !force && self.sent_panel == Some((panel, keyboard)) {
@@ -647,37 +993,6 @@ impl Shell {
         self.set_panel(None, cx);
     }
 
-    fn sync_notifications(&mut self, cx: &mut UpdateCx) {
-        let visible = !self.quick().do_not_disturb
-            && (!self.notifications.is_empty() || self.config_error.is_some());
-        let mapped = self.notify_mapped;
-        if visible && !mapped {
-            self.notify_mapped = true;
-            cx.open_surface(
-                NOTIFY,
-                Self::shell_spec(
-                    protocol::ROLE_NOTIFICATION,
-                    (notify::WIDTH as u32 + SHADOW_SIDE as u32 * 2, 1),
-                    (0, 0),
-                ),
-            );
-        } else if !visible && mapped {
-            self.notify_mapped = false;
-            cx.close_surface(NOTIFY);
-        }
-        if visible {
-            cx.fit_surface(
-                NOTIFY,
-                Fit {
-                    x: self.output.0 as i32 - 12 - notify::WIDTH as i32 - SHADOW_SIDE,
-                    y: 12 - SHADOW_TOP,
-                    from_bottom: false,
-                },
-            );
-            cx.invalidate_surface(NOTIFY, Redraw::View);
-        }
-    }
-
     // ── Compositor events ───────────────────────────────────────────────
 
     fn on_state(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
@@ -699,12 +1014,12 @@ impl Shell {
             self.output = output;
             self.place_taskbar(cx);
             self.sync_wallpaper(cx);
-            self.sync_notifications(cx);
             let now = Instant::now();
-            self.animate_popovers(now, cx);
+            self.animate(now, cx);
             if let Some(panel) = self.pending_open.take() {
                 let panel = match panel.as_str() {
                     "quick-settings" => Panel::Quick,
+                    "centre" => Panel::Centre,
                     _ => Panel::Start,
                 };
                 self.set_panel(Some(panel), cx);
@@ -756,8 +1071,14 @@ impl Shell {
                     self.set_panel(Some(Panel::Quick), cx);
                 }
             }
-            // The notification centre (step 6) and the phone switcher
-            // (step 7) are not built yet; closing keeps input un-modal.
+            protocol::PANEL_NOTIFICATION_CENTRE => {
+                self.close_menu(cx);
+                if self.panel() != Some(Panel::Centre) {
+                    self.set_panel(Some(Panel::Centre), cx);
+                }
+            }
+            // The phone switcher (step 7) is not built yet; closing keeps
+            // input un-modal.
             _ => self.close_all(cx),
         }
         self.sync_panel(cx, true);
@@ -901,7 +1222,6 @@ impl Shell {
                 start::Action::ChangeWallpaper => self.launch_id("crystal.refract", &[]),
                 start::Action::DoNotDisturb => {
                     self.save_quick(|quick| quick.do_not_disturb = !quick.do_not_disturb);
-                    self.sync_notifications(cx);
                 }
                 start::Action::PowerSaver => {
                     self.save_quick(|quick| quick.power_saver = !quick.power_saver);
@@ -1021,7 +1341,8 @@ impl App for Shell {
             START => start::view(self),
             QUICK => quick::view(self),
             MENU => menu::view(self),
-            NOTIFY => notify::view(self),
+            BANNER => notify::banner_view(self),
+            CENTRE => notify::centre_view(self),
             _ => taskbar::view(self),
         }
     }
@@ -1048,12 +1369,24 @@ impl App for Shell {
         );
         self.request(cx, protocol::SHELL_REQ_READY, Vec::new());
         cx.set_motion_policy(self.motion_policy());
-        self.sync_notifications(cx);
+        self.apply_notification_filter();
+        // Notifications passed by `crystal-comp --notification` (goldens).
+        let startup = notify::startup_notifications();
+        if self.pending_open.as_deref() == Some("centre") {
+            for notification in startup {
+                self.notifications.push(notification, false);
+            }
+        } else {
+            for notification in startup {
+                self.post(notification, cx);
+            }
+        }
+        self.sync_config_error(cx);
         Redraw::None
     }
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
-        let from_panel_surface = matches!(cx.surface(), START | QUICK);
+        let from_panel_surface = matches!(cx.surface(), START | QUICK | CENTRE);
         if from_panel_surface && self.menu.is_some() && !matches!(msg, Msg::Menu(_)) {
             self.close_menu(cx);
         }
@@ -1106,7 +1439,8 @@ impl App for Shell {
                 self.set_panel((!open).then_some(Panel::Quick), cx);
             }
             Msg::ClockButton => {
-                // The notification centre arrives in step 6.
+                let open = self.panel() == Some(Panel::Centre);
+                self.set_panel((!open).then_some(Panel::Centre), cx);
             }
             Msg::Run(item) => self.run_item(item, cx),
             Msg::StartPower => self.power_menu(Panel::Start, cx),
@@ -1119,7 +1453,9 @@ impl App for Shell {
                     Toggle::PowerSaver => quick.power_saver = !quick.power_saver,
                 });
                 cx.set_motion_policy(self.motion_policy());
-                self.sync_notifications(cx);
+                if self.panel() == Some(Panel::Centre) {
+                    cx.invalidate_surface(CENTRE, Redraw::View);
+                }
             }
             Msg::Brightness(fraction) => {
                 let min = f32::from(crystal_config::MIN_BRIGHTNESS);
@@ -1174,14 +1510,61 @@ impl App for Shell {
                     menu::Action::Layout(mode) => self.set_layout(mode, cx),
                 }
             }
-            Msg::Dismiss(id) => {
-                if id == notify::CONFIG_ERROR {
-                    self.config_error = None;
-                } else {
-                    self.notifications
-                        .retain(|notification| notification.id != id);
+            Msg::BannerOpen => {
+                if let Some(banner) = self.notifications.banner {
+                    self.open_notification(banner.id, cx);
                 }
-                self.sync_notifications(cx);
+                return Redraw::None;
+            }
+            Msg::BannerDismiss => {
+                self.retire_banner(cx);
+                return Redraw::None;
+            }
+            Msg::BannerSwipe(_, dy) => {
+                if dy < -notify::SWIPE_DISMISS {
+                    self.retire_banner(cx);
+                }
+                return Redraw::None;
+            }
+            Msg::BannerHover(hovered) => {
+                let time = self.banner_time();
+                let Some(banner) = self.notifications.banner.as_mut() else {
+                    return Redraw::None;
+                };
+                if banner.hovered == hovered {
+                    return Redraw::None;
+                }
+                banner.hovered = hovered;
+                if !banner.leaving {
+                    // Hover pauses the deadline; leaving restarts it.
+                    banner.deadline = (!hovered).then(|| Instant::now() + time);
+                }
+                cx.invalidate_surface(BANNER, Redraw::View);
+                return Redraw::None;
+            }
+            Msg::CardOpen(id) => {
+                self.open_notification(id, cx);
+                return Redraw::None;
+            }
+            Msg::CardDismiss(id) => {
+                self.notifications.remove(id);
+                self.after_list_change(cx);
+            }
+            Msg::CardHover(id) => self.notifications.hovered = Some(id),
+            Msg::CardUnhover(id) => {
+                if self.notifications.hovered == Some(id) {
+                    self.notifications.hovered = None;
+                }
+            }
+            Msg::Expand(app) => self.notifications.toggle_expanded(&app, true),
+            Msg::Collapse(app) => self.notifications.toggle_expanded(&app, false),
+            Msg::ClearApp(app) => {
+                self.notifications.clear_app(&app);
+                self.after_list_change(cx);
+            }
+            Msg::ClearAll => {
+                self.notifications.clear();
+                self.after_list_change(cx);
             }
         }
         Redraw::View
@@ -1303,12 +1686,15 @@ impl App for Shell {
             }
             SOURCE_NOTIFY => {
                 self.notification_waker.drain();
-                let mut changed = false;
-                if let Some(receiver) = &self.notification_rx {
-                    while let Ok(event) = receiver.try_recv() {
-                        notify::apply(&mut self.notifications, event);
-                        changed = true;
-                    }
+                // A burst drains in one go; the history holds at most 50,
+                // so older events in a longer burst only cycle through it.
+                let events: Vec<_> = self
+                    .notification_rx
+                    .as_ref()
+                    .map(|receiver| receiver.try_iter().collect())
+                    .unwrap_or_default();
+                if !events.is_empty() {
+                    self.apply_notification_events(events, cx);
                 }
                 if self
                     .notification_thread
@@ -1318,9 +1704,6 @@ impl App for Shell {
                     && let Ok(Err(error)) = thread.join()
                 {
                     eprintln!("crystal-shell: notification service unavailable: {error}");
-                }
-                if changed {
-                    self.sync_notifications(cx);
                 }
                 Redraw::None
             }
@@ -1333,15 +1716,21 @@ impl App for Shell {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
+        let banner = self.notifications.banner.and_then(|banner| banner.deadline);
         Some(
-            self.next_frame
-                .map_or(self.next_minute, |frame| frame.min(self.next_minute)),
+            [self.next_frame, banner]
+                .into_iter()
+                .flatten()
+                .fold(self.next_minute, Instant::min),
         )
     }
 
     fn on_deadline(&mut self, now: Instant, cx: &mut UpdateCx) -> Redraw {
+        if self.notifications.banner_due(now) {
+            self.retire_banner(cx);
+        }
         if self.next_frame.is_some_and(|frame| now >= frame) {
-            self.animate_popovers(now, cx);
+            self.animate(now, cx);
         }
         if now < self.next_minute {
             return Redraw::None;
@@ -1370,6 +1759,11 @@ impl App for Shell {
             cx.invalidate_surface(TASKBAR, Redraw::View);
             cx.invalidate_surface(QUICK, Redraw::View);
         }
+        if self.panel() == Some(Panel::Centre) {
+            // The clock and date tick; relative times do not.
+            self.notifications.date = status::long_date();
+            cx.invalidate_surface(CENTRE, Redraw::View);
+        }
         Redraw::None
     }
 }
@@ -1384,11 +1778,13 @@ fn main() -> Result<()> {
     let (config, config_error) = ConfigStore::open_resilient(crystal_config::config_path()?)?;
     let config_watcher = ConfigWatcher::new(config.path())?;
     let notification_waker = Arc::new(crystal_sys::poll::Waker::new()?);
+    let notification_filter = Arc::new(crystal_ui::dbus::NotificationFilter::default());
     let (notification_tx, notification_rx) = std::sync::mpsc::channel();
     let notification_thread = (!deterministic).then(|| {
         crystal_ui::dbus::spawn_notification_service(
             notification_tx,
             Arc::clone(&notification_waker),
+            Arc::clone(&notification_filter),
         )
     });
     let applied_quick = config.current().quick;
@@ -1419,12 +1815,15 @@ fn main() -> Result<()> {
         dragging_volume: None,
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
+        centre_popover: Popover::new(CENTRE),
         start: start::StartState::default(),
         menu: None,
-        notifications: notify::startup_notifications(),
-        notify_mapped: false,
+        notifications: Notifications::default(),
+        banner_mapped: false,
+        banner_fade: Fade::settled(0.0),
         notification_rx: Some(notification_rx),
         notification_waker,
+        notification_filter,
         notification_thread,
         children: Vec::new(),
         next_minute: next_minute_boundary(),

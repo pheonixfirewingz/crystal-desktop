@@ -770,7 +770,7 @@ function openPanel(name) {
   S.open = name;
   if (name === 'start') renderStart();
   if (name === 'qs') renderQS();
-  if (name === 'nc') { renderNC(); S.unread = 0; updateBadge(); $('#nc-scrim').classList.add('open'); }
+  if (name === 'nc') { retireBanner(true); renderNC(); S.unread = 0; updateBadge(); $('#nc-scrim').classList.add('open'); }
   const el = $('#' + name);
   el.classList.add('open');
   $(PANEL_BTN[name]).classList.add('on');
@@ -936,13 +936,13 @@ function showBanner(n) {
   $('.n-x', el).addEventListener('click', ev => { ev.stopPropagation(); retireBanner(); });
   el.addEventListener('pointerdown', ev => {
     if (ev.target.closest('.n-x')) return;
+    // The banner does not follow the pointer; the lift plays on release.
     const y0 = ev.clientY; let dy = 0;
-    const mv = e2 => { dy = Math.min(0, (e2.clientY - y0) / fit); el.style.transform = `translateY(${dy}px)`; };
+    const mv = e2 => { dy = Math.min(0, (e2.clientY - y0) / fit); };
     const up = () => {
       removeEventListener('pointermove', mv); removeEventListener('pointerup', up);
       if (dy < -24) retireBanner();
-      else if (dy > -4) { el.style.transform = ''; openFromNotif(n); }
-      else el.style.transform = '';
+      else if (dy > -4) openFromNotif(n);
     };
     addEventListener('pointermove', mv); addEventListener('pointerup', up);
   });

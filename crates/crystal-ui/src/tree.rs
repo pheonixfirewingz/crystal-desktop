@@ -278,6 +278,20 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// `enter` when the pointer moves onto this node (or a descendant),
+    /// `leave` when it moves off.
+    pub fn on_hover(mut self, enter: Msg, leave: Msg) -> Self {
+        self.interaction_mut().hover = Some((enter, leave));
+        self
+    }
+
+    /// A primary press that travels past [`crate::event::SWIPE_SLOP_PX`]
+    /// before release sends `swipe(dx, dy)` instead of the click.
+    pub fn on_swipe(mut self, swipe: fn(f32, f32) -> Msg) -> Self {
+        self.interaction_mut().swipe = Some(swipe);
+        self
+    }
+
     pub fn key(mut self, id: impl Into<WidgetId>) -> Self {
         self.id = Some(id.into());
         self
@@ -1172,6 +1186,41 @@ impl<Msg> Tree<Msg> {
             0.0
         };
         Some(drag(fraction))
+    }
+
+    /// The swipe handler of `id`, if it has one.
+    pub fn swipe_handler(&self, id: WidgetId) -> Option<fn(f32, f32) -> Msg>
+    where
+        Msg: Clone,
+    {
+        self.interaction_of(id)?.swipe
+    }
+
+    /// The innermost node with a hover handler that contains the widget
+    /// `hit` (itself or an ancestor).
+    pub fn hover_region(&self, hit: Option<WidgetId>) -> Option<WidgetId> {
+        let mut cursor = self.index_of(hit?);
+        while let Some(idx) = cursor {
+            let node = self.node(idx)?;
+            if node
+                .interaction
+                .as_ref()
+                .is_some_and(|interaction| interaction.hover.is_some())
+            {
+                return Some(node.id);
+            }
+            cursor = node.parent;
+        }
+        None
+    }
+
+    /// The enter (`true`) or leave message of the hover region `id`.
+    pub fn hover_msg(&self, id: WidgetId, enter: bool) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let (on_enter, on_leave) = self.interaction_of(id)?.hover?;
+        Some(if enter { on_enter } else { on_leave })
     }
 
     pub fn drag_end_msg(&self, id: WidgetId) -> Option<Msg>

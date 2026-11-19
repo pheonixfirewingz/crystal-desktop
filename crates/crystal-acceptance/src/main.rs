@@ -57,6 +57,21 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        name: "centre",
+        arguments: &[
+            "--open",
+            "centre",
+            "--notification",
+            "Crystal update complete",
+            "--notification",
+            "Network connected",
+        ],
+    },
+    Case {
+        name: "empty-centre",
+        arguments: &["--open", "centre"],
+    },
+    Case {
         name: "debug-overlay",
         arguments: &["--debug-overlay"],
     },

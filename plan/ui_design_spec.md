@@ -293,6 +293,9 @@ and no gloss.
 | Desktop & Windows | `table-columns` | `text` |
 | Wallpaper | `image` | `#17a2e6` |
 | Notifications | `bell` | `#e5483e` |
+| Crystal (system notifications) | `bell` | `accent` |
+| Power (notifications) | `battery-three-quarters` | `#22a85a` |
+| Network (notifications) | `wifi` | `#2f8ae6` |
 | Displays | `display` | `#2f7cf0` |
 | Battery | `battery-three-quarters` | `#22a85a` |
 | About | `circle-info` | `text 2` |
@@ -542,23 +545,30 @@ wait.
   lifts away and moves into the notification centre. **One deadline timer**
   drives this. There is no countdown bar or other progress animation,
   because each would cost a redraw per frame.
-- Hovering pauses the timer. Swiping it up, or clicking its ✕, dismisses
-  it to the centre now. Clicking the banner opens the app and removes the
-  notification.
+- Hovering pauses the timer, and leaving restarts it. Hovering also shows
+  the ✕ over the banner's top-left corner. Swiping it up (more than 24px),
+  or clicking its ✕, dismisses it to the centre now. The banner does not
+  follow the pointer during the swipe; the lift plays on release, because
+  moving the surface under its own pointer events would jitter. Clicking
+  the banner opens the app and removes the notification.
 - Only one banner shows at a time. A new banner replaces the current one,
   and the replaced banner goes straight to the centre. A burst of
   notifications therefore costs one surface, not a stack.
 - With Do not disturb on, no banner appears. The notification goes to the
   centre and the unread badge counts it.
-- Enter: 280ms drop with fade and slight scale. Exit: 220ms lift. With
-  motion off, both are instant.
+- Enter: 280ms drop (24px) with fade. Exit: 220ms lift (30px) with fade.
+  With motion off, both are instant. There is no scale: a fade and a move
+  change only the surface's opacity and position and redraw nothing, while
+  a scale would repaint the banner every frame.
+- Opening the centre sends a showing banner into it at once.
 
 ### Notification centre
 
 - Opens from the clock button, Super+N, or (on phones) the left side of
   the status strip. It slides down from the top center: 420px wide, a 26px
-  radius, glass, and a light scrim behind it. Opening it clears the unread
-  badge.
+  radius, glass, and a light scrim behind it (the compositor's `scrim`
+  token, 18% black, so no full-screen buffer exists). Opening it clears the
+  unread badge.
 - **Header:** a large clock (52px, light weight) over the full date.
 - **Bar:** a "Do not disturb" pill toggle and "Clear all".
 - **List:** notifications grouped by app, newest first.
@@ -574,6 +584,8 @@ wait.
 
 - The centre is drawn only while it is open. When closed, a notification
   is just text in a list: app id, title, body, and timestamp.
+- Apps turned off in Refract (`muted_apps`) are dropped on the D-Bus
+  thread, so they never wake the shell.
 - History is bounded at 50 notifications. The oldest are dropped. No
   images are kept, and the app glyphs come from the shared icon cache.
 - Relative times ("5 min ago") are computed when the centre opens. They do

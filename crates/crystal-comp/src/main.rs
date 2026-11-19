@@ -21,7 +21,7 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless] [--size W
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
 [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--debug-overlay] \
-[--open start|quick-settings] [--open-desktop-menu] \
+[--open start|quick-settings|centre] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic]";
 
 #[derive(Default)]
@@ -40,7 +40,8 @@ struct Options {
     no_animations: bool,
     deterministic: bool,
     open_desktop_menu: bool,
-    /// Shell panel opened at startup for goldens (`start`, `quick-settings`).
+    /// Shell panel opened at startup for goldens (`start`, `quick-settings`,
+    /// `centre`).
     open_panel: Option<String>,
     startup_notifications: Vec<String>,
     wait_for_notification: bool,
@@ -95,8 +96,8 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             "--deterministic" => options.deterministic = true,
             "--open" => {
                 let panel = value("--open")?;
-                if !matches!(panel.as_str(), "start" | "quick-settings") {
-                    return Err("--open takes start or quick-settings".into());
+                if !matches!(panel.as_str(), "start" | "quick-settings" | "centre") {
+                    return Err("--open takes start, quick-settings, or centre".into());
                 }
                 options.open_panel = Some(panel);
             }
@@ -409,6 +410,8 @@ impl Scenario<'_> {
                 && (self.options.open_panel.is_none() || has(SurfaceKind::TrayPopup))
                 && ((!self.options.wait_for_notification
                     && self.options.startup_notifications.is_empty())
+                    // The open centre lists notifications instead of a banner.
+                    || self.options.open_panel.as_deref() == Some("centre")
                     || has(SurfaceKind::Notification)));
         // `apply` runs first and marks the app as drawn at its configured size.
         let app_ready = self.options.debug_app.is_none() || self.applied;
@@ -601,6 +604,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_layers(surfaces.into_iter().map(layer).collect());
             desktop.set_snap_preview(inner.snap_preview());
             desktop.set_osd_pill(inner.osd_pill());
+            desktop.set_scrim(inner.scrim());
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
             desktop.set_debug_snapshot(DebugSnapshot {
