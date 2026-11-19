@@ -46,7 +46,14 @@ const DATA_DEVICE_MANAGER: u32 = 13;
 const DATA_DEVICE: u32 = 14;
 const CRYSTAL_THEME: u32 = 15;
 const CRYSTAL_GLASS: u32 = 16;
+const CRYSTAL_SHELL: u32 = 17;
 const FIRST_DYNAMIC_ID: u32 = 32;
+
+/// `crystal_shell_v1` (trusted shell only) version and the requests the
+/// runtime issues itself.
+pub const CRYSTAL_SHELL_VERSION: u32 = 1;
+const SHELL_REQ_SET_ROLE: u16 = 6;
+const SHELL_REQ_SET_POSITION: u16 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
@@ -814,9 +821,25 @@ pub enum SurfaceRoleSpec {
         width: u32,
         height: u32,
     },
-    /// Bare `wl_surface` without `xdg_surface` (used for shell panels once
-    /// `crystal_shell_v1` drives them).
+    /// Bare `wl_surface` without `xdg_surface`.
     Raw,
+    /// Trusted-shell surface: a bare `wl_surface` given a `crystal_shell_v1`
+    /// role and an output position.
+    Shell {
+        role: u32,
+        position: (i32, i32),
+    },
+}
+
+/// One argument of a raw protocol request sent with
+/// [`WaylandRuntime::shell_request`]. `Surface` names a runtime surface and
+/// is sent as its `wl_surface` object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireArg {
+    Uint(u32),
+    Int(i32),
+    Surface(SurfaceId),
+    Str(String),
 }
 
 /// Specification used to create a surface in [`WaylandRuntime`].
@@ -841,7 +864,7 @@ impl SurfaceSpec {
 }
 
 /// Events emitted by [`WaylandRuntime::poll_event`], tagged with target [`SurfaceId`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeEvent {
     Configure {
         surface: SurfaceId,
@@ -899,6 +922,11 @@ pub enum RuntimeEvent {
     PopupDone {
         surface: SurfaceId,
     },
+    /// A `crystal_shell_v1` event (trusted shell only), undecoded.
+    Protocol {
+        opcode: u16,
+        body: Vec<u8>,
+    },
 }
 
 /// Readiness outcome returned by [`WaylandRuntime::wait`].
@@ -929,7 +957,8 @@ struct ShmSlot {
 }
 
 impl ShmSlot {
-    fn sync_damage(&mut self, pixels: &[u32]) {
+    fn sync_damage(&mut self, pixels: &[u32], opacity: f32) {
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
         let full = crystal_renderer::Rect {
             x: 0,
             y: 0,
@@ -950,12 +979,23 @@ impl ShmSlot {
                 let dst = &mut bytes[byte_start..byte_start + w * 4];
                 for (target, &pixel) in dst.chunks_exact_mut(4).zip(&pixels[px_start..px_start + w])
                 {
+                    let pixel = if alpha >= 255 {
+                        pixel
+                    } else {
+                        scale_premultiplied(pixel, alpha)
+                    };
                     target.copy_from_slice(&pixel.to_ne_bytes());
                 }
             }
         }
         self.pending_sync.clear();
     }
+}
+
+/// `pixel` (premultiplied ARGB) with every channel scaled by `alpha`/255.
+fn scale_premultiplied(pixel: u32, alpha: u32) -> u32 {
+    let scale = |shift: u32| ((((pixel >> shift) & 255) * alpha + 127) / 255) << shift;
+    scale(24) | scale(16) | scale(8) | scale(0)
 }
 
 struct RuntimeSurface {
@@ -994,6 +1034,7 @@ pub struct WaylandRuntime {
     last_serial: u32,
     crystal_theme: bool,
     crystal_glass: bool,
+    crystal_shell: bool,
     tokens: Tokens,
 }
 
@@ -1004,7 +1045,16 @@ impl WaylandRuntime {
     }
 
     pub fn connect_to_path(path: &Path) -> io::Result<Self> {
-        let mut connection = Connection::connect(path)?;
+        Self::connect_connection(Connection::connect(path)?)
+    }
+
+    /// Connects over an already-open socket (the trusted shell's inherited
+    /// descriptor).
+    pub fn connect_stream(stream: crystal_sys::net::UnixStream) -> io::Result<Self> {
+        Self::connect_connection(Connection::from_stream(stream)?)
+    }
+
+    fn connect_connection(mut connection: Connection) -> io::Result<Self> {
         connection.send(DISPLAY, 1, Arguments::new().new_id(REGISTRY))?;
         connection.send(DISPLAY, 0, Arguments::new().new_id(SYNC))?;
         let mut globals = HashMap::new();
@@ -1024,7 +1074,19 @@ impl WaylandRuntime {
         }
         bind(&mut connection, &globals, "wl_compositor", 4, COMPOSITOR)?;
         bind(&mut connection, &globals, "wl_shm", 1, SHM)?;
-        bind(&mut connection, &globals, "xdg_wm_base", 6, WM_BASE)?;
+        if globals.contains_key("xdg_wm_base") {
+            bind(&mut connection, &globals, "xdg_wm_base", 6, WM_BASE)?;
+        }
+        let crystal_shell = globals.contains_key("crystal_shell_v1");
+        if crystal_shell {
+            bind(
+                &mut connection,
+                &globals,
+                "crystal_shell_v1",
+                CRYSTAL_SHELL_VERSION,
+                CRYSTAL_SHELL,
+            )?;
+        }
         if globals.contains_key("wl_seat") {
             bind(&mut connection, &globals, "wl_seat", 7, SEAT)?;
             connection.send(SEAT, 0, Arguments::new().new_id(POINTER))?;
@@ -1089,8 +1151,111 @@ impl WaylandRuntime {
             last_serial: 0,
             crystal_theme,
             crystal_glass,
+            crystal_shell,
             tokens: Tokens::default(),
         })
+    }
+
+    /// Whether the compositor granted `crystal_shell_v1` (trusted shell).
+    pub fn has_shell(&self) -> bool {
+        self.crystal_shell
+    }
+
+    /// Sends a raw `crystal_shell_v1` request.
+    pub fn shell_request(&mut self, opcode: u16, args: &[WireArg]) -> io::Result<()> {
+        if !self.crystal_shell {
+            return Ok(());
+        }
+        let mut arguments = Arguments::new();
+        for arg in args {
+            arguments = match arg {
+                WireArg::Uint(value) => arguments.uint(*value),
+                WireArg::Int(value) => arguments.int(*value),
+                WireArg::Surface(id) => match self.surfaces.get(id) {
+                    Some(surface) => arguments.object(surface.wl_surface),
+                    None => return Ok(()),
+                },
+                WireArg::Str(value) => arguments.string(value),
+            };
+        }
+        self.connection.send(CRYSTAL_SHELL, opcode, arguments)
+    }
+
+    /// Moves a shell surface to output position `(x, y)`.
+    pub fn set_shell_position(&mut self, id: SurfaceId, x: i32, y: i32) -> io::Result<()> {
+        self.shell_request(
+            SHELL_REQ_SET_POSITION,
+            &[WireArg::Surface(id), WireArg::Int(x), WireArg::Int(y)],
+        )
+    }
+
+    /// Records a new buffer size for a surface the client sizes itself.
+    pub fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {
+        if let Some(surface) = self.surfaces.get_mut(&id) {
+            surface.size = (width, height);
+            surface.pending_size = (width, height);
+        }
+    }
+
+    /// Commits `pixels` to a surface through a one-shot pool that is freed
+    /// as soon as the compositor releases it, so nothing stays resident
+    /// (the wallpaper, drawn once per change).
+    pub fn commit_buffer(
+        &mut self,
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        argb: bool,
+        pixels: &[u32],
+    ) -> io::Result<()> {
+        if width == 0 || height == 0 || pixels.len() != width as usize * height as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid surface buffer dimensions",
+            ));
+        }
+        let Some(wl_surface) = self.surfaces.get(&id).map(|s| s.wl_surface) else {
+            return Ok(());
+        };
+        let pool_id = self.allocate_id();
+        let buffer_id = self.allocate_id();
+        let file = crystal_sys::shm::pixel_memfd("crystal-ui-buffer", pixels)?;
+        self.connection.send_fd(
+            SHM,
+            0,
+            Arguments::new()
+                .new_id(pool_id)
+                .int((pixels.len() * 4) as i32),
+            file.as_fd(),
+        )?;
+        self.connection.send(
+            pool_id,
+            0,
+            Arguments::new()
+                .new_id(buffer_id)
+                .int(0)
+                .int(width as i32)
+                .int(height as i32)
+                .int((width * 4) as i32)
+                .uint(u32::from(!argb)),
+        )?;
+        self.connection.send(pool_id, 1, Arguments::new())?;
+        self.ephemeral_buffers.insert(buffer_id);
+        self.connection.send(
+            wl_surface,
+            1,
+            Arguments::new().object(buffer_id).int(0).int(0),
+        )?;
+        self.connection.send(
+            wl_surface,
+            9,
+            Arguments::new()
+                .int(0)
+                .int(0)
+                .int(width as i32)
+                .int(height as i32),
+        )?;
+        self.connection.send(wl_surface, 6, Arguments::new())
     }
 
     pub fn tokens(&self) -> Tokens {
@@ -1190,6 +1355,24 @@ impl WaylandRuntime {
                 self.connection.send(wl_surface, 6, Arguments::new())?;
                 (None, None, None, true)
             }
+            SurfaceRoleSpec::Shell { role, position } => {
+                if self.crystal_shell {
+                    self.connection.send(
+                        CRYSTAL_SHELL,
+                        SHELL_REQ_SET_ROLE,
+                        Arguments::new().object(wl_surface).uint(*role),
+                    )?;
+                    self.connection.send(
+                        CRYSTAL_SHELL,
+                        SHELL_REQ_SET_POSITION,
+                        Arguments::new()
+                            .object(wl_surface)
+                            .int(position.0)
+                            .int(position.1),
+                    )?;
+                }
+                (None, None, None, true)
+            }
         };
 
         self.wl_surface_to_id.insert(wl_surface, id);
@@ -1285,6 +1468,7 @@ impl WaylandRuntime {
         argb: bool,
         pixels: &[u32],
         damage: &[Rect],
+        opacity: f32,
     ) -> io::Result<()> {
         let expected = width as usize * height as usize;
         if width == 0 || height == 0 || pixels.len() != expected {
@@ -1385,7 +1569,7 @@ impl WaylandRuntime {
 
             let surf = self.surfaces.get_mut(&id).unwrap();
             let slot = surf.slots[slot_idx].as_mut().unwrap();
-            slot.sync_damage(pixels);
+            slot.sync_damage(pixels, opacity);
             slot.busy = true;
             surf.next_slot = 1 - slot_idx;
             slot.buffer_id
@@ -1393,7 +1577,18 @@ impl WaylandRuntime {
             // Rare fallback if compositor holds both buffers simultaneously.
             let pool_id = self.allocate_id();
             let buf_id = self.allocate_id();
-            let file = crystal_sys::shm::pixel_memfd("crystal-ui-ephemeral", pixels)?;
+            let faded;
+            let source = if opacity < 1.0 {
+                let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+                faded = pixels
+                    .iter()
+                    .map(|&pixel| scale_premultiplied(pixel, alpha))
+                    .collect::<Vec<_>>();
+                &faded[..]
+            } else {
+                pixels
+            };
+            let file = crystal_sys::shm::pixel_memfd("crystal-ui-ephemeral", source)?;
             self.connection.send_fd(
                 SHM,
                 0,
@@ -1802,6 +1997,12 @@ impl WaylandRuntime {
                 if let Some(surface) = self.callbacks.remove(&sender) {
                     return Ok(Some(RuntimeEvent::Frame { surface }));
                 }
+            }
+            (CRYSTAL_SHELL, opcode) if self.crystal_shell => {
+                return Ok(Some(RuntimeEvent::Protocol {
+                    opcode,
+                    body: std::mem::take(&mut message.body),
+                }));
             }
             (CRYSTAL_THEME, protocol::THEME_EVT_TOKENS) if self.crystal_theme => {
                 let mut reader = Reader::new(&message.body);

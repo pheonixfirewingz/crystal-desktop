@@ -52,7 +52,18 @@
     <request name="set_workspace">
       <arg name="workspace" type="uint"/>
     </request>
-    <request name="toggle_start"/>
+    <request name="set_active_panel">
+      <description summary="report the open shell panel">
+        The shell owns Start, Quick Settings, and its menus. It reports which
+        panel is open (0 Start, 1 Start with search, 2 Quick Settings,
+        3 notification centre, 4 switcher, 5 none, 6 menu). While a panel is
+        open only shell popovers take pointer input, and a click elsewhere
+        closes it with open_panel(5). A non-null surface takes the keyboard
+        until the panel closes; Super shortcuts stay with the compositor.
+      </description>
+      <arg name="panel" type="uint"/>
+      <arg name="surface" type="object" interface="wl_surface" allow-null="true"/>
+    </request>
     <request name="set_position">
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="x" type="int"/>
@@ -88,15 +99,15 @@
       <arg name="focus_surface" type="uint"/>
       <arg name="output_width" type="uint"/>
       <arg name="output_height" type="uint"/>
-      <arg name="launcher_visible" type="uint"/>
-      <arg name="launcher_query" type="string"/>
-      <arg name="launcher_selection" type="uint"/>
-      <arg name="launcher_activation_lo" type="uint"/>
-      <arg name="launcher_activation_hi" type="uint"/>
       <arg name="layout_mode" type="uint"/>
       <arg name="workspace_occupancy" type="uint"/>
     </event>
     <event name="open_panel">
+      <description summary="open or close a shell panel">
+        Sent for Super tap (0), Super+R (1), Super+A (2), Super+N (3),
+        Super+Tab (4), and to close the open panel (5): Escape, an outside
+        click, or the same shortcut again.
+      </description>
       <arg name="panel" type="uint"/>
     </event>
     <event name="window_menu">

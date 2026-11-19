@@ -1,5 +1,5 @@
 //! Anti-aliased vector shapes from signed distance functions, and the icon
-//! set built on them (status icons, window controls, Start logo, cursor).
+//! set built on them (window controls, layout diagrams, the Crystal logo, cursor).
 //! Icons are drawn at any size, so Crystal ships no icon bitmaps.
 
 use crate::{Canvas, Rect, over, scale_argb};
@@ -150,157 +150,40 @@ pub mod icon {
         move |u, v| (x as f32 + u * s, y as f32 + v * s)
     }
 
-    /// Wi-Fi fan with `bars` of 3 lit; unlit bars use `dim`.
-    pub fn wifi(
-        canvas: &mut Canvas<'_>,
-        x: i32,
-        y: i32,
-        size: u32,
-        bars: u8,
-        color: u32,
-        dim: u32,
-    ) {
-        let p = unit(x, y, size);
-        let s = size as f32 / 16.0;
-        let (cx, cy) = p(8.0, 13.0);
-        canvas.circle(cx, cy, 1.4 * s, if bars > 0 { color } else { dim });
-        for (index, radius) in [4.5f32, 8.0, 11.5].into_iter().enumerate() {
-            let paint = if bars as usize > index { color } else { dim };
-            canvas.arc(cx, cy, radius * s, 1.7 * s, (-PI * 0.75, -PI * 0.25), paint);
-        }
-    }
-
-    /// Speaker with 0–2 sound waves, or a cross when muted.
-    pub fn volume(
-        canvas: &mut Canvas<'_>,
-        x: i32,
-        y: i32,
-        size: u32,
-        level: u8,
-        muted: bool,
-        color: u32,
-    ) {
-        let p = unit(x, y, size);
-        let s = size as f32 / 16.0;
-        canvas.polygon(
-            &[
-                p(2.0, 6.0),
-                p(5.0, 6.0),
-                p(9.0, 2.5),
-                p(9.0, 13.5),
-                p(5.0, 10.0),
-                p(2.0, 10.0),
-            ],
-            color,
-        );
-        let (cx, cy) = p(9.0, 8.0);
-        if muted {
-            canvas.line(p(11.5, 5.5), p(15.0, 10.5), 1.5 * s, color);
-            canvas.line(p(15.0, 5.5), p(11.5, 10.5), 1.5 * s, color);
-            return;
-        }
-        for (index, radius) in [3.0f32, 5.8].into_iter().enumerate() {
-            if level as usize > index {
-                canvas.arc(cx, cy, radius * s, 1.5 * s, (-PI * 0.3, PI * 0.3), color);
-            }
-        }
-    }
-
-    /// Battery outline filled to `percent`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn battery(
-        canvas: &mut Canvas<'_>,
-        x: i32,
-        y: i32,
-        size: u32,
-        percent: u8,
-        charging: bool,
-        color: u32,
-        fill: u32,
-    ) {
-        let s = size as f32 / 16.0;
-        let body = Rect {
-            x: x + (1.0 * s) as i32,
-            y: y + (4.5 * s) as i32,
-            width: (12.5 * s) as u32,
-            height: (7.0 * s) as u32,
+    /// The Crystal logo (`plan/ui_design_spec.md`, "Logo"): a hexagonal
+    /// crystal point in six flat facets, every one derived from `accent`
+    /// (opaque `0xffRRGGBB`), drawn into a `size`×`size` box.
+    pub fn crystal_logo(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, accent: u32) {
+        let s = size as f32 / 24.0;
+        let p = |u: f32, v: f32| (x as f32 + u * s, y as f32 + v * s);
+        let mix = |toward: u32, amount: f32| -> u32 {
+            let channel = |shift: u32| {
+                let a = ((accent >> shift) & 255) as f32;
+                let b = ((toward >> shift) & 255) as f32;
+                ((a * amount + b * (1.0 - amount)).round() as u32) << shift
+            };
+            0xff00_0000 | channel(16) | channel(8) | channel(0)
         };
-        canvas.rounded_border(body, (2.0 * s) as u32, (1.2 * s).max(1.0) as u32, color);
-        let inset = (2.2 * s) as i32;
-        let inner_width = body.width.saturating_sub(inset as u32 * 2);
-        canvas.rounded_fill(
-            Rect {
-                x: body.x + inset,
-                y: body.y + inset,
-                width: (inner_width * u32::from(percent.min(100)) / 100).max(1),
-                height: body.height.saturating_sub(inset as u32 * 2),
-            },
-            (1.0 * s) as u32,
-            fill,
-        );
-        canvas.rounded_fill(
-            Rect {
-                x: body.x + body.width as i32 + (0.6 * s) as i32,
-                y: y + (6.8 * s) as i32,
-                width: (1.4 * s).max(1.0) as u32,
-                height: (2.4 * s) as u32,
-            },
-            1,
-            color,
-        );
-        if charging {
-            let p = unit(x, y, size);
-            canvas.polygon(
-                &[
-                    p(8.4, 3.0),
-                    p(4.8, 8.6),
-                    p(7.4, 8.6),
-                    p(6.4, 13.0),
-                    p(10.0, 7.2),
-                    p(7.4, 7.2),
-                ],
-                color,
-            );
-        }
-    }
-
-    pub fn power(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
-        let p = unit(x, y, size);
-        let s = size as f32 / 16.0;
-        let (cx, cy) = p(8.0, 9.0);
-        canvas.arc(cx, cy, 5.5 * s, 1.6 * s, (-PI * 0.3, PI * 1.3), color);
-        canvas.line(p(8.0, 2.0), p(8.0, 8.0), 1.6 * s, color);
-    }
-
-    pub fn search(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
-        let p = unit(x, y, size);
-        let s = size as f32 / 16.0;
-        let (cx, cy) = p(7.0, 7.0);
-        canvas.arc(cx, cy, 4.5 * s, 1.5 * s, (-PI, PI), color);
-        canvas.line(p(10.5, 10.5), p(14.0, 14.0), 1.7 * s, color);
-    }
-
-    /// Crystal's Start logo: four rounded tiles, the top-right one in
-    /// `accent`.
-    pub fn start(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32, accent: u32) {
-        let tile = size * 7 / 16;
-        let gap = size - tile * 2;
-        let radius = (tile / 4).max(1);
-        for (row, column) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-            canvas.rounded_fill(
-                Rect {
-                    x: x + (column * (tile + gap)) as i32,
-                    y: y + (row * (tile + gap)) as i32,
-                    width: tile,
-                    height: tile,
-                },
-                radius,
-                if (row, column) == (0, 1) {
-                    accent
-                } else {
-                    color
-                },
-            );
+        let (top, bottom) = (p(12.0, 1.5), p(12.0, 22.5));
+        let (shoulder_l, shoulder_r) = (p(4.5, 7.0), p(19.5, 7.0));
+        let (waist_l, waist_r) = (p(4.5, 16.5), p(19.5, 16.5));
+        let (ridge_top, ridge_bottom) = (p(12.0, 9.0), p(12.0, 18.0));
+        let facets: [(&[(f32, f32)], u32); 6] = [
+            (&[top, shoulder_l, ridge_top], mix(0xffff_ffff, 0.28)),
+            (&[top, shoulder_r, ridge_top], mix(0xffff_ffff, 0.50)),
+            (
+                &[shoulder_l, ridge_top, ridge_bottom, waist_l],
+                mix(0xffff_ffff, 0.68),
+            ),
+            (
+                &[shoulder_r, ridge_top, ridge_bottom, waist_r],
+                accent | 0xff00_0000,
+            ),
+            (&[waist_l, ridge_bottom, bottom], mix(0xff00_0000, 0.85)),
+            (&[waist_r, ridge_bottom, bottom], mix(0xff00_0000, 0.70)),
+        ];
+        for (points, color) in facets {
+            canvas.polygon(points, color);
         }
     }
 
@@ -467,13 +350,6 @@ pub mod icon {
         }
     }
 
-    pub fn chevron_right(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
-        let p = unit(x, y, size);
-        let width = 1.5 * size as f32 / 16.0;
-        canvas.line(p(6.0, 3.5), p(10.5, 8.0), width, color);
-        canvas.line(p(10.5, 8.0), p(6.0, 12.5), width, color);
-    }
-
     /// The pointer arrow with its hotspot at `(x, y)`: white fill, dark
     /// outline, and a soft shadow. `scale` 1 is 12×19 px.
     pub fn cursor(canvas: &mut Canvas<'_>, x: i32, y: i32, scale: f32) {
@@ -552,7 +428,7 @@ mod tests {
     fn icons_draw_inside_their_box() {
         let mut pixels = vec![0u32; 40 * 40];
         let mut canvas = Canvas::new(&mut pixels, 40, 40);
-        icon::wifi(&mut canvas, 12, 12, 16, 3, 0xffff_ffff, 0x80ff_ffff);
+        icon::crystal_logo(&mut canvas, 12, 12, 16, 0xff0a_66e8);
         icon::cursor(&mut canvas, 12, 12, 1.0);
         let painted = pixels
             .iter()

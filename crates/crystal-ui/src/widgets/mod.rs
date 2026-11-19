@@ -6,6 +6,8 @@
 
 pub mod button;
 pub mod chip;
+pub mod composite;
+pub mod controls;
 pub mod divider;
 pub mod icon;
 pub mod icon_button;
@@ -13,6 +15,14 @@ pub mod label;
 
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
+pub use composite::{
+    app_tile, file_icon, icon_chip, list_row, menu, menu_item, menu_separator, popover,
+    radio_cards, section_header, slider_row, taskbar_app, taskbar_button, tile_grid, toggle_tile,
+    workspace_pill,
+};
+pub use controls::{
+    Avatar, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo, SearchField, Slider,
+};
 pub use divider::Divider;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
@@ -34,20 +44,58 @@ pub(crate) enum LeafDiff {
     Layout,
 }
 
-/// Interactive metadata for a leaf widget.
+/// Pointer messages a node emits. Leaf widgets supply their own; any node
+/// (including containers such as a pressable [`crate::layout::PanelBox`])
+/// can carry one through [`crate::tree::Node::on_click`] and friends, and the
+/// node's own entries override the leaf's.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct InteractionProps<Msg> {
+pub struct Interaction<Msg> {
     pub click: Option<Msg>,
     pub double_click: Option<Msg>,
     pub long_press: Option<Msg>,
+    /// Right-button click.
+    pub secondary: Option<Msg>,
+    /// Middle-button click.
+    pub middle: Option<Msg>,
+    /// Wheel up (or left) and down (or right) by one notch.
+    pub scroll_up: Option<Msg>,
+    pub scroll_down: Option<Msg>,
+    /// Primary-button drag: called with the horizontal position inside the
+    /// node as a fraction (0–1) on press and on every motion while held.
+    pub drag: Option<fn(f32) -> Msg>,
+    /// Sent when a drag ends.
+    pub drag_end: Option<Msg>,
 }
 
-impl<Msg> Default for InteractionProps<Msg> {
+impl<Msg> Default for Interaction<Msg> {
     fn default() -> Self {
         Self {
             click: None,
             double_click: None,
             long_press: None,
+            secondary: None,
+            middle: None,
+            scroll_up: None,
+            scroll_down: None,
+            drag: None,
+            drag_end: None,
+        }
+    }
+}
+
+impl<Msg: Clone> Interaction<Msg> {
+    /// `self` with every unset entry taken from `base`.
+    pub(crate) fn over(&self, base: Self) -> Self {
+        Self {
+            click: self.click.clone().or(base.click),
+            double_click: self.double_click.clone().or(base.double_click),
+            long_press: self.long_press.clone().or(base.long_press),
+            secondary: self.secondary.clone().or(base.secondary),
+            middle: self.middle.clone().or(base.middle),
+            scroll_up: self.scroll_up.clone().or(base.scroll_up),
+            scroll_down: self.scroll_down.clone().or(base.scroll_down),
+            drag: self.drag.or(base.drag),
+            drag_end: self.drag_end.clone().or(base.drag_end),
         }
     }
 }
@@ -61,6 +109,13 @@ pub enum LeafWidget<Msg> {
     IconButton(IconButton<Msg>),
     Chip(Chip<Msg>),
     Divider(Divider),
+    Slider(Slider<Msg>),
+    Badge(Badge),
+    SearchField(SearchField),
+    Diagram(Diagram),
+    Logo(Logo),
+    Indicator(Indicator),
+    Avatar(Avatar),
 }
 
 impl<Msg> LeafWidget<Msg> {
@@ -72,6 +127,13 @@ impl<Msg> LeafWidget<Msg> {
             Self::IconButton(_) => 104,
             Self::Chip(_) => 105,
             Self::Divider(_) => 106,
+            Self::Slider(_) => 107,
+            Self::Badge(_) => 108,
+            Self::SearchField(_) => 109,
+            Self::Diagram(_) => 110,
+            Self::Logo(_) => 111,
+            Self::Indicator(_) => 112,
+            Self::Avatar(_) => 113,
         }
     }
 
@@ -83,28 +145,45 @@ impl<Msg> LeafWidget<Msg> {
             (Self::IconButton(a), Self::IconButton(b)) => Some(a.diff(b)),
             (Self::Chip(a), Self::Chip(b)) => Some(a.diff(b)),
             (Self::Divider(a), Self::Divider(b)) => Some(a.diff(b)),
+            (Self::Slider(a), Self::Slider(b)) => Some(a.diff(b)),
+            (Self::Badge(a), Self::Badge(b)) => Some(a.diff(b)),
+            (Self::SearchField(a), Self::SearchField(b)) => Some(a.diff(b)),
+            (Self::Diagram(a), Self::Diagram(b)) => Some(a.diff(b)),
+            (Self::Logo(a), Self::Logo(b)) => Some(a.diff(b)),
+            (Self::Indicator(a), Self::Indicator(b)) => Some(a.diff(b)),
+            (Self::Avatar(a), Self::Avatar(b)) => Some(a.diff(b)),
             _ => None,
         }
     }
 
     pub(crate) fn is_interactive(&self) -> bool {
         match self {
-            Self::Label(_) | Self::Icon(_) | Self::Divider(_) => false,
             Self::Button(b) => !b.disabled,
             Self::IconButton(b) => !b.disabled,
             Self::Chip(c) => !c.disabled,
+            Self::Slider(s) => !s.disabled && s.on_change.is_some(),
+            _ => false,
         }
     }
 
-    pub(crate) fn interaction(&self) -> InteractionProps<Msg>
+    pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,
     {
         match self {
-            Self::Label(_) | Self::Icon(_) | Self::Divider(_) => InteractionProps::default(),
             Self::Button(b) => b.interaction(),
             Self::IconButton(b) => b.interaction(),
             Self::Chip(c) => c.interaction(),
+            Self::Slider(s) => s.interaction(),
+            _ => Interaction::default(),
+        }
+    }
+
+    /// Horizontal inset of the drag range inside the widget's rect.
+    pub(crate) fn drag_inset(&self) -> f32 {
+        match self {
+            Self::Slider(_) => controls::SLIDER_THUMB_RADIUS,
+            _ => 0.0,
         }
     }
 
@@ -124,6 +203,13 @@ impl<Msg> LeafWidget<Msg> {
             Self::IconButton(b) => b.measure(constraints, breakpoint),
             Self::Chip(c) => c.measure(constraints, scale, breakpoint, text, theme, cached_text),
             Self::Divider(d) => d.measure(constraints),
+            Self::Slider(s) => s.measure(constraints),
+            Self::Badge(b) => b.measure(constraints, scale, text, cached_text),
+            Self::SearchField(f) => f.measure(constraints),
+            Self::Diagram(d) => d.measure(constraints),
+            Self::Logo(l) => l.measure(constraints),
+            Self::Indicator(i) => i.measure(constraints),
+            Self::Avatar(a) => a.measure(constraints),
         }
     }
 
@@ -167,6 +253,13 @@ impl<Msg> LeafWidget<Msg> {
                 cached_text,
             ),
             Self::Divider(d) => d.paint(canvas, rect, scale, theme),
+            Self::Slider(s) => s.paint(canvas, rect, scale, theme),
+            Self::Badge(b) => b.paint(canvas, rect, scale, theme, text, cached_text),
+            Self::SearchField(f) => f.paint(canvas, rect, scale, theme, text, icons, cached_text),
+            Self::Diagram(d) => d.paint(canvas, rect, scale, theme),
+            Self::Logo(l) => l.paint(canvas, rect, scale, theme),
+            Self::Indicator(i) => i.paint(canvas, rect, scale, theme),
+            Self::Avatar(a) => a.paint(canvas, rect, scale, theme, text, cached_text),
         }
     }
 }

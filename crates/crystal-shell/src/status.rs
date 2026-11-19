@@ -1,15 +1,24 @@
-//! Panel status sources: clock, battery, network, and audio. Each source
-//! degrades to `None` when its service or sysfs path is unavailable.
+//! Status values shown by the taskbar's status button and Quick Settings:
+//! clock, battery, backlight, network, and the default audio sink.
+//!
+//! Each value has its own refresh, called by its event source: kernel
+//! uevents (`power_supply`, `backlight`), PulseAudio subscribe events, and
+//! the clock's minute deadline, which also samples whatever has no event
+//! source. Every refresh reports whether anything visible changed.
 
-use crate::pulse;
+use crystal_ui::pulse;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PanelStatus {
+pub struct Status {
     /// Connected Wi-Fi SSID, `"Wired"`, or `None` when offline.
     pub network: Option<String>,
-    pub audio: Option<pulse::SinkState>,
+    pub sink: Option<pulse::SinkState>,
     pub battery: Option<Battery>,
+    /// Backlight in percent, when the panel has one.
+    pub brightness: Option<u8>,
+    /// `12:57`.
     pub clock: String,
+    /// `Thu 19 Nov`.
     pub date: String,
 }
 
@@ -17,48 +26,117 @@ pub struct PanelStatus {
 pub struct Battery {
     pub percent: u8,
     pub charging: bool,
+    /// Estimated minutes until empty while discharging.
+    pub minutes_left: Option<u32>,
 }
 
-impl PanelStatus {
+fn deterministic() -> bool {
+    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
+}
+
+impl Status {
+    /// Reads every source once.
     pub fn read() -> Self {
-        if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
-            return Self {
-                network: Some("Crystal Lab".into()),
-                audio: Some(pulse::SinkState {
-                    index: 0,
-                    name: "crystal.deterministic".into(),
-                    volumes: vec![42_598, 42_598],
-                    muted: false,
-                }),
-                battery: Some(Battery {
-                    percent: 87,
-                    charging: false,
-                }),
-                clock: "09:41".into(),
-                date: "Tue 21 Jul".into(),
-            };
-        }
-        Self {
-            network: network_status(),
-            audio: pulse::read_default_sink().ok(),
-            battery: battery(),
-            clock: local_clock(),
-            date: local_date(),
-        }
+        let mut status = Self {
+            network: None,
+            sink: None,
+            battery: None,
+            brightness: None,
+            clock: String::new(),
+            date: String::new(),
+        };
+        status.refresh_clock();
+        status.refresh_power();
+        status.refresh_backlight();
+        status.refresh_network();
+        status.refresh_sink();
+        status
     }
 
-    /// Wi-Fi strength bars shown in the top bar (no signal data yet).
-    pub fn network_bars(&self) -> u8 {
-        if self.network.is_some() { 3 } else { 0 }
+    pub fn refresh_clock(&mut self) -> bool {
+        let (clock, date) = if deterministic() {
+            ("09:41".to_owned(), "Thu 19 Nov".to_owned())
+        } else {
+            (local_clock(), local_date())
+        };
+        let changed = clock != self.clock || date != self.date;
+        self.clock = clock;
+        self.date = date;
+        changed
     }
 
-    /// Volume as 0–2 speaker waves.
-    pub fn volume_level(&self) -> u8 {
-        match self.audio.as_ref().map(|audio| audio.percent()) {
-            None | Some(0) => 0,
-            Some(1..=50) => 1,
-            Some(_) => 2,
-        }
+    pub fn refresh_power(&mut self) -> bool {
+        let battery = if deterministic() {
+            Some(Battery {
+                percent: 84,
+                charging: false,
+                minutes_left: Some(370),
+            })
+        } else {
+            battery()
+        };
+        std::mem::replace(&mut self.battery, battery) != self.battery
+    }
+
+    pub fn refresh_backlight(&mut self) -> bool {
+        let brightness = if deterministic() {
+            Some(80)
+        } else {
+            brightness()
+        };
+        std::mem::replace(&mut self.brightness, brightness) != self.brightness
+    }
+
+    pub fn refresh_network(&mut self) -> bool {
+        let network = if deterministic() {
+            Some("crystal-home".to_owned())
+        } else {
+            network_status()
+        };
+        std::mem::replace(&mut self.network, network) != self.network
+    }
+
+    pub fn refresh_sink(&mut self) -> bool {
+        let sink = if deterministic() {
+            Some(pulse::SinkState {
+                index: 0,
+                name: "crystal.deterministic".into(),
+                volumes: vec![39_322, 39_322],
+                muted: false,
+            })
+        } else {
+            pulse::read_default_sink().ok()
+        };
+        std::mem::replace(&mut self.sink, sink) != self.sink
+    }
+
+    /// Volume in percent (0–100), or `None` without an audio server.
+    pub fn volume(&self) -> Option<u8> {
+        self.sink.as_ref().map(|sink| sink.percent().min(100) as u8)
+    }
+
+    pub fn muted(&self) -> bool {
+        self.sink.as_ref().is_some_and(|sink| sink.muted) || self.volume() == Some(0)
+    }
+
+    /// The footer line: `84% · about 6 h 10 min left`.
+    pub fn battery_line(&self) -> Option<String> {
+        let battery = self.battery?;
+        let detail = if battery.charging {
+            Some("charging".to_owned())
+        } else {
+            battery
+                .minutes_left
+                .map(|minutes| match (minutes / 60, minutes % 60) {
+                    (0, m) => format!("about {m} min left"),
+                    (h, 0) => format!("about {h} h left"),
+                    (h, m) => format!("about {h} h {m} min left"),
+                })
+        };
+        Some(match detail {
+            Some(detail) => format!("{}% · {detail}", battery.percent),
+            None => format!("{}%", battery.percent),
+        })
     }
 }
 
@@ -157,6 +235,7 @@ fn battery() -> Option<Battery> {
         .filter_map(Result::ok)
         .find_map(|entry| {
             let read = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok();
+            let number = |name: &str| read(name)?.trim().parse::<u64>().ok();
             if read("type")?.trim() != "Battery" {
                 return None;
             }
@@ -164,14 +243,24 @@ fn battery() -> Option<Battery> {
             let charging = read("status").is_some_and(|status| {
                 matches!(status.trim(), "Charging" | "Full" | "Not charging")
             });
-            Some(Battery { percent, charging })
+            // Energy (µWh / µW) or charge (µAh / µA) over the present rate.
+            let minutes_left = (!charging)
+                .then(|| {
+                    let (amount, rate) = number("energy_now")
+                        .zip(number("power_now"))
+                        .or_else(|| number("charge_now").zip(number("current_now")))?;
+                    (rate > 0).then(|| (amount * 60 / rate) as u32)
+                })
+                .flatten();
+            Some(Battery {
+                percent,
+                charging,
+                minutes_left,
+            })
         })
 }
 
 fn local_clock() -> String {
-    if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
-        return "09:41".into();
-    }
     let Some(local) = crystal_sys::time::local_time() else {
         return "--:--".into();
     };
@@ -196,10 +285,7 @@ fn backlight_device() -> Option<(std::path::PathBuf, u32, u32)> {
 }
 
 /// Screen brightness in percent, when a backlight is present.
-pub fn brightness() -> Option<u8> {
-    if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
-        return Some(70);
-    }
+fn brightness() -> Option<u8> {
     let (_, current, max) = backlight_device()?;
     Some((u64::from(current) * 100 / u64::from(max)) as u8)
 }
@@ -207,6 +293,9 @@ pub fn brightness() -> Option<u8> {
 /// Sets the backlight. Writing needs permission on the sysfs node (for
 /// example a udev rule granting the `video` group); failures are returned.
 pub fn set_brightness(percent: u8) -> std::io::Result<()> {
+    if deterministic() {
+        return Ok(());
+    }
     let (path, _, max) = backlight_device()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no backlight"))?;
     // Never switch the panel fully off from a slider.
@@ -255,6 +344,32 @@ mod tests {
         assert_eq!(format_date(2026, 10, 27), "Tue 27 Oct");
         assert_eq!(format_date(2000, 2, 29), "Tue 29 Feb");
         assert_eq!(format_date(1970, 1, 1), "Thu 1 Jan");
+    }
+
+    #[test]
+    fn battery_line_reads_like_the_spec() {
+        let mut status = Status {
+            network: None,
+            sink: None,
+            battery: Some(Battery {
+                percent: 84,
+                charging: false,
+                minutes_left: Some(370),
+            }),
+            brightness: None,
+            clock: String::new(),
+            date: String::new(),
+        };
+        assert_eq!(
+            status.battery_line().as_deref(),
+            Some("84% · about 6 h 10 min left")
+        );
+        status.battery = Some(Battery {
+            percent: 40,
+            charging: true,
+            minutes_left: None,
+        });
+        assert_eq!(status.battery_line().as_deref(), Some("40% · charging"));
     }
 
     #[test]

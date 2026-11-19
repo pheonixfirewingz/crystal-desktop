@@ -175,6 +175,12 @@ impl TextStyle {
         self
     }
 
+    /// Line height as a multiple of the size (CSS `line-height`).
+    pub const fn with_line_height(mut self, multiple: f32) -> Self {
+        self.line_height_mult = multiple;
+        self
+    }
+
     /// Quantized hash-friendly key components for layout caching.
     pub(crate) fn cache_key_bits(self) -> (u8, u32, u8, u8, u8, u16, bool, bool, u32) {
         (

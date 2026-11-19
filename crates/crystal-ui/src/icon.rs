@@ -118,6 +118,26 @@ define_icons!(
     (Xmark, "xmark"),
 );
 
+/// The glyph and colour for an app or window (`plan/ui_design_spec.md`,
+/// "Icons"): Onyx `terminal` in `text`, Lattice `folder` in `#3d8bf2`,
+/// Refract `gear` in `text 2`, Beryl `pen-to-square` in `#f0a01c`, and a
+/// generic window glyph for everything else. The colours are icon data.
+pub fn app_glyph(app_id: &str) -> (IconName, crate::theme::ColorToken) {
+    use crate::theme::ColorToken;
+    let id = app_id.to_ascii_lowercase();
+    if id.contains("onyx") || id.contains("terminal") {
+        (IconName::Terminal, ColorToken::Text)
+    } else if id.contains("lattice") || id.contains("files") {
+        (IconName::Folder, ColorToken::IconData(0x3d8bf2))
+    } else if id.contains("refract") || id.contains("settings") {
+        (IconName::Gear, ColorToken::Text2)
+    } else if id.contains("beryl") || id.contains("notes") {
+        (IconName::PenToSquare, ColorToken::IconData(0xf0a01c))
+    } else {
+        (IconName::WindowRestore, ColorToken::Text2)
+    }
+}
+
 /// Errors returned while parsing an SVG icon or path data string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SvgError {

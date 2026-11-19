@@ -495,12 +495,15 @@ i.i.fa-off { opacity: .4; }
   margin: 0 -20px -20px; padding: 10px 20px; border-top: 1px solid var(--edge);
 }
 .user { display: flex; align-items: center; gap: 10px; font-weight: 500; }
-.avatar { width: 30px; height: 30px; border-radius: 50%; background: linear-gradient(140deg, #7aa7ff, #c08bff); display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 12px; }
+.avatar { width: 30px; height: 30px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; color: var(--on-accent); font-weight: 700; font-size: 12px; }
 .icon-btn {
   width: 34px; height: 34px; border-radius: 10px; border: 0; background: none; display: grid; place-items: center; color: var(--text-2);
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
-.results { display: grid; gap: 2px; max-height: 360px; overflow: auto; }
+/* The body keeps one height so typing never resizes Start; results scroll. */
+#start-body { height: 228px; }
+.compact #start-body { height: auto; }
+.results { display: grid; gap: 2px; max-height: 228px; overflow: auto; align-content: start; }
 .empty-note { color: var(--text-2); padding: 12px 10px; }
 
 /* Quick settings */

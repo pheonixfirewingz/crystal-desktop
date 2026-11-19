@@ -49,7 +49,7 @@ pub mod protocol {
     pub const SHELL_REQ_RESERVE_EDGE: u16 = 7;
     pub const SHELL_REQ_READY: u16 = 8;
     pub const SHELL_REQ_SET_WORKSPACE: u16 = 9;
-    pub const SHELL_REQ_TOGGLE_START: u16 = 10;
+    pub const SHELL_REQ_SET_ACTIVE_PANEL: u16 = 10;
     pub const SHELL_REQ_SET_POSITION: u16 = 11;
     pub const SHELL_REQ_LOGOUT: u16 = 12;
     pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
@@ -67,6 +67,7 @@ pub mod protocol {
     pub const PANEL_NOTIFICATION_CENTRE: u32 = 3;
     pub const PANEL_SWITCHER: u32 = 4;
     pub const PANEL_CLOSE: u32 = 5;
+    pub const PANEL_MENU: u32 = 6;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -79,7 +80,7 @@ pub mod protocol {
         (SHELL_REQ_RESERVE_EDGE, "reserve_edge"),
         (SHELL_REQ_READY, "ready"),
         (SHELL_REQ_SET_WORKSPACE, "set_workspace"),
-        (SHELL_REQ_TOGGLE_START, "toggle_start"),
+        (SHELL_REQ_SET_ACTIVE_PANEL, "set_active_panel"),
         (SHELL_REQ_SET_POSITION, "set_position"),
         (SHELL_REQ_LOGOUT, "logout"),
         (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
@@ -215,10 +216,9 @@ struct InputHub {
     shift_down: bool,
     pointer_x: f64,
     pointer_y: f64,
-    launcher_visible: bool,
-    launcher_query: String,
-    launcher_selection: u32,
-    launcher_activation: u64,
+    /// The shell surface that takes the keyboard while a panel such as
+    /// Start is open (Super shortcuts stay with the compositor).
+    keyboard_grab: Option<(u64, u32)>,
     terminal_requested: bool,
     files_requested: bool,
     active_panel: Option<u32>,
@@ -840,10 +840,6 @@ impl InnerServer {
         });
         self.bell.ring_clients();
     }
-    pub fn set_launcher_visible(&self, visible: bool) {
-        self.input.lock().unwrap().launcher_visible = visible;
-        self.bell.ring_clients();
-    }
     /// Content size new toplevels are configured with right now.
     pub fn new_window_size(&self) -> (u32, u32) {
         let input = self.input.lock().unwrap();
@@ -900,8 +896,8 @@ impl InnerServer {
             InputEvent::PointerMotion { x, y } => {
                 hub.pointer_x = x;
                 hub.pointer_y = y;
-                if hub.launcher_visible {
-                    // Modal start menu: only the shell overlay sees the pointer.
+                if hub.active_panel.is_some() {
+                    // Modal shell panel: only shell popovers see the pointer.
                     let hit = hit_surface(&surfaces, &hub.wm, hub.active_workspace, x, y, true);
                     update_pointer_focus(&mut hub, hit);
                     if let Some((client, _, local_x, local_y)) = hit {
@@ -1091,15 +1087,15 @@ impl InnerServer {
             }
             InputEvent::PointerButton { button, pressed } => {
                 hub.super_tap = false;
-                if hub.launcher_visible {
+                if hub.active_panel.is_some() {
                     match hub.pointer_focus {
                         Some((client, _)) => queue_input(
                             &mut hub,
                             client,
                             RoutedInput::PointerButton { button, pressed },
                         ),
-                        // Clicking outside the start menu dismisses it.
-                        None if pressed => hub.launcher_visible = false,
+                        // Clicking outside the open panel dismisses it.
+                        None if pressed => close_panel(&mut hub),
                         None => {}
                     }
                     return;
@@ -1483,14 +1479,7 @@ impl InnerServer {
                     if pressed && !hub.super_down {
                         hub.super_tap = true;
                     } else if !pressed && std::mem::take(&mut hub.super_tap) {
-                        toggle_launcher(&mut hub);
-                        let panel = if hub.launcher_visible {
-                            protocol::PANEL_START
-                        } else {
-                            protocol::PANEL_CLOSE
-                        };
-                        hub.active_panel = hub.launcher_visible.then_some(protocol::PANEL_START);
-                        hub.panel_requests.push_back(panel);
+                        toggle_start(&mut hub, protocol::PANEL_START);
                     }
                     hub.super_down = pressed;
                     return;
@@ -1521,22 +1510,16 @@ impl InnerServer {
                         return;
                     }
                     if key == 19 {
-                        toggle_launcher(&mut hub);
-                        let panel = if hub.launcher_visible {
-                            protocol::PANEL_START_SEARCH
-                        } else {
-                            protocol::PANEL_CLOSE
-                        };
-                        hub.active_panel =
-                            hub.launcher_visible.then_some(protocol::PANEL_START_SEARCH);
-                        hub.panel_requests.push_back(panel);
+                        toggle_start(&mut hub, protocol::PANEL_START_SEARCH);
                         return;
                     }
-                    if key == 16 && !hub.launcher_visible {
+                    if key == 16 {
+                        close_panel(&mut hub);
                         hub.terminal_requested = true;
                         return;
                     }
-                    if key == 18 && !hub.launcher_visible {
+                    if key == 18 {
+                        close_panel(&mut hub);
                         hub.files_requested = true;
                         return;
                     }
@@ -1597,7 +1580,6 @@ impl InnerServer {
                         return;
                     }
                     if key == 30 {
-                        hub.launcher_visible = false;
                         hub.active_panel = (hub.active_panel
                             != Some(protocol::PANEL_QUICK_SETTINGS))
                         .then_some(protocol::PANEL_QUICK_SETTINGS);
@@ -1606,7 +1588,6 @@ impl InnerServer {
                         return;
                     }
                     if key == 49 {
-                        hub.launcher_visible = false;
                         hub.active_panel = (hub.active_panel
                             != Some(protocol::PANEL_NOTIFICATION_CENTRE))
                         .then_some(protocol::PANEL_NOTIFICATION_CENTRE);
@@ -1615,12 +1596,11 @@ impl InnerServer {
                         return;
                     }
                     if key == 15 {
-                        hub.launcher_visible = false;
                         hub.active_panel = Some(protocol::PANEL_SWITCHER);
                         hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
                         return;
                     }
-                    if !hub.launcher_visible
+                    if hub.keyboard_grab.is_none()
                         && let Some(dir) = Direction::from_evdev(key)
                     {
                         if hub.shift_down {
@@ -1666,44 +1646,12 @@ impl InnerServer {
                         return;
                     }
                 }
-                if hub.launcher_visible {
-                    if pressed {
-                        match key {
-                            1 => {
-                                hub.launcher_visible = false;
-                                hub.active_panel = None;
-                                hub.panel_requests.push_back(protocol::PANEL_CLOSE);
-                            }
-                            14 => {
-                                hub.launcher_query.pop();
-                                hub.launcher_selection = 0;
-                            }
-                            28 => {
-                                hub.launcher_activation =
-                                    hub.launcher_activation.wrapping_add(1).max(1);
-                                hub.launcher_visible = false;
-                                hub.active_panel = None;
-                            }
-                            103 => {
-                                hub.launcher_selection = hub.launcher_selection.saturating_sub(1);
-                            }
-                            108 => {
-                                hub.launcher_selection = hub.launcher_selection.saturating_add(1);
-                            }
-                            _ => {
-                                if let Some(character) = physical_key_character(key)
-                                    && hub.launcher_query.len() < 128
-                                {
-                                    hub.launcher_query.push(character);
-                                    hub.launcher_selection = 0;
-                                }
-                            }
-                        }
-                    }
+                if let Some((client, _)) = hub.keyboard_grab {
+                    queue_input(&mut hub, client, RoutedInput::Key { key, pressed });
                     return;
                 }
-                if pressed && key == 1 && hub.active_panel.take().is_some() {
-                    hub.panel_requests.push_back(protocol::PANEL_CLOSE);
+                if pressed && key == 1 && hub.active_panel.is_some() {
+                    close_panel(&mut hub);
                     return;
                 }
                 if let Some((client, _)) = hub.keyboard_focus {
@@ -1717,7 +1665,7 @@ impl InnerServer {
                 group,
             } => {
                 hub.shift_down = (depressed & 1) != 0;
-                if let Some((client, _)) = hub.keyboard_focus {
+                if let Some((client, _)) = hub.keyboard_grab.or(hub.keyboard_focus) {
                     queue_input(
                         &mut hub,
                         client,
@@ -1871,8 +1819,8 @@ fn surface_stack_key(wm: &WindowManager, surface: &SurfaceSnapshot) -> (u8, u8, 
 /// coordinates. Application hits include the decoration frame (negative
 /// local `y` is the title bar). Floating shell surfaces let the pointer
 /// through where they are fully transparent, so the dock's and top bar's
-/// shapes, not their bounding boxes, take input. With `modal`, only the
-/// shell's overlay (the start menu) can be hit.
+/// shapes, not their bounding boxes, take input. With `modal` (a shell panel
+/// is open), only the shell's popovers and menus can be hit.
 fn hit_window(
     surfaces: &[SurfaceSnapshot],
     wm: &WindowManager,
@@ -1899,10 +1847,10 @@ fn hit_surface(
                 !modal && surface.workspace == workspace && !surface.minimized
             }
             SurfaceKind::Popup => !modal,
-            SurfaceKind::Desktop
-            | SurfaceKind::Panel
-            | SurfaceKind::TrayPopup
-            | SurfaceKind::Notification => !modal,
+            SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
+            // While a shell panel is open only the shell's popovers and
+            // menus take input.
+            SurfaceKind::TrayPopup => !modal || surface.client_id == SHELL_CLIENT,
             // Drag icons are overlays too, but only the shell's take input.
             SurfaceKind::Overlay => surface.client_id == SHELL_CLIENT,
             // The wallpaper takes clicks on empty desktop (deselect, menus).
@@ -2057,46 +2005,44 @@ fn cancel_drag(clipboard: &mut ClipboardHub) {
     }
 }
 
-fn physical_key_character(key: u32) -> Option<char> {
-    Some(match key {
-        2..=10 => char::from(b'1' + (key - 2) as u8),
-        11 => '0',
-        16 => 'q',
-        17 => 'w',
-        18 => 'e',
-        19 => 'r',
-        20 => 't',
-        21 => 'y',
-        22 => 'u',
-        23 => 'i',
-        24 => 'o',
-        25 => 'p',
-        30 => 'a',
-        31 => 's',
-        32 => 'd',
-        33 => 'f',
-        34 => 'g',
-        35 => 'h',
-        36 => 'j',
-        37 => 'k',
-        38 => 'l',
-        44 => 'z',
-        45 => 'x',
-        46 => 'c',
-        47 => 'v',
-        48 => 'b',
-        49 => 'n',
-        50 => 'm',
-        57 => ' ',
-        _ => return None,
-    })
+/// Super tap and Super+R: open Start (`panel` is `PANEL_START` or
+/// `PANEL_START_SEARCH`), or close it when it is already open. The shell
+/// owns Start itself and confirms with `set_active_panel`.
+fn toggle_start(hub: &mut InputHub, panel: u32) {
+    let open = matches!(
+        hub.active_panel,
+        Some(protocol::PANEL_START | protocol::PANEL_START_SEARCH)
+    );
+    if open {
+        close_panel(hub);
+    } else {
+        hub.active_panel = Some(panel);
+        hub.panel_requests.push_back(panel);
+    }
 }
-/// Opens the start menu with an empty query, or closes it.
-fn toggle_launcher(hub: &mut InputHub) {
-    hub.launcher_visible = !hub.launcher_visible;
-    if hub.launcher_visible {
-        hub.launcher_query.clear();
-        hub.launcher_selection = 0;
+
+/// Closes whichever shell panel is open and returns the keyboard to the
+/// focused window.
+fn close_panel(hub: &mut InputHub) {
+    if hub.active_panel.take().is_some() {
+        hub.panel_requests.push_back(protocol::PANEL_CLOSE);
+    }
+    set_keyboard_grab(hub, None);
+}
+
+/// Moves the keyboard to a shell surface (`Some`) or back to the focused
+/// window (`None`), sending leave and enter events on both sides.
+fn set_keyboard_grab(hub: &mut InputHub, grab: Option<(u64, u32)>) {
+    if grab == hub.keyboard_grab {
+        return;
+    }
+    let previous = hub.keyboard_grab.or(hub.keyboard_focus);
+    if let Some((client, surface)) = previous {
+        queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
+    }
+    hub.keyboard_grab = grab;
+    if let Some((client, surface)) = grab.or(hub.keyboard_focus) {
+        queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
     }
 }
 
@@ -2114,6 +2060,11 @@ fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f64, f64)>) {
 }
 fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
     if focus == hub.keyboard_focus {
+        return;
+    }
+    if hub.keyboard_grab.is_some() {
+        // The shell holds the keyboard; the window gets it back on release.
+        hub.keyboard_focus = focus;
         return;
     }
     if let Some((client, surface)) = hub.keyboard_focus {
@@ -2311,10 +2262,6 @@ struct ShellState {
     workspace: u8,
     focus: Option<(u64, u32)>,
     output_size: u64,
-    launcher_visible: bool,
-    launcher_query: String,
-    launcher_selection: u32,
-    launcher_activation: u64,
     layout_mode: LayoutMode,
     workspace_occupancy: u16,
 }
@@ -3936,8 +3883,31 @@ fn dispatch(
                 }
                 return Ok(());
             }
-            if message.opcode == protocol::SHELL_REQ_TOGGLE_START {
-                toggle_launcher(&mut context.input.lock().unwrap());
+            if message.opcode == protocol::SHELL_REQ_SET_ACTIVE_PANEL {
+                let panel = reader.uint()?;
+                let surface = reader.uint()?;
+                if panel > protocol::PANEL_MENU {
+                    return Err(protocol_error("invalid crystal_shell_v1 panel"));
+                }
+                if surface != 0
+                    && !matches!(
+                        objects.get(&surface),
+                        Some(Object::Surface {
+                            role: Some(SurfaceRole::Shell(_)),
+                            ..
+                        })
+                    )
+                {
+                    return Err(protocol_error("keyboard panel is not a shell surface"));
+                }
+                let mut input = context.input.lock().unwrap();
+                input.active_panel = (panel != protocol::PANEL_CLOSE).then_some(panel);
+                let grab = (surface != 0 && input.active_panel.is_some())
+                    .then_some((context.client_id, surface));
+                set_keyboard_grab(&mut input, grab);
+                if input.active_panel.is_none() {
+                    input.pointer_focus = None;
+                }
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_SET_LAYOUT_MODE {
@@ -4197,7 +4167,10 @@ fn unpack_size(packed: u64) -> (u32, u32) {
 
 /// Content size a new toplevel is first configured with: a comfortable
 /// share of the work area, capped so large screens do not get huge windows.
+/// There is no top bar; the taskbar's 64px reserve is assumed even before
+/// the shell has announced it.
 pub fn initial_window_size(output: (u32, u32), reserved: (u32, u32)) -> (u32, u32) {
+    let reserved = (reserved.0, reserved.1.max(Theme::TASKBAR_RESERVE));
     let area = wm::work_area(output, reserved);
     let width = (area.width * 62 / 100).clamp(1, 1100).min(area.width);
     let height = (area.height * 74 / 100)
@@ -4974,10 +4947,6 @@ fn send_shell_state(
     }
     let workspace = input.active_workspace;
     let focus = input.keyboard_focus;
-    let launcher_visible = input.launcher_visible;
-    let launcher_query = input.launcher_query.clone();
-    let launcher_selection = input.launcher_selection;
-    let launcher_activation = input.launcher_activation;
     let layout_mode = input.wm.layout_mode();
     let panel_events: Vec<u32> = input.panel_requests.drain(..).collect();
     let menu_events: Vec<(u64, u32, i32, i32)> = input.window_menu_requests.drain(..).collect();
@@ -4993,10 +4962,6 @@ fn send_shell_state(
             workspace,
             focus,
             output_size,
-            launcher_visible,
-            launcher_query: launcher_query.clone(),
-            launcher_selection,
-            launcher_activation,
             layout_mode,
             workspace_occupancy,
         };
@@ -5030,11 +4995,6 @@ fn send_shell_state(
                     .uint(focus_surface)
                     .uint((output_size >> 32) as u32)
                     .uint(output_size as u32)
-                    .uint(u32::from(launcher_visible))
-                    .string(&launcher_query)
-                    .uint(launcher_selection)
-                    .uint(launcher_activation as u32)
-                    .uint((launcher_activation >> 32) as u32)
                     .uint(layout_mode.as_u32())
                     .uint(u32::from(workspace_occupancy)),
             )?;
@@ -5991,35 +5951,26 @@ mod tests {
             pressed: true,
         });
         assert!(server.surfaces().is_empty());
+        // Super+R opens Start with search; the shell owns its state.
         server.forward_input(InputEvent::Key {
             key: 19,
             pressed: true,
         });
-        assert!(server.input.lock().unwrap().launcher_visible);
-        server.forward_input(InputEvent::Key {
-            key: 20,
-            pressed: true,
-        });
-        assert_eq!(server.input.lock().unwrap().launcher_query, "t");
-        server.forward_input(InputEvent::Key {
-            key: 108,
-            pressed: true,
-        });
-        assert_eq!(server.input.lock().unwrap().launcher_selection, 1);
-        server.forward_input(InputEvent::Key {
-            key: 28,
-            pressed: true,
-        });
-        assert_eq!(server.input.lock().unwrap().launcher_activation, 1);
-        assert!(!server.input.lock().unwrap().launcher_visible);
+        assert_eq!(
+            server.input.lock().unwrap().active_panel,
+            Some(protocol::PANEL_START_SEARCH)
+        );
+        assert_eq!(
+            server.take_panel_request(),
+            Some(protocol::PANEL_START_SEARCH)
+        );
+        // Super+R again closes it.
         server.forward_input(InputEvent::Key {
             key: 19,
             pressed: true,
         });
-        server.forward_input(InputEvent::Key {
-            key: 1,
-            pressed: true,
-        });
+        assert_eq!(server.input.lock().unwrap().active_panel, None);
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
         server.forward_input(InputEvent::Key {
             key: 16,
             pressed: true,
@@ -6032,7 +5983,7 @@ mod tests {
         });
         assert!(server.take_files_request());
         assert!(!server.take_files_request());
-        assert!(!server.input.lock().unwrap().launcher_visible);
+        assert_eq!(server.input.lock().unwrap().active_panel, None);
         server.surfaces.lock().unwrap().push(SurfaceSnapshot {
             client_id: u64::MAX,
             surface_id: 99,
@@ -6923,10 +6874,10 @@ mod tests {
     }
 
     #[test]
-    fn start_menu_is_modal_and_dismissed_by_outside_clicks_or_a_super_tap() {
-        let menu = shell_surface(
+    fn shell_panels_are_modal_grab_the_keyboard_and_close_on_outside_clicks() {
+        let start = shell_surface(
             3,
-            SurfaceKind::Overlay,
+            SurfaceKind::TrayPopup,
             Rect {
                 x: 100,
                 y: 100,
@@ -6935,20 +6886,35 @@ mod tests {
             },
             vec![0xc000_0000; 40_000],
         );
-        let server = test_server(vec![menu]);
+        let server = test_server(vec![start]);
         let tap = |server: &InnerServer| {
             for pressed in [true, false] {
                 server.forward_input(InputEvent::Key { key: 125, pressed });
             }
         };
         tap(&server);
-        assert!(server.input.lock().unwrap().launcher_visible);
+        assert_eq!(
+            server.input.lock().unwrap().active_panel,
+            Some(protocol::PANEL_START)
+        );
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_START));
+        // The shell confirms Start and takes the keyboard for its search.
+        set_keyboard_grab(&mut server.input.lock().unwrap(), Some((SHELL_CLIENT, 3)));
+        server.forward_input(InputEvent::Key {
+            key: 20,
+            pressed: true,
+        });
+        assert!(
+            server.input.lock().unwrap().queues[&SHELL_CLIENT]
+                .iter()
+                .any(|event| matches!(event, RoutedInput::Key { key: 20, .. }))
+        );
         server.forward_input(InputEvent::PointerMotion { x: 150.0, y: 150.0 });
         server.forward_input(InputEvent::PointerButton {
             button: 0x110,
             pressed: true,
         });
-        assert!(server.input.lock().unwrap().launcher_visible);
+        assert!(server.input.lock().unwrap().active_panel.is_some());
         assert!(
             server.input.lock().unwrap().queues[&SHELL_CLIENT]
                 .iter()
@@ -6959,7 +6925,9 @@ mod tests {
             button: 0x110,
             pressed: true,
         });
-        assert!(!server.input.lock().unwrap().launcher_visible);
+        assert_eq!(server.input.lock().unwrap().active_panel, None);
+        assert_eq!(server.input.lock().unwrap().keyboard_grab, None);
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
         // Super used as a modifier is not a tap.
         server.forward_input(InputEvent::Key {
             key: 125,
@@ -6973,9 +6941,14 @@ mod tests {
             key: 125,
             pressed: false,
         });
-        assert!(!server.input.lock().unwrap().launcher_visible);
+        assert_eq!(server.input.lock().unwrap().active_panel, None);
         tap(&server);
-        assert!(server.input.lock().unwrap().launcher_visible);
+        assert_eq!(
+            server.input.lock().unwrap().active_panel,
+            Some(protocol::PANEL_START)
+        );
+        tap(&server);
+        assert_eq!(server.input.lock().unwrap().active_panel, None);
     }
 
     #[test]

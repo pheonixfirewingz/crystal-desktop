@@ -64,7 +64,39 @@ pub struct Config {
     pub blur: u8,
     pub animations: bool,
     pub keyboard_layout: String,
+    /// Quick-control state shared by the shell's Quick Settings and Refract.
+    pub quick: QuickSettings,
 }
+
+/// State behind the Quick Settings tiles and sliders. The shell and Refract
+/// both read and write it, and each watches `config.json` for the other's
+/// changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickSettings {
+    pub wifi: bool,
+    pub bluetooth: bool,
+    pub do_not_disturb: bool,
+    pub power_saver: bool,
+    /// Output volume in percent (0–100), applied to the default sink.
+    pub volume: u8,
+    /// Backlight in percent (5–100), applied to the first backlight.
+    pub brightness: u8,
+}
+
+impl Default for QuickSettings {
+    fn default() -> Self {
+        Self {
+            wifi: true,
+            bluetooth: true,
+            do_not_disturb: false,
+            power_saver: false,
+            volume: 60,
+            brightness: 80,
+        }
+    }
+}
+
+pub const MIN_BRIGHTNESS: u8 = 5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -75,6 +107,7 @@ impl Default for Config {
             blur: DEFAULT_BLUR,
             animations: true,
             keyboard_layout: "gb".into(),
+            quick: QuickSettings::default(),
         }
     }
 }
@@ -145,6 +178,7 @@ impl Config {
         if !matches!(keyboard_layout.as_str(), "us" | "gb") {
             return Err(ConfigError::Invalid("keyboard_layout must be us or gb"));
         }
+        let quick = parse_quick(object)?;
         Ok(Self {
             schema_version,
             accent,
@@ -152,6 +186,7 @@ impl Config {
             blur: blur as u8,
             animations,
             keyboard_layout,
+            quick,
         })
     }
 
@@ -163,6 +198,12 @@ impl Config {
             "blur": self.blur,
             "animations": self.animations,
             "keyboard_layout": self.keyboard_layout,
+            "wifi": self.quick.wifi,
+            "bluetooth": self.quick.bluetooth,
+            "do_not_disturb": self.quick.do_not_disturb,
+            "power_saver": self.quick.power_saver,
+            "volume": self.quick.volume,
+            "brightness": self.quick.brightness,
         });
         let mut bytes = serde_json::to_vec_pretty(&value)?;
         bytes.push(b'\n');
@@ -172,6 +213,39 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         Self::parse(&self.to_pretty_json()?).map(|_| ())
     }
+}
+
+fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings, ConfigError> {
+    let defaults = QuickSettings::default();
+    let flag = |key: &str, default: bool| -> Result<bool, ConfigError> {
+        match object.get(key) {
+            None => Ok(default),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => Err(ConfigError::Invalid(
+                "wifi, bluetooth, do_not_disturb, and power_saver must be true or false",
+            )),
+        }
+    };
+    let percent = |key: &str, default: u8, min: u8| -> Result<u8, ConfigError> {
+        match object.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .filter(|value| (u64::from(min)..=100).contains(value))
+                .map(|value| value as u8)
+                .ok_or(ConfigError::Invalid(
+                    "volume must be 0–100 and brightness 5–100",
+                )),
+        }
+    };
+    Ok(QuickSettings {
+        wifi: flag("wifi", defaults.wifi)?,
+        bluetooth: flag("bluetooth", defaults.bluetooth)?,
+        do_not_disturb: flag("do_not_disturb", defaults.do_not_disturb)?,
+        power_saver: flag("power_saver", defaults.power_saver)?,
+        volume: percent("volume", defaults.volume, 0)?,
+        brightness: percent("brightness", defaults.brightness, MIN_BRIGHTNESS)?,
+    })
 }
 
 fn validate_accent(accent: &str) -> Result<(), ConfigError> {
@@ -215,6 +289,20 @@ impl Config {
     /// Glass blur radius in pixels (0–64).
     pub fn blur_radius(&self) -> u32 {
         u32::from(self.blur)
+    }
+
+    /// The blur actually applied: none while Power saver is on.
+    pub fn effective_blur_radius(&self) -> u32 {
+        if self.quick.power_saver {
+            0
+        } else {
+            self.blur_radius()
+        }
+    }
+
+    /// Whether motion runs: `animations`, and not while Power saver is on.
+    pub fn motion_enabled(&self) -> bool {
+        self.animations && !self.quick.power_saver
     }
 
     /// Returns the matching built-in wallpaper preset, or `None` for a custom PNG path.
@@ -489,6 +577,24 @@ mod tests {
         }
         assert!(observed);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn quick_settings_round_trip_and_validate() {
+        let mut config = Config::default();
+        config.quick.do_not_disturb = true;
+        config.quick.volume = 0;
+        config.quick.brightness = 42;
+        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(parsed.quick, config.quick);
+        let legacy = br#"{"schema_version":1}"#;
+        assert_eq!(
+            Config::parse(legacy).unwrap().quick,
+            QuickSettings::default()
+        );
+        assert!(Config::parse(br#"{"schema_version":1,"brightness":2}"#).is_err());
+        assert!(Config::parse(br#"{"schema_version":1,"volume":101}"#).is_err());
+        assert!(Config::parse(br#"{"schema_version":1,"wifi":"on"}"#).is_err());
     }
 
     #[test]

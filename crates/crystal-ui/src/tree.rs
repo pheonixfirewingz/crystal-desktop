@@ -9,7 +9,9 @@ use crate::layout::{
 };
 use crate::text::TextLayout;
 use crate::theme::WidgetGlass;
-use crate::widgets::{Button, Chip, Divider, Icon, IconButton, Label, LeafDiff, LeafWidget};
+use crate::widgets::{
+    Button, Chip, Divider, Icon, IconButton, Interaction, Label, LeafDiff, LeafWidget,
+};
 use crystal_renderer::{GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -114,6 +116,8 @@ pub struct Node<Msg> {
     pub surface: WidgetGlass,
     pub kind: NodeKind<Msg>,
     pub children: Vec<Node<Msg>>,
+    /// Pointer messages for this node, overriding its leaf's own.
+    pub interaction: Option<Box<Interaction<Msg>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +143,7 @@ impl<Msg> Node<Msg> {
             surface: WidgetGlass::None,
             kind: NodeKind::Container(kind),
             children,
+            interaction: None,
         }
     }
 
@@ -149,6 +154,7 @@ impl<Msg> Node<Msg> {
             surface: WidgetGlass::None,
             kind: NodeKind::Leaf(leaf),
             children: Vec::new(),
+            interaction: None,
         }
     }
 
@@ -180,6 +186,7 @@ impl<Msg> Node<Msg> {
             surface,
             kind: NodeKind::Container(ContainerKind::Box(panel.props)),
             children: vec![panel.child],
+            interaction: None,
         }
     }
 
@@ -205,6 +212,70 @@ impl<Msg> Node<Msg> {
 
     pub fn divider(divider: Divider) -> Self {
         Self::leaf(LeafWidget::Divider(divider))
+    }
+
+    pub fn slider(slider: crate::widgets::Slider<Msg>) -> Self {
+        Self::leaf(LeafWidget::Slider(slider))
+    }
+
+    pub fn badge(badge: crate::widgets::Badge) -> Self {
+        Self::leaf(LeafWidget::Badge(badge))
+    }
+
+    pub fn search_field(field: crate::widgets::SearchField) -> Self {
+        Self::leaf(LeafWidget::SearchField(field))
+    }
+
+    pub fn diagram(diagram: crate::widgets::Diagram) -> Self {
+        Self::leaf(LeafWidget::Diagram(diagram))
+    }
+
+    pub fn logo(logo: crate::widgets::Logo) -> Self {
+        Self::leaf(LeafWidget::Logo(logo))
+    }
+
+    pub fn indicator(indicator: crate::widgets::Indicator) -> Self {
+        Self::leaf(LeafWidget::Indicator(indicator))
+    }
+
+    pub fn avatar(avatar: crate::widgets::Avatar) -> Self {
+        Self::leaf(LeafWidget::Avatar(avatar))
+    }
+
+    fn interaction_mut(&mut self) -> &mut Interaction<Msg> {
+        self.interaction.get_or_insert_with(Box::default)
+    }
+
+    /// Primary click (or Enter/Space while focused).
+    pub fn on_click(mut self, msg: Msg) -> Self {
+        self.interaction_mut().click = Some(msg);
+        self
+    }
+
+    pub fn on_double_click(mut self, msg: Msg) -> Self {
+        self.interaction_mut().double_click = Some(msg);
+        self
+    }
+
+    /// Right-button click.
+    pub fn on_secondary(mut self, msg: Msg) -> Self {
+        self.interaction_mut().secondary = Some(msg);
+        self
+    }
+
+    /// Middle-button click.
+    pub fn on_middle(mut self, msg: Msg) -> Self {
+        self.interaction_mut().middle = Some(msg);
+        self
+    }
+
+    /// One wheel notch up (`up`) or down (`down`) over this node or any
+    /// descendant that does not handle the wheel itself.
+    pub fn on_scroll(mut self, up: Msg, down: Msg) -> Self {
+        let interaction = self.interaction_mut();
+        interaction.scroll_up = Some(up);
+        interaction.scroll_down = Some(down);
+        self
     }
 
     pub fn key(mut self, id: impl Into<WidgetId>) -> Self {
@@ -401,6 +472,21 @@ pub struct RetainedNode<Msg> {
     pub cached_rect: Rect,
     pub prev_rect: Option<Rect>,
     pub(crate) cached_text: Option<CachedText>,
+    pub(crate) interaction: Option<Box<Interaction<Msg>>>,
+}
+
+impl<Msg: Clone> RetainedNode<Msg> {
+    /// The node's pointer messages: its own entries over its leaf's.
+    pub fn interaction(&self) -> Interaction<Msg> {
+        let leaf = match &self.kind {
+            NodeKind::Leaf(leaf) => leaf.interaction(),
+            NodeKind::Container(_) => Interaction::default(),
+        };
+        match &self.interaction {
+            Some(own) => own.over(leaf),
+            None => leaf,
+        }
+    }
 }
 
 impl<Msg> RetainedNode<Msg> {
@@ -416,10 +502,21 @@ impl<Msg> RetainedNode<Msg> {
     }
 
     pub fn is_focusable(&self) -> bool {
-        match &self.kind {
-            NodeKind::Leaf(leaf) => leaf.is_interactive(),
-            NodeKind::Container(_) => false,
-        }
+        let own_click = self
+            .interaction
+            .as_ref()
+            .is_some_and(|interaction| interaction.click.is_some());
+        own_click
+            || match &self.kind {
+                NodeKind::Leaf(leaf) => leaf.is_interactive(),
+                NodeKind::Container(_) => false,
+            }
+    }
+
+    /// Whether pointer hit-testing stops at this node.
+    pub(crate) fn is_hit_target(&self) -> bool {
+        self.interaction.is_some()
+            || matches!(&self.kind, NodeKind::Leaf(leaf) if leaf.is_interactive())
     }
 
     /// Bounding box in logical pixels covering both the widget and any overflow
@@ -433,6 +530,7 @@ impl<Msg> RetainedNode<Msg> {
             NodeKind::Leaf(LeafWidget::Button(b)) => !b.disabled,
             NodeKind::Leaf(LeafWidget::IconButton(b)) => !b.disabled,
             NodeKind::Leaf(LeafWidget::Chip(c)) => !c.disabled,
+            NodeKind::Container(ContainerKind::Box(props)) => props.press.is_some(),
             _ => false,
         };
         if focusable {
@@ -743,6 +841,7 @@ impl<Msg> Tree<Msg> {
 
                 slot.layout = decl.layout;
                 slot.surface = decl.surface;
+                slot.interaction = decl.interaction;
                 (layout_dirty, paint_dirty)
             };
 
@@ -777,6 +876,7 @@ impl<Msg> Tree<Msg> {
                 cached_rect: Rect::ZERO,
                 prev_rect: None,
                 cached_text: None,
+                interaction: decl.interaction,
             });
             let mut children = Vec::with_capacity(decl.children.len());
             for (c_idx, child_decl) in decl.children.into_iter().enumerate() {
@@ -832,12 +932,7 @@ impl<Msg> Tree<Msg> {
                 return Some(hit);
             }
         }
-        if let NodeKind::Leaf(leaf) = &node.kind
-            && leaf.is_interactive()
-        {
-            return Some(node.id);
-        }
-        None
+        node.is_hit_target().then_some(node.id)
     }
 
     /// Finds the innermost `Scroll` container under `point` matching `axis`.
@@ -1007,37 +1102,106 @@ impl<Msg> Tree<Msg> {
         self.long_press_msg(id).is_some()
     }
 
+    fn interaction_of(&self, id: WidgetId) -> Option<Interaction<Msg>>
+    where
+        Msg: Clone,
+    {
+        Some(self.node(self.index_of(id)?)?.interaction())
+    }
+
     pub fn click_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        let idx = self.index_of(id)?;
-        match &self.node(idx)?.kind {
-            NodeKind::Leaf(leaf) => leaf.interaction().click,
-            NodeKind::Container(_) => None,
-        }
+        self.interaction_of(id)?.click
     }
 
     pub fn double_click_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        let idx = self.index_of(id)?;
-        match &self.node(idx)?.kind {
-            NodeKind::Leaf(leaf) => leaf.interaction().double_click,
-            NodeKind::Container(_) => None,
-        }
+        self.interaction_of(id)?.double_click
     }
 
     pub fn long_press_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
-        let idx = self.index_of(id)?;
-        match &self.node(idx)?.kind {
-            NodeKind::Leaf(leaf) => leaf.interaction().long_press,
-            NodeKind::Container(_) => None,
+        self.interaction_of(id)?.long_press
+    }
+
+    pub fn secondary_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        self.interaction_of(id)?.secondary
+    }
+
+    pub fn middle_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        self.interaction_of(id)?.middle
+    }
+
+    /// Whether a primary press on `id` starts a drag.
+    pub fn is_draggable(&self, id: WidgetId) -> bool
+    where
+        Msg: Clone,
+    {
+        self.interaction_of(id)
+            .is_some_and(|interaction| interaction.drag.is_some())
+    }
+
+    /// The drag message for the pointer at `point` over `id`.
+    pub fn drag_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let node = self.node(self.index_of(id)?)?;
+        let drag = node.interaction().drag?;
+        let inset = match &node.kind {
+            NodeKind::Leaf(leaf) => leaf.drag_inset(),
+            NodeKind::Container(_) => 0.0,
+        };
+        let rect = node.cached_rect;
+        let travel = rect.width - inset * 2.0;
+        let fraction = if travel > 0.0 {
+            ((point.x - rect.x - inset) / travel).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(drag(fraction))
+    }
+
+    pub fn drag_end_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        self.interaction_of(id)?.drag_end
+    }
+
+    /// The wheel message of the innermost node under `point` (or its nearest
+    /// ancestor) that handles the wheel.
+    pub fn scroll_msg_at(&self, point: Point, up: bool) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let mut cursor = self.index_of(self.hit_test(point)?);
+        while let Some(idx) = cursor {
+            let node = self.node(idx)?;
+            let interaction = node.interaction();
+            let msg = if up {
+                interaction.scroll_up
+            } else {
+                interaction.scroll_down
+            };
+            if msg.is_some() {
+                return msg;
+            }
+            cursor = node.parent;
         }
+        None
     }
 
     pub fn set_hovered(&mut self, id: WidgetId, hovered: bool) {

@@ -194,6 +194,31 @@ pub mod watch {
     }
 }
 
+pub mod uevent {
+    use crate::uevent::Uevent;
+    use std::io;
+
+    pub struct UeventSocket {
+        _private: (),
+    }
+
+    impl std::os::fd::AsFd for UeventSocket {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable device event stream")
+        }
+    }
+
+    impl UeventSocket {
+        pub fn open() -> io::Result<Self> {
+            luna_gap!("a device event stream (power supply and backlight changes)")
+        }
+
+        pub fn read(&mut self) -> io::Result<Option<Uevent>> {
+            luna_gap!("draining device events without blocking")
+        }
+    }
+}
+
 pub mod time {
     use crate::time::LocalTime;
 

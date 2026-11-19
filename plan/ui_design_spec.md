@@ -5,10 +5,10 @@ This spec is the source of truth for Crystal's look, layout, and behavior.
 browser. When the two disagree, fix whichever one is wrong. Do not let them
 drift apart.
 
-> **Migration note.** `crystal-shell` and the apps still draw the earlier
-> layout: a 32px top bar, a floating dock, notifications at the top right,
-> light and dark themes, and three workspaces. This spec replaces all of
-> that. `plan/build_prompts.md` is the step-by-step plan for building it,
+> **Migration note.** The window manager, taskbar, Start, and Quick
+> Settings follow this spec. Notifications (still top-right cards), the
+> phone layout, menus, and the apps still draw the earlier design. This spec
+> replaces all of that. `plan/build_prompts.md` is the step-by-step plan for building it,
 > starting with the from-scratch app framework described in
 > `plan/crystal_ui_framework.md`.
 
@@ -415,12 +415,17 @@ choices don't block it.
   focus when the menu opens. Typing replaces the body with results in three
   groups: apps, settings actions ("Use tiling layout", "Change wallpaper",
   "Do not disturb", "Power saver"…), and recent files. Arrow keys move the
-  selection and Enter runs it.
+  selection and Enter runs it. The body keeps the height of the idle
+  layout and the results scroll inside it, so typing never resizes Start
+  (a resize would reallocate the surface's buffers on every keystroke).
 - **Pinned:** a 6-column grid of 44px tiles with labels.
 - **Recent:** a 2-column list of recently opened files, each with a 32px
   type icon, the file name, and its folder.
-- **Footer:** the user's avatar and name on the left, and a power button
-  on the right (Lock, Sleep, Restart, Shut down).
+- **Footer:** the user's avatar (an `accent` disc with the initial in
+  `on accent`) and name on the left, and a power button on the right
+  (Lock, Sleep, Restart, Shut down). Sleep, Restart, and Shut down act on
+  the machine only in a real (DRM) session; a nested or headless session
+  ends the Crystal session instead.
 - Escape, a click outside, or the Start button closes it.
 
 ## Quick Settings

@@ -20,8 +20,9 @@ Refract.
 
 ## Design: Crystal Glass
 
-The target design is settled. The code below still shows the earlier
-layout (top bar, dock, three workspaces), so this build is mid-migration.
+The target design is settled. The window manager, taskbar, Start, and Quick
+Settings follow it; notifications, the phone layout, menus, and the apps are
+still being migrated (`plan/build_prompts.md`).
 
 - **Frosted glass everywhere.** Shell surfaces and app windows are
   translucent glass with a specular rim. Text sits on denser reading layers
@@ -100,6 +101,8 @@ Useful switches:
 --no-blur
 --no-animations
 --capture FILE.ppm --exit-after-capture
+--open start|quick-settings        (open a shell panel at startup)
+--open-desktop-menu
 ```
 
 Trace output contains protocol metadata only. It never logs clipboard
@@ -264,54 +267,47 @@ shell exits are restarted with bounded exponential backoff without ending the
 desktop session or its application clients. Build the workspace before a direct
 debug launch so `target/debug/crystal-shell` is available beside the compositor.
 
-The trusted protocol also assigns wallpaper, panel, and overlay roles to shell
-`wl_surface` objects. The shell commits a configured PNG wallpaper with
-aspect-cover scaling, falling back to its resize-aware gradient when the file
-is missing or invalid, plus a 48px bottom panel through bounded `wl_shm` buffers, including
-workspace indicators and window slots. The panel refreshes its local clock,
-battery capacity, live default-sink volume/mute state through Crystal's bounded
-in-tree PulseAudio native-protocol client, and network state;
-when wpa_supplicant's control socket is accessible it reads `STATUS` directly
-and shows the connected SSID. Missing or inaccessible optional services render
-explicit unavailable labels. Hovering the audio label and scrolling adjusts
-volume in 5% steps (bounded to 0–150%); primary click toggles mute. Role-aware composition keeps wallpaper below
-application windows, suppresses application decorations on shell layers, and
-places panel/overlay content above them.
+The shell is one `crystal-ui` app on the framework's run loop: one poll set
+(the compositor socket, config inotify, kernel uevents, a PulseAudio
+subscription, the D-Bus notification waker, and child exit notifiers) and one
+retained widget tree per surface. Its surfaces:
 
-The panel is a premultiplied translucent ARGB surface over a cached glass pass.
-Crystal downsamples the underlying region, runs separable blur passes, and
-reuses the result until the pixels, geometry, or configured radius changes.
-The schema-version-1 `blur` value reloads live in the compositor; a value of
-zero bypasses the pass.
+- **Wallpaper:** a one-shot buffer per change (preset gradient or PNG with
+  aspect-cover scaling). Nothing of it stays resident in the shell.
+- **Taskbar:** floating glass 8px from the bottom and sides, 48px high,
+  reserving 64px. Left: workspaces 1–5 plus occupied or active higher ones
+  (scroll to switch) and the tiling/floating button. Centre: Start and the
+  app glyphs with running and focused indicators (click focuses, cycles,
+  switches workspace, minimizes, or launches; middle-click opens a new
+  window; right-click opens "New window" / "Close window"). Right: the status
+  button and the clock with the unread badge.
+- **Start** (Super tap, Super+R, the Start button): search over apps, settings
+  actions, and recent files (`recently-used.xbel`) with arrow keys and Enter,
+  the pinned grid, recent files, the user, and the power menu. The shell owns
+  the search; the compositor only forwards the Super tap and gives Start the
+  keyboard while it is open.
+- **Quick Settings** (status button, Super+A): Wi-Fi, Bluetooth, Do not
+  disturb, and Power saver tiles, brightness and volume sliders, the layout
+  radio cards, and the battery line. These values live in `config.json` and
+  are shared with Refract (`crystal-refract --do-not-disturb on`, `--volume
+  40`, …). Power saver turns blur and motion off, and turns on by itself at
+  15% battery.
 
-`Super+R` toggles a modal full-screen launcher surface and `Escape` closes it.
-While mapped, the compositor prevents pointer and keyboard events from leaking
-to application windows beneath it. The launcher resizes with the nested output,
-redraws from shell state, and is genuinely unmapped with
-`wl_surface.attach(NULL)` when closed. `--open-launcher` opens it at startup for
-deterministic debugging and screenshot capture.
+While a panel is open the compositor sends pointer input only to shell
+popovers and closes the panel on any other click (`set_active_panel`).
+Popovers fade and rise over 160ms; `animations`, `--no-animations`, and Power
+saver make that instant. `--open start|quick-settings` and
+`--open-desktop-menu` open a panel at startup for goldens.
 
-Launcher mapping and dismissal use a reversible 180ms cubic ease-out fade with
-premultiplied alpha. The schema-version-1 `animations` setting applies live;
-`--no-animations` is a session-wide hard override and is preserved when the
-supervisor restarts the shell.
-
-Launcher entries are discovered from the XDG application data directories with
-desktop-ID override precedence. Hidden and non-application entries are omitted;
-`Exec` quoting and field codes are parsed without invoking a command shell.
-PNG `Icon` entries are resolved from XDG icon themes and pixmaps, decoded into
-premultiplied ARGB, cached, and aspect-contained in launcher and desktop tiles.
-SVG, JPEG, and animated image decoding remain outside V1.
-Physical typing filters entries case-insensitively, arrow keys move the paged
-selection, and `Enter` launches the selected command with Crystal's inner
-`WAYLAND_DISPLAY` inherited by the child.
-
-Discovered applications are also exposed on a dedicated premultiplied-ARGB
-desktop surface between the wallpaper and application layers. Its adaptive grid
-respects the panel reservation, blends shadows and labels over the wallpaper,
-and receives normal `wl_pointer` events from the compositor. Single click
-updates shell-owned selection state; a second click on the same icon within
-500ms launches it.
+Status values come from events: battery and backlight from kernel uevents
+(after a burst the socket leaves the poll set until the next minute, so a
+battery driver that reports twice a second costs one wakeup a minute), volume
+from PulseAudio subscribe events, and configuration from inotify. Network
+state has no event source and is sampled on the clock's minute boundary and
+when Quick Settings opens. The clock wakes once a minute, on the minute.
+Wi-Fi and Bluetooth tiles record the user's choice; Crystal has no radio
+control API yet. Sleep, Restart, and Shut down act on the machine only in a
+DRM session; nested and headless sessions end the Crystal session instead.
 
 Notifications use a dedicated bounded ARGB shell role placed at the top-right,
 so they receive pointer input only inside their visible geometry. Up to four

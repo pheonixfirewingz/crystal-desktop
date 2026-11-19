@@ -6,7 +6,7 @@ use crate::icon::{IconCache, IconName};
 use crate::text::{TextEngine, TextStyle};
 use crate::theme::{Theme, blend_over, with_alpha_factor};
 use crate::tree::{CachedText, WidgetState};
-use crate::widgets::{InteractionProps, LeafDiff, get_or_layout_text, paint_icon_and_label};
+use crate::widgets::{Interaction, LeafDiff, get_or_layout_text, paint_icon_and_label};
 use crystal_renderer::Canvas;
 
 /// Pill-shaped chip / toggle pill (`28px` high on desktop, `36px` compact).
@@ -78,17 +78,18 @@ impl<Msg> Chip<Msg> {
             })
     }
 
-    pub(crate) fn interaction(&self) -> InteractionProps<Msg>
+    pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,
     {
         if self.disabled {
-            return InteractionProps::default();
+            return Interaction::default();
         }
-        InteractionProps {
+        Interaction {
             click: self.on_click.clone(),
             double_click: None,
             long_press: self.on_long_press.clone(),
+            ..Interaction::default()
         }
     }
 

@@ -377,6 +377,76 @@ pub mod watch {
     }
 }
 
+pub mod uevent {
+    use super::ffi;
+    use crate::uevent::Uevent;
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::fd::FromRawFd;
+
+    const ENOBUFS: i32 = 105;
+
+    /// Nonblocking `NETLINK_KOBJECT_UEVENT` socket subscribed to the kernel's
+    /// uevent broadcast group.
+    pub struct UeventSocket {
+        file: File,
+    }
+
+    impl std::os::fd::AsFd for UeventSocket {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.file.as_fd()
+        }
+    }
+
+    impl UeventSocket {
+        pub fn open() -> io::Result<Self> {
+            // SAFETY: socket has no pointer arguments and returns a new fd.
+            let fd = ffi::cvt(unsafe {
+                ffi::socket(
+                    ffi::AF_NETLINK,
+                    ffi::SOCK_DGRAM | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
+                    ffi::NETLINK_KOBJECT_UEVENT,
+                )
+            })?;
+            // SAFETY: fd is uniquely owned after a successful socket call.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let address = ffi::SockaddrNl {
+                family: ffi::AF_NETLINK as u16,
+                pad: 0,
+                pid: 0,
+                groups: 1,
+            };
+            // SAFETY: address is a live sockaddr_nl of the length passed.
+            ffi::cvt(unsafe {
+                ffi::bind(fd, &address, std::mem::size_of::<ffi::SockaddrNl>() as u32)
+            })?;
+            Ok(Self { file })
+        }
+
+        /// Reads one pending uevent; `None` once the socket is drained.
+        /// Malformed datagrams are skipped.
+        pub fn read(&mut self) -> io::Result<Option<Uevent>> {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match self.file.read(&mut buffer) {
+                    Ok(0) => return Ok(None),
+                    Ok(length) => {
+                        if let Some(event) = crate::uevent::parse(&buffer[..length]) {
+                            return Ok(Some(event));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    // The receive queue overflowed while nobody read it; the
+                    // lost events are skipped and reading continues.
+                    Err(error) if error.raw_os_error() == Some(ENOBUFS) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+}
+
 pub mod time {
     use super::ffi;
     use crate::time::LocalTime;
@@ -447,6 +517,13 @@ mod tests {
         std::fs::write(directory.join("config.json"), b"{}").unwrap();
         assert!(watcher.changed().unwrap());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn uevent_socket_opens_and_reads_nonblocking() {
+        let mut socket = uevent::UeventSocket::open().unwrap();
+        // Nothing is pending in a quiet test run; the read must not block.
+        while socket.read().unwrap().is_some() {}
     }
 
     #[test]

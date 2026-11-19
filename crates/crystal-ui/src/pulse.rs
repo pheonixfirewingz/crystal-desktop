@@ -1,4 +1,8 @@
-//! Minimal bounded PulseAudio-compatible native-protocol control client.
+//! Minimal bounded PulseAudio-compatible native-protocol client, shared by
+//! the shell's Quick Settings and Refract's Sound page: read and set the
+//! default sink, and subscribe to its changes so volume updates arrive as
+//! descriptor readiness instead of polling.
+use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::net::UnixStream;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +16,10 @@ const COMMAND_GET_SERVER_INFO: u32 = 20;
 const COMMAND_GET_SINK_INFO: u32 = 21;
 const COMMAND_SET_SINK_VOLUME: u32 = 36;
 const COMMAND_SET_SINK_MUTE: u32 = 39;
+const COMMAND_SUBSCRIBE: u32 = 35;
+const COMMAND_SUBSCRIBE_EVENT: u32 = 66;
+const SUBSCRIPTION_MASK_SINK: u32 = 0x0001;
+const SUBSCRIPTION_MASK_SERVER: u32 = 0x0080;
 const PROTOCOL_VERSION: u32 = 15;
 const INVALID_INDEX: u32 = u32::MAX;
 const NORMAL_VOLUME: u32 = 65_536;
@@ -55,7 +63,12 @@ pub fn set_muted(state: &SinkState, muted: bool) -> io::Result<()> {
 
 pub fn adjust_volume(state: &SinkState, delta_percent: i32) -> io::Result<()> {
     let current = state.percent() as i32;
-    let target = (current + delta_percent).clamp(0, 150) as u64;
+    set_volume(state, (current + delta_percent).clamp(0, 150) as u32)
+}
+
+/// Sets every channel of the sink to `percent` (0–150) of normal volume.
+pub fn set_volume(state: &SinkState, percent: u32) -> io::Result<()> {
+    let target = u64::from(percent.min(150));
     let volume = ((target * u64::from(NORMAL_VOLUME) + 50) / 100) as u32;
     let channels = state.volumes.len().clamp(1, 32);
     let mut client = Client::connect()?;
@@ -64,6 +77,39 @@ pub fn adjust_volume(state: &SinkState, delta_percent: i32) -> io::Result<()> {
     request.null_string();
     request.cvolume(&vec![volume; channels]);
     client.request_ack(request)
+}
+
+/// A connection subscribed to sink and server (default-sink) changes.
+/// Register it in the poll set; when it is readable, call [`Self::drain`]
+/// and re-read the sink if it reports a change.
+pub struct Subscription {
+    client: Client,
+}
+
+impl Subscription {
+    pub fn connect() -> io::Result<Self> {
+        let mut client = Client::connect()?;
+        let mut request = Tags::command(COMMAND_SUBSCRIBE, client.next_tag());
+        request.u32(SUBSCRIPTION_MASK_SINK | SUBSCRIPTION_MASK_SERVER);
+        client
+            .request_ack(request)
+            .map_err(|error| contextual("subscribe", error))?;
+        Ok(Self { client })
+    }
+
+    /// Reads one pending packet (the descriptor was readable) and reports
+    /// whether it was a change event. An error means the server went away.
+    pub fn drain(&mut self) -> io::Result<bool> {
+        let bytes = read_packet(&mut self.client.stream)?;
+        let mut packet = TagReader::new(bytes);
+        Ok(packet.u32()? == COMMAND_SUBSCRIBE_EVENT)
+    }
+}
+
+impl AsFd for Subscription {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.client.stream.as_fd()
+    }
 }
 
 struct Client {

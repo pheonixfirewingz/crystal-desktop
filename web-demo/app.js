@@ -52,7 +52,7 @@ const FA = {
   search: 'fa-magnifying-glass', wifi: 'fa-wifi', wifiOff: 'fa-wifi fa-off', volume: 'fa-volume-high', mute: 'fa-volume-xmark',
   battery: 'fa-battery-three-quarters', bt: 'fa-brands fa-bluetooth-b', moon: 'fa-moon', leaf: 'fa-leaf', sun: 'fa-sun',
   power: 'fa-power-off', gear: 'fa-gear', terminal: 'fa-terminal', folder: 'fa-folder', file: 'fa-file', image: 'fa-image',
-  note: 'fa-file-lines', pen: 'fa-pen-to-square', tiling: 'fa-table-columns', floating: 'fa-clone', x: 'fa-xmark', bell: 'fa-bell',
+  note: 'fa-file-lines', pen: 'fa-pen-to-square', x: 'fa-xmark', bell: 'fa-bell',
   home: 'fa-house', download: 'fa-download', trash: 'fa-trash-can', chev: 'fa-chevron-right', back: 'fa-chevron-left',
   monitor: 'fa-display', info: 'fa-circle-info', keyboard: 'fa-keyboard', full: 'fa-expand', plus: 'fa-plus', copy: 'fa-copy',
   appearance: 'fa-circle-half-stroke', menu: 'fa-bars', check: 'fa-check', cut: 'fa-scissors', rename: 'fa-i-cursor',

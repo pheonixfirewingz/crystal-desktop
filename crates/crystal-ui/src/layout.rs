@@ -349,6 +349,21 @@ impl<Msg> Scroll<Msg> {
     }
 }
 
+/// How a pressable [`PanelBox`] paints its interaction states (the web
+/// demo's `.tb-btn`, `.row-btn`, `.qtile`, `.ws`, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PressStyle {
+    /// Transparent; `hover` on hover, `press` when pressed or selected.
+    Ghost,
+    /// Transparent; `hover` on hover or when selected, `press` when pressed.
+    Hover,
+    /// A `hover`-filled field with an `edge` ring; selected adds a 2px
+    /// `accent` ring over a faint accent fill.
+    Field,
+    /// Solid `accent` (the active workspace); hover and press shade it.
+    Accent,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PanelBoxProps {
     pub background: Option<ColorToken>,
@@ -356,6 +371,9 @@ pub struct PanelBoxProps {
     pub radii: Radii,
     pub padding: Insets,
     pub glass: WidgetGlass,
+    /// Paints hover, press, and selection states (see [`PressStyle`]).
+    pub press: Option<PressStyle>,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -373,9 +391,23 @@ impl<Msg> PanelBox<Msg> {
                 radii: Radii::ZERO,
                 padding: Insets::ZERO,
                 glass: WidgetGlass::None,
+                press: None,
+                selected: false,
             },
             child,
         }
+    }
+
+    /// Makes the box paint interaction states. Give the node messages with
+    /// [`Node::on_click`] and friends.
+    pub fn pressable(mut self, style: PressStyle) -> Self {
+        self.props.press = Some(style);
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.props.selected = selected;
+        self
     }
 
     pub fn with_background(mut self, token: ColorToken) -> Self {
@@ -471,6 +503,8 @@ impl ContainerKind {
                     || a.border != b.border
                     || a.radii != b.radii
                     || a.glass != b.glass
+                    || a.press != b.press
+                    || a.selected != b.selected
                 {
                     LeafDiff::PaintOnly
                 } else {
@@ -515,6 +549,29 @@ pub fn layout_tree<Msg: Clone>(
         Rect::new(0.0, 0.0, viewport.width, viewport.height),
         &cx,
     );
+}
+
+/// The natural size of `tree`'s root at `width` (height unconstrained), for
+/// surfaces that fit their content.
+pub fn natural_size<Msg: Clone>(
+    tree: &mut Tree<Msg>,
+    width: f32,
+    scale: Scale,
+    breakpoint: Breakpoint,
+    text: &TextEngine,
+    theme: &Theme,
+) -> Size {
+    let Some(root) = tree.root else {
+        return Size::ZERO;
+    };
+    let cx = LayoutCx {
+        scale,
+        breakpoint,
+        text,
+        theme,
+    };
+    let constraints = Constraints::new(Size::new(width, 0.0), Size::new(width, f32::INFINITY));
+    measure_node(tree, root, constraints, &cx)
 }
 
 fn measure_node<Msg: Clone>(
@@ -1220,12 +1277,13 @@ fn paint_node<Msg: Clone>(
     breakpoint: Breakpoint,
     now: Instant,
 ) {
-    let (rect, bounds, surface, kind_clone, state, children) = {
+    let (rect, padding, bounds, surface, kind_clone, state, children) = {
         let Some(node) = tree.node(idx) else {
             return;
         };
         (
             node.cached_rect,
+            node.layout.padding,
             node.paint_bounds(),
             node.surface,
             node.kind.clone(),
@@ -1257,9 +1315,10 @@ fn paint_node<Msg: Clone>(
     match kind_clone {
         NodeKind::Leaf(leaf) => {
             let mut cached_text = tree.node_mut(idx).and_then(|n| n.cached_text.take());
+            // A leaf's padding is space around it, not part of what it paints.
             leaf.paint(
                 canvas,
-                rect,
+                rect.inset(padding),
                 scale,
                 breakpoint,
                 &state,
@@ -1280,10 +1339,25 @@ fn paint_node<Msg: Clone>(
             if let Some(border) = props.border {
                 canvas.inner_stroke(rect_px, radii_px, InnerStroke::Full, theme.color(border));
             }
+            if let Some(style) = props.press {
+                paint_press(
+                    canvas,
+                    rect_px,
+                    radii_px,
+                    style,
+                    props.selected,
+                    &state,
+                    theme,
+                );
+            }
             for child in children {
                 paint_node(
                     tree, child, canvas, clip_px, theme, text, icons, scale, breakpoint, now,
                 );
+            }
+            if props.press.is_some() && state.focus_visible {
+                canvas.set_clip(clip_px);
+                crate::event::draw_focus_ring(canvas, rect, props.radii, scale, theme.tokens());
             }
         }
         NodeKind::Container(ContainerKind::Scroll(props)) => {
@@ -1304,6 +1378,71 @@ fn paint_node<Msg: Clone>(
                 paint_node(
                     tree, child, canvas, clip_px, theme, text, icons, scale, breakpoint, now,
                 );
+            }
+        }
+    }
+}
+
+fn paint_press(
+    canvas: &mut Canvas<'_>,
+    rect_px: crystal_renderer::Rect,
+    radii_px: CornerRadii,
+    style: PressStyle,
+    selected: bool,
+    state: &crate::tree::WidgetState,
+    theme: &Theme,
+) {
+    let tokens = theme.tokens();
+    let overlay = if state.pressed {
+        Some(tokens.press)
+    } else if state.hovered {
+        Some(tokens.hover)
+    } else {
+        None
+    };
+    match style {
+        PressStyle::Ghost => {
+            let fill = if state.pressed || selected {
+                Some(tokens.press)
+            } else {
+                overlay
+            };
+            if let Some(fill) = fill {
+                canvas.rounded_fill_corners(rect_px, radii_px, fill);
+            }
+        }
+        PressStyle::Hover => {
+            let fill = if state.pressed {
+                Some(tokens.press)
+            } else if state.hovered || selected {
+                Some(tokens.hover)
+            } else {
+                None
+            };
+            if let Some(fill) = fill {
+                canvas.rounded_fill_corners(rect_px, radii_px, fill);
+            }
+        }
+        PressStyle::Field => {
+            let base = if selected {
+                with_alpha_factor(tokens.accent, 0.10)
+            } else {
+                tokens.hover
+            };
+            canvas.rounded_fill_corners(rect_px, radii_px, base);
+            if let Some(overlay) = overlay {
+                canvas.rounded_fill_corners(rect_px, radii_px, overlay);
+            }
+            if selected {
+                canvas.rounded_border_corners(rect_px, radii_px, 2.0, tokens.accent);
+            } else {
+                canvas.inner_stroke(rect_px, radii_px, InnerStroke::Full, tokens.edge);
+            }
+        }
+        PressStyle::Accent => {
+            canvas.rounded_fill_corners(rect_px, radii_px, tokens.accent);
+            if let Some(overlay) = overlay {
+                canvas.rounded_fill_corners(rect_px, radii_px, overlay);
             }
         }
     }

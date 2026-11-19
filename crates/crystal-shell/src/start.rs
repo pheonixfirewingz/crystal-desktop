@@ -1,272 +1,384 @@
-//! The Windows 11-style start menu: search, a pinned grid (or filtered
-//! results while typing), and a footer with the user and power button.
+//! Start (`plan/ui_design_spec.md`, "Start menu"): a 600px glass popover
+//! 8px above the taskbar with search, the pinned grid, recent files, the
+//! user, and the power menu. The shell owns the search; the compositor only
+//! forwards the Super tap and gives Start the keyboard while it is open.
 
-use crate::View;
-use crate::apps::AppEntry;
-use crate::ui::{self, BODY, Painter, TITLE};
-use crystal_renderer::{Rect, Theme, icon};
+use crate::recent::{self, RecentFile};
+use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
+use crystal_ui::geom::Insets;
+use crystal_ui::icon::{IconName, app_glyph};
+use crystal_ui::layout::{Align, Column, Grid, Justify, Row, Scroll};
+use crystal_ui::text::{FontWeight, TextStyle};
+use crystal_ui::theme::ColorToken;
+use crystal_ui::tree::Node;
+use crystal_ui::widgets::{
+    Avatar, Diagram, DiagramKind, Divider, Icon, IconButton, Label, SearchField, app_tile,
+    file_icon, icon_chip, list_row, popover, section_header, tile_grid,
+};
 
-const MARGIN: u32 = 20;
-const PADDING: i32 = 24;
-const COLUMNS: u32 = 6;
-const CELL: u32 = 88;
-const ROW: u32 = 44;
-const FOOTER: u32 = 56;
-const SEARCH_HEIGHT: u32 = 40;
+/// Longest query kept.
+const MAX_QUERY: usize = 128;
+/// Height of the area under the search field. Search results scroll inside
+/// it, so typing never resizes Start.
+const BODY_HEIGHT: f32 = 228.0;
 
+/// Settings actions offered by search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hit {
-    /// Index into the current matches.
+pub enum Action {
+    UseTiling,
+    UseFloating,
+    ChangeWallpaper,
+    DoNotDisturb,
+    PowerSaver,
+}
+
+struct ActionInfo {
+    action: Action,
+    label: &'static str,
+    detail: &'static str,
+    icon: IconName,
+    keywords: &'static str,
+    desktop_only: bool,
+}
+
+const ACTIONS: [ActionInfo; 5] = [
+    ActionInfo {
+        action: Action::UseTiling,
+        label: "Use tiling layout",
+        detail: "Windows",
+        icon: IconName::TableColumns,
+        keywords: "tiling tile layout hyprland dwindle",
+        desktop_only: true,
+    },
+    ActionInfo {
+        action: Action::UseFloating,
+        label: "Use floating windows",
+        detail: "Windows",
+        icon: IconName::Clone,
+        keywords: "floating float windows layout overlap",
+        desktop_only: true,
+    },
+    ActionInfo {
+        action: Action::ChangeWallpaper,
+        label: "Change wallpaper",
+        detail: "Appearance follows it",
+        icon: IconName::Image,
+        keywords: "wallpaper background dark light theme mode appearance",
+        desktop_only: false,
+    },
+    ActionInfo {
+        action: Action::DoNotDisturb,
+        label: "Do not disturb",
+        detail: "Notifications",
+        icon: IconName::Moon,
+        keywords: "focus dnd notifications quiet silence",
+        desktop_only: false,
+    },
+    ActionInfo {
+        action: Action::PowerSaver,
+        label: "Power saver",
+        detail: "Power",
+        icon: IconName::Leaf,
+        keywords: "battery power saver energy",
+        desktop_only: false,
+    },
+];
+
+/// Something Start can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// An app, by index into the shell's app list.
     App(usize),
-    Power,
+    Action(Action),
+    /// A recent file, by index into [`StartState::recent`].
+    Recent(usize),
 }
 
-pub struct Layout {
-    /// The menu panel in surface coordinates.
-    pub panel: Rect,
-    pub size: (u32, u32),
-    pub position: (i32, i32),
-    pub search: Rect,
-    /// One rectangle per visible match, in match order.
-    pub entries: Vec<Rect>,
-    pub grid: bool,
-    pub power: Rect,
+#[derive(Debug, Default)]
+pub struct StartState {
+    pub query: String,
+    /// Keyboard selection; search starts on the first result.
+    pub selection: Option<usize>,
+    pub recent: Vec<RecentFile>,
 }
 
-impl Layout {
-    pub fn new(view: &View<'_>, matches: usize, searching: bool) -> Self {
-        let width = 600.min(view.output.0.saturating_sub(24)).max(320);
-        let available = view
-            .output
-            .1
-            .saturating_sub(Theme::TOP_BAR_HEIGHT + Theme::DOCK_RESERVE + 24);
-        let height = 640.min(available).max(280);
-        let panel = Rect {
-            x: MARGIN as i32,
-            y: MARGIN as i32,
-            width,
-            height,
-        };
-        let size = (width + MARGIN * 2, height + MARGIN * 2);
-        let position = (
-            (view.output.0 as i32 - size.0 as i32) / 2,
-            view.output.1 as i32 - Theme::DOCK_RESERVE as i32 - 2 - height as i32 - MARGIN as i32,
-        );
-        let search = Rect {
-            x: panel.x + PADDING,
-            y: panel.y + PADDING,
-            width: width - PADDING as u32 * 2,
-            height: SEARCH_HEIGHT,
-        };
-        let body_top = search.y + SEARCH_HEIGHT as i32 + 52;
-        let body_bottom = panel.y + height as i32 - FOOTER as i32 - 8;
-        let entries = if searching {
-            let rows = ((body_bottom - body_top).max(0) as u32 / ROW) as usize;
-            (0..matches.min(rows))
-                .map(|index| Rect {
-                    x: search.x,
-                    y: body_top + (index as u32 * ROW) as i32,
-                    width: search.width,
-                    height: ROW,
+impl StartState {
+    /// Resets the search and re-reads the recent list as Start opens.
+    pub fn open(&mut self, _compact: bool) {
+        self.query.clear();
+        self.selection = None;
+        self.recent = recent::recent_files();
+    }
+
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// The runnable items in display order: the pinned apps when idle, or
+    /// the results grouped as apps, settings actions, then recent files.
+    pub fn items(&self, apps: &[crate::AppEntry], compact: bool) -> Vec<Item> {
+        if !self.searching() {
+            return apps
+                .iter()
+                .enumerate()
+                .filter(|(_, app)| app.id.starts_with("crystal."))
+                .map(|(index, _)| Item::App(index))
+                .collect();
+        }
+        let query = self.query.trim().to_lowercase();
+        let mut items: Vec<Item> = crate::apps::matching_apps(apps, &query)
+            .into_iter()
+            .map(Item::App)
+            .collect();
+        items.extend(
+            ACTIONS
+                .iter()
+                .filter(|info| !(info.desktop_only && compact))
+                .filter(|info| {
+                    format!("{} {}", info.label, info.keywords)
+                        .to_lowercase()
+                        .contains(&query)
                 })
-                .collect()
-        } else {
-            let grid_x = panel.x + (width as i32 - (COLUMNS * CELL) as i32) / 2;
-            let rows = ((body_bottom - body_top).max(0) as u32 / CELL) as usize;
-            (0..matches.min(rows * COLUMNS as usize))
-                .map(|index| Rect {
-                    x: grid_x + (index as u32 % COLUMNS * CELL) as i32,
-                    y: body_top + (index as u32 / COLUMNS * CELL) as i32,
-                    width: CELL,
-                    height: CELL,
-                })
-                .collect()
-        };
-        let footer_y = panel.y + height as i32 - FOOTER as i32;
-        let power = Rect {
-            x: panel.x + width as i32 - PADDING - 32,
-            y: footer_y + (FOOTER as i32 - 32) / 2,
-            width: 32,
-            height: 32,
-        };
-        Self {
-            panel,
-            size,
-            position,
-            search,
-            entries,
-            grid: !searching,
-            power,
+                .map(|info| Item::Action(info.action)),
+        );
+        items.extend(
+            self.recent
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| file.name.to_lowercase().contains(&query))
+                .map(|(index, _)| Item::Recent(index)),
+        );
+        items
+    }
+
+    pub fn selected_item(&self, apps: &[crate::AppEntry], compact: bool) -> Option<Item> {
+        let items = self.items(apps, compact);
+        match self.selection {
+            Some(index) => items.get(index).copied(),
+            None if self.searching() => items.first().copied(),
+            None => None,
         }
     }
 
-    pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        let inside = |rect: &Rect| {
-            x >= rect.x
-                && x < rect.x + rect.width as i32
-                && y >= rect.y
-                && y < rect.y + rect.height as i32
-        };
-        if inside(&self.power) {
-            return Some(Hit::Power);
+    pub fn type_char(&mut self, character: char) {
+        if self.query.chars().count() < MAX_QUERY && !character.is_control() {
+            self.query.push(character);
+            self.selection = Some(0);
         }
-        self.entries.iter().position(inside).map(Hit::App)
+    }
+
+    pub fn backspace(&mut self) {
+        self.query.pop();
+        self.selection = self.searching().then_some(0);
     }
 }
 
-pub struct Menu<'a> {
-    pub matches: &'a [&'a AppEntry],
-    pub query: &'a str,
-    pub selection: usize,
-    pub hover: Option<Hit>,
+fn action_info(action: Action) -> &'static ActionInfo {
+    ACTIONS
+        .iter()
+        .find(|info| info.action == action)
+        .unwrap_or(&ACTIONS[0])
 }
 
-pub fn render(view: &View<'_>, layout: &Layout, menu: &Menu<'_>) -> Painter {
-    let tokens = view.tokens;
-    let mut painter = Painter::new(layout.size.0, layout.size.1);
-    painter.shadow(layout.panel, Theme::DOCK_RADIUS, &tokens);
-    painter.glass(layout.panel, Theme::DOCK_RADIUS, &tokens, true);
-
-    // Search field.
-    painter.fill(layout.search, Theme::CONTROL_RADIUS, tokens.hover);
-    painter.canvas().rounded_border(
-        Rect {
-            height: layout.search.height,
-            ..layout.search
-        },
-        Theme::CONTROL_RADIUS,
-        1,
-        tokens.accent,
-    );
-    icon::search(
-        &mut painter.canvas(),
-        layout.search.x + 14,
-        layout.search.y + 12,
-        16,
-        tokens.text_2,
-    );
-    let text_y = layout.search.y + Painter::baseline_in(SEARCH_HEIGHT, BODY);
-    if menu.query.is_empty() {
-        painter.text(
-            layout.search.x + 42,
-            text_y,
-            "Search apps",
-            BODY,
-            tokens.text_2,
-        );
-    } else {
-        let end = painter.text(layout.search.x + 42, text_y, menu.query, BODY, tokens.text);
-        painter.fill(
-            Rect {
-                x: end + 2,
-                y: layout.search.y + 11,
-                width: 2,
-                height: SEARCH_HEIGHT - 22,
-            },
-            1,
-            tokens.accent,
-        );
+/// The user's display name: the passwd full name, else the login name.
+fn user_name() -> String {
+    if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
+        return "Crystal user".into();
     }
-
-    let header = if layout.grid {
-        "Pinned"
+    let login = std::env::var("USER").unwrap_or_default();
+    let full = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|passwd| {
+            passwd.lines().find_map(|line| {
+                let mut fields = line.split(':');
+                (fields.next()? == login)
+                    .then(|| fields.nth(3))
+                    .flatten()
+                    .and_then(|gecos| gecos.split(',').next())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+    full.unwrap_or(if login.is_empty() {
+        "Crystal user".into()
     } else {
-        "Best matches"
-    };
-    painter.text(
-        layout.search.x + 4,
-        layout.search.y + SEARCH_HEIGHT as i32 + 18,
-        header,
-        TITLE,
-        tokens.text,
-    );
-    if menu.matches.is_empty() {
-        painter.text_centered(
-            layout.panel.x + layout.panel.width as i32 / 2,
-            layout.search.y + SEARCH_HEIGHT as i32 + 80,
-            "No apps match your search",
-            BODY,
-            tokens.text_2,
-        );
-    }
-    for (index, (app, rect)) in menu.matches.iter().zip(&layout.entries).enumerate() {
-        let highlight = Rect {
-            x: rect.x + 2,
-            y: rect.y + 2,
-            width: rect.width - 4,
-            height: rect.height - 4,
-        };
-        if index == menu.selection {
-            painter.fill(highlight, 10, tokens.press);
-        } else if menu.hover == Some(Hit::App(index)) {
-            painter.fill(highlight, 10, tokens.hover);
+        login
+    })
+}
+
+fn result_row(shell: &Shell, item: Item, selected: bool) -> Node<Msg> {
+    let msg = Msg::Run(item);
+    match item {
+        Item::App(index) => {
+            let app = &shell.apps[index];
+            let (glyph, color) = app_glyph(&app.id);
+            list_row(
+                Node::icon(
+                    Icon::new(glyph)
+                        .with_size(20.0)
+                        .with_box_size(28.0)
+                        .with_color(color),
+                ),
+                &app.name,
+                &format!("App · {}", app.kind),
+                selected,
+                msg,
+            )
         }
-        if layout.grid {
-            painter.app_icon(Some(app), &app.name, rect.x + 22, rect.y + 10, 44);
-            painter.text_centered(
-                rect.x + CELL as i32 / 2,
-                rect.y + 60,
-                &ui::ellipsize(&app.name, BODY - 1, CELL as i32 - 8),
-                BODY - 1,
-                tokens.text,
-            );
-        } else {
-            painter.app_icon(Some(app), &app.name, rect.x + 8, rect.y + 6, 32);
-            painter.text(
-                rect.x + 52,
-                rect.y + Painter::baseline_in(ROW, BODY),
-                &ui::ellipsize(&app.name, BODY, rect.width as i32 - 64),
-                BODY,
-                tokens.text,
-            );
+        Item::Action(action) => {
+            let info = action_info(action);
+            // Layout actions show the layout diagrams, as everywhere else.
+            let chip = match action {
+                Action::UseTiling | Action::UseFloating => {
+                    let kind = if action == Action::UseTiling {
+                        DiagramKind::Tiling
+                    } else {
+                        DiagramKind::Floating
+                    };
+                    icon_chip(Node::diagram(Diagram::glyph(kind, 16, ColorToken::Text2)))
+                }
+                _ => file_icon(info.icon),
+            };
+            list_row(chip, info.label, info.detail, selected, msg)
+        }
+        Item::Recent(index) => {
+            let file = &shell.start.recent[index];
+            list_row(
+                file_icon(file.icon()),
+                &file.name,
+                &format!("File · {}", file.folder),
+                selected,
+                msg,
+            )
         }
     }
+}
 
-    // Footer: user and power.
-    let footer_y = layout.panel.y + layout.panel.height as i32 - FOOTER as i32;
-    painter.fill(
-        Rect {
-            x: layout.panel.x,
-            y: footer_y,
-            width: layout.panel.width,
-            height: 1,
-        },
-        0,
-        tokens.edge,
-    );
-    let user = std::env::var("USER").unwrap_or_else(|_| "User".into());
-    let avatar = (layout.panel.x + PADDING + 16, footer_y + FOOTER as i32 / 2);
-    painter
-        .canvas()
-        .circle(avatar.0 as f32, avatar.1 as f32, 16.0, tokens.accent);
-    painter.text_centered(
-        avatar.0,
-        avatar.1 - 9,
-        &user
-            .chars()
-            .next()
-            .unwrap_or('U')
-            .to_uppercase()
-            .to_string(),
-        TITLE,
-        tokens.on_accent,
-    );
-    painter.text(
-        avatar.0 + 26,
-        footer_y + Painter::baseline_in(FOOTER, BODY),
-        &user,
-        BODY,
-        tokens.text,
-    );
-    if menu.hover == Some(Hit::Power) {
-        painter.fill(layout.power, Theme::CONTROL_RADIUS, tokens.hover);
+fn idle_body(shell: &Shell, compact: bool) -> Node<Msg> {
+    let pinned = shell.start.items(&shell.apps, compact);
+    let tiles = pinned
+        .iter()
+        .enumerate()
+        .filter_map(|(position, item)| {
+            let Item::App(index) = *item else {
+                return None;
+            };
+            let app = &shell.apps[index];
+            let (glyph, color) = app_glyph(&app.id);
+            Some(app_tile(
+                glyph,
+                color,
+                &app.name,
+                shell.start.selection == Some(position),
+                Msg::Run(*item),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let count = tiles.len();
+    let recent = shell
+        .start
+        .recent
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            list_row(
+                file_icon(file.icon()),
+                &file.name,
+                &file.folder,
+                false,
+                Msg::Run(Item::Recent(index)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut children = vec![
+        section_header(
+            "Pinned",
+            Some(&format!("{count} app{}", if count == 1 { "" } else { "s" })),
+        ),
+        tile_grid(if compact { 4 } else { 6 }, tiles),
+    ];
+    if !recent.is_empty() {
+        children.push(section_header("Recent", None).padding(Insets::new(4.0, 0.0, 0.0, 0.0)));
+        children.push(Node::grid(
+            Grid::fixed(if compact { 1 } else { 2 }, recent).with_gap(4.0),
+        ));
     }
-    icon::power(
-        &mut painter.canvas(),
-        layout.power.x + 8,
-        layout.power.y + 8,
-        16,
-        tokens.text,
+    Node::column(Column::new(children))
+}
+
+fn search_body(shell: &Shell, compact: bool) -> Node<Msg> {
+    let items = shell.start.items(&shell.apps, compact);
+    if items.is_empty() {
+        return Node::label(
+            Label::new(format!("Nothing matches “{}”.", shell.start.query.trim())).secondary(),
+        )
+        .padding(Insets::xy(10.0, 12.0));
+    }
+    let selection = shell.start.selection.unwrap_or(0);
+    let rows = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| result_row(shell, *item, index == selection))
+        .collect();
+    Node::scroll(Scroll::vertical(Node::column(
+        Column::new(rows).with_gap(2.0),
+    )))
+}
+
+pub fn view(shell: &Shell) -> Node<Msg> {
+    let compact = shell.compact();
+    let search = Node::search_field(
+        SearchField::new(&shell.start.query, "Search apps, settings and files").focused(true),
     );
-    painter
+    let body = if shell.start.searching() {
+        search_body(shell, compact)
+    } else {
+        idle_body(shell, compact)
+    }
+    .height_px(BODY_HEIGHT)
+    .fill_width();
+    let name = user_name();
+    let footer = Node::column(Column::new(vec![
+        Node::divider(Divider::horizontal()),
+        Node::row(
+            Row::new(vec![
+                Node::row(
+                    Row::new(vec![
+                        Node::avatar(Avatar::new(&name, 30.0)),
+                        Node::label(
+                            Label::new(&name)
+                                .with_style(TextStyle::body().with_weight(FontWeight::Medium)),
+                        ),
+                    ])
+                    .with_gap(10.0)
+                    .with_align(Align::Center),
+                ),
+                Node::icon_button(
+                    IconButton::new(IconName::PowerOff, "Power options")
+                        .with_icon_size(14.0)
+                        .on_click(Msg::StartPower),
+                ),
+            ])
+            .with_align(Align::Center)
+            .with_justify(Justify::SpaceBetween)
+            .with_padding(Insets::xy(20.0, 10.0)),
+        )
+        .fill_width(),
+    ]));
+    let content = Node::column(Column::new(vec![
+        Node::column(
+            Column::new(vec![search, body])
+                .with_gap(16.0)
+                .with_padding(Insets::new(20.0, 20.0, 16.0, 20.0)),
+        ),
+        footer,
+    ]));
+    Node::column(
+        Column::new(vec![popover(content, 0.0).fill_width()]).with_padding(Insets::new(
+            SHADOW_TOP as f32,
+            SHADOW_SIDE as f32,
+            SHADOW_BOTTOM as f32,
+            SHADOW_SIDE as f32,
+        )),
+    )
 }

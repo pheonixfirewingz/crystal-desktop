@@ -9,6 +9,7 @@
 //! - Adaptive [`theme`] consumer (`crystal_theme_v1`) and glass declarations (`crystal_glass_v1`)
 //! - Font Awesome SVG [`icon`] rasterizer and 1 MB LRU cache
 //! - Deadline-driven [`anim`] engine (`cubic-bezier(0.2, 0.8, 0.2, 1)`)
+//! - PulseAudio default-sink control and change subscription ([`pulse`])
 //! - Basic [`widgets`] (`Label`, `Icon`, `Button`, `IconButton`, `Chip`, `Divider`)
 
 pub mod anim;
@@ -18,6 +19,7 @@ pub mod event;
 pub mod geom;
 pub mod icon;
 pub mod layout;
+pub mod pulse;
 pub mod text;
 pub mod theme;
 pub mod tree;
@@ -25,14 +27,14 @@ pub mod widgets;
 
 use anim::{Animator, MotionPolicy};
 use client::{RuntimeEvent, WaylandRuntime};
-pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec};
+pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use crystal_renderer::{Canvas, GlassRegion, Tokens};
 use crystal_sys::fd::BorrowedFd;
-use event::{Breakpoint, InputState, Key, Modifiers, PointerButton};
+use event::{Breakpoint, InputState, Key, KeyEvent, Modifiers, PointerButton};
 use geom::{DamageList, Point, Scale, Size};
 use icon::IconCache;
-use layout::{Axis, layout_tree, paint_tree};
-use std::collections::BTreeMap;
+use layout::{Axis, layout_tree, natural_size, paint_tree};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -162,8 +164,31 @@ impl<'a, Msg> ViewCx<'a, Msg> {
 #[derive(Clone, Debug)]
 enum SurfaceAction {
     Open(SurfaceId, SurfaceSpec),
+    OpenBuffer(SurfaceId, SurfaceSpec),
     Close(SurfaceId),
     Invalidate(SurfaceId, Redraw),
+    Commit {
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        argb: bool,
+        pixels: Vec<u32>,
+    },
+    Place(SurfaceId, i32, i32),
+    Resize(SurfaceId, u32, u32),
+    Opacity(SurfaceId, f32),
+    Fit(SurfaceId, Fit),
+    ShellRequest(u16, Vec<WireArg>),
+}
+
+/// Placement of a shell surface whose height follows its content: `x` and
+/// `y` in output logical pixels, with `y` its bottom edge when
+/// `from_bottom` (panels above the taskbar) and its top edge otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fit {
+    pub x: i32,
+    pub y: i32,
+    pub from_bottom: bool,
 }
 
 /// Mutable action queue provided to [`App::update`], [`App::on_source`], and
@@ -207,6 +232,60 @@ impl UpdateCx {
         self.actions.push(SurfaceAction::Invalidate(id, redraw));
     }
 
+    /// Opens a surface without a widget tree; fill it with
+    /// [`Self::commit_buffer`]. Nothing of it stays resident in the client.
+    pub fn open_buffer_surface(&mut self, id: SurfaceId, spec: SurfaceSpec) {
+        self.actions.push(SurfaceAction::OpenBuffer(id, spec));
+    }
+
+    /// Commits a whole buffer to a surface opened with
+    /// [`Self::open_buffer_surface`]. The pixels are freed once sent.
+    pub fn commit_buffer(
+        &mut self,
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        argb: bool,
+        pixels: Vec<u32>,
+    ) {
+        self.actions.push(SurfaceAction::Commit {
+            id,
+            width,
+            height,
+            argb,
+            pixels,
+        });
+    }
+
+    /// Moves a shell surface (`SurfaceRoleSpec::Shell`) on the output.
+    pub fn place_surface(&mut self, id: SurfaceId, x: i32, y: i32) {
+        self.actions.push(SurfaceAction::Place(id, x, y));
+    }
+
+    /// Resizes a surface the client sizes itself (shell and raw surfaces),
+    /// in logical pixels.
+    pub fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {
+        self.actions.push(SurfaceAction::Resize(id, width, height));
+    }
+
+    /// Fades a whole surface (popover motion). Changing it repaints nothing;
+    /// the retained pixels are re-sent scaled by `opacity`.
+    pub fn set_surface_opacity(&mut self, id: SurfaceId, opacity: f32) {
+        self.actions.push(SurfaceAction::Opacity(id, opacity));
+    }
+
+    /// Makes a shell surface's height follow its content after each layout
+    /// and keeps it placed by `fit` (call again to move it, e.g. while a
+    /// popover rises).
+    pub fn fit_surface(&mut self, id: SurfaceId, fit: Fit) {
+        self.actions.push(SurfaceAction::Fit(id, fit));
+    }
+
+    /// Sends a raw `crystal_shell_v1` request (trusted shell only).
+    pub fn shell_request(&mut self, opcode: u16, args: Vec<WireArg>) {
+        self.actions.push(SurfaceAction::ShellRequest(opcode, args));
+    }
+
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
         self.motion_policy = Some(policy);
     }
@@ -241,6 +320,42 @@ pub trait App {
     }
 
     fn update(&mut self, msg: Self::Msg, cx: &mut UpdateCx) -> Redraw;
+
+    /// Called once after the initial surfaces exist, before the first wait.
+    fn init(&mut self, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// A button press on a surface opened with
+    /// [`UpdateCx::open_buffer_surface`] (it has no widget tree), at
+    /// surface-local logical `(x, y)`.
+    fn on_buffer_press(
+        &mut self,
+        _surface: SurfaceId,
+        _button: PointerButton,
+        _x: f32,
+        _y: f32,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        Redraw::None
+    }
+
+    /// A raw `crystal_shell_v1` event (trusted shell only).
+    fn on_protocol(&mut self, _opcode: u16, _body: &[u8], _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// A key press or release on `surface`, offered before widget keyboard
+    /// handling (Tab focus, Enter/Space activation). Return `Some` to
+    /// consume it.
+    fn on_key(
+        &mut self,
+        _surface: SurfaceId,
+        _key: &KeyEvent,
+        _cx: &mut UpdateCx,
+    ) -> Option<Redraw> {
+        None
+    }
 
     fn sources(&self) -> SourceSet<'_> {
         SourceSet::new()
@@ -292,6 +407,12 @@ pub struct SurfaceState<Msg> {
     pub configured: bool,
     pub view_dirty: bool,
     pub frame_pending: bool,
+    /// Whole-surface opacity applied when pixels are sent (popover fades).
+    pub opacity: f32,
+    /// Content-fitted placement (see [`UpdateCx::fit_surface`]).
+    pub fit: Option<Fit>,
+    fit_dirty: bool,
+    placed: Option<(i32, i32)>,
     pixels: Vec<u32>,
     damage: DamageList,
     last_glass_regions: Vec<GlassRegion>,
@@ -315,6 +436,10 @@ impl<Msg> SurfaceState<Msg> {
             configured: false,
             view_dirty: true,
             frame_pending: false,
+            opacity: 1.0,
+            fit: None,
+            fit_dirty: false,
+            placed: None,
             pixels: vec![0; w as usize * h as usize],
             damage: DamageList::new(),
             last_glass_regions: Vec::new(),
@@ -360,6 +485,15 @@ impl<Msg> SurfaceState<Msg> {
                 height: h,
             });
             self.view_dirty = true;
+        }
+    }
+
+    /// Sets the whole-surface opacity; a change re-sends every pixel.
+    pub fn set_opacity(&mut self, opacity: f32) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if (opacity - self.opacity).abs() > f32::EPSILON {
+            self.opacity = opacity;
+            self.damage.push(self.full_rect_px());
         }
     }
 
@@ -524,10 +658,10 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
             .render(&mut self.text, &mut self.icons, self.now)
     }
 
-    pub fn pointer_move(&mut self, x: f32, y: f32) {
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> Vec<Msg> {
         self.surface
             .input
-            .pointer_motion(&mut self.surface.tree, Point::new(x, y));
+            .pointer_motion(&mut self.surface.tree, Point::new(x, y))
     }
 
     pub fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> Vec<Msg> {
@@ -608,6 +742,9 @@ pub struct RunOptions {
     pub scale: Scale,
     pub font_override: Option<Arc<[u8]>>,
     pub stats: Option<Arc<RunStats>>,
+    /// An already-connected compositor socket (the trusted shell's inherited
+    /// descriptor) used instead of `WAYLAND_DISPLAY`.
+    pub stream: Option<Arc<crystal_sys::net::UnixStream>>,
 }
 
 /// Runs `app` with a primary surface over the ambient Wayland display.
@@ -622,9 +759,10 @@ pub fn run_with_options<A: App>(
     options: RunOptions,
     mut app: A,
 ) -> io::Result<()> {
-    let mut runtime = match &options.wayland_socket {
-        Some(path) => WaylandRuntime::connect_to_path(path)?,
-        None => WaylandRuntime::connect_default()?,
+    let mut runtime = match (&options.stream, &options.wayland_socket) {
+        (Some(stream), _) => WaylandRuntime::connect_stream(stream.try_clone()?)?,
+        (None, Some(path)) => WaylandRuntime::connect_to_path(path)?,
+        (None, None) => WaylandRuntime::connect_default()?,
     };
     let mut text = match &options.font_override {
         Some(bytes) => {
@@ -650,7 +788,10 @@ pub fn run_with_options<A: App>(
             .max(1);
         let mut st = SurfaceState::new(id, phys_w, phys_h, options.scale, spec.argb);
         st.apply_tokens(initial_tokens);
-        if matches!(spec.role, SurfaceRoleSpec::Raw) {
+        if matches!(
+            spec.role,
+            SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }
+        ) {
             st.configure(phys_w, phys_h, options.scale);
         }
         surfaces.insert(id, st);
@@ -659,6 +800,23 @@ pub fn run_with_options<A: App>(
     let mut running = true;
     let mut last_wait = client::WaitResult::default();
     let mut extra_source_ids: Vec<u32> = Vec::new();
+    let mut buffer_surfaces: BTreeSet<SurfaceId> = BTreeSet::new();
+    let mut buffer_pointer = (0.0f32, 0.0f32);
+    let mut modifiers = Modifiers::default();
+    {
+        let mut pending_actions = Vec::new();
+        let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+        let redraw = app.init(&mut cx);
+        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+        mark_all(&mut surfaces, redraw);
+        process_surface_actions(
+            &mut runtime,
+            &mut surfaces,
+            &mut buffer_surfaces,
+            &mut pending_actions,
+            options.scale,
+        )?;
+    }
 
     while running {
         let mut app_redraw = Redraw::None;
@@ -719,11 +877,51 @@ pub fn run_with_options<A: App>(
                         st.frame_pending = false;
                     }
                 }
-                RuntimeEvent::PointerEnter { surface, x, y } => {
-                    if let Some(st) = surfaces.get_mut(&surface) {
-                        let p = st.scale.to_logical_point(x as f32, y as f32);
-                        st.input.pointer_enter(&mut st.tree, p);
+                RuntimeEvent::PointerEnter { surface, x, y }
+                    if buffer_surfaces.contains(&surface) =>
+                {
+                    let p = options.scale.to_logical_point(x as f32, y as f32);
+                    buffer_pointer = (p.x, p.y);
+                }
+                RuntimeEvent::PointerMotion { surface, x, y }
+                    if buffer_surfaces.contains(&surface) =>
+                {
+                    let p = options.scale.to_logical_point(x as f32, y as f32);
+                    buffer_pointer = (p.x, p.y);
+                }
+                RuntimeEvent::PointerButton {
+                    surface,
+                    button,
+                    pressed,
+                } if buffer_surfaces.contains(&surface) => {
+                    if pressed {
+                        let mut cx = UpdateCx::new(surface);
+                        let redraw = app.on_buffer_press(
+                            surface,
+                            PointerButton::from_raw(button),
+                            buffer_pointer.0,
+                            buffer_pointer.1,
+                            &mut cx,
+                        );
+                        app_redraw = app_redraw.max(redraw);
+                        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                     }
+                }
+                RuntimeEvent::PointerEnter { surface, x, y } => {
+                    let msgs = if let Some(st) = surfaces.get_mut(&surface) {
+                        let p = st.scale.to_logical_point(x as f32, y as f32);
+                        st.input.pointer_enter(&mut st.tree, p)
+                    } else {
+                        Vec::new()
+                    };
+                    dispatch_messages(
+                        &mut app,
+                        surface,
+                        msgs,
+                        &mut surfaces,
+                        &mut pending_actions,
+                        &mut running,
+                    );
                 }
                 RuntimeEvent::PointerLeave { surface } => {
                     if let Some(st) = surfaces.get_mut(&surface) {
@@ -731,10 +929,20 @@ pub fn run_with_options<A: App>(
                     }
                 }
                 RuntimeEvent::PointerMotion { surface, x, y } => {
-                    if let Some(st) = surfaces.get_mut(&surface) {
+                    let msgs = if let Some(st) = surfaces.get_mut(&surface) {
                         let p = st.scale.to_logical_point(x as f32, y as f32);
-                        st.input.pointer_motion(&mut st.tree, p);
-                    }
+                        st.input.pointer_motion(&mut st.tree, p)
+                    } else {
+                        Vec::new()
+                    };
+                    dispatch_messages(
+                        &mut app,
+                        surface,
+                        msgs,
+                        &mut surfaces,
+                        &mut pending_actions,
+                        &mut running,
+                    );
                 }
                 RuntimeEvent::PointerButton {
                     surface,
@@ -767,37 +975,67 @@ pub fn run_with_options<A: App>(
                     value,
                 } => {
                     let now = Instant::now();
+                    let mut msgs = Vec::new();
                     if let Some(st) = surfaces.get_mut(&surface) {
                         let ax = if axis == 1 {
                             Axis::Horizontal
                         } else {
                             Axis::Vertical
                         };
-                        st.input.pointer_axis(
-                            &mut st.tree,
-                            ax,
-                            value as f32,
-                            now,
-                            st.motion_policy,
-                        );
+                        match st.input.axis_msg(&st.tree, value as f32) {
+                            Some(msg) => msgs.push(msg),
+                            None => {
+                                st.input.pointer_axis(
+                                    &mut st.tree,
+                                    ax,
+                                    value as f32,
+                                    now,
+                                    st.motion_policy,
+                                );
+                            }
+                        }
                     }
+                    dispatch_messages(
+                        &mut app,
+                        surface,
+                        msgs,
+                        &mut surfaces,
+                        &mut pending_actions,
+                        &mut running,
+                    );
                 }
                 RuntimeEvent::KeyboardEnter { .. } | RuntimeEvent::KeyboardLeave { .. } => {}
                 RuntimeEvent::Modifiers { depressed, locked } => {
-                    let mods = Modifiers::from_wayland(depressed, locked);
+                    modifiers = Modifiers::from_wayland(depressed, locked);
                     for st in surfaces.values_mut() {
-                        st.input.set_modifiers(mods);
+                        st.input.set_modifiers(modifiers);
                     }
+                }
+                RuntimeEvent::Protocol { opcode, body } => {
+                    let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                    let redraw = app.on_protocol(opcode, &body, &mut cx);
+                    app_redraw = app_redraw.max(redraw);
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Key {
                     surface,
                     key,
                     pressed,
                 } => {
-                    let msgs = if let Some(st) = surfaces.get_mut(&surface) {
-                        st.input.key(&mut st.tree, Key::from_evdev(key), pressed)
-                    } else {
-                        Vec::new()
+                    let event = KeyEvent::new(key, pressed, modifiers);
+                    let mut cx = UpdateCx::new(surface);
+                    let consumed = app.on_key(surface, &event, &mut cx);
+                    if let Some(redraw) = consumed
+                        && let Some(st) = surfaces.get_mut(&surface)
+                    {
+                        mark_one(st, redraw);
+                    }
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    let msgs = match surfaces.get_mut(&surface) {
+                        Some(st) if consumed.is_none() => {
+                            st.input.key(&mut st.tree, Key::from_evdev(key), pressed)
+                        }
+                        _ => Vec::new(),
                     };
                     dispatch_messages(
                         &mut app,
@@ -860,20 +1098,13 @@ pub fn run_with_options<A: App>(
             );
         }
 
-        if app_redraw != Redraw::None {
-            for st in surfaces.values_mut() {
-                match app_redraw {
-                    Redraw::None => {}
-                    Redraw::Paint => st.tree.mark_all_paint_dirty(),
-                    Redraw::View => st.view_dirty = true,
-                }
-            }
-        }
+        mark_all(&mut surfaces, app_redraw);
 
         // Apply pending surface open/close/invalidate requests from UpdateCx.
         process_surface_actions(
             &mut runtime,
             &mut surfaces,
+            &mut buffer_surfaces,
             &mut pending_actions,
             options.scale,
         )?;
@@ -899,6 +1130,38 @@ pub fn run_with_options<A: App>(
             }
         }
 
+        // 4b. Fit content-sized shell surfaces and place them.
+        for (&sid, st) in &mut surfaces {
+            let Some(fit) = st.fit else {
+                continue;
+            };
+            if !st.configured || !(st.fit_dirty || st.tree.has_layout_dirty()) {
+                continue;
+            }
+            st.fit_dirty = false;
+            let bp = st.breakpoint();
+            let width = st.viewport_logical().width;
+            let size = natural_size(&mut st.tree, width, st.scale, bp, &text, &st.theme);
+            let height_px = st.scale.to_physical_ceil_u32(size.height).max(1);
+            if height_px != st.viewport_px.1 {
+                let width_px = st.viewport_px.0;
+                runtime.resize_surface(sid, width_px, height_px);
+                st.configure(width_px, height_px, st.scale);
+                // The size follows the view; it need not be rebuilt for it.
+                st.view_dirty = false;
+            }
+            let height = st.scale.to_logical_f32(height_px as f32).round() as i32;
+            let y = if fit.from_bottom {
+                fit.y - height
+            } else {
+                fit.y
+            };
+            if st.placed != Some((fit.x, y)) {
+                st.placed = Some((fit.x, y));
+                runtime.set_shell_position(sid, fit.x, y)?;
+            }
+        }
+
         // 5. Render & commit only dirty surfaces whose previous frame completed.
         let now = Instant::now();
         for (&sid, st) in &mut surfaces {
@@ -917,6 +1180,7 @@ pub fn run_with_options<A: App>(
                     st.argb,
                     st.pixels(),
                     &frame.damage,
+                    st.opacity,
                 )?;
                 st.frame_pending = true;
                 if let Some(stats) = &options.stats {
@@ -976,13 +1240,25 @@ fn dispatch_messages<A: App>(
         let mut cx = UpdateCx::new(surface);
         let redraw = app.update(msg, &mut cx);
         if let Some(st) = surfaces.get_mut(&surface) {
-            match redraw {
-                Redraw::None => {}
-                Redraw::Paint => st.tree.mark_all_paint_dirty(),
-                Redraw::View => st.view_dirty = true,
-            }
+            mark_one(st, redraw);
         }
         apply_update_cx(cx, surfaces, pending_actions, running);
+    }
+}
+
+fn mark_one<Msg>(st: &mut SurfaceState<Msg>, redraw: Redraw) {
+    match redraw {
+        Redraw::None => {}
+        Redraw::Paint => st.tree.mark_all_paint_dirty(),
+        Redraw::View => st.view_dirty = true,
+    }
+}
+
+fn mark_all<Msg>(surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>, redraw: Redraw) {
+    if redraw != Redraw::None {
+        for st in surfaces.values_mut() {
+            mark_one(st, redraw);
+        }
     }
 }
 
@@ -1027,6 +1303,7 @@ fn apply_update_cx<Msg>(
 fn process_surface_actions<Msg>(
     runtime: &mut WaylandRuntime,
     surfaces: &mut BTreeMap<SurfaceId, SurfaceState<Msg>>,
+    buffer_surfaces: &mut BTreeSet<SurfaceId>,
     pending_actions: &mut Vec<SurfaceAction>,
     scale: Scale,
 ) -> io::Result<()> {
@@ -1040,25 +1317,65 @@ fn process_surface_actions<Msg>(
                     let ph = scale.to_physical_u32(spec.initial_size.1 as f32).max(1);
                     let mut st = SurfaceState::new(id, pw, ph, scale, spec.argb);
                     st.apply_tokens(tokens);
-                    if matches!(spec.role, SurfaceRoleSpec::Raw) {
+                    if matches!(
+                        spec.role,
+                        SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }
+                    ) {
                         st.configure(pw, ph, scale);
                     }
                     e.insert(st);
                 }
             }
+            SurfaceAction::OpenBuffer(id, spec) => {
+                if !surfaces.contains_key(&id) && buffer_surfaces.insert(id) {
+                    runtime.create_surface(id, &spec)?;
+                }
+            }
             SurfaceAction::Close(id) => {
-                surfaces.remove(&id);
-                runtime.destroy_surface(id)?;
+                let existed = surfaces.remove(&id).is_some() | buffer_surfaces.remove(&id);
+                if existed {
+                    runtime.destroy_surface(id)?;
+                }
             }
             SurfaceAction::Invalidate(id, redraw) => {
                 if let Some(st) = surfaces.get_mut(&id) {
-                    match redraw {
-                        Redraw::None => {}
-                        Redraw::Paint => st.tree.mark_all_paint_dirty(),
-                        Redraw::View => st.view_dirty = true,
-                    }
+                    mark_one(st, redraw);
                 }
             }
+            SurfaceAction::Commit {
+                id,
+                width,
+                height,
+                argb,
+                pixels,
+            } => {
+                if buffer_surfaces.contains(&id) {
+                    runtime.commit_buffer(id, width, height, argb, &pixels)?;
+                }
+            }
+            SurfaceAction::Place(id, x, y) => runtime.set_shell_position(id, x, y)?,
+            SurfaceAction::Resize(id, width, height) => {
+                if let Some(st) = surfaces.get_mut(&id) {
+                    let pw = scale.to_physical_u32(width as f32).max(1);
+                    let ph = scale.to_physical_u32(height as f32).max(1);
+                    runtime.resize_surface(id, pw, ph);
+                    st.configure(pw, ph, scale);
+                }
+            }
+            SurfaceAction::Opacity(id, opacity) => {
+                if let Some(st) = surfaces.get_mut(&id) {
+                    st.set_opacity(opacity);
+                }
+            }
+            SurfaceAction::Fit(id, fit) => {
+                if let Some(st) = surfaces.get_mut(&id)
+                    && st.fit != Some(fit)
+                {
+                    st.fit = Some(fit);
+                    st.fit_dirty = true;
+                }
+            }
+            SurfaceAction::ShellRequest(opcode, args) => runtime.shell_request(opcode, &args)?,
         }
     }
     Ok(())

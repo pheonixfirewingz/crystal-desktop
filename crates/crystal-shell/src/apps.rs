@@ -1,32 +1,45 @@
 //! Installed applications: XDG desktop-entry discovery, `Exec` parsing,
-//! PNG icon lookup, and launching.
+//! and launching. Every app is drawn as one Font Awesome glyph
+//! (`crystal_ui::icon::app_glyph`); desktop-entry icon images are not loaded.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
     /// Desktop-file ID without `.desktop`; matched against window app IDs.
     pub id: String,
     pub name: String,
+    /// What it is ("Terminal", "Files"…), shown in Start search results.
+    pub kind: String,
     pub command: Vec<String>,
-    pub icon: Option<String>,
 }
 
-/// Crystal's own apps, always available and pinned to the dock. Their
-/// binaries are found beside `crystal-shell`, so development builds work
-/// without installed desktop files.
+/// Crystal's own apps, pinned to the taskbar and Start in the spec's order
+/// (Onyx, Lattice, Refract, Beryl). Their binaries are found beside
+/// `crystal-shell`, so development builds work without installed desktop
+/// files. An app whose binary is missing (Beryl, until it is built) is not
+/// listed, so no pinned button is dead.
 pub fn builtin_apps() -> Vec<AppEntry> {
     [
-        ("crystal.lattice", "Files", "crystal-lattice"),
-        ("crystal.onyx", "Terminal", "crystal-onyx"),
-        ("crystal.refract", "Settings", "crystal-refract"),
+        ("crystal.onyx", "Onyx", "Terminal", "crystal-onyx"),
+        ("crystal.lattice", "Lattice", "Files", "crystal-lattice"),
+        ("crystal.refract", "Refract", "Settings", "crystal-refract"),
+        ("crystal.beryl", "Beryl", "Notes", "crystal-beryl"),
     ]
     .into_iter()
-    .map(|(id, name, binary)| AppEntry {
+    .filter(|(_, _, _, binary)| *binary != "crystal-beryl" || sibling(binary).is_some())
+    .map(|(id, name, kind, binary)| AppEntry {
         id: id.into(),
         name: name.into(),
+        kind: kind.into(),
         command: vec![binary.into()],
-        icon: None,
     })
     .collect()
+}
+
+/// A Crystal binary installed beside the running shell.
+fn sibling(binary: &str) -> Option<std::path::PathBuf> {
+    let mut path = std::env::current_exe().ok()?;
+    path.set_file_name(binary);
+    path.exists().then_some(path)
 }
 
 /// The app a window belongs to, by app ID (case-insensitive, also
@@ -43,99 +56,37 @@ pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppE
     })
 }
 
-/// Starts `app`. Crystal binaries resolve beside the running shell.
-pub fn launch(app: &AppEntry) -> std::io::Result<std::process::Child> {
+/// Starts `app` with `extra` arguments appended. Crystal binaries resolve
+/// beside the running shell.
+pub fn launch(app: &AppEntry, extra: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Child> {
     let (program, arguments) = app
         .command
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty Exec"))?;
-    let mut path = std::path::PathBuf::from(program);
-    if program.starts_with("crystal-")
-        && let Ok(mut sibling) = std::env::current_exe()
-    {
-        sibling.set_file_name(program);
-        if sibling.exists() {
-            path = sibling;
-        }
-    }
-    std::process::Command::new(path).args(arguments).spawn()
+    let path = program
+        .starts_with("crystal-")
+        .then(|| sibling(program))
+        .flatten()
+        .unwrap_or_else(|| std::path::PathBuf::from(program));
+    std::process::Command::new(path)
+        .args(arguments)
+        .args(extra)
+        .spawn()
 }
 
-pub fn app_icon(name: &str) -> Option<std::sync::Arc<crystal_renderer::ArgbImage>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    static ICONS: OnceLock<Mutex<HashMap<String, Option<Arc<crystal_renderer::ArgbImage>>>>> =
-        OnceLock::new();
-    let icons = ICONS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(icon) = icons.lock().ok()?.get(name).cloned() {
-        return icon;
-    }
-    let icon = load_app_icon(name).map(Arc::new);
-    if let Ok(mut cache) = icons.lock() {
-        cache.insert(name.to_owned(), icon.clone());
-    }
-    icon
-}
-
-fn load_app_icon(name: &str) -> Option<crystal_renderer::ArgbImage> {
-    let requested = std::path::Path::new(name);
-    if requested.is_absolute() {
-        return (requested.extension().and_then(|value| value.to_str()) == Some("png"))
-            .then(|| crystal_renderer::open_png(requested).ok())
-            .flatten();
-    }
-    if requested.components().count() != 1 {
-        return None;
-    }
-    let filename = if requested.extension().is_some() {
-        name.to_owned()
-    } else {
-        format!("{name}.png")
-    };
-    let mut roots = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        roots.push(std::path::PathBuf::from(data_home));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        roots.push(std::path::PathBuf::from(home).join(".local/share"));
-    }
-    let data_dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    roots.extend(std::env::split_paths(&data_dirs));
-    const SIZES: [&str; 8] = [
-        "64x64", "48x48", "128x128", "32x32", "256x256", "24x24", "16x16", "scalable",
-    ];
-    for root in roots {
-        let icons = root.join("icons");
-        let mut themes = vec![icons.join("hicolor")];
-        if let Ok(entries) = std::fs::read_dir(&icons) {
-            themes.extend(
-                entries
-                    .flatten()
-                    .take(32)
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir()),
-            );
-        }
-        for theme in themes {
-            for size in SIZES {
-                let candidate = theme.join(size).join("apps").join(&filename);
-                if let Ok(icon) = crystal_renderer::open_png(&candidate) {
-                    return Some(icon);
-                }
-            }
-        }
-        if let Ok(icon) = crystal_renderer::open_png(&root.join("pixmaps").join(&filename)) {
-            return Some(icon);
-        }
-    }
-    None
-}
-
-pub fn matching_apps<'a>(apps: &'a [AppEntry], query: &str) -> Vec<&'a AppEntry> {
+/// Indices of the apps whose name or kind contains `query`
+/// (case-insensitive).
+pub fn matching_apps(apps: &[AppEntry], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     apps.iter()
-        .filter(|app| query.is_empty() || app.name.to_lowercase().contains(&query))
+        .enumerate()
+        .filter(|(_, app)| {
+            query.is_empty()
+                || format!("{} {}", app.name, app.kind)
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .map(|(index, _)| index)
         .collect()
 }
 
@@ -192,7 +143,7 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
     let mut exec = None;
     let mut application = false;
     let mut hidden = false;
-    let mut icon = None;
+    let mut kind = None;
     for line in contents.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -209,7 +160,7 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
             "Name" => name = Some(value.to_owned()),
             "Exec" => exec = Some(value),
             "Type" => application = value == "Application",
-            "Icon" => icon = Some(value.to_owned()),
+            "GenericName" => kind = Some(value.to_owned()),
             "Hidden" | "NoDisplay" if value.eq_ignore_ascii_case("true") => hidden = true,
             _ => {}
         }
@@ -219,8 +170,8 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
     (application && !hidden).then_some(AppEntry {
         id: String::new(),
         name,
+        kind: kind.unwrap_or_else(|| "App".into()),
         command,
-        icon,
     })
 }
 
@@ -289,11 +240,11 @@ mod tests {
     #[test]
     fn parses_visible_desktop_entries_and_exec_quoting() {
         let app = parse_desktop_entry(
-            "[Desktop Entry]\nType=Application\nName=Crystal Test\nExec=/usr/bin/test-app --title 'hello world' --name=%c %% %U\nIcon=crystal-test\n",
+            "[Desktop Entry]\nType=Application\nName=Crystal Test\nGenericName=Tester\nExec=/usr/bin/test-app --title 'hello world' --name=%c %% %U\nIcon=crystal-test\n",
         )
         .unwrap();
         assert_eq!(app.name, "Crystal Test");
-        assert_eq!(app.icon.as_deref(), Some("crystal-test"));
+        assert_eq!(app.kind, "Tester");
         assert_eq!(
             app.command,
             [
@@ -315,10 +266,11 @@ mod tests {
     #[test]
     fn filters_apps_case_insensitively_and_matches_windows() {
         let apps = builtin_apps();
-        assert_eq!(matching_apps(&apps, "TERM")[0].name, "Terminal");
+        assert_eq!(apps[matching_apps(&apps, "TERM")[0]].name, "Onyx");
+        assert_eq!(apps[matching_apps(&apps, "latt")[0]].kind, "Files");
         assert_eq!(
             app_for_window(&apps, "crystal.lattice").unwrap().name,
-            "Files"
+            "Lattice"
         );
         assert!(app_for_window(&apps, "").is_none());
     }

@@ -1,101 +1,123 @@
-//! Notification cards, stacked at the top right under the top bar.
+//! Notification cards at the top right, newest last, at most four on
+//! screen. Step 6 replaces them with the top-centre banner and the
+//! notification centre. Do not disturb hides the cards; the clock's badge
+//! still counts them.
 
-use crate::View;
-use crate::ui::{self, BODY, Painter, TITLE};
-use crystal_renderer::{Rect, Theme};
+use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
+use crystal_ui::geom::{Insets, Radii};
+use crystal_ui::icon::IconName;
+use crystal_ui::layout::{Align, Column, PanelBox, Row};
+use crystal_ui::text::TextStyle;
+use crystal_ui::theme::WidgetGlass;
+use crystal_ui::tree::Node;
+use crystal_ui::widgets::{IconButton, Label};
 
-const WIDTH: u32 = 360;
-const CARD: u32 = 76;
-const GAP: u32 = 8;
-const MARGIN: u32 = 20;
+/// Card width.
+pub const WIDTH: f32 = 360.0;
+/// Cards on screen.
 pub const MAX_CARDS: usize = 4;
+/// Notifications kept (text only).
+pub const MAX_HISTORY: usize = 50;
+/// Id of the invalid-configuration card.
+pub const CONFIG_ERROR: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub id: u32,
     pub summary: String,
     pub body: String,
-    pub progress: Option<u8>,
 }
 
-pub struct Layout {
-    pub cards: Vec<Rect>,
-    pub size: (u32, u32),
-    pub position: (i32, i32),
-}
-
-impl Layout {
-    pub fn new(view: &View<'_>, count: usize) -> Self {
-        let count = count.min(MAX_CARDS);
-        let cards = (0..count)
-            .map(|index| Rect {
-                x: MARGIN as i32,
-                y: MARGIN as i32 + index as i32 * (CARD + GAP) as i32,
-                width: WIDTH,
-                height: CARD,
-            })
-            .collect::<Vec<_>>();
-        let height = (count as u32 * (CARD + GAP)).saturating_sub(GAP) + MARGIN * 2;
-        Self {
-            cards,
-            size: (WIDTH + MARGIN * 2, height.max(1)),
-            position: (
-                view.output.0 as i32 - WIDTH as i32 - 12 - MARGIN as i32,
-                Theme::TOP_BAR_HEIGHT as i32 + 12 - MARGIN as i32,
-            ),
+/// Applies one D-Bus notification event to the bounded history.
+pub fn apply(list: &mut Vec<Notification>, event: crystal_ui::dbus::NotificationEvent) {
+    match event {
+        crystal_ui::dbus::NotificationEvent::Show {
+            id, summary, body, ..
+        } => {
+            if let Some(existing) = list.iter_mut().find(|notification| notification.id == id) {
+                existing.summary = summary;
+                existing.body = body;
+            } else {
+                if list.len() == MAX_HISTORY {
+                    list.remove(0);
+                }
+                list.push(Notification { id, summary, body });
+            }
+        }
+        crystal_ui::dbus::NotificationEvent::Close { id } => {
+            list.retain(|notification| notification.id != id);
         }
     }
+}
 
-    pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        self.cards.iter().position(|card| {
-            x >= card.x
-                && x < card.x + card.width as i32
-                && y >= card.y
-                && y < card.y + card.height as i32
+/// Notifications passed by `crystal-comp --notification` (goldens).
+pub fn startup_notifications() -> Vec<Notification> {
+    std::env::var("CRYSTAL_STARTUP_NOTIFICATIONS")
+        .ok()
+        .map(|value| {
+            value
+                .split('\u{1f}')
+                .filter(|summary| !summary.is_empty())
+                .take(MAX_CARDS)
+                .enumerate()
+                .map(|(index, summary)| Notification {
+                    id: index as u32 + 1,
+                    summary: summary.to_owned(),
+                    body: "Crystal system notification".into(),
+                })
+                .collect()
         })
-    }
+        .unwrap_or_default()
 }
 
-pub fn render(view: &View<'_>, layout: &Layout, notifications: &[Notification]) -> Painter {
-    let tokens = view.tokens;
-    let mut painter = Painter::new(layout.size.0, layout.size.1);
-    for (card, notification) in layout.cards.iter().zip(notifications) {
-        painter.shadow(*card, 14, &tokens);
-        painter.glass(*card, 14, &tokens, !view.blur);
-        painter.app_icon(None, &notification.summary, card.x + 14, card.y + 18, 40);
-        let text_x = card.x + 66;
-        let text_width = card.width as i32 - 80;
-        painter.text(
-            text_x,
-            card.y + 16,
-            &ui::ellipsize(&notification.summary, TITLE, text_width),
-            TITLE,
-            tokens.text,
-        );
-        painter.text(
-            text_x,
-            card.y + 40,
-            &ui::ellipsize(&notification.body, BODY, text_width),
-            BODY,
-            tokens.text_2,
-        );
-        if let Some(progress) = notification.progress {
-            let track = Rect {
-                x: text_x,
-                y: card.y + card.height as i32 - 12,
-                width: text_width as u32,
-                height: 4,
-            };
-            painter.fill(track, 2, tokens.hover);
-            painter.fill(
-                Rect {
-                    width: (track.width * u32::from(progress.min(100)) / 100).max(4),
-                    ..track
-                },
-                2,
-                tokens.accent,
-            );
-        }
+fn card(id: u32, summary: &str, body: &str) -> Node<Msg> {
+    Node::panel_box(
+        PanelBox::new(Node::row(
+            Row::new(vec![
+                Node::column(Column::new(vec![
+                    Node::label(
+                        Label::new(summary).with_style(TextStyle::label().with_ellipsis(true)),
+                    ),
+                    Node::label(Label::new(body).wrap(Some(2)).ellipsis(true).secondary()),
+                ]))
+                .grow(1.0),
+                Node::icon_button(
+                    IconButton::new(IconName::Xmark, "Dismiss")
+                        .with_size(26.0)
+                        .with_icon_size(12.0)
+                        .on_click(Msg::Dismiss(id)),
+                ),
+            ])
+            .with_gap(12.0)
+            .with_align(Align::Start),
+        ))
+        .with_radii(Radii::uniform(18.0))
+        .with_padding(Insets::xy(14.0, 12.0))
+        .with_glass(WidgetGlass::Glass { floating: true }),
+    )
+    .fill_width()
+}
+
+pub fn view(shell: &Shell) -> Node<Msg> {
+    let mut cards: Vec<Node<Msg>> = Vec::new();
+    if let Some(error) = &shell.config_error_text() {
+        cards.push(card(CONFIG_ERROR, "Invalid Crystal configuration", error));
     }
-    painter
+    let skip = shell
+        .notifications
+        .len()
+        .saturating_sub(MAX_CARDS - cards.len());
+    for notification in &shell.notifications[skip..] {
+        cards.push(card(
+            notification.id,
+            &notification.summary,
+            &notification.body,
+        ));
+    }
+    Node::column(Column::new(cards).with_gap(8.0).with_padding(Insets::new(
+        SHADOW_TOP as f32,
+        SHADOW_SIDE as f32,
+        SHADOW_BOTTOM as f32,
+        SHADOW_SIDE as f32,
+    )))
 }

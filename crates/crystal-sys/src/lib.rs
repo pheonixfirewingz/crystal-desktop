@@ -298,6 +298,64 @@ pub mod watch {
     pub use crate::platform::watch::DirectoryWatcher;
 }
 
+/// Kernel device events: power supply, backlight, and hot-plug changes
+/// arrive as readiness on one descriptor instead of being polled.
+pub mod uevent {
+    /// A nonblocking subscription to kernel uevents. Register it with
+    /// [`crate::poll::wait`] and drain it with `read` until `None`. If the
+    /// queue overflowed while unread, the lost events are skipped.
+    pub use crate::platform::uevent::UeventSocket;
+
+    /// One kernel uevent with the fields Crystal acts on.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Uevent {
+        /// `add`, `remove`, `change`, …
+        pub action: String,
+        /// `power_supply`, `backlight`, …
+        pub subsystem: String,
+        /// Device path below `/sys`.
+        pub devpath: String,
+    }
+
+    /// Parses one kernel uevent datagram (`action@devpath` followed by
+    /// NUL-separated `KEY=VALUE` pairs). udev's re-broadcasts (`libudev`
+    /// header) and malformed data return `None`.
+    pub fn parse(datagram: &[u8]) -> Option<Uevent> {
+        let mut fields = datagram.split(|byte| *byte == 0);
+        let header = std::str::from_utf8(fields.next()?).ok()?;
+        let (action, devpath) = header.split_once('@')?;
+        let mut event = Uevent {
+            action: action.to_owned(),
+            subsystem: String::new(),
+            devpath: devpath.to_owned(),
+        };
+        for field in fields {
+            let Ok(field) = std::str::from_utf8(field) else {
+                continue;
+            };
+            if let Some(subsystem) = field.strip_prefix("SUBSYSTEM=") {
+                event.subsystem = subsystem.to_owned();
+            }
+        }
+        (!event.action.is_empty()).then_some(event)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn parses_kernel_datagrams_and_rejects_udev_headers() {
+            let event = super::parse(
+                b"change@/devices/LNXSYSTM:00/PNP0C0A:00/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0",
+            )
+            .unwrap();
+            assert_eq!(event.action, "change");
+            assert_eq!(event.subsystem, "power_supply");
+            assert!(event.devpath.ends_with("BAT0"));
+            assert!(super::parse(b"libudev\0\xfe\xed").is_none());
+        }
+    }
+}
+
 /// Wall-clock time in the local timezone.
 pub mod time {
     /// Broken-down local time.
@@ -358,6 +416,9 @@ mod parity {
             let _: fn(&mut b::watch::DirectoryWatcher) -> io::Result<bool> =
                 b::watch::DirectoryWatcher::changed;
             let _: fn() -> Option<crate::time::LocalTime> = b::time::local_time;
+            let _: fn() -> io::Result<b::uevent::UeventSocket> = b::uevent::UeventSocket::open;
+            let _: fn(&mut b::uevent::UeventSocket) -> io::Result<Option<crate::uevent::Uevent>> =
+                b::uevent::UeventSocket::read;
             let _: fn(BorrowedFd<'_>, usize, u64) -> io::Result<b::shm::Mapping> =
                 b::shm::Mapping::new;
             let _: fn(&b::shm::Mapping) -> &[u8] = b::shm::Mapping::bytes;

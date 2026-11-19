@@ -134,6 +134,57 @@ impl Key {
     }
 }
 
+/// One key press or release as offered to [`crate::App::on_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub key: Key,
+    /// Raw evdev code.
+    pub code: u32,
+    pub pressed: bool,
+    pub modifiers: Modifiers,
+    /// The character the key types (US/UK base layout), if any.
+    pub text: Option<char>,
+}
+
+impl KeyEvent {
+    pub fn new(code: u32, pressed: bool, modifiers: Modifiers) -> Self {
+        let text = if modifiers.ctrl || modifiers.alt || modifiers.super_key {
+            None
+        } else {
+            key_text(code, modifiers.shift ^ modifiers.caps_lock)
+        };
+        Self {
+            key: Key::from_evdev(code),
+            code,
+            pressed,
+            modifiers,
+            text,
+        }
+    }
+}
+
+/// The character evdev key `code` types on a US/UK base layout, or `None`
+/// for keys that type nothing.
+pub fn key_text(code: u32, shift: bool) -> Option<char> {
+    const ROWS: [(u32, &str, &str); 4] = [
+        (2, "1234567890-=", "!@#$%^&*()_+"),
+        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+        (44, "zxcvbnm,./", "ZXCVBNM<>?"),
+    ];
+    if code == 57 {
+        return Some(' ');
+    }
+    if code == 43 {
+        return Some(if shift { '|' } else { '\\' });
+    }
+    ROWS.iter().find_map(|&(start, plain, shifted)| {
+        let index = code.checked_sub(start)? as usize;
+        let row = if shift { shifted } else { plain };
+        row.chars().nth(index)
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingLongPress {
     target: WidgetId,
@@ -162,6 +213,7 @@ pub struct InputState {
     swallow_next_click: bool,
     last_click: Option<ClickRecord>,
     modifiers: Modifiers,
+    dragging: Option<WidgetId>,
 }
 
 impl InputState {
@@ -238,6 +290,9 @@ impl InputState {
             self.pressed = None;
             self.long_press = None;
         }
+        if self.dragging.is_some_and(|id| !tree.contains(id)) {
+            self.dragging = None;
+        }
         if let Some(focused) = self.focused
             && !tree.contains(focused)
         {
@@ -264,8 +319,8 @@ impl InputState {
         }
     }
 
-    pub fn pointer_enter<Msg>(&mut self, tree: &mut Tree<Msg>, pos: Point) {
-        self.pointer_motion(tree, pos);
+    pub fn pointer_enter<Msg: Clone>(&mut self, tree: &mut Tree<Msg>, pos: Point) -> Vec<Msg> {
+        self.pointer_motion(tree, pos)
     }
 
     pub fn pointer_leave<Msg>(&mut self, tree: &mut Tree<Msg>) {
@@ -275,8 +330,12 @@ impl InputState {
         }
     }
 
-    pub fn pointer_motion<Msg>(&mut self, tree: &mut Tree<Msg>, pos: Point) {
+    /// Tracks hover; while a drag is held, returns its messages.
+    pub fn pointer_motion<Msg: Clone>(&mut self, tree: &mut Tree<Msg>, pos: Point) -> Vec<Msg> {
         self.pointer = Some(pos);
+        if let Some(target) = self.dragging {
+            return tree.drag_msg(target, pos).into_iter().collect();
+        }
         if let Some(lp) = self.long_press.as_mut()
             && !lp.fired
             && pos.distance_to(lp.origin) > LONG_PRESS_SLOP_PX
@@ -293,6 +352,7 @@ impl InputState {
                 tree.set_hovered(new, true);
             }
         }
+        Vec::new()
     }
 
     pub fn pointer_button<Msg: Clone>(
@@ -316,6 +376,10 @@ impl InputState {
                 if tree.is_focusable(target) {
                     self.set_focused(tree, Some(target), false);
                 }
+                if button == PointerButton::Left && tree.is_draggable(target) {
+                    self.dragging = Some(target);
+                    messages.extend(tree.drag_msg(target, pos));
+                }
                 if button == PointerButton::Left {
                     self.swallow_next_click = false;
                     if tree.has_long_press(target) {
@@ -336,12 +400,28 @@ impl InputState {
         }
 
         // Release
+        if button == PointerButton::Left
+            && let Some(target) = self.dragging.take()
+        {
+            messages.extend(tree.drag_end_msg(target));
+        }
         let pending_lp = self.long_press.take();
         let was_long_pressed = pending_lp.is_some_and(|lp| lp.fired) || self.swallow_next_click;
         self.swallow_next_click = false;
 
         if let Some((target, press_btn, _)) = self.pressed.take() {
             tree.set_pressed(target, false);
+            if press_btn == button
+                && matches!(button, PointerButton::Right | PointerButton::Middle)
+                && tree.hit_test(pos) == Some(target)
+            {
+                let msg = if button == PointerButton::Right {
+                    tree.secondary_msg(target)
+                } else {
+                    tree.middle_msg(target)
+                };
+                messages.extend(msg);
+            }
             if press_btn == button && button == PointerButton::Left && !was_long_pressed {
                 let hit = tree.hit_test(pos);
                 if hit == Some(target) {
@@ -374,6 +454,15 @@ impl InputState {
             }
         }
         messages
+    }
+
+    /// The wheel message for one axis event over the pointer, if a node there
+    /// handles the wheel (see [`crate::tree::Node::on_scroll`]).
+    pub fn axis_msg<Msg: Clone>(&self, tree: &Tree<Msg>, delta: f32) -> Option<Msg> {
+        if delta == 0.0 {
+            return None;
+        }
+        tree.scroll_msg_at(self.pointer?, delta < 0.0)
     }
 
     pub fn pointer_axis<Msg>(

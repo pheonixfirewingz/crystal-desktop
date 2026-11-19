@@ -489,6 +489,7 @@ fn unchanged_window_makes_zero_wakeups_over_10_seconds() {
             scale: Scale::ONE,
             font_override: None,
             stats: Some(app_stats),
+            stream: None,
         };
         crystal_ui::run_with_options(
             SurfaceSpec::toplevel("Idle Window", "crystal.test.idle", (480, 320)),
@@ -605,6 +606,7 @@ fn one_run_loop_drives_multiple_surfaces_with_independent_trees() {
             scale: Scale::ONE,
             font_override: None,
             stats: Some(app_stats),
+            stream: None,
         };
         crystal_ui::run_with_options(
             SurfaceSpec::toplevel("Main", "crystal.test.main", (480, 320)),

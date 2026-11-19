@@ -35,12 +35,12 @@ prompt says "replace" or "extend", never "create", for these pieces.
 
 | Crate | Today | Replaced or extended in |
 |---|---|---|
-| `crystal-renderer` | `Canvas` (fill, blend, gradient, `rounded_fill`, `rounded_border`, `shadow`, blits, damage clip), `BlurCache`; `glass.rs` (¼-scale box blur, saturation, `glass_rim`, `GLASS_ALPHA`); `shape.rs` (SDF `circle`/`line`/`arc`/`polygon` and an `icon` module: status icons, window controls, Start logo, cursor); `font.rs` (`SoftwareFont`, 16-sample supersampled glyphs, kerning, **unbounded** glyph `HashMap`, no Geist lookup); `Theme` with `DARK`/`LIGHT` palettes and old geometry constants (36px title bar, 46px controls, 10px window radius, 32px top bar, 60px dock) | 1, 2, 4, 5 |
-| `crystal-comp` | `desktop.rs` (`DesktopState`, layers, decorations, `set_light_theme`, `Backend`, headless backend), `inner.rs` (the inner Wayland server, ~5,600 lines: windows, focus, floating drag/resize, 3 workspaces, keys, the hand-written `crystal_shell_v1`, and the Start search state), `nested.rs`, `drm/` | 2, 4, 5, 7 |
-| `crystal-ui` | `client.rs` (Wayland client window: events, popups, clipboard, frame callbacks, and a bitmap-font `Canvas` with literal colors that the apps draw with), `dbus.rs` (`org.freedesktop.Notifications` service thread with a `Waker`). No App trait, tree, layout, or widgets yet | 3 onward |
-| `crystal-shell` | top bar (`bar.rs`), dock (`dock.rs`), Start (`start.rs`), Quick Settings and the desktop menu (`popover.rs`), top-right notification cards (`notify.rs`, max 4), status sources (`status.rs`: sysfs battery/backlight/net, wpa_supplicant socket), `pulse.rs` (PulseAudio native-protocol client), `ui.rs` (`Painter` drawing helpers), procedural aurora wallpaper (`wallpaper.rs`), app discovery (`apps.rs`) | 2, 5, 6, 7, 9 |
-| `crystal-config` | schema v1: `theme` (Dark/Light), `accent`, `wallpaper` (path), `blur` (default 10), `animations`, `keyboard_layout` | 2, 5, 11 |
-| `crystal-sys` | fd, fs, unix sockets, shm, poll + `Waker`, pipe, process, signal, drm, input, vt, pty, `watch::DirectoryWatcher` (inotify), time. No netlink, uevent, or backlight API yet | 5, 10, 11 |
+| `crystal-renderer` | `Canvas` (fill, blend, gradient, `rounded_fill`, `rounded_border`, `shadow`, blits, damage clip), `BlurCache`; `glass.rs` (¼-scale box blur, saturation, `glass_rim`, `GLASS_ALPHA`); `shape.rs` (SDF `circle`/`line`/`arc`/`polygon` and an `icon` module: status icons, window controls, Start logo, cursor); `font.rs` (`SoftwareFont`, 16-sample supersampled glyphs, kerning, **unbounded** glyph `HashMap`, no Geist lookup); adaptive `Tokens` and the spec's geometry constants (30px title bar, 40px controls, 12px window radius, 48px taskbar with a 64px reserve, no top bar or dock), the Crystal logo | 1, 2, 4, 5 |
+| `crystal-comp` | `desktop.rs` (`DesktopState`, layers, decorations, `set_light_theme`, `Backend`, headless backend), `wm.rs` (tiling/floating layout, workspaces 1–9), `inner.rs` (the inner Wayland server: protocol and input plumbing, keys, the hand-written `crystal_shell_v1` with `set_active_panel` and the keyboard grab for shell panels; only the Super tap of Start), `nested.rs`, `drm/` | 2, 4, 5, 7 |
+| `crystal-ui` | `client.rs` (multi-surface `WaylandRuntime`: xdg toplevels and popups, trusted-shell surfaces, `crystal_shell_v1` requests and events, one-shot buffers, opacity, clipboard), the `App` trait and run loop (`init`, `on_key`, `on_protocol`, `on_buffer_press`, sources, deadlines, content-fitted shell surfaces), retained tree with node-level interactions (click, right/middle click, wheel, drag), layout, text, icons, `pulse` (PulseAudio sink control and subscription), `dbus`. Widgets: Label, Icon, Button, IconButton, Chip, Divider, Slider, Badge, SearchField, Diagram, Logo, Indicator, Avatar, pressable `PanelBox` styles, and builders for the popover, menu rows, toggle tiles, slider rows, radio cards, tile grid, list rows, and taskbar items | 6 onward |
+| `crystal-shell` | one `crystal_ui::App`: taskbar (`taskbar.rs`), Start with search and recent files (`start.rs`, `recent.rs`), Quick Settings (`quick.rs`), power/app/desktop menus (`menu.rs`), top-right notification cards (`notify.rs`, max 4, history 50), event-driven status (`status.rs`: uevents, PulseAudio subscription, minute sampling for network), procedural wallpapers (`wallpaper.rs`), app discovery (`apps.rs`) | 6, 7, 9 |
+| `crystal-config` | schema v1: `accent`, `wallpaper`, `blur`, `animations`, `keyboard_layout`, and the Quick Settings state shared with Refract (`wifi`, `bluetooth`, `do_not_disturb`, `power_saver`, `volume`, `brightness`) | 11 |
+| `crystal-sys` | fd, fs, unix sockets, shm, poll + `Waker`, pipe, process, signal, drm, input, vt, pty, `watch::DirectoryWatcher` (inotify), `uevent::UeventSocket` (netlink kernel uevents), time. No backlight write or radio (rfkill) API yet | 10, 11 |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract` | working apps drawn with `crystal_ui::client::Canvas` (bitmap text, literal colors). Lattice has tabs and freedesktop Trash; Refract also has an atomic command-line config editor; Onyx has find | 8, 10, 11 |
 | `crystal-protocol-gen` | a small parser for Wayland protocol XML (interfaces, opcodes, fd counts). Nothing generates code from it today; the private protocol is hand-written in `inner.rs` | 2 |
 | `crystal-acceptance` | nested-frame goldens at 800×450 and 1280×720, `--audit-lock`, portability checks | 13 |
@@ -107,57 +107,6 @@ Then report what changed, what you verified, and anything left undone.
 ```
 
 ---
-
-## 5. Shell: taskbar, Start, Quick Settings
-
-```text
-Goal: replace the top bar and dock in crystal-shell with the spec's
-taskbar, and rebuild Start and Quick Settings, all as crystal-ui widgets.
-Port the shell onto the crystal-ui run loop (one loop, one tree per
-surface). Add any widget you need to crystal-ui. Delete bar.rs, dock.rs,
-and ui.rs's Painter when nothing uses them.
-
-Build:
-1. Taskbar: floating 8 px from the bottom and sides, 48 px high, 16 px
-   radius, glass, shadow, 64 px bottom reserve (update
-   initial_window_size and the Theme constants: no top bar, no dock). A
-   three-column grid with equal left and right columns. Left: the
-   workspace switcher (1–5 plus occupied or active higher ones, 24 px
-   pills, 36 px accent pill for the active one, occupied dots, scroll to
-   switch), a 1px divider, and the layout button (diagram icons). Centre:
-   Start (the Crystal logo, 22 px) and app glyphs in 44×40 cells with
-   running and focused indicators; click, middle-click, and right-click
-   behave as in the spec. Right: the status button and the clock button
-   (time over short date, unread badge on its left).
-2. Start: move the search state out of the compositor (inner.rs keeps
-   only the Super tap; the shell takes keyboard focus while Start is
-   open). 600 px wide, 8 px above the taskbar, 18 px radius. Search
-   groups apps, settings actions (including "Use tiling layout" /
-   "Use floating windows"), and recent files, with arrow keys and Enter.
-   The 6-column pinned grid, the 2-column recent list, the user, and the
-   power menu (Lock, Sleep, Restart, Shut down).
-3. Quick Settings (plan/tray_widgets_design_spec.md), opened by the status
-   button or Super+A: four toggle tiles, brightness and volume sliders,
-   the Tiling/Floating radio cards (hidden on phones), battery line,
-   settings and power. Wi-Fi, Bluetooth, volume, brightness, Do not
-   disturb, and Power saver share state with Refract through
-   crystal-config, watched with crystal_sys::watch.
-4. Move pulse.rs to crystal-ui::pulse so Refract's Sound page shares it.
-   Status values come from event sources: inotify on config, PulseAudio
-   subscribe events, and power_supply/backlight uevents through a new
-   crystal-sys netlink uevent API (lib.rs, linux, luna stub, parity test,
-   PORTING.md). Anything without an event source is sampled at most once
-   a minute.
-5. The clock wakes once a minute, on the minute.
-6. Replace the debug flags --open-launcher and --open-tray-popup with
-   --open start|quick-settings (step 6 adds centre, step 7 switcher) so
-   goldens can capture each panel.
-
-Widgets added to crystal-ui: Popover, Toggle tile, Slider, RadioCards,
-Badge, Search field, Grid of tiles.
-Acceptance: pixel-compare against the web demo at 1080p on Aurora and
-Midnight. Zero wakeups between clock minutes.
-```
 
 ## 6. Notifications
 

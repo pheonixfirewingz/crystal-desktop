@@ -34,6 +34,11 @@ pub const SYS_PIDFD_OPEN: i64 = 434;
 pub const SIG_BLOCK: i32 = 0;
 pub const SFD_NONBLOCK: i32 = 0o4_000;
 pub const SFD_CLOEXEC: i32 = 0o2_000_000;
+pub const AF_NETLINK: i32 = 16;
+pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_NONBLOCK: i32 = 0o4_000;
+pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
+pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 
 #[repr(C)]
 pub struct Iovec {
@@ -72,6 +77,15 @@ pub struct WinSize {
     pub columns: u16,
     pub pixel_width: u16,
     pub pixel_height: u16,
+}
+
+/// `struct sockaddr_nl`.
+#[repr(C)]
+pub struct SockaddrNl {
+    pub family: u16,
+    pub pad: u16,
+    pub pid: u32,
+    pub groups: u32,
 }
 
 #[repr(C)]
@@ -146,6 +160,8 @@ unsafe extern "C" {
     pub fn sigaddset(set: *mut SigSet, signal: i32) -> i32;
     pub fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
     pub fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
+    pub fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    pub fn bind(fd: i32, address: *const SockaddrNl, length: u32) -> i32;
 }
 
 /// Converts the conventional negative syscall result into `io::Error`.

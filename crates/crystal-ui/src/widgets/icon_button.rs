@@ -6,7 +6,7 @@ use crate::geom::{Constraints, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
 use crate::theme::{Theme, blend_over, with_alpha_factor};
 use crate::tree::WidgetState;
-use crate::widgets::{InteractionProps, LeafDiff};
+use crate::widgets::{Interaction, LeafDiff};
 use crystal_renderer::Canvas;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -107,17 +107,18 @@ impl<Msg> IconButton<Msg> {
         }
     }
 
-    pub(crate) fn interaction(&self) -> InteractionProps<Msg>
+    pub(crate) fn interaction(&self) -> Interaction<Msg>
     where
         Msg: Clone,
     {
         if self.disabled {
-            return InteractionProps::default();
+            return Interaction::default();
         }
-        InteractionProps {
+        Interaction {
             click: self.on_click.clone(),
             double_click: None,
             long_press: self.on_long_press.clone(),
+            ..Interaction::default()
         }
     }
 

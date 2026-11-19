@@ -49,15 +49,17 @@ impl Theme {
     pub const TASKBAR_MARGIN: u32 = 8;
     pub const TASKBAR_RESERVE: u32 = Self::TASKBAR_HEIGHT + Self::TASKBAR_MARGIN * 2;
     pub const TILING_GAP: u32 = 10;
-    pub const DOCK_RADIUS: u32 = 18;
     pub const CONTROL_RADIUS: u32 = 10;
     pub const TITLEBAR_HEIGHT: u32 = 30;
     pub const CONTROL_WIDTH: u32 = 40;
-    pub const TOP_BAR_HEIGHT: u32 = 32;
-    pub const DOCK_HEIGHT: u32 = 60;
-    pub const DOCK_MARGIN: u32 = 10;
-    /// Space the dock reserves at the bottom edge for maximized windows.
-    pub const DOCK_RESERVE: u32 = Self::DOCK_HEIGHT + Self::DOCK_MARGIN * 2;
+    /// Start menu width and its gap above the taskbar.
+    pub const START_WIDTH: u32 = 600;
+    pub const PANEL_GAP: u32 = 8;
+    /// Quick Settings width.
+    pub const QUICK_SETTINGS_WIDTH: u32 = 360;
+    /// Phone taskbar (home-screen dock) height and radius.
+    pub const PHONE_TASKBAR_HEIGHT: u32 = 56;
+    pub const PHONE_TASKBAR_RADIUS: u32 = 22;
     pub const BLUR_RADIUS: u32 = glass::DEFAULT_BLUR_RADIUS;
     pub const SATURATION: f32 = glass::DEFAULT_SATURATION;
     pub const ANIMATION_FAST_MS: u64 = 120;

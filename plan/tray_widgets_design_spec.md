@@ -39,9 +39,16 @@ See `ui_design_spec.md` for tokens and the glass material.
 
 ## Energy
 
-- Battery, network, and volume values come from event sources (D-Bus
-  signals, netlink, inotify). Where only polling is possible, they are
-  sampled at most once a minute, on the clock's minute boundary.
+- Battery and backlight come from kernel uevents (netlink), volume from
+  PulseAudio subscribe events, and the toggles from inotify on
+  `config.json`. After a burst of uevents the shell stops listening until
+  the next minute boundary and then catches up, because some battery
+  drivers report twice a second. Network state has no event source; it is
+  sampled once a minute, on the clock's minute boundary, and when the panel
+  opens.
+- Wi-Fi, Bluetooth, volume, brightness, Do not disturb, and Power saver
+  live in `config.json` and are shared with Refract. Wi-Fi and Bluetooth
+  record the user's choice until Crystal has a radio control API.
 - The panel is drawn when it opens and redrawn only when a value changes.
   Dragging a slider damages only the slider row.
 - Power saver turns off blur and motion and caps the frame rate at 30 Hz.

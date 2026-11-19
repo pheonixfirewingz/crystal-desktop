@@ -20,8 +20,8 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless] [--size W
 [--fixed-size WIDTHxHEIGHT] [--drm-device PATH] [--idle-blank SECONDS] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
 [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
-[--trace-wayland=outer|inner|all] [--damage-overlay] [--debug-overlay] [--open-launcher] \
-[--open-desktop-menu] [--open-tray-popup] [--open-network-popup] [--open-battery-popup] \
+[--trace-wayland=outer|inner|all] [--damage-overlay] [--debug-overlay] \
+[--open start|quick-settings] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic]";
 
 #[derive(Default)]
@@ -39,9 +39,9 @@ struct Options {
     no_blur: bool,
     no_animations: bool,
     deterministic: bool,
-    launcher_open: bool,
     open_desktop_menu: bool,
-    open_tray_popup: Option<String>,
+    /// Shell panel opened at startup for goldens (`start`, `quick-settings`).
+    open_panel: Option<String>,
     startup_notifications: Vec<String>,
     wait_for_notification: bool,
     debug_app: Option<PathBuf>,
@@ -93,11 +93,14 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             "--no-blur" => options.no_blur = true,
             "--no-animations" => options.no_animations = true,
             "--deterministic" => options.deterministic = true,
-            "--open-launcher" => options.launcher_open = true,
+            "--open" => {
+                let panel = value("--open")?;
+                if !matches!(panel.as_str(), "start" | "quick-settings") {
+                    return Err("--open takes start or quick-settings".into());
+                }
+                options.open_panel = Some(panel);
+            }
             "--open-desktop-menu" => options.open_desktop_menu = true,
-            "--open-tray-popup" => options.open_tray_popup = Some("sound".into()),
-            "--open-network-popup" => options.open_tray_popup = Some("network".into()),
-            "--open-battery-popup" => options.open_tray_popup = Some("battery".into()),
             "--notification" => options.startup_notifications.push(value("--notification")?),
             "--wait-for-notification" => options.wait_for_notification = true,
             "--debug-app" => options.debug_app = Some(value("--debug-app")?.into()),
@@ -228,11 +231,16 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<ShellP
     if options.deterministic {
         command.env("CRYSTAL_DETERMINISTIC", "1");
     }
+    if options.backend == "drm" {
+        // Power actions (sleep, restart, shut down) act on the machine only
+        // in a real session, never from a nested or headless one.
+        command.env("CRYSTAL_SYSTEM_SESSION", "1");
+    }
     if options.open_desktop_menu {
         command.env("CRYSTAL_OPEN_DESKTOP_MENU", "1");
     }
-    if let Some(kind) = options.open_tray_popup.as_deref() {
-        command.env("CRYSTAL_OPEN_TRAY_POPUP", kind);
+    if let Some(panel) = options.open_panel.as_deref() {
+        command.env("CRYSTAL_OPEN_PANEL", panel);
     }
     if !options.startup_notifications.is_empty() {
         command.env(
@@ -398,7 +406,7 @@ impl Scenario<'_> {
         let shell_ready = !shell
             || (has(SurfaceKind::Panel)
                 && inner.shell_ready()
-                && (!self.options.launcher_open || has(SurfaceKind::Overlay))
+                && (self.options.open_panel.is_none() || has(SurfaceKind::TrayPopup))
                 && ((!self.options.wait_for_notification
                     && self.options.startup_notifications.is_empty())
                     || has(SurfaceKind::Notification)));
@@ -467,7 +475,6 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     // initial window placement is derived from it.
     let (width, height) = backend.size();
     inner.set_output_size(width, height);
-    inner.set_launcher_visible(options.launcher_open);
     if options.maximize_debug_app
         || matches!(
             options.decoration_hover.as_deref(),
@@ -505,9 +512,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let mut config_watcher = crystal_config::ConfigWatcher::new(config.path())?;
     let apply_config =
         |desktop: &mut DesktopState, inner: &InnerServer, config: &crystal_config::Config| {
-            desktop.set_blur_radius(config.blur_radius());
+            desktop.set_blur_radius(config.effective_blur_radius());
             desktop.set_accent(config.accent_rgb());
-            inner.set_animations_enabled(config.animations && !options.no_animations);
+            inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
         };

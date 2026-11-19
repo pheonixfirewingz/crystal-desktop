@@ -53,10 +53,35 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("--keyboard-layout requires us or gb")?;
                 changed = true;
             }
+            "--wifi" | "--bluetooth" | "--do-not-disturb" | "--power-saver" => {
+                let on = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(format!("{argument} requires on or off").into()),
+                };
+                match argument.as_str() {
+                    "--wifi" => config.quick.wifi = on,
+                    "--bluetooth" => config.quick.bluetooth = on,
+                    "--do-not-disturb" => config.quick.do_not_disturb = on,
+                    _ => config.quick.power_saver = on,
+                }
+                changed = true;
+            }
+            "--volume" => {
+                config.quick.volume = args.next().ok_or("--volume requires 0..=100")?.parse()?;
+                changed = true;
+            }
+            "--brightness" => {
+                config.quick.brightness = args
+                    .next()
+                    .ok_or("--brightness requires 5..=100")?
+                    .parse()?;
+                changed = true;
+            }
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb]"
+                    "crystal-refract [--show] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100]"
                 );
                 return Ok(());
             }

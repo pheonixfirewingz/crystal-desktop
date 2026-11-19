@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 450;
-const SIZES: &[(u32, u32)] = &[(WIDTH, HEIGHT), (1280, 720)];
+const SIZES: &[(u32, u32)] = &[(WIDTH, HEIGHT), (1280, 720), (1920, 1080)];
 const ALLOWED_REGISTRY_PACKAGES: &[(&str, &str)] = &[
     ("adler2", "2.0.1"),
     ("bitflags", "2.13.1"),
@@ -44,8 +44,8 @@ const CASES: &[Case] = &[
         arguments: &[],
     },
     Case {
-        name: "launcher",
-        arguments: &["--open-launcher"],
+        name: "start",
+        arguments: &["--open", "start"],
     },
     Case {
         name: "notifications",
@@ -65,16 +65,8 @@ const CASES: &[Case] = &[
         arguments: &["--open-desktop-menu"],
     },
     Case {
-        name: "tray-popup",
-        arguments: &["--open-tray-popup"],
-    },
-    Case {
-        name: "network-popup",
-        arguments: &["--open-network-popup"],
-    },
-    Case {
-        name: "battery-popup",
-        arguments: &["--open-battery-popup"],
+        name: "quick-settings",
+        arguments: &["--open", "quick-settings"],
     },
     Case {
         name: "snow-desktop",
@@ -85,8 +77,12 @@ const CASES: &[Case] = &[
         arguments: &[],
     },
     Case {
-        name: "midnight-launcher",
-        arguments: &["--open-launcher"],
+        name: "midnight-start",
+        arguments: &["--open", "start"],
+    },
+    Case {
+        name: "midnight-quick-settings",
+        arguments: &["--open", "quick-settings"],
     },
     Case {
         name: "midnight-refract",
