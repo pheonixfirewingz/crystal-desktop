@@ -7,8 +7,8 @@ mod path;
 mod shape;
 mod theme;
 pub use font::{
-    FontFace, GLYPH_CACHE_BUDGET, PositionedGlyph, SoftwareFont, TextRun, default_font_path,
-    default_mono_font_path,
+    FontFace, FontMetrics, GLYPH_CACHE_BUDGET, PositionedGlyph, SoftwareFont, TextRun,
+    default_font_path, default_mono_font_path,
 };
 pub use glass::{
     DEFAULT_BLUR_RADIUS, DEFAULT_SATURATION, GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET,

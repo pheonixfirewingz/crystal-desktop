@@ -115,6 +115,7 @@ dependencies = [
  "crystal-renderer",
  "crystal-sys",
  "crystal-wayland",
+ "png",
 ]
 
 [[package]]

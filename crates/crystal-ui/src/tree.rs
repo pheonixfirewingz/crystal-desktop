@@ -1,0 +1,1200 @@
+//! Retained widget tree with deterministic stable IDs, `view()` reconciliation
+//! diffing, ancestor layout dirty propagation, and damage rectangle tracking.
+
+use crate::anim::{MotionPolicy, SCROLLBAR_FADE_DURATION, SCROLLBAR_HOLD_DURATION, Tween};
+use crate::event::{Breakpoint, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
+use crate::geom::{Constraints, Insets, Point, Rect, Scale, Size};
+use crate::layout::{
+    Axis, Column, ContainerKind, Dimension, Grid, LayoutStyle, PanelBox, Row, Scroll, Stack,
+};
+use crate::text::TextLayout;
+use crate::theme::WidgetGlass;
+use crate::widgets::{Button, Chip, Divider, Icon, IconButton, Label, LeafDiff, LeafWidget};
+use crystal_renderer::{GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// Stable identifier for a retained widget node across `view()` rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WidgetId(pub u64);
+
+impl WidgetId {
+    pub const ROOT: Self = Self(0x9e37_79b9_7f4a_7c15);
+
+    pub const fn from_u64(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// Deterministic FNV-1a 64-bit hash of a string key.
+    pub const fn from_str(key: &str) -> Self {
+        let bytes = key.as_bytes();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut i = 0;
+        while i < bytes.len() {
+            hash ^= bytes[i] as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        Self(hash)
+    }
+
+    pub(crate) fn structural(parent: Self, index: usize, kind_tag: u64) -> Self {
+        let mut h = parent.0 ^ 0x517c_c1b7_2722_0a95;
+        h = h.wrapping_mul(0x0100_0000_01b3) ^ (index as u64);
+        h = h.wrapping_mul(0x0100_0000_01b3) ^ kind_tag;
+        Self(h)
+    }
+}
+
+impl From<&str> for WidgetId {
+    fn from(value: &str) -> Self {
+        Self::from_str(value)
+    }
+}
+
+impl From<String> for WidgetId {
+    fn from(value: String) -> Self {
+        Self::from_str(&value)
+    }
+}
+
+impl From<u64> for WidgetId {
+    fn from(value: u64) -> Self {
+        Self::from_u64(value)
+    }
+}
+
+/// Bitflags tracking layout and paint invalidation on a retained node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyFlags(u8);
+
+impl DirtyFlags {
+    pub const NONE: Self = Self(0);
+    pub const LAYOUT: Self = Self(1 << 0);
+    pub const SUBTREE_LAYOUT: Self = Self(1 << 1);
+    pub const PAINT: Self = Self(1 << 2);
+    pub const SUBTREE_PAINT: Self = Self(1 << 3);
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+impl std::ops::BitOr for DirtyFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for DirtyFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Declarative UI tree node returned by `App::view()`.
+#[derive(Clone, Debug)]
+pub struct Node<Msg> {
+    pub id: Option<WidgetId>,
+    pub layout: LayoutStyle,
+    pub surface: WidgetGlass,
+    pub kind: NodeKind<Msg>,
+    pub children: Vec<Node<Msg>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum NodeKind<Msg> {
+    Container(ContainerKind),
+    Leaf(LeafWidget<Msg>),
+}
+
+impl<Msg> NodeKind<Msg> {
+    pub(crate) fn tag(&self) -> u64 {
+        match self {
+            Self::Container(c) => c.tag(),
+            Self::Leaf(l) => l.kind_tag(),
+        }
+    }
+}
+
+impl<Msg> Node<Msg> {
+    pub fn container(kind: ContainerKind, children: Vec<Node<Msg>>) -> Self {
+        Self {
+            id: None,
+            layout: LayoutStyle::default(),
+            surface: WidgetGlass::None,
+            kind: NodeKind::Container(kind),
+            children,
+        }
+    }
+
+    pub fn leaf(leaf: LeafWidget<Msg>) -> Self {
+        Self {
+            id: None,
+            layout: LayoutStyle::default(),
+            surface: WidgetGlass::None,
+            kind: NodeKind::Leaf(leaf),
+            children: Vec::new(),
+        }
+    }
+
+    pub fn row(row: Row<Msg>) -> Self {
+        Self::container(ContainerKind::Row(row.props), row.children)
+    }
+
+    pub fn column(column: Column<Msg>) -> Self {
+        Self::container(ContainerKind::Column(column.props), column.children)
+    }
+
+    pub fn grid(grid: Grid<Msg>) -> Self {
+        Self::container(ContainerKind::Grid(grid.props), grid.children)
+    }
+
+    pub fn stack(stack: Stack<Msg>) -> Self {
+        Self::container(ContainerKind::Stack(stack.props), stack.children)
+    }
+
+    pub fn scroll(scroll: Scroll<Msg>) -> Self {
+        Self::container(ContainerKind::Scroll(scroll.props), vec![scroll.child])
+    }
+
+    pub fn panel_box(panel: PanelBox<Msg>) -> Self {
+        let surface = panel.props.glass;
+        Self {
+            id: None,
+            layout: LayoutStyle::default(),
+            surface,
+            kind: NodeKind::Container(ContainerKind::Box(panel.props)),
+            children: vec![panel.child],
+        }
+    }
+
+    pub fn label(label: Label) -> Self {
+        Self::leaf(LeafWidget::Label(label))
+    }
+
+    pub fn icon(icon: Icon) -> Self {
+        Self::leaf(LeafWidget::Icon(icon))
+    }
+
+    pub fn button(button: Button<Msg>) -> Self {
+        Self::leaf(LeafWidget::Button(button))
+    }
+
+    pub fn icon_button(button: IconButton<Msg>) -> Self {
+        Self::leaf(LeafWidget::IconButton(button))
+    }
+
+    pub fn chip(chip: Chip<Msg>) -> Self {
+        Self::leaf(LeafWidget::Chip(chip))
+    }
+
+    pub fn divider(divider: Divider) -> Self {
+        Self::leaf(LeafWidget::Divider(divider))
+    }
+
+    pub fn key(mut self, id: impl Into<WidgetId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn layout(mut self, style: LayoutStyle) -> Self {
+        self.layout = style;
+        self
+    }
+
+    pub fn width(mut self, width: Dimension) -> Self {
+        self.layout.width = width;
+        self
+    }
+
+    pub fn height(mut self, height: Dimension) -> Self {
+        self.layout.height = height;
+        self
+    }
+
+    pub fn width_px(mut self, px: f32) -> Self {
+        self.layout.width = Dimension::Px(px);
+        self
+    }
+
+    pub fn height_px(mut self, px: f32) -> Self {
+        self.layout.height = Dimension::Px(px);
+        self
+    }
+
+    pub fn fill_width(mut self) -> Self {
+        self.layout.width = Dimension::Fill;
+        self
+    }
+
+    pub fn fill_height(mut self) -> Self {
+        self.layout.height = Dimension::Fill;
+        self
+    }
+
+    pub fn padding(mut self, padding: Insets) -> Self {
+        self.layout.padding = padding;
+        self
+    }
+
+    pub fn grow(mut self, grow: f32) -> Self {
+        self.layout.grow = grow.max(0.0);
+        self
+    }
+
+    pub fn align_self(mut self, align: crate::layout::Align) -> Self {
+        self.layout.align_self = Some(align);
+        self
+    }
+
+    pub fn glass(mut self, surface: WidgetGlass) -> Self {
+        self.surface = surface;
+        if let NodeKind::Container(ContainerKind::Box(ref mut props)) = self.kind {
+            props.glass = surface;
+        }
+        self
+    }
+
+    pub fn with_glass(self, surface: WidgetGlass) -> Self {
+        self.glass(surface)
+    }
+}
+
+impl<Msg> From<Row<Msg>> for Node<Msg> {
+    fn from(v: Row<Msg>) -> Self {
+        Self::row(v)
+    }
+}
+impl<Msg> From<Column<Msg>> for Node<Msg> {
+    fn from(v: Column<Msg>) -> Self {
+        Self::column(v)
+    }
+}
+impl<Msg> From<Grid<Msg>> for Node<Msg> {
+    fn from(v: Grid<Msg>) -> Self {
+        Self::grid(v)
+    }
+}
+impl<Msg> From<Stack<Msg>> for Node<Msg> {
+    fn from(v: Stack<Msg>) -> Self {
+        Self::stack(v)
+    }
+}
+impl<Msg> From<Scroll<Msg>> for Node<Msg> {
+    fn from(v: Scroll<Msg>) -> Self {
+        Self::scroll(v)
+    }
+}
+impl<Msg> From<PanelBox<Msg>> for Node<Msg> {
+    fn from(v: PanelBox<Msg>) -> Self {
+        Self::panel_box(v)
+    }
+}
+impl<Msg> From<Label> for Node<Msg> {
+    fn from(v: Label) -> Self {
+        Self::label(v)
+    }
+}
+impl<Msg> From<Icon> for Node<Msg> {
+    fn from(v: Icon) -> Self {
+        Self::icon(v)
+    }
+}
+impl<Msg> From<Button<Msg>> for Node<Msg> {
+    fn from(v: Button<Msg>) -> Self {
+        Self::button(v)
+    }
+}
+impl<Msg> From<IconButton<Msg>> for Node<Msg> {
+    fn from(v: IconButton<Msg>) -> Self {
+        Self::icon_button(v)
+    }
+}
+impl<Msg> From<Chip<Msg>> for Node<Msg> {
+    fn from(v: Chip<Msg>) -> Self {
+        Self::chip(v)
+    }
+}
+impl<Msg> From<Divider> for Node<Msg> {
+    fn from(v: Divider) -> Self {
+        Self::divider(v)
+    }
+}
+
+/// Retained per-node interaction & scroll state preserved across `view()` diffs.
+#[derive(Clone, Debug)]
+pub struct WidgetState {
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub focus_visible: bool,
+    pub scroll_offset: f32,
+    pub scroll_content_extent: f32,
+    pub scroll_viewport_extent: f32,
+    pub scrollbar_opacity: Tween,
+    pub scrollbar_hide_at: Option<Instant>,
+}
+
+impl Default for WidgetState {
+    fn default() -> Self {
+        Self {
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            scroll_offset: 0.0,
+            scroll_content_extent: 0.0,
+            scroll_viewport_extent: 0.0,
+            scrollbar_opacity: Tween::settled(0.0),
+            scrollbar_hide_at: None,
+        }
+    }
+}
+
+pub(crate) type TextStyleCacheKey = (u8, u32, u8, u8, u8, u16, bool, bool, u32);
+pub(crate) type TextCacheKey = (TextStyleCacheKey, u16, Option<i32>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedText {
+    pub text: String,
+    pub key: TextCacheKey,
+    pub layout: TextLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CachedMeasure {
+    pub constraints: Constraints,
+    pub scale: Scale,
+    pub breakpoint: Breakpoint,
+    pub text_scale_bits: u32,
+    pub bold_text: bool,
+    pub size: Size,
+}
+
+/// Retained node inside [`Tree`].
+#[derive(Clone, Debug)]
+pub struct RetainedNode<Msg> {
+    pub id: WidgetId,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub layout: LayoutStyle,
+    pub surface: WidgetGlass,
+    pub kind: NodeKind<Msg>,
+    pub state: WidgetState,
+    pub dirty: DirtyFlags,
+    pub(crate) cached_measure: Option<CachedMeasure>,
+    pub cached_rect: Rect,
+    pub prev_rect: Option<Rect>,
+    pub(crate) cached_text: Option<CachedText>,
+}
+
+impl<Msg> RetainedNode<Msg> {
+    pub fn surface_radius(&self) -> f32 {
+        match &self.kind {
+            NodeKind::Container(ContainerKind::Box(props)) => props.radii.max_radius(),
+            NodeKind::Leaf(LeafWidget::Button(_)) | NodeKind::Leaf(LeafWidget::IconButton(_)) => {
+                10.0
+            }
+            NodeKind::Leaf(LeafWidget::Chip(_)) => self.cached_rect.height * 0.5,
+            _ => 0.0,
+        }
+    }
+
+    pub fn is_focusable(&self) -> bool {
+        match &self.kind {
+            NodeKind::Leaf(leaf) => leaf.is_interactive(),
+            NodeKind::Container(_) => false,
+        }
+    }
+
+    /// Bounding box in logical pixels covering both the widget and any overflow
+    /// chrome (keyboard focus ring or floating glass drop shadow).
+    pub fn paint_bounds(&self) -> Rect {
+        if self.cached_rect.is_empty() {
+            return Rect::ZERO;
+        }
+        let mut rect = self.cached_rect;
+        let focusable = match &self.kind {
+            NodeKind::Leaf(LeafWidget::Button(b)) => !b.disabled,
+            NodeKind::Leaf(LeafWidget::IconButton(b)) => !b.disabled,
+            NodeKind::Leaf(LeafWidget::Chip(c)) => !c.disabled,
+            _ => false,
+        };
+        if focusable {
+            rect = rect.outset(FOCUS_RING_OFFSET + FOCUS_RING_WIDTH);
+        }
+        if self.surface.is_floating() {
+            let b = GLASS_SHADOW_BLUR as f32;
+            let ox = GLASS_SHADOW_OFFSET.0 as f32;
+            let oy = GLASS_SHADOW_OFFSET.1 as f32;
+            let shadow_rect = Rect::new(
+                self.cached_rect.x + ox - b,
+                self.cached_rect.y + oy - b,
+                self.cached_rect.width + b * 2.0,
+                self.cached_rect.height + b * 2.0,
+            );
+            rect = rect.union(shadow_rect);
+        }
+        rect
+    }
+}
+
+/// Retained widget tree arena with incremental diffing and damage tracking.
+#[derive(Debug)]
+pub struct Tree<Msg> {
+    pub(crate) nodes: Vec<Option<RetainedNode<Msg>>>,
+    free: Vec<usize>,
+    id_to_index: HashMap<WidgetId, usize>,
+    pub(crate) root: Option<usize>,
+    pub(crate) pending_damage: Vec<Rect>,
+    pub(crate) measure_reuses: u64,
+    pub(crate) measure_computes: u64,
+}
+
+impl<Msg> Default for Tree<Msg> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Msg> Tree<Msg> {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            id_to_index: HashMap::new(),
+            root: None,
+            pending_damage: Vec::new(),
+            measure_reuses: 0,
+            measure_computes: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    pub fn node(&self, index: usize) -> Option<&RetainedNode<Msg>> {
+        self.nodes.get(index).and_then(|n| n.as_ref())
+    }
+
+    pub fn node_mut(&mut self, index: usize) -> Option<&mut RetainedNode<Msg>> {
+        self.nodes.get_mut(index).and_then(|n| n.as_mut())
+    }
+
+    pub fn index_of(&self, id: WidgetId) -> Option<usize> {
+        self.id_to_index.get(&id).copied()
+    }
+
+    pub fn contains(&self, id: WidgetId) -> bool {
+        self.id_to_index.contains_key(&id)
+    }
+
+    pub fn rect_of(&self, id: WidgetId) -> Option<Rect> {
+        let idx = *self.id_to_index.get(&id)?;
+        Some(self.node(idx)?.cached_rect)
+    }
+
+    pub fn push_damage_rect(&mut self, rect: Rect) {
+        if !rect.is_empty() {
+            self.pending_damage.push(rect);
+        }
+    }
+
+    pub fn take_damage(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.pending_damage)
+    }
+
+    pub fn has_layout_dirty(&self) -> bool {
+        self.root.and_then(|r| self.node(r)).is_some_and(|n| {
+            n.dirty
+                .intersects(DirtyFlags::LAYOUT | DirtyFlags::SUBTREE_LAYOUT)
+        })
+    }
+
+    pub fn has_paint_dirty(&self) -> bool {
+        self.root.and_then(|r| self.node(r)).is_some_and(|n| {
+            n.dirty
+                .intersects(DirtyFlags::PAINT | DirtyFlags::SUBTREE_PAINT)
+        })
+    }
+
+    pub fn clear_paint_flags(&mut self) {
+        for slot in self.nodes.iter_mut().flatten() {
+            slot.dirty
+                .remove(DirtyFlags::PAINT | DirtyFlags::SUBTREE_PAINT);
+        }
+    }
+
+    /// Marks `idx` and all its ancestors for layout re-evaluation (clearing
+    /// cached measurements along the ancestor chain) and paint invalidation.
+    pub fn mark_layout_dirty(&mut self, idx: usize) {
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        node.dirty.insert(DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+        node.cached_measure = None;
+        let bounds = node.paint_bounds();
+        let mut cursor = node.parent;
+        while let Some(parent_idx) = cursor {
+            let Some(parent) = self.node_mut(parent_idx) else {
+                break;
+            };
+            parent
+                .dirty
+                .insert(DirtyFlags::SUBTREE_LAYOUT | DirtyFlags::SUBTREE_PAINT);
+            parent.cached_measure = None;
+            cursor = parent.parent;
+        }
+        if !bounds.is_empty() {
+            self.pending_damage.push(bounds);
+        }
+    }
+
+    /// Marks `idx` for repaint and propagates `SUBTREE_PAINT` to ancestors
+    /// without invalidating any layout cache.
+    pub fn mark_paint_dirty(&mut self, idx: usize) {
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        node.dirty.insert(DirtyFlags::PAINT);
+        let bounds = node.paint_bounds();
+        let mut cursor = node.parent;
+        while let Some(parent_idx) = cursor {
+            let Some(parent) = self.node_mut(parent_idx) else {
+                break;
+            };
+            if parent.dirty.contains(DirtyFlags::SUBTREE_PAINT) {
+                break;
+            }
+            parent.dirty.insert(DirtyFlags::SUBTREE_PAINT);
+            cursor = parent.parent;
+        }
+        if !bounds.is_empty() {
+            self.pending_damage.push(bounds);
+        }
+    }
+
+    /// Marks every retained node paint dirty (e.g. after a `crystal_theme_v1`
+    /// change) without invalidating layout.
+    pub fn mark_all_paint_dirty(&mut self) {
+        let mut root_bounds = Rect::ZERO;
+        for (idx, slot) in self.nodes.iter_mut().enumerate() {
+            if let Some(node) = slot {
+                node.dirty
+                    .insert(DirtyFlags::PAINT | DirtyFlags::SUBTREE_PAINT);
+                if Some(idx) == self.root {
+                    root_bounds = node.paint_bounds();
+                }
+            }
+        }
+        if !root_bounds.is_empty() {
+            self.pending_damage.push(root_bounds);
+        }
+    }
+
+    /// Marks every retained node layout + paint dirty (e.g. DPI scale,
+    /// breakpoint, or accessibility text scale change).
+    pub fn mark_all_layout_dirty(&mut self) {
+        let mut root_bounds = Rect::ZERO;
+        for (idx, slot) in self.nodes.iter_mut().enumerate() {
+            if let Some(node) = slot {
+                node.dirty.insert(
+                    DirtyFlags::LAYOUT
+                        | DirtyFlags::SUBTREE_LAYOUT
+                        | DirtyFlags::PAINT
+                        | DirtyFlags::SUBTREE_PAINT,
+                );
+                node.cached_measure = None;
+                node.cached_text = None;
+                if Some(idx) == self.root {
+                    root_bounds = node.paint_bounds();
+                }
+            }
+        }
+        if !root_bounds.is_empty() {
+            self.pending_damage.push(root_bounds);
+        }
+    }
+
+    /// Reconciles a newly built `view()` tree against the retained tree,
+    /// matching nodes by explicit `.key(...)` or deterministic structural IDs.
+    pub fn reconcile(&mut self, root_node: Node<Msg>) {
+        let mut used_indices = HashSet::with_capacity(self.id_to_index.len().max(16));
+        let new_root = self.reconcile_node(root_node, None, WidgetId::ROOT, 0, &mut used_indices);
+        self.root = Some(new_root);
+
+        // Reclaim any nodes that are no longer in the reconciled tree.
+        let mut to_remove = Vec::new();
+        for (idx, slot) in self.nodes.iter().enumerate() {
+            if slot.is_some() && !used_indices.contains(&idx) {
+                to_remove.push(idx);
+            }
+        }
+        for idx in to_remove {
+            if let Some(removed) = self.nodes[idx].take() {
+                self.id_to_index.remove(&removed.id);
+                let old_bounds = removed.paint_bounds();
+                if !old_bounds.is_empty() {
+                    self.pending_damage.push(old_bounds);
+                }
+                self.free.push(idx);
+            }
+        }
+    }
+
+    fn reconcile_node(
+        &mut self,
+        decl: Node<Msg>,
+        parent_idx: Option<usize>,
+        parent_id: WidgetId,
+        child_index: usize,
+        used_indices: &mut HashSet<usize>,
+    ) -> usize {
+        let id = decl
+            .id
+            .unwrap_or_else(|| WidgetId::structural(parent_id, child_index, decl.kind.tag()));
+
+        let existing_idx = self
+            .id_to_index
+            .get(&id)
+            .copied()
+            .filter(|idx| !used_indices.contains(idx));
+
+        if let Some(idx) = existing_idx {
+            used_indices.insert(idx);
+            let old_children = {
+                let slot = self.nodes[idx].as_mut().unwrap();
+                slot.parent = parent_idx;
+                std::mem::take(&mut slot.children)
+            };
+
+            let mut new_children = Vec::with_capacity(decl.children.len());
+            for (c_idx, child_decl) in decl.children.into_iter().enumerate() {
+                let child_slot =
+                    self.reconcile_node(child_decl, Some(idx), id, c_idx, used_indices);
+                new_children.push(child_slot);
+            }
+            let children_changed = old_children != new_children;
+
+            let (needs_layout, needs_paint) = {
+                let slot = self.nodes[idx].as_mut().unwrap();
+                slot.children = new_children;
+
+                let mut layout_dirty = children_changed || slot.layout != decl.layout;
+                let mut paint_dirty = slot.surface != decl.surface;
+
+                match (&mut slot.kind, decl.kind) {
+                    (NodeKind::Container(old_c), NodeKind::Container(new_c)) => {
+                        match old_c.diff(&new_c) {
+                            LeafDiff::Layout => {
+                                layout_dirty = true;
+                                paint_dirty = true;
+                            }
+                            LeafDiff::PaintOnly => {
+                                paint_dirty = true;
+                            }
+                            LeafDiff::None => {}
+                        }
+                        *old_c = new_c;
+                    }
+                    (NodeKind::Leaf(old_l), NodeKind::Leaf(new_l)) => {
+                        match old_l.diff(&new_l) {
+                            Some(LeafDiff::Layout) => {
+                                layout_dirty = true;
+                                paint_dirty = true;
+                                slot.cached_text = None;
+                            }
+                            Some(LeafDiff::PaintOnly) => {
+                                paint_dirty = true;
+                            }
+                            Some(LeafDiff::None) => {}
+                            None => {
+                                // Different leaf widget type under the same id.
+                                layout_dirty = true;
+                                paint_dirty = true;
+                                slot.cached_text = None;
+                            }
+                        }
+                        *old_l = new_l;
+                    }
+                    (old_kind, new_kind) => {
+                        *old_kind = new_kind;
+                        layout_dirty = true;
+                        paint_dirty = true;
+                        slot.cached_text = None;
+                    }
+                }
+
+                slot.layout = decl.layout;
+                slot.surface = decl.surface;
+                (layout_dirty, paint_dirty)
+            };
+
+            if needs_layout {
+                self.mark_layout_dirty(idx);
+            } else if needs_paint {
+                self.mark_paint_dirty(idx);
+            }
+            idx
+        } else {
+            let slot_idx = if let Some(free_idx) = self.free.pop() {
+                free_idx
+            } else {
+                self.nodes.push(None);
+                self.nodes.len() - 1
+            };
+            used_indices.insert(slot_idx);
+            self.id_to_index.insert(id, slot_idx);
+            self.nodes[slot_idx] = Some(RetainedNode {
+                id,
+                parent: parent_idx,
+                children: Vec::new(),
+                layout: decl.layout,
+                surface: decl.surface,
+                kind: decl.kind,
+                state: WidgetState::default(),
+                dirty: DirtyFlags::LAYOUT
+                    | DirtyFlags::SUBTREE_LAYOUT
+                    | DirtyFlags::PAINT
+                    | DirtyFlags::SUBTREE_PAINT,
+                cached_measure: None,
+                cached_rect: Rect::ZERO,
+                prev_rect: None,
+                cached_text: None,
+            });
+            let mut children = Vec::with_capacity(decl.children.len());
+            for (c_idx, child_decl) in decl.children.into_iter().enumerate() {
+                let child_slot =
+                    self.reconcile_node(child_decl, Some(slot_idx), id, c_idx, used_indices);
+                children.push(child_slot);
+            }
+            self.nodes[slot_idx].as_mut().unwrap().children = children;
+            self.mark_layout_dirty(slot_idx);
+            slot_idx
+        }
+    }
+
+    pub fn visit_preorder(&self, mut f: impl FnMut(&RetainedNode<Msg>)) {
+        if let Some(root) = self.root {
+            self.visit_preorder_inner(root, &mut f);
+        }
+    }
+
+    fn visit_preorder_inner(&self, idx: usize, f: &mut impl FnMut(&RetainedNode<Msg>)) {
+        let Some(node) = self.node(idx) else {
+            return;
+        };
+        f(node);
+        for &child in &node.children {
+            self.visit_preorder_inner(child, f);
+        }
+    }
+
+    /// Returns the topmost interactive widget under `point` in logical
+    /// coordinates, respecting `Scroll` clipping.
+    pub fn hit_test(&self, point: Point) -> Option<WidgetId> {
+        let root = self.root?;
+        self.hit_test_node(root, point, None)
+    }
+
+    fn hit_test_node(&self, idx: usize, point: Point, clip: Option<Rect>) -> Option<WidgetId> {
+        let node = self.node(idx)?;
+        let effective_rect = match clip {
+            Some(c) => node.cached_rect.intersect(c)?,
+            None => node.cached_rect,
+        };
+        if !effective_rect.contains(point) {
+            return None;
+        }
+        let child_clip = if matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+            Some(effective_rect)
+        } else {
+            clip
+        };
+        for &child in node.children.iter().rev() {
+            if let Some(hit) = self.hit_test_node(child, point, child_clip) {
+                return Some(hit);
+            }
+        }
+        if let NodeKind::Leaf(leaf) = &node.kind
+            && leaf.is_interactive()
+        {
+            return Some(node.id);
+        }
+        None
+    }
+
+    /// Finds the innermost `Scroll` container under `point` matching `axis`.
+    pub fn scroll_target_at(&self, point: Point, axis: Axis) -> Option<WidgetId> {
+        let root = self.root?;
+        self.scroll_target_node(root, point, axis, None)
+    }
+
+    fn scroll_target_node(
+        &self,
+        idx: usize,
+        point: Point,
+        axis: Axis,
+        clip: Option<Rect>,
+    ) -> Option<WidgetId> {
+        let node = self.node(idx)?;
+        let effective_rect = match clip {
+            Some(c) => node.cached_rect.intersect(c)?,
+            None => node.cached_rect,
+        };
+        if !effective_rect.contains(point) {
+            return None;
+        }
+        let child_clip = if matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+            Some(effective_rect)
+        } else {
+            clip
+        };
+        for &child in node.children.iter().rev() {
+            if let Some(hit) = self.scroll_target_node(child, point, axis, child_clip) {
+                return Some(hit);
+            }
+        }
+        if let NodeKind::Container(ContainerKind::Scroll(props)) = &node.kind
+            && props.axis == axis
+            && node.state.scroll_content_extent > node.state.scroll_viewport_extent + 0.5
+        {
+            return Some(node.id);
+        }
+        None
+    }
+
+    pub fn scroll_by(
+        &mut self,
+        id: WidgetId,
+        delta: f32,
+        now: Instant,
+        policy: MotionPolicy,
+    ) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let changed = {
+            let Some(node) = self.node_mut(idx) else {
+                return false;
+            };
+            let max_scroll =
+                (node.state.scroll_content_extent - node.state.scroll_viewport_extent).max(0.0);
+            if max_scroll <= 0.0 {
+                return false;
+            }
+            let next = (node.state.scroll_offset + delta).clamp(0.0, max_scroll);
+            let moved = (next - node.state.scroll_offset).abs() > 0.01;
+            node.state.scroll_offset = next;
+            if moved || node.state.scrollbar_opacity.value(now) < 0.99 {
+                let current_op = node.state.scrollbar_opacity.value(now);
+                node.state.scrollbar_opacity =
+                    Tween::start(current_op, 1.0, now, Duration::from_millis(80), policy);
+                node.state.scrollbar_hide_at = Some(now + SCROLLBAR_HOLD_DURATION);
+                true
+            } else {
+                node.state.scrollbar_hide_at = Some(now + SCROLLBAR_HOLD_DURATION);
+                false
+            }
+        };
+        if changed {
+            self.mark_layout_dirty(idx);
+        }
+        changed
+    }
+
+    /// Updates auto-hiding scrollbars against `now`. Returns `true` if any
+    /// scrollbar started fading or advanced an active fade.
+    pub fn tick_scrollbars(&mut self, now: Instant, policy: MotionPolicy) -> bool {
+        let mut dirty_indices = Vec::new();
+        for (idx, slot) in self.nodes.iter_mut().enumerate() {
+            let Some(node) = slot.as_mut() else {
+                continue;
+            };
+            if !matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+                continue;
+            }
+            let mut touched = false;
+            if node.state.scrollbar_opacity.end_time().is_some() {
+                touched = true;
+                if !node.state.scrollbar_opacity.is_active(now) {
+                    node.state.scrollbar_opacity =
+                        Tween::settled(node.state.scrollbar_opacity.value(now));
+                }
+            }
+            if let Some(hide_at) = node.state.scrollbar_hide_at
+                && now >= hide_at
+            {
+                node.state.scrollbar_hide_at = None;
+                let cur = node.state.scrollbar_opacity.value(now);
+                node.state.scrollbar_opacity =
+                    Tween::start(cur, 0.0, now, SCROLLBAR_FADE_DURATION, policy);
+                touched = true;
+            }
+            if touched {
+                dirty_indices.push(idx);
+            }
+        }
+        let any = !dirty_indices.is_empty();
+        for idx in dirty_indices {
+            self.mark_paint_dirty(idx);
+        }
+        any
+    }
+
+    /// Earliest deadline for auto-hiding scrollbars, or `None` when none are
+    /// visible or fading.
+    pub fn next_scrollbar_deadline(&self, now: Instant, policy: MotionPolicy) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for node in self.nodes.iter().flatten() {
+            if !matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+                continue;
+            }
+            if let Some(end) = node.state.scrollbar_opacity.end_time() {
+                if now >= end {
+                    return Some(now);
+                }
+                let next = if policy.enabled() {
+                    (now + policy.frame_interval()).min(end)
+                } else {
+                    end
+                };
+                earliest = Some(earliest.map_or(next, |cur| cur.min(next)));
+            }
+            if let Some(hide_at) = node.state.scrollbar_hide_at {
+                earliest = Some(earliest.map_or(hide_at, |cur| cur.min(hide_at)));
+            }
+        }
+        earliest
+    }
+
+    pub fn focusable_ids(&self) -> Vec<WidgetId> {
+        let mut out = Vec::new();
+        self.visit_preorder(|node| {
+            if node.is_focusable() {
+                out.push(node.id);
+            }
+        });
+        out
+    }
+
+    pub fn is_focusable(&self, id: WidgetId) -> bool {
+        self.index_of(id)
+            .and_then(|idx| self.node(idx))
+            .is_some_and(RetainedNode::is_focusable)
+    }
+
+    pub fn has_long_press(&self, id: WidgetId) -> bool
+    where
+        Msg: Clone,
+    {
+        self.long_press_msg(id).is_some()
+    }
+
+    pub fn click_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let idx = self.index_of(id)?;
+        match &self.node(idx)?.kind {
+            NodeKind::Leaf(leaf) => leaf.interaction().click,
+            NodeKind::Container(_) => None,
+        }
+    }
+
+    pub fn double_click_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let idx = self.index_of(id)?;
+        match &self.node(idx)?.kind {
+            NodeKind::Leaf(leaf) => leaf.interaction().double_click,
+            NodeKind::Container(_) => None,
+        }
+    }
+
+    pub fn long_press_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let idx = self.index_of(id)?;
+        match &self.node(idx)?.kind {
+            NodeKind::Leaf(leaf) => leaf.interaction().long_press,
+            NodeKind::Container(_) => None,
+        }
+    }
+
+    pub fn set_hovered(&mut self, id: WidgetId, hovered: bool) {
+        let Some(idx) = self.index_of(id) else {
+            return;
+        };
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        if node.state.hovered != hovered {
+            node.state.hovered = hovered;
+            self.mark_paint_dirty(idx);
+        }
+    }
+
+    pub fn set_pressed(&mut self, id: WidgetId, pressed: bool) {
+        let Some(idx) = self.index_of(id) else {
+            return;
+        };
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        if node.state.pressed != pressed {
+            node.state.pressed = pressed;
+            self.mark_paint_dirty(idx);
+        }
+    }
+
+    pub fn set_focus_state(&mut self, id: WidgetId, focused: bool, focus_visible: bool) {
+        let Some(idx) = self.index_of(id) else {
+            return;
+        };
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        if node.state.focused != focused || node.state.focus_visible != focus_visible {
+            node.state.focused = focused;
+            node.state.focus_visible = focus_visible;
+            self.mark_paint_dirty(idx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ColorToken;
+
+    #[test]
+    fn identical_reconcile_produces_zero_dirty_flags_and_preserves_state() {
+        let mut tree: Tree<()> = Tree::new();
+        let make = |text_color: ColorToken, label_text: &str| {
+            Node::row(
+                Row::new(vec![
+                    Node::column(Column::new(vec![
+                        Node::label(Label::new(label_text).with_color(text_color)).key("lbl"),
+                    ]))
+                    .key("col_a"),
+                    Node::column(Column::new(vec![
+                        Node::label(Label::new("Sibling")).key("sib_lbl"),
+                    ]))
+                    .key("col_b"),
+                ])
+                .with_gap(8.0),
+            )
+            .key("root")
+        };
+
+        tree.reconcile(make(ColorToken::Text, "Hello"));
+        for slot in tree.nodes.iter_mut().flatten() {
+            slot.dirty = DirtyFlags::NONE;
+            slot.cached_rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        }
+        tree.take_damage();
+        tree.set_hovered(WidgetId::from_str("lbl"), true);
+        let lbl_idx = tree.index_of(WidgetId::from_str("lbl")).unwrap();
+        tree.nodes[lbl_idx].as_mut().unwrap().dirty = DirtyFlags::NONE;
+        for slot in tree.nodes.iter_mut().flatten() {
+            slot.dirty = DirtyFlags::NONE;
+        }
+        tree.take_damage();
+
+        // Identical reconcile -> zero dirty, state preserved.
+        tree.reconcile(make(ColorToken::Text, "Hello"));
+        assert!(!tree.has_layout_dirty());
+        assert!(!tree.has_paint_dirty());
+        assert!(tree.take_damage().is_empty());
+        assert!(
+            tree.node(tree.index_of(WidgetId::from_str("lbl")).unwrap())
+                .unwrap()
+                .state
+                .hovered
+        );
+
+        // Changing only color marks paint dirty, NOT layout dirty!
+        tree.reconcile(make(ColorToken::Text2, "Hello"));
+        assert!(!tree.has_layout_dirty());
+        assert!(tree.has_paint_dirty());
+        assert!(!tree.take_damage().is_empty());
+        assert!(
+            tree.node(tree.index_of(WidgetId::from_str("sib_lbl")).unwrap())
+                .unwrap()
+                .dirty
+                == DirtyFlags::NONE
+        );
+
+        tree.clear_paint_flags();
+        // Changing text marks layout dirty on lbl + col_a + root, NOT on col_b / sib_lbl!
+        tree.reconcile(make(ColorToken::Text2, "Hello world"));
+        assert!(tree.has_layout_dirty());
+        assert!(
+            tree.node(tree.index_of(WidgetId::from_str("lbl")).unwrap())
+                .unwrap()
+                .dirty
+                .contains(DirtyFlags::LAYOUT)
+        );
+        assert!(
+            tree.node(tree.index_of(WidgetId::from_str("col_a")).unwrap())
+                .unwrap()
+                .dirty
+                .contains(DirtyFlags::SUBTREE_LAYOUT)
+        );
+        assert!(
+            tree.node(tree.index_of(WidgetId::from_str("root")).unwrap())
+                .unwrap()
+                .dirty
+                .contains(DirtyFlags::SUBTREE_LAYOUT)
+        );
+        assert_eq!(
+            tree.node(tree.index_of(WidgetId::from_str("col_b")).unwrap())
+                .unwrap()
+                .dirty,
+            DirtyFlags::NONE
+        );
+        assert_eq!(
+            tree.node(tree.index_of(WidgetId::from_str("sib_lbl")).unwrap())
+                .unwrap()
+                .dirty,
+            DirtyFlags::NONE
+        );
+    }
+
+    #[test]
+    fn reordering_keyed_children_preserves_per_node_state() {
+        let mut tree: Tree<()> = Tree::new();
+        let view = |first_first: bool| {
+            let a = Node::button(Button::new("A")).key("a");
+            let b = Node::button(Button::new("B")).key("b");
+            Node::row(Row::new(if first_first { vec![a, b] } else { vec![b, a] }))
+        };
+        tree.reconcile(view(true));
+        let a_id = WidgetId::from_str("a");
+        tree.set_focus_state(a_id, true, true);
+
+        tree.reconcile(view(false));
+        let node_a = tree.node(tree.index_of(a_id).unwrap()).unwrap();
+        assert!(node_a.state.focused);
+        assert!(node_a.state.focus_visible);
+    }
+}

@@ -1,0 +1,747 @@
+//! Pointer, keyboard, focus, long-press, double-click, and responsive
+//! breakpoint handling.
+
+use crate::geom::{Point, Radii, Rect, Scale};
+use crate::tree::{Tree, WidgetId};
+use crystal_renderer::{Canvas, Tokens};
+use std::time::{Duration, Instant};
+
+/// Logical widths strictly below this threshold select [`Breakpoint::Compact`]
+/// (phone layout in `plan/ui_design_spec.md`).
+pub const COMPACT_MAX_WIDTH: f32 = 640.0;
+
+/// Hold duration before a primary press triggers a long-press action.
+pub const LONG_PRESS_DURATION: Duration = Duration::from_millis(480);
+
+/// Maximum pointer travel in logical pixels before a pending long-press cancels.
+pub const LONG_PRESS_SLOP_PX: f32 = 8.0;
+
+/// Maximum interval between two primary clicks to increment click count.
+pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(400);
+
+/// Maximum pointer movement in logical pixels between double-click taps.
+pub const DOUBLE_CLICK_SLOP_PX: f32 = 6.0;
+
+/// Width of the keyboard focus ring in logical pixels.
+pub const FOCUS_RING_WIDTH: f32 = 2.0;
+
+/// Gap between the focused widget edge and the focus ring in logical pixels.
+pub const FOCUS_RING_OFFSET: f32 = 2.0;
+
+/// Responsive layout mode derived from surface width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Breakpoint {
+    Compact,
+    #[default]
+    Desktop,
+}
+
+impl Breakpoint {
+    pub fn from_logical_width(width: f32) -> Self {
+        if width < COMPACT_MAX_WIDTH {
+            Self::Compact
+        } else {
+            Self::Desktop
+        }
+    }
+
+    pub const fn is_compact(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+}
+
+/// Wayland `wl_keyboard.modifiers` state decoded per Crystal's XKB masks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+    pub caps_lock: bool,
+}
+
+impl Modifiers {
+    pub const fn from_wayland(depressed: u32, locked: u32) -> Self {
+        Self {
+            shift: (depressed & (1 << 0)) != 0,
+            ctrl: (depressed & (1 << 2)) != 0,
+            alt: (depressed & (1 << 3)) != 0,
+            super_key: (depressed & (1 << 6)) != 0,
+            caps_lock: (locked & (1 << 1)) != 0,
+        }
+    }
+}
+
+/// Mouse / touch pointer button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    Other(u32),
+}
+
+impl PointerButton {
+    pub const fn from_raw(code: u32) -> Self {
+        match code {
+            0x110 => Self::Left,
+            0x111 => Self::Right,
+            0x112 => Self::Middle,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// Normalized Linux evdev keyboard key codes relevant to UI navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Escape,
+    Backspace,
+    Tab,
+    Enter,
+    Space,
+    Home,
+    Up,
+    PageUp,
+    Left,
+    Right,
+    End,
+    Down,
+    PageDown,
+    Delete,
+    Raw(u32),
+}
+
+impl Key {
+    pub const fn from_evdev(code: u32) -> Self {
+        match code {
+            1 => Self::Escape,
+            14 => Self::Backspace,
+            15 => Self::Tab,
+            28 => Self::Enter,
+            57 => Self::Space,
+            102 => Self::Home,
+            103 => Self::Up,
+            104 => Self::PageUp,
+            105 => Self::Left,
+            106 => Self::Right,
+            107 => Self::End,
+            108 => Self::Down,
+            109 => Self::PageDown,
+            111 => Self::Delete,
+            other => Self::Raw(other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingLongPress {
+    target: WidgetId,
+    origin: Point,
+    deadline: Instant,
+    fired: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClickRecord {
+    target: WidgetId,
+    at: Point,
+    time: Instant,
+    count: u32,
+}
+
+/// Per-surface pointer, focus, long-press, and double-click recognizer state.
+#[derive(Debug, Default)]
+pub struct InputState {
+    pointer: Option<Point>,
+    hovered: Option<WidgetId>,
+    pressed: Option<(WidgetId, PointerButton, Point)>,
+    focused: Option<WidgetId>,
+    focus_visible: bool,
+    long_press: Option<PendingLongPress>,
+    swallow_next_click: bool,
+    last_click: Option<ClickRecord>,
+    modifiers: Modifiers,
+}
+
+impl InputState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pointer(&self) -> Option<Point> {
+        self.pointer
+    }
+
+    pub fn hovered(&self) -> Option<WidgetId> {
+        self.hovered
+    }
+
+    pub fn pressed(&self) -> Option<WidgetId> {
+        self.pressed.map(|(id, _, _)| id)
+    }
+
+    pub fn focused(&self) -> Option<WidgetId> {
+        self.focused
+    }
+
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+    }
+
+    /// Programs keyboard focus explicitly (useful for tests or initial modal focus).
+    pub fn set_focused<Msg>(
+        &mut self,
+        tree: &mut Tree<Msg>,
+        target: Option<WidgetId>,
+        visible: bool,
+    ) {
+        if self.focused == target && self.focus_visible == visible {
+            return;
+        }
+        let prev = self.focused;
+        self.focused = target;
+        self.focus_visible = visible && target.is_some();
+        if let Some(prev_id) = prev {
+            tree.set_focus_state(prev_id, false, false);
+        }
+        if let Some(next_id) = target {
+            tree.set_focus_state(next_id, true, self.focus_visible);
+        }
+    }
+
+    /// Next input-driven deadline (`Some(deadline)` only while a primary press is
+    /// held awaiting long-press; `None` whenever idle).
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.long_press.filter(|lp| !lp.fired).map(|lp| lp.deadline)
+    }
+
+    /// Re-syncs hover/focus state after a tree reconcile (e.g. if a focused or
+    /// hovered widget was removed).
+    pub fn sync_after_reconcile<Msg>(&mut self, tree: &mut Tree<Msg>) {
+        if let Some(hovered) = self.hovered
+            && !tree.contains(hovered)
+        {
+            self.hovered = None;
+        }
+        if let Some((pressed, _, _)) = self.pressed
+            && !tree.contains(pressed)
+        {
+            self.pressed = None;
+            self.long_press = None;
+        }
+        if let Some(focused) = self.focused
+            && !tree.contains(focused)
+        {
+            self.focused = None;
+            self.focus_visible = false;
+        }
+        if let Some(p) = self.pointer {
+            let hit = tree.hit_test(p);
+            if hit != self.hovered {
+                if let Some(old) = self.hovered {
+                    tree.set_hovered(old, false);
+                }
+                self.hovered = hit;
+                if let Some(new) = hit {
+                    tree.set_hovered(new, true);
+                }
+            }
+        }
+        if let Some(focused) = self.focused {
+            tree.set_focus_state(focused, true, self.focus_visible);
+        }
+        if let Some((pressed, _, _)) = self.pressed {
+            tree.set_pressed(pressed, true);
+        }
+    }
+
+    pub fn pointer_enter<Msg>(&mut self, tree: &mut Tree<Msg>, pos: Point) {
+        self.pointer_motion(tree, pos);
+    }
+
+    pub fn pointer_leave<Msg>(&mut self, tree: &mut Tree<Msg>) {
+        self.pointer = None;
+        if let Some(old) = self.hovered.take() {
+            tree.set_hovered(old, false);
+        }
+    }
+
+    pub fn pointer_motion<Msg>(&mut self, tree: &mut Tree<Msg>, pos: Point) {
+        self.pointer = Some(pos);
+        if let Some(lp) = self.long_press.as_mut()
+            && !lp.fired
+            && pos.distance_to(lp.origin) > LONG_PRESS_SLOP_PX
+        {
+            self.long_press = None;
+        }
+        let hit = tree.hit_test(pos);
+        if hit != self.hovered {
+            if let Some(old) = self.hovered {
+                tree.set_hovered(old, false);
+            }
+            self.hovered = hit;
+            if let Some(new) = hit {
+                tree.set_hovered(new, true);
+            }
+        }
+    }
+
+    pub fn pointer_button<Msg: Clone>(
+        &mut self,
+        tree: &mut Tree<Msg>,
+        button: PointerButton,
+        pressed: bool,
+        now: Instant,
+    ) -> Vec<Msg> {
+        let mut messages = Vec::new();
+        let pos = self.pointer.unwrap_or(Point::ZERO);
+        if pressed {
+            self.focus_visible = false;
+            if let Some(prev_focus) = self.focused {
+                tree.set_focus_state(prev_focus, true, false);
+            }
+            let hit = tree.hit_test(pos);
+            if let Some(target) = hit {
+                self.pressed = Some((target, button, pos));
+                tree.set_pressed(target, true);
+                if tree.is_focusable(target) {
+                    self.set_focused(tree, Some(target), false);
+                }
+                if button == PointerButton::Left {
+                    self.swallow_next_click = false;
+                    if tree.has_long_press(target) {
+                        self.long_press = Some(PendingLongPress {
+                            target,
+                            origin: pos,
+                            deadline: now + LONG_PRESS_DURATION,
+                            fired: false,
+                        });
+                    } else {
+                        self.long_press = None;
+                    }
+                }
+            } else {
+                self.set_focused(tree, None, false);
+            }
+            return messages;
+        }
+
+        // Release
+        let pending_lp = self.long_press.take();
+        let was_long_pressed = pending_lp.is_some_and(|lp| lp.fired) || self.swallow_next_click;
+        self.swallow_next_click = false;
+
+        if let Some((target, press_btn, _)) = self.pressed.take() {
+            tree.set_pressed(target, false);
+            if press_btn == button && button == PointerButton::Left && !was_long_pressed {
+                let hit = tree.hit_test(pos);
+                if hit == Some(target) {
+                    let count = match self.last_click {
+                        Some(prev)
+                            if prev.target == target
+                                && now.saturating_duration_since(prev.time)
+                                    <= DOUBLE_CLICK_DURATION
+                                && pos.distance_to(prev.at) <= DOUBLE_CLICK_SLOP_PX =>
+                        {
+                            prev.count.saturating_add(1)
+                        }
+                        _ => 1,
+                    };
+                    self.last_click = Some(ClickRecord {
+                        target,
+                        at: pos,
+                        time: now,
+                        count,
+                    });
+                    if count >= 2
+                        && let Some(msg) = tree.double_click_msg(target)
+                    {
+                        messages.push(msg);
+                    }
+                    if let Some(msg) = tree.click_msg(target) {
+                        messages.push(msg);
+                    }
+                }
+            }
+        }
+        messages
+    }
+
+    pub fn pointer_axis<Msg>(
+        &mut self,
+        tree: &mut Tree<Msg>,
+        axis: crate::layout::Axis,
+        delta: f32,
+        now: Instant,
+        policy: crate::anim::MotionPolicy,
+    ) -> bool {
+        let Some(pos) = self.pointer else {
+            return false;
+        };
+        let Some(scroll_id) = tree.scroll_target_at(pos, axis) else {
+            return false;
+        };
+        // Wayland axis values are roughly 10px per discrete wheel notch; scale
+        // smoothly in logical pixels.
+        let step = delta * 3.0;
+        tree.scroll_by(scroll_id, step, now, policy)
+    }
+
+    /// Checks and fires an expired long-press deadline. Returns emitted messages
+    /// if the 480ms threshold elapsed without leaving the 8px slop radius.
+    pub fn check_deadlines<Msg: Clone>(&mut self, tree: &mut Tree<Msg>, now: Instant) -> Vec<Msg> {
+        let mut messages = Vec::new();
+        if let Some(lp) = self.long_press.as_mut()
+            && !lp.fired
+            && now >= lp.deadline
+        {
+            lp.fired = true;
+            self.swallow_next_click = true;
+            if let Some(msg) = tree.long_press_msg(lp.target) {
+                messages.push(msg);
+            }
+        }
+        messages
+    }
+
+    pub fn key<Msg: Clone>(&mut self, tree: &mut Tree<Msg>, key: Key, pressed: bool) -> Vec<Msg> {
+        let mut messages = Vec::new();
+        if !pressed {
+            return messages;
+        }
+        match key {
+            Key::Tab => {
+                let focusables = tree.focusable_ids();
+                if focusables.is_empty() {
+                    self.set_focused(tree, None, false);
+                    return messages;
+                }
+                let next = match self
+                    .focused
+                    .and_then(|id| focusables.iter().position(|&f| f == id))
+                {
+                    Some(idx) => {
+                        if self.modifiers.shift {
+                            if idx == 0 {
+                                focusables[focusables.len() - 1]
+                            } else {
+                                focusables[idx - 1]
+                            }
+                        } else {
+                            focusables[(idx + 1) % focusables.len()]
+                        }
+                    }
+                    None => {
+                        if self.modifiers.shift {
+                            focusables[focusables.len() - 1]
+                        } else {
+                            focusables[0]
+                        }
+                    }
+                };
+                self.set_focused(tree, Some(next), true);
+            }
+            Key::Enter | Key::Space => {
+                if let Some(target) = self.focused
+                    && tree.is_focusable(target)
+                    && let Some(msg) = tree.click_msg(target)
+                {
+                    self.focus_visible = true;
+                    tree.set_focus_state(target, true, true);
+                    messages.push(msg);
+                }
+            }
+            _ => {}
+        }
+        messages
+    }
+}
+
+/// Draws the 2px accent focus ring (`FOCUS_RING_WIDTH` at `FOCUS_RING_OFFSET`
+/// outside `rect_logical`) onto `canvas`.
+pub fn draw_focus_ring(
+    canvas: &mut Canvas<'_>,
+    rect_logical: Rect,
+    radii_logical: Radii,
+    scale: Scale,
+    tokens: &Tokens,
+) {
+    if rect_logical.is_empty() {
+        return;
+    }
+    let outset = FOCUS_RING_OFFSET + FOCUS_RING_WIDTH;
+    let ring_logical = rect_logical.outset(outset);
+    let ring_radii = Radii::new(
+        radii_logical.top_left + outset,
+        radii_logical.top_right + outset,
+        radii_logical.bottom_right + outset,
+        radii_logical.bottom_left + outset,
+    );
+    let ring_px = scale.to_physical_rect(ring_logical);
+    let thickness_px = scale.to_physical_f32(FOCUS_RING_WIDTH).max(2.0);
+    canvas.rounded_border_corners(
+        ring_px,
+        ring_radii.to_physical(scale),
+        thickness_px,
+        tokens.accent,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Size;
+    use crate::layout::Column;
+    use crate::text::TextEngine;
+    use crate::theme::Theme;
+    use crate::tree::Node;
+    use crate::widgets::Button;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Msg {
+        ClickA,
+        DoubleA,
+        LongA,
+        ClickB,
+    }
+
+    fn test_tree() -> Tree<Msg> {
+        let mut tree = Tree::new();
+        let root = Node::column(
+            Column::new(vec![
+                Node::button(
+                    Button::new("First")
+                        .on_click(Msg::ClickA)
+                        .on_double_click(Msg::DoubleA)
+                        .on_long_press(Msg::LongA),
+                )
+                .key("btn_a"),
+                Node::button(Button::new("Second").on_click(Msg::ClickB)).key("btn_b"),
+            ])
+            .with_gap(12.0),
+        );
+        tree.reconcile(root);
+        let font = crystal_renderer::SoftwareFont::from_bytes(minimal_ttf()).unwrap();
+        let text = TextEngine::from_font(font);
+        crate::layout::layout_tree(
+            &mut tree,
+            Size::new(300.0, 200.0),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            &text,
+            &Theme::default(),
+        );
+        tree
+    }
+
+    #[test]
+    fn compact_breakpoint_switches_below_640_logical_px() {
+        assert_eq!(Breakpoint::from_logical_width(639.9), Breakpoint::Compact);
+        assert_eq!(Breakpoint::from_logical_width(390.0), Breakpoint::Compact);
+        assert_eq!(Breakpoint::from_logical_width(640.0), Breakpoint::Desktop);
+        assert_eq!(Breakpoint::from_logical_width(1280.0), Breakpoint::Desktop);
+    }
+
+    #[test]
+    fn long_press_fires_after_480ms_swallows_tap_and_cancels_past_8px_slop() {
+        let mut tree = test_tree();
+        let mut input = InputState::new();
+        let t0 = Instant::now();
+
+        // Press inside First button (approx (20, 16)).
+        input.pointer_motion(&mut tree, Point::new(20.0, 16.0));
+        assert!(
+            input
+                .pointer_button(&mut tree, PointerButton::Left, true, t0)
+                .is_empty()
+        );
+        assert_eq!(input.next_deadline(), Some(t0 + LONG_PRESS_DURATION));
+
+        // Move within 8px slop -> still armed.
+        input.pointer_motion(&mut tree, Point::new(24.0, 18.0));
+        assert!(input.next_deadline().is_some());
+
+        // Not expired yet at 479 ms.
+        assert!(
+            input
+                .check_deadlines(&mut tree, t0 + Duration::from_millis(479))
+                .is_empty()
+        );
+
+        // Fires at 480 ms.
+        let msgs = input.check_deadlines(&mut tree, t0 + LONG_PRESS_DURATION);
+        assert_eq!(msgs, vec![Msg::LongA]);
+        assert_eq!(input.next_deadline(), None);
+
+        // Following release is swallowed (does NOT emit ClickA).
+        let rel = input.pointer_button(
+            &mut tree,
+            PointerButton::Left,
+            false,
+            t0 + Duration::from_millis(520),
+        );
+        assert!(rel.is_empty());
+
+        // Now press again and drag > 8px (while staying inside button) -> cancels long-press, does not fire.
+        let t1 = t0 + Duration::from_secs(1);
+        input.pointer_motion(&mut tree, Point::new(20.0, 16.0));
+        input.pointer_button(&mut tree, PointerButton::Left, true, t1);
+        input.pointer_motion(&mut tree, Point::new(10.0, 16.0));
+        assert_eq!(input.next_deadline(), None);
+        assert!(
+            input
+                .check_deadlines(&mut tree, t1 + Duration::from_secs(1))
+                .is_empty()
+        );
+        // Releasing still on button emits normal click.
+        let msgs = input.pointer_button(
+            &mut tree,
+            PointerButton::Left,
+            false,
+            t1 + Duration::from_secs(1),
+        );
+        assert_eq!(msgs, vec![Msg::ClickA]);
+    }
+
+    #[test]
+    fn double_click_threshold_and_keyboard_tab_navigation_work() {
+        let mut tree = test_tree();
+        let mut input = InputState::new();
+        let t0 = Instant::now();
+
+        input.pointer_motion(&mut tree, Point::new(20.0, 16.0));
+        input.pointer_button(&mut tree, PointerButton::Left, true, t0);
+        let first = input.pointer_button(
+            &mut tree,
+            PointerButton::Left,
+            false,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(first, vec![Msg::ClickA]);
+
+        // Second tap inside 400ms emits DoubleA + ClickA.
+        let t1 = t0 + Duration::from_millis(150);
+        input.pointer_button(&mut tree, PointerButton::Left, true, t1);
+        let second = input.pointer_button(
+            &mut tree,
+            PointerButton::Left,
+            false,
+            t1 + Duration::from_millis(20),
+        );
+        assert_eq!(second, vec![Msg::DoubleA, Msg::ClickA]);
+
+        // Third tap well past 400ms resets count to 1.
+        let t2 = t1 + Duration::from_millis(700);
+        input.pointer_button(&mut tree, PointerButton::Left, true, t2);
+        let third = input.pointer_button(
+            &mut tree,
+            PointerButton::Left,
+            false,
+            t2 + Duration::from_millis(20),
+        );
+        assert_eq!(third, vec![Msg::ClickA]);
+
+        // Tab focuses first, then second, Shift+Tab moves back, Enter activates.
+        input.set_focused(&mut tree, None, false);
+        assert!(input.key(&mut tree, Key::Tab, true).is_empty());
+        assert_eq!(input.focused(), Some(WidgetId::from_str("btn_a")));
+        assert!(input.focus_visible());
+        assert!(input.key(&mut tree, Key::Tab, true).is_empty());
+        assert_eq!(input.focused(), Some(WidgetId::from_str("btn_b")));
+        assert_eq!(input.key(&mut tree, Key::Enter, true), vec![Msg::ClickB]);
+        input.set_modifiers(Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        });
+        assert!(input.key(&mut tree, Key::Tab, true).is_empty());
+        assert_eq!(input.focused(), Some(WidgetId::from_str("btn_a")));
+        assert_eq!(input.key(&mut tree, Key::Space, true), vec![Msg::ClickA]);
+    }
+
+    fn minimal_ttf() -> Vec<u8> {
+        let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12];
+        let u16_be = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+        let i16_be = |b: &mut Vec<u8>, v: i16| b.extend_from_slice(&v.to_be_bytes());
+        let u32_be = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 32);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0x0020);
+        u16_be(&mut cmap, 0xFFFF);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0x0020);
+        u16_be(&mut cmap, 0xFFFF);
+        i16_be(&mut cmap, -31);
+        i16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0);
+
+        let mut head = vec![
+            0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x5F, 0x0F, 0x3C, 0xF5, 0, 3,
+        ];
+        u16_be(&mut head, 1000);
+        head.resize(54, 0);
+        head[51] = 1;
+
+        let mut hhea = vec![0, 1, 0, 0];
+        i16_be(&mut hhea, 800);
+        i16_be(&mut hhea, -200);
+        hhea.resize(34, 0);
+        u16_be(&mut hhea, 2);
+
+        let mut hmtx = Vec::new();
+        u16_be(&mut hmtx, 500);
+        i16_be(&mut hmtx, 0);
+        u16_be(&mut hmtx, 300);
+        i16_be(&mut hmtx, 0);
+
+        let mut maxp = Vec::new();
+        u32_be(&mut maxp, 0x0001_0000);
+        u16_be(&mut maxp, 2);
+        maxp.resize(32, 0);
+
+        let tables: [(&[u8; 4], Vec<u8>); 7] = [
+            (b"cmap", cmap),
+            (b"glyf", vec![0; 4]),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", vec![0; 12]),
+            (b"maxp", maxp),
+        ];
+        let mut out = Vec::new();
+        u32_be(&mut out, 0x0001_0000);
+        u16_be(&mut out, tables.len() as u16);
+        u16_be(&mut out, 64);
+        u16_be(&mut out, 2);
+        u16_be(&mut out, 0);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            u32_be(&mut out, 0);
+            u32_be(&mut out, offset as u32);
+            u32_be(&mut out, data.len() as u32);
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+}

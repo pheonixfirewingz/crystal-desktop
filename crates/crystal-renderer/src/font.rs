@@ -7,10 +7,20 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
+use ttf_parser::{Face, GlyphId, OutlineBuilder, Tag};
 
 /// Shared glyph cache byte budget across both UI and monospace faces (2 MB).
 pub const GLYPH_CACHE_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Scaled vertical metrics for a font face at a given pixel size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontMetrics {
+    pub ascender: i32,
+    pub descender: i32,
+    pub line_height: i32,
+    pub baseline: i32,
+}
 
 /// Which font face in [`SoftwareFont`] a text run uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -297,9 +307,52 @@ impl SoftwareFont {
         }
     }
 
+    /// Scaled vertical metrics for `face` at `pixel_size`.
+    pub fn metrics(&self, face: FontFace, pixel_size: u16) -> FontMetrics {
+        if pixel_size == 0 {
+            return FontMetrics {
+                ascender: 0,
+                descender: 0,
+                line_height: 0,
+                baseline: 0,
+            };
+        }
+        let Ok(parsed) = Face::parse(self.face_bytes(face), 0) else {
+            return FontMetrics {
+                ascender: 0,
+                descender: 0,
+                line_height: 0,
+                baseline: 0,
+            };
+        };
+        let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em());
+        let ascender = (f32::from(parsed.ascender()) * scale).ceil() as i32;
+        let descender = (f32::from(parsed.descender()) * scale).floor() as i32;
+        let line_gap = (f32::from(parsed.line_gap()) * scale).round() as i32;
+        let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
+        FontMetrics {
+            ascender,
+            descender,
+            line_height,
+            baseline: ascender,
+        }
+    }
+
     /// Lays out `text` in `face` at `pixel_size`, returning glyph ids, relative
     /// offsets, and kerning-adjusted advances without rasterizing glyphs.
     pub fn layout(&self, text: &str, face: FontFace, pixel_size: u16) -> TextRun {
+        self.layout_with_options(text, face, pixel_size, false)
+    }
+
+    /// Like [`Self::layout`], optionally substituting OpenType `tnum`
+    /// (tabular figures) glyphs when `tabular` is true.
+    pub fn layout_with_options(
+        &self,
+        text: &str,
+        face: FontFace,
+        pixel_size: u16,
+        tabular: bool,
+    ) -> TextRun {
         let Ok(parsed) = Face::parse(self.face_bytes(face), 0) else {
             return TextRun {
                 face,
@@ -334,10 +387,7 @@ impl SoftwareFont {
         let mut previous = None;
         let mut glyphs = Vec::with_capacity(text.len());
         for character in text.chars() {
-            let Some(glyph) = parsed
-                .glyph_index(character)
-                .or_else(|| parsed.glyph_index('\u{fffd}'))
-            else {
+            let Some(glyph) = resolve_glyph(&parsed, character, tabular) else {
                 continue;
             };
             if let Some(left) = previous {
@@ -399,6 +449,18 @@ impl SoftwareFont {
 
     /// Advance width of `text` in `face` at `pixel_size`, matching [`Self::layout`].
     pub fn measure_face(&self, text: &str, face: FontFace, pixel_size: u16) -> i32 {
+        self.measure_face_with_options(text, face, pixel_size, false)
+    }
+
+    /// Like [`Self::measure_face`], optionally applying OpenType `tnum`
+    /// tabular-figure substitutions matching [`Self::layout_with_options`].
+    pub fn measure_face_with_options(
+        &self,
+        text: &str,
+        face: FontFace,
+        pixel_size: u16,
+        tabular: bool,
+    ) -> i32 {
         let Ok(parsed) = Face::parse(self.face_bytes(face), 0) else {
             return 0;
         };
@@ -409,10 +471,7 @@ impl SoftwareFont {
         let mut width = 0;
         let mut previous = None;
         for character in text.chars() {
-            let Some(glyph) = parsed
-                .glyph_index(character)
-                .or_else(|| parsed.glyph_index('\u{fffd}'))
-            else {
+            let Some(glyph) = resolve_glyph(&parsed, character, tabular) else {
                 continue;
             };
             if let Some(left) = previous {
@@ -575,6 +634,85 @@ impl OutlineBuilder for PathOutline<'_> {
     fn close(&mut self) {
         self.0.close();
     }
+}
+
+fn resolve_glyph(face: &Face<'_>, character: char, tabular: bool) -> Option<GlyphId> {
+    let glyph = face
+        .glyph_index(character)
+        .or_else(|| face.glyph_index('\u{fffd}'))?;
+    Some(if tabular {
+        substitute_tnum(face, glyph)
+    } else {
+        glyph
+    })
+}
+
+fn substitute_tnum(face: &Face<'_>, glyph: GlyphId) -> GlyphId {
+    let Some(gsub) = face.tables().gsub else {
+        return glyph;
+    };
+    let tnum_tag = Tag::from_bytes(b"tnum");
+
+    // Prefer `tnum` features attached to `DFLT` or `latn` default language systems.
+    for script_tag in [Tag::from_bytes(b"DFLT"), Tag::from_bytes(b"latn")] {
+        if let Some(script) = gsub.scripts.find(script_tag)
+            && let Some(lang) = script.default_language
+        {
+            for feature_index in lang.feature_indices {
+                if let Some(feature) = gsub.features.get(feature_index)
+                    && feature.tag == tnum_tag
+                    && let Some(substituted) = apply_tnum_feature(&gsub, feature, glyph)
+                {
+                    return substituted;
+                }
+            }
+        }
+    }
+
+    // Fall back to any `tnum` feature record in the GSUB feature list.
+    for feature in gsub.features {
+        if feature.tag == tnum_tag
+            && let Some(substituted) = apply_tnum_feature(&gsub, feature, glyph)
+        {
+            return substituted;
+        }
+    }
+
+    glyph
+}
+
+fn apply_tnum_feature(
+    gsub: &ttf_parser::opentype_layout::LayoutTable<'_>,
+    feature: ttf_parser::opentype_layout::Feature<'_>,
+    glyph: GlyphId,
+) -> Option<GlyphId> {
+    for lookup_index in feature.lookup_indices {
+        let Some(lookup) = gsub.lookups.get(lookup_index) else {
+            continue;
+        };
+        for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+            if let SubstitutionSubtable::Single(single) = subtable {
+                match single {
+                    SingleSubstitution::Format1 { coverage, delta } => {
+                        if coverage.get(glyph).is_some() {
+                            return Some(GlyphId((i32::from(glyph.0) + i32::from(delta)) as u16));
+                        }
+                    }
+                    SingleSubstitution::Format2 {
+                        coverage,
+                        substitutes,
+                    } => {
+                        if let Some(index) = coverage.get(glyph)
+                            && let Some(sub) = substitutes.get(index)
+                        {
+                            return Some(sub);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn kerning(face: &Face<'_>, left: GlyphId, right: GlyphId, scale: f32) -> i32 {
@@ -929,5 +1067,200 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn tnum_substitutes_tabular_digit_glyphs_and_metrics_match() {
+        fn u16_be(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn i16_be(out: &mut Vec<u8>, v: i16) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn u32_be(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+
+        // Glyphs: 0=.notdef, 1=' ', 2='0' (adv 620), 3='1' (adv 380), 4=tnum '0' (adv 550), 5=tnum '1' (adv 550)
+        let mut cmap = Vec::new();
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 3);
+        u16_be(&mut cmap, 1);
+        u32_be(&mut cmap, 12);
+        let codes: [(u16, u16); 4] = [(0x0020, 1), (0x0030, 2), (0x0031, 3), (0xFFFF, 0)];
+        let seg_count = codes.len() as u16;
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 16 + seg_count * 8);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, seg_count * 2);
+        u16_be(&mut cmap, 8);
+        u16_be(&mut cmap, 2);
+        u16_be(&mut cmap, seg_count * 2 - 8);
+        for &(cp, _) in &codes {
+            u16_be(&mut cmap, cp);
+        }
+        u16_be(&mut cmap, 0);
+        for &(cp, _) in &codes {
+            u16_be(&mut cmap, cp);
+        }
+        for &(cp, gid) in &codes {
+            let delta = if cp == 0xFFFF {
+                1i16
+            } else {
+                (gid as i32 - cp as i32) as i16
+            };
+            i16_be(&mut cmap, delta);
+        }
+        for _ in &codes {
+            u16_be(&mut cmap, 0);
+        }
+
+        let mut head = Vec::new();
+        u16_be(&mut head, 1);
+        u16_be(&mut head, 0);
+        u32_be(&mut head, 0x0001_0000);
+        u32_be(&mut head, 0);
+        u32_be(&mut head, 0x5F0F_3CF5);
+        u16_be(&mut head, 0x0003);
+        u16_be(&mut head, 1000);
+        head.extend_from_slice(&[0; 16]);
+        i16_be(&mut head, 0);
+        i16_be(&mut head, 0);
+        i16_be(&mut head, 700);
+        i16_be(&mut head, 700);
+        u16_be(&mut head, 0);
+        u16_be(&mut head, 8);
+        i16_be(&mut head, 2);
+        i16_be(&mut head, 1);
+        i16_be(&mut head, 0);
+
+        let mut hhea = Vec::new();
+        u16_be(&mut hhea, 1);
+        u16_be(&mut hhea, 0);
+        i16_be(&mut hhea, 800);
+        i16_be(&mut hhea, -200);
+        i16_be(&mut hhea, 0);
+        u16_be(&mut hhea, 700);
+        i16_be(&mut hhea, 0);
+        i16_be(&mut hhea, 0);
+        i16_be(&mut hhea, 700);
+        i16_be(&mut hhea, 1);
+        i16_be(&mut hhea, 0);
+        i16_be(&mut hhea, 0);
+        hhea.extend_from_slice(&[0; 8]);
+        i16_be(&mut hhea, 0);
+        u16_be(&mut hhea, 6);
+
+        let mut hmtx = Vec::new();
+        for adv in [500u16, 300, 620, 380, 550, 550] {
+            u16_be(&mut hmtx, adv);
+            i16_be(&mut hmtx, 0);
+        }
+
+        let mut maxp = Vec::new();
+        u32_be(&mut maxp, 0x0001_0000);
+        u16_be(&mut maxp, 6);
+        maxp.resize(32, 0);
+
+        let loca = vec![0u8; 7 * 4];
+        let glyf = vec![0u8; 4];
+
+        // GSUB v1.0 with DFLT -> tnum -> SingleSubst Format2 (2 -> 4, 3 -> 5).
+        let mut gsub = Vec::new();
+        u16_be(&mut gsub, 1); // major
+        u16_be(&mut gsub, 0); // minor
+        u16_be(&mut gsub, 10); // scriptListOffset
+        u16_be(&mut gsub, 30); // featureListOffset
+        u16_be(&mut gsub, 44); // lookupListOffset
+        // ScriptList (offset 10, len 20)
+        u16_be(&mut gsub, 1);
+        gsub.extend_from_slice(b"DFLT");
+        u16_be(&mut gsub, 8); // Script offset from ScriptList
+        u16_be(&mut gsub, 4); // defaultLangSysOffset from Script
+        u16_be(&mut gsub, 0); // langSysCount
+        u16_be(&mut gsub, 0); // lookupOrderOffset
+        u16_be(&mut gsub, 0xFFFF); // reqFeatureIndex
+        u16_be(&mut gsub, 1); // featureIndexCount
+        u16_be(&mut gsub, 0); // featureIndices[0]
+        // FeatureList (offset 30, len 14)
+        u16_be(&mut gsub, 1);
+        gsub.extend_from_slice(b"tnum");
+        u16_be(&mut gsub, 8); // Feature offset from FeatureList
+        u16_be(&mut gsub, 0); // featureParamsOffset
+        u16_be(&mut gsub, 1); // lookupIndexCount
+        u16_be(&mut gsub, 0); // lookupListIndices[0]
+        // LookupList (offset 44)
+        u16_be(&mut gsub, 1);
+        u16_be(&mut gsub, 4); // Lookup offset from LookupList
+        u16_be(&mut gsub, 1); // lookupType = Single
+        u16_be(&mut gsub, 0); // lookupFlag
+        u16_be(&mut gsub, 1); // subTableCount
+        u16_be(&mut gsub, 8); // subtableOffset from Lookup
+        // SingleSubst Format2
+        u16_be(&mut gsub, 2); // format
+        u16_be(&mut gsub, 10); // coverageOffset
+        u16_be(&mut gsub, 2); // glyphCount
+        u16_be(&mut gsub, 4); // sub for gid 2 ('0')
+        u16_be(&mut gsub, 5); // sub for gid 3 ('1')
+        // Coverage Format1
+        u16_be(&mut gsub, 1);
+        u16_be(&mut gsub, 2);
+        u16_be(&mut gsub, 2);
+        u16_be(&mut gsub, 3);
+
+        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+            (b"GSUB", gsub),
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        let mut sfnt = Vec::new();
+        u32_be(&mut sfnt, 0x0001_0000);
+        u16_be(&mut sfnt, tables.len() as u16);
+        u16_be(&mut sfnt, 128);
+        u16_be(&mut sfnt, 3);
+        u16_be(&mut sfnt, 0);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(*tag);
+            u32_be(&mut sfnt, 0);
+            u32_be(&mut sfnt, offset as u32);
+            u32_be(&mut sfnt, data.len() as u32);
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            while sfnt.len() % 4 != 0 {
+                sfnt.push(0);
+            }
+        }
+
+        let font = SoftwareFont::from_bytes(sfnt).unwrap();
+        let metrics = font.metrics(FontFace::Ui, 20);
+        assert_eq!(metrics.ascender, 16);
+        assert_eq!(metrics.descender, -4);
+        assert_eq!(metrics.line_height, 20);
+
+        let prop_0 = font.layout("0", FontFace::Ui, 20);
+        let prop_1 = font.layout("1", FontFace::Ui, 20);
+        assert_eq!(prop_0.glyphs[0].glyph_id, 2);
+        assert_eq!(prop_1.glyphs[0].glyph_id, 3);
+        assert_ne!(prop_0.width, prop_1.width);
+
+        let tab_0 = font.layout_with_options("0", FontFace::Ui, 20, true);
+        let tab_1 = font.layout_with_options("1", FontFace::Ui, 20, true);
+        assert_eq!(tab_0.glyphs[0].glyph_id, 4);
+        assert_eq!(tab_1.glyphs[0].glyph_id, 5);
+        assert_eq!(tab_0.width, 11);
+        assert_eq!(tab_1.width, 11);
+        assert_eq!(
+            font.measure_face_with_options("01", FontFace::Ui, 20, true),
+            22
+        );
     }
 }

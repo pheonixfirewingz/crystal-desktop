@@ -13,6 +13,7 @@ crystal-wayland = { path = "../crystal-wayland" }
 
 [dev-dependencies]
 crystal-protocol-gen = { path = "../crystal-protocol-gen" }
+png.workspace = true
 
 [lints]
 workspace = true

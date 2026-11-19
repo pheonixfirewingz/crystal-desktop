@@ -23,7 +23,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 serde_json = { version = "1", default-features = false, features = ["std"] }
-ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
 png = { version = "0.18", default-features = false }
 
 [workspace.lints.rust]

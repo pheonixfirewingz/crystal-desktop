@@ -1,11 +1,13 @@
 //! Small retained client foundation shared by Crystal's core applications.
+use crate::geom::DamageList;
 pub use crystal_renderer::{GlassKind, GlassRegion, Rect, Side, Theme, Tokens, rgba};
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection, Reader};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub mod protocol {
     pub const CRYSTAL_THEME_VERSION: u32 = 1;
@@ -779,6 +781,1069 @@ impl Window {
                 }
             }
         }
+    }
+
+    fn allocate_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(FIRST_DYNAMIC_ID);
+        id
+    }
+}
+
+/// Stable identifier for a surface managed by [`WaylandRuntime`] and [`crate::App`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SurfaceId(pub u32);
+
+impl SurfaceId {
+    pub const PRIMARY: Self = Self(0);
+}
+
+/// Wayland shell role for a surface created in [`WaylandRuntime`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceRoleSpec {
+    Toplevel {
+        title: String,
+        app_id: String,
+    },
+    Popup {
+        parent: SurfaceId,
+        anchor_x: i32,
+        anchor_y: i32,
+        anchor_w: i32,
+        anchor_h: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Bare `wl_surface` without `xdg_surface` (used for shell panels once
+    /// `crystal_shell_v1` drives them).
+    Raw,
+}
+
+/// Specification used to create a surface in [`WaylandRuntime`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceSpec {
+    pub role: SurfaceRoleSpec,
+    pub initial_size: (u32, u32),
+    pub argb: bool,
+}
+
+impl SurfaceSpec {
+    pub fn toplevel(title: impl Into<String>, app_id: impl Into<String>, size: (u32, u32)) -> Self {
+        Self {
+            role: SurfaceRoleSpec::Toplevel {
+                title: title.into(),
+                app_id: app_id.into(),
+            },
+            initial_size: size,
+            argb: true,
+        }
+    }
+}
+
+/// Events emitted by [`WaylandRuntime::poll_event`], tagged with target [`SurfaceId`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RuntimeEvent {
+    Configure {
+        surface: SurfaceId,
+        width: u32,
+        height: u32,
+    },
+    Theme {
+        surface: Option<SurfaceId>,
+        tokens: Tokens,
+    },
+    Close {
+        surface: SurfaceId,
+    },
+    PointerEnter {
+        surface: SurfaceId,
+        x: f64,
+        y: f64,
+    },
+    PointerLeave {
+        surface: SurfaceId,
+    },
+    PointerMotion {
+        surface: SurfaceId,
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        surface: SurfaceId,
+        button: u32,
+        pressed: bool,
+    },
+    PointerAxis {
+        surface: SurfaceId,
+        axis: u32,
+        value: f64,
+    },
+    KeyboardEnter {
+        surface: SurfaceId,
+    },
+    KeyboardLeave {
+        surface: SurfaceId,
+    },
+    Key {
+        surface: SurfaceId,
+        key: u32,
+        pressed: bool,
+    },
+    Modifiers {
+        depressed: u32,
+        locked: u32,
+    },
+    Frame {
+        surface: SurfaceId,
+    },
+    PopupDone {
+        surface: SurfaceId,
+    },
+}
+
+/// Readiness outcome returned by [`WaylandRuntime::wait`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitResult {
+    pub wayland_ready: bool,
+    pub timed_out: bool,
+    extra_ready_mask: u32,
+}
+
+impl WaitResult {
+    #[inline]
+    pub fn is_extra_ready(self, index: usize) -> bool {
+        index < 32 && (self.extra_ready_mask & (1u32 << index)) != 0
+    }
+}
+
+struct ShmSlot {
+    pool_id: u32,
+    buffer_id: u32,
+    _file: File,
+    mapping: crystal_sys::shm::Mapping,
+    width: u32,
+    height: u32,
+    argb: bool,
+    busy: bool,
+    pending_sync: DamageList,
+}
+
+impl ShmSlot {
+    fn sync_damage(&mut self, pixels: &[u32]) {
+        let full = crystal_renderer::Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        };
+        self.pending_sync.clip_to(full);
+        let bytes = self.mapping.bytes_mut();
+        let stride_px = self.width as usize;
+        for rect in self.pending_sync.as_slice() {
+            let x0 = rect.x.max(0) as usize;
+            let y0 = rect.y.max(0) as usize;
+            let w = rect.width as usize;
+            let h = rect.height as usize;
+            for row in y0..y0 + h {
+                let px_start = row * stride_px + x0;
+                let byte_start = px_start * 4;
+                let dst = &mut bytes[byte_start..byte_start + w * 4];
+                for (target, &pixel) in dst.chunks_exact_mut(4).zip(&pixels[px_start..px_start + w])
+                {
+                    target.copy_from_slice(&pixel.to_ne_bytes());
+                }
+            }
+        }
+        self.pending_sync.clear();
+    }
+}
+
+struct RuntimeSurface {
+    wl_surface: u32,
+    xdg_surface: Option<u32>,
+    xdg_toplevel: Option<u32>,
+    xdg_popup: Option<u32>,
+    pending_size: (u32, u32),
+    size: (u32, u32),
+    configured: bool,
+    slots: [Option<ShmSlot>; 2],
+    next_slot: usize,
+}
+
+/// Multi-surface Wayland client runtime driving all surfaces of an application
+/// over a single nonblocking Wayland socket with reusable double-buffered SHM
+/// slots and damage commits.
+pub struct WaylandRuntime {
+    connection: Connection,
+    next_id: u32,
+    surfaces: HashMap<SurfaceId, RuntimeSurface>,
+    wl_surface_to_id: HashMap<u32, SurfaceId>,
+    xdg_surface_to_id: HashMap<u32, SurfaceId>,
+    toplevel_to_id: HashMap<u32, SurfaceId>,
+    popup_to_id: HashMap<u32, SurfaceId>,
+    callbacks: HashMap<u32, SurfaceId>,
+    buffer_to_slot: HashMap<u32, (SurfaceId, usize)>,
+    ephemeral_buffers: HashSet<u32>,
+    pointer_focus: Option<SurfaceId>,
+    keyboard_focus: Option<SurfaceId>,
+    data_device: bool,
+    data_sources: HashMap<u32, Vec<u8>>,
+    data_offers: HashMap<u32, Vec<String>>,
+    selection_offer: Option<u32>,
+    pending_paste: Option<PendingPaste>,
+    last_serial: u32,
+    crystal_theme: bool,
+    crystal_glass: bool,
+    tokens: Tokens,
+}
+
+impl WaylandRuntime {
+    pub fn connect_default() -> io::Result<Self> {
+        let path = display_path()?;
+        Self::connect_to_path(&path)
+    }
+
+    pub fn connect_to_path(path: &Path) -> io::Result<Self> {
+        let mut connection = Connection::connect(path)?;
+        connection.send(DISPLAY, 1, Arguments::new().new_id(REGISTRY))?;
+        connection.send(DISPLAY, 0, Arguments::new().new_id(SYNC))?;
+        let mut globals = HashMap::new();
+        loop {
+            let message = connection.receive()?;
+            match (message.sender_id, message.opcode) {
+                (REGISTRY, 0) => {
+                    let mut reader = Reader::new(&message.body);
+                    let name = reader.uint()?;
+                    let interface = reader.string()?.to_owned();
+                    let version = reader.uint()?;
+                    globals.insert(interface, (name, version));
+                }
+                (SYNC, 0) => break,
+                _ => {}
+            }
+        }
+        bind(&mut connection, &globals, "wl_compositor", 4, COMPOSITOR)?;
+        bind(&mut connection, &globals, "wl_shm", 1, SHM)?;
+        bind(&mut connection, &globals, "xdg_wm_base", 6, WM_BASE)?;
+        if globals.contains_key("wl_seat") {
+            bind(&mut connection, &globals, "wl_seat", 7, SEAT)?;
+            connection.send(SEAT, 0, Arguments::new().new_id(POINTER))?;
+            connection.send(SEAT, 1, Arguments::new().new_id(KEYBOARD))?;
+            connection.register_fd_event(KEYBOARD, 0, 1);
+        }
+        let data_device =
+            globals.contains_key("wl_data_device_manager") && globals.contains_key("wl_seat");
+        if data_device {
+            bind(
+                &mut connection,
+                &globals,
+                "wl_data_device_manager",
+                3,
+                DATA_DEVICE_MANAGER,
+            )?;
+            connection.send(
+                DATA_DEVICE_MANAGER,
+                1,
+                Arguments::new().new_id(DATA_DEVICE).object(SEAT),
+            )?;
+        }
+        let crystal_theme = globals.contains_key("crystal_theme_v1");
+        if crystal_theme {
+            bind(
+                &mut connection,
+                &globals,
+                "crystal_theme_v1",
+                protocol::CRYSTAL_THEME_VERSION,
+                CRYSTAL_THEME,
+            )?;
+        }
+        let crystal_glass = globals.contains_key("crystal_glass_v1");
+        if crystal_glass {
+            bind(
+                &mut connection,
+                &globals,
+                "crystal_glass_v1",
+                protocol::CRYSTAL_GLASS_VERSION,
+                CRYSTAL_GLASS,
+            )?;
+        }
+        connection.set_nonblocking(true)?;
+        Ok(Self {
+            connection,
+            next_id: FIRST_DYNAMIC_ID,
+            surfaces: HashMap::new(),
+            wl_surface_to_id: HashMap::new(),
+            xdg_surface_to_id: HashMap::new(),
+            toplevel_to_id: HashMap::new(),
+            popup_to_id: HashMap::new(),
+            callbacks: HashMap::new(),
+            buffer_to_slot: HashMap::new(),
+            ephemeral_buffers: HashSet::new(),
+            pointer_focus: None,
+            keyboard_focus: None,
+            data_device,
+            data_sources: HashMap::new(),
+            data_offers: HashMap::new(),
+            selection_offer: None,
+            pending_paste: None,
+            last_serial: 0,
+            crystal_theme,
+            crystal_glass,
+            tokens: Tokens::default(),
+        })
+    }
+
+    pub fn tokens(&self) -> Tokens {
+        self.tokens
+    }
+
+    pub fn create_surface(&mut self, id: SurfaceId, spec: &SurfaceSpec) -> io::Result<()> {
+        if self.surfaces.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "surface id already exists",
+            ));
+        }
+        let wl_surface = self.allocate_id();
+        self.connection
+            .send(COMPOSITOR, 0, Arguments::new().new_id(wl_surface))?;
+
+        let (xdg_surface, xdg_toplevel, xdg_popup, configured) = match &spec.role {
+            SurfaceRoleSpec::Toplevel { title, app_id } => {
+                let xdg_surface = self.allocate_id();
+                let toplevel = self.allocate_id();
+                self.connection.send(
+                    WM_BASE,
+                    2,
+                    Arguments::new().new_id(xdg_surface).object(wl_surface),
+                )?;
+                self.connection
+                    .send(xdg_surface, 1, Arguments::new().new_id(toplevel))?;
+                self.connection
+                    .send(toplevel, 2, Arguments::new().string(title))?;
+                self.connection
+                    .send(toplevel, 3, Arguments::new().string(app_id))?;
+                self.connection.send(wl_surface, 6, Arguments::new())?;
+                self.xdg_surface_to_id.insert(xdg_surface, id);
+                self.toplevel_to_id.insert(toplevel, id);
+                (Some(xdg_surface), Some(toplevel), None, false)
+            }
+            SurfaceRoleSpec::Popup {
+                parent,
+                anchor_x,
+                anchor_y,
+                anchor_w,
+                anchor_h,
+                width,
+                height,
+            } => {
+                let parent_xdg = self
+                    .surfaces
+                    .get(parent)
+                    .and_then(|s| s.xdg_surface)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "popup parent missing xdg_surface")
+                    })?;
+                let positioner = self.allocate_id();
+                let xdg_surface = self.allocate_id();
+                let popup = self.allocate_id();
+                self.connection
+                    .send(WM_BASE, 1, Arguments::new().new_id(positioner))?;
+                self.connection.send(
+                    positioner,
+                    1,
+                    Arguments::new().int(*width as i32).int(*height as i32),
+                )?;
+                self.connection.send(
+                    positioner,
+                    2,
+                    Arguments::new()
+                        .int(*anchor_x)
+                        .int(*anchor_y)
+                        .int((*anchor_w).max(1))
+                        .int((*anchor_h).max(1) as i32),
+                )?;
+                self.connection
+                    .send(positioner, 3, Arguments::new().uint(8))?;
+                self.connection
+                    .send(positioner, 4, Arguments::new().uint(8))?;
+                self.connection.send(
+                    WM_BASE,
+                    2,
+                    Arguments::new().new_id(xdg_surface).object(wl_surface),
+                )?;
+                self.connection.send(
+                    xdg_surface,
+                    2,
+                    Arguments::new()
+                        .new_id(popup)
+                        .object(parent_xdg)
+                        .object(positioner),
+                )?;
+                self.connection.send(positioner, 0, Arguments::new())?;
+                self.connection.send(wl_surface, 6, Arguments::new())?;
+                self.xdg_surface_to_id.insert(xdg_surface, id);
+                self.popup_to_id.insert(popup, id);
+                (Some(xdg_surface), None, Some(popup), false)
+            }
+            SurfaceRoleSpec::Raw => {
+                self.connection.send(wl_surface, 6, Arguments::new())?;
+                (None, None, None, true)
+            }
+        };
+
+        self.wl_surface_to_id.insert(wl_surface, id);
+        self.surfaces.insert(
+            id,
+            RuntimeSurface {
+                wl_surface,
+                xdg_surface,
+                xdg_toplevel,
+                xdg_popup,
+                pending_size: spec.initial_size,
+                size: spec.initial_size,
+                configured,
+                slots: [None, None],
+                next_slot: 0,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn destroy_surface(&mut self, id: SurfaceId) -> io::Result<()> {
+        let Some(mut surf) = self.surfaces.remove(&id) else {
+            return Ok(());
+        };
+        if self.pointer_focus == Some(id) {
+            self.pointer_focus = None;
+        }
+        if self.keyboard_focus == Some(id) {
+            self.keyboard_focus = None;
+        }
+        for slot in surf.slots.iter_mut().flatten() {
+            self.buffer_to_slot.remove(&slot.buffer_id);
+            let _ = self.connection.send(slot.buffer_id, 0, Arguments::new());
+            let _ = self.connection.send(slot.pool_id, 1, Arguments::new());
+        }
+        if let Some(toplevel) = surf.xdg_toplevel {
+            self.toplevel_to_id.remove(&toplevel);
+            let _ = self.connection.send(toplevel, 0, Arguments::new());
+        }
+        if let Some(popup) = surf.xdg_popup {
+            self.popup_to_id.remove(&popup);
+            let _ = self.connection.send(popup, 0, Arguments::new());
+        }
+        if let Some(xdg) = surf.xdg_surface {
+            self.xdg_surface_to_id.remove(&xdg);
+            let _ = self.connection.send(xdg, 0, Arguments::new());
+        }
+        self.wl_surface_to_id.remove(&surf.wl_surface);
+        self.callbacks.retain(|_, sid| *sid != id);
+        self.connection.send(surf.wl_surface, 0, Arguments::new())
+    }
+
+    pub fn wl_surface_id(&self, id: SurfaceId) -> Option<u32> {
+        self.surfaces.get(&id).map(|s| s.wl_surface)
+    }
+
+    pub fn commit_surface_only(&mut self, id: SurfaceId) -> io::Result<()> {
+        let Some(wl_surface) = self.surfaces.get(&id).map(|s| s.wl_surface) else {
+            return Ok(());
+        };
+        self.connection.send(wl_surface, 6, Arguments::new())
+    }
+
+    pub fn set_glass_regions(&mut self, id: SurfaceId, regions: &[GlassRegion]) -> io::Result<()> {
+        if !self.crystal_glass {
+            return Ok(());
+        }
+        let Some(wl_surface) = self.surfaces.get(&id).map(|s| s.wl_surface) else {
+            return Ok(());
+        };
+        let clipped = if regions.len() > crystal_renderer::MAX_GLASS_REGIONS {
+            &regions[..crystal_renderer::MAX_GLASS_REGIONS]
+        } else {
+            regions
+        };
+        let encoded = GlassRegion::encode_slice(clipped);
+        self.connection.send(
+            CRYSTAL_GLASS,
+            protocol::GLASS_REQ_SET_REGIONS,
+            Arguments::new().object(wl_surface).array(&encoded),
+        )
+    }
+
+    /// Commits only `damage` rectangles of `pixels` (`width × height`) to
+    /// `surface`, reusing double-buffered SHM mappings in place with zero
+    /// per-frame `memfd` allocations after warm-up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_damage(
+        &mut self,
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        argb: bool,
+        pixels: &[u32],
+        damage: &[Rect],
+    ) -> io::Result<()> {
+        let expected = width as usize * height as usize;
+        if width == 0 || height == 0 || pixels.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid surface buffer dimensions",
+            ));
+        }
+        if damage.is_empty() {
+            return Ok(());
+        }
+
+        // Allocate any new Wayland IDs up front before mutably borrowing `surfaces`.
+        let callback_id = self.allocate_id();
+        let (wl_surface, chosen_slot) = {
+            let surf = self
+                .surfaces
+                .get_mut(&id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown surface id"))?;
+
+            // Propagate current damage into any existing slot of matching size.
+            for slot in surf.slots.iter_mut().flatten() {
+                if slot.width == width && slot.height == height && slot.argb == argb {
+                    slot.pending_sync.extend(damage.iter().copied());
+                }
+            }
+
+            let preferred = surf.next_slot % 2;
+            let other = 1 - preferred;
+            let slot_idx = if surf.slots[preferred].as_ref().is_none_or(|s| !s.busy) {
+                Some(preferred)
+            } else if surf.slots[other].as_ref().is_none_or(|s| !s.busy) {
+                Some(other)
+            } else {
+                None
+            };
+            (surf.wl_surface, slot_idx)
+        };
+
+        let buffer_id = if let Some(slot_idx) = chosen_slot {
+            let needs_alloc = {
+                let surf = self.surfaces.get(&id).unwrap();
+                surf.slots[slot_idx]
+                    .as_ref()
+                    .is_none_or(|s| s.width != width || s.height != height || s.argb != argb)
+            };
+            if needs_alloc {
+                let old_slot = self.surfaces.get_mut(&id).unwrap().slots[slot_idx].take();
+                if let Some(old) = old_slot {
+                    self.buffer_to_slot.remove(&old.buffer_id);
+                    let _ = self.connection.send(old.buffer_id, 0, Arguments::new());
+                    let _ = self.connection.send(old.pool_id, 1, Arguments::new());
+                }
+                let pool_id = self.allocate_id();
+                let new_buf_id = self.allocate_id();
+                let byte_len = expected * 4;
+                let file = crystal_sys::shm::memfd("crystal-ui-slot")?;
+                file.set_len(byte_len as u64)?;
+                let mapping = crystal_sys::shm::Mapping::new(file.as_fd(), byte_len, 0)?;
+                self.connection.send_fd(
+                    SHM,
+                    0,
+                    Arguments::new().new_id(pool_id).int(byte_len as i32),
+                    file.as_fd(),
+                )?;
+                self.connection.send(
+                    pool_id,
+                    0,
+                    Arguments::new()
+                        .new_id(new_buf_id)
+                        .int(0)
+                        .int(width as i32)
+                        .int(height as i32)
+                        .int((width * 4) as i32)
+                        .uint(u32::from(!argb)),
+                )?;
+                let mut pending_sync = DamageList::new();
+                pending_sync.push(Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                });
+                let slot = ShmSlot {
+                    pool_id,
+                    buffer_id: new_buf_id,
+                    _file: file,
+                    mapping,
+                    width,
+                    height,
+                    argb,
+                    busy: false,
+                    pending_sync,
+                };
+                self.buffer_to_slot.insert(new_buf_id, (id, slot_idx));
+                self.surfaces.get_mut(&id).unwrap().slots[slot_idx] = Some(slot);
+            }
+
+            let surf = self.surfaces.get_mut(&id).unwrap();
+            let slot = surf.slots[slot_idx].as_mut().unwrap();
+            slot.sync_damage(pixels);
+            slot.busy = true;
+            surf.next_slot = 1 - slot_idx;
+            slot.buffer_id
+        } else {
+            // Rare fallback if compositor holds both buffers simultaneously.
+            let pool_id = self.allocate_id();
+            let buf_id = self.allocate_id();
+            let file = crystal_sys::shm::pixel_memfd("crystal-ui-ephemeral", pixels)?;
+            self.connection.send_fd(
+                SHM,
+                0,
+                Arguments::new().new_id(pool_id).int((expected * 4) as i32),
+                file.as_fd(),
+            )?;
+            self.connection.send(
+                pool_id,
+                0,
+                Arguments::new()
+                    .new_id(buf_id)
+                    .int(0)
+                    .int(width as i32)
+                    .int(height as i32)
+                    .int((width * 4) as i32)
+                    .uint(u32::from(!argb)),
+            )?;
+            self.connection.send(pool_id, 1, Arguments::new())?;
+            self.ephemeral_buffers.insert(buf_id);
+            buf_id
+        };
+
+        self.connection.send(
+            wl_surface,
+            1,
+            Arguments::new().object(buffer_id).int(0).int(0),
+        )?;
+        for rect in damage {
+            self.connection.send(
+                wl_surface,
+                9,
+                Arguments::new()
+                    .int(rect.x)
+                    .int(rect.y)
+                    .int(rect.width as i32)
+                    .int(rect.height as i32),
+            )?;
+        }
+        self.connection
+            .send(wl_surface, 3, Arguments::new().new_id(callback_id))?;
+        self.connection.send(wl_surface, 6, Arguments::new())?;
+        self.callbacks.insert(callback_id, id);
+        Ok(())
+    }
+
+    pub fn poll_event(&mut self) -> io::Result<Option<RuntimeEvent>> {
+        while let Some(message) = self.connection.try_receive()? {
+            if let Some(event) = self.handle(message)? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Blocks in `crystal_sys::poll::wait` until the Wayland socket is readable,
+    /// a pending paste has data, one of `extra` is readable, or `timeout` elapses.
+    pub fn wait(
+        &self,
+        extra: &[crystal_sys::fd::BorrowedFd<'_>],
+        timeout: Option<Duration>,
+    ) -> io::Result<WaitResult> {
+        use crystal_sys::poll::PollFd;
+        if self.connection.has_buffered_message() {
+            return Ok(WaitResult {
+                wayland_ready: true,
+                timed_out: false,
+                extra_ready_mask: 0,
+            });
+        }
+        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(2);
+        let extra = if extra.len() > max_extra {
+            &extra[..max_extra]
+        } else {
+            extra
+        };
+        let mut fds = Vec::with_capacity(2 + extra.len());
+        fds.push(PollFd::readable(self.connection.as_fd()));
+        let paste_idx = if let Some(paste) = &self.pending_paste {
+            let idx = fds.len();
+            fds.push(PollFd::readable(paste.reader.as_fd()));
+            Some(idx)
+        } else {
+            None
+        };
+        let extra_start = fds.len();
+        for fd in extra {
+            fds.push(PollFd::readable(*fd));
+        }
+        let ready = crystal_sys::poll::wait(&mut fds, timeout)?;
+        let wayland_ready = fds[0].is_ready() || paste_idx.is_some_and(|idx| fds[idx].is_ready());
+        let mut mask = 0u32;
+        for (i, pfd) in fds[extra_start..].iter().enumerate() {
+            if pfd.is_ready() && i < 32 {
+                mask |= 1u32 << i;
+            }
+        }
+        Ok(WaitResult {
+            wayland_ready,
+            timed_out: ready == 0,
+            extra_ready_mask: mask,
+        })
+    }
+
+    pub fn set_clipboard_text(&mut self, text: &str) -> io::Result<bool> {
+        if !self.data_device {
+            return Ok(false);
+        }
+        let source = self.allocate_id();
+        self.connection
+            .send(DATA_DEVICE_MANAGER, 0, Arguments::new().new_id(source))?;
+        self.connection.register_fd_event(source, 1, 1);
+        self.connection.send(
+            source,
+            0,
+            Arguments::new().string("text/plain;charset=utf-8"),
+        )?;
+        self.connection
+            .send(source, 0, Arguments::new().string("text/plain"))?;
+        self.connection.send(
+            DATA_DEVICE,
+            1,
+            Arguments::new().object(source).uint(self.last_serial),
+        )?;
+        self.data_sources.insert(source, text.as_bytes().to_vec());
+        Ok(true)
+    }
+
+    pub fn request_clipboard_text(&mut self) -> io::Result<bool> {
+        let Some(offer) = self.selection_offer else {
+            return Ok(false);
+        };
+        let Some(mime_types) = self.data_offers.get(&offer) else {
+            return Ok(false);
+        };
+        let mime_type = if mime_types
+            .iter()
+            .any(|mime| mime == "text/plain;charset=utf-8")
+        {
+            "text/plain;charset=utf-8"
+        } else if mime_types.iter().any(|mime| mime == "text/plain") {
+            "text/plain"
+        } else {
+            return Ok(false);
+        };
+        let (reader, writer) = pipe()?;
+        self.connection
+            .send_fd(offer, 1, Arguments::new().string(mime_type), writer.as_fd())?;
+        drop(writer);
+        self.pending_paste = Some(PendingPaste {
+            reader,
+            bytes: Vec::new(),
+        });
+        Ok(true)
+    }
+
+    pub fn take_clipboard_text(&mut self) -> io::Result<Option<String>> {
+        let Some(pending) = self.pending_paste.as_mut() else {
+            return Ok(None);
+        };
+        let mut buffer = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut pending.reader, &mut buffer) {
+                Ok(0) => {
+                    let pending = self.pending_paste.take().unwrap();
+                    return String::from_utf8(pending.bytes).map(Some).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "clipboard is not UTF-8")
+                    });
+                }
+                Ok(count) => {
+                    if pending.bytes.len() + count > 4 * 1024 * 1024 {
+                        self.pending_paste = None;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "clipboard exceeds 4 MiB",
+                        ));
+                    }
+                    pending.bytes.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => {
+                    self.pending_paste = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn default_surface(&self) -> Option<SurfaceId> {
+        if self.surfaces.contains_key(&SurfaceId::PRIMARY) {
+            Some(SurfaceId::PRIMARY)
+        } else {
+            self.surfaces.keys().copied().min()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        mut message: crystal_wayland::Message,
+    ) -> io::Result<Option<RuntimeEvent>> {
+        if let Some(&sid) = self.popup_to_id.get(&message.sender_id) {
+            match message.opcode {
+                0 => {
+                    let mut reader = Reader::new(&message.body);
+                    let _x = reader.int()?;
+                    let _y = reader.int()?;
+                    let w = reader.int()?.max(1) as u32;
+                    let h = reader.int()?.max(1) as u32;
+                    if let Some(surf) = self.surfaces.get_mut(&sid) {
+                        surf.pending_size = (w, h);
+                    }
+                    return Ok(None);
+                }
+                1 => return Ok(Some(RuntimeEvent::PopupDone { surface: sid })),
+                _ => {}
+            }
+        }
+        if let Some(&sid) = self.toplevel_to_id.get(&message.sender_id) {
+            match message.opcode {
+                0 => {
+                    let mut reader = Reader::new(&message.body);
+                    let width = reader.int()?;
+                    let height = reader.int()?;
+                    if width > 0
+                        && height > 0
+                        && let Some(surf) = self.surfaces.get_mut(&sid)
+                    {
+                        surf.pending_size = (width as u32, height as u32);
+                    }
+                    return Ok(None);
+                }
+                1 => return Ok(Some(RuntimeEvent::Close { surface: sid })),
+                _ => {}
+            }
+        }
+        if let Some(&sid) = self.xdg_surface_to_id.get(&message.sender_id)
+            && message.opcode == 0
+        {
+            let serial = Reader::new(&message.body).uint()?;
+            self.connection
+                .send(message.sender_id, 4, Arguments::new().uint(serial))?;
+            if let Some(surf) = self.surfaces.get_mut(&sid) {
+                surf.size = surf.pending_size;
+                surf.configured = true;
+                return Ok(Some(RuntimeEvent::Configure {
+                    surface: sid,
+                    width: surf.size.0,
+                    height: surf.size.1,
+                }));
+            }
+            return Ok(None);
+        }
+
+        match (message.sender_id, message.opcode) {
+            (WM_BASE, 0) => {
+                let serial = Reader::new(&message.body).uint()?;
+                self.connection
+                    .send(WM_BASE, 3, Arguments::new().uint(serial))?;
+            }
+            (POINTER, 0) => {
+                let mut reader = Reader::new(&message.body);
+                self.last_serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                let x = from_fixed(reader.int()?);
+                let y = from_fixed(reader.int()?);
+                self.pointer_focus = self.wl_surface_to_id.get(&wl_surface).copied();
+                if let Some(surface) = self.pointer_focus {
+                    return Ok(Some(RuntimeEvent::PointerEnter { surface, x, y }));
+                }
+            }
+            (POINTER, 1) => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                let left = self
+                    .wl_surface_to_id
+                    .get(&wl_surface)
+                    .copied()
+                    .or(self.pointer_focus);
+                self.pointer_focus = None;
+                if let Some(surface) = left {
+                    return Ok(Some(RuntimeEvent::PointerLeave { surface }));
+                }
+            }
+            (POINTER, 2) => {
+                let mut reader = Reader::new(&message.body);
+                let _time = reader.uint()?;
+                let x = from_fixed(reader.int()?);
+                let y = from_fixed(reader.int()?);
+                if let Some(surface) = self.pointer_focus.or_else(|| self.default_surface()) {
+                    return Ok(Some(RuntimeEvent::PointerMotion { surface, x, y }));
+                }
+            }
+            (POINTER, 3) => {
+                let mut reader = Reader::new(&message.body);
+                self.last_serial = reader.uint()?;
+                let _time = reader.uint()?;
+                let button = reader.uint()?;
+                let state = reader.uint()?;
+                if let Some(surface) = self.pointer_focus.or_else(|| self.default_surface()) {
+                    return Ok(Some(RuntimeEvent::PointerButton {
+                        surface,
+                        button,
+                        pressed: state == 1,
+                    }));
+                }
+            }
+            (POINTER, 4) => {
+                let mut reader = Reader::new(&message.body);
+                let _time = reader.uint()?;
+                let axis = reader.uint()?;
+                let value = from_fixed(reader.int()?);
+                if let Some(surface) = self.pointer_focus.or_else(|| self.default_surface()) {
+                    return Ok(Some(RuntimeEvent::PointerAxis {
+                        surface,
+                        axis,
+                        value,
+                    }));
+                }
+            }
+            (KEYBOARD, 1) => {
+                let mut reader = Reader::new(&message.body);
+                self.last_serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                self.keyboard_focus = self.wl_surface_to_id.get(&wl_surface).copied();
+                if let Some(surface) = self.keyboard_focus {
+                    return Ok(Some(RuntimeEvent::KeyboardEnter { surface }));
+                }
+            }
+            (KEYBOARD, 2) => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                let left = self
+                    .wl_surface_to_id
+                    .get(&wl_surface)
+                    .copied()
+                    .or(self.keyboard_focus);
+                self.keyboard_focus = None;
+                if let Some(surface) = left {
+                    return Ok(Some(RuntimeEvent::KeyboardLeave { surface }));
+                }
+            }
+            (KEYBOARD, 3) => {
+                let mut reader = Reader::new(&message.body);
+                self.last_serial = reader.uint()?;
+                let _time = reader.uint()?;
+                let key = reader.uint()?;
+                let state = reader.uint()?;
+                if let Some(surface) = self.keyboard_focus.or_else(|| self.default_surface()) {
+                    return Ok(Some(RuntimeEvent::Key {
+                        surface,
+                        key,
+                        pressed: state == 1,
+                    }));
+                }
+            }
+            (KEYBOARD, 4) => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                let depressed = reader.uint()?;
+                let _latched = reader.uint()?;
+                let locked = reader.uint()?;
+                let _group = reader.uint()?;
+                return Ok(Some(RuntimeEvent::Modifiers { depressed, locked }));
+            }
+            (DATA_DEVICE, 0) if self.data_device => {
+                let offer = Reader::new(&message.body).uint()?;
+                self.data_offers.insert(offer, Vec::new());
+            }
+            (DATA_DEVICE, 5) if self.data_device => {
+                let offer = Reader::new(&message.body).uint()?;
+                self.selection_offer = (offer != 0).then_some(offer);
+            }
+            (sender, 0) if self.data_offers.contains_key(&sender) => {
+                let mime_type = Reader::new(&message.body).string()?.to_owned();
+                self.data_offers.entry(sender).or_default().push(mime_type);
+            }
+            (sender, 1) if self.data_sources.contains_key(&sender) => {
+                let _mime_type = Reader::new(&message.body).string()?;
+                let fd = message.fds.pop().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "clipboard send missing fd")
+                })?;
+                if let Some(bytes) = self.data_sources.get(&sender) {
+                    let bytes = bytes.clone();
+                    std::thread::spawn(move || {
+                        let mut destination = File::from(fd);
+                        let _ = destination.write_all(&bytes);
+                    });
+                }
+            }
+            (sender, 2) if self.data_sources.remove(&sender).is_some() => {
+                self.connection.send(sender, 1, Arguments::new())?;
+            }
+            (sender, 0) if self.buffer_to_slot.contains_key(&sender) => {
+                if let Some(&(sid, slot_idx)) = self.buffer_to_slot.get(&sender)
+                    && let Some(surf) = self.surfaces.get_mut(&sid)
+                    && let Some(slot) = surf.slots[slot_idx].as_mut()
+                {
+                    slot.busy = false;
+                }
+            }
+            (sender, 0) if self.ephemeral_buffers.remove(&sender) => {
+                self.connection.send(sender, 0, Arguments::new())?;
+            }
+            (sender, 0) if self.callbacks.contains_key(&sender) => {
+                if let Some(surface) = self.callbacks.remove(&sender) {
+                    return Ok(Some(RuntimeEvent::Frame { surface }));
+                }
+            }
+            (CRYSTAL_THEME, protocol::THEME_EVT_TOKENS) if self.crystal_theme => {
+                let mut reader = Reader::new(&message.body);
+                let wire = crystal_renderer::ThemeWire {
+                    side: reader.uint()?,
+                    k: reader.uint()?,
+                    luma: reader.uint()?,
+                    accent: reader.uint()?,
+                    flags: reader.uint()?,
+                };
+                if let Some(tokens) = wire.to_tokens()
+                    && !self.tokens.visual_eq(&tokens)
+                {
+                    self.tokens = tokens;
+                    return Ok(Some(RuntimeEvent::Theme {
+                        surface: None,
+                        tokens,
+                    }));
+                }
+            }
+            (CRYSTAL_THEME, protocol::THEME_EVT_SURFACE_TOKENS) if self.crystal_theme => {
+                let mut reader = Reader::new(&message.body);
+                let wl_surface = reader.uint()?;
+                let wire = crystal_renderer::ThemeWire {
+                    side: reader.uint()?,
+                    k: reader.uint()?,
+                    luma: reader.uint()?,
+                    accent: reader.uint()?,
+                    flags: reader.uint()?,
+                };
+                if let Some(&sid) = self.wl_surface_to_id.get(&wl_surface)
+                    && let Some(tokens) = wire.to_tokens()
+                {
+                    return Ok(Some(RuntimeEvent::Theme {
+                        surface: Some(sid),
+                        tokens,
+                    }));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
     fn allocate_id(&mut self) -> u32 {
