@@ -14,6 +14,7 @@ pub struct Label {
     pub style: TextStyle,
     pub color: ColorToken,
     pub halo: bool,
+    pub dimmed: bool,
 }
 
 impl Label {
@@ -23,6 +24,7 @@ impl Label {
             style: TextStyle::body(),
             color: ColorToken::Text,
             halo: false,
+            dimmed: false,
         }
     }
 
@@ -82,10 +84,18 @@ impl Label {
         self
     }
 
+    pub fn dimmed(mut self, dimmed: bool) -> Self {
+        self.dimmed = dimmed;
+        self
+    }
+
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
         if self.text != other.text || self.style != other.style {
             LeafDiff::Layout
-        } else if self.color != other.color || self.halo != other.halo {
+        } else if self.color != other.color
+            || self.halo != other.halo
+            || self.dimmed != other.dimmed
+        {
             LeafDiff::PaintOnly
         } else {
             LeafDiff::None
@@ -135,8 +145,10 @@ impl Label {
         let max_w = Some(rect.width.max(0.0));
         let layout = get_or_layout_text(cached_text, &self.text, style, max_w, scale, engine);
         let rect_px = scale.to_physical_rect(rect);
+        let alpha = if self.dimmed { 0.5 } else { 1.0 };
+        let color = |token| crate::theme::with_alpha_factor(theme.color(token), alpha);
         if self.halo {
-            let halo = theme.color(ColorToken::Halo);
+            let halo = color(ColorToken::Halo);
             for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                 let shifted = crystal_renderer::Rect {
                     x: rect_px.x + dx,
@@ -147,7 +159,7 @@ impl Label {
                 engine.draw_layout(canvas, shifted, layout, style.align, halo);
             }
         }
-        let fg = theme.color(self.color);
+        let fg = color(self.color);
         engine.draw_layout(canvas, rect_px, layout, style.align, fg);
     }
 }

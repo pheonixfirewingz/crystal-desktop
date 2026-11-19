@@ -7,7 +7,7 @@ drift apart.
 
 > **Migration note.** The window manager, taskbar, Start, Quick
 > Settings, notifications, the phone layout, and Onyx follow this spec.
-> Menus, Lattice, and Refract still draw the earlier design.
+> Refract still draws the earlier design.
 > `plan/build_prompts.md` is the step-by-step plan for building it,
 > starting with the from-scratch app framework described in
 > `plan/crystal_ui_framework.md`.
@@ -706,18 +706,18 @@ Right opens a submenu, Left or Backspace returns, and Escape dismisses.
 
 | Where | Items |
 |---|---|
-| File or folder | strip: Cut, Copy, Rename, Delete · rows: Open · Open in new window (folders) · Open with ▸ · Compress to ZIP · Copy path · Add to Places (folders) · Properties |
+| File or folder | strip: Cut, Copy, Rename, Delete · rows: Open · Open in new window (folders) · Open in new tab (folders in Lattice) · Open with ▸ · Compress to ZIP · Copy path · Add to Places (folders) · Properties |
 | Item in Trash | Restore · Delete forever · Properties |
 | Empty space in a folder | View ▸ (Grid, List) · Sort by ▸ (Name, Date modified) · New ▸ (Folder, Text file) · Paste · Empty Trash (Trash only) · Open terminal here · Properties |
 | Places sidebar entry | Open · Open in new window · Remove from Places · Empty Trash (Trash) · Properties |
-| Empty desktop | View ▸ (Large, Medium, Small icons, Show desktop icons) · Sort by ▸ · New ▸ (Folder, Text file) · Paste · Open terminal · Open files · Switch to tiling/floating (desktop only) · Change wallpaper · Display settings · Personalize |
+| Empty desktop | View ▸ (Large, Medium, Small icons, Show desktop icons, Snap to grid) · Sort by ▸ · New ▸ (Folder, Text file) · Paste · Open terminal · Open files · Switch to tiling/floating (desktop only) · Change wallpaper · Display settings · Personalize |
 | Desktop shortcut (Home, Projects, Trash) | Open · Open in new window · Empty Trash (Trash) · Properties |
 | Window title bar | Float/Tile · Maximize · Fullscreen · Move to workspace N · Close |
 | Taskbar app | New window · Close window(s) |
 
-Until Lattice supplies the native desktop layer, the shell shows View,
-Sort by, and New with disabled choices. Paste stays disabled. The web
-demo has a simulated desktop filesystem and can exercise these actions.
+Lattice supplies these desktop actions on its desktop layer. If that
+process is unavailable, the shell menu leaves file actions disabled. The
+web demo uses a simulated desktop filesystem.
 Change wallpaper and Personalize share Refract's Personalization page
 until Refract gets its separate Wallpaper and Appearance pages.
 

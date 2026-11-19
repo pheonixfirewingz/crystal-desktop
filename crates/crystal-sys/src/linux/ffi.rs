@@ -22,6 +22,11 @@ pub const WNOHANG: i32 = 1;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
 pub const IN_MOVED_TO: u32 = 0x80;
 pub const IN_CREATE: u32 = 0x100;
+pub const IN_DELETE: u32 = 0x200;
+pub const IN_DELETE_SELF: u32 = 0x400;
+pub const IN_MOVE_SELF: u32 = 0x800;
+pub const IN_MOVED_FROM: u32 = 0x40;
+pub const IN_ATTRIB: u32 = 0x04;
 pub const POLLIN: i16 = 0x1;
 pub const POLLERR: i16 = 0x8;
 pub const POLLHUP: i16 = 0x10;
@@ -122,6 +127,13 @@ unsafe extern "C" {
     pub fn memfd_create(name: *const c_char, flags: u32) -> i32;
     pub fn pipe2(descriptors: *mut i32, flags: i32) -> i32;
     pub fn fcntl(fd: i32, command: i32, ...) -> i32;
+    pub fn renameat2(
+        old_fd: i32,
+        old_path: *const c_char,
+        new_fd: i32,
+        new_path: *const c_char,
+        flags: u32,
+    ) -> i32;
     pub fn inotify_init1(flags: i32) -> i32;
     pub fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> i32;
     pub fn getpid() -> i32;

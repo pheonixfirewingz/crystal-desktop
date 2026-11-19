@@ -20,7 +20,6 @@ const XDG_SURFACE: u32 = 8;
 const TOPLEVEL: u32 = 9;
 const SEAT: u32 = 10;
 const INHIBIT_MANAGER: u32 = 11;
-const OUTPUT: u32 = 12;
 /// Double buffering: with frame-callback pacing the host releases the
 /// previous buffer long before the next commit, so a third copy of the
 /// output would only cost memory.
@@ -55,7 +54,7 @@ pub struct NestedBackend {
     shortcut_capture: bool,
     shortcut_state: ShortcutState,
     inhibition_active: bool,
-    output_bound: bool,
+    output_id: Option<u32>,
     output_scale: u32,
     size_path: Option<PathBuf>,
     frame_number: u64,
@@ -207,10 +206,17 @@ impl NestedBackend {
             connection
                 .register_interface(INHIBIT_MANAGER, "zwp_keyboard_shortcuts_inhibit_manager_v1");
         }
-        if has_output {
-            bind(&mut connection, &globals, "wl_output", 4, OUTPUT)?;
-            connection.register_interface(OUTPUT, "wl_output");
-        }
+        // Wayland object IDs may not skip absent optional globals.
+        let mut next_id = SEAT + u32::from(has_seat) + u32::from(has_inhibit);
+        let output_id = if has_output {
+            let id = next_id;
+            next_id += 1;
+            bind(&mut connection, &globals, "wl_output", 4, id)?;
+            connection.register_interface(id, "wl_output");
+            Some(id)
+        } else {
+            None
+        };
         connection.send(
             TOPLEVEL,
             2,
@@ -239,7 +245,7 @@ impl NestedBackend {
             events: VecDeque::new(),
             started: Instant::now(),
             configured: false,
-            next_id: 13,
+            next_id,
             pointer: None,
             keyboard: None,
             host_keymap: None,
@@ -250,7 +256,7 @@ impl NestedBackend {
             shortcut_capture: false,
             shortcut_state: ShortcutState::default(),
             inhibition_active: false,
-            output_bound: has_output,
+            output_id,
             output_scale: 1,
             size_path,
             frame_number: 0,
@@ -420,7 +426,7 @@ impl NestedBackend {
                 }
             }
             (TOPLEVEL, 1) => self.events.push_back(InputEvent::Close),
-            (OUTPUT, 3) if self.output_bound => {
+            (id, 3) if Some(id) == self.output_id => {
                 self.output_scale = decode_output_scale(&msg.body)?;
             }
             (id, 0) if Some(id) == self.frame_callback => {

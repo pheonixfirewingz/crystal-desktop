@@ -1,0 +1,305 @@
+use super::{Action, Lattice, Msg, Target, view::basename};
+use crystal_ui::{
+    icon::IconName as I,
+    widgets::{MenuAction, MenuItem, MenuSpec},
+};
+
+fn row(label: &str, icon: I, msg: Msg) -> MenuItem<Msg> {
+    MenuAction::new(label, Some(icon), msg).into()
+}
+
+fn submenu(label: &str, glyph: I, items: Vec<MenuItem<Msg>>) -> MenuItem<Msg> {
+    MenuItem::Submenu {
+        label: label.into(),
+        glyph: Some(glyph),
+        items,
+    }
+}
+
+impl Lattice {
+    pub fn menu_spec(&self, target: Target) -> MenuSpec<Msg> {
+        use Action::*;
+        let action = Msg::Action;
+        if self.desktop.is_some() && target == Target::Background {
+            return self.desktop_menu();
+        }
+        let shortcut = matches!(target, Target::Shortcut(_));
+        match target {
+            Target::Item(path) => {
+                let directory = super::files::is_directory(&path);
+                let properties = row(
+                    "Properties",
+                    I::CircleInfo,
+                    action(Properties(path.clone())),
+                );
+                let icon = super::view::glyph(&path, directory);
+                if self.in_trash() {
+                    return MenuSpec::new(vec![
+                        row("Restore", I::RotateLeft, action(Restore(path.clone()))),
+                        MenuAction::new(
+                            "Delete forever",
+                            Some(I::TrashCan),
+                            action(Delete(path.clone())),
+                        )
+                        .destructive()
+                        .into(),
+                        properties,
+                    ])
+                    .with_header(basename(&path), icon);
+                }
+                let mut rows = vec![row("Open", icon, action(Open(path.clone())))];
+                if directory {
+                    rows.extend([row(
+                        "Open in new window",
+                        I::WindowRestore,
+                        action(Launch("crystal-lattice", path.clone())),
+                    )]);
+                    if self.desktop.is_none() {
+                        rows.push(row(
+                            "Open in new tab",
+                            I::Plus,
+                            Msg::NewTab(Some(path.clone())),
+                        ));
+                    }
+                }
+                rows.push(submenu(
+                    "Open with",
+                    I::Folder,
+                    vec![
+                        if directory {
+                            row(
+                                "Lattice",
+                                I::Folder,
+                                action(Launch("crystal-lattice", path.clone())),
+                            )
+                        } else {
+                            row(
+                                "Beryl",
+                                I::PenToSquare,
+                                action(Launch("crystal-beryl", path.clone())),
+                            )
+                        },
+                        row(
+                            "Onyx",
+                            I::Terminal,
+                            action(Launch("crystal-onyx", path.clone())),
+                        ),
+                    ],
+                ));
+                rows.extend([
+                    row("Compress to ZIP", I::FileZipper, action(Zip(path.clone()))),
+                    row("Copy path", I::Link, action(CopyPath(path.clone()))),
+                ]);
+                if directory {
+                    let label = if self.pins.contains(&path) {
+                        "Remove from Places"
+                    } else {
+                        "Add to Places"
+                    };
+                    rows.push(row(label, I::Star, action(Pin(path.clone()))));
+                }
+                rows.push(properties);
+                let mut spec = MenuSpec::new(rows).with_header(basename(&path), icon);
+                spec.strip = vec![
+                    MenuAction::new("Cut", Some(I::Scissors), action(Cut(path.clone(), true)))
+                        .with_shortcut("Ctrl+X"),
+                    MenuAction::new("Copy", Some(I::Copy), action(Cut(path.clone(), false)))
+                        .with_shortcut("Ctrl+C"),
+                    MenuAction::new("Rename", Some(I::PenToSquare), action(Rename(path.clone())))
+                        .with_shortcut("F2"),
+                    MenuAction::new("Delete", Some(I::TrashCan), action(Trash(path)))
+                        .with_shortcut("Delete")
+                        .destructive(),
+                ];
+                for item in &mut spec.strip {
+                    item.in_strip = true;
+                }
+                spec
+            }
+            Target::Place(path) | Target::Shortcut(path) => {
+                let mut rows = vec![
+                    row(
+                        "Open",
+                        I::Folder,
+                        if shortcut {
+                            Msg::Open(path.clone())
+                        } else {
+                            Msg::Go(path.clone())
+                        },
+                    ),
+                    row(
+                        "Open in new window",
+                        I::WindowRestore,
+                        action(Launch("crystal-lattice", path.clone())),
+                    ),
+                ];
+                if self.pins.contains(&path) {
+                    rows.push(row(
+                        "Remove from Places",
+                        I::Star,
+                        action(Pin(path.clone())),
+                    ));
+                }
+                if path == self.trash {
+                    rows.push(empty_trash());
+                }
+                rows.push(row(
+                    "Properties",
+                    I::CircleInfo,
+                    action(Properties(path.clone())),
+                ));
+                MenuSpec::new(rows).with_header(self.place_name(&path), I::Folder)
+            }
+            Target::Background => {
+                let mut paste = MenuAction::new(
+                    self.clipboard.as_ref().map_or_else(
+                        || "Paste".into(),
+                        |(path, _)| format!("Paste “{}”", basename(path)),
+                    ),
+                    Some(I::Paste),
+                    action(Paste),
+                )
+                .with_shortcut("Ctrl+V");
+                paste.disabled = self.clipboard.is_none() || self.in_trash();
+                let mut new = vec![
+                    row("Folder", I::FolderPlus, Msg::New(true)),
+                    row("Text file", I::FileCirclePlus, Msg::New(false)),
+                ];
+                if self.in_trash() {
+                    for item in &mut new {
+                        if let MenuItem::Action(action) = item {
+                            action.disabled = true;
+                        }
+                    }
+                }
+                let mut rows = vec![
+                    submenu(
+                        "View",
+                        I::TableCellsLarge,
+                        vec![
+                            checked("Grid", I::Grip, Msg::Grid(true), self.grid),
+                            checked("List", I::List, Msg::Grid(false), !self.grid),
+                        ],
+                    ),
+                    submenu(
+                        "Sort by",
+                        I::ArrowDownAZ,
+                        vec![
+                            checked("Name", I::ArrowDownAZ, Msg::Sort(false), !self.sort_date),
+                            checked("Date modified", I::Clock, Msg::Sort(true), self.sort_date),
+                        ],
+                    ),
+                    submenu("New", I::Plus, new),
+                    paste.into(),
+                ];
+                if self.in_trash() {
+                    rows.push(empty_trash());
+                }
+                rows.extend([
+                    row(
+                        "Open terminal here",
+                        I::Terminal,
+                        action(Launch("crystal-onyx", self.path().into())),
+                    ),
+                    row(
+                        "Properties",
+                        I::CircleInfo,
+                        action(Properties(self.path().into())),
+                    ),
+                ]);
+                MenuSpec::new(rows)
+            }
+        }
+    }
+}
+
+fn empty_trash() -> MenuItem<Msg> {
+    MenuAction::new(
+        "Empty Trash",
+        Some(I::TrashCan),
+        Msg::Action(Action::EmptyTrash),
+    )
+    .destructive()
+    .into()
+}
+
+fn checked(label: &str, icon: I, msg: Msg, checked: bool) -> MenuItem<Msg> {
+    let mut item = MenuAction::new(label, Some(icon), msg);
+    item.checked = checked;
+    item.into()
+}
+
+impl Lattice {
+    fn desktop_menu(&self) -> MenuSpec<Msg> {
+        use super::desktop::Action as D;
+        let (layout, icon_size, shown, snap) = self.desktop_layout();
+        let desk = Msg::Desktop;
+        let action = Msg::Action;
+        let mut paste = MenuAction::new(
+            self.clipboard.as_ref().map_or_else(
+                || "Paste".into(),
+                |(path, _)| format!("Paste “{}”", basename(path)),
+            ),
+            Some(I::Paste),
+            action(Action::Paste),
+        );
+        paste.disabled = self.clipboard.is_none();
+        let mut rows = vec![
+            submenu(
+                "View",
+                I::TableCellsLarge,
+                vec![
+                    checked("Large icons", I::Grip, desk(D::Size(2)), icon_size == 2),
+                    checked("Medium icons", I::Grip, desk(D::Size(1)), icon_size == 1),
+                    checked("Small icons", I::Grip, desk(D::Size(0)), icon_size == 0),
+                    checked("Show desktop icons", I::Eye, desk(D::Show), shown),
+                    checked("Snap to grid", I::Grip, desk(D::Snap), snap),
+                ],
+            ),
+            submenu(
+                "Sort by",
+                I::ArrowDownAZ,
+                vec![
+                    checked("Name", I::ArrowDownAZ, Msg::Sort(false), !self.sort_date),
+                    checked("Date modified", I::Clock, Msg::Sort(true), self.sort_date),
+                ],
+            ),
+            submenu(
+                "New",
+                I::Plus,
+                vec![
+                    row("Folder", I::FolderPlus, Msg::New(true)),
+                    row("Text file", I::FileCirclePlus, Msg::New(false)),
+                ],
+            ),
+            paste.into(),
+            row(
+                "Open terminal",
+                I::Terminal,
+                action(Action::Launch("crystal-onyx", self.path().into())),
+            ),
+            row(
+                "Open files",
+                I::Folder,
+                action(Action::Launch("crystal-lattice", self.home.clone())),
+            ),
+        ];
+        if !self.breakpoint.is_compact() {
+            rows.push(row(
+                if layout == 0 {
+                    "Switch to floating"
+                } else {
+                    "Switch to tiling"
+                },
+                I::TableColumns,
+                desk(D::Layout(1 - layout)),
+            ));
+        }
+        rows.extend([
+            row("Change wallpaper", I::Image, desk(D::Settings("wallpaper"))),
+            row("Display settings", I::Display, desk(D::Settings("display"))),
+            row("Personalize", I::Gear, desk(D::Settings("appearance"))),
+        ]);
+        MenuSpec::new(rows).with_header("Desktop", I::Display)
+    }
+}

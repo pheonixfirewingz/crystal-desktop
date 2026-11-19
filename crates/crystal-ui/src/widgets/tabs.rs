@@ -21,6 +21,7 @@ pub enum TabStyle {
     /// Floating glass pills (`plan/onyx_design_spec.md`).
     #[default]
     Pill,
+    Attached,
 }
 
 /// One tab entry passed to [`Tabs`].
@@ -95,6 +96,14 @@ impl<Msg: Clone> Tabs<Msg> {
         }
     }
 
+    /// Creates an attached tab strip for a toolbar below a window titlebar.
+    pub fn attached(items: Vec<TabItem<Msg>>, active: usize) -> Self {
+        Self {
+            style: TabStyle::Attached,
+            ..Self::pills(items, active)
+        }
+    }
+
     /// Index of the currently hovered tab (reveals its close `'X'` button).
     pub fn hovered(mut self, hovered: Option<usize>) -> Self {
         self.hovered = hovered;
@@ -120,10 +129,13 @@ impl<Msg: Clone> Tabs<Msg> {
             return None;
         }
         let compact = breakpoint.is_compact();
+        let attached = self.style == TabStyle::Attached;
         let bar_h = Self::bar_height(breakpoint);
         let pill_h = if compact { 34.0 } else { 28.0 };
         let close_sz = if compact { 24.0 } else { 18.0 };
-        let pad = if compact {
+        let pad = if attached {
+            Insets::new(0.0, 8.0, 0.0, 8.0)
+        } else if compact {
             Insets::new(5.0, 8.0, 5.0, 8.0)
         } else {
             Insets::new(6.0, 8.0, 4.0, 8.0)
@@ -134,7 +146,7 @@ impl<Msg: Clone> Tabs<Msg> {
         for (idx, item) in self.items.into_iter().enumerate() {
             let is_active = idx == self.active;
             let is_hovered = self.hovered == Some(idx);
-            let show_close = item.on_close.is_some() && (is_active || is_hovered);
+            let show_close = item.on_close.is_some() && (attached || is_active || is_hovered);
 
             let mut row_children = Vec::new();
             if let Some(icon) = item.icon {
@@ -208,20 +220,32 @@ impl<Msg: Clone> Tabs<Msg> {
                 0.0,
                 12.0,
             );
-            let mut pill = Node::panel_box(
-                PanelBox::new(Node::row(
-                    Row::new(row_children)
-                        .with_gap(6.0)
-                        .with_align(Align::Center),
-                ))
-                .pressable(PressStyle::GlassPill)
-                .selected(is_active)
-                .with_radii(Radii::uniform(pill_h * 0.5))
-                .with_padding(pill_pad),
-            )
-            .height_px(pill_h)
-            .key(item.id)
-            .on_click(item.on_select);
+            let panel = PanelBox::new(Node::row(
+                Row::new(row_children)
+                    .with_gap(6.0)
+                    .with_align(Align::Center),
+            ))
+            .pressable(if attached {
+                PressStyle::Hover
+            } else {
+                PressStyle::GlassPill
+            })
+            .selected(is_active)
+            .with_radii(Radii::uniform(if attached { 8.0 } else { pill_h * 0.5 }))
+            .with_padding(pill_pad);
+            let panel = if attached {
+                panel.with_background(if is_active {
+                    ColorToken::WindowPage
+                } else {
+                    ColorToken::Hover
+                })
+            } else {
+                panel
+            };
+            let mut pill = Node::panel_box(panel)
+                .height_px(pill_h)
+                .key(item.id)
+                .on_click(item.on_select);
             if let Some(close_msg) = item.on_close {
                 pill = pill.on_middle(close_msg);
             }
@@ -232,20 +256,25 @@ impl<Msg: Clone> Tabs<Msg> {
         }
 
         if let Some(new_msg) = self.on_new {
-            let add_pill = Node::panel_box(
-                PanelBox::new(Node::icon(
-                    Icon::new(IconName::Plus)
-                        .with_size(12.0)
-                        .with_box_size(pill_h)
-                        .with_color(ColorToken::Text2),
-                ))
-                .pressable(PressStyle::GlassPill)
-                .with_radii(Radii::uniform(pill_h * 0.5)),
-            )
-            .width_px(pill_h)
-            .height_px(pill_h)
-            .key("tabs_new")
-            .on_click(new_msg);
+            let add_pill =
+                Node::panel_box(
+                    PanelBox::new(Node::icon(
+                        Icon::new(IconName::Plus)
+                            .with_size(12.0)
+                            .with_box_size(pill_h)
+                            .with_color(ColorToken::Text2),
+                    ))
+                    .pressable(if attached {
+                        PressStyle::Hover
+                    } else {
+                        PressStyle::GlassPill
+                    })
+                    .with_radii(Radii::uniform(if attached { 8.0 } else { pill_h * 0.5 })),
+                )
+                .width_px(pill_h)
+                .height_px(pill_h)
+                .key("tabs_new")
+                .on_click(new_msg);
             pills.push(add_pill);
         }
 
@@ -253,7 +282,7 @@ impl<Msg: Clone> Tabs<Msg> {
             Row::new(pills)
                 .with_gap(6.0)
                 .with_padding(pad)
-                .with_align(Align::Center),
+                .with_align(if attached { Align::End } else { Align::Center }),
         );
         Some(
             Node::scroll(Scroll::horizontal(row))

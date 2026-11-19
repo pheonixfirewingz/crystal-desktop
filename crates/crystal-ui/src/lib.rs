@@ -217,6 +217,8 @@ pub struct Fit {
 /// [`App::on_deadline`].
 pub struct UpdateCx {
     surface: SurfaceId,
+    pointer: Option<crate::geom::Point>,
+    breakpoint: Option<Breakpoint>,
     quit: bool,
     actions: Vec<SurfaceAction>,
     motion_policy: Option<MotionPolicy>,
@@ -229,6 +231,8 @@ impl UpdateCx {
     fn new(surface: SurfaceId) -> Self {
         Self {
             surface,
+            pointer: None,
+            breakpoint: None,
             quit: false,
             actions: Vec::new(),
             motion_policy: None,
@@ -240,6 +244,16 @@ impl UpdateCx {
 
     pub fn surface(&self) -> SurfaceId {
         self.surface
+    }
+
+    /// Last pointer position on the surface that delivered this widget message.
+    pub fn pointer(&self) -> Option<crate::geom::Point> {
+        self.pointer
+    }
+
+    /// Layout of the surface that delivered this widget message.
+    pub fn breakpoint(&self) -> Option<Breakpoint> {
+        self.breakpoint
     }
 
     /// An action queue outside a run loop, for driving an [`App`] in tests.
@@ -1175,13 +1189,20 @@ pub fn run_with_options<A: App>(
                         match st.input.axis_msg(&st.tree, value as f32) {
                             Some(msg) => msgs.push(msg),
                             None => {
-                                st.input.pointer_axis(
+                                let target = st
+                                    .input
+                                    .pointer()
+                                    .and_then(|p| st.tree.scroll_target_at(p, ax));
+                                if st.input.pointer_axis(
                                     &mut st.tree,
                                     ax,
                                     value as f32,
                                     now,
                                     st.motion_policy,
-                                );
+                                ) && let Some(target) = target
+                                {
+                                    msgs.extend(st.tree.scroll_position_msg(target));
+                                }
                             }
                         }
                     }
@@ -1451,6 +1472,10 @@ fn dispatch_messages<A: App>(
 ) {
     for msg in msgs {
         let mut cx = UpdateCx::new(surface);
+        if let Some(state) = surfaces.get(&surface) {
+            cx.pointer = state.input.pointer();
+            cx.breakpoint = Some(state.breakpoint());
+        }
         let redraw = app.update(msg, &mut cx);
         if let Some(st) = surfaces.get_mut(&surface) {
             mark_one(st, redraw);

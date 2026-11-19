@@ -242,7 +242,7 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<ShellP
         // in a real session, never from a nested or headless one.
         command.env("CRYSTAL_SYSTEM_SESSION", "1");
     }
-    if options.open_desktop_menu {
+    if options.open_desktop_menu && options.deterministic {
         command.env("CRYSTAL_OPEN_DESKTOP_MENU", "1");
     }
     if let Some(panel) = options.open_panel.as_deref()
@@ -260,6 +260,36 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<ShellP
     drop(client);
     let exited = crystal_sys::process::exit_notifier(&child)?;
     inner.attach_shell(server);
+    Ok(ShellProcess {
+        child,
+        exited,
+        started: Instant::now(),
+    })
+}
+
+fn spawn_desktop(inner: &InnerServer, options: &Options) -> std::io::Result<ShellProcess> {
+    let (server, client) = crystal_sys::net::UnixStream::pair()?;
+    let mut command = Command::new(sibling_executable("crystal-lattice"));
+    command
+        .arg("--desktop")
+        .env("CRYSTAL_DESKTOP_FD", "3")
+        .env("WAYLAND_DISPLAY", inner.display_name());
+    if options.no_animations {
+        command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
+    }
+    if options.open_desktop_menu {
+        command.arg("--open-context-menu");
+    }
+    let mut child = crystal_sys::process::spawn_with_fd(&mut command, client.as_fd(), 3)?;
+    let exited = match crystal_sys::process::exit_notifier(&child) {
+        Ok(fd) => fd,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    inner.attach_desktop(server);
     Ok(ShellProcess {
         child,
         exited,
@@ -546,6 +576,17 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     }
     println!("inner Wayland display: {}", inner.display_name());
     let mut shell = ShellSupervisor::start(&inner, options)?;
+    let mut desktop_client = if options.deterministic {
+        None
+    } else {
+        match spawn_desktop(&inner, options) {
+            Ok(process) => Some(process),
+            Err(e) => {
+                eprintln!("crystal-lattice desktop: {e}");
+                None
+            }
+        }
+    };
     let mut debug_child = options
         .debug_app
         .as_ref()
@@ -556,6 +597,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .env("WAYLAND_DISPLAY", inner.display_name());
             if options.deterministic {
                 command.env("CRYSTAL_DETERMINISTIC", "1");
+            }
+            if options.no_animations {
+                command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
             }
             command.spawn()
         })
@@ -591,6 +635,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             apply_config(&mut desktop, &inner, config.current());
         }
         shell.supervise(&inner, options);
+        if desktop_client
+            .as_mut()
+            .is_some_and(|process| process.child.try_wait().ok().flatten().is_some())
+        {
+            desktop_client = None;
+        }
         launched.retain_mut(|child| child.try_wait().ok().flatten().is_none());
         if let Some(keymap) = backend.take_keymap() {
             inner.set_keymap(keymap.format, keymap.fd, keymap.size);
@@ -608,10 +658,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
         }
         if inner.take_files_request() {
-            match Command::new(sibling_executable("crystal-lattice"))
-                .env("WAYLAND_DISPLAY", inner.display_name())
-                .spawn()
-            {
+            let mut command = Command::new(sibling_executable("crystal-lattice"));
+            command.env("WAYLAND_DISPLAY", inner.display_name());
+            if options.no_animations {
+                command.arg("--no-animations");
+            }
+            match command.spawn() {
                 Ok(child) => launched.push(child),
                 Err(error) => eprintln!("failed to launch Lattice for Super+E: {error}"),
             }
@@ -713,7 +765,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             .collect::<Vec<_>>();
         fds.push(PollFd::readable(inner.wakeup_fd()));
         fds.push(PollFd::readable(config_watcher.as_fd()));
-        if let Some(process) = shell.process.as_ref() {
+        for process in [shell.process.as_ref(), desktop_client.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             fds.push(PollFd::readable(process.exited.as_fd()));
         }
         crystal_sys::poll::wait(&mut fds, timeout)?;

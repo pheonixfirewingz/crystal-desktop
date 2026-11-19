@@ -109,44 +109,6 @@ Then report what changed, what you verified, and anything left undone.
 
 ---
 
-## 10. Lattice on crystal-ui
-
-```text
-Goal: rebuild crystal-lattice on crystal-ui per plan/lattice_design_spec.md
-and the web demo. Keep its freedesktop Trash and tab logic; replace the
-drawing.
-
-Build:
-1. Layout: Places sidebar on full window glass (Home, Desktop, Documents,
-   Downloads, Pictures, Trash, plus pinned places with a star), toolbar
-   with the breadcrumb pill and New folder, page whitespace on window
-   page (55–60% frosted). Attached tabs below the title bar, hidden with
-   one tab (Ctrl+T, middle-click a folder, "Open in new tab").
-2. One bubble holding Folders and Files sub-groups with Windows 11
-   headers (chevron, name, count, rule, collapsible). Never split by
-   extension. Grid and list views. Sort by name or date modified.
-3. Context menus through MenuSpec, exactly the spec's "Menus" table: file,
-   folder background, places, and Trash variants. Clipboard (cut, copy,
-   paste with unique names, cut items drawn at 50%), in-place rename (new
-   items start in rename), Trash that remembers origins with Restore,
-   Compress to ZIP, Copy path, Add to Places, Properties.
-4. Keyboard: Enter, F2, Delete, Ctrl+C/X/V, Ctrl+Shift+N, Ctrl+Shift+C,
-   Alt+Enter.
-5. Phone: the Places drawer (menu button and edge swipe), tap to open,
-   long-press action sheets.
-6. Desktop mode: a borderless instance on the desktop layer showing
-   shortcuts and ~/Desktop, with icon sizes, sort, show/hide, and the
-   desktop menu (moved from the shell). Labels on the wallpaper use text
-   with the opposite-tone halo.
-7. Filesystem access through crystal-sys (listing, rename, move, and
-   watch::DirectoryWatcher for live updates). Compress to ZIP writes
-   stored or deflate entries itself (no zip crate).
-
-Widgets added to crystal-ui: GridView, ListView, SubGroup, Breadcrumb,
-Tabs (attached), inline rename field.
-Budget: ≤ 16 MB resident in a 1,000-entry folder, excluding window
-buffers. Zero wakeups when idle. inotify replaces polling.
-```
 
 ## 11. Refract on crystal-ui
 

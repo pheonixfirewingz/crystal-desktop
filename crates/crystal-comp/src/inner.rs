@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 const MAX_OBJECTS: usize = 4096;
 /// Client id of the trusted shell connection.
 const SHELL_CLIENT: u64 = u64::MAX;
+const DESKTOP_CLIENT: u64 = u64::MAX - 1;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const GLOBAL_COMPOSITOR: u32 = 1;
 const GLOBAL_SHM: u32 = 2;
@@ -519,7 +520,14 @@ impl InnerServer {
     /// Attaches an already-authenticated shell connection. Unlike clients on
     /// the public socket, this peer is allowed to discover `crystal_shell_v1`.
     pub fn attach_shell(&self, stream: UnixStream) {
-        let client_id = SHELL_CLIENT;
+        self.attach_shell_peer(stream, SHELL_CLIENT);
+    }
+
+    pub fn attach_desktop(&self, stream: UnixStream) {
+        self.attach_shell_peer(stream, DESKTOP_CLIENT);
+    }
+
+    fn attach_shell_peer(&self, stream: UnixStream, client_id: u64) {
         let shared = self.client_shared();
         let protocol_errors = Arc::clone(&self.protocol_errors);
         std::thread::spawn(move || {
@@ -2859,7 +2867,7 @@ fn serve_client(
             set_keyboard_focus(&mut hub, next);
         }
         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-        if trusted_shell {
+        if client_id == SHELL_CLIENT {
             hub.shell_ready = false;
         }
     }
@@ -4168,6 +4176,16 @@ fn dispatch(
         },
         Object::CrystalShell { .. } => {
             let mut reader = Reader::new(&message.body);
+            if context.client_id == DESKTOP_CLIENT
+                && !matches!(
+                    message.opcode,
+                    protocol::SHELL_REQ_SET_ROLE
+                        | protocol::SHELL_REQ_SET_POSITION
+                        | protocol::SHELL_REQ_SET_LAYOUT_MODE
+                )
+            {
+                return Err(protocol_error("request unavailable to desktop peer"));
+            }
             if message.opcode == protocol::SHELL_REQ_SET_ROLE {
                 let surface = reader.uint()?;
                 let kind = match reader.uint()? {
@@ -4179,6 +4197,11 @@ fn dispatch(
                     5 => SurfaceKind::TrayPopup,
                     _ => return Err(protocol_error("invalid shell surface role")),
                 };
+                if context.client_id == DESKTOP_CLIENT && kind != SurfaceKind::Desktop {
+                    return Err(protocol_error(
+                        "desktop peer may assign only the desktop role",
+                    ));
+                }
                 let Some(Object::Surface { role, .. }) = objects.get_mut(&surface) else {
                     return Err(protocol_error("shell role target is not a surface"));
                 };
@@ -5333,7 +5356,9 @@ fn send_shell_state(
     sync_surfaces_into_wm(&mut input, &raw_surfaces);
     let windows = raw_surfaces
         .iter()
-        .filter(|window| window.kind == SurfaceKind::Application)
+        .filter(|window| {
+            context.client_id != DESKTOP_CLIENT && window.kind == SurfaceKind::Application
+        })
         .map(|window| {
             let id = (window.client_id, window.surface_id);
             let floating = input.wm.window(id).map_or(window.floating, |w| w.floating);
@@ -5366,8 +5391,14 @@ fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let panel_events: Vec<u32> = input.panel_requests.drain(..).collect();
-    let menu_events: Vec<(u64, u32, i32, i32)> = input.window_menu_requests.drain(..).collect();
+    let (panel_events, menu_events): (Vec<_>, Vec<_>) = if context.client_id == SHELL_CLIENT {
+        (
+            input.panel_requests.drain(..).collect(),
+            input.window_menu_requests.drain(..).collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     drop(input);
     drop(raw_surfaces);
     let output_size = context.output_size.load(Ordering::Acquire);

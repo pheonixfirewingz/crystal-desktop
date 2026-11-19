@@ -284,6 +284,12 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// Observe the retained scroll offset after the user scrolls this view.
+    pub fn on_scroll_position(mut self, report: fn(f32) -> Msg) -> Self {
+        self.interaction_mut().scroll_position = Some(report);
+        self
+    }
+
     /// One wheel notch up (`up`) or down (`down`) over this node or any
     /// descendant that does not handle the wheel itself.
     pub fn on_scroll(mut self, up: Msg, down: Msg) -> Self {
@@ -1136,6 +1142,16 @@ impl<Msg> Tree<Msg> {
             return Some(node.id);
         }
         None
+    }
+
+    pub(crate) fn scroll_position_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let node = self.node(self.index_of(id)?)?;
+        Some(node.interaction().scroll_position?(
+            node.state.scroll_offset,
+        ))
     }
 
     pub fn scroll_by(

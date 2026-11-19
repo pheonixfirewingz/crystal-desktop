@@ -316,6 +316,7 @@ pub struct ScrollProps {
     pub axis: Axis,
     pub padding: Insets,
     pub reveal: Option<(f32, f32)>,
+    pub offset: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +332,7 @@ impl<Msg> Scroll<Msg> {
                 axis: Axis::Vertical,
                 padding: Insets::ZERO,
                 reveal: None,
+                offset: None,
             },
             child,
         }
@@ -342,6 +344,7 @@ impl<Msg> Scroll<Msg> {
                 axis: Axis::Horizontal,
                 padding: Insets::ZERO,
                 reveal: None,
+                offset: None,
             },
             child,
         }
@@ -349,6 +352,12 @@ impl<Msg> Scroll<Msg> {
 
     pub fn with_padding(mut self, padding: Insets) -> Self {
         self.props.padding = padding;
+        self
+    }
+
+    /// Sets the offset for scroll views which only build the visible rows.
+    pub fn with_offset(mut self, offset: f32) -> Self {
+        self.props.offset = Some(offset);
         self
     }
 
@@ -368,6 +377,8 @@ pub enum PressStyle {
     Ghost,
     /// Transparent; `hover` on hover or when selected, `press` when pressed.
     Hover,
+    /// Collection selection with a faint accent fill and one-pixel ring.
+    Selection,
     /// A `hover`-filled field with an `edge` ring; selected adds a 2px
     /// `accent` ring over a faint accent fill.
     Field,
@@ -1024,7 +1035,10 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                                 node.state.scroll_offset.max(end - view_ext).min(start);
                         }
                     }
-                    node.state.scroll_offset = node.state.scroll_offset.clamp(0.0, max_scroll);
+                    node.state.scroll_offset = props
+                        .offset
+                        .unwrap_or(node.state.scroll_offset)
+                        .clamp(0.0, max_scroll);
                     node.state.scroll_offset
                 };
                 let child_rect = match props.axis {
@@ -1452,6 +1466,24 @@ fn paint_press(
                 None
             };
             if let Some(fill) = fill {
+                canvas.rounded_fill_corners(rect_px, radii_px, fill);
+            }
+        }
+        PressStyle::Selection => {
+            if selected {
+                canvas.rounded_fill_corners(
+                    rect_px,
+                    radii_px,
+                    with_alpha_factor(tokens.accent, 0.1),
+                );
+                canvas.rounded_border_corners(
+                    rect_px,
+                    radii_px,
+                    scale.to_physical_f32(1.0),
+                    with_alpha_factor(tokens.accent, 0.5),
+                );
+            }
+            if let Some(fill) = overlay {
                 canvas.rounded_fill_corners(rect_px, radii_px, fill);
             }
         }

@@ -30,6 +30,17 @@ pub mod fs {
     // pread/pwrite map to IO_SUBMIT entries without `io_flags::CURRENT_OFFSET`.
     pub use std::os::unix::fs::FileExt;
 
+    pub fn rename_noreplace(
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<()> {
+        luna_gap!("atomic filesystem rename with exclusive destination")
+    }
+
+    pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
+        luna_gap!("construct a platform path from raw filesystem bytes")
+    }
+
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
         luna_gap!("object_kind::SOCKET reported through std::fs::FileType (BASIC_METADATA)")
     }

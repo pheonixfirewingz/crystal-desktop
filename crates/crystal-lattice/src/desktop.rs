@@ -1,0 +1,404 @@
+use super::{Lattice, Msg, Target, view};
+use crystal_sys::{
+    fd::{FromRawFd, RawFd},
+    net::UnixStream,
+};
+use crystal_ui::{
+    Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
+    WireArg,
+    geom::{Insets, Point, Radii},
+    icon::IconName as I,
+    layout::{Align, Column, PanelBox, PressStyle, Stack},
+    theme::ColorToken,
+    tree::Node,
+    widgets::{Icon, Label, MenuAnchor, MenuState},
+};
+use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
+
+const ROLE_DESKTOP: u32 = 1;
+const SET_LAYOUT_MODE: u16 = 13;
+const PHONE_APP: u32 = 1;
+const MAX_PLACEMENTS: usize = 1024;
+
+pub(super) struct Desktop {
+    size: u32,
+    shown: bool,
+    layout: u32,
+    phone: u32,
+    output: (u32, u32),
+    positions: HashMap<PathBuf, Point>,
+    selection: Vec<PathBuf>,
+    gesture: Option<(Point, Point, Option<PathBuf>)>,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self {
+            size: 1,
+            shown: true,
+            layout: 0,
+            phone: 0,
+            output: (1, 1),
+            positions: HashMap::new(),
+            selection: Vec::new(),
+            gesture: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Action {
+    Size(u32),
+    Show,
+    Snap,
+    Layout(u32),
+    Settings(&'static str),
+    Start(Point),
+    Drag(Point),
+    End(Point),
+}
+
+pub(super) fn run(app: Lattice) -> io::Result<()> {
+    let fd: RawFd = std::env::var("CRYSTAL_DESKTOP_FD")
+        .ok()
+        .and_then(|fd| fd.parse().ok())
+        .filter(|fd| *fd == 3)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // SAFETY: crystal-comp passes unique ownership of its authenticated socket.
+    // Duplicate with close-on-exec, then close the inherited descriptor. Apps
+    // launched from the desktop must never inherit its authenticated socket.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) }.try_clone()?;
+    crystal_ui::run_with_options(
+        SurfaceSpec {
+            role: SurfaceRoleSpec::Shell {
+                role: ROLE_DESKTOP,
+                position: (0, 0),
+            },
+            initial_size: (1, 1),
+            argb: true,
+        },
+        RunOptions {
+            stream: Some(Arc::new(stream)),
+            ..RunOptions::default()
+        },
+        app,
+    )
+}
+
+impl Lattice {
+    pub(super) fn desktop_state(&mut self, body: &[u8], cx: &mut UpdateCx) -> io::Result<Redraw> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let mut word = || reader.uint().map_err(io::Error::other);
+        for _ in 0..4 {
+            word()?;
+        }
+        let output = (word()?, word()?);
+        let layout = word()?;
+        word()?;
+        let phone = word()?;
+        let desk = self.desktop.as_mut().unwrap();
+        let changed = (desk.output, desk.layout, desk.phone) != (output, layout, phone);
+        if !changed {
+            return Ok(Redraw::None);
+        }
+        if desk.output != output {
+            cx.resize_surface(SurfaceId::PRIMARY, output.0, output.1);
+        }
+        desk.output = output;
+        desk.layout = layout;
+        if desk.phone != phone {
+            self.menu = None;
+            self.dialog = None;
+        }
+        desk.phone = phone;
+        self.breakpoint = if phone == 0 {
+            Breakpoint::Desktop
+        } else {
+            Breakpoint::Compact
+        };
+        if std::mem::take(&mut self.open_menu) {
+            self.menu = Some(MenuState::new(
+                self.menu_spec(Target::Background),
+                self.breakpoint,
+                MenuAnchor::Point(Point::new(132.0, 112.0)),
+                self.now,
+                self.motion,
+            ));
+        }
+        Ok(Redraw::View)
+    }
+
+    pub(super) fn desktop_action(&mut self, action: Action, cx: &mut UpdateCx) -> io::Result<()> {
+        let Some(desk) = self.desktop.as_mut() else {
+            return Ok(());
+        };
+        match action {
+            Action::Size(size) => desk.size = size,
+            Action::Show => desk.shown = !desk.shown,
+            Action::Snap => {
+                let _ = self.config.reload();
+                let mut config = self.config.current().clone();
+                config.desktop_snap_to_grid = !config.desktop_snap_to_grid;
+                self.config.save(config).map_err(io::Error::other)?;
+            }
+            Action::Layout(layout) => {
+                cx.shell_request(SET_LAYOUT_MODE, vec![WireArg::Uint(layout)])
+            }
+            Action::Settings(page) => {
+                self.spawn_settings(page)?;
+            }
+            Action::Start(point) => {
+                let point = cx.pointer().unwrap_or(point);
+                let item = self
+                    .desktop_items()
+                    .into_iter()
+                    .find(|(_, _, _, _, at, size)| inside(point, *at, *size))
+                    .and_then(|(path, _, _, shortcut, _, _)| (!shortcut).then_some(path));
+                // Finishing an edit on the same icon requires a click elsewhere.
+                let desk = self.desktop.as_mut().unwrap();
+                if item
+                    .as_ref()
+                    .is_some_and(|p| self.rename.as_ref().is_some_and(|(edit, _)| edit == p))
+                {
+                    return Ok(());
+                }
+                desk.gesture = Some((point, point, item));
+            }
+            Action::Drag(point) => self.move_gesture(cx.pointer().unwrap_or(point), false),
+            Action::End(point) => self.move_gesture(cx.pointer().unwrap_or(point), true),
+        }
+        Ok(())
+    }
+
+    fn move_gesture(&mut self, point: Point, done: bool) {
+        let items = self.desktop_items();
+        let desk = self.desktop.as_mut().unwrap();
+        let Some((origin, end, item)) = desk.gesture.as_mut() else {
+            return;
+        };
+        *end = point;
+        let dx = point.x - origin.x;
+        let dy = point.y - origin.y;
+        let moved = dx.abs() + dy.abs() > 6.0;
+        if item.is_none() && (moved || done) {
+            desk.selection = items
+                .iter()
+                .filter_map(|(path, _, _, shortcut, at, size)| {
+                    let x = at.x + size * 0.5;
+                    let y = at.y + size * 0.5;
+                    (!shortcut
+                        && (origin.x.min(point.x)..=origin.x.max(point.x)).contains(&x)
+                        && (origin.y.min(point.y)..=origin.y.max(point.y)).contains(&y))
+                    .then(|| path.clone())
+                })
+                .collect();
+            self.selected = desk.selection.first().cloned();
+        }
+        if done {
+            if moved
+                && let Some(path) = item.as_ref()
+                && (desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(path))
+                && let Some((_, _, _, _, at, size)) = items.iter().find(|item| &item.0 == path)
+            {
+                let size = *size;
+                let snap = |v: f32| {
+                    if self.config.current().desktop_snap_to_grid {
+                        (v / size).round() * size
+                    } else {
+                        v
+                    }
+                };
+                desk.positions.insert(
+                    path.clone(),
+                    Point::new(
+                        snap(at.x + dx).clamp(0.0, (desk.output.0 as f32 - size).max(0.0)),
+                        snap(at.y + dy).clamp(0.0, (desk.output.1 as f32 - size - 56.0).max(0.0)),
+                    ),
+                );
+            }
+            desk.gesture = None;
+        }
+    }
+
+    pub(super) fn desktop_items(&self) -> Vec<DesktopItem> {
+        items(
+            self.desktop.as_ref().unwrap(),
+            &self.entries,
+            &self.home,
+            &self.trash,
+        )
+    }
+
+    pub(super) fn desktop_view(&self, cx: &ViewCx<'_, Msg>) -> Node<Msg> {
+        let desk = self.desktop.as_ref().unwrap();
+        if desk.phone == PHONE_APP {
+            return Node::column(Column::new(vec![]));
+        }
+        let compact = cx.is_compact();
+        let bg_menu = |p| Msg::Context(Target::Background, p);
+        let mut background = Node::column(Column::new(vec![]))
+            .fill_width()
+            .fill_height()
+            .on_pointer_down(start)
+            .on_pointer_drag(drag)
+            .on_pointer_up(end)
+            .on_secondary_at(bg_menu);
+        if compact {
+            background = background.on_long_press_at(bg_menu);
+        }
+        let mut layers = vec![background];
+        if desk.shown {
+            for (path, name, glyph, shortcut, at, size) in self.desktop_items() {
+                let menu = Msg::Context(
+                    if shortcut {
+                        Target::Shortcut(path.clone())
+                    } else {
+                        Target::Item(path.clone())
+                    },
+                    at,
+                );
+                let cut = self
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(|(item, cut)| *cut && item == &path);
+                let label = self
+                    .rename
+                    .as_ref()
+                    .filter(|(renaming, _)| renaming == &path)
+                    .map_or_else(
+                        || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
+                        |(_, edit)| edit.view().on_click(Msg::Inside),
+                    );
+                let node = Node::panel_box(
+                    PanelBox::new(Node::column(
+                        Column::new(vec![
+                            Node::icon(
+                                Icon::new(glyph)
+                                    .with_size(size * 0.42)
+                                    .with_opacity(if cut { 0.5 } else { 1.0 }),
+                            ),
+                            label,
+                        ])
+                        .with_align(Align::Center)
+                        .with_gap(4.0),
+                    ))
+                    .with_padding(Insets::all(6.0))
+                    .with_radii(Radii::uniform(12.0))
+                    .pressable(PressStyle::Selection)
+                    .selected(
+                        self.selected.as_ref() == Some(&path) || desk.selection.contains(&path),
+                    ),
+                )
+                .key(format!("desktop-{}", path.display()))
+                .width_px(size)
+                .height_px(size)
+                .stack_position(at)
+                .on_secondary(menu.clone());
+                let node = if compact {
+                    node.on_click(Msg::Open(path)).on_long_press(menu)
+                } else {
+                    let node = node.on_double_click(Msg::Open(path.clone()));
+                    if shortcut {
+                        node.on_click(Msg::Inside)
+                    } else {
+                        node.on_click(Msg::Select(Some(path)))
+                            .on_pointer_down(start)
+                            .on_pointer_drag(drag)
+                            .on_pointer_up(end)
+                    }
+                };
+                layers.push(node);
+            }
+        }
+        if let Some((a, b, None)) = &desk.gesture {
+            let w = (a.x - b.x).abs();
+            let h = (a.y - b.y).abs();
+            if w > 2.0 && h > 2.0 {
+                layers.push(
+                    Node::panel_box(
+                        PanelBox::new(Node::column(Column::new(vec![])))
+                            .with_border(ColorToken::Accent),
+                    )
+                    .width_px(w)
+                    .height_px(h)
+                    .stack_position(Point::new(a.x.min(b.x), a.y.min(b.y))),
+                );
+            }
+        }
+        if let Some(menu) = &self.menu {
+            layers.push(menu.view(cx.viewport(), Msg::Menu));
+        }
+        if let Some(dialog) = &self.dialog {
+            layers.push(dialog.view(cx.viewport(), cx.breakpoint(), Msg::Dismiss, Msg::Inside));
+        }
+        Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
+            .fill_width()
+            .fill_height()
+    }
+
+    pub(super) fn desktop_layout(&self) -> (u32, u32, bool, bool) {
+        let desk = self.desktop.as_ref().unwrap();
+        (
+            desk.layout,
+            desk.size,
+            desk.shown,
+            self.config.current().desktop_snap_to_grid,
+        )
+    }
+}
+
+type DesktopItem = (PathBuf, String, I, bool, Point, f32);
+
+fn items(
+    desk: &Desktop,
+    files: &[super::Entry],
+    home: &std::path::Path,
+    trash: &std::path::Path,
+) -> Vec<DesktopItem> {
+    let size = [76.0, 96.0, 120.0][desk.size as usize];
+    let top = if desk.phone == 0 { 8.0 } else { 44.0 };
+    let rows = ((desk.output.1 as f32 - top - 64.0) / size)
+        .floor()
+        .max(1.0) as usize;
+    let cols = ((desk.output.0 as f32 - 16.0) / size).floor().max(1.0) as usize;
+    [
+        (home.to_path_buf(), "Home".into(), I::House, true),
+        (home.join("Projects"), "Projects".into(), I::Folder, true),
+        (trash.to_path_buf(), "Trash".into(), I::TrashCan, true),
+    ]
+    .into_iter()
+    .chain(files.iter().take(rows * cols).map(|e| {
+        (
+            e.path.clone(),
+            e.name.clone(),
+            view::glyph(&e.path, e.directory),
+            false,
+        )
+    }))
+    .take(rows * cols)
+    .enumerate()
+    .map(|(i, (path, name, glyph, shortcut))| {
+        let point = desk.positions.get(&path).copied().unwrap_or_else(|| {
+            Point::new(
+                8.0 + (i / rows) as f32 * size,
+                top + (i % rows) as f32 * size,
+            )
+        });
+        (path, name, glyph, shortcut, point, size)
+    })
+    .collect()
+}
+
+fn inside(at: Point, origin: Point, size: f32) -> bool {
+    (origin.x..origin.x + size).contains(&at.x) && (origin.y..origin.y + size).contains(&at.y)
+}
+
+fn start(p: Point) -> Msg {
+    Msg::Desktop(Action::Start(p))
+}
+fn drag(p: Point) -> Msg {
+    Msg::Desktop(Action::Drag(p))
+}
+fn end(p: Point) -> Msg {
+    Msg::Desktop(Action::End(p))
+}

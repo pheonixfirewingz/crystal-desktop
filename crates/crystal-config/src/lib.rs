@@ -63,6 +63,7 @@ pub struct Config {
     pub wallpaper: String,
     pub blur: u8,
     pub animations: bool,
+    pub desktop_snap_to_grid: bool,
     pub keyboard_layout: String,
     /// Quick-control state shared by the shell's Quick Settings and Refract.
     pub quick: QuickSettings,
@@ -154,6 +155,7 @@ impl Default for Config {
             wallpaper: WallpaperPreset::Aurora.as_str().into(),
             blur: DEFAULT_BLUR,
             animations: true,
+            desktop_snap_to_grid: false,
             keyboard_layout: "gb".into(),
             quick: QuickSettings::default(),
             notifications: NotificationSettings::default(),
@@ -219,6 +221,15 @@ impl Config {
             .get("animations")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let desktop_snap_to_grid = match object.get("desktop_snap_to_grid") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err(ConfigError::Invalid(
+                    "desktop_snap_to_grid must be true or false",
+                ));
+            }
+        };
         let keyboard_layout = object
             .get("keyboard_layout")
             .and_then(Value::as_str)
@@ -235,6 +246,7 @@ impl Config {
             wallpaper,
             blur: blur as u8,
             animations,
+            desktop_snap_to_grid,
             keyboard_layout,
             quick,
             notifications,
@@ -248,6 +260,7 @@ impl Config {
             "wallpaper": self.wallpaper,
             "blur": self.blur,
             "animations": self.animations,
+            "desktop_snap_to_grid": self.desktop_snap_to_grid,
             "keyboard_layout": self.keyboard_layout,
             "wifi": self.quick.wifi,
             "bluetooth": self.quick.bluetooth,
@@ -624,6 +637,14 @@ mod tests {
         let defaults = Config::parse(minimal).unwrap();
         assert_eq!(defaults.wallpaper, "aurora");
         assert_eq!(defaults.blur, 28);
+        assert!(!defaults.desktop_snap_to_grid);
+        let enabled =
+            Config::parse(br#"{"schema_version": 1, "desktop_snap_to_grid": true}"#).unwrap();
+        assert!(
+            Config::parse(&enabled.to_pretty_json().unwrap())
+                .unwrap()
+                .desktop_snap_to_grid
+        );
     }
 
     #[test]

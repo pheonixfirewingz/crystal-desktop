@@ -78,6 +78,7 @@ pub struct Interaction<Msg> {
     /// Middle-button click.
     pub middle: Option<Msg>,
     /// Wheel up (or left) and down (or right) by one notch.
+    pub scroll_position: Option<fn(f32) -> Msg>,
     pub scroll_up: Option<Msg>,
     pub scroll_down: Option<Msg>,
     /// Primary-button drag: called with the horizontal position inside the
@@ -112,6 +113,7 @@ impl<Msg> Default for Interaction<Msg> {
             long_press: None,
             secondary: None,
             middle: None,
+            scroll_position: None,
             scroll_up: None,
             scroll_down: None,
             drag: None,
@@ -136,6 +138,7 @@ impl<Msg: Clone> Interaction<Msg> {
             long_press: self.long_press.clone().or(base.long_press),
             secondary: self.secondary.clone().or(base.secondary),
             middle: self.middle.clone().or(base.middle),
+            scroll_position: self.scroll_position.or(base.scroll_position),
             scroll_up: self.scroll_up.clone().or(base.scroll_up),
             scroll_down: self.scroll_down.clone().or(base.scroll_down),
             drag: self.drag.or(base.drag),
@@ -409,3 +412,6 @@ pub(crate) fn paint_icon_and_label(
         fg,
     );
 }
+
+mod file_views;
+pub use file_views::{Breadcrumb, GridView, InlineRename, ListView, SubGroup};

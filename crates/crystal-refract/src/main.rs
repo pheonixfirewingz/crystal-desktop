@@ -462,6 +462,10 @@ fn hit_rect(rect: Rect, pointer: (f64, f64)) -> bool {
 fn apply_click(page: usize, pointer: (f64, f64), config: &mut crystal_config::Config) -> bool {
     let (x, y) = pointer;
     match page {
+        0 if x >= 238.0 && (168.0..=220.0).contains(&y) => {
+            config.desktop_snap_to_grid = !config.desktop_snap_to_grid;
+            true
+        }
         0 if (280.0..=430.0).contains(&y) => {
             config.keyboard_layout = if config.keyboard_layout == "us" {
                 "gb"
@@ -563,6 +567,18 @@ fn draw_settings(
                 122,
                 &format!("{} X {}", width, height),
                 muted,
+                1,
+            );
+            canvas.text(content_x + 20, 176, "Snap desktop icons to grid", text, 1);
+            canvas.text(
+                content_x + 20,
+                204,
+                if config.desktop_snap_to_grid {
+                    "On"
+                } else {
+                    "Off"
+                },
+                accent,
                 1,
             );
             card_box(&mut canvas, content_x, 280, width, card);

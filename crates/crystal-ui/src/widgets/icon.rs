@@ -13,7 +13,7 @@ pub struct Icon {
     pub size: f32,
     pub box_size: Option<f32>,
     pub color: ColorToken,
-    pub dimmed: bool,
+    pub opacity: f32,
 }
 
 impl Icon {
@@ -23,7 +23,7 @@ impl Icon {
             size: 16.0,
             box_size: None,
             color: ColorToken::Text,
-            dimmed: false,
+            opacity: 1.0,
         }
     }
 
@@ -44,8 +44,12 @@ impl Icon {
         self
     }
 
-    pub fn dimmed(mut self, dimmed: bool) -> Self {
-        self.dimmed = dimmed;
+    pub fn dimmed(self, dimmed: bool) -> Self {
+        self.with_opacity(if dimmed { 0.40 } else { 1.0 })
+    }
+
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
         self
     }
 
@@ -54,7 +58,7 @@ impl Icon {
             LeafDiff::Layout
         } else if self.name != other.name
             || self.color != other.color
-            || self.dimmed != other.dimmed
+            || self.opacity != other.opacity
         {
             LeafDiff::PaintOnly
         } else {
@@ -82,10 +86,7 @@ impl Icon {
         let rect_px = scale.to_physical_rect(rect);
         let draw_x = rect_px.x + ((rect_px.width as i32 - i32::from(px_size)) / 2);
         let draw_y = rect_px.y + ((rect_px.height as i32 - i32::from(px_size)) / 2);
-        let mut color = theme.color(self.color);
-        if self.dimmed {
-            color = with_alpha_factor(color, 0.40);
-        }
+        let color = with_alpha_factor(theme.color(self.color), self.opacity);
         icons.draw(canvas, draw_x, draw_y, self.name, px_size, color);
     }
 }

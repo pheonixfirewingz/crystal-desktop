@@ -16,12 +16,12 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 ### Toolbar
 - **Height**: 44px, with no divider line. The bar sits on the frosted page.
 - **Breadcrumb Trail**: For navigation, replacing the traditional text path input with clickable segment pills, all inside one 32px `window panel` bubble.
-- **Right-aligned Actions**: Floating icon buttons for View Options (Grid/List), New Folder, and Search.
+- **Right-aligned Actions**: A floating New folder button. Grid and List are in the background menu, as in the web demo.
 
 ### Left Sidebar
 - **Style**: Flush Left Panel (attached to the left edge of the window, sitting underneath the toolbar).
 - **Background**: Completely transparent: it shows the full window glass. Separated from the main grid only by a subtle 1px right border.
-- **Content**: Quick locations (Home, Documents, Downloads, Pictures, System).
+- **Content**: Quick locations (Home, Desktop, Documents, Downloads, Pictures, Trash) and starred pinned folders.
 - **Items**: Flat and clean. No background at rest, subtle fill on hover, distinct highlight on selection. Sections include small collapsible chevrons.
 
 ### Main Area
@@ -56,7 +56,7 @@ The desktop surface (Lattice desktop mode) uses the same menus.
 
 ### File and folder menu
 Strip (icons): Cut, Copy, Rename, Delete. These are not repeated as rows.
-Rows: Open · Open in new window (folders) · Open with ▸ (Beryl or Onyx for
+Rows: Open · Open in new window (folders) · Open in new tab (folders in a Lattice window) · Open with ▸ (Beryl or Onyx for
 files, Lattice or Onyx for folders) · Compress to ZIP · Copy path · Add to Places / Remove from Places (folders) · Properties.
 In Trash: Restore · Delete forever · Properties.
 

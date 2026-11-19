@@ -154,3 +154,10 @@ block a port. They should eventually come from LunaOS services:
 - `/proc/sys/kernel/osrelease`, `/proc/cpuinfo`, `/proc/meminfo`: refract's
   About page.
 - `$XDG_RUNTIME_DIR`: inner Wayland socket and PulseAudio/D-Bus discovery.
+
+Lattice uses `fs::rename_noreplace` for atomic exclusive-destination moves
+(Linux `renameat2(RENAME_NOREPLACE)`). The LunaOS filesystem operation must
+leave both paths intact on a destination conflict. `fs::path_from_bytes`
+decodes raw filesystem path bytes for freedesktop Trash metadata without a
+UTF-8 conversion. `DirectoryWatcher` also subscribes to deletes, moves out,
+attribute changes, and moves or deletions of the watched directory.

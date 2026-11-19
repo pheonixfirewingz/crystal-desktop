@@ -1316,6 +1316,7 @@ function fileMenu(folder, f, h) {
     items: [
       { label: 'Open', icon: f.d ? 'folder' : fileIcon(f.n), k: 'Enter', run: h.open },
       ...(h.newWindow ? [{ label: 'Open in new window', icon: 'window', run: h.newWindow }] : []),
+      ...(h.newTab ? [{ label: 'Open in new tab', icon: 'plus', run: h.newTab }] : []),
       { label: 'Open with', icon: 'window', sub: openWith },
       '-',
       { label: 'Cut', icon: 'cut', k: 'Ctrl+X', inStrip: true, run: () => FILES.clip(folder, f, 'cut') },
@@ -1386,7 +1387,8 @@ function deskMenu(e) {
         { label: 'Medium icons', checked: S.deskSize === 'md', run: () => setDesk('deskSize', 'md') },
         { label: 'Small icons', checked: S.deskSize === 'sm', run: () => setDesk('deskSize', 'sm') },
         '-',
-        { label: 'Show desktop icons', checked: S.deskShow, run: () => setDesk('deskShow', !S.deskShow) }] },
+        { label: 'Show desktop icons', checked: S.deskShow, run: () => setDesk('deskShow', !S.deskShow) },
+        { label: 'Snap to grid', checked: S.cfg.deskSnap, run: () => { S.cfg.deskSnap = !S.cfg.deskSnap; save(); } }] },
       { label: 'Sort by', icon: 'sort', sub: [
         { label: 'Name', checked: S.deskSort === 'name', run: () => setDesk('deskSort', 'name') },
         { label: 'Date modified', checked: S.deskSort === 'date', run: () => setDesk('deskSort', 'date') }] },
@@ -1492,6 +1494,14 @@ APP_INIT.onyx = (w, opts) => {
 
 APP_INIT.lattice = (w, opts) => {
   w.path = opts.path || ['Home'];
+  w.tabs = [w.path]; w.activeTab = 0;
+  const selectTab = i => { w.activeTab = i; w.path = w.tabs[i]; w.sel = null; render(); };
+  const newTab = (path = w.path) => { if (w.tabs.length < 32) { w.tabs.push([...path]); selectTab(w.tabs.length - 1); } };
+  const closeTab = i => {
+    if (w.tabs.length === 1) return;
+    w.tabs.splice(i, 1);
+    selectTab(Math.min(w.activeTab - Number(i < w.activeTab), w.tabs.length - 1));
+  };
   w.sel = null; w.view = 'grid'; w.sort = 'name';
   w.collapsed = new Set();
   const here = () => w.path[w.path.length - 1];
@@ -1502,10 +1512,17 @@ APP_INIT.lattice = (w, opts) => {
   };
   const render = () => {
     if (!FS[here()]) w.path = ['Home'];
+    w.tabs[w.activeTab] = w.path;
     const items = FS[here()] || [];
     setTitle(w, `Lattice — ${here()}`);
     const places = [...PLACES, ...S.places.filter(n => FS[n]).map(n => [n, 'star'])];
-    w.body.innerHTML = `<div class="lat ${w.drawer ? 'drawer-open' : ''}">
+    w.body.innerHTML = `${w.tabs.length > 1 ? `<nav class="lat-tabs" aria-label="Tabs">
+      ${w.tabs.map((path, i) => `<div class="lat-tab ${i === w.activeTab ? 'on' : ''}">
+        <button type="button" data-lat-tab="${i}">${esc(path[path.length - 1])}</button>
+        <button type="button" data-lat-close="${i}" aria-label="Close tab">${svg('x')}</button>
+      </div>`).join('')}
+      <button type="button" data-lat-new aria-label="New tab">${svg('plus')}</button>
+    </nav>` : ''}<div class="lat ${w.drawer ? 'drawer-open' : ''}">
       <nav class="lat-side" aria-label="Places"><div class="head">Places</div>
         ${places.map(([n, ic]) => `<button class="nav-item ${here() === n ? 'on' : ''}" type="button" data-place="${esc(n)}">${svg(ic)}${esc(n)}</button>`).join('')}
       </nav>
@@ -1533,7 +1550,11 @@ APP_INIT.lattice = (w, opts) => {
   };
   const btnFor = f => $(`[data-fi="${FILES.list(here()).indexOf(f)}"]`, w.body);
   const rename = f => startRename(btnFor(f), f.n, v => FILES.rename(here(), f, v));
-  const handlers = f => ({ open: () => openItem(f), rename: () => rename(f), newWindow: f.d ? () => launch('lattice', { path: [...w.path, f.n] }) : null });
+  const handlers = f => ({
+    open: () => openItem(f), rename: () => rename(f),
+    newWindow: f.d ? () => launch('lattice', { path: [...w.path, f.n] }) : null,
+    newTab: f.d ? () => newTab([...w.path, f.n]) : null,
+  });
   const newAndRename = kind => { const f = kind === 'folder' ? FILES.newFolder(here()) : FILES.newFile(here()); w.sel = FILES.list(here()).indexOf(f); rename(f); };
   const bgHandlers = () => ({
     view: w.view, sort: w.sort, setView: v => { w.view = v; render(); }, setSort: v => { w.sort = v; render(); },
@@ -1541,6 +1562,10 @@ APP_INIT.lattice = (w, opts) => {
   });
   w.body.addEventListener('click', e => {
     const t = e.target;
+    const tab = t.closest('[data-lat-tab]'), close = t.closest('[data-lat-close]');
+    if (tab) return selectTab(+tab.dataset.latTab);
+    if (close) return closeTab(+close.dataset.latClose);
+    if (t.closest('[data-lat-new]')) return newTab();
     const pl = t.closest('[data-place]');
     if (pl) { w.path = pl.dataset.place === 'Home' ? ['Home'] : ['Home', pl.dataset.place]; w.sel = null; w.drawer = false; return render(); }
     // Phone: the Places sidebar is a drawer.
@@ -1567,6 +1592,12 @@ APP_INIT.lattice = (w, opts) => {
     const up = () => { removeEventListener('pointermove', mv); removeEventListener('pointerup', up); };
     addEventListener('pointermove', mv); addEventListener('pointerup', up);
   });
+  w.body.addEventListener('auxclick', e => {
+    if (e.button !== 1) return;
+    const fi = e.target.closest('[data-fi]');
+    const f = fi && FILES.list(here())[+fi.dataset.fi];
+    if (f?.d && here() !== 'Trash') { e.preventDefault(); handlers(f).newTab(); }
+  });
   w.body.addEventListener('dblclick', e => {
     const fi = e.target.closest('[data-fi]');
     if (fi && !compact()) openItem(FILES.list(here())[+fi.dataset.fi]);
@@ -1575,7 +1606,9 @@ APP_INIT.lattice = (w, opts) => {
     if (e.target.matches('input, textarea')) return;
     const list = FILES.list(here()), f = w.sel != null ? list[w.sel] : null, ctrl = e.ctrlKey, k = e.key.toLowerCase();
     let done = true;
-    if (e.key === 'F2' && f) rename(f);
+    if (ctrl && k === 't') newTab();
+    else if (ctrl && k === 'w' && w.tabs.length > 1) closeTab(w.activeTab);
+    else if (e.key === 'F2' && f) rename(f);
     else if (e.key === 'Delete' && f) FILES.trash(here(), f);
     else if (e.key === 'Enter' && e.altKey) showProps(f ? here() : null, f || { n: here(), d: 1 });
     else if (e.key === 'Enter' && f) openItem(f);
@@ -1690,7 +1723,7 @@ S.cfg = {
   location: false, camera: { beryl: false, onyx: false }, mic: { onyx: false }, lockAfter: '5', pwSleep: true, firewall: true, diag: false,
   autoTime: true, tz: 'Europe/London', h24: true, weekStart: 'mon',
   lang: 'en-GB', region: 'GB', spell: true,
-  defTerm: 'onyx', defFiles: 'lattice', defText: 'beryl',
+  deskSnap: false, defTerm: 'onyx', defFiles: 'lattice', defText: 'beryl',
   autoUpd: true, updMetered: false,
 };
 const cfgSw = (id, key, label) => sw(`c${id}-${key}`, 'cfg:' + key, S.cfg[key], label);
@@ -1854,7 +1887,8 @@ APP_INIT.refract = (w, opts) => {
         'On phones every app opens full screen, one at a time. Floating windows and workspaces are off. Swipe up on the home bar to switch apps. Your desktop layout comes back on a larger screen.')
       : group(`<div class="prow stack-row"><span class="lbl">Window layout</span>${layoutRadio('ref' + id)}</div>`,
         'Tiling places windows side by side and fills the screen, like Hyprland. Floating lets you move and overlap them, like Windows. Super+Shift+Space switches at any time.')
-      + group(row('Workspaces', val('1–9')) + row('Gaps between tiled windows', val('10 px')) + row('Snap to screen edges', val('Floating only')),
+      + group(row('Workspaces', val('1–9')) + row('Gaps between tiled windows', val('10 px')) + row('Snap to screen edges', val('Floating only'))
+        + row('Snap desktop icons to grid', cfgSw(id, 'deskSnap', 'Snap desktop icons to grid')),
         'Phones have no workspaces. Apps open full screen and the home bar switches between them.'),
     wallpaper: () => {
       const cur = WALLS[S.wall];
@@ -2017,6 +2051,7 @@ function openSettings(page) {
 }
 
 /* ───────────── Desktop surface (Lattice desktop mode) ───────────── */
+const deskPositions = new WeakMap();
 const SHORTCUTS = [['Home', 'home', ['Home']], ['Projects', 'folder', ['Home', 'Projects']], ['Trash', 'trash', ['Home', 'Trash']]];
 function renderDeskIcons() {
   const el = $('#desk-icons');
@@ -2029,7 +2064,8 @@ function renderDeskIcons() {
   el.innerHTML = SHORTCUTS.map(([n, ic], i) => `<button class="desk-icon" type="button" data-short="${i}"><span class="tile lg">${svg(ic)}</span><span class="fname">${n}</span></button>`).join('')
     + [...list].sort(cmp).map(f => {
       const cut = S.clip && S.clip.op === 'cut' && S.clip.f === f;
-      return `<button class="desk-icon ${cut ? 'is-cut' : ''}" type="button" data-df="${list.indexOf(f)}"><span class="tile lg">${svg(f.d ? 'folder' : fileIcon(f.n))}</span><span class="fname">${esc(f.n)}</span></button>`;
+      const at = deskPositions.get(f);
+      return `<button class="desk-icon ${cut ? 'is-cut' : ''}" type="button" data-df="${list.indexOf(f)}" ${at ? `style="translate:${at.x}px ${at.y}px"` : ''}><span class="tile lg">${svg(f.d ? 'folder' : fileIcon(f.n))}</span><span class="fname">${esc(f.n)}</span></button>`;
     }).join('');
 }
 const deskBtn = f => $(`#desk-icons [data-df="${FILES.list('Desktop').indexOf(f)}"]`);
@@ -2056,6 +2092,37 @@ function deskIconMenu(e, b) {
   showMenu(e, fileMenu('Desktop', f, { open: () => openDeskItem(b), rename: () => renameDesk(f), newWindow: f.d ? () => openDeskItem(b) : null }));
 }
 renderDeskIcons();
+$('#desk-icons').addEventListener('pointerdown', e => {
+  const button = e.target.closest('[data-df]');
+  if (!button || e.button !== 0 || compact() || e.metaKey || e.altKey || e.target.matches('input')) return;
+  const file = FILES.list('Desktop')[+button.dataset.df];
+  const origin = local(e), bounds = rectOf(button);
+  const previous = deskPositions.get(file) || { x: 0, y: 0 };
+  const step = { sm: 76, md: 104, lg: 112 }[S.deskSize];
+  let moved = false;
+  const placed = event => {
+    const point = local(event);
+    const dx = point.x - origin.x, dy = point.y - origin.y;
+    if (!moved && Math.abs(dx) + Math.abs(dy) < 6) return;
+    moved = true;
+    const snap = offset => S.cfg.deskSnap ? Math.round(offset / step) * step : offset;
+    const x = Math.max(0, Math.min(R().w - bounds.w, bounds.x + snap(dx)));
+    const y = Math.max(0, Math.min(R().h - bounds.h - 64, bounds.y + snap(dy)));
+    const at = { x: previous.x + x - bounds.x, y: previous.y + y - bounds.y };
+    deskPositions.set(file, at);
+    dmg(button);
+    button.style.translate = `${at.x}px ${at.y}px`;
+    dmg(button);
+  };
+  const stop = () => {
+    removeEventListener('pointermove', placed);
+    removeEventListener('pointerup', stop);
+    removeEventListener('pointercancel', stop);
+  };
+  addEventListener('pointermove', placed);
+  addEventListener('pointerup', stop);
+  addEventListener('pointercancel', stop);
+});
 $('#desk-icons').addEventListener('click', e => {
   const b = e.target.closest('.desk-icon');
   $$('.desk-icon').forEach(x => x.classList.toggle('sel', x === b));

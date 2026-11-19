@@ -40,8 +40,25 @@ pub mod fd {
 
 /// Filesystem extensions beyond portable `std::fs`.
 pub mod fs {
+    /// Atomically renames a path only if the destination does not exist.
+    pub fn rename_noreplace(
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<()> {
+        crate::platform::fs::rename_noreplace(source, target)
+    }
+
+    /// Builds a Unix path from bytes read from a filesystem interchange format.
+    pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
+        crate::platform::fs::path_from_bytes(bytes)
+    }
+
     /// Positioned `read_at`/`write_at` I/O on files.
     pub use crate::platform::fs::FileExt;
+    pub use std::fs::{
+        File, OpenOptions, canonicalize, create_dir, create_dir_all, metadata, read, read_dir,
+        read_to_string, remove_dir_all, remove_file, rename, symlink_metadata, write,
+    };
 
     /// Reports whether a directory entry is a socket node.
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
@@ -391,6 +408,8 @@ mod parity {
             use crate::$backend as b;
             use b::fd::{BorrowedFd, OwnedFd, RawFd};
             use b::net::UnixStream;
+            let _: fn(&Path, &Path) -> io::Result<()> = b::fs::rename_noreplace;
+            let _: fn(Vec<u8>) -> std::path::PathBuf = b::fs::path_from_bytes;
             let _: fn(&FileType) -> bool = b::fs::is_socket;
             let _: usize = b::net::MAX_RECV_FDS;
             let _: fn(&UnixStream, &[u8]) -> io::Result<usize> = b::net::send;

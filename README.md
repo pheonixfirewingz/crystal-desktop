@@ -400,21 +400,19 @@ strip activates it. `--tabs 1..8` seeds deterministic multi-tab captures.
 `crystal-onyx --command COMMAND` provides deterministic terminal sessions for
 debugging and capture.
 
-Lattice now renders the real filesystem with folders-first sorting, list/grid
-views, selection and double-click navigation, hidden-file toggling, multiple
-location tabs, parent navigation, keyboard traversal, new-folder creation, and
-bounded scrolling. Delete uses Freedesktop Trash layout with collision-safe
-names, percent-encoded source paths, ISO deletion timestamps, and rollback if
-the `.trashinfo` commit fails. `Ctrl+C` publishes the selected absolute path and
-`Ctrl+V` recursively copies clipboard paths with collision-safe destination
-names; `Ctrl+X` followed by `Ctrl+V` moves them, using an atomic rename when
-possible and a guarded copy/delete fallback across filesystems. F2 or the
-context menu opens an in-window rename editor with conflict and path validation.
-Activating a regular file launches the configured default opener directly,
-without a command shell. Right click opens a genuine XDG context menu for open,
-copy-path, rename, and trash actions. Pointer lasso selection works in both list and grid layouts, and
-copy/trash operate on the full multi-selection. `--open-context-menu` and
-`--open-lasso` expose those states at startup for golden captures.
+Lattice uses the retained Crystal UI framework for its Places sidebar, attached
+tabs, grouped grid and list views, and compact Places drawer. The folder view
+builds widgets only for nearby rows and watches the current directory with
+inotify. Its shared context menus provide clipboard and file actions, stored
+ZIP archives, and freedesktop Trash with restore. Ctrl+T opens a tab and
+Ctrl+Shift+C copies the selected path. New items start in the inline rename
+field.
+
+The compositor starts a separate borderless Lattice instance for desktop
+shortcuts and the contents of `~/Desktop`. Its background menu controls icon
+size, visibility, sorting, and snap to grid. If that instance is unavailable,
+the shell provides a fallback desktop menu with file operations disabled.
+Use `--open-context-menu` to open the file manager's menu in a capture.
 
 ## Acceptance tests
 

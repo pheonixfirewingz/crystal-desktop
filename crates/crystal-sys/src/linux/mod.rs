@@ -14,6 +14,38 @@ pub mod fd {
 pub mod fs {
     pub use std::os::unix::fs::FileExt;
 
+    pub fn rename_noreplace(
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use super::ffi;
+        use std::ffi::CString;
+        let path = |path: &std::path::Path| {
+            CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        };
+        let source = path(source)?;
+        let target = path(target)?;
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        // SAFETY: both path pointers are valid NUL-terminated strings for the call.
+        ffi::cvt(unsafe {
+            ffi::renameat2(
+                AT_FDCWD,
+                source.as_ptr(),
+                AT_FDCWD,
+                target.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(bytes).into()
+    }
+
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
         std::os::unix::fs::FileTypeExt::is_socket(kind)
     }
@@ -358,7 +390,14 @@ pub mod watch {
             let fd = ffi::cvt(unsafe { ffi::inotify_init1(ffi::O_NONBLOCK | ffi::O_CLOEXEC) })?;
             // SAFETY: fd is uniquely owned after successful inotify_init1.
             let file = unsafe { File::from_raw_fd(fd) };
-            let mask = ffi::IN_CLOSE_WRITE | ffi::IN_MOVED_TO | ffi::IN_CREATE;
+            let mask = ffi::IN_CLOSE_WRITE
+                | ffi::IN_MOVED_TO
+                | ffi::IN_CREATE
+                | ffi::IN_DELETE
+                | ffi::IN_DELETE_SELF
+                | ffi::IN_MOVE_SELF
+                | ffi::IN_MOVED_FROM
+                | ffi::IN_ATTRIB;
             // SAFETY: fd is live and directory is a valid NUL-terminated pathname.
             ffi::cvt(unsafe { ffi::inotify_add_watch(fd, directory.as_ptr(), mask) })?;
             Ok(Self { file })
@@ -577,5 +616,36 @@ mod tests {
         let now = time::local_time().unwrap();
         assert!((1..=12).contains(&now.month) && (1..=31).contains(&now.day));
         assert!(now.hour < 24 && now.minute < 60 && now.year >= 2024);
+    }
+}
+
+#[cfg(test)]
+mod directory_watcher_tests {
+    use crate::{fd::AsFd, poll, watch::DirectoryWatcher};
+
+    #[test]
+    fn watches_removal_and_moves_out() {
+        let base =
+            std::env::temp_dir().join(format!("crystal-watch-removal-{}", std::process::id()));
+        let watched = base.join("watched");
+        std::fs::create_dir_all(&watched).unwrap();
+        let removed = watched.join("removed");
+        let moved = watched.join("moved");
+        std::fs::write(&removed, b"remove").unwrap();
+        std::fs::write(&moved, b"move").unwrap();
+        let mut watcher = DirectoryWatcher::new(&watched).unwrap();
+        let assert_changed = |watcher: &mut DirectoryWatcher| {
+            let mut fds = [poll::PollFd::readable(watcher.as_fd())];
+            assert_eq!(
+                poll::wait(&mut fds, Some(std::time::Duration::ZERO)).unwrap(),
+                1
+            );
+            assert!(watcher.changed().unwrap());
+        };
+        std::fs::remove_file(&removed).unwrap();
+        assert_changed(&mut watcher);
+        std::fs::rename(&moved, base.join("moved")).unwrap();
+        assert_changed(&mut watcher);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -650,6 +650,13 @@ input[type="range"] { accent-color: var(--accent); height: 20px; margin: 0; }
 .term input { flex: 1; border: 0; outline: none; background: none; font: inherit; color: var(--text); caret-color: var(--accent); padding: 0; }
 
 /* Lattice */
+.lat-tabs { display: flex; flex: none; gap: 4px; padding: 4px 8px 0; height: 38px; overflow-x: auto; }
+.lat-tab { display: flex; flex: none; align-items: stretch; border-radius: 8px 8px 0 0; background: var(--hover); color: var(--text-2); }
+.lat-tab.on { background: var(--win-page); color: var(--text); }
+.lat-tabs button { border: 0; border-radius: 6px; padding: 0 8px; background: transparent; }
+.lat-tabs button:hover { background: var(--hover); }
+.compact .lat-tabs { height: 44px; }
+
 .lat { flex: 1; display: grid; grid-template-columns: 180px 1fr; min-width: 0; }
 .lat { position: relative; }
 .lat-menu, .lat-scrim { display: none; }
@@ -674,6 +681,7 @@ input[type="range"] { accent-color: var(--accent); height: 20px; margin: 0; }
   border: 0; background: none; border-radius: 8px; height: 30px; padding: 0 10px; display: flex; align-items: center; gap: 10px; text-align: left; color: var(--text-2);
 }
 .nav-item:hover { background: var(--hover); color: var(--text); }
+.lat-side .nav-item.on { background: var(--accent); color: var(--on-accent); }
 .nav-item.on { background: var(--press); color: var(--text); font-weight: 500; }
 .lat-main { display: flex; flex-direction: column; min-width: 0; background: var(--win-page); }
 .lat-top { height: 44px; display: flex; align-items: center; gap: 6px; padding: 8px 12px 0; }
