@@ -8,11 +8,14 @@ pub mod button;
 pub mod chip;
 pub mod composite;
 pub mod controls;
+pub mod custom;
 pub mod divider;
 pub mod icon;
 pub mod icon_button;
 pub mod label;
 pub mod notification;
+pub mod scrollbar;
+pub mod tabs;
 
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
@@ -24,6 +27,7 @@ pub use composite::{
 pub use controls::{
     Avatar, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo, SearchField, Slider,
 };
+pub use custom::{Custom, CustomDiff, CustomWidget};
 pub use divider::Divider;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
@@ -32,14 +36,18 @@ pub use notification::{
     CardStyle, NotificationContent, empty_state, notification_card, notification_stack,
     pill_button, text_button,
 };
+pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
+pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabStyle, Tabs};
 
 use crate::event::Breakpoint;
-use crate::geom::{Constraints, Rect, Scale, Size};
+use crate::geom::{Constraints, Point, Rect, Scale, Size};
 use crate::icon::IconCache;
+use crate::layout::Axis;
 use crate::text::{TextEngine, TextLayout};
 use crate::theme::Theme;
 use crate::tree::{CachedText, WidgetState};
 use crystal_renderer::Canvas;
+use std::time::Instant;
 
 /// Result of diffing a leaf widget's new props against its retained state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +85,16 @@ pub struct Interaction<Msg> {
     /// from where it started: called with the travel `(dx, dy)` in logical
     /// pixels, and sent instead of the click.
     pub swipe: Option<fn(f32, f32) -> Msg>,
+    /// Primary-button press with node-local logical coordinates.
+    pub pointer_down: Option<fn(Point) -> Msg>,
+    /// Primary-button drag motion with node-local logical coordinates.
+    pub pointer_drag: Option<fn(Point) -> Msg>,
+    /// Primary-button release with node-local logical coordinates.
+    pub pointer_up: Option<fn(Point) -> Msg>,
+    /// Right-button click with surface-local logical coordinates.
+    pub secondary_at: Option<fn(Point) -> Msg>,
+    /// Long-press with surface-local logical coordinates.
+    pub long_press_at: Option<fn(Point) -> Msg>,
 }
 
 impl<Msg> Default for Interaction<Msg> {
@@ -93,6 +111,11 @@ impl<Msg> Default for Interaction<Msg> {
             drag_end: None,
             hover: None,
             swipe: None,
+            pointer_down: None,
+            pointer_drag: None,
+            pointer_up: None,
+            secondary_at: None,
+            long_press_at: None,
         }
     }
 }
@@ -112,6 +135,11 @@ impl<Msg: Clone> Interaction<Msg> {
             drag_end: self.drag_end.clone().or(base.drag_end),
             hover: self.hover.clone().or(base.hover),
             swipe: self.swipe.or(base.swipe),
+            pointer_down: self.pointer_down.or(base.pointer_down),
+            pointer_drag: self.pointer_drag.or(base.pointer_drag),
+            pointer_up: self.pointer_up.or(base.pointer_up),
+            secondary_at: self.secondary_at.or(base.secondary_at),
+            long_press_at: self.long_press_at.or(base.long_press_at),
         }
     }
 }
@@ -132,6 +160,8 @@ pub enum LeafWidget<Msg> {
     Logo(Logo),
     Indicator(Indicator),
     Avatar(Avatar),
+    Scrollbar(Scrollbar<Msg>),
+    Custom(Custom),
 }
 
 impl<Msg> LeafWidget<Msg> {
@@ -150,6 +180,8 @@ impl<Msg> LeafWidget<Msg> {
             Self::Logo(_) => 111,
             Self::Indicator(_) => 112,
             Self::Avatar(_) => 113,
+            Self::Scrollbar(_) => 114,
+            Self::Custom(c) => 0x1000 ^ c.0.tag(),
         }
     }
 
@@ -168,6 +200,7 @@ impl<Msg> LeafWidget<Msg> {
             (Self::Logo(a), Self::Logo(b)) => Some(a.diff(b)),
             (Self::Indicator(a), Self::Indicator(b)) => Some(a.diff(b)),
             (Self::Avatar(a), Self::Avatar(b)) => Some(a.diff(b)),
+            (Self::Scrollbar(a), Self::Scrollbar(b)) => Some(a.diff(b)),
             _ => None,
         }
     }
@@ -178,6 +211,7 @@ impl<Msg> LeafWidget<Msg> {
             Self::IconButton(b) => !b.disabled,
             Self::Chip(c) => !c.disabled,
             Self::Slider(s) => !s.disabled && s.on_change.is_some(),
+            Self::Scrollbar(s) => s.on_scroll_to.is_some() && s.has_overflow(),
             _ => false,
         }
     }
@@ -191,14 +225,24 @@ impl<Msg> LeafWidget<Msg> {
             Self::IconButton(b) => b.interaction(),
             Self::Chip(c) => c.interaction(),
             Self::Slider(s) => s.interaction(),
+            Self::Scrollbar(s) => s.interaction(),
             _ => Interaction::default(),
         }
     }
 
-    /// Horizontal inset of the drag range inside the widget's rect.
+    /// Axis along which `drag` normalized fraction (`0.0..=1.0`) is computed.
+    pub(crate) fn drag_axis(&self) -> Axis {
+        match self {
+            Self::Scrollbar(s) => s.axis,
+            _ => Axis::Horizontal,
+        }
+    }
+
+    /// Inset along the drag axis inside the widget's rect.
     pub(crate) fn drag_inset(&self) -> f32 {
         match self {
             Self::Slider(_) => controls::SLIDER_THUMB_RADIUS,
+            Self::Scrollbar(_) => 2.0,
             _ => 0.0,
         }
     }
@@ -226,6 +270,8 @@ impl<Msg> LeafWidget<Msg> {
             Self::Logo(l) => l.measure(constraints),
             Self::Indicator(i) => i.measure(constraints),
             Self::Avatar(a) => a.measure(constraints),
+            Self::Scrollbar(s) => s.measure(constraints),
+            Self::Custom(c) => c.0.measure(constraints, scale, breakpoint, text, theme),
         }
     }
 
@@ -241,6 +287,7 @@ impl<Msg> LeafWidget<Msg> {
         text: &mut TextEngine,
         icons: &mut IconCache,
         cached_text: &mut Option<CachedText>,
+        now: Instant,
     ) {
         match self {
             Self::Label(l) => l.paint(canvas, rect, scale, theme, text, cached_text),
@@ -276,6 +323,10 @@ impl<Msg> LeafWidget<Msg> {
             Self::Logo(l) => l.paint(canvas, rect, scale, theme),
             Self::Indicator(i) => i.paint(canvas, rect, scale, theme),
             Self::Avatar(a) => a.paint(canvas, rect, scale, theme, text, cached_text),
+            Self::Scrollbar(s) => s.paint(canvas, rect, scale, state, theme, now),
+            Self::Custom(c) => {
+                c.0.paint(canvas, rect, scale, breakpoint, state, theme, text, icons)
+            }
         }
     }
 }

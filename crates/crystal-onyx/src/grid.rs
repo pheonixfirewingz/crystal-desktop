@@ -1,0 +1,455 @@
+//! Terminal grid [`CustomWidget`] rendered in Geist Mono with the adaptive
+//! ANSI palette, accent block cursor, selection, search highlights, and
+//! per-row damage tracking.
+
+use crate::terminal::{
+    ATTR_BOLD, ATTR_DIM, ATTR_INVERSE, DEFAULT_COLOR, SearchMatch, Terminal, VisibleRow,
+};
+use crystal_renderer::{Canvas, FontFace, Rect as RendererRect};
+use crystal_ui::event::Breakpoint;
+use crystal_ui::geom::{Constraints, Insets, Point, Rect, Scale, Size};
+use crystal_ui::icon::IconCache;
+use crystal_ui::text::TextEngine;
+use crystal_ui::theme::{Theme, with_alpha_factor};
+use crystal_ui::tree::WidgetState;
+use crystal_ui::widgets::{CustomDiff, CustomWidget};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Monospace font size in logical pixels (`web-demo/style.css` `.term`).
+pub const TERM_FONT_SIZE: f32 = 12.5;
+/// Line-height multiplier for terminal cells.
+pub const TERM_LINE_HEIGHT_MULT: f32 = 1.5;
+/// Minimal edge-to-edge padding around the terminal cell grid.
+pub const GRID_PADDING: Insets = Insets::new(4.0, 8.0, 6.0, 8.0);
+
+/// Immutable snapshot of visible terminal state for one frame.
+#[derive(Clone, Debug)]
+pub struct TerminalGrid {
+    pub tab_id: u32,
+    pub columns: usize,
+    pub rows: usize,
+    pub cell_size: Size,
+    pub visible_rows: Vec<VisibleRow>,
+    pub cursor: Option<(usize, usize)>,
+    pub selection: Option<((u64, usize), (u64, usize))>,
+    pub search_query: Option<Arc<str>>,
+    pub active_match: Option<SearchMatch>,
+}
+
+impl TerminalGrid {
+    pub fn from_terminal(
+        tab_id: u32,
+        terminal: &Terminal,
+        cell_size: Size,
+        selection: Option<((u64, usize), (u64, usize))>,
+        search_query: Option<Arc<str>>,
+        active_match: Option<SearchMatch>,
+    ) -> Self {
+        let (_, visible_rows) = terminal.visible_rows();
+        Self {
+            tab_id,
+            columns: terminal.columns,
+            rows: terminal.rows,
+            cell_size,
+            visible_rows,
+            cursor: terminal.visible_cursor(),
+            selection,
+            search_query,
+            active_match,
+        }
+    }
+}
+
+impl CustomWidget for TerminalGrid {
+    fn tag(&self) -> u64 {
+        0x4f4e_5958_4752_4944
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn diff(&self, next: &dyn CustomWidget, rect: Rect) -> CustomDiff {
+        let Some(other) = next.as_any().downcast_ref::<Self>() else {
+            return CustomDiff::Layout;
+        };
+        if self.tab_id != other.tab_id
+            || self.columns != other.columns
+            || self.rows != other.rows
+            || self.cell_size != other.cell_size
+            || self.visible_rows.len() != other.visible_rows.len()
+        {
+            return CustomDiff::PaintAll;
+        }
+        let row_count = other.visible_rows.len();
+        if row_count == 0 {
+            return CustomDiff::None;
+        }
+        let cursor_changed = self.cursor != other.cursor;
+        let query_changed = self.search_query != other.search_query;
+        let active_changed = self.active_match != other.active_match;
+        let old_query_lc = self
+            .search_query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(|q| q.to_ascii_lowercase());
+        let new_query_lc = other
+            .search_query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(|q| q.to_ascii_lowercase());
+
+        let mut dirty_rows = vec![false; row_count];
+        for (r, flag) in dirty_rows.iter_mut().enumerate() {
+            let old_row = &self.visible_rows[r];
+            let new_row = &other.visible_rows[r];
+            let content_dirty =
+                old_row.abs_line != new_row.abs_line || old_row.version != new_row.version;
+            let cursor_dirty = cursor_changed
+                && (self.cursor.is_some_and(|(_, cr)| cr == r)
+                    || other.cursor.is_some_and(|(_, cr)| cr == r));
+            let sel_dirty = row_selection_span(self.selection, old_row.abs_line, self.columns)
+                != row_selection_span(other.selection, new_row.abs_line, other.columns);
+            let search_dirty = query_changed
+                && (old_query_lc
+                    .as_deref()
+                    .is_some_and(|q| row_has_query(old_row, self.columns, q))
+                    || new_query_lc
+                        .as_deref()
+                        .is_some_and(|q| row_has_query(new_row, other.columns, q)));
+            let active_dirty = active_changed
+                && (self
+                    .active_match
+                    .is_some_and(|m| m.abs_line == old_row.abs_line)
+                    || other
+                        .active_match
+                        .is_some_and(|m| m.abs_line == new_row.abs_line));
+            *flag = content_dirty || cursor_dirty || sel_dirty || search_dirty || active_dirty;
+        }
+
+        let dirty_count = dirty_rows.iter().filter(|&&d| d).count();
+        if dirty_count == 0 {
+            return CustomDiff::None;
+        }
+        if dirty_count == row_count {
+            return CustomDiff::PaintAll;
+        }
+
+        let cell_h = other.cell_size.height.max(1.0);
+        let mut bands = Vec::new();
+        let mut r = 0usize;
+        while r < row_count {
+            if !dirty_rows[r] {
+                r += 1;
+                continue;
+            }
+            let r0 = r;
+            while r < row_count && dirty_rows[r] {
+                r += 1;
+            }
+            let y0 = (GRID_PADDING.top + r0 as f32 * cell_h - 1.0).max(0.0);
+            let h = (r - r0) as f32 * cell_h + 2.0;
+            bands.push(Rect::new(0.0, y0, rect.width.max(1.0), h));
+        }
+        CustomDiff::Damage(bands)
+    }
+
+    fn measure(
+        &self,
+        constraints: Constraints,
+        _scale: Scale,
+        _breakpoint: Breakpoint,
+        _text: &TextEngine,
+        _theme: &Theme,
+    ) -> Size {
+        let w = if constraints.max.width.is_finite() {
+            constraints.max.width
+        } else {
+            self.columns as f32 * self.cell_size.width.max(1.0) + GRID_PADDING.horizontal()
+        };
+        let h = if constraints.max.height.is_finite() {
+            constraints.max.height
+        } else {
+            self.rows as f32 * self.cell_size.height.max(1.0) + GRID_PADDING.vertical()
+        };
+        constraints.constrain(Size::new(w, h))
+    }
+
+    fn paint(
+        &self,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        scale: Scale,
+        _breakpoint: Breakpoint,
+        _state: &WidgetState,
+        theme: &Theme,
+        text: &mut TextEngine,
+        _icons: &mut IconCache,
+    ) {
+        if rect.is_empty() || self.visible_rows.is_empty() {
+            return;
+        }
+        let clip = canvas.clip();
+        if clip.width == 0 || clip.height == 0 {
+            return;
+        }
+
+        let tokens = theme.tokens();
+        let ansi = tokens.ansi_palette();
+
+        let pixel_size = scale
+            .to_physical_u32(TERM_FONT_SIZE)
+            .clamp(1, u16::MAX as u32) as u16;
+        let metrics = text.font().metrics(FontFace::Mono, pixel_size);
+        let cell_w_px = text
+            .font()
+            .measure_face("M", FontFace::Mono, pixel_size)
+            .max(1);
+        let cell_h_px = metrics
+            .line_height
+            .max((f32::from(pixel_size) * TERM_LINE_HEIGHT_MULT).round() as i32)
+            .max(1);
+
+        let origin_x_px = scale.to_physical_f32(rect.x + GRID_PADDING.left).round() as i32;
+        let origin_y_px = scale.to_physical_f32(rect.y + GRID_PADDING.top).round() as i32;
+
+        let clip_top = clip.y;
+        let clip_bottom = clip.y + clip.height as i32;
+        let row_start = ((clip_top - origin_y_px).max(0) / cell_h_px) as usize;
+        let row_end = (((clip_bottom - origin_y_px + cell_h_px - 1).max(0)) / cell_h_px) as usize;
+        let row_end = row_end.min(self.visible_rows.len());
+        if row_start >= row_end {
+            return;
+        }
+
+        let query_chars: Option<Vec<char>> = self
+            .search_query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(|q| q.to_ascii_lowercase().chars().collect());
+
+        let sel_fill = with_alpha_factor(tokens.accent, 0.32);
+        let active_match_fill = with_alpha_factor(tokens.accent, 0.45);
+        let match_fill = with_alpha_factor(tokens.warn, 0.35);
+
+        let mut row_chars: Vec<char> = Vec::with_capacity(self.columns);
+        let mut match_flags: Vec<u8> = Vec::with_capacity(self.columns);
+        let mut glyph_runs: BTreeMap<(u32, bool), Vec<(i32, char)>> = BTreeMap::new();
+
+        for (r, vrow) in self
+            .visible_rows
+            .iter()
+            .enumerate()
+            .take(row_end)
+            .skip(row_start)
+        {
+            let row_y_px = origin_y_px + r as i32 * cell_h_px;
+            let sel_span = row_selection_span(self.selection, vrow.abs_line, self.columns);
+
+            match_flags.clear();
+            match_flags.resize(self.columns, 0);
+            if let Some(needle) = query_chars.as_deref() {
+                row_chars.clear();
+                for col in 0..self.columns {
+                    row_chars.push(vrow.cells.cell_at(col).character.to_ascii_lowercase());
+                }
+                if row_chars.len() >= needle.len() {
+                    let mut col = 0usize;
+                    while col + needle.len() <= row_chars.len() {
+                        if row_chars[col..col + needle.len()] == needle[..] {
+                            let is_active = self
+                                .active_match
+                                .is_some_and(|m| m.abs_line == vrow.abs_line && m.start_col == col);
+                            let flag = if is_active { 2 } else { 1 };
+                            for item in &mut match_flags[col..col + needle.len()] {
+                                *item = flag;
+                            }
+                            col += needle.len();
+                        } else {
+                            col += 1;
+                        }
+                    }
+                }
+            }
+
+            // Pass 1: backgrounds, selection, search highlights, and accent block cursor.
+            let mut bg_span_start = 0usize;
+            let mut bg_span_color: Option<u32> = None;
+            for col in 0..=self.columns {
+                let cell_bg = if col < self.columns {
+                    let cell = vrow.cells.cell_at(col);
+                    let is_cursor = self.cursor == Some((col, r));
+                    let inverse = (cell.attrs & ATTR_INVERSE) != 0;
+                    let bg_idx = if inverse { cell.fg } else { cell.bg };
+                    if is_cursor {
+                        Some(tokens.accent)
+                    } else if bg_idx != DEFAULT_COLOR {
+                        Some(ansi[(bg_idx & 15) as usize])
+                    } else if inverse {
+                        Some(tokens.text)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if cell_bg != bg_span_color || col == self.columns {
+                    if let Some(color) = bg_span_color
+                        && col > bg_span_start
+                    {
+                        canvas.blend(
+                            RendererRect {
+                                x: origin_x_px + bg_span_start as i32 * cell_w_px,
+                                y: row_y_px,
+                                width: ((col - bg_span_start) as i32 * cell_w_px) as u32,
+                                height: cell_h_px as u32,
+                            },
+                            color,
+                        );
+                    }
+                    bg_span_start = col;
+                    bg_span_color = cell_bg;
+                }
+            }
+
+            if let Some((s0, s1)) = sel_span {
+                canvas.blend(
+                    RendererRect {
+                        x: origin_x_px + s0 as i32 * cell_w_px,
+                        y: row_y_px,
+                        width: ((s1 - s0 + 1) as i32 * cell_w_px) as u32,
+                        height: cell_h_px as u32,
+                    },
+                    sel_fill,
+                );
+            }
+
+            for (col, &flag) in match_flags.iter().enumerate() {
+                if flag != 0 {
+                    let overlay = if flag == 2 {
+                        active_match_fill
+                    } else {
+                        match_fill
+                    };
+                    canvas.blend(
+                        RendererRect {
+                            x: origin_x_px + col as i32 * cell_w_px,
+                            y: row_y_px,
+                            width: cell_w_px as u32,
+                            height: cell_h_px as u32,
+                        },
+                        overlay,
+                    );
+                }
+            }
+
+            // Pass 2: group non-space characters by (foreground, bold) and draw.
+            glyph_runs.clear();
+            for col in 0..self.columns {
+                let cell = vrow.cells.cell_at(col);
+                if cell.character == ' ' || cell.character == '\0' {
+                    continue;
+                }
+                let is_cursor = self.cursor == Some((col, r));
+                let inverse = (cell.attrs & ATTR_INVERSE) != 0;
+                let bold = (cell.attrs & ATTR_BOLD) != 0;
+                let dim = (cell.attrs & ATTR_DIM) != 0;
+                let fg_idx = if inverse { cell.bg } else { cell.fg };
+                let mut color = if is_cursor {
+                    tokens.on_accent
+                } else if fg_idx == DEFAULT_COLOR {
+                    if inverse { tokens.window } else { tokens.text }
+                } else {
+                    ansi[(fg_idx & 15) as usize]
+                };
+                if dim && !is_cursor {
+                    color = with_alpha_factor(color, 0.65);
+                }
+                glyph_runs
+                    .entry((color, bold))
+                    .or_default()
+                    .push((col as i32, cell.character));
+            }
+
+            for ((color, bold), span) in &glyph_runs {
+                let run = text
+                    .font_mut()
+                    .layout_mono_grid(span, cell_w_px, pixel_size);
+                let vertical_pad = ((cell_h_px - run.line_height) / 2).max(0);
+                text.font_mut().draw_run(
+                    canvas,
+                    origin_x_px,
+                    row_y_px + vertical_pad,
+                    &run,
+                    *color,
+                );
+                if *bold {
+                    text.font_mut().draw_run(
+                        canvas,
+                        origin_x_px + 1,
+                        row_y_px + vertical_pad,
+                        &run,
+                        *color,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Converts a grid-local logical pointer position into `(column, visible_row)`.
+pub fn hit_test_cell(
+    local: Point,
+    cell_size: Size,
+    columns: usize,
+    rows: usize,
+) -> Option<(usize, usize)> {
+    if cell_size.width <= 0.0 || cell_size.height <= 0.0 || columns == 0 || rows == 0 {
+        return None;
+    }
+    let x = local.x - GRID_PADDING.left;
+    let y = local.y - GRID_PADDING.top;
+    if x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let col = (x / cell_size.width).floor() as usize;
+    let row = (y / cell_size.height).floor() as usize;
+    (col < columns && row < rows).then_some((col, row))
+}
+
+fn row_selection_span(
+    selection: Option<((u64, usize), (u64, usize))>,
+    abs_line: u64,
+    columns: usize,
+) -> Option<(usize, usize)> {
+    let (a, b) = selection?;
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    if abs_line < start.0 || abs_line > end.0 || columns == 0 {
+        return None;
+    }
+    let c0 = if abs_line == start.0 {
+        start.1.min(columns - 1)
+    } else {
+        0
+    };
+    let c1 = if abs_line == end.0 {
+        end.1.min(columns - 1)
+    } else {
+        columns - 1
+    };
+    (c0 <= c1).then_some((c0, c1))
+}
+
+fn row_has_query(row: &VisibleRow, columns: usize, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return false;
+    }
+    let mut text = String::with_capacity(columns);
+    for col in 0..columns {
+        text.push(row.cells.cell_at(col).character.to_ascii_lowercase());
+    }
+    text.contains(query_lower)
+}

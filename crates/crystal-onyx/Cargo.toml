@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 crystal-sys = { path = "../crystal-sys" }
+crystal-renderer = { path = "../crystal-renderer" }
 crystal-ui = { path = "../crystal-ui" }
 crystal-config = { path = "../crystal-config" }
 

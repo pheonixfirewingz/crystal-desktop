@@ -417,6 +417,73 @@ impl SoftwareFont {
         }
     }
 
+    /// Lays out fixed-grid monospace `(column, character)` cells at exact
+    /// multiples of `cell_width` in [`FontFace::Mono`] (falling back to the UI
+    /// face when no separate monospace font is loaded).
+    pub fn layout_mono_grid(
+        &self,
+        cells: &[(i32, char)],
+        cell_width: i32,
+        pixel_size: u16,
+    ) -> TextRun {
+        let Ok(parsed) = Face::parse(self.face_bytes(FontFace::Mono), 0) else {
+            return TextRun {
+                face: FontFace::Mono,
+                pixel_size,
+                baseline: 0,
+                ascender: 0,
+                descender: 0,
+                line_height: 0,
+                width: 0,
+                glyphs: Vec::new(),
+            };
+        };
+        if pixel_size == 0 || cell_width <= 0 {
+            return TextRun {
+                face: FontFace::Mono,
+                pixel_size,
+                baseline: 0,
+                ascender: 0,
+                descender: 0,
+                line_height: 0,
+                width: 0,
+                glyphs: Vec::new(),
+            };
+        }
+        let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em());
+        let ascender = (f32::from(parsed.ascender()) * scale).ceil() as i32;
+        let descender = (f32::from(parsed.descender()) * scale).floor() as i32;
+        let line_gap = (f32::from(parsed.line_gap()) * scale).round() as i32;
+        let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
+
+        let mut glyphs = Vec::with_capacity(cells.len());
+        let mut max_right = 0i32;
+        for &(col, character) in cells {
+            let Some(glyph) = resolve_glyph(&parsed, character, false) else {
+                continue;
+            };
+            let x = col * cell_width;
+            glyphs.push(PositionedGlyph {
+                glyph_id: glyph.0,
+                x,
+                y: 0,
+                advance: cell_width,
+            });
+            max_right = max_right.max(x + cell_width);
+        }
+
+        TextRun {
+            face: FontFace::Mono,
+            pixel_size,
+            baseline: ascender,
+            ascender,
+            descender,
+            line_height,
+            width: max_right,
+            glyphs,
+        }
+    }
+
     /// Blends a laid-out [`TextRun`] at `(x, top)` onto `canvas` with
     /// gamma-correct coverage, returning the final pen X coordinate (`x + run.width`).
     pub fn draw_run(
@@ -1262,5 +1329,13 @@ mod tests {
             font.measure_face_with_options("01", FontFace::Ui, 20, true),
             22
         );
+
+        let grid = font.layout_mono_grid(&[(0, '0'), (3, '1'), (7, '0')], 12, 20);
+        assert_eq!(grid.face, FontFace::Mono);
+        assert_eq!(grid.glyphs.len(), 3);
+        assert_eq!(grid.glyphs[0].x, 0);
+        assert_eq!(grid.glyphs[1].x, 36);
+        assert_eq!(grid.glyphs[2].x, 84);
+        assert_eq!(grid.width, 96);
     }
 }

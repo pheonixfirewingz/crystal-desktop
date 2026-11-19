@@ -35,13 +35,14 @@ prompt says "replace" or "extend", never "create", for these pieces.
 
 | Crate | Today | Replaced or extended in |
 |---|---|---|
-| `crystal-renderer` | `Canvas` (fill, blend, gradient, `rounded_fill`, `rounded_border`, `shadow`, blits, `blit_scaled_rounded`, damage clip), `scale_pixels`, `BlurCache`; `glass.rs` (¼-scale box blur, saturation, `glass_rim`, `GLASS_ALPHA`); `shape.rs` (SDF `circle`/`line`/`arc`/`polygon` and an `icon` module: status icons, window controls, Start logo, cursor); `font.rs` (`SoftwareFont`, 16-sample supersampled glyphs, kerning, **unbounded** glyph `HashMap`, no Geist lookup); adaptive `Tokens` and the spec's geometry constants (desktop chrome + phone status strip, 56px/22px dock, home bar, switcher cards, and `PHONE_MAX_WIDTH = 640`), the Crystal logo | 1, 2, 4, 5, 7 |
+| `crystal-renderer` | `Canvas` (fill, blend, gradient, `rounded_fill`, `rounded_border`, `shadow`, blits, `blit_scaled_rounded`, damage clip), `scale_pixels`, `BlurCache`; `glass.rs` (¼-scale box blur, saturation, `glass_rim`, `GLASS_ALPHA`); `shape.rs` (SDF `circle`/`line`/`arc`/`polygon` and an `icon` module: status icons, window controls, Start logo, cursor); `font.rs` (`SoftwareFont`, 16-sample supersampled glyphs, kerning, **bounded** glyph cache, Geist/JetBrains Mono fallback, `layout_mono_grid`); adaptive `Tokens` (including `ansi_palette` and `window_onyx`) and the spec's geometry constants (desktop chrome + phone status strip, 56px/22px dock, home bar, switcher cards, and `PHONE_MAX_WIDTH = 640`), the Crystal logo | 1, 2, 4, 5, 7 |
 | `crystal-comp` | `desktop.rs` (`DesktopState`, layers, decorations, home bar, snapshot switcher composition, `set_light_theme`, `Backend`, headless backend), `wm.rs` (tiling/floating layout, workspaces 1–9, phone single-app mode), `phone.rs` (home bar gestures and snapshot app switcher), `inner.rs` (the inner Wayland server: protocol and input plumbing, keys, `crystal_shell_v1` with `state.phone` and `set_active_panel`, `crystal_theme_v1` v2 `layout`), `nested.rs`, `drm/` | 2, 4, 5, 7 |
-| `crystal-ui` | `client.rs` (multi-surface `WaylandRuntime`: xdg toplevels and popups, trusted-shell surfaces, `crystal_shell_v1` requests and events, `crystal_theme_v1` v2 `layout`, one-shot buffers, opacity, clipboard), the `App` trait and run loop (`init`, `on_key`, `on_protocol`, `on_buffer_press`, sources, deadlines, content-fitted shell surfaces, compositor-driven `Breakpoint`), retained tree with node-level interactions (click, right/middle click, wheel, drag), layout, text, icons, `pulse` (PulseAudio sink control and subscription), `dbus`. Widgets: Label, Icon, Button, IconButton, Chip, Divider, Slider, Badge, SearchField, Diagram, Logo, Indicator, Avatar, pressable `PanelBox` styles, and builders for the popover, menu rows, toggle tiles, slider rows, radio cards, tile grid, list rows, taskbar items, and phone status strip | 6 onward |
+| `crystal-ui` | `client.rs` (multi-surface `WaylandRuntime`: xdg toplevels and popups, trusted-shell surfaces, `crystal_shell_v1` requests and events, `crystal_theme_v1` v2 `layout`, one-shot buffers, opacity, clipboard), the `App` trait and run loop (`init`, `on_configure`, `on_key`, `on_clipboard`, `on_protocol`, `on_buffer_press`, sources, deadlines, content-fitted shell surfaces, compositor-driven `Breakpoint`, `set_clipboard` / `request_clipboard`), retained tree with node-level interactions (click, right/middle click, 2D pointer down/drag/up, secondary/long-press-at, wheel, axis-aware drag), layout, text (`mono_cell_size`), icons, `pulse` (PulseAudio sink control and subscription), `dbus`. Widgets: Label, Icon, Button, IconButton, Chip, Divider, Slider, Badge, SearchField, Diagram, Logo, Indicator, Avatar, Tabs (`TabStyle::Pill` floating glass pills), auto-hiding overlay Scrollbar, `CustomWidget` (per-rect `CustomDiff::Damage`), pressable `PanelBox` styles (`GlassPill`, `WidgetGlass::Onyx`), and builders for the popover, menu rows, toggle tiles, slider rows, radio cards, tile grid, list rows, taskbar items, and phone status strip | 6 onward |
 | `crystal-shell` | one `crystal_ui::App`: desktop taskbar & phone 56px dock + 36px status strip (`taskbar.rs`), Start with search and recent files (`start.rs`, `recent.rs`), Quick Settings (`quick.rs`), power/app/desktop menus (`menu.rs`), the top-centre notification banner and the notification centre (`notify.rs`, history 50), event-driven status (`status.rs`: uevents, PulseAudio subscription, minute sampling for network), procedural wallpapers (`wallpaper.rs`), app discovery (`apps.rs`) | 6, 7, 9 |
 | `crystal-config` | schema v1: `accent`, `wallpaper`, `blur`, `animations`, `keyboard_layout`, the Quick Settings state shared with Refract (`wifi`, `bluetooth`, `do_not_disturb`, `power_saver`, `volume`, `brightness`), and the notification settings (`banner_seconds`, `muted_apps`) | 11 |
 | `crystal-sys` | fd, fs, unix sockets, shm, poll + `Waker`, pipe, process, signal, drm, input, vt, pty, `watch::DirectoryWatcher` (inotify), `uevent::UeventSocket` (netlink kernel uevents), time. No backlight write or radio (rfkill) API yet | 10, 11 |
-| `crystal-onyx`, `crystal-lattice`, `crystal-refract` | working apps drawn with `crystal_ui::client::Canvas` (bitmap text, literal colors). Lattice has tabs and freedesktop Trash; Refract also has an atomic command-line config editor; Onyx has find | 8, 10, 11 |
+| `crystal-onyx` | on `crystal-ui`: terminal grid `CustomWidget` rendered in Geist Mono with adaptive ANSI palette, accent block cursor, and per-row damage; `GlassKind::Onyx` terminal glass; floating glass pill tabs hidden with 1 tab (`Ctrl+Shift+T`, middle-click close); auto-hiding overlay scrollbar; 10,000-line bounded scrollback; find (`Ctrl+Shift+F`), selection/clipboard, and `xdg_popup` context menu; PTY I/O via `App::sources()` | 9 (menu spec polish), 13 |
+| `crystal-lattice`, `crystal-refract` | working apps drawn with `crystal_ui::client::Canvas` (bitmap text, literal colors). Lattice has tabs and freedesktop Trash; Refract also has an atomic command-line config editor | 10, 11 |
 | `crystal-protocol-gen` | a small parser for Wayland protocol XML (interfaces, opcodes, fd counts). Nothing generates code from it today; the private protocol is hand-written in `inner.rs` | 2 |
 | `crystal-acceptance` | nested-frame goldens at 800×450 and 1280×720, `--audit-lock`, portability checks | 13 |
 
@@ -107,31 +108,6 @@ Then report what changed, what you verified, and anything left undone.
 ```
 
 ---
-
-## 8. Onyx on crystal-ui
-
-```text
-Goal: move crystal-onyx off client::Canvas (bitmap text, literal colors)
-onto crystal-ui and the new look (plan/onyx_design_spec.md). Keep the PTY,
-the bounded terminal state, and find.
-
-Build:
-1. A terminal grid widget in Onyx (terminal-specific, so it may live in
-   the app), drawn in Geist Mono with the accent block cursor. Terminal
-   ANSI colors come from the adaptive palette (Onyx spec, "Typography &
-   Colors").
-2. Terminal glass: the one exception to the reading layer. The whole
-   window is the window color at 72% over glass (glass region kind onyx),
-   with no title-bar divider.
-3. Tabs as floating glass pills, hidden with one tab. Ctrl+Shift+T,
-   middle-click to close. The scrollback overlay scrollbar auto-hides.
-4. Keep the PTY in the main loop through App::sources(). Scrollback is
-   bounded at 10,000 lines. Redraw at most once per frame, damage only
-   changed rows.
-
-Widgets added to crystal-ui: Tabs (pill style), the overlay Scrollbar.
-Budget: ≤ 12 MB resident with one tab, excluding window buffers.
-```
 
 ## 9. Menus and overlays
 

@@ -368,14 +368,17 @@ impl InputState {
     /// Tracks hover; while a drag is held, returns its messages.
     pub fn pointer_motion<Msg: Clone>(&mut self, tree: &mut Tree<Msg>, pos: Point) -> Vec<Msg> {
         self.pointer = Some(pos);
-        if let Some(target) = self.dragging {
-            return tree.drag_msg(target, pos).into_iter().collect();
-        }
         if let Some(lp) = self.long_press.as_mut()
             && !lp.fired
             && pos.distance_to(lp.origin) > LONG_PRESS_SLOP_PX
         {
             self.long_press = None;
+        }
+        if let Some(target) = self.dragging {
+            let mut messages = Vec::new();
+            messages.extend(tree.drag_msg(target, pos));
+            messages.extend(tree.pointer_drag_msg(target, pos));
+            return messages;
         }
         let hit = tree.hit_test(pos);
         if hit != self.hovered {
@@ -412,6 +415,9 @@ impl InputState {
                 if tree.is_focusable(target) {
                     self.set_focused(tree, Some(target), false);
                 }
+                if button == PointerButton::Left {
+                    messages.extend(tree.pointer_down_msg(target, pos));
+                }
                 if button == PointerButton::Left && tree.is_draggable(target) {
                     self.dragging = Some(target);
                     messages.extend(tree.drag_msg(target, pos));
@@ -436,10 +442,13 @@ impl InputState {
         }
 
         // Release
+        let mut dragged_target = None;
         if button == PointerButton::Left
             && let Some(target) = self.dragging.take()
         {
+            dragged_target = Some(target);
             messages.extend(tree.drag_end_msg(target));
+            messages.extend(tree.pointer_up_msg(target, pos));
         }
         let pending_lp = self.long_press.take();
         let was_long_pressed = pending_lp.is_some_and(|lp| lp.fired) || self.swallow_next_click;
@@ -447,6 +456,12 @@ impl InputState {
 
         if let Some((target, press_btn, origin)) = self.pressed.take() {
             tree.set_pressed(target, false);
+            if press_btn == button
+                && button == PointerButton::Left
+                && dragged_target != Some(target)
+            {
+                messages.extend(tree.pointer_up_msg(target, pos));
+            }
             if press_btn == button
                 && button == PointerButton::Left
                 && pos.distance_to(origin) > SWIPE_SLOP_PX
@@ -459,12 +474,12 @@ impl InputState {
                 && matches!(button, PointerButton::Right | PointerButton::Middle)
                 && tree.hit_test(pos) == Some(target)
             {
-                let msg = if button == PointerButton::Right {
-                    tree.secondary_msg(target)
+                if button == PointerButton::Right {
+                    messages.extend(tree.secondary_msg(target));
+                    messages.extend(tree.secondary_at_msg(target, pos));
                 } else {
-                    tree.middle_msg(target)
-                };
-                messages.extend(msg);
+                    messages.extend(tree.middle_msg(target));
+                }
             }
             if press_btn == button && button == PointerButton::Left && !was_long_pressed {
                 let hit = tree.hit_test(pos);
@@ -539,9 +554,8 @@ impl InputState {
         {
             lp.fired = true;
             self.swallow_next_click = true;
-            if let Some(msg) = tree.long_press_msg(lp.target) {
-                messages.push(msg);
-            }
+            messages.extend(tree.long_press_msg(lp.target));
+            messages.extend(tree.long_press_at_msg(lp.target, lp.origin));
         }
         messages
     }

@@ -66,6 +66,7 @@ name = "crystal-onyx"
 version = "0.1.0"
 dependencies = [
  "crystal-config",
+ "crystal-renderer",
  "crystal-sys",
  "crystal-ui",
 ]

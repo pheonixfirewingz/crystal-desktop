@@ -362,6 +362,9 @@ pub enum PressStyle {
     Field,
     /// Solid `accent` (the active workspace); hover and press shade it.
     Accent,
+    /// Floating glass pill (`Tabs` pill style): glass tint + rim/edge, or a
+    /// 1px `accent` ring when selected.
+    GlassPill,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1326,6 +1329,7 @@ fn paint_node<Msg: Clone>(
                 text,
                 icons,
                 &mut cached_text,
+                now,
             );
             if let Some(node) = tree.node_mut(idx) {
                 node.cached_text = cached_text;
@@ -1344,6 +1348,7 @@ fn paint_node<Msg: Clone>(
                     canvas,
                     rect_px,
                     radii_px,
+                    scale,
                     style,
                     props.selected,
                     &state,
@@ -1383,10 +1388,12 @@ fn paint_node<Msg: Clone>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_press(
     canvas: &mut Canvas<'_>,
     rect_px: crystal_renderer::Rect,
     radii_px: CornerRadii,
+    scale: Scale,
     style: PressStyle,
     selected: bool,
     state: &crate::tree::WidgetState,
@@ -1445,6 +1452,33 @@ fn paint_press(
                 canvas.rounded_fill_corners(rect_px, radii_px, overlay);
             }
         }
+        PressStyle::GlassPill => {
+            if selected {
+                let colors = if tokens.glass_enabled {
+                    tokens.glass_colors(false)
+                } else {
+                    tokens.glass_strong_colors(false)
+                };
+                canvas.glass_tint(rect_px, radii_px, colors);
+                if state.pressed {
+                    canvas.rounded_fill_corners(rect_px, radii_px, tokens.press);
+                }
+                let ring = scale.to_physical_f32(1.0).max(1.0);
+                canvas.rounded_border_corners(rect_px, radii_px, ring, tokens.accent);
+            } else {
+                let fill = if tokens.glass_enabled {
+                    tokens.glass
+                } else {
+                    tokens.glass_strong
+                };
+                canvas.rounded_fill_corners(rect_px, radii_px, fill);
+                canvas.inner_stroke(rect_px, radii_px, InnerStroke::Top, tokens.rim);
+                canvas.inner_stroke(rect_px, radii_px, InnerStroke::Full, tokens.edge);
+                if let Some(overlay) = overlay {
+                    canvas.rounded_fill_corners(rect_px, radii_px, overlay);
+                }
+            }
+        }
     }
 }
 
@@ -1459,48 +1493,19 @@ fn paint_scrollbar(
     scale: Scale,
     now: Instant,
 ) {
-    if state.scroll_content_extent <= state.scroll_viewport_extent + 0.5 {
-        return;
-    }
-    let opacity = state.scrollbar_opacity.value(now);
-    if opacity <= 0.01 {
-        return;
-    }
-    let thumb_color = with_alpha_factor(theme.color(ColorToken::Text3), 0.55 * opacity);
-    let thickness = 4.0f32;
-    let margin = 2.0f32;
-    let max_scroll = (state.scroll_content_extent - state.scroll_viewport_extent).max(1.0);
-    let ratio = (state.scroll_viewport_extent / state.scroll_content_extent).clamp(0.0, 1.0);
-    let scroll_frac = (state.scroll_offset / max_scroll).clamp(0.0, 1.0);
-
-    let thumb_logical = match axis {
-        Axis::Vertical => {
-            let track = (viewport.height - margin * 2.0).max(16.0);
-            let thumb_len = (track * ratio).clamp(20.0, track);
-            let thumb_y = viewport.y + margin + (track - thumb_len) * scroll_frac;
-            Rect::new(
-                viewport.right() - thickness - margin,
-                thumb_y,
-                thickness,
-                thumb_len,
-            )
-        }
-        Axis::Horizontal => {
-            let track = (viewport.width - margin * 2.0).max(16.0);
-            let thumb_len = (track * ratio).clamp(20.0, track);
-            let thumb_x = viewport.x + margin + (track - thumb_len) * scroll_frac;
-            Rect::new(
-                thumb_x,
-                viewport.bottom() - thickness - margin,
-                thumb_len,
-                thickness,
-            )
-        }
-    };
-    canvas.set_clip(clip_px);
-    let thumb_px = scale.to_physical_rect(thumb_logical);
-    let radius = CornerRadii::uniform(scale.to_physical_f32(thickness * 0.5));
-    canvas.rounded_fill_corners(thumb_px, radius, thumb_color);
+    crate::widgets::scrollbar::paint_overlay_thumb(
+        canvas,
+        clip_px,
+        viewport,
+        axis,
+        state.scroll_offset,
+        state.scroll_viewport_extent,
+        state.scroll_content_extent,
+        state.scrollbar_opacity.value(now),
+        false,
+        theme,
+        scale,
+    );
 }
 
 #[cfg(test)]

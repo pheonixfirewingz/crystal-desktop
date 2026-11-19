@@ -1,15 +1,70 @@
-//! Onyx terminal emulator: raw Linux PTY, bounded terminal state, and Crystal UI.
+//! Onyx terminal emulator on `crystal-ui`: adaptive terminal glass, Geist Mono
+//! grid with per-row damage, floating pill tabs, auto-hiding overlay
+//! scrollbar, 10,000-line bounded scrollback, selection, find, and PTY I/O.
+
+mod grid;
+mod pty;
+mod terminal;
+
+use crystal_config::{ConfigStore, ConfigWatcher};
 use crystal_sys::fd::AsFd;
-use crystal_ui::client::{Canvas, Event, GlassKind, GlassRegion, Rect, Theme, Window, rgba};
-use std::collections::VecDeque;
-use std::ffi::CString;
-use std::fs::File;
-use std::io::{self, Read, Write};
+use crystal_ui::anim::MotionPolicy;
+use crystal_ui::event::{Key, KeyEvent, PointerButton};
+use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
+use crystal_ui::icon::IconName;
+use crystal_ui::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};
+use crystal_ui::text::{TextEngine, TextStyle};
+use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::tree::Node;
+use crystal_ui::widgets::{
+    Divider, Icon, Label, Scrollbar, TabItem, Tabs, menu, menu_item, menu_separator,
+};
+use crystal_ui::{
+    App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx,
+    ViewCx,
+};
+use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
+use pty::{Session, key_bytes};
+use std::io::Write;
+use std::sync::Arc;
+use terminal::SearchMatch;
+
+const CONTEXT_MENU_SURFACE: SurfaceId = SurfaceId(2);
+const SOURCE_CONFIG: u32 = 0;
+
+const FIND_BAR_HEIGHT: f32 = 36.0;
+const MENU_WIDTH: f32 = 240.0;
+const MENU_HEIGHT: f32 = 190.0;
+const SHADOW_SIDE: i32 = 24;
+const SHADOW_TOP: i32 = 12;
+const SHADOW_BOTTOM: i32 = 36;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Msg {
+    SelectTab(usize),
+    CloseTab(usize),
+    HoverTab(Option<usize>),
+    NewTab,
+    ScrollUp,
+    ScrollDown,
+    ScrollTo(f32),
+    PointerDown(Point),
+    PointerDrag(Point),
+    PointerUp(Point),
+    OpenMenu(Point),
+    MenuCopy,
+    MenuPaste,
+    MenuFind,
+    FindPrev,
+    FindNext,
+    FindClose,
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut command = None;
     let mut initial_tabs = 1usize;
+    let mut no_animations = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--command" => command = Some(args.next().ok_or("--command requires a shell command")?),
@@ -19,792 +74,1387 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("--tabs requires 1..8".into());
                 }
             }
+            "--no-animations" => no_animations = true,
             "--help" | "-h" => {
-                println!("crystal-onyx [--command SHELL-COMMAND] [--tabs 1..8]");
+                println!("crystal-onyx [--command SHELL-COMMAND] [--tabs 1..8] [--no-animations]");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {argument}").into()),
         }
     }
-    let mut window = Window::connect_with_app_id("Onyx Terminal", "crystal.onyx", (500, 332))?;
-    let mut sessions = (0..initial_tabs)
-        .map(|_| Session::new(90, 52, command.as_deref()))
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut active = 0usize;
-    let mut size = (760, 480);
-    let mut modifiers = 0u32;
-    let mut pointer = (0.0, 0.0);
-    let mut selection: Option<(usize, usize)> = None;
-    let mut selecting = false;
-    let mut search = String::new();
-    let mut searching = false;
-    let mut dirty = false;
-    let mut configured = false;
-    let mut awaiting_frame = false;
-    let (mut app_config, _) =
-        crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
-    let mut config_watcher = crystal_config::ConfigWatcher::new(app_config.path())?;
-    let mut running = true;
-    while running {
-        if config_watcher.changed()? {
-            let _ = app_config.reload();
-            dirty = true;
-        }
-        for (index, session) in sessions.iter_mut().enumerate() {
-            dirty |= session.pump()? && index == active;
-        }
-        if let Some(text) = window.take_clipboard_text()? {
-            sessions[active].pty.master().write_all(text.as_bytes())?;
-        }
-        while let Some(event) = window.poll_event()? {
-            match event {
-                Event::Configure { width, height } => {
-                    configured = true;
-                    size = (width, height);
-                    let columns = (width.saturating_sub(24) / 6).max(1) as usize;
-                    let rows = (height.saturating_sub(48) / 8).max(1) as usize;
-                    for session in &mut sessions {
-                        session.terminal.resize(columns, rows);
-                        session.pty.resize(columns as u16, rows as u16)?;
-                    }
-                    dirty = true;
-                }
-                Event::Theme(_) => dirty = true,
-                Event::Close => running = false,
-                Event::Frame => awaiting_frame = false,
-                Event::Modifiers { depressed, .. } => modifiers = depressed,
-                Event::PointerEnter { x, y, .. } | Event::PointerMotion { x, y, .. } => {
-                    pointer = (x, y);
-                    if selecting
-                        && let Some(index) = terminal_cell_at(&sessions[active].terminal, pointer)
-                        && let Some((anchor, _)) = selection
-                    {
-                        selection = Some((anchor, index));
-                        dirty = true;
-                    }
-                }
-                Event::PointerButton {
-                    button: 0x110,
-                    pressed,
-                    ..
-                } => {
-                    if pressed {
-                        if pointer.1 < 30.0 {
-                            let tab = ((pointer.0 - 12.0).max(0.0) / 106.0) as usize;
-                            if tab < sessions.len() {
-                                active = tab;
-                                selection = None;
-                                searching = false;
-                                dirty = true;
-                            }
-                        } else if let Some(index) =
-                            terminal_cell_at(&sessions[active].terminal, pointer)
-                        {
-                            selection = Some((index, index));
-                            selecting = true;
-                            dirty = true;
-                        }
-                    } else {
-                        selecting = false;
-                    }
-                }
-                Event::Key { key, pressed: true } => {
-                    let control = modifiers & 4 != 0;
-                    let shift = modifiers & 1 != 0;
-                    if searching {
-                        match key {
-                            1 | 28 => searching = false,
-                            14 => {
-                                search.pop();
-                            }
-                            _ if !control => {
-                                if let Some(byte) = key_ascii(key, shift) {
-                                    search.push(byte as char);
-                                } else if key == 57 {
-                                    search.push(' ');
-                                }
-                            }
-                            _ => {}
-                        }
-                        dirty = true;
-                    } else if control && shift && key == 46 {
-                        if let Some(text) = sessions[active].terminal.selected_text(selection) {
-                            window.set_clipboard_text(&text)?;
-                        }
-                    } else if control && shift && key == 47 {
-                        window.request_clipboard_text()?;
-                    } else if control && shift && key == 33 {
-                        searching = true;
-                        search.clear();
-                        dirty = true;
-                    } else if control && shift && key == 20 {
-                        let columns = sessions[active].terminal.columns;
-                        let rows = sessions[active].terminal.rows;
-                        sessions.push(Session::new(columns, rows, command.as_deref())?);
-                        active = sessions.len() - 1;
-                        selection = None;
-                        searching = false;
-                        dirty = true;
-                    } else if control && shift && key == 17 {
-                        if sessions.len() == 1 {
-                            running = false;
-                        } else {
-                            sessions.remove(active);
-                            active = active.min(sessions.len() - 1);
-                            selection = None;
-                            searching = false;
-                            dirty = true;
-                        }
-                    } else if control && key == 15 {
-                        active = (active + 1) % sessions.len();
-                        selection = None;
-                        searching = false;
-                        dirty = true;
-                    } else if key == 1 {
-                        running = false;
-                    } else if let Some(bytes) = key_bytes(key, modifiers) {
-                        sessions[active].pty.master().write_all(&bytes)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Redraw at most once per compositor frame: heavy output coalesces
-        // into one frame instead of one buffer per read.
-        if dirty && configured && !awaiting_frame {
-            awaiting_frame = true;
-            render(
-                &mut window,
-                &sessions[active].terminal,
-                size.0,
-                size.1,
-                ViewState {
-                    selection,
-                    search: searching.then_some(search.as_str()),
-                    active_tab: active,
-                    tab_count: sessions.len(),
-                },
-            )?;
-            dirty = false;
-        }
-        if !running {
-            break;
-        }
-        let mut fds = sessions
-            .iter()
-            .filter(|session| session.alive)
-            .map(|session| session.pty.master().as_fd())
-            .collect::<Vec<_>>();
-        fds.push(config_watcher.as_fd());
-        window.wait(&fds, None)?;
-    }
+
+    let app = OnyxApp::new(command, initial_tabs, no_animations)?;
+    crystal_ui::run(
+        SurfaceSpec::toplevel("Onyx", "crystal.onyx", (760, 470)),
+        app,
+    )?;
     Ok(())
 }
 
-struct Session {
-    pty: Pty,
-    terminal: Terminal,
-    /// The child still holds the PTY open; a hung-up master is no longer
-    /// polled (it would report readiness forever) but its output stays
-    /// visible.
-    alive: bool,
+struct OnyxApp {
+    command: Option<String>,
+    no_animations: bool,
+    sessions: Vec<Session>,
+    next_session_id: u32,
+    active: usize,
+    hovered_tab: Option<usize>,
+    viewport: Size,
+    scale: Scale,
+    cell_size: Size,
+    selection: Option<((u64, usize), (u64, usize))>,
+    selecting: bool,
+    searching: bool,
+    search: String,
+    search_matches: Vec<SearchMatch>,
+    search_match_idx: usize,
+    scroll_activity: u64,
+    menu_open: bool,
+    config: Option<ConfigStore>,
+    config_watcher: Option<ConfigWatcher>,
 }
 
-impl Session {
-    fn new(columns: usize, rows: usize, command: Option<&str>) -> io::Result<Self> {
+impl OnyxApp {
+    fn new(
+        command: Option<String>,
+        initial_tabs: usize,
+        no_animations: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut next_session_id = 1u32;
+        let mut sessions = Vec::with_capacity(initial_tabs);
+        for _ in 0..initial_tabs {
+            let id = next_session_id;
+            next_session_id += 1;
+            sessions.push(Session::new(id, 90, 24, 720, 456, command.as_deref())?);
+        }
+        let (config, config_watcher) = match crystal_config::config_path() {
+            Ok(path) => match ConfigStore::open_resilient(path) {
+                Ok((store, _)) => {
+                    let watcher = ConfigWatcher::new(store.path()).ok();
+                    (Some(store), watcher)
+                }
+                Err(_) => (None, None),
+            },
+            Err(_) => (None, None),
+        };
         Ok(Self {
-            pty: Pty::spawn(columns as u16, rows as u16, command)?,
-            terminal: Terminal::new(columns, rows),
-            alive: true,
+            command,
+            no_animations,
+            sessions,
+            next_session_id,
+            active: 0,
+            hovered_tab: None,
+            viewport: Size::new(760.0, 470.0),
+            scale: Scale::ONE,
+            cell_size: Size::new(7.5, 19.0),
+            selection: None,
+            selecting: false,
+            searching: false,
+            search: String::new(),
+            search_matches: Vec::new(),
+            search_match_idx: 0,
+            scroll_activity: 0,
+            menu_open: false,
+            config,
+            config_watcher,
         })
     }
 
-    /// Feeds everything the PTY has buffered; returns whether output arrived.
-    fn pump(&mut self) -> io::Result<bool> {
-        let mut bytes = [0u8; 8192];
-        let mut received = false;
-        while self.alive {
-            match self.pty.master().read(&mut bytes) {
-                Ok(0) => self.alive = false,
-                Ok(count) => {
-                    self.terminal.feed(&bytes[..count]);
-                    received = true;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                // EIO: every slave descriptor closed because the child exited.
-                Err(_) => self.alive = false,
+    fn sync_config(&self, cx: &mut UpdateCx) {
+        if let Some(store) = &self.config {
+            let cfg = store.current();
+            cx.set_motion_policy(MotionPolicy {
+                animations: !self.no_animations && cfg.animations,
+                reduce_motion: false,
+                power_saver: cfg.quick.power_saver,
+            });
+            cx.set_reduce_transparency(cfg.quick.power_saver || cfg.blur == 0);
+        } else if self.no_animations {
+            cx.set_motion_policy(MotionPolicy {
+                animations: false,
+                ..MotionPolicy::default()
+            });
+        }
+    }
+
+    fn grid_dimensions(&self) -> (usize, usize) {
+        let bp = Breakpoint::from_logical_width(self.viewport.width);
+        let tab_h = if self.sessions.len() > 1 {
+            Tabs::<Msg>::bar_height(bp)
+        } else {
+            0.0
+        };
+        let find_h = if self.searching { FIND_BAR_HEIGHT } else { 0.0 };
+        let avail_w = (self.viewport.width - GRID_PADDING.horizontal()).max(self.cell_size.width);
+        let avail_h = (self.viewport.height - tab_h - find_h - GRID_PADDING.vertical())
+            .max(self.cell_size.height);
+        let cols = (avail_w / self.cell_size.width.max(1.0)).floor().max(1.0) as usize;
+        let rows = (avail_h / self.cell_size.height.max(1.0)).floor().max(1.0) as usize;
+        (cols, rows)
+    }
+
+    fn sync_terminal_size(&mut self) {
+        let (cols, rows) = self.grid_dimensions();
+        let phys_w = self
+            .scale
+            .to_physical_u32(cols as f32 * self.cell_size.width)
+            .min(u16::MAX as u32) as u16;
+        let phys_h = self
+            .scale
+            .to_physical_u32(rows as f32 * self.cell_size.height)
+            .min(u16::MAX as u32) as u16;
+        for session in &mut self.sessions {
+            session.terminal.resize(cols, rows);
+            if let Some(pty) = session.pty.as_mut() {
+                let _ = pty.resize(cols as u16, rows as u16, phys_w, phys_h);
             }
         }
-        Ok(received)
+        if self.searching {
+            self.refresh_search(false);
+        }
     }
-}
 
-struct Pty {
-    session: crystal_sys::pty::Pty,
-}
-
-impl Pty {
-    fn spawn(columns: u16, rows: u16, command: Option<&str>) -> io::Result<Self> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let shell = CString::new(shell)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHELL contains NUL"))?;
-        let command = command
-            .map(CString::new)
-            .transpose()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command contains NUL"))?;
-        let argv = match command.as_deref() {
-            Some(command) => vec![shell.as_c_str(), c"-lc", command],
-            None => vec![shell.as_c_str()],
+    fn add_tab(&mut self) -> Redraw {
+        let (cols, rows) = self.grid_dimensions();
+        let phys_w = self
+            .scale
+            .to_physical_u32(cols as f32 * self.cell_size.width)
+            .min(u16::MAX as u32) as u16;
+        let phys_h = self
+            .scale
+            .to_physical_u32(rows as f32 * self.cell_size.height)
+            .min(u16::MAX as u32) as u16;
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let Ok(session) = Session::new(id, cols, rows, phys_w, phys_h, self.command.as_deref())
+        else {
+            return Redraw::None;
         };
-        let environment = [(c"TERM", c"xterm-256color"), (c"COLORTERM", c"truecolor")];
-        let mut pty = Self {
-            session: crystal_sys::pty::Pty::spawn(&shell, &argv, &environment)?,
+        let was_single = self.sessions.len() == 1;
+        self.sessions.push(session);
+        self.active = self.sessions.len() - 1;
+        self.hovered_tab = None;
+        self.selection = None;
+        self.selecting = false;
+        self.searching = false;
+        self.search.clear();
+        self.search_matches.clear();
+        if was_single {
+            self.sync_terminal_size();
+        }
+        Redraw::View
+    }
+
+    fn close_tab(&mut self, index: usize, cx: &mut UpdateCx) -> Redraw {
+        if index >= self.sessions.len() {
+            return Redraw::None;
+        }
+        if self.sessions.len() == 1 {
+            self.close_menu(cx);
+            cx.quit();
+            return Redraw::None;
+        }
+        let was_two = self.sessions.len() == 2;
+        self.sessions.remove(index);
+        if self.active >= self.sessions.len() {
+            self.active = self.sessions.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        self.hovered_tab = None;
+        self.selection = None;
+        self.selecting = false;
+        if was_two {
+            self.sync_terminal_size();
+        } else if self.searching {
+            self.refresh_search(false);
+        }
+        Redraw::View
+    }
+
+    fn select_tab(&mut self, index: usize) -> Redraw {
+        if index >= self.sessions.len() || index == self.active {
+            return Redraw::None;
+        }
+        self.active = index;
+        self.selection = None;
+        self.selecting = false;
+        if self.searching {
+            self.refresh_search(false);
+        }
+        Redraw::View
+    }
+
+    fn close_menu(&mut self, cx: &mut UpdateCx) {
+        if self.menu_open {
+            self.menu_open = false;
+            cx.close_surface(CONTEXT_MENU_SURFACE);
+        }
+    }
+
+    fn open_menu(&mut self, pos: Point, cx: &mut UpdateCx) {
+        self.close_menu(cx);
+        self.selecting = false;
+        let tab_offset = if self.sessions.len() > 1 {
+            Tabs::<Msg>::bar_height(Breakpoint::from_logical_width(self.viewport.width))
+        } else {
+            0.0
         };
-        pty.resize(columns, rows)?;
-        Ok(pty)
+        let max_x = (self.viewport.width - MENU_WIDTH - 8.0).max(8.0);
+        let max_y = (self.viewport.height - MENU_HEIGHT - 8.0).max(8.0);
+        let menu_x = pos.x.clamp(8.0, max_x).round() as i32;
+        let menu_y = (pos.y + tab_offset).clamp(8.0, max_y).round() as i32;
+        let surf_w = MENU_WIDTH as u32 + SHADOW_SIDE as u32 * 2;
+        let surf_h = MENU_HEIGHT as u32 + SHADOW_TOP as u32 + SHADOW_BOTTOM as u32;
+        cx.open_surface(
+            CONTEXT_MENU_SURFACE,
+            SurfaceSpec {
+                role: SurfaceRoleSpec::Popup {
+                    parent: SurfaceId::PRIMARY,
+                    anchor_x: menu_x - SHADOW_SIDE - 1,
+                    anchor_y: menu_y - SHADOW_TOP - 1,
+                    anchor_w: 1,
+                    anchor_h: 1,
+                    width: surf_w,
+                    height: surf_h,
+                },
+                initial_size: (surf_w, surf_h),
+                argb: true,
+            },
+        );
+        self.menu_open = true;
     }
 
-    fn master(&self) -> &File {
-        self.session.master()
+    fn refresh_search(&mut self, jump_to_last: bool) {
+        self.search_matches = self.sessions[self.active]
+            .terminal
+            .find_matches(&self.search);
+        if self.search_matches.is_empty() {
+            self.search_match_idx = 0;
+            return;
+        }
+        if jump_to_last {
+            self.search_match_idx = self.search_matches.len() - 1;
+        } else {
+            self.search_match_idx = self.search_match_idx.min(self.search_matches.len() - 1);
+        }
+        let target = self.search_matches[self.search_match_idx].abs_line;
+        if self.sessions[self.active]
+            .terminal
+            .scroll_to_abs_line(target)
+        {
+            self.scroll_activity = self.scroll_activity.wrapping_add(1);
+        }
     }
 
-    fn resize(&mut self, columns: u16, rows: u16) -> io::Result<()> {
-        self.session.resize(
-            columns,
-            rows,
-            columns.saturating_mul(6),
-            rows.saturating_mul(8),
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        if forward {
+            self.search_match_idx = (self.search_match_idx + 1) % self.search_matches.len();
+        } else if self.search_match_idx == 0 {
+            self.search_match_idx = self.search_matches.len() - 1;
+        } else {
+            self.search_match_idx -= 1;
+        }
+        let target = self.search_matches[self.search_match_idx].abs_line;
+        if self.sessions[self.active]
+            .terminal
+            .scroll_to_abs_line(target)
+        {
+            self.scroll_activity = self.scroll_activity.wrapping_add(1);
+        }
+    }
+
+    fn view_find_bar(&self) -> Node<Msg> {
+        let count_text = if self.search.is_empty() {
+            String::new()
+        } else if self.search_matches.is_empty() {
+            "0/0".to_owned()
+        } else {
+            format!(
+                "{}/{}",
+                self.search_match_idx + 1,
+                self.search_matches.len()
+            )
+        };
+        let (query_str, query_color) = if self.search.is_empty() {
+            ("Find in terminal…", ColorToken::Text3)
+        } else {
+            (self.search.as_str(), ColorToken::Text)
+        };
+        let mut items = vec![
+            Node::icon(
+                Icon::new(IconName::MagnifyingGlass)
+                    .with_size(13.0)
+                    .with_box_size(16.0)
+                    .with_color(ColorToken::Accent),
+            ),
+            Node::label(
+                Label::new(query_str)
+                    .with_style(TextStyle::mono(12.5).with_ellipsis(true))
+                    .with_color(query_color),
+            )
+            .grow(1.0),
+        ];
+        if !count_text.is_empty() {
+            items.push(Node::label(
+                Label::new(count_text)
+                    .with_style(TextStyle::caption().with_tabular(true))
+                    .secondary(),
+            ));
+        }
+        items.push(
+            Node::panel_box(
+                PanelBox::new(Node::icon(
+                    Icon::new(IconName::ChevronLeft)
+                        .with_size(11.0)
+                        .with_box_size(24.0)
+                        .with_color(ColorToken::Text2),
+                ))
+                .pressable(PressStyle::Hover)
+                .with_radii(Radii::uniform(6.0)),
+            )
+            .width_px(24.0)
+            .height_px(24.0)
+            .key("find_prev")
+            .on_click(Msg::FindPrev),
+        );
+        items.push(
+            Node::panel_box(
+                PanelBox::new(Node::icon(
+                    Icon::new(IconName::ChevronRight)
+                        .with_size(11.0)
+                        .with_box_size(24.0)
+                        .with_color(ColorToken::Text2),
+                ))
+                .pressable(PressStyle::Hover)
+                .with_radii(Radii::uniform(6.0)),
+            )
+            .width_px(24.0)
+            .height_px(24.0)
+            .key("find_next")
+            .on_click(Msg::FindNext),
+        );
+        items.push(
+            Node::panel_box(
+                PanelBox::new(Node::icon(
+                    Icon::new(IconName::Xmark)
+                        .with_size(11.0)
+                        .with_box_size(24.0)
+                        .with_color(ColorToken::Text2),
+                ))
+                .pressable(PressStyle::Hover)
+                .with_radii(Radii::uniform(6.0)),
+            )
+            .width_px(24.0)
+            .height_px(24.0)
+            .key("find_close")
+            .on_click(Msg::FindClose),
+        );
+        Node::column(Column::new(vec![
+            Node::divider(Divider::horizontal()),
+            Node::panel_box(
+                PanelBox::new(Node::row(
+                    Row::new(items).with_gap(8.0).with_align(Align::Center),
+                ))
+                .with_background(ColorToken::Hover)
+                .with_padding(Insets::xy(10.0, 0.0)),
+            )
+            .height_px(FIND_BAR_HEIGHT - 1.0)
+            .fill_width(),
+        ]))
+        .height_px(FIND_BAR_HEIGHT)
+        .fill_width()
+        .key("find_bar")
+    }
+
+    fn view_context_menu(&self) -> Node<Msg> {
+        let rows = vec![
+            menu_item(
+                Some(IconName::Plus),
+                "New tab",
+                Some("Ctrl+Shift+T"),
+                false,
+                Msg::NewTab,
+            ),
+            menu_separator(),
+            menu_item(
+                Some(IconName::Copy),
+                "Copy",
+                Some("Ctrl+Shift+C"),
+                false,
+                Msg::MenuCopy,
+            ),
+            menu_item(
+                Some(IconName::Paste),
+                "Paste",
+                Some("Ctrl+Shift+V"),
+                false,
+                Msg::MenuPaste,
+            ),
+            menu_item(
+                Some(IconName::MagnifyingGlass),
+                "Find",
+                Some("Ctrl+Shift+F"),
+                false,
+                Msg::MenuFind,
+            ),
+            menu_separator(),
+            menu_item(
+                Some(IconName::Xmark),
+                "Close tab",
+                Some("Ctrl+Shift+W"),
+                false,
+                Msg::CloseTab(self.active),
+            ),
+        ];
+        Node::column(
+            Column::new(vec![menu(rows, MENU_WIDTH)]).with_padding(Insets::new(
+                SHADOW_TOP as f32,
+                SHADOW_SIDE as f32,
+                SHADOW_BOTTOM as f32,
+                SHADOW_SIDE as f32,
+            )),
         )
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Cell {
-    character: char,
-    foreground: u8,
-    background: u8,
-    bold: bool,
-    inverse: bool,
-}
+impl App for OnyxApp {
+    type Msg = Msg;
 
-impl Default for Cell {
-    fn default() -> Self {
-        Self {
-            character: ' ',
-            foreground: 7,
-            background: 0,
-            bold: false,
-            inverse: false,
+    fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
+        self.sync_config(cx);
+        let mut any = false;
+        for (idx, session) in self.sessions.iter_mut().enumerate() {
+            if session.pump().unwrap_or(false) && idx == self.active {
+                any = true;
+            }
         }
+        if any { Redraw::View } else { Redraw::None }
     }
-}
 
-enum ParseState {
-    Ground,
-    Escape,
-    Csi(Vec<u8>),
-}
+    fn on_configure(
+        &mut self,
+        surface: SurfaceId,
+        viewport: Size,
+        scale: Scale,
+        text: &TextEngine,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        if surface != SurfaceId::PRIMARY {
+            return Redraw::None;
+        }
+        self.viewport = viewport;
+        self.scale = scale;
+        self.cell_size = text.mono_cell_size(TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, scale);
+        self.sync_terminal_size();
+        Redraw::View
+    }
 
-struct Terminal {
-    columns: usize,
-    rows: usize,
-    cells: Vec<Cell>,
-    cursor: (usize, usize),
-    style: Cell,
-    state: ParseState,
-    scrollback: VecDeque<Vec<Cell>>,
-    utf8: Vec<u8>,
-}
-
-impl Terminal {
-    fn new(columns: usize, rows: usize) -> Self {
-        Self {
-            columns,
-            rows,
-            cells: vec![Cell::default(); columns * rows],
-            cursor: (0, 0),
-            style: Cell::default(),
-            state: ParseState::Ground,
-            scrollback: VecDeque::new(),
-            utf8: Vec::with_capacity(4),
+    fn on_clipboard(&mut self, text: String, _cx: &mut UpdateCx) -> Redraw {
+        let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
+        if let Some(pty) = self.sessions[self.active].pty.as_ref() {
+            let _ = pty.master().write_all(text.as_bytes());
+        }
+        if scrolled {
+            self.scroll_activity = self.scroll_activity.wrapping_add(1);
+            Redraw::View
+        } else {
+            Redraw::None
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if matches!(self.state, ParseState::Ground)
-                && !self.utf8.is_empty()
-                && byte & 0xc0 != 0x80
+    fn sources(&self) -> SourceSet<'_> {
+        let mut set = SourceSet::new();
+        if let Some(watcher) = &self.config_watcher {
+            set.push(Source::new(SOURCE_CONFIG, watcher.as_fd()));
+        }
+        for session in &self.sessions {
+            if let Some(fd) = session.master_fd() {
+                set.push(Source::new(session.id, fd));
+            }
+        }
+        set
+    }
+
+    fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
+        if source_id == SOURCE_CONFIG {
+            if self
+                .config_watcher
+                .as_mut()
+                .is_some_and(|w| w.changed().unwrap_or(false))
             {
-                self.utf8.clear();
-                self.put('\u{fffd}');
-            }
-            match &mut self.state {
-                ParseState::Ground => match byte {
-                    0x1b => self.state = ParseState::Escape,
-                    b'\r' => self.cursor.0 = 0,
-                    b'\n' => self.newline(),
-                    8 => self.cursor.0 = self.cursor.0.saturating_sub(1),
-                    b'\t' => self.cursor.0 = ((self.cursor.0 / 8 + 1) * 8).min(self.columns - 1),
-                    0x20..=0x7e => self.put(byte as char),
-                    0x80..=0xff => {
-                        self.utf8.push(byte);
-                        let expected = match self.utf8[0] {
-                            0xc2..=0xdf => 2,
-                            0xe0..=0xef => 3,
-                            0xf0..=0xf4 => 4,
-                            _ => 1,
-                        };
-                        if self.utf8.len() == expected {
-                            let character = std::str::from_utf8(&self.utf8)
-                                .ok()
-                                .and_then(|value| value.chars().next())
-                                .unwrap_or('\u{fffd}');
-                            self.utf8.clear();
-                            self.put(character);
-                        }
-                    }
-                    _ => {}
-                },
-                ParseState::Escape => {
-                    self.state = if byte == b'[' {
-                        ParseState::Csi(Vec::new())
-                    } else {
-                        ParseState::Ground
-                    };
+                if let Some(store) = self.config.as_mut() {
+                    let _ = store.reload();
                 }
-                ParseState::Csi(sequence) if (0x40..=0x7e).contains(&byte) => {
-                    let parameters = std::mem::take(sequence);
-                    self.state = ParseState::Ground;
-                    self.csi(&parameters, byte);
+                self.sync_config(cx);
+                return Redraw::View;
+            }
+            return Redraw::None;
+        }
+
+        let Some((idx, session)) = self
+            .sessions
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.id == source_id)
+        else {
+            return Redraw::None;
+        };
+        let received = session.pump().unwrap_or(false);
+        let title_changed = session.terminal.title_changed;
+        session.terminal.title_changed = false;
+        let tab_bar_visible = self.sessions.len() > 1;
+        if idx == self.active && received {
+            if self.searching && !self.search.is_empty() {
+                self.refresh_search(false);
+            }
+            Redraw::View
+        } else if tab_bar_visible && title_changed {
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+
+    fn on_key(&mut self, surface: SurfaceId, key: &KeyEvent, cx: &mut UpdateCx) -> Option<Redraw> {
+        if key.modifiers.super_key {
+            return None;
+        }
+        if surface == CONTEXT_MENU_SURFACE {
+            if key.pressed && key.key == Key::Escape {
+                self.close_menu(cx);
+                return Some(Redraw::View);
+            }
+            return None;
+        }
+        if !key.pressed {
+            return Some(Redraw::None);
+        }
+        if self.menu_open && key.key == Key::Escape {
+            self.close_menu(cx);
+            return Some(Redraw::View);
+        }
+
+        let ctrl = key.modifiers.ctrl;
+        let shift = key.modifiers.shift;
+        if ctrl && shift && key.code == 20 {
+            self.close_menu(cx);
+            return Some(self.add_tab());
+        }
+        if ctrl && shift && key.code == 17 {
+            self.close_menu(cx);
+            return Some(self.close_tab(self.active, cx));
+        }
+        if ctrl && key.key == Key::Tab {
+            self.close_menu(cx);
+            let next = if shift {
+                if self.active == 0 {
+                    self.sessions.len() - 1
+                } else {
+                    self.active - 1
                 }
-                ParseState::Csi(sequence) if sequence.len() < 64 => sequence.push(byte),
-                ParseState::Csi(_) => self.state = ParseState::Ground,
-            }
-        }
-    }
-
-    fn put(&mut self, character: char) {
-        if self.cursor.0 >= self.columns {
-            self.cursor.0 = 0;
-            self.newline();
-        }
-        let index = self.cursor.1 * self.columns + self.cursor.0;
-        self.cells[index] = Cell {
-            character,
-            ..self.style
-        };
-        self.cursor.0 += 1;
-    }
-
-    fn newline(&mut self) {
-        if self.cursor.1 + 1 < self.rows {
-            self.cursor.1 += 1;
-        } else {
-            self.scrollback
-                .push_back(self.cells[..self.columns].to_vec());
-            if self.scrollback.len() > 2000 {
-                self.scrollback.pop_front();
-            }
-            self.cells.copy_within(self.columns.., 0);
-            self.cells[(self.rows - 1) * self.columns..].fill(Cell::default());
-        }
-    }
-
-    fn csi(&mut self, bytes: &[u8], final_byte: u8) {
-        let text = std::str::from_utf8(bytes).unwrap_or("");
-        let private = text.starts_with('?');
-        let parameters = text
-            .trim_start_matches('?')
-            .split(';')
-            .map(|value| value.parse::<usize>().unwrap_or(0))
-            .collect::<Vec<_>>();
-        let parameter = |index: usize, default: usize| {
-            parameters
-                .get(index)
-                .copied()
-                .filter(|value| *value != 0)
-                .unwrap_or(default)
-        };
-        match final_byte {
-            b'A' => self.cursor.1 = self.cursor.1.saturating_sub(parameter(0, 1)),
-            b'B' => self.cursor.1 = (self.cursor.1 + parameter(0, 1)).min(self.rows - 1),
-            b'C' => self.cursor.0 = (self.cursor.0 + parameter(0, 1)).min(self.columns - 1),
-            b'D' => self.cursor.0 = self.cursor.0.saturating_sub(parameter(0, 1)),
-            b'H' | b'f' => {
-                self.cursor.1 = parameter(0, 1).saturating_sub(1).min(self.rows - 1);
-                self.cursor.0 = parameter(1, 1).saturating_sub(1).min(self.columns - 1);
-            }
-            b'J' if parameter(0, 0) == 2 => {
-                self.cells.fill(Cell::default());
-                self.cursor = (0, 0);
-            }
-            b'K' => {
-                let start = self.cursor.1 * self.columns + self.cursor.0;
-                let end = (self.cursor.1 + 1) * self.columns;
-                self.cells[start..end].fill(Cell::default());
-            }
-            b'm' => self.sgr(&parameters),
-            b'h' | b'l' if private && parameters.contains(&1049) => {
-                self.cells.fill(Cell::default());
-                self.cursor = (0, 0);
-            }
-            _ => {}
-        }
-    }
-
-    fn sgr(&mut self, parameters: &[usize]) {
-        let parameters = if parameters.is_empty() {
-            &[0][..]
-        } else {
-            parameters
-        };
-        for &value in parameters {
-            match value {
-                0 => self.style = Cell::default(),
-                1 => self.style.bold = true,
-                7 => self.style.inverse = true,
-                22 => self.style.bold = false,
-                27 => self.style.inverse = false,
-                30..=37 => self.style.foreground = (value - 30) as u8,
-                40..=47 => self.style.background = (value - 40) as u8,
-                90..=97 => self.style.foreground = (value - 90 + 8) as u8,
-                100..=107 => self.style.background = (value - 100 + 8) as u8,
-                39 => self.style.foreground = 7,
-                49 => self.style.background = 0,
-                _ => {}
-            }
-        }
-    }
-
-    fn resize(&mut self, columns: usize, rows: usize) {
-        if (columns, rows) == (self.columns, self.rows) {
-            return;
-        }
-        let mut replacement = vec![Cell::default(); columns * rows];
-        let copy_rows = rows.min(self.rows);
-        let copy_columns = columns.min(self.columns);
-        for row in 0..copy_rows {
-            replacement[row * columns..row * columns + copy_columns].copy_from_slice(
-                &self.cells[row * self.columns..row * self.columns + copy_columns],
-            );
-        }
-        self.columns = columns;
-        self.rows = rows;
-        self.cells = replacement;
-        self.cursor.0 = self.cursor.0.min(columns - 1);
-        self.cursor.1 = self.cursor.1.min(rows - 1);
-    }
-
-    fn selected_text(&self, selection: Option<(usize, usize)>) -> Option<String> {
-        let (first, last) = selection?;
-        let start = first.min(last).min(self.cells.len().saturating_sub(1));
-        let end = first.max(last).min(self.cells.len().saturating_sub(1));
-        let mut text = String::new();
-        for index in start..=end {
-            text.push(self.cells[index].character);
-            if index != end && (index + 1) % self.columns == 0 {
-                while text.ends_with(' ') {
-                    text.pop();
-                }
-                text.push('\n');
-            }
-        }
-        Some(text.trim_end().to_owned())
-    }
-}
-
-fn terminal_cell_at(terminal: &Terminal, pointer: (f64, f64)) -> Option<usize> {
-    let x = pointer.0 as i32 - 12;
-    let y = pointer.1 as i32 - 38;
-    if x < 0 || y < 0 {
-        return None;
-    }
-    let column = x as usize / 6;
-    let row = y as usize / 8;
-    (column < terminal.columns && row < terminal.rows).then_some(row * terminal.columns + column)
-}
-
-struct ViewState<'a> {
-    selection: Option<(usize, usize)>,
-    search: Option<&'a str>,
-    active_tab: usize,
-    tab_count: usize,
-}
-
-fn render(
-    window: &mut Window,
-    terminal: &Terminal,
-    width: u32,
-    height: u32,
-    view: ViewState<'_>,
-) -> io::Result<()> {
-    let tokens = window.tokens();
-    let palette = [
-        tokens.window_onyx,
-        0xffe06c75,
-        0xff98c379,
-        0xffe5c07b,
-        0xff61afef,
-        0xffc678dd,
-        0xff56b6c2,
-        tokens.text,
-        0xff5c6370,
-        0xffff7a85,
-        0xffb5e890,
-        0xffffd68a,
-        0xff7dc4ff,
-        0xffe49bff,
-        0xff72d5df,
-        tokens.text,
-    ];
-    let mut canvas = Canvas::new(width, height, tokens.window_onyx);
-    canvas.blend_rect(0, 0, width, 30, tokens.window_glass);
-    canvas.blend_rect(0, 29, width, 1, tokens.edge);
-    for tab in 0..view.tab_count {
-        let x = 12 + tab as i32 * 106;
-        canvas.blend_rect(
-            x,
-            6,
-            98,
-            24,
-            if tab == view.active_tab {
-                tokens.window_panel
             } else {
-                tokens.hover
-            },
-        );
-        if tab == view.active_tab {
-            canvas.fill_rect(x, 28, 98, 2, tokens.accent);
-        }
-        canvas.text(
-            x + 12,
-            13,
-            &format!("SHELL {}", tab + 1),
-            if tab == view.active_tab {
-                tokens.text
-            } else {
-                tokens.text_2
-            },
-            1,
-        );
-    }
-    let selection = view
-        .selection
-        .map(|(first, last)| (first.min(last), first.max(last)));
-    let active_search = view.search;
-    let search = view.search.unwrap_or("").to_ascii_lowercase();
-    for row in 0..terminal.rows {
-        let row_text = terminal.cells[row * terminal.columns..(row + 1) * terminal.columns]
-            .iter()
-            .map(|cell| cell.character)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let matches = if search.is_empty() {
-            Vec::new()
-        } else {
-            row_text
-                .match_indices(&search)
-                .map(|(start, _)| start..start + search.len())
-                .collect()
-        };
-        for column in 0..terminal.columns {
-            let cell = terminal.cells[row * terminal.columns + column];
-            let (foreground, background) = if cell.inverse {
-                (cell.background, cell.foreground)
-            } else {
-                (cell.foreground, cell.background)
+                (self.active + 1) % self.sessions.len()
             };
-            let x = 12 + column as i32 * 6;
-            let y = 38 + row as i32 * 8;
-            let index = row * terminal.columns + column;
-            let selected = selection.is_some_and(|(start, end)| (start..=end).contains(&index));
-            let search_match = matches.iter().any(|range| range.contains(&column));
-            if selected || search_match {
-                canvas.blend_rect(
-                    x,
-                    y,
-                    6,
-                    8,
-                    if selected {
-                        rgba(tokens.accent & 0xff_ffff, 96)
-                    } else {
-                        rgba(tokens.warn & 0xff_ffff, 96)
-                    },
-                );
-            } else if background != 0 {
-                canvas.fill_rect(x, y, 6, 8, palette[background as usize]);
+            return Some(self.select_tab(next));
+        }
+        if ctrl && shift && key.code == 46 {
+            if let Some(text) = self.sessions[self.active]
+                .terminal
+                .selected_text(self.selection)
+            {
+                cx.set_clipboard(text);
             }
-            if cell.character != ' ' {
-                let color = palette[foreground as usize];
-                canvas.text(x, y, &cell.character.to_string(), color, 1);
-                if cell.bold {
-                    canvas.text(x + 1, y, &cell.character.to_string(), color, 1);
+            return Some(Redraw::None);
+        }
+        if ctrl && shift && key.code == 47 {
+            cx.request_clipboard();
+            return Some(Redraw::None);
+        }
+        if ctrl && shift && key.code == 33 {
+            self.close_menu(cx);
+            let was_searching = self.searching;
+            self.searching = true;
+            self.search.clear();
+            self.search_matches.clear();
+            self.search_match_idx = 0;
+            if !was_searching {
+                self.sync_terminal_size();
+            }
+            return Some(Redraw::View);
+        }
+        if shift && matches!(key.key, Key::PageUp | Key::PageDown | Key::Home | Key::End) {
+            let half = (self.sessions[self.active].terminal.rows / 2).max(1);
+            let changed = match key.key {
+                Key::PageUp => self.sessions[self.active].terminal.scroll_up(half),
+                Key::PageDown => self.sessions[self.active].terminal.scroll_down(half),
+                Key::Home => self.sessions[self.active].terminal.scroll_to_top(),
+                Key::End => self.sessions[self.active].terminal.scroll_to_bottom(),
+                _ => false,
+            };
+            if changed {
+                self.scroll_activity = self.scroll_activity.wrapping_add(1);
+                return Some(Redraw::View);
+            }
+            return Some(Redraw::None);
+        }
+
+        if self.searching {
+            match key.key {
+                Key::Escape => {
+                    self.searching = false;
+                    self.search.clear();
+                    self.search_matches.clear();
+                    self.sync_terminal_size();
+                    return Some(Redraw::View);
+                }
+                Key::Enter => {
+                    self.step_search(!shift);
+                    return Some(Redraw::View);
+                }
+                Key::Backspace => {
+                    self.search.pop();
+                    self.refresh_search(true);
+                    return Some(Redraw::View);
+                }
+                _ => {
+                    if let Some(ch) = key.text
+                        && !ctrl
+                        && !key.modifiers.alt
+                    {
+                        self.search.push(ch);
+                        self.refresh_search(true);
+                        return Some(Redraw::View);
+                    }
                 }
             }
+            return Some(Redraw::None);
+        }
+
+        if let Some(bytes) = key_bytes(key.code, key.modifiers) {
+            self.close_menu(cx);
+            let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
+            if let Some(pty) = self.sessions[self.active].pty.as_ref() {
+                let _ = pty.master().write_all(&bytes);
+            }
+            if scrolled {
+                self.scroll_activity = self.scroll_activity.wrapping_add(1);
+                return Some(Redraw::View);
+            }
+        }
+        Some(Redraw::None)
+    }
+
+    fn on_surface_close(&mut self, surface: SurfaceId, cx: &mut UpdateCx) {
+        if surface == CONTEXT_MENU_SURFACE {
+            self.close_menu(cx);
+        } else {
+            cx.quit();
         }
     }
-    let cursor_x = 12 + terminal.cursor.0 as i32 * 6;
-    let cursor_y = 38 + terminal.cursor.1 as i32 * 8;
-    canvas.fill_rect(cursor_x, cursor_y + 7, 5, 1, tokens.accent);
-    if let Some(query) = active_search {
-        let find_y = height.saturating_sub(30) as i32;
-        canvas.blend_rect(0, find_y, width, 30, tokens.window_glass);
-        canvas.blend_rect(0, find_y, width, 1, tokens.edge);
-        canvas.text(
-            12,
-            height.saturating_sub(20) as i32,
-            "FIND:",
-            tokens.accent,
-            1,
+
+    fn view(&self, cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
+        let tab_items: Vec<TabItem<Msg>> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(idx, session)| {
+                let label = session
+                    .terminal
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Shell {}", idx + 1));
+                TabItem::new(
+                    format!("onyx_tab_{}", session.id),
+                    label,
+                    Msg::SelectTab(idx),
+                )
+                .with_icon(IconName::Terminal)
+                .on_close(Msg::CloseTab(idx))
+                .on_hover(Msg::HoverTab(Some(idx)), Msg::HoverTab(None))
+            })
+            .collect();
+
+        let tabs_node = Tabs::pills(tab_items, self.active)
+            .hovered(self.hovered_tab)
+            .on_new(Msg::NewTab)
+            .build(cx.breakpoint());
+
+        let term = &self.sessions[self.active].terminal;
+        let search_query = self
+            .searching
+            .then(|| Arc::<str>::from(self.search.as_str()));
+        let active_match = if self.searching {
+            self.search_matches.get(self.search_match_idx).copied()
+        } else {
+            None
+        };
+        let grid_widget = TerminalGrid::from_terminal(
+            self.sessions[self.active].id,
+            term,
+            self.cell_size,
+            self.selection,
+            search_query,
+            active_match,
         );
-        canvas.text(54, height.saturating_sub(20) as i32, query, tokens.text, 1);
-    }
-    window.set_glass_regions(&[GlassRegion {
-        rect: Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        },
-        radius: Theme::WINDOW_RADIUS,
-        kind: GlassKind::Onyx,
-    }])?;
-    window.draw_argb(width, height, canvas.pixels())
-}
+        let grid_node = Node::custom(Arc::new(grid_widget))
+            .fill_width()
+            .fill_height()
+            .key("terminal_grid")
+            .on_pointer_down(Msg::PointerDown)
+            .on_pointer_drag(Msg::PointerDrag)
+            .on_pointer_up(Msg::PointerUp)
+            .on_secondary_at(Msg::OpenMenu)
+            .on_long_press_at(Msg::OpenMenu);
 
-fn key_bytes(key: u32, modifiers: u32) -> Option<Vec<u8>> {
-    let shifted = modifiers & 1 != 0;
-    let control = modifiers & 4 != 0;
-    let mut value = match key {
-        1 => return Some(vec![0x1b]),
-        14 => return Some(vec![0x7f]),
-        15 => return Some(vec![b'\t']),
-        28 => return Some(vec![b'\r']),
-        57 => b' ',
-        103 => return Some(b"\x1b[A".to_vec()),
-        108 => return Some(b"\x1b[B".to_vec()),
-        105 => return Some(b"\x1b[D".to_vec()),
-        106 => return Some(b"\x1b[C".to_vec()),
-        _ => key_ascii(key, shifted)?,
-    };
-    if control && value.is_ascii_alphabetic() {
-        value = value.to_ascii_uppercase() & 0x1f;
-    }
-    Some(vec![value])
-}
+        let scrollbar_node = Node::scrollbar(
+            Scrollbar::vertical(
+                term.scroll_offset_from_top() as f32,
+                term.rows as f32,
+                term.total_lines() as f32,
+            )
+            .activity(self.scroll_activity)
+            .on_scroll_to(Msg::ScrollTo),
+        )
+        .align_self(Align::End)
+        .fill_height()
+        .key("terminal_scrollbar");
 
-fn key_ascii(key: u32, shifted: bool) -> Option<u8> {
-    let normal = match key {
-        2..=10 => b"123456789"[(key - 2) as usize],
-        11 => b'0',
-        16..=25 => b"qwertyuiop"[(key - 16) as usize],
-        30..=38 => b"asdfghjkl"[(key - 30) as usize],
-        44..=50 => b"zxcvbnm"[(key - 44) as usize],
-        12 => b'-',
-        13 => b'=',
-        26 => b'[',
-        27 => b']',
-        39 => b';',
-        40 => b'\'',
-        43 => b'\\',
-        51 => b',',
-        52 => b'.',
-        53 => b'/',
-        _ => return None,
-    };
-    if shifted {
-        Some(match normal {
-            b'a'..=b'z' => normal.to_ascii_uppercase(),
-            b'1' => b'!',
-            b'2' => b'@',
-            b'3' => b'#',
-            b'4' => b'$',
-            b'5' => b'%',
-            b'6' => b'^',
-            b'7' => b'&',
-            b'8' => b'*',
-            b'9' => b'(',
-            b'0' => b')',
-            b'-' => b'_',
-            b'=' => b'+',
-            b'[' => b'{',
-            b']' => b'}',
-            b';' => b':',
-            b'\'' => b'"',
-            b'\\' => b'|',
-            b',' => b'<',
-            b'.' => b'>',
-            b'/' => b'?',
-            _ => normal,
-        })
-    } else {
-        Some(normal)
+        let body_stack = Node::stack(Stack::new(vec![grid_node, scrollbar_node]))
+            .grow(1.0)
+            .fill_width()
+            .on_scroll(Msg::ScrollUp, Msg::ScrollDown)
+            .key("grid_stack");
+
+        let mut children = Vec::with_capacity(3);
+        if let Some(tabs) = tabs_node {
+            children.push(tabs);
+        }
+        children.push(body_stack);
+        if self.searching {
+            children.push(self.view_find_bar());
+        }
+
+        Node::panel_box(
+            PanelBox::new(Node::column(Column::new(children)))
+                .with_radii(Radii::ZERO)
+                .with_glass(WidgetGlass::Onyx),
+        )
+        .fill_width()
+        .fill_height()
+        .key("onyx_root")
+    }
+
+    fn view_surface(&self, surface: SurfaceId, cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
+        if surface == CONTEXT_MENU_SURFACE {
+            self.view_context_menu()
+        } else {
+            self.view(cx)
+        }
+    }
+
+    fn update(&mut self, msg: Self::Msg, cx: &mut UpdateCx) -> Redraw {
+        match msg {
+            Msg::SelectTab(idx) => {
+                self.close_menu(cx);
+                self.select_tab(idx)
+            }
+            Msg::CloseTab(idx) => {
+                self.close_menu(cx);
+                self.close_tab(idx, cx)
+            }
+            Msg::HoverTab(hovered) => {
+                if self.hovered_tab != hovered {
+                    self.hovered_tab = hovered;
+                    Redraw::View
+                } else {
+                    Redraw::None
+                }
+            }
+            Msg::NewTab => {
+                self.close_menu(cx);
+                self.add_tab()
+            }
+            Msg::ScrollUp => {
+                self.close_menu(cx);
+                if self.sessions[self.active].terminal.scroll_up(3) {
+                    self.scroll_activity = self.scroll_activity.wrapping_add(1);
+                    Redraw::View
+                } else {
+                    Redraw::None
+                }
+            }
+            Msg::ScrollDown => {
+                self.close_menu(cx);
+                if self.sessions[self.active].terminal.scroll_down(3) {
+                    self.scroll_activity = self.scroll_activity.wrapping_add(1);
+                    Redraw::View
+                } else {
+                    Redraw::None
+                }
+            }
+            Msg::ScrollTo(fraction) => {
+                if self.sessions[self.active]
+                    .terminal
+                    .scroll_to_fraction(fraction)
+                {
+                    self.scroll_activity = self.scroll_activity.wrapping_add(1);
+                    Redraw::View
+                } else {
+                    Redraw::None
+                }
+            }
+            Msg::PointerDown(local) => {
+                self.close_menu(cx);
+                let term = &self.sessions[self.active].terminal;
+                if let Some((col, row)) =
+                    hit_test_cell(local, self.cell_size, term.columns, term.rows)
+                {
+                    let abs_line = term.top_abs_line() + row as u64;
+                    self.selection = Some(((abs_line, col), (abs_line, col)));
+                    self.selecting = true;
+                    Redraw::View
+                } else if self.selection.take().is_some() {
+                    self.selecting = false;
+                    Redraw::View
+                } else {
+                    Redraw::None
+                }
+            }
+            Msg::PointerDrag(local) => {
+                if !self.selecting {
+                    return Redraw::None;
+                }
+                let term = &self.sessions[self.active].terminal;
+                if let Some((col, row)) =
+                    hit_test_cell(local, self.cell_size, term.columns, term.rows)
+                {
+                    let abs_line = term.top_abs_line() + row as u64;
+                    if let Some((anchor, prev_end)) = self.selection
+                        && prev_end != (abs_line, col)
+                    {
+                        self.selection = Some((anchor, (abs_line, col)));
+                        return Redraw::View;
+                    }
+                }
+                Redraw::None
+            }
+            Msg::PointerUp(_) => {
+                self.selecting = false;
+                if let Some((a, b)) = self.selection
+                    && a == b
+                {
+                    self.selection = None;
+                    Redraw::View
+                } else {
+                    Redraw::None
+                }
+            }
+            Msg::OpenMenu(pos) => {
+                self.open_menu(pos, cx);
+                Redraw::None
+            }
+            Msg::MenuCopy => {
+                self.close_menu(cx);
+                if let Some(text) = self.sessions[self.active]
+                    .terminal
+                    .selected_text(self.selection)
+                {
+                    cx.set_clipboard(text);
+                }
+                Redraw::None
+            }
+            Msg::MenuPaste => {
+                self.close_menu(cx);
+                cx.request_clipboard();
+                Redraw::None
+            }
+            Msg::MenuFind => {
+                self.close_menu(cx);
+                let was_searching = self.searching;
+                self.searching = true;
+                self.search.clear();
+                self.search_matches.clear();
+                self.search_match_idx = 0;
+                if !was_searching {
+                    self.sync_terminal_size();
+                }
+                Redraw::View
+            }
+            Msg::FindPrev => {
+                self.step_search(false);
+                Redraw::View
+            }
+            Msg::FindNext => {
+                self.step_search(true);
+                Redraw::View
+            }
+            Msg::FindClose => {
+                self.searching = false;
+                self.search.clear();
+                self.search_matches.clear();
+                self.sync_terminal_size();
+                Redraw::View
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crystal_renderer::{GlassKind, SoftwareFont, Tokens};
+    use crystal_ui::HeadlessSurface;
+    use crystal_ui::anim::{SCROLLBAR_FADE_DURATION, SCROLLBAR_HOLD_DURATION};
+    use crystal_ui::event::Modifiers;
+    use crystal_ui::theme::collect_glass_regions;
+    use crystal_ui::tree::WidgetId;
     use std::time::Duration;
 
-    #[test]
-    fn parses_cursor_color_clear_and_scrollback() {
-        let mut terminal = Terminal::new(5, 2);
-        terminal.feed(b"one\n\r\x1b[31mred\x1b[0m\n\rnext");
-        assert_eq!(terminal.scrollback.len(), 1);
-        assert_eq!(terminal.cells[0].character, 'r');
-        assert_eq!(terminal.cells[0].foreground, 1);
-        assert_eq!(terminal.cells[5].character, 'n');
-        terminal.feed(b"\x1b[2J");
-        assert!(terminal.cells.iter().all(|cell| *cell == Cell::default()));
+    fn test_app(tabs: usize, command: Option<&str>) -> OnyxApp {
+        let mut app = OnyxApp::new(command.map(str::to_owned), tabs, false).unwrap();
+        app.config = None;
+        app.config_watcher = None;
+        app
     }
 
-    #[test]
-    fn maps_physical_keys_with_shift_and_control() {
-        assert_eq!(key_bytes(30, 0), Some(vec![b'a']));
-        assert_eq!(key_bytes(30, 1), Some(vec![b'A']));
-        assert_eq!(key_bytes(46, 4), Some(vec![3]));
-        assert_eq!(key_bytes(103, 0), Some(b"\x1b[A".to_vec()));
-    }
+    fn minimal_mono_ttf() -> Vec<u8> {
+        let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12];
+        let u16_be = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+        let i16_be = |b: &mut Vec<u8>, v: i16| b.extend_from_slice(&v.to_be_bytes());
+        let u32_be = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 32);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0x007E);
+        u16_be(&mut cmap, 0xFFFF);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0x0020);
+        u16_be(&mut cmap, 0xFFFF);
+        i16_be(&mut cmap, -31);
+        i16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0);
 
-    #[test]
-    fn extracts_multiline_pointer_selection() {
-        let mut terminal = Terminal::new(5, 2);
-        terminal.feed(b"hello\r\nworld");
-        assert_eq!(
-            terminal.selected_text(Some((0, 9))).as_deref(),
-            Some("hello\nworld")
-        );
-        assert_eq!(terminal_cell_at(&terminal, (12.0, 38.0)), Some(0));
-        assert_eq!(terminal_cell_at(&terminal, (42.0, 38.0)), None);
-    }
+        let mut head = vec![
+            0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x5F, 0x0F, 0x3C, 0xF5, 0, 3,
+        ];
+        u16_be(&mut head, 1000);
+        head.resize(54, 0);
+        head[51] = 1;
 
-    #[test]
-    fn pty_runs_the_configured_shell_and_carries_output() {
-        let pty = Pty::spawn(80, 24, None).unwrap();
-        pty.master()
-            .write_all(b"printf 'ONYX_PTY_OK\\n'; exit\n")
-            .unwrap();
-        let started = std::time::Instant::now();
-        let mut output = Vec::new();
-        let mut buffer = [0u8; 1024];
-        while started.elapsed() < Duration::from_secs(2) {
-            match pty.master().read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    output.extend_from_slice(&buffer[..count]);
-                    if output.windows(11).any(|window| window == b"ONYX_PTY_OK") {
-                        return;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("PTY read failed: {error}"),
+        let mut hhea = vec![0, 1, 0, 0];
+        i16_be(&mut hhea, 800);
+        i16_be(&mut hhea, -200);
+        hhea.resize(34, 0);
+        u16_be(&mut hhea, 96);
+
+        let mut hmtx = Vec::new();
+        for _ in 0..96 {
+            u16_be(&mut hmtx, 600);
+            i16_be(&mut hmtx, 0);
+        }
+
+        let mut maxp = Vec::new();
+        u32_be(&mut maxp, 0x0001_0000);
+        u16_be(&mut maxp, 96);
+        maxp.resize(32, 0);
+
+        let tables: [(&[u8; 4], Vec<u8>); 7] = [
+            (b"cmap", cmap),
+            (b"glyf", vec![0; 4]),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", vec![0; 97 * 4]),
+            (b"maxp", maxp),
+        ];
+        let mut out = Vec::new();
+        u32_be(&mut out, 0x0001_0000);
+        u16_be(&mut out, tables.len() as u16);
+        u16_be(&mut out, 64);
+        u16_be(&mut out, 2);
+        u16_be(&mut out, 0);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            u32_be(&mut out, 0);
+            u32_be(&mut out, offset as u32);
+            u32_be(&mut out, data.len() as u32);
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
             }
         }
-        panic!("shell output missing: {}", String::from_utf8_lossy(&output));
+        out
+    }
+
+    fn make_host(width: u32, height: u32, luma: f32) -> (HeadlessSurface<Msg>, OnyxApp) {
+        let font = SoftwareFont::from_bytes(minimal_mono_ttf()).unwrap();
+        let mut surface = HeadlessSurface::new(width, height, Scale::ONE, font);
+        let tokens = Tokens::derive(luma, None, None, true);
+        surface.set_tokens(tokens);
+        let mut app = test_app(1, Some("true"));
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.on_configure(
+            SurfaceId::PRIMARY,
+            Size::new(width as f32, height as f32),
+            Scale::ONE,
+            &surface.text,
+            &mut cx,
+        );
+        (surface, app)
+    }
+
+    #[test]
+    fn onyx_glass_region_is_declared_once_across_whole_window() {
+        let (mut surface, app) = make_host(760, 470, 0.12);
+        surface.render_app(&app);
+        let regions = collect_glass_regions(
+            &surface.surface.tree,
+            Scale::ONE,
+            crystal_renderer::Rect {
+                x: 0,
+                y: 0,
+                width: 760,
+                height: 470,
+            },
+        );
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].kind, GlassKind::Onyx);
+        assert_eq!(regions[0].rect.width, 760);
+        assert_eq!(regions[0].rect.height, 470);
+    }
+
+    #[test]
+    fn terminal_grid_damages_only_changed_row() {
+        let (mut surface, mut app) = make_host(760, 470, 0.84);
+        app.sessions[0].terminal.feed(b"row 0\r\nrow 1\r\nrow 2");
+        surface.render_app(&app);
+
+        // Edit row 3 without moving anything above it: damage covers row 2..3 only, not whole window.
+        app.sessions[0].terminal.feed(b"\r\nrow 3");
+        let frame = surface.render_app(&app);
+        assert_eq!(frame.damage.len(), 1);
+        let band = frame.damage[0];
+        assert!(
+            band.height <= (app.cell_size.height * 2.0 + 4.0) as u32,
+            "expected compact row damage, got {band:?}"
+        );
+        assert!(band.y >= app.cell_size.height as i32);
+    }
+
+    #[test]
+    fn tabs_hidden_with_one_revealed_with_ctrl_shift_t_and_middle_click_closes() {
+        let (mut surface, mut app) = make_host(760, 470, 0.12);
+        surface.render_app(&app);
+        assert!(
+            !surface
+                .surface
+                .tree
+                .contains(WidgetId::from_str("tabs_bar"))
+        );
+
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ev = KeyEvent::new(20, true, ctrl_shift);
+        assert_eq!(
+            app.on_key(SurfaceId::PRIMARY, &ev, &mut cx),
+            Some(Redraw::View)
+        );
+        assert_eq!(app.sessions.len(), 2);
+        assert_eq!(app.active, 1);
+
+        surface.render_app(&app);
+        assert!(
+            surface
+                .surface
+                .tree
+                .contains(WidgetId::from_str("tabs_bar"))
+        );
+        let pill_0_id = WidgetId::from_str(&format!("onyx_tab_{}", app.sessions[0].id));
+        let pill_0_rect = surface.surface.tree.rect_of(pill_0_id).unwrap();
+
+        // Middle-click tab 0 pill -> closes tab 0 and hides the tab bar again.
+        surface.pointer_move(pill_0_rect.x + 12.0, pill_0_rect.center().y);
+        surface.pointer_button(PointerButton::Middle, true);
+        let msgs = surface.pointer_button(PointerButton::Middle, false);
+        assert_eq!(msgs, vec![Msg::CloseTab(0)]);
+        for msg in msgs {
+            app.update(msg, &mut cx);
+        }
+        assert_eq!(app.sessions.len(), 1);
+        surface.render_app(&app);
+        assert!(
+            !surface
+                .surface
+                .tree
+                .contains(WidgetId::from_str("tabs_bar"))
+        );
+    }
+
+    #[test]
+    fn scrollback_overlay_scrollbar_appears_on_scroll_and_auto_hides() {
+        let (mut surface, mut app) = make_host(760, 470, 0.12);
+        for i in 0..80 {
+            app.sessions[0]
+                .terminal
+                .feed(format!("history line {i}\r\n").as_bytes());
+        }
+        surface.render_app(&app);
+        let sb_id = WidgetId::from_str("terminal_scrollbar");
+        let idx = surface.surface.tree.index_of(sb_id).unwrap();
+        assert_eq!(
+            surface
+                .surface
+                .tree
+                .node(idx)
+                .unwrap()
+                .state
+                .scrollbar_opacity
+                .value(surface.now),
+            0.0
+        );
+
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(app.update(Msg::ScrollUp, &mut cx), Redraw::View);
+        surface.render_app(&app);
+        surface.advance(Duration::from_millis(90));
+        surface.render_dirty();
+        assert!(
+            surface
+                .surface
+                .tree
+                .node(idx)
+                .unwrap()
+                .state
+                .scrollbar_opacity
+                .value(surface.now)
+                > 0.5
+        );
+
+        surface.advance(SCROLLBAR_HOLD_DURATION + Duration::from_millis(20));
+        surface.render_dirty();
+        surface.advance(SCROLLBAR_FADE_DURATION + Duration::from_millis(20));
+        surface.render_dirty();
+        assert_eq!(
+            surface
+                .surface
+                .tree
+                .node(idx)
+                .unwrap()
+                .state
+                .scrollbar_opacity
+                .value(surface.now),
+            0.0
+        );
+        assert_eq!(
+            surface
+                .surface
+                .tree
+                .next_scrollbar_deadline(surface.now, surface.surface.motion_policy),
+            None
+        );
+    }
+
+    #[test]
+    fn context_menu_opens_and_closes_and_super_keys_pass_through() {
+        let (mut surface, mut app) = make_host(760, 470, 0.84);
+        surface.render_app(&app);
+
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        // Super shortcut must never be consumed by Onyx.
+        let super_q = KeyEvent::new(
+            16,
+            true,
+            Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(app.on_key(SurfaceId::PRIMARY, &super_q, &mut cx), None);
+
+        // Right-click opens popup surface.
+        let grid_rect = surface
+            .surface
+            .tree
+            .rect_of(WidgetId::from_str("terminal_grid"))
+            .unwrap();
+        surface.pointer_move(grid_rect.center().x, grid_rect.center().y);
+        surface.pointer_button(PointerButton::Right, true);
+        let msgs = surface.pointer_button(PointerButton::Right, false);
+        assert_eq!(msgs, vec![Msg::OpenMenu(grid_rect.center())]);
+        for msg in msgs {
+            app.update(msg, &mut cx);
+        }
+        assert!(app.menu_open);
+        assert_eq!(cx.opened(), vec![CONTEXT_MENU_SURFACE]);
+
+        let surf_w = MENU_WIDTH as u32 + SHADOW_SIDE as u32 * 2;
+        let surf_h = MENU_HEIGHT as u32 + SHADOW_TOP as u32 + SHADOW_BOTTOM as u32;
+        let mut menu_surface = HeadlessSurface::new(
+            surf_w,
+            surf_h,
+            Scale::ONE,
+            SoftwareFont::from_bytes(minimal_mono_ttf()).unwrap(),
+        );
+        let mut menu_cx = ViewCx::new(
+            CONTEXT_MENU_SURFACE,
+            &menu_surface.surface.theme,
+            Size::new(surf_w as f32, surf_h as f32),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            menu_surface.surface.motion_policy,
+        );
+        let menu_node = app.view_surface(CONTEXT_MENU_SURFACE, &mut menu_cx);
+        let menu_frame = menu_surface.render_node(menu_node);
+        assert_eq!(menu_frame.width, surf_w);
+        assert_eq!(menu_frame.height, surf_h);
+
+        let mut close_cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        let esc = KeyEvent::new(1, true, Modifiers::default());
+        assert_eq!(
+            app.on_key(SurfaceId::PRIMARY, &esc, &mut close_cx),
+            Some(Redraw::View)
+        );
+        assert!(!app.menu_open);
+        assert_eq!(close_cx.closed(), vec![CONTEXT_MENU_SURFACE]);
+    }
+
+    #[test]
+    fn find_and_selection_copy_work_across_scrollback_and_screen() {
+        let (mut surface, mut app) = make_host(760, 470, 0.12);
+        for i in 0..40 {
+            let line = if i == 2 {
+                "early needle here\r\n".to_owned()
+            } else {
+                format!("filler line {i}\r\n")
+            };
+            app.sessions[0].terminal.feed(line.as_bytes());
+        }
+        app.sessions[0].terminal.feed(b"hello world needle");
+        surface.render_app(&app);
+
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        // Ctrl+Shift+F opens the Find bar.
+        assert_eq!(
+            app.on_key(
+                SurfaceId::PRIMARY,
+                &KeyEvent::new(33, true, ctrl_shift),
+                &mut cx
+            ),
+            Some(Redraw::View)
+        );
+        surface.render_app(&app);
+        assert!(
+            surface
+                .surface
+                .tree
+                .contains(WidgetId::from_str("find_bar"))
+        );
+
+        // Type "needle" (codes: n=49, e=18, e=18, d=32, l=38, e=18).
+        for (code, ch) in [
+            (49, 'n'),
+            (18, 'e'),
+            (18, 'e'),
+            (32, 'd'),
+            (38, 'l'),
+            (18, 'e'),
+        ] {
+            let mut ev = KeyEvent::new(code, true, Modifiers::default());
+            ev.text = Some(ch);
+            assert_eq!(
+                app.on_key(SurfaceId::PRIMARY, &ev, &mut cx),
+                Some(Redraw::View)
+            );
+        }
+        assert_eq!(app.search, "needle");
+        assert_eq!(app.search_matches.len(), 2);
+        assert_eq!(app.search_match_idx, 1);
+
+        // Shift+Enter steps backward to scrollback match #0 and scrolls to reveal it.
+        assert_eq!(
+            app.on_key(
+                SurfaceId::PRIMARY,
+                &KeyEvent::new(
+                    28,
+                    true,
+                    Modifiers {
+                        shift: true,
+                        ..Modifiers::default()
+                    },
+                ),
+                &mut cx,
+            ),
+            Some(Redraw::View)
+        );
+        assert_eq!(app.search_match_idx, 0);
+        assert!(app.sessions[0].terminal.scroll_from_bottom() > 0);
+
+        // Msg::FindNext wraps forward to match #1, and Msg::FindClose closes.
+        assert_eq!(app.update(Msg::FindNext, &mut cx), Redraw::View);
+        assert_eq!(app.search_match_idx, 1);
+        assert_eq!(app.update(Msg::FindClose, &mut cx), Redraw::View);
+        surface.render_app(&app);
+        assert!(
+            !surface
+                .surface
+                .tree
+                .contains(WidgetId::from_str("find_bar"))
+        );
+
+        // Drag selection over "hello" on the bottom screen line and copy with Ctrl+Shift+C.
+        app.sessions[0].terminal.scroll_to_bottom();
+        surface.render_app(&app);
+        let grid_rect = surface
+            .surface
+            .tree
+            .rect_of(WidgetId::from_str("terminal_grid"))
+            .unwrap();
+        let bottom_row = app.sessions[0].terminal.cursor.1 as f32;
+        let y = grid_rect.y + GRID_PADDING.top + (bottom_row + 0.5) * app.cell_size.height;
+        let x0 = grid_rect.x + GRID_PADDING.left + 0.5 * app.cell_size.width;
+        let x1 = grid_rect.x + GRID_PADDING.left + 4.5 * app.cell_size.width;
+
+        surface.pointer_move(x0, y);
+        for msg in surface.pointer_button(PointerButton::Left, true) {
+            app.update(msg, &mut cx);
+        }
+        for msg in surface.pointer_move(x1, y) {
+            app.update(msg, &mut cx);
+        }
+        for msg in surface.pointer_button(PointerButton::Left, false) {
+            app.update(msg, &mut cx);
+        }
+
+        let mut copy_cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(
+            app.on_key(
+                SurfaceId::PRIMARY,
+                &KeyEvent::new(46, true, ctrl_shift),
+                &mut copy_cx,
+            ),
+            Some(Redraw::None)
+        );
+        assert_eq!(copy_cx.clipboard_sets(), vec!["hello"]);
     }
 }

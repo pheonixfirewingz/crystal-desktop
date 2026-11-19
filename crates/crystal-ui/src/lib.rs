@@ -129,6 +129,25 @@ pub struct ViewCx<'a, Msg> {
 }
 
 impl<'a, Msg> ViewCx<'a, Msg> {
+    pub fn new(
+        surface: SurfaceId,
+        theme: &'a Theme,
+        viewport: Size,
+        scale: Scale,
+        breakpoint: Breakpoint,
+        motion_policy: MotionPolicy,
+    ) -> Self {
+        Self {
+            surface,
+            theme,
+            viewport,
+            scale,
+            breakpoint,
+            motion_policy,
+            _marker: PhantomData,
+        }
+    }
+
     pub fn surface(&self) -> SurfaceId {
         self.surface
     }
@@ -180,6 +199,8 @@ enum SurfaceAction {
     Opacity(SurfaceId, f32),
     Fit(SurfaceId, Fit),
     ShellRequest(u16, Vec<WireArg>),
+    SetClipboard(String),
+    RequestClipboard,
 }
 
 /// Placement of a shell surface whose height follows its content: `x` and
@@ -325,6 +346,34 @@ impl UpdateCx {
         self.actions.push(SurfaceAction::ShellRequest(opcode, args));
     }
 
+    /// Offers UTF-8 `text` as the Wayland clipboard selection.
+    pub fn set_clipboard(&mut self, text: impl Into<String>) {
+        self.actions.push(SurfaceAction::SetClipboard(text.into()));
+    }
+
+    /// Requests the current Wayland clipboard text, delivered via [`App::on_clipboard`].
+    pub fn request_clipboard(&mut self) {
+        self.actions.push(SurfaceAction::RequestClipboard);
+    }
+
+    /// Clipboard payloads queued by the app (tests).
+    pub fn clipboard_sets(&self) -> Vec<&str> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                SurfaceAction::SetClipboard(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether clipboard text was requested (tests).
+    pub fn clipboard_requested(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| matches!(action, SurfaceAction::RequestClipboard))
+    }
+
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
         self.motion_policy = Some(policy);
     }
@@ -362,6 +411,26 @@ pub trait App {
 
     /// Called once after the initial surfaces exist, before the first wait.
     fn init(&mut self, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when `surface` receives a Wayland configure (including initial
+    /// configuration and subsequent resizes), with logical `viewport`, `scale`,
+    /// and the active `TextEngine` for measuring fonts.
+    fn on_configure(
+        &mut self,
+        _surface: SurfaceId,
+        _viewport: Size,
+        _scale: Scale,
+        _text: &TextEngine,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when an asynchronous clipboard read completes after
+    /// [`UpdateCx::request_clipboard`].
+    fn on_clipboard(&mut self, _text: String, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
 
@@ -609,6 +678,7 @@ impl<Msg> SurfaceState<Msg> {
     {
         let viewport = self.viewport_logical();
         let bp = self.breakpoint();
+        self.tree.arm_pending_scrollbars(now, self.motion_policy);
         if self.tree.has_layout_dirty() {
             layout_tree(&mut self.tree, viewport, self.scale, bp, text, &self.theme);
         }
@@ -710,6 +780,23 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
         self.surface.reconcile(node);
         self.surface
             .render(&mut self.text, &mut self.icons, self.now)
+    }
+
+    pub fn view_cx(&self, surface: SurfaceId) -> ViewCx<'_, Msg> {
+        ViewCx::new(
+            surface,
+            &self.surface.theme,
+            self.surface.viewport_logical(),
+            self.surface.scale,
+            self.surface.breakpoint(),
+            self.surface.motion_policy,
+        )
+    }
+
+    pub fn render_app<A: App<Msg = Msg>>(&mut self, app: &A) -> RenderedFrame {
+        let mut cx = self.view_cx(self.surface.id);
+        let node = app.view_surface(self.surface.id, &mut cx);
+        self.render_node(node)
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> Vec<Msg> {
@@ -909,6 +996,14 @@ pub fn run_with_options<A: App>(
                 } => {
                     if let Some(st) = surfaces.get_mut(&surface) {
                         st.configure(width, height, options.scale);
+                        let viewport = st.viewport_logical();
+                        let scale = st.scale;
+                        let mut cx = UpdateCx::new(surface);
+                        let redraw = app.on_configure(surface, viewport, scale, &text, &mut cx);
+                        if let Some(st) = surfaces.get_mut(&surface) {
+                            mark_one(st, redraw);
+                        }
+                        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                     }
                 }
                 RuntimeEvent::Theme {
@@ -1126,6 +1221,14 @@ pub fn run_with_options<A: App>(
 
         if !running {
             break;
+        }
+
+        // 1b. Drain any completed clipboard paste transfer.
+        if let Some(clip_text) = runtime.take_clipboard_text()? {
+            let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+            let redraw = app.on_clipboard(clip_text, &mut cx);
+            app_redraw = app_redraw.max(redraw);
+            apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
         }
 
         // 2. Dispatch ready App::sources().
@@ -1461,6 +1564,12 @@ fn process_surface_actions<Msg>(
                 }
             }
             SurfaceAction::ShellRequest(opcode, args) => runtime.shell_request(opcode, &args)?,
+            SurfaceAction::SetClipboard(text) => {
+                let _ = runtime.set_clipboard_text(&text);
+            }
+            SurfaceAction::RequestClipboard => {
+                let _ = runtime.request_clipboard_text();
+            }
         }
     }
     Ok(())

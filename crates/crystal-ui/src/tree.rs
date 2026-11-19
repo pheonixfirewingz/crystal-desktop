@@ -10,10 +10,12 @@ use crate::layout::{
 use crate::text::TextLayout;
 use crate::theme::WidgetGlass;
 use crate::widgets::{
-    Button, Chip, Divider, Icon, IconButton, Interaction, Label, LeafDiff, LeafWidget,
+    Button, Chip, Custom, CustomDiff, CustomWidget, Divider, Icon, IconButton, Interaction, Label,
+    LeafDiff, LeafWidget, Scrollbar,
 };
 use crystal_renderer::{GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Stable identifier for a retained widget node across `view()` rebuilds.
@@ -242,6 +244,14 @@ impl<Msg> Node<Msg> {
         Self::leaf(LeafWidget::Avatar(avatar))
     }
 
+    pub fn scrollbar(scrollbar: Scrollbar<Msg>) -> Self {
+        Self::leaf(LeafWidget::Scrollbar(scrollbar))
+    }
+
+    pub fn custom(widget: Arc<dyn CustomWidget>) -> Self {
+        Self::leaf(LeafWidget::Custom(Custom(widget)))
+    }
+
     fn interaction_mut(&mut self) -> &mut Interaction<Msg> {
         self.interaction.get_or_insert_with(Box::default)
     }
@@ -254,6 +264,11 @@ impl<Msg> Node<Msg> {
 
     pub fn on_double_click(mut self, msg: Msg) -> Self {
         self.interaction_mut().double_click = Some(msg);
+        self
+    }
+
+    pub fn on_long_press(mut self, msg: Msg) -> Self {
+        self.interaction_mut().long_press = Some(msg);
         self
     }
 
@@ -289,6 +304,36 @@ impl<Msg> Node<Msg> {
     /// before release sends `swipe(dx, dy)` instead of the click.
     pub fn on_swipe(mut self, swipe: fn(f32, f32) -> Msg) -> Self {
         self.interaction_mut().swipe = Some(swipe);
+        self
+    }
+
+    /// Primary-button press delivering node-local logical coordinates.
+    pub fn on_pointer_down(mut self, f: fn(Point) -> Msg) -> Self {
+        self.interaction_mut().pointer_down = Some(f);
+        self
+    }
+
+    /// Primary-button drag delivering node-local logical coordinates.
+    pub fn on_pointer_drag(mut self, f: fn(Point) -> Msg) -> Self {
+        self.interaction_mut().pointer_drag = Some(f);
+        self
+    }
+
+    /// Primary-button release delivering node-local logical coordinates.
+    pub fn on_pointer_up(mut self, f: fn(Point) -> Msg) -> Self {
+        self.interaction_mut().pointer_up = Some(f);
+        self
+    }
+
+    /// Right-button click delivering surface-local logical coordinates.
+    pub fn on_secondary_at(mut self, f: fn(Point) -> Msg) -> Self {
+        self.interaction_mut().secondary_at = Some(f);
+        self
+    }
+
+    /// Long-press delivering surface-local logical coordinates.
+    pub fn on_long_press_at(mut self, f: fn(Point) -> Msg) -> Self {
+        self.interaction_mut().long_press_at = Some(f);
         self
     }
 
@@ -433,6 +478,7 @@ pub struct WidgetState {
     pub scroll_viewport_extent: f32,
     pub scrollbar_opacity: Tween,
     pub scrollbar_hide_at: Option<Instant>,
+    pub scrollbar_pending_reveal: bool,
 }
 
 impl Default for WidgetState {
@@ -447,6 +493,7 @@ impl Default for WidgetState {
             scroll_viewport_extent: 0.0,
             scrollbar_opacity: Tween::settled(0.0),
             scrollbar_hide_at: None,
+            scrollbar_pending_reveal: false,
         }
     }
 }
@@ -529,6 +576,14 @@ impl<Msg> RetainedNode<Msg> {
 
     /// Whether pointer hit-testing stops at this node.
     pub(crate) fn is_hit_target(&self) -> bool {
+        if let NodeKind::Leaf(LeafWidget::Scrollbar(s)) = &self.kind {
+            return s.on_scroll_to.is_some()
+                && s.has_overflow()
+                && (self.state.scrollbar_opacity.to > 0.01
+                    || self.state.scrollbar_hide_at.is_some()
+                    || self.state.pressed
+                    || self.state.scrollbar_pending_reveal);
+        }
         self.interaction.is_some()
             || matches!(&self.kind, NodeKind::Leaf(leaf) if leaf.is_interactive())
     }
@@ -678,6 +733,36 @@ impl<Msg> Tree<Msg> {
         }
     }
 
+    /// Marks `idx` for repaint of specific logical `rects` only and propagates
+    /// `SUBTREE_PAINT` to ancestors without invalidating layout.
+    pub fn mark_paint_dirty_rects(&mut self, idx: usize, rects: &[Rect]) {
+        let mut any = false;
+        for &rect in rects {
+            if !rect.is_empty() {
+                self.pending_damage.push(rect);
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        node.dirty.insert(DirtyFlags::PAINT);
+        let mut cursor = node.parent;
+        while let Some(parent_idx) = cursor {
+            let Some(parent) = self.node_mut(parent_idx) else {
+                break;
+            };
+            if parent.dirty.contains(DirtyFlags::SUBTREE_PAINT) {
+                break;
+            }
+            parent.dirty.insert(DirtyFlags::SUBTREE_PAINT);
+            cursor = parent.parent;
+        }
+    }
+
     /// Marks `idx` for repaint and propagates `SUBTREE_PAINT` to ancestors
     /// without invalidating any layout cache.
     pub fn mark_paint_dirty(&mut self, idx: usize) {
@@ -804,12 +889,13 @@ impl<Msg> Tree<Msg> {
             }
             let children_changed = old_children != new_children;
 
-            let (needs_layout, needs_paint) = {
+            let (needs_layout, needs_paint, partial_damage) = {
                 let slot = self.nodes[idx].as_mut().unwrap();
                 slot.children = new_children;
 
                 let mut layout_dirty = children_changed || slot.layout != decl.layout;
                 let mut paint_dirty = slot.surface != decl.surface;
+                let mut partial_damage = Vec::new();
 
                 match (&mut slot.kind, decl.kind) {
                     (NodeKind::Container(old_c), NodeKind::Container(new_c)) => {
@@ -825,7 +911,53 @@ impl<Msg> Tree<Msg> {
                         }
                         *old_c = new_c;
                     }
+                    (
+                        NodeKind::Leaf(LeafWidget::Custom(old_c)),
+                        NodeKind::Leaf(LeafWidget::Custom(new_c)),
+                    ) => {
+                        let diff = if old_c.0.tag() != new_c.0.tag() {
+                            CustomDiff::Layout
+                        } else {
+                            old_c.0.diff(new_c.0.as_ref(), slot.cached_rect)
+                        };
+                        match diff {
+                            CustomDiff::None => {}
+                            CustomDiff::PaintAll => {
+                                paint_dirty = true;
+                            }
+                            CustomDiff::Layout => {
+                                layout_dirty = true;
+                                paint_dirty = true;
+                                slot.cached_text = None;
+                            }
+                            CustomDiff::Damage(local_rects) => {
+                                let origin = slot.cached_rect.origin();
+                                for r in local_rects {
+                                    let global = Rect::new(
+                                        origin.x + r.x,
+                                        origin.y + r.y,
+                                        r.width,
+                                        r.height,
+                                    );
+                                    if let Some(clipped) = global.intersect(slot.cached_rect)
+                                        && !clipped.is_empty()
+                                    {
+                                        partial_damage.push(clipped);
+                                    }
+                                }
+                            }
+                        }
+                        *old_c = new_c;
+                    }
                     (NodeKind::Leaf(old_l), NodeKind::Leaf(new_l)) => {
+                        if let (LeafWidget::Scrollbar(old_s), LeafWidget::Scrollbar(new_s)) =
+                            (&*old_l, &new_l)
+                            && new_s.activity_seq != old_s.activity_seq
+                            && new_s.has_overflow()
+                        {
+                            slot.state.scrollbar_pending_reveal = true;
+                            paint_dirty = true;
+                        }
                         match old_l.diff(&new_l) {
                             Some(LeafDiff::Layout) => {
                                 layout_dirty = true;
@@ -856,13 +988,15 @@ impl<Msg> Tree<Msg> {
                 slot.layout = decl.layout;
                 slot.surface = decl.surface;
                 slot.interaction = decl.interaction;
-                (layout_dirty, paint_dirty)
+                (layout_dirty, paint_dirty, partial_damage)
             };
 
             if needs_layout {
                 self.mark_layout_dirty(idx);
             } else if needs_paint {
                 self.mark_paint_dirty(idx);
+            } else if !partial_damage.is_empty() {
+                self.mark_paint_dirty_rects(idx, &partial_damage);
             }
             idx
         } else {
@@ -874,6 +1008,13 @@ impl<Msg> Tree<Msg> {
             };
             used_indices.insert(slot_idx);
             self.id_to_index.insert(id, slot_idx);
+            let mut state = WidgetState::default();
+            if let NodeKind::Leaf(LeafWidget::Scrollbar(s)) = &decl.kind
+                && s.activity_seq > 0
+                && s.has_overflow()
+            {
+                state.scrollbar_pending_reveal = true;
+            }
             self.nodes[slot_idx] = Some(RetainedNode {
                 id,
                 parent: parent_idx,
@@ -881,7 +1022,7 @@ impl<Msg> Tree<Msg> {
                 layout: decl.layout,
                 surface: decl.surface,
                 kind: decl.kind,
-                state: WidgetState::default(),
+                state,
                 dirty: DirtyFlags::LAYOUT
                     | DirtyFlags::SUBTREE_LAYOUT
                     | DirtyFlags::PAINT
@@ -1028,6 +1169,40 @@ impl<Msg> Tree<Msg> {
         changed
     }
 
+    /// Reveals any standalone overlay [`Scrollbar`] whose `activity_seq`
+    /// bumped during the last reconcile, arming its hold/auto-hide deadline.
+    pub fn arm_pending_scrollbars(&mut self, now: Instant, policy: MotionPolicy) {
+        let mut dirty_indices = Vec::new();
+        for (idx, slot) in self.nodes.iter_mut().enumerate() {
+            let Some(node) = slot.as_mut() else {
+                continue;
+            };
+            if !node.state.scrollbar_pending_reveal {
+                continue;
+            }
+            node.state.scrollbar_pending_reveal = false;
+            let has_overflow =
+                matches!(&node.kind, NodeKind::Leaf(LeafWidget::Scrollbar(s)) if s.has_overflow());
+            if !has_overflow {
+                continue;
+            }
+            let cur = node.state.scrollbar_opacity.value(now);
+            if cur < 0.99 {
+                node.state.scrollbar_opacity =
+                    Tween::start(cur, 1.0, now, Duration::from_millis(80), policy);
+                dirty_indices.push(idx);
+            }
+            node.state.scrollbar_hide_at = if node.state.hovered || node.state.pressed {
+                None
+            } else {
+                Some(now + SCROLLBAR_HOLD_DURATION)
+            };
+        }
+        for idx in dirty_indices {
+            self.mark_paint_dirty(idx);
+        }
+    }
+
     /// Updates auto-hiding scrollbars against `now`. Returns `true` if any
     /// scrollbar started fading or advanced an active fade.
     pub fn tick_scrollbars(&mut self, now: Instant, policy: MotionPolicy) -> bool {
@@ -1036,7 +1211,11 @@ impl<Msg> Tree<Msg> {
             let Some(node) = slot.as_mut() else {
                 continue;
             };
-            if !matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+            if !matches!(
+                node.kind,
+                NodeKind::Container(ContainerKind::Scroll(_))
+                    | NodeKind::Leaf(LeafWidget::Scrollbar(_))
+            ) {
                 continue;
             }
             let mut touched = false;
@@ -1047,7 +1226,9 @@ impl<Msg> Tree<Msg> {
                         Tween::settled(node.state.scrollbar_opacity.value(now));
                 }
             }
-            if let Some(hide_at) = node.state.scrollbar_hide_at
+            if !node.state.hovered
+                && !node.state.pressed
+                && let Some(hide_at) = node.state.scrollbar_hide_at
                 && now >= hide_at
             {
                 node.state.scrollbar_hide_at = None;
@@ -1072,7 +1253,11 @@ impl<Msg> Tree<Msg> {
     pub fn next_scrollbar_deadline(&self, now: Instant, policy: MotionPolicy) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for node in self.nodes.iter().flatten() {
-            if !matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+            if !matches!(
+                node.kind,
+                NodeKind::Container(ContainerKind::Scroll(_))
+                    | NodeKind::Leaf(LeafWidget::Scrollbar(_))
+            ) {
                 continue;
             }
             if let Some(end) = node.state.scrollbar_opacity.end_time() {
@@ -1086,7 +1271,10 @@ impl<Msg> Tree<Msg> {
                 };
                 earliest = Some(earliest.map_or(next, |cur| cur.min(next)));
             }
-            if let Some(hide_at) = node.state.scrollbar_hide_at {
+            if !node.state.hovered
+                && !node.state.pressed
+                && let Some(hide_at) = node.state.scrollbar_hide_at
+            {
                 earliest = Some(earliest.map_or(hide_at, |cur| cur.min(hide_at)));
             }
         }
@@ -1113,7 +1301,8 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.long_press_msg(id).is_some()
+        self.interaction_of(id)
+            .is_some_and(|i| i.long_press.is_some() || i.long_press_at.is_some())
     }
 
     fn interaction_of(&self, id: WidgetId) -> Option<Interaction<Msg>>
@@ -1144,11 +1333,25 @@ impl<Msg> Tree<Msg> {
         self.interaction_of(id)?.long_press
     }
 
+    pub fn long_press_at_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        Some(self.interaction_of(id)?.long_press_at?(point))
+    }
+
     pub fn secondary_msg(&self, id: WidgetId) -> Option<Msg>
     where
         Msg: Clone,
     {
         self.interaction_of(id)?.secondary
+    }
+
+    pub fn secondary_at_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        Some(self.interaction_of(id)?.secondary_at?(point))
     }
 
     pub fn middle_msg(&self, id: WidgetId) -> Option<Msg>
@@ -1163,8 +1366,9 @@ impl<Msg> Tree<Msg> {
     where
         Msg: Clone,
     {
-        self.interaction_of(id)
-            .is_some_and(|interaction| interaction.drag.is_some())
+        self.interaction_of(id).is_some_and(|interaction| {
+            interaction.drag.is_some() || interaction.pointer_drag.is_some()
+        })
     }
 
     /// The drag message for the pointer at `point` over `id`.
@@ -1174,18 +1378,52 @@ impl<Msg> Tree<Msg> {
     {
         let node = self.node(self.index_of(id)?)?;
         let drag = node.interaction().drag?;
-        let inset = match &node.kind {
-            NodeKind::Leaf(leaf) => leaf.drag_inset(),
-            NodeKind::Container(_) => 0.0,
+        let (axis, inset) = match &node.kind {
+            NodeKind::Leaf(leaf) => (leaf.drag_axis(), leaf.drag_inset()),
+            NodeKind::Container(_) => (Axis::Horizontal, 0.0),
         };
         let rect = node.cached_rect;
-        let travel = rect.width - inset * 2.0;
+        let (pos, extent) = match axis {
+            Axis::Horizontal => (point.x - rect.x, rect.width),
+            Axis::Vertical => (point.y - rect.y, rect.height),
+        };
+        let travel = extent - inset * 2.0;
         let fraction = if travel > 0.0 {
-            ((point.x - rect.x - inset) / travel).clamp(0.0, 1.0)
+            ((pos - inset) / travel).clamp(0.0, 1.0)
         } else {
             0.0
         };
         Some(drag(fraction))
+    }
+
+    pub fn pointer_down_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let node = self.node(self.index_of(id)?)?;
+        let f = node.interaction().pointer_down?;
+        let rect = node.cached_rect;
+        Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
+    }
+
+    pub fn pointer_drag_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let node = self.node(self.index_of(id)?)?;
+        let f = node.interaction().pointer_drag?;
+        let rect = node.cached_rect;
+        Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
+    }
+
+    pub fn pointer_up_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let node = self.node(self.index_of(id)?)?;
+        let f = node.interaction().pointer_up?;
+        let rect = node.cached_rect;
+        Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
     }
 
     /// The swipe handler of `id`, if it has one.
@@ -1262,6 +1500,15 @@ impl<Msg> Tree<Msg> {
         };
         if node.state.hovered != hovered {
             node.state.hovered = hovered;
+            if !hovered
+                && !node.state.pressed
+                && let NodeKind::Leaf(LeafWidget::Scrollbar(s)) = &node.kind
+                && s.has_overflow()
+                && node.state.scrollbar_opacity.to > 0.01
+                && node.state.scrollbar_hide_at.is_none()
+            {
+                node.state.scrollbar_pending_reveal = true;
+            }
             self.mark_paint_dirty(idx);
         }
     }
@@ -1275,6 +1522,15 @@ impl<Msg> Tree<Msg> {
         };
         if node.state.pressed != pressed {
             node.state.pressed = pressed;
+            if !pressed
+                && !node.state.hovered
+                && let NodeKind::Leaf(LeafWidget::Scrollbar(s)) = &node.kind
+                && s.has_overflow()
+                && node.state.scrollbar_opacity.to > 0.01
+                && node.state.scrollbar_hide_at.is_none()
+            {
+                node.state.scrollbar_pending_reveal = true;
+            }
             self.mark_paint_dirty(idx);
         }
     }
@@ -1409,5 +1665,140 @@ mod tests {
         let node_a = tree.node(tree.index_of(a_id).unwrap()).unwrap();
         assert!(node_a.state.focused);
         assert!(node_a.state.focus_visible);
+    }
+
+    #[test]
+    fn custom_widget_partial_damage_emits_only_returned_rects() {
+        use crate::HeadlessSurface;
+        use crate::geom::Scale;
+        use crate::widgets::CustomWidget;
+
+        #[derive(Debug)]
+        struct BandWidget(u32);
+
+        impl CustomWidget for BandWidget {
+            fn tag(&self) -> u64 {
+                0xdead_beef
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn diff(&self, next: &dyn CustomWidget, _rect: Rect) -> CustomDiff {
+                let other = next.as_any().downcast_ref::<Self>().unwrap();
+                if self.0 == other.0 {
+                    CustomDiff::None
+                } else {
+                    CustomDiff::Damage(vec![Rect::new(0.0, 20.0, 100.0, 12.0)])
+                }
+            }
+            fn measure(
+                &self,
+                constraints: Constraints,
+                _scale: Scale,
+                _bp: Breakpoint,
+                _text: &crate::text::TextEngine,
+                _theme: &crate::theme::Theme,
+            ) -> Size {
+                constraints.max
+            }
+            fn paint(
+                &self,
+                canvas: &mut crystal_renderer::Canvas<'_>,
+                rect: Rect,
+                scale: Scale,
+                _bp: Breakpoint,
+                _state: &WidgetState,
+                theme: &crate::theme::Theme,
+                _text: &mut crate::text::TextEngine,
+                _icons: &mut crate::icon::IconCache,
+            ) {
+                let color = if self.0 == 0 {
+                    theme.tokens().ok
+                } else {
+                    theme.tokens().accent
+                };
+                canvas.fill(scale.to_physical_rect(rect), color);
+            }
+        }
+
+        let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12];
+        let u16_be = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+        let i16_be = |b: &mut Vec<u8>, v: i16| b.extend_from_slice(&v.to_be_bytes());
+        let u32_be = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 32);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 4);
+        u16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0x0020);
+        u16_be(&mut cmap, 0xFFFF);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0x0020);
+        u16_be(&mut cmap, 0xFFFF);
+        i16_be(&mut cmap, -31);
+        i16_be(&mut cmap, 1);
+        u16_be(&mut cmap, 0);
+        u16_be(&mut cmap, 0);
+        let mut head = vec![
+            0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x5F, 0x0F, 0x3C, 0xF5, 0, 3,
+        ];
+        u16_be(&mut head, 1000);
+        head.resize(54, 0);
+        head[51] = 1;
+        let mut hhea = vec![0, 1, 0, 0];
+        i16_be(&mut hhea, 800);
+        i16_be(&mut hhea, -200);
+        hhea.resize(34, 0);
+        u16_be(&mut hhea, 2);
+        let hmtx = vec![1, 244, 0, 0, 1, 44, 0, 0];
+        let mut maxp = Vec::new();
+        u32_be(&mut maxp, 0x0001_0000);
+        u16_be(&mut maxp, 2);
+        maxp.resize(32, 0);
+        let tables: [(&[u8; 4], Vec<u8>); 7] = [
+            (b"cmap", cmap),
+            (b"glyf", vec![0; 4]),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", vec![0; 12]),
+            (b"maxp", maxp),
+        ];
+        let mut ttf = Vec::new();
+        u32_be(&mut ttf, 0x0001_0000);
+        u16_be(&mut ttf, tables.len() as u16);
+        u16_be(&mut ttf, 64);
+        u16_be(&mut ttf, 2);
+        u16_be(&mut ttf, 0);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            ttf.extend_from_slice(*tag);
+            u32_be(&mut ttf, 0);
+            u32_be(&mut ttf, offset as u32);
+            u32_be(&mut ttf, data.len() as u32);
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            ttf.extend_from_slice(data);
+            while ttf.len() % 4 != 0 {
+                ttf.push(0);
+            }
+        }
+
+        let font = crystal_renderer::SoftwareFont::from_bytes(ttf).unwrap();
+        let mut s: HeadlessSurface<()> = HeadlessSurface::new(100, 80, Scale::ONE, font);
+        s.render_node(Node::custom(Arc::new(BandWidget(0))).key("band"));
+        let frame = s.render_node(Node::custom(Arc::new(BandWidget(1))).key("band"));
+        assert_eq!(
+            frame.damage,
+            vec![crystal_renderer::Rect {
+                x: 0,
+                y: 20,
+                width: 100,
+                height: 12,
+            }]
+        );
     }
 }

@@ -267,6 +267,27 @@ impl TextEngine {
         &mut self.font
     }
 
+    /// Logical `(width, height)` of one monospace terminal cell for `logical_size`
+    /// and `line_height_mult` at `scale`.
+    pub fn mono_cell_size(&self, logical_size: f32, line_height_mult: f32, scale: Scale) -> Size {
+        let pixel_size = scale
+            .to_physical_u32(logical_size.max(1.0))
+            .clamp(1, u16::MAX as u32) as u16;
+        let metrics = self.font.metrics(FontFace::Mono, pixel_size);
+        let cell_w_px = self
+            .font
+            .measure_face("M", FontFace::Mono, pixel_size)
+            .max(1);
+        let cell_h_px = metrics
+            .line_height
+            .max((f32::from(pixel_size) * line_height_mult).round() as i32)
+            .max(1);
+        Size::new(
+            scale.to_logical_f32(cell_w_px as f32),
+            scale.to_logical_f32(cell_h_px as f32),
+        )
+    }
+
     /// Lays out `text` according to `style`, `max_width_logical`, and `scale`.
     pub fn layout_text(
         &self,

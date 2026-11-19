@@ -6,10 +6,11 @@ browser. When the two disagree, fix whichever one is wrong. Do not let them
 drift apart.
 
 > **Migration note.** The window manager, taskbar, Start, Quick
-> Settings, notifications, and the phone layout follow this spec. Menus and
-> the apps still draw the earlier design. `plan/build_prompts.md` is the
-> step-by-step plan for building it, starting with the from-scratch app
-> framework described in `plan/crystal_ui_framework.md`.
+> Settings, notifications, the phone layout, and Onyx follow this spec.
+> Menus, Lattice, and Refract still draw the earlier design.
+> `plan/build_prompts.md` is the step-by-step plan for building it,
+> starting with the from-scratch app framework described in
+> `plan/crystal_ui_framework.md`.
 
 ## Goal
 

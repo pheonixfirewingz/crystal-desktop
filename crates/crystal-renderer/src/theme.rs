@@ -481,6 +481,54 @@ impl Tokens {
             && self.warn == other.warn
             && self.error == other.error
     }
+
+    /// 16-entry ANSI terminal palette derived from the adaptive tokens
+    /// (`plan/onyx_design_spec.md`, "Typography & Colors").
+    pub fn ansi_palette(&self) -> [u32; 16] {
+        let (black, magenta, cyan, white) = match self.side {
+            Side::Bright => (self.text, 0xff8b_3fd9, 0xff0e_8596, self.text_2),
+            Side::Dim => (self.window_2, 0xffc5_8bff, 0xff4a_d6e6, self.text),
+        };
+        let red = self.error;
+        let green = self.ok;
+        let yellow = self.warn;
+        let blue = self.accent;
+        let bright = |base: u32| shift_toward_text(base, self.text, 0.18);
+        [
+            opaque_rgb(black),
+            opaque_rgb(red),
+            opaque_rgb(green),
+            opaque_rgb(yellow),
+            opaque_rgb(blue),
+            magenta,
+            cyan,
+            opaque_rgb(white),
+            opaque_rgb(self.text_3),
+            bright(red),
+            bright(green),
+            bright(yellow),
+            bright(blue),
+            bright(magenta),
+            bright(cyan),
+            opaque_rgb(self.text),
+        ]
+    }
+}
+
+fn opaque_rgb(argb: u32) -> u32 {
+    0xff00_0000 | (argb & 0xff_ffff)
+}
+
+fn unpack_rgb(argb: u32) -> [u8; 3] {
+    [
+        ((argb >> 16) & 255) as u8,
+        ((argb >> 8) & 255) as u8,
+        (argb & 255) as u8,
+    ]
+}
+
+fn shift_toward_text(base: u32, text: u32, amount: f32) -> u32 {
+    0xff00_0000 | pack_rgb(mix_rgb(unpack_rgb(base), unpack_rgb(text), amount))
 }
 
 fn mix_rgb(a: [u8; 3], b: [u8; 3], k: f32) -> [u8; 3] {
@@ -734,5 +782,33 @@ mod tests {
             .to_tokens()
             .is_none()
         );
+    }
+
+    #[test]
+    fn ansi_palette_adapts_to_bright_dim_and_custom_accent() {
+        let bright = Tokens::derive(0.84, None, None, true);
+        let dim = Tokens::derive(0.12, None, Some(0xd9_407a), true);
+
+        let pb = bright.ansi_palette();
+        let pd = dim.ansi_palette();
+
+        for color in pb.into_iter().chain(pd) {
+            assert_eq!(color >> 24, 0xff);
+        }
+        assert_eq!(pb[0], bright.text);
+        assert_eq!(pb[1], bright.error);
+        assert_eq!(pb[2], bright.ok);
+        assert_eq!(pb[3], bright.warn);
+        assert_eq!(pb[4], bright.accent);
+        assert_eq!(pb[7], bright.text_2);
+        assert_eq!(pb[8], bright.text_3);
+        assert_eq!(pb[15], bright.text);
+
+        assert_eq!(pd[0], dim.window_2);
+        assert_eq!(pd[4], 0xffd9_407a);
+        assert_ne!(pd[12], pd[4]);
+        assert_ne!(pb[5], pd[5]);
+        assert_ne!(pb[6], pd[6]);
+        assert_eq!(pd[15], dim.text);
     }
 }

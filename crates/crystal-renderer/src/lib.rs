@@ -404,6 +404,14 @@ impl<'a> Canvas<'a> {
         self.rounded_fill_corners(rect, CornerRadii::uniform(radius as f32), color);
     }
     pub fn rounded_fill_corners(&mut self, rect: Rect, radii: CornerRadii, color: u32) {
+        if radii.top_left <= 0.0
+            && radii.top_right <= 0.0
+            && radii.bottom_right <= 0.0
+            && radii.bottom_left <= 0.0
+        {
+            self.blend(rect, color);
+            return;
+        }
         path::with_scratch(|path, filler| {
             path.push_rounded_rect(rect, radii);
             filler.fill_canvas(path, self, color);
