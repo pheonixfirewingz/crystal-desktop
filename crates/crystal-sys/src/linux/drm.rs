@@ -1,8 +1,9 @@
 //! Legacy DRM/KMS mode setting with CPU-mapped dumb buffers.
 //!
-//! Crystal renders in software, so it needs only the legacy KMS ioctls:
-//! resource and connector discovery, dumb XRGB8888 framebuffers, `SETCRTC`,
-//! and event-driven `PAGE_FLIP`. No atomic modesetting, planes, or GPU APIs.
+//! The software path needs only the legacy KMS ioctls: resource and
+//! connector discovery, dumb XRGB8888 framebuffers, `SETCRTC`, event-driven
+//! `PAGE_FLIP`, and the legacy cursor plane (`MODE_CURSOR`), so pointer
+//! motion moves a plane instead of redrawing anything.
 
 use super::ffi::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr};
 use crate::shm::Mapping;
@@ -16,6 +17,7 @@ const fn drm_iowr<T>(number: u8) -> usize {
     ioc(IOC_READ | IOC_WRITE, b'd', number, std::mem::size_of::<T>())
 }
 
+const GET_CAP: usize = drm_iowr::<GetCap>(0x0c);
 const SET_MASTER: usize = ioc(0, b'd', 0x1e, 0);
 const DROP_MASTER: usize = ioc(0, b'd', 0x1f, 0);
 const GET_RESOURCES: usize = drm_iowr::<CardResources>(0xa0);
@@ -29,6 +31,16 @@ const PAGE_FLIP: usize = drm_iowr::<PageFlip>(0xb0);
 const CREATE_DUMB: usize = drm_iowr::<CreateDumb>(0xb2);
 const MAP_DUMB: usize = drm_iowr::<MapDumb>(0xb3);
 const DESTROY_DUMB: usize = drm_iowr::<u32>(0xb4);
+const MODE_CURSOR: usize = drm_iowr::<ModeCursor>(0xa3);
+const GEM_CLOSE: usize = ioc(IOC_WRITE, b'd', 0x09, std::mem::size_of::<GemClose>());
+const PRIME_FD_TO_HANDLE: usize = drm_iowr::<PrimeHandle>(0x2e);
+const ADD_FB2: usize = drm_iowr::<FbCommand2>(0xb8);
+const FB_MODIFIERS: u32 = 2;
+
+const CAP_CURSOR_WIDTH: u64 = 0x8;
+const CAP_CURSOR_HEIGHT: u64 = 0x9;
+const CURSOR_BO: u32 = 0x01;
+const CURSOR_MOVE: u32 = 0x02;
 
 const CONNECTED: u32 = 1;
 const MODE_TYPE_PREFERRED: u32 = 1 << 3;
@@ -156,6 +168,54 @@ struct CreateDumb {
 
 #[repr(C)]
 #[derive(Default)]
+struct GemClose {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FbCommand2 {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    modifier: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetCap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ModeCursor {
+    flags: u32,
+    crtc_id: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    handle: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct MapDumb {
     handle: u32,
     pad: u32,
@@ -182,15 +242,41 @@ pub struct CrtcState {
     connector: u32,
 }
 
-/// A mapped XRGB8888 dumb buffer registered as a KMS framebuffer.
+/// A KMS framebuffer: a mapped XRGB8888 dumb buffer Crystal draws into
+/// with the CPU, or a GPU-rendered dma-buf (no mapping).
 pub struct Framebuffer {
     fb_id: u32,
     handle: u32,
     pitch: u32,
-    mapping: Mapping,
+    mapping: Option<Mapping>,
 }
 
 impl Framebuffer {
+    pub fn pitch(&self) -> u32 {
+        self.pitch
+    }
+
+    /// The pixels of a dumb buffer; empty for an imported dma-buf.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        self.mapping.as_mut().map_or(&mut [], Mapping::bytes_mut)
+    }
+}
+
+/// A mapped ARGB8888 (premultiplied) dumb buffer for the cursor plane.
+pub struct Cursor {
+    handle: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    mapping: Mapping,
+}
+
+impl Cursor {
+    /// Image size the device scans out for the cursor plane.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn pitch(&self) -> u32 {
         self.pitch
     }
@@ -371,7 +457,7 @@ impl Card {
                 fb_id: command.fb_id,
                 handle: dumb.handle,
                 pitch: dumb.pitch,
-                mapping,
+                mapping: Some(mapping),
             }),
             Err(error) => {
                 let mut fb_id = command.fb_id;
@@ -389,11 +475,159 @@ impl Card {
             mapping,
             ..
         } = framebuffer;
+        let dumb = mapping.is_some();
         drop(mapping);
         let mut fb_id = fb_id;
         let _ = ioctl_ptr(self.fd(), REMOVE_FB, &mut fb_id);
+        if dumb {
+            let mut handle = handle;
+            let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+        } else {
+            let mut close = GemClose { handle, pad: 0 };
+            let _ = ioctl_ptr(self.fd(), GEM_CLOSE, &mut close);
+        }
+    }
+
+    /// Registers a GPU-rendered single-plane dma-buf as a framebuffer (with
+    /// its format modifier), so it can be scanned out without a copy.
+    pub fn import_framebuffer(
+        &self,
+        dmabuf: &crate::gpu::DmabufRef<'_>,
+    ) -> io::Result<Framebuffer> {
+        let [(fd, offset, stride)] = dmabuf.planes[..] else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "multi-plane scan-out buffer",
+            ));
+        };
+        let mut prime = PrimeHandle {
+            fd: fd.as_raw_fd(),
+            ..PrimeHandle::default()
+        };
+        ioctl_ptr(self.fd(), PRIME_FD_TO_HANDLE, &mut prime)?;
+        let mut command = FbCommand2 {
+            width: dmabuf.width,
+            height: dmabuf.height,
+            pixel_format: dmabuf.format.fourcc(),
+            flags: FB_MODIFIERS,
+            ..FbCommand2::default()
+        };
+        command.handles[0] = prime.handle;
+        command.pitches[0] = stride;
+        command.offsets[0] = offset;
+        command.modifier[0] = dmabuf.modifier;
+        if let Err(error) = ioctl_ptr(self.fd(), ADD_FB2, &mut command) {
+            let mut close = GemClose {
+                handle: prime.handle,
+                pad: 0,
+            };
+            let _ = ioctl_ptr(self.fd(), GEM_CLOSE, &mut close);
+            return Err(error);
+        }
+        Ok(Framebuffer {
+            fb_id: command.fb_id,
+            handle: prime.handle,
+            pitch: stride,
+            mapping: None,
+        })
+    }
+
+    /// The card's device number (`st_rdev`), which names it to Vulkan.
+    pub fn device_number(&self) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(self.file.metadata()?.rdev())
+    }
+
+    fn capability(&self, capability: u64) -> Option<u64> {
+        let mut request = GetCap {
+            capability,
+            value: 0,
+        };
+        ioctl_ptr(self.fd(), GET_CAP, &mut request).ok()?;
+        Some(request.value)
+    }
+
+    /// Creates a cursor image of the size the device prefers (at least
+    /// 64×64, the legacy default), initially transparent.
+    pub fn create_cursor(&self) -> io::Result<Cursor> {
+        let side = |cap| {
+            self.capability(cap)
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| (64..=512).contains(value))
+                .unwrap_or(64)
+        };
+        let (width, height) = (side(CAP_CURSOR_WIDTH), side(CAP_CURSOR_HEIGHT));
+        let mut dumb = CreateDumb {
+            width,
+            height,
+            bpp: 32,
+            ..CreateDumb::default()
+        };
+        ioctl_ptr(self.fd(), CREATE_DUMB, &mut dumb)?;
+        let mut map = MapDumb {
+            handle: dumb.handle,
+            ..MapDumb::default()
+        };
+        let mapping = ioctl_ptr(self.fd(), MAP_DUMB, &mut map).and_then(|()| {
+            let length = usize::try_from(dumb.size)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "dumb buffer size"))?;
+            Mapping::new(self.file.as_fd(), length, map.offset)
+        });
+        match mapping {
+            Ok(mut mapping) => {
+                mapping.bytes_mut().fill(0);
+                Ok(Cursor {
+                    handle: dumb.handle,
+                    width,
+                    height,
+                    pitch: dumb.pitch,
+                    mapping,
+                })
+            }
+            Err(error) => {
+                let mut handle = dumb.handle;
+                let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn destroy_cursor(&self, cursor: Cursor) {
+        let Cursor {
+            handle, mapping, ..
+        } = cursor;
+        drop(mapping);
         let mut handle = handle;
         let _ = ioctl_ptr(self.fd(), DESTROY_DUMB, &mut handle);
+    }
+
+    /// Shows `cursor` on the cursor plane of `output`, or hides the plane.
+    /// The image is read at scan-out, so later writes to it show up as is.
+    pub fn show_cursor(&self, output: &Output, cursor: Option<&Cursor>) -> io::Result<()> {
+        let mut request = ModeCursor {
+            flags: CURSOR_BO,
+            crtc_id: output.crtc,
+            ..ModeCursor::default()
+        };
+        if let Some(cursor) = cursor {
+            request.width = cursor.width;
+            request.height = cursor.height;
+            request.handle = cursor.handle;
+        }
+        ioctl_ptr(self.fd(), MODE_CURSOR, &mut request)
+    }
+
+    /// Moves the cursor plane's top-left corner to `(x, y)` on `output`.
+    /// No frame is rendered; the plane moves at the next scan-out.
+    pub fn move_cursor(&self, output: &Output, x: i32, y: i32) -> io::Result<()> {
+        let mut request = ModeCursor {
+            flags: CURSOR_MOVE,
+            crtc_id: output.crtc,
+            x,
+            y,
+            ..ModeCursor::default()
+        };
+        ioctl_ptr(self.fd(), MODE_CURSOR, &mut request)
     }
 
     /// Scans out `framebuffer` on `output`, or disables the CRTC (powering
@@ -515,6 +749,15 @@ mod tests {
         assert_eq!(std::mem::size_of::<PageFlip>(), 24);
         assert_eq!(std::mem::size_of::<CreateDumb>(), 32);
         assert_eq!(std::mem::size_of::<MapDumb>(), 16);
+        assert_eq!(std::mem::size_of::<GetCap>(), 16);
+        assert_eq!(std::mem::size_of::<ModeCursor>(), 28);
+        assert_eq!(GET_CAP, 0xc010_640c);
+        assert_eq!(std::mem::size_of::<FbCommand2>(), 104);
+        assert_eq!(std::mem::size_of::<PrimeHandle>(), 12);
+        assert_eq!(ADD_FB2, 0xc068_64b8);
+        assert_eq!(PRIME_FD_TO_HANDLE, 0xc00c_642e);
+        assert_eq!(GEM_CLOSE, 0x4008_6409);
+        assert_eq!(MODE_CURSOR, 0xc01c_64a3);
         assert_eq!(GET_RESOURCES, 0xc040_64a0);
         assert_eq!(SET_CRTC, 0xc068_64a2);
         assert_eq!(GET_CONNECTOR, 0xc050_64a7);

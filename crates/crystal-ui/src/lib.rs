@@ -18,6 +18,7 @@ pub mod client;
 pub mod dbus;
 pub mod event;
 pub mod geom;
+pub mod gpu;
 pub mod icon;
 pub mod layout;
 pub mod pulse;
@@ -1122,6 +1123,9 @@ pub fn run_with_options<A: App>(
             };
 
             match ev {
+                // Widget surfaces draw on the CPU into SHM; only apps
+                // driving a `gpu::GpuSurface` share GPU buffers.
+                RuntimeEvent::BufferReleased { .. } => {}
                 RuntimeEvent::Configure {
                     surface,
                     width,

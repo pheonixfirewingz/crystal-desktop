@@ -91,6 +91,8 @@ fn test_shell(name: &str) -> Shell {
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),
+        usage_popover: Popover::new(USAGE),
+        usage: crate::usage::Usage::default(),
         start: start::StartState::default(),
         menu: None,
         notifications: Notifications::default(),
@@ -305,7 +307,7 @@ fn power_actions_never_touch_the_machine_outside_a_system_session() {
             _ => None,
         })
         .collect();
-    assert_eq!(labels, ["Lock", "Sleep", "Restart", "Shut down"]);
+    assert_eq!(labels, ["Lock", "Sleep", "Log out", "Restart", "Shut down"]);
 }
 
 #[test]

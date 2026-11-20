@@ -17,6 +17,7 @@ mod recent;
 mod start;
 mod status;
 mod taskbar;
+mod usage;
 use crystal_ui::wallpaper;
 
 use apps::AppEntry;
@@ -100,6 +101,7 @@ pub mod protocol {
     pub const PANEL_SWITCHER: u32 = 4;
     pub const PANEL_CLOSE: u32 = 5;
     pub const PANEL_MENU: u32 = 6;
+    pub const PANEL_USAGE: u32 = 7;
 
     /// `state.phone` modes.
     pub const PHONE_OFF: u32 = 0;
@@ -138,6 +140,7 @@ pub const MENU: SurfaceId = SurfaceId(4);
 pub const BANNER: SurfaceId = SurfaceId(5);
 pub const CENTRE: SurfaceId = SurfaceId(6);
 pub const STATUS_STRIP: SurfaceId = SurfaceId(7);
+pub const USAGE: SurfaceId = SurfaceId(8);
 
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
@@ -154,6 +157,8 @@ pub const PHONE_TASKBAR_SURFACE_HEIGHT: u32 = 80;
 const DOCK_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_DOCK_MS);
 /// Popovers rise this far while they fade in.
 const POPOVER_RISE: f32 = 8.0;
+/// The usage panel's glass width (`plan/tray_widgets_design_spec.md`).
+const USAGE_WIDTH: u32 = 320;
 
 const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
@@ -202,6 +207,8 @@ pub enum Toggle {
 pub enum Power {
     Lock,
     Sleep,
+    /// Ends the Crystal session and returns to the login screen.
+    LogOut,
     Restart,
     ShutDown,
 }
@@ -216,6 +223,7 @@ pub enum Msg {
     TaskbarNew(String),
     TaskbarMenu(String),
     StatusButton,
+    UsageButton,
     ClockButton,
     Run(start::Item),
     StartPower,
@@ -251,9 +259,11 @@ pub enum Panel {
     Quick,
     /// The notification centre.
     Centre,
+    /// CPU and memory, with the apps using the most.
+    Usage,
 }
 
-const PANELS: [Panel; 3] = [Panel::Start, Panel::Quick, Panel::Centre];
+const PANELS: [Panel; 4] = [Panel::Start, Panel::Quick, Panel::Centre, Panel::Usage];
 
 /// A popover surface's fade (opacity 0–1) and the 8px rise that goes with it.
 #[derive(Clone, Copy, Debug)]
@@ -350,6 +360,8 @@ pub struct Shell {
     start_popover: Popover,
     quick_popover: Popover,
     centre_popover: Popover,
+    usage_popover: Popover,
+    pub usage: usage::Usage,
     pub start: start::StartState,
     pub menu: Option<MenuState<menu::Action>>,
     pub notifications: Notifications,
@@ -623,7 +635,7 @@ impl Shell {
         let panel_width = self.popover_surface_width(panel) as i32 - SHADOW_SIDE * 2;
         let x = match panel {
             Panel::Start | Panel::Centre => (width - panel_width) / 2,
-            Panel::Quick => width - Theme::TASKBAR_MARGIN as i32 - panel_width,
+            Panel::Quick | Panel::Usage => width - Theme::TASKBAR_MARGIN as i32 - panel_width,
         };
         if panel == Panel::Centre || (panel == Panel::Quick && compact) {
             let top = if compact {
@@ -655,6 +667,7 @@ impl Shell {
             _ if self.compact() => self.output.0.saturating_sub(16),
             Panel::Start => Theme::START_WIDTH,
             Panel::Quick => Theme::QUICK_SETTINGS_WIDTH,
+            Panel::Usage => USAGE_WIDTH,
         };
         width + SHADOW_SIDE as u32 * 2
     }
@@ -664,6 +677,7 @@ impl Shell {
             Panel::Start => &self.start_popover,
             Panel::Quick => &self.quick_popover,
             Panel::Centre => &self.centre_popover,
+            Panel::Usage => &self.usage_popover,
         }
     }
 
@@ -672,6 +686,7 @@ impl Shell {
             Panel::Start => &mut self.start_popover,
             Panel::Quick => &mut self.quick_popover,
             Panel::Centre => &mut self.centre_popover,
+            Panel::Usage => &mut self.usage_popover,
         }
     }
 
@@ -1074,6 +1089,7 @@ impl Shell {
             (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
             (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
             (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
+            (false, Some(Panel::Usage)) => (protocol::PANEL_USAGE, false),
             (false, None) => (protocol::PANEL_CLOSE, false),
         };
         if !force && self.sent_panel == Some((panel, keyboard)) {
@@ -1214,6 +1230,11 @@ impl Shell {
                     self.centre_popover.mapped,
                     self.popover_surface_width(Panel::Centre),
                 ),
+                (
+                    USAGE,
+                    self.usage_popover.mapped,
+                    self.popover_surface_width(Panel::Usage),
+                ),
             ];
             for (id, mapped, width) in popover_sizes {
                 if mapped {
@@ -1257,6 +1278,7 @@ impl Shell {
                 let panel = match panel.as_str() {
                     "quick-settings" => Panel::Quick,
                     "centre" => Panel::Centre,
+                    "usage" => Panel::Usage,
                     _ => Panel::Start,
                 };
                 self.set_panel(Some(panel), cx);
@@ -1465,13 +1487,17 @@ impl Shell {
 
     fn power(&mut self, action: Power, cx: &mut UpdateCx) {
         self.close_all(cx);
+        if action == Power::LogOut {
+            self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
+            return;
+        }
         if !self.system_session {
             // A nested or headless session never acts on the machine.
             match action {
                 Power::Restart | Power::ShutDown => {
                     self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
                 }
-                Power::Lock | Power::Sleep => {
+                Power::Lock | Power::Sleep | Power::LogOut => {
                     eprintln!("crystal-shell: lock and sleep need a system session");
                 }
             }
@@ -1480,6 +1506,7 @@ impl Shell {
         let command: &[&str] = match action {
             Power::Lock => &["loginctl", "lock-session"],
             Power::Sleep => &["systemctl", "suspend"],
+            Power::LogOut => return,
             Power::Restart => &["systemctl", "reboot"],
             Power::ShutDown => &["systemctl", "poweroff"],
         };
@@ -1650,6 +1677,7 @@ impl App for Shell {
         match surface {
             START => start::view(self),
             QUICK => quick::view(self),
+            USAGE => usage::view(self),
             MENU => self.menu.as_ref().map_or_else(
                 || Node::column(crystal_ui::layout::Column::new(Vec::new())),
                 |menu| {
@@ -1713,7 +1741,7 @@ impl App for Shell {
     }
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
-        let from_panel_surface = matches!(cx.surface(), START | QUICK | CENTRE);
+        let from_panel_surface = matches!(cx.surface(), START | QUICK | CENTRE | USAGE);
         if from_panel_surface && self.menu.is_some() && !matches!(msg, Msg::Menu(_)) {
             self.close_menu(cx);
         }
@@ -1771,6 +1799,14 @@ impl App for Shell {
                     self.refresh_on_open();
                 }
                 self.set_panel((!open).then_some(Panel::Quick), cx);
+            }
+            Msg::UsageButton => {
+                let open = self.panel() == Some(Panel::Usage);
+                if !open && self.usage.sample(&self.apps, self.deterministic) {
+                    self.invalidate_chrome(cx);
+                }
+                cx.invalidate_surface(USAGE, Redraw::View);
+                self.set_panel((!open).then_some(Panel::Usage), cx);
             }
             Msg::ClockButton => {
                 let open = self.panel() == Some(Panel::Centre);
@@ -2157,6 +2193,12 @@ impl App for Shell {
             changed |= self.status.refresh_sink();
         }
         self.check_auto_saver();
+        if !self.compact() && self.usage.sample(&self.apps, self.deterministic) {
+            changed = true;
+            if self.panel() == Some(Panel::Usage) {
+                cx.invalidate_surface(USAGE, Redraw::View);
+            }
+        }
         if changed {
             self.invalidate_chrome(cx);
             cx.invalidate_surface(QUICK, Redraw::View);
@@ -2178,6 +2220,9 @@ fn main() -> Result<()> {
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
     let apps = apps::discover_apps();
+    // The first sample gives memory at once; CPU needs a second one.
+    let mut first_usage = usage::Usage::default();
+    first_usage.sample(&apps, deterministic);
     eprintln!("crystal-shell: discovered {} applications", apps.len());
     let (config, config_error) = ConfigStore::open_resilient(crystal_config::config_path()?)?;
     let config_watcher = ConfigWatcher::new(config.path())?;
@@ -2231,6 +2276,8 @@ fn main() -> Result<()> {
         start_popover: Popover::new(START),
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),
+        usage_popover: Popover::new(USAGE),
+        usage: first_usage,
         start: start::StartState::default(),
         menu: None,
         notifications: Notifications::default(),

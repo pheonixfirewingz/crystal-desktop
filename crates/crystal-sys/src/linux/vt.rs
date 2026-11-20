@@ -4,7 +4,7 @@ use super::ffi;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 
 const KDSETMODE: usize = 0x4b3a;
 const KDGKBMODE: usize = 0x4b44;
@@ -12,13 +12,15 @@ const KDSKBMODE: usize = 0x4b45;
 const VT_SETMODE: usize = 0x5602;
 const VT_RELDISP: usize = 0x5605;
 const VT_ACTIVATE: usize = 0x5606;
+/// `_IOR('T', 0x32, unsigned int)`: the real device behind a TTY descriptor.
+const TIOCGDEV: usize = 0x8004_5432;
 const KD_TEXT: usize = 0;
 const KD_GRAPHICS: usize = 1;
 const K_OFF: usize = 4;
 const VT_AUTO: i8 = 0;
 const VT_PROCESS: i8 = 1;
 const VT_ACKACQ: usize = 2;
-const TTY_MAJOR: u64 = 4;
+const TTY_MAJOR: u32 = 4;
 const SIGUSR1: i16 = 10;
 const SIGUSR2: i16 = 12;
 
@@ -50,10 +52,11 @@ impl Console {
             .write(true)
             .custom_flags(ffi::O_CLOEXEC | ffi::O_NOCTTY)
             .open("/dev/tty")?;
-        let device = file.metadata()?.rdev();
-        // glibc major()/minor() for the dev_t encoding.
-        let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
-        let minor = (device & 0xff) | ((device >> 12) & !0xff);
+        // fstat on a `/dev/tty` descriptor reports `/dev/tty` itself (5:0),
+        // so ask the kernel for the terminal it stands for.
+        let mut device = 0u32;
+        ffi::ioctl_ptr(file.as_raw_fd(), TIOCGDEV, &mut device)?;
+        let (major, minor) = split_device(device);
         if major != TTY_MAJOR || !(1..=63).contains(&minor) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -123,8 +126,24 @@ impl Drop for Console {
     }
 }
 
+/// The kernel's 32-bit `new_encode_dev` format as (major, minor).
+fn split_device(device: u32) -> (u32, u32) {
+    (
+        (device & 0xfff00) >> 8,
+        (device & 0xff) | ((device >> 12) & 0xfff00),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn splits_kernel_device_numbers() {
+        // tty2 is 4:2; /dev/pts/3 is 136:3; a large minor uses the high bits.
+        assert_eq!(super::split_device(0x0402), (4, 2));
+        assert_eq!(super::split_device(0x8803), (136, 3));
+        assert_eq!(super::split_device(0x0010_0401), (4, 0x101));
+    }
+
     #[test]
     fn vt_mode_matches_the_kernel_layout() {
         assert_eq!(std::mem::size_of::<super::VtMode>(), 8);

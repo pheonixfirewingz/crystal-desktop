@@ -2,9 +2,11 @@
 
 pub mod drm;
 mod ffi;
+pub mod gpu;
 pub mod input;
 pub mod net;
 pub mod pty;
+mod vk;
 pub mod vt;
 
 pub mod fd {
@@ -666,3 +668,4 @@ mod directory_watcher_tests {
 
 pub mod power;
 pub mod route;
+pub mod system;

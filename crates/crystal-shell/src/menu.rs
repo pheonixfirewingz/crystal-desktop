@@ -30,6 +30,12 @@ pub fn power() -> MenuSpec<Action> {
         item(IconName::Moon, "Sleep", Action::Power(Power::Sleep)).into(),
         MenuItem::Separator,
         item(
+            IconName::RightFromBracket,
+            "Log out",
+            Action::Power(Power::LogOut),
+        )
+        .into(),
+        item(
             IconName::RotateLeft,
             "Restart",
             Action::Power(Power::Restart),

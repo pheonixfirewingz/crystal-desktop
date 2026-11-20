@@ -139,6 +139,30 @@ fn status_button(shell: &Shell) -> Node<Msg> {
     .on_click(Msg::StatusButton)
 }
 
+/// The usage applet: CPU and memory in use, opening the usage panel.
+fn usage_button(shell: &Shell) -> Node<Msg> {
+    let figure = |text: String| {
+        Node::label(
+            Label::new(text).with_style(TextStyle::caption().with_size(12.0).with_tabular(true)),
+        )
+    };
+    taskbar_button(
+        Node::row(
+            Row::new(vec![
+                small_icon(IconName::Microchip, ColorToken::Text, false),
+                figure(shell.usage.cpu_text()),
+                small_icon(IconName::Memory, ColorToken::Text, false),
+                figure(shell.usage.memory_text()),
+            ])
+            .with_gap(6.0)
+            .with_align(Align::Center),
+        ),
+        10.0,
+        shell.panel() == Some(Panel::Usage),
+    )
+    .on_click(Msg::UsageButton)
+}
+
 fn clock_button(shell: &Shell) -> Node<Msg> {
     let mut children = Vec::new();
     if shell.unread() > 0 {
@@ -285,12 +309,16 @@ pub fn view(shell: &Shell) -> Node<Msg> {
 
     let centre = Node::row(Row::new(centre).with_gap(GAP).with_align(Align::Center));
 
-    // Right: status and clock.
+    // Right: usage, status, and clock.
     let right = Node::row(
-        Row::new(vec![status_button(shell), clock_button(shell)])
-            .with_gap(GAP)
-            .with_align(Align::Center)
-            .with_justify(Justify::End),
+        Row::new(vec![
+            usage_button(shell),
+            status_button(shell),
+            clock_button(shell),
+        ])
+        .with_gap(GAP)
+        .with_align(Align::Center)
+        .with_justify(Justify::End),
     )
     .width_px(side);
 

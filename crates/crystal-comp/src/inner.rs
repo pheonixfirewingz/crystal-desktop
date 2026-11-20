@@ -1,5 +1,5 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
-use crate::desktop::{DamageHistory, InputEvent};
+use crate::desktop::{ClientBuffer, DamageHistory, InputEvent};
 use crate::phone::{self, CardSource, HomeGesture, Switcher, SwitcherAction, SwitcherScene};
 use crate::wm::{self, Direction, LayoutMode, OsdKind, PhoneDrag, SnapTarget, WindowManager};
 use crystal_renderer::{
@@ -36,6 +36,11 @@ const GLOBAL_VIEWPORTER: u32 = 9;
 const GLOBAL_DATA_DEVICE_MANAGER: u32 = 10;
 const GLOBAL_CRYSTAL_THEME: u32 = 11;
 const GLOBAL_CRYSTAL_GLASS: u32 = 12;
+const GLOBAL_LINUX_DMABUF: u32 = 13;
+/// `zwp_linux_dmabuf_v1` version 4 adds format feedback; 3 lists formats.
+const LINUX_DMABUF_VERSION: u32 = 4;
+/// Client dma-bufs are capped like SHM buffers.
+const MAX_DMABUF_EXTENT: i32 = 16384;
 
 /// Private Crystal protocol versions and opcode tables. Verified against
 /// `protocols/*.xml` using `crystal-protocol-gen` in tests.
@@ -72,6 +77,8 @@ pub mod protocol {
     pub const PANEL_SWITCHER: u32 = 4;
     pub const PANEL_CLOSE: u32 = 5;
     pub const PANEL_MENU: u32 = 6;
+    /// The taskbar's CPU and memory panel.
+    pub const PANEL_USAGE: u32 = 7;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -346,6 +353,15 @@ pub struct SurfaceSnapshot {
     pub argb: bool,
     pub glass_regions: Arc<[GlassRegion]>,
     pub history: DamageHistory,
+    /// The committed buffer when it is a client dmabuf (GPU renderer only).
+    pub dmabuf: Option<Arc<ClientBuffer>>,
+    /// Where the window geometry starts in the client's buffer. SHM
+    /// contents are already cropped to it (always zero); a dma-buf is
+    /// sampled from here.
+    pub source_offset: (u32, u32),
+    /// The client draws its own title bar and borders: Crystal adds no
+    /// frame, and its content rectangle is the whole window.
+    pub client_decorated: bool,
 }
 
 #[derive(Clone)]
@@ -417,6 +433,7 @@ pub struct InnerServer {
     clipboard: Arc<Mutex<ClipboardHub>>,
     theme: Arc<Mutex<ThemeHub>>,
     protocol_errors: Arc<AtomicU64>,
+    gpu: GpuShared,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,6 +459,8 @@ impl InnerServer {
         let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
         let theme = Arc::new(Mutex::new(ThemeHub::default()));
         let protocol_errors = Arc::new(AtomicU64::new(0));
+        let gpu = GpuShared::default();
+        let thread_gpu = gpu.clone();
         let thread_surfaces = Arc::clone(&surfaces);
         let thread_stop = Arc::clone(&stop);
         let thread_presentation = Arc::clone(&presentation);
@@ -471,6 +490,7 @@ impl InnerServer {
                             input: Arc::clone(&thread_input),
                             clipboard: Arc::clone(&thread_clipboard),
                             theme: Arc::clone(&thread_theme),
+                            gpu: thread_gpu.clone(),
                         };
                         let client_protocol_errors = Arc::clone(&thread_protocol_errors);
                         std::thread::spawn(move || {
@@ -512,7 +532,48 @@ impl InnerServer {
             clipboard,
             theme,
             protocol_errors,
+            gpu,
         })
+    }
+
+    /// Offers `zwp_linux_dmabuf_v1` to clients that bind from now on:
+    /// buffers on `main_device` (a `dev_t`) in the given format and
+    /// modifier pairs. Only a renderer that can import them calls this.
+    pub fn enable_dmabuf(&self, main_device: u64, formats: &[(u32, u64)]) -> io::Result<()> {
+        let mut table = crystal_sys::shm::memfd("crystal-dmabuf-formats")?;
+        let mut bytes = Vec::with_capacity(formats.len() * 16);
+        for &(format, modifier) in formats {
+            bytes.extend_from_slice(&format.to_ne_bytes());
+            bytes.extend_from_slice(&0u32.to_ne_bytes());
+            bytes.extend_from_slice(&modifier.to_ne_bytes());
+        }
+        io::Write::write_all(&mut table, &bytes)?;
+        *self.gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
+            main_device,
+            formats: formats.to_vec(),
+            table,
+        }));
+        Ok(())
+    }
+    /// Stops offering `zwp_linux_dmabuf_v1` (the renderer fell back to
+    /// software). Buffers already shared show their fallback colour.
+    pub fn disable_dmabuf(&self) {
+        *self.gpu.dmabuf.lock().unwrap() = None;
+    }
+    pub fn dmabuf_enabled(&self) -> bool {
+        self.gpu.dmabuf.lock().unwrap().is_some()
+    }
+    /// Counts buffer replacements. Read it before taking the snapshots a
+    /// frame is drawn from, and pass it to [`Self::release_buffers`] once
+    /// no frame drawn from older snapshots is still being rendered.
+    pub fn buffer_generation(&self) -> u64 {
+        self.gpu.replaced.load(Ordering::Acquire)
+    }
+    /// Returns to their clients the dma-bufs replaced up to `generation`.
+    pub fn release_buffers(&self, generation: u64) {
+        if self.gpu.released.fetch_max(generation, Ordering::AcqRel) < generation {
+            self.bell.ring_clients();
+        }
     }
 
     pub fn display_name(&self) -> &str {
@@ -550,6 +611,7 @@ impl InnerServer {
             input: Arc::clone(&self.input),
             clipboard: Arc::clone(&self.clipboard),
             theme: Arc::clone(&self.theme),
+            gpu: self.gpu.clone(),
         }
     }
     /// Publishes the global adaptive theme wire state to connected Crystal
@@ -623,7 +685,8 @@ impl InnerServer {
             snapshot.focused = focus == Some((snapshot.client_id, snapshot.surface_id));
             snapshot.decoration_hover = (snapshot.kind == SurfaceKind::Application
                 && !snapshot.fullscreen
-                && !snapshot.flat)
+                && !snapshot.flat
+                && !snapshot.client_decorated)
                 .then(|| {
                     DecorationLayout::for_window(
                         Rect {
@@ -993,7 +1056,7 @@ impl InnerServer {
         {
             return (last_tiled.width, last_tiled.height);
         }
-        configured_size_for_new_window(&input.wm, output, reserved)
+        configured_size_for_new_window(&input.wm, output, reserved, false)
     }
     /// The shell asked to end the session.
     pub fn take_logout_request(&self) -> bool {
@@ -1128,13 +1191,15 @@ impl InnerServer {
                         }
                         height = wm::MIN_CONTENT_HEIGHT as i32;
                     }
+                    let mut client_decorated = false;
                     if let Some(window) = surfaces.iter_mut().find(|window| {
                         window.client_id == resize.client && window.surface_id == resize.surface
                     }) {
                         window.x = new_x;
                         window.y = new_y;
+                        client_decorated = window.client_decorated;
                     }
-                    let frame = DecorationLayout::frame_for_content(
+                    let frame = frame_of(
                         Rect {
                             x: new_x,
                             y: new_y,
@@ -1143,6 +1208,7 @@ impl InnerServer {
                         },
                         false,
                         false,
+                        client_decorated,
                     );
                     if let Some(w) = hub.wm.window_mut((resize.client, resize.surface)) {
                         w.float_frame = frame;
@@ -1195,14 +1261,16 @@ impl InnerServer {
                     let new_x = (x - drag.offset_x) as i32;
                     let new_y = (y - drag.offset_y) as i32;
                     let mut size = (300u32, 120u32);
+                    let mut client_decorated = false;
                     if let Some(window) = surfaces.iter_mut().find(|window| {
                         window.client_id == drag.client && window.surface_id == drag.surface
                     }) {
                         window.x = new_x;
                         window.y = new_y;
                         size = (window.width, window.height);
+                        client_decorated = window.client_decorated;
                     }
-                    let frame = DecorationLayout::frame_for_content(
+                    let frame = frame_of(
                         Rect {
                             x: new_x,
                             y: new_y,
@@ -1211,6 +1279,7 @@ impl InnerServer {
                         },
                         false,
                         false,
+                        client_decorated,
                     );
                     if let Some(w) = hub.wm.window_mut((drag.client, drag.surface)) {
                         w.float_frame = frame;
@@ -1407,6 +1476,7 @@ impl InnerServer {
                                     | SurfaceKind::Desktop
                                     | SurfaceKind::Panel
                                     | SurfaceKind::Popup
+                                    | SurfaceKind::Subsurface
                                     | SurfaceKind::TrayPopup
                                     | SurfaceKind::Notification
                                     | SurfaceKind::Overlay
@@ -1424,8 +1494,11 @@ impl InnerServer {
                         let id = (client, surface);
                         hub.wm.set_focused(Some(id));
                         set_keyboard_focus(&mut hub, Some(id));
-                        if hub.wm.is_phone() {
-                            // Phone apps have no title bar, borders, or drags.
+                        let window = surfaces.last().expect("raised window must exist");
+                        // Phone apps have no title bar, borders, or drags; a
+                        // client-decorated window handles its own (it asks for
+                        // moves and resizes). Super+drag still moves it.
+                        if hub.wm.is_phone() || (window.client_decorated && !hub.super_down) {
                             queue_input(
                                 &mut hub,
                                 client,
@@ -1433,7 +1506,6 @@ impl InnerServer {
                             );
                             return;
                         }
-                        let window = surfaces.last().expect("raised window must exist");
                         let tiled = hub.wm.is_window_tiled(id);
                         let layout = DecorationLayout::for_window(
                             Rect {
@@ -1928,7 +2000,7 @@ fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
         let id = (surface.client_id, surface.surface_id);
         if !hub.wm.contains(id) {
             let flat_max = surface.maximized && !surface.tiled;
-            let frame = DecorationLayout::frame_for_content(
+            let frame = frame_of(
                 Rect {
                     x: surface.x,
                     y: surface.y,
@@ -1937,6 +2009,7 @@ fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
                 },
                 flat_max,
                 surface.fullscreen,
+                surface.client_decorated,
             );
             hub.wm.adopt_window(
                 id,
@@ -1947,11 +2020,13 @@ fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
                 surface.fullscreen,
                 surface.floating,
             );
+            hub.wm.set_client_decorated(id, surface.client_decorated);
         } else if let Some(w) = hub.wm.window_mut(id) {
             w.minimized = surface.minimized;
             w.maximized = surface.maximized;
             w.fullscreen = surface.fullscreen;
             w.workspace = surface.workspace;
+            w.client_decorated = surface.client_decorated;
         }
     }
     if hub.keyboard_focus.is_none() {
@@ -2082,7 +2157,9 @@ fn hit_surface(
             SurfaceKind::Overlay => surface.client_id == SHELL_CLIENT,
             // The wallpaper takes clicks on empty desktop (deselect, menus).
             SurfaceKind::Wallpaper => !modal,
-            SurfaceKind::Subsurface => false,
+            // Sub-surfaces take input like any surface: Chromium draws its
+            // in-window menus and bubbles in them.
+            SurfaceKind::Subsurface => !modal,
         })
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(index, surface)| (surface_stack_key(wm, surface), *index));
@@ -2093,6 +2170,7 @@ fn hit_surface(
         .find(|surface| {
             let bounds = if surface.kind == SurfaceKind::Application
                 && !surface.fullscreen
+                && !surface.client_decorated
                 && !wm.is_phone()
             {
                 let tiled = wm.is_window_tiled((surface.client_id, surface.surface_id));
@@ -2141,9 +2219,11 @@ const INPUT_ALPHA_THRESHOLD: u32 = 0x50;
 
 /// Whether a surface's pixel at output position `(x, y)` is solid enough to
 /// take input (above the glass alpha threshold, so soft shadows do not).
-/// Opaque (XRGB) buffers always are.
+/// Opaque (XRGB) buffers always are, and so are GPU buffers: Crystal holds
+/// no pixels of those, and their window geometry (shadows cropped off) is
+/// all that is shown.
 fn opaque_at(surface: &SurfaceSnapshot, x: f64, y: f64) -> bool {
-    if !surface.argb {
+    if !surface.argb || surface.dmabuf.is_some() {
         return true;
     }
     let column = (x - f64::from(surface.x)) as usize;
@@ -2522,10 +2602,13 @@ enum Object {
         parent: Option<u32>,
         positioner: PositionerState,
     },
-    Seat,
+    Seat {
+        version: u32,
+    },
     Pointer,
     Keyboard {
         keymap_sent: bool,
+        version: u32,
     },
     Output {
         version: u32,
@@ -2582,6 +2665,15 @@ enum Object {
         last_layout: Option<bool>,
     },
     CrystalGlass,
+    LinuxDmabuf {
+        version: u32,
+    },
+    DmabufParams {
+        planes: Vec<DmabufPlane>,
+        used: bool,
+    },
+    DmabufFeedback,
+    DmabufBuffer(Arc<ClientBuffer>),
 }
 
 fn object_interface(object: &Object) -> &'static str {
@@ -2593,14 +2685,14 @@ fn object_interface(object: &Object) -> &'static str {
         Object::Region { .. } => "wl_region",
         Object::Surface { .. } => "wl_surface",
         Object::Pool { .. } => "wl_shm_pool",
-        Object::Buffer(_) => "wl_buffer",
+        Object::Buffer(_) | Object::DmabufBuffer(_) => "wl_buffer",
         Object::Callback => "wl_callback",
         Object::XdgWmBase => "xdg_wm_base",
         Object::XdgPositioner(_) => "xdg_positioner",
         Object::XdgSurface { .. } => "xdg_surface",
         Object::XdgToplevel { .. } => "xdg_toplevel",
         Object::XdgPopup { .. } => "xdg_popup",
-        Object::Seat => "wl_seat",
+        Object::Seat { .. } => "wl_seat",
         Object::Pointer => "wl_pointer",
         Object::Keyboard { .. } => "wl_keyboard",
         Object::Output { .. } => "wl_output",
@@ -2617,6 +2709,9 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalShell { .. } => "crystal_shell_v1",
         Object::CrystalTheme { .. } => "crystal_theme_v1",
         Object::CrystalGlass => "crystal_glass_v1",
+        Object::LinuxDmabuf { .. } => "zwp_linux_dmabuf_v1",
+        Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
+        Object::DmabufFeedback => "zwp_linux_dmabuf_feedback_v1",
     }
 }
 
@@ -2633,12 +2728,15 @@ struct PositionerState {
     parent_configure: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum SurfaceRole {
     Xdg(u32),
     Shell(SurfaceKind),
     Subsurface(u32),
     DragIcon,
+    /// A pointer image (`wl_pointer.set_cursor`). Crystal shows its own
+    /// pointer, so these are never drawn as windows.
+    Cursor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2716,6 +2814,37 @@ struct ClientShared {
     input: Arc<Mutex<InputHub>>,
     clipboard: Arc<Mutex<ClipboardHub>>,
     theme: Arc<Mutex<ThemeHub>>,
+    gpu: GpuShared,
+}
+
+/// GPU buffer sharing between client threads and the compositor.
+#[derive(Clone, Default)]
+struct GpuShared {
+    dmabuf: Arc<Mutex<Option<Arc<DmabufSupport>>>>,
+    /// Bumped after a dma-buf leaves the surface list.
+    replaced: Arc<AtomicU64>,
+    /// The compositor no longer reads dma-bufs replaced up to this.
+    released: Arc<AtomicU64>,
+}
+
+struct DmabufSupport {
+    main_device: u64,
+    formats: Vec<(u32, u64)>,
+    /// `format_table` contents: (format, padding, modifier) entries.
+    table: File,
+}
+
+impl DmabufSupport {
+    fn supports(&self, format: u32, modifier: u64) -> bool {
+        self.formats.contains(&(format, modifier))
+    }
+}
+
+struct DmabufPlane {
+    fd: OwnedFd,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
 }
 
 struct Buffer {
@@ -2744,6 +2873,25 @@ struct ClientContext<'a> {
     trusted_shell: bool,
     /// Positions the trusted shell assigned to its surfaces.
     shell_positions: HashMap<u32, (i32, i32)>,
+    gpu: &'a GpuShared,
+    /// The dma-buf each surface shows, which the compositor may read.
+    current_dmabufs: HashMap<u32, u32>,
+    /// Replaced dma-bufs and the generation that frees them.
+    pending_releases: Vec<(u32, u64)>,
+    /// Toplevels whose first configure waits for the initial commit:
+    /// xdg_surface to (toplevel, serial).
+    initial_configures: HashMap<u32, (u32, u32)>,
+    /// `xdg_surface.set_window_geometry` per xdg_surface.
+    window_geometry: HashMap<u32, Rect>,
+    /// Where each surface's shown rectangle starts in its buffer (the
+    /// window geometry origin), so input coordinates can be returned to
+    /// buffer space.
+    surface_offsets: HashMap<u32, (i32, i32)>,
+    /// The surface under the pointer, for motion coordinates.
+    pointer_surface: Option<u32>,
+    /// Toplevels that negotiated server-side decorations; the rest draw
+    /// their own (`zxdg_decoration_manager_v1` semantics).
+    server_decorated: HashSet<u32>,
 }
 
 fn serve_client(
@@ -2761,6 +2909,7 @@ fn serve_client(
         input,
         clipboard,
         theme,
+        gpu,
     } = shared_state;
     stream.set_nonblocking(true)?;
     let mut connection = Connection::from_stream(stream)?;
@@ -2781,6 +2930,14 @@ fn serve_client(
         next_server_id: 0xff00_0000,
         trusted_shell,
         shell_positions: HashMap::new(),
+        gpu: &gpu,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        pointer_surface: None,
+        server_decorated: HashSet::new(),
     };
     let waker = bell.register(client_id)?;
     // Unregister on every exit path, then wake peers for the cleanup below.
@@ -2922,6 +3079,19 @@ fn send_pending_state(
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
     send_theme_state(connection, objects, context)?;
+    let released = context.gpu.released.load(Ordering::Acquire);
+    let mut index = 0;
+    while index < context.pending_releases.len() {
+        let (buffer, generation) = context.pending_releases[index];
+        if generation <= released {
+            context.pending_releases.swap_remove(index);
+            if matches!(objects.get(&buffer), Some(Object::DmabufBuffer(_))) {
+                connection.send(buffer, 0, Arguments::new())?;
+            }
+        } else {
+            index += 1;
+        }
+    }
     let presented = presentation.load(Ordering::Acquire);
     let mut callback_index = 0;
     while callback_index < context.pending_callbacks.len() {
@@ -3010,7 +3180,8 @@ fn dispatch(
                 let id = read_new_id(&message.body, objects)?;
                 objects.insert(id, Object::Registry);
                 connection.register_interface(id, "wl_registry");
-                announce_globals(connection, id, context.trusted_shell)?;
+                let dmabuf = context.gpu.dmabuf.lock().unwrap().is_some();
+                announce_globals(connection, id, context.trusted_shell, dmabuf)?;
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
         },
@@ -3035,7 +3206,7 @@ fn dispatch(
                 (GLOBAL_XDG_WM_BASE, "xdg_wm_base") if (1..=6).contains(&version) => {
                     Object::XdgWmBase
                 }
-                (GLOBAL_SEAT, "wl_seat") if (1..=7).contains(&version) => Object::Seat,
+                (GLOBAL_SEAT, "wl_seat") if (1..=7).contains(&version) => Object::Seat { version },
                 (GLOBAL_OUTPUT, "wl_output") if (1..=4).contains(&version) => {
                     Object::Output { version }
                 }
@@ -3069,6 +3240,12 @@ fn dispatch(
                 {
                     Object::CrystalGlass
                 }
+                (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1")
+                    if (3..=LINUX_DMABUF_VERSION).contains(&version)
+                        && context.gpu.dmabuf.lock().unwrap().is_some() =>
+                {
+                    Object::LinuxDmabuf { version }
+                }
                 _ => return Err(protocol_error("invalid registry bind")),
             };
             objects.insert(id, bound);
@@ -3076,9 +3253,18 @@ fn dispatch(
                 connection.register_interface(id, object_interface(object));
             }
             match objects.get(&id) {
-                Some(Object::Seat) => {
+                // The two formats every compositor must support; clients
+                // such as Mesa's software GL check for them.
+                Some(Object::Shm) => {
+                    connection.send(id, 0, Arguments::new().uint(0))?;
+                    connection.send(id, 0, Arguments::new().uint(1))?;
+                }
+                Some(Object::Seat { .. }) => {
                     connection.send(id, 0, Arguments::new().uint(3))?;
-                    connection.send(id, 1, Arguments::new().string("seat0"))?;
+                    // `name` arrived in version 2.
+                    if version >= 2 {
+                        connection.send(id, 1, Arguments::new().string("seat0"))?;
+                    }
                 }
                 Some(Object::Output { version }) => send_output(
                     connection,
@@ -3086,6 +3272,19 @@ fn dispatch(
                     context.output_size.load(Ordering::Acquire),
                     *version,
                 )?,
+                Some(Object::LinuxDmabuf { version: 3 }) => {
+                    let support = context.gpu.dmabuf.lock().unwrap().clone();
+                    for (format, modifier) in support.iter().flat_map(|s| s.formats.iter()) {
+                        connection.send(
+                            id,
+                            1,
+                            Arguments::new()
+                                .uint(*format)
+                                .uint((modifier >> 32) as u32)
+                                .uint(*modifier as u32),
+                        )?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -3176,7 +3375,19 @@ fn dispatch(
             1 => {
                 objects.remove(&message.sender_id);
             }
-            2 => return Err(protocol_error("SHM pool resize is not supported yet")),
+            2 => {
+                // Pools only grow. Buffers read the pool with positioned I/O,
+                // so existing buffers stay valid and new ones may use the
+                // larger bound.
+                let new_size = Reader::new(&message.body).int()?;
+                if new_size < 0 || (new_size as usize) < *size {
+                    return Err(protocol_error("SHM pool can only grow"));
+                }
+                if new_size as usize > MAX_BUFFER_BYTES {
+                    return Err(protocol_error("invalid SHM pool size"));
+                }
+                *size = new_size as usize;
+            }
             _ => return Err(protocol_error("invalid wl_shm_pool opcode")),
         },
         Object::Surface {
@@ -3208,6 +3419,7 @@ fn dispatch(
                         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                     }
                 }
+                retire_dmabuf(context, id, None);
                 let mut clipboard = context.clipboard.lock().unwrap();
                 if clipboard.drag.as_ref().is_some_and(|drag| {
                     drag.origin_client == context.client_id && drag.origin_surface == id
@@ -3275,7 +3487,33 @@ fn dispatch(
                 {
                     return Err(protocol_error("invalid surface role"));
                 }
+                if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+                    && let Some((toplevel, serial)) = context.initial_configures.remove(&xdg)
+                {
+                    let (width, height) = {
+                        let input = context.input.lock().unwrap();
+                        configured_size_for_new_window(
+                            &input.wm,
+                            unpack_size(context.output_size.load(Ordering::Acquire)),
+                            (input.reserved_top, input.reserved_bottom),
+                            !context.server_decorated.contains(&toplevel),
+                        )
+                    };
+                    connection.send(
+                        toplevel,
+                        0,
+                        Arguments::new()
+                            .int(width as i32)
+                            .int(height as i32)
+                            .array(&[]),
+                    )?;
+                    connection.send(xdg, 0, Arguments::new().uint(serial))?;
+                }
                 match buffer_change {
+                    // Pointer images are not shown; hand the buffer back.
+                    Some(Some(buffer_id)) if surface_role == Some(SurfaceRole::Cursor) => {
+                        connection.send(buffer_id, 0, Arguments::new())?;
+                    }
                     Some(Some(buffer_id)) => commit_buffer(
                         objects,
                         buffer_id,
@@ -3286,29 +3524,7 @@ fn dispatch(
                         regions,
                         context,
                     )?,
-                    Some(None) => {
-                        let output = unpack_size(context.output_size.load(Ordering::Acquire));
-                        let now = Instant::now();
-                        let mut surfaces = context.shared.lock().unwrap();
-                        let mut hub = context.input.lock().unwrap();
-                        surfaces.retain(|surface| {
-                            surface.client_id != context.client_id
-                                || surface.surface_id != message.sender_id
-                        });
-                        let reserved = (hub.reserved_top, hub.reserved_bottom);
-                        if hub.wm.remove_window(
-                            (context.client_id, message.sender_id),
-                            output,
-                            reserved,
-                            now,
-                        ) {
-                            if hub.keyboard_focus == Some((context.client_id, message.sender_id)) {
-                                let next = hub.wm.focused();
-                                set_keyboard_focus(&mut hub, next);
-                            }
-                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-                        }
-                    }
+                    Some(None) => unmap_surface(context, message.sender_id),
                     None => {
                         if dirty_glass
                             && let Some(snapshot) =
@@ -3346,8 +3562,9 @@ fn dispatch(
                 let y = reader.int()?;
                 let width = reader.int()?;
                 let height = reader.int()?;
+                // Empty rectangles change nothing (Chromium sends them).
                 if width <= 0 || height <= 0 {
-                    return Err(protocol_error("wl_region rectangle must be positive"));
+                    return Ok(());
                 }
                 let rectangle = (x, y, width as u32, height as u32);
                 if message.opcode == 1 {
@@ -3403,7 +3620,20 @@ fn dispatch(
             popup,
         } => match message.opcode {
             0 => {
-                objects.remove(&message.sender_id);
+                let xdg = message.sender_id;
+                let surface = xdg_role_surface(objects, xdg);
+                objects.remove(&xdg);
+                context.window_geometry.remove(&xdg);
+                context.initial_configures.remove(&xdg);
+                if let Some(surface) = surface {
+                    // The wl_surface may get a new role later.
+                    if let Some(Object::Surface { role, .. }) = objects.get_mut(&surface)
+                        && *role == Some(SurfaceRole::Xdg(xdg))
+                    {
+                        *role = None;
+                    }
+                    unmap_surface(context, surface);
+                }
             }
             1 => {
                 let mut reader = Reader::new(&message.body);
@@ -3434,23 +3664,11 @@ fn dispatch(
                         fullscreen: false,
                     },
                 );
-                let (initial_width, initial_height) = {
-                    let input = context.input.lock().unwrap();
-                    configured_size_for_new_window(
-                        &input.wm,
-                        unpack_size(context.output_size.load(Ordering::Acquire)),
-                        (input.reserved_top, input.reserved_bottom),
-                    )
-                };
-                connection.send(
-                    id,
-                    0,
-                    Arguments::new()
-                        .int(initial_width as i32)
-                        .int(initial_height as i32)
-                        .array(&[]),
-                )?;
-                connection.send(xdg_surface, 0, Arguments::new().uint(configured))?;
+                // xdg-shell: the first configure answers the client's
+                // initial commit (some clients are not ready before it).
+                context
+                    .initial_configures
+                    .insert(xdg_surface, (id, configured));
             }
             2 => {
                 let (id, parent, positioner) = prepared_popup
@@ -3477,7 +3695,25 @@ fn dispatch(
                 connection.send(id, 0, Arguments::new().int(x).int(y).int(width).int(height))?;
                 connection.send(xdg_surface, 0, Arguments::new().uint(configured))?;
             }
-            3 => {}
+            3 => {
+                // The visible window inside the buffer; client-drawn
+                // shadows outside it are cropped (server-side frames).
+                let mut reader = Reader::new(&message.body);
+                let (x, y) = (reader.int()?, reader.int()?);
+                let (width, height) = (reader.int()?, reader.int()?);
+                if width <= 0 || height <= 0 {
+                    return Err(protocol_error("invalid window geometry"));
+                }
+                context.window_geometry.insert(
+                    message.sender_id,
+                    Rect {
+                        x,
+                        y,
+                        width: width as u32,
+                        height: height as u32,
+                    },
+                );
+            }
             4 => {
                 let mut reader = Reader::new(&message.body);
                 let received = reader.uint()?;
@@ -3547,7 +3783,15 @@ fn dispatch(
             fullscreen,
         } => match message.opcode {
             0 => {
+                let xdg = *xdg_surface;
+                let surface = xdg_role_surface(objects, xdg);
                 objects.remove(&message.sender_id);
+                if let Some(Object::XdgSurface { toplevel, .. }) = objects.get_mut(&xdg) {
+                    *toplevel = None;
+                }
+                if let Some(surface) = surface {
+                    unmap_surface(context, surface);
+                }
             }
             1 => {}
             2 => {
@@ -3560,6 +3804,22 @@ fn dispatch(
                     .chars()
                     .take(256)
                     .collect();
+            }
+            // The window menu is Crystal's own title bar menu; nothing to do.
+            4 => {}
+            5 | 6 => {
+                let mut reader = Reader::new(&message.body);
+                let _seat = reader.uint()?;
+                let _serial = reader.uint()?;
+                let edges = if message.opcode == 6 {
+                    reader.uint()?
+                } else {
+                    0
+                };
+                let xdg = *xdg_surface;
+                if let Some(surface) = xdg_role_surface(objects, xdg) {
+                    begin_client_drag(context, surface, message.opcode == 6, edges);
+                }
             }
             7 | 8 => {}
             13 => {
@@ -3621,13 +3881,21 @@ fn dispatch(
             positioner,
         } => match message.opcode {
             0 => {
+                let xdg = *xdg_surface;
+                let surface = xdg_role_surface(objects, xdg);
                 objects.remove(&message.sender_id);
+                if let Some(Object::XdgSurface { popup, .. }) = objects.get_mut(&xdg) {
+                    *popup = None;
+                }
+                if let Some(surface) = surface {
+                    unmap_surface(context, surface);
+                }
             }
             1 => {
                 let mut reader = Reader::new(&message.body);
                 let seat = reader.uint()?;
                 let _serial = reader.uint()?;
-                if !matches!(objects.get(&seat), Some(Object::Seat)) {
+                if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
                     return Err(protocol_error("popup grab seat is invalid"));
                 }
             }
@@ -3648,27 +3916,50 @@ fn dispatch(
             }
             _ => return Err(protocol_error("invalid xdg_popup opcode")),
         },
-        Object::Seat => match message.opcode {
-            0 => {
+        Object::Seat { version } => match (message.opcode, *version) {
+            (0, _) => {
                 let id = read_new_id(&message.body, objects)?;
                 objects.insert(id, Object::Pointer);
             }
-            1 => {
+            (1, version) => {
                 let id = read_new_id(&message.body, objects)?;
-                objects.insert(id, Object::Keyboard { keymap_sent: false });
+                objects.insert(
+                    id,
+                    Object::Keyboard {
+                        keymap_sent: false,
+                        version,
+                    },
+                );
             }
-            3 => {
+            (3, _) => {
                 objects.remove(&message.sender_id);
             }
             _ => return Err(protocol_error("unsupported wl_seat request")),
         },
-        Object::Pointer => {
-            if message.opcode == 1 {
-                objects.remove(&message.sender_id);
-            } else if message.opcode != 0 {
-                return Err(protocol_error("unsupported wl_pointer request"));
+        Object::Pointer => match message.opcode {
+            0 => {
+                let mut reader = Reader::new(&message.body);
+                let _serial = reader.uint()?;
+                let surface = reader.uint()?;
+                if surface != 0 {
+                    match objects.get_mut(&surface) {
+                        Some(Object::Surface { role, .. })
+                            if role.is_none() || *role == Some(SurfaceRole::Cursor) =>
+                        {
+                            *role = Some(SurfaceRole::Cursor);
+                        }
+                        Some(Object::Surface { .. }) => {
+                            return Err(protocol_error("cursor surface already has a role"));
+                        }
+                        _ => return Err(protocol_error("cursor is not a wl_surface")),
+                    }
+                }
             }
-        }
+            1 => {
+                objects.remove(&message.sender_id);
+            }
+            _ => return Err(protocol_error("unsupported wl_pointer request")),
+        },
         Object::Keyboard { .. } => {
             if message.opcode == 0 {
                 objects.remove(&message.sender_id);
@@ -3767,23 +4058,36 @@ fn dispatch(
                     return Err(protocol_error("toplevel already has a decoration object"));
                 }
                 objects.insert(id, Object::ToplevelDecoration { toplevel });
+                // Crystal prefers its own frame until the client asks otherwise.
+                context.server_decorated.insert(toplevel);
                 connection.send(id, 0, Arguments::new().uint(2))?;
             }
             _ => return Err(protocol_error("invalid decoration manager opcode")),
         },
-        Object::ToplevelDecoration { .. } => match message.opcode {
+        Object::ToplevelDecoration { toplevel } => match message.opcode {
+            // Without a decoration object the client draws its own frame.
             0 => {
+                context.server_decorated.remove(toplevel);
                 objects.remove(&message.sender_id);
             }
+            // The client's choice is honoured: 1 draws its own frame
+            // (client-side), 2 gets Crystal's title bar (server-side).
             1 => {
                 let mut reader = Reader::new(&message.body);
                 let mode = reader.uint()?;
                 if mode != 1 && mode != 2 {
                     return Err(protocol_error("invalid decoration mode"));
                 }
-                connection.send(message.sender_id, 0, Arguments::new().uint(2))?;
+                if mode == 2 {
+                    context.server_decorated.insert(*toplevel);
+                } else {
+                    context.server_decorated.remove(toplevel);
+                }
+                connection.send(message.sender_id, 0, Arguments::new().uint(mode))?;
             }
+            // No preference: Crystal's.
             2 => {
+                context.server_decorated.insert(*toplevel);
                 connection.send(message.sender_id, 0, Arguments::new().uint(2))?;
             }
             _ => return Err(protocol_error("invalid toplevel decoration opcode")),
@@ -3826,8 +4130,10 @@ fn dispatch(
             }
             1 => {
                 let mut reader = Reader::new(&message.body);
+                // `wl_fixed` (24.8) values: all -1.0 unsets the source.
+                const MINUS_ONE: i32 = -256;
                 let candidate = (reader.int()?, reader.int()?, reader.int()?, reader.int()?);
-                let unset = candidate == (-1, -1, -1, -1);
+                let unset = candidate == (MINUS_ONE, MINUS_ONE, MINUS_ONE, MINUS_ONE);
                 if !unset
                     && (candidate.0 < 0 || candidate.1 < 0 || candidate.2 <= 0 || candidate.3 <= 0)
                 {
@@ -3866,7 +4172,7 @@ fn dispatch(
                 let id = reader.uint()?;
                 let seat = reader.uint()?;
                 ensure_new_id(objects, id)?;
-                if !matches!(objects.get(&seat), Some(Object::Seat)) {
+                if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
                     return Err(protocol_error("data device seat is invalid"));
                 }
                 objects.insert(
@@ -4312,7 +4618,7 @@ fn dispatch(
             if message.opcode == protocol::SHELL_REQ_SET_ACTIVE_PANEL {
                 let panel = reader.uint()?;
                 let surface = reader.uint()?;
-                if panel > protocol::PANEL_MENU {
+                if panel > protocol::PANEL_USAGE {
                     return Err(protocol_error("invalid crystal_shell_v1 panel"));
                 }
                 if surface != 0
@@ -4491,8 +4797,321 @@ fn dispatch(
             }
             _ => return Err(protocol_error("invalid crystal_glass_v1 opcode")),
         },
+        Object::LinuxDmabuf { .. }
+        | Object::DmabufParams { .. }
+        | Object::DmabufFeedback
+        | Object::DmabufBuffer(_) => dispatch_dmabuf(connection, objects, message, context)?,
     }
     Ok(())
+}
+
+/// `zwp_linux_dmabuf_v1`, its params and feedback objects, and the
+/// `wl_buffer`s made from them.
+fn dispatch_dmabuf(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get_mut(&id), message.opcode) {
+        (
+            Some(
+                Object::LinuxDmabuf { .. }
+                | Object::DmabufParams { .. }
+                | Object::DmabufFeedback
+                | Object::DmabufBuffer(_),
+            ),
+            0,
+        ) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::LinuxDmabuf { .. }), 1) => {
+            let params = read_new_id(&message.body, objects)?;
+            objects.insert(
+                params,
+                Object::DmabufParams {
+                    planes: Vec::new(),
+                    used: false,
+                },
+            );
+            connection.register_interface(params, "zwp_linux_buffer_params_v1");
+            connection.register_fd_event(params, 1, 1);
+        }
+        (Some(Object::LinuxDmabuf { version }), 2 | 3) if *version >= 4 => {
+            let feedback = reader.uint()?;
+            if message.opcode == 3
+                && !matches!(objects.get(&reader.uint()?), Some(Object::Surface { .. }))
+            {
+                return Err(protocol_error("dma-buf feedback target is not a surface"));
+            }
+            ensure_new_id(objects, feedback)?;
+            objects.insert(feedback, Object::DmabufFeedback);
+            connection.register_interface(feedback, "zwp_linux_dmabuf_feedback_v1");
+            send_dmabuf_feedback(connection, feedback, context)?;
+        }
+        (Some(Object::DmabufParams { planes, used }), 1) => {
+            let fd = message
+                .fds
+                .pop()
+                .ok_or_else(|| protocol_error("dma-buf plane missing fd"))?;
+            let index = reader.uint()?;
+            let offset = reader.uint()?;
+            let stride = reader.uint()?;
+            let modifier = (u64::from(reader.uint()?) << 32) | u64::from(reader.uint()?);
+            if *used {
+                return Err(protocol_error("dma-buf params already used"));
+            }
+            // Crystal takes single-plane RGB formats only.
+            if index != 0 {
+                return Err(protocol_error("dma-buf plane index out of bounds"));
+            }
+            if !planes.is_empty() {
+                return Err(protocol_error("dma-buf plane already set"));
+            }
+            planes.push(DmabufPlane {
+                fd,
+                offset,
+                stride,
+                modifier,
+            });
+        }
+        (Some(Object::DmabufParams { planes, used }), 2 | 3) => {
+            let immediate = message.opcode == 3;
+            let buffer = if immediate {
+                Some(reader.uint()?)
+            } else {
+                None
+            };
+            let width = reader.int()?;
+            let height = reader.int()?;
+            let format = reader.uint()?;
+            let flags = reader.uint()?;
+            if std::mem::replace(used, true) {
+                return Err(protocol_error("dma-buf params already used"));
+            }
+            let planes = std::mem::take(planes);
+            let support = context.gpu.dmabuf.lock().unwrap().clone();
+            let made = support
+                .ok_or("dma-buf import is not enabled")
+                .and_then(|support| client_dmabuf(&support, planes, width, height, format, flags));
+            match (made, buffer) {
+                (Ok(dmabuf), Some(buffer)) => {
+                    ensure_new_id(objects, buffer)?;
+                    objects.insert(buffer, Object::DmabufBuffer(Arc::new(dmabuf)));
+                    connection.register_interface(buffer, "wl_buffer");
+                }
+                (Ok(dmabuf), None) => {
+                    let buffer = context.next_server_id;
+                    context.next_server_id += 1;
+                    objects.insert(buffer, Object::DmabufBuffer(Arc::new(dmabuf)));
+                    connection.register_interface(buffer, "wl_buffer");
+                    connection.send(id, 0, Arguments::new().new_id(buffer))?;
+                }
+                (Err(reason), Some(_)) => return Err(protocol_error(reason)),
+                (Err(_), None) => connection.send(id, 1, Arguments::new())?,
+            }
+        }
+        _ => return Err(protocol_error("invalid dma-buf opcode")),
+    }
+    Ok(())
+}
+
+/// Checks a client's dma-buf description against what the renderer
+/// imports. The GPU checks the layout again when it imports the buffer.
+fn client_dmabuf(
+    support: &DmabufSupport,
+    mut planes: Vec<DmabufPlane>,
+    width: i32,
+    height: i32,
+    fourcc: u32,
+    flags: u32,
+) -> Result<ClientBuffer, &'static str> {
+    let Some(plane) = planes.pop().filter(|_| planes.is_empty()) else {
+        return Err("dma-buf needs exactly one plane");
+    };
+    let format =
+        crystal_sys::gpu::Format::from_fourcc(fourcc).ok_or("unsupported dma-buf format")?;
+    if !support.supports(fourcc, plane.modifier) {
+        return Err("unsupported dma-buf format and modifier");
+    }
+    if !(1..=MAX_DMABUF_EXTENT).contains(&width) || !(1..=MAX_DMABUF_EXTENT).contains(&height) {
+        return Err("invalid dma-buf size");
+    }
+    // Y-invert, interlaced, and bottom-first buffers are not drawn.
+    if flags != 0 {
+        return Err("unsupported dma-buf flags");
+    }
+    let (width, height) = (width as u32, height as u32);
+    if plane.stride < width * 4 {
+        return Err("dma-buf stride too small");
+    }
+    let mut file = File::from(plane.fd);
+    let size =
+        io::Seek::seek(&mut file, io::SeekFrom::End(0)).map_err(|_| "dma-buf has no size")?;
+    let needed = u64::from(plane.offset) + u64::from(plane.stride) * u64::from(height);
+    if size < needed {
+        return Err("dma-buf smaller than its layout");
+    }
+    Ok(ClientBuffer {
+        dmabuf: crystal_sys::gpu::Dmabuf {
+            width,
+            height,
+            format,
+            modifier: plane.modifier,
+            planes: vec![crystal_sys::gpu::DmabufPlane {
+                fd: OwnedFd::from(file),
+                offset: plane.offset,
+                stride: plane.stride,
+            }],
+        },
+    })
+}
+
+/// One feedback tranche: every format and modifier, on the main device.
+fn send_dmabuf_feedback(
+    connection: &mut Connection,
+    feedback: u32,
+    context: &ClientContext<'_>,
+) -> io::Result<()> {
+    let support = context.gpu.dmabuf.lock().unwrap().clone();
+    let Some(support) = support else {
+        return Err(protocol_error("dma-buf import is not enabled"));
+    };
+    let size = (support.formats.len() * 16) as u32;
+    connection.send_fd(
+        feedback,
+        1,
+        Arguments::new().uint(size),
+        support.table.as_fd(),
+    )?;
+    let device = support.main_device.to_ne_bytes();
+    connection.send(feedback, 2, Arguments::new().array(&device))?;
+    connection.send(feedback, 4, Arguments::new().array(&device))?;
+    let indices: Vec<u8> = (0..support.formats.len() as u16)
+        .flat_map(u16::to_ne_bytes)
+        .collect();
+    connection.send(feedback, 5, Arguments::new().array(&indices))?;
+    connection.send(feedback, 6, Arguments::new().uint(0))?;
+    connection.send(feedback, 3, Arguments::new())?;
+    connection.send(feedback, 0, Arguments::new())
+}
+
+/// Takes `surface` off the screen (null attach, or its role object was
+/// destroyed): its window leaves the layout and its dma-buf is retired.
+fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
+    let output = unpack_size(context.output_size.load(Ordering::Acquire));
+    let now = Instant::now();
+    let mut surfaces = context.shared.lock().unwrap();
+    let mut hub = context.input.lock().unwrap();
+    surfaces.retain(|snapshot| {
+        snapshot.client_id != context.client_id || snapshot.surface_id != surface
+    });
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    if hub
+        .wm
+        .remove_window((context.client_id, surface), output, reserved, now)
+    {
+        if hub.keyboard_focus == Some((context.client_id, surface)) {
+            let next = hub.wm.focused();
+            set_keyboard_focus(&mut hub, next);
+        }
+        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+    }
+    drop((hub, surfaces));
+    retire_dmabuf(context, surface, None);
+}
+
+/// `xdg_toplevel.move` / `resize`: a client-drawn title bar or border
+/// was pressed, so start the same drag Crystal's own decorations start.
+/// `edges` uses the protocol's bits (top 1, bottom 2, left 4, right 8).
+fn begin_client_drag(context: &ClientContext<'_>, surface: u32, resize: bool, edges: u32) {
+    let id = (context.client_id, surface);
+    let surfaces = context.shared.lock().unwrap();
+    let mut hub = context.input.lock().unwrap();
+    let Some(window) = surfaces
+        .iter()
+        .find(|s| s.client_id == id.0 && s.surface_id == id.1)
+    else {
+        return;
+    };
+    if hub.wm.is_phone() || window.fullscreen {
+        return;
+    }
+    let (px, py) = (hub.pointer_x, hub.pointer_y);
+    let tiled = hub.wm.is_window_tiled(id);
+    if resize {
+        if tiled || window.maximized {
+            return;
+        }
+        hub.resizing = Some(ResizeDrag {
+            client: id.0,
+            surface: id.1,
+            start_x: px,
+            start_y: py,
+            window_x: window.x,
+            window_y: window.y,
+            width: window.width,
+            height: window.height,
+            top: edges & 1 != 0,
+            bottom: edges & 2 != 0,
+            left: edges & 4 != 0,
+            right: edges & 8 != 0,
+        });
+    } else if tiled {
+        hub.swap_dragging = Some(id);
+    } else {
+        hub.dragging = Some(MoveDrag {
+            client: id.0,
+            surface: id.1,
+            offset_x: px - f64::from(window.x),
+            offset_y: py - f64::from(window.y),
+            start_x: px,
+            start_y: py,
+            moved: false,
+            snap_target: None,
+        });
+    }
+    // The drag owns the pointer until the button is released.
+    update_pointer_focus(&mut hub, None);
+}
+
+/// A window's frame for its content rectangle: client-decorated windows
+/// have no Crystal title bar or border, so the two are the same.
+fn frame_of(content: Rect, maximized: bool, fullscreen: bool, client_decorated: bool) -> Rect {
+    if client_decorated {
+        content
+    } else {
+        DecorationLayout::frame_for_content(content, maximized, fullscreen)
+    }
+}
+
+/// The `wl_surface` behind an xdg role object (toplevel or popup).
+fn xdg_role_surface(objects: &HashMap<u32, Object>, xdg_surface: u32) -> Option<u32> {
+    match objects.get(&xdg_surface) {
+        Some(Object::XdgSurface { _surface, .. }) => Some(*_surface),
+        _ => None,
+    }
+}
+
+/// Called after `surface` stops showing its dma-buf (a new buffer, a null
+/// attach, or destruction): the buffer goes back to the client once the
+/// compositor no longer reads it.
+fn retire_dmabuf(context: &mut ClientContext<'_>, surface: u32, next: Option<u32>) {
+    let previous = match next {
+        Some(buffer) => context.current_dmabufs.insert(surface, buffer),
+        None => context.current_dmabufs.remove(&surface),
+    };
+    if let Some(buffer) = next {
+        // Showing a buffer again cancels its pending release.
+        context.pending_releases.retain(|&(id, _)| id != buffer);
+    }
+    if let Some(previous) = previous.filter(|&previous| Some(previous) != next) {
+        let generation = context.gpu.replaced.fetch_add(1, Ordering::AcqRel) + 1;
+        context.pending_releases.push((previous, generation));
+    }
 }
 
 fn configure_window(
@@ -4632,6 +5251,7 @@ fn configured_size_for_new_window(
     wm: &WindowManager,
     output: (u32, u32),
     reserved: (u32, u32),
+    client_decorated: bool,
 ) -> (u32, u32) {
     if wm.is_phone() {
         let area = wm::phone_area(output);
@@ -4642,6 +5262,9 @@ fn configured_size_for_new_window(
         LayoutMode::Floating => float_size,
         LayoutMode::Tiling => {
             let frame = wm.next_window_frame(output, reserved, float_size);
+            if client_decorated {
+                return (frame.width, frame.height);
+            }
             let content = DecorationLayout::content_for_frame(frame, false, false);
             (content.width, content.height)
         }
@@ -4704,18 +5327,21 @@ fn union_damage(a: Rect, b: Rect) -> Rect {
 /// Reads rows `rows` of `buffer` (columns `columns`) from the client's pool
 /// into `pixels` (`buffer.width` wide). Positioned reads only: peer memory is
 /// never mapped.
+/// Reads `rows` × `columns` of the `width`-wide crop of `buffer` that
+/// starts at `origin` into `pixels`.
 fn read_buffer_rows(
     buffer: &Buffer,
     pixels: &mut [u32],
+    (width, origin): (usize, (usize, usize)),
     rows: std::ops::Range<usize>,
     columns: std::ops::Range<usize>,
 ) -> io::Result<()> {
-    let width = buffer.width as usize;
     let mut row = vec![0u8; columns.len() * 4];
     for y in rows {
         buffer.file.read_exact_at(
             &mut row,
-            (buffer.offset + y * buffer.stride + columns.start * 4) as u64,
+            (buffer.offset + (y + origin.1) * buffer.stride + (columns.start + origin.0) * 4)
+                as u64,
         )?;
         let destination = &mut pixels[y * width + columns.start..y * width + columns.end];
         for (pixel, bytes) in destination.iter_mut().zip(row.as_chunks::<4>().0) {
@@ -4734,20 +5360,55 @@ fn commit_buffer(
     connection: &mut Connection,
     role: Option<SurfaceRole>,
     glass_regions: Arc<[GlassRegion]>,
-    context: &ClientContext<'_>,
+    context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
-    let Object::Buffer(buffer) = objects
-        .get(&buffer_id)
-        .ok_or_else(|| protocol_error("missing attached buffer"))?
-    else {
-        return Err(protocol_error("attached object is not a buffer"));
+    let (shm, dmabuf) = match objects.get(&buffer_id) {
+        Some(Object::Buffer(buffer)) => (Some(buffer), None),
+        Some(Object::DmabufBuffer(buffer)) => (None, Some(Arc::clone(buffer))),
+        Some(_) => return Err(protocol_error("attached object is not a buffer")),
+        None => return Err(protocol_error("missing attached buffer")),
     };
-    debug_assert!(buffer.size >= buffer.width as usize * buffer.height as usize * 4);
+    let (width, height, argb) = match (shm, &dmabuf) {
+        (Some(buffer), _) => (buffer.width, buffer.height, buffer.argb),
+        (None, Some(buffer)) => (
+            buffer.dmabuf.width,
+            buffer.dmabuf.height,
+            !buffer.dmabuf.format.opaque(),
+        ),
+        (None, None) => unreachable!("a buffer is either SHM or a dma-buf"),
+    };
+    // Show only the window geometry: client-drawn shadows and resize
+    // borders around it are cropped, and Crystal draws the frame.
+    let buffer_rect = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let crop = match role {
+        Some(SurfaceRole::Xdg(xdg)) => context.window_geometry.get(&xdg).copied(),
+        _ => None,
+    }
+    .and_then(|geometry| geometry.intersect(buffer_rect))
+    .unwrap_or(buffer_rect);
+    let origin = (crop.x, crop.y);
+    let (width, height) = (crop.width, crop.height);
+    let same_origin = context
+        .surface_offsets
+        .insert(surface_id, origin)
+        .is_none_or(|previous| previous == origin);
+    let damage = damage.map(|rect| Rect {
+        x: rect.x - origin.0,
+        y: rect.y - origin.1,
+        ..rect
+    });
+    let source_offset = (origin.0 as u32, origin.1 as u32);
+    let read_shape = (width as usize, (origin.0 as usize, origin.1 as usize));
     let full = Rect {
         x: 0,
         y: 0,
-        width: buffer.width,
-        height: buffer.height,
+        width,
+        height,
     };
     // With the previous contents at the same size, only the damaged rows are
     // read from the client; everything else is copied from the last commit.
@@ -4757,33 +5418,44 @@ fn commit_buffer(
         .unwrap()
         .iter()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
-        .filter(|s| s.buffer_size == (buffer.width, buffer.height))
+        .filter(|s| same_origin && s.buffer_size == (width, height))
         .map(|s| (Arc::clone(&s.pixels), s.history.clone()));
     let damaged = damage.and_then(|rect| rect.intersect(full));
-    let (pixels, history): (Arc<[u32]>, DamageHistory) = match (previous, damaged) {
-        (Some((old, history)), Some(rect)) => {
+    let (pixels, history): (Arc<[u32]>, DamageHistory) = match (shm, previous, damaged) {
+        // The GPU renderer reads a dma-buf itself; only the damage is kept.
+        (None, previous, damaged) => {
+            let history = match (previous, damaged) {
+                (Some((_, history)), Some(rect)) => history.after(rect),
+                (Some((_, history)), None) => history,
+                (None, _) => DamageHistory::default().after(full),
+            };
+            (Arc::from([]), history)
+        }
+        (Some(buffer), Some((old, history)), Some(rect)) => {
+            debug_assert!(buffer.size >= width as usize * height as usize * 4);
             let mut pixels: Arc<[u32]> = Arc::from(&old[..]);
             drop(old);
             let target = Arc::get_mut(&mut pixels).expect("freshly copied pixels are unique");
             read_buffer_rows(
                 buffer,
                 target,
+                read_shape,
                 rect.y as usize..(rect.y as usize + rect.height as usize),
                 rect.x as usize..(rect.x as usize + rect.width as usize),
             )?;
             (pixels, history.after(rect))
         }
         // A commit without damage changes nothing visible.
-        (Some((old, history)), None) => (old, history),
-        (None, _) => {
-            let mut pixels: Arc<[u32]> =
-                vec![0u32; buffer.width as usize * buffer.height as usize].into();
+        (Some(_), Some((old, history)), None) => (old, history),
+        (Some(buffer), None, _) => {
+            let mut pixels: Arc<[u32]> = vec![0u32; width as usize * height as usize].into();
             let target = Arc::get_mut(&mut pixels).expect("new pixels are unique");
             read_buffer_rows(
                 buffer,
                 target,
-                0..buffer.height as usize,
-                0..buffer.width as usize,
+                read_shape,
+                0..height as usize,
+                0..width as usize,
             )?;
             (pixels, DamageHistory::default().after(full))
         }
@@ -4827,10 +5499,26 @@ fn commit_buffer(
                 }
             )
         });
+    // Decorated by the client unless it negotiated Crystal's frame.
+    let client_decorated = role
+        .and_then(|role| match role {
+            SurfaceRole::Xdg(id) => match objects.get(&id) {
+                Some(Object::XdgSurface {
+                    toplevel: Some(toplevel),
+                    ..
+                }) => Some(*toplevel),
+                _ => None,
+            },
+            _ => None,
+        })
+        .is_some_and(|toplevel| !context.server_decorated.contains(&toplevel));
     let (title, app_id, maximized, fullscreen) = role
         .and_then(|role| match role {
             SurfaceRole::Xdg(id) => Some(id),
-            SurfaceRole::Shell(_) | SurfaceRole::Subsurface(_) | SurfaceRole::DragIcon => None,
+            SurfaceRole::Shell(_)
+            | SurfaceRole::Subsurface(_)
+            | SurfaceRole::DragIcon
+            | SurfaceRole::Cursor => None,
         })
         .and_then(|id| match objects.get(&id) {
             Some(Object::XdgSurface {
@@ -4877,6 +5565,12 @@ fn commit_buffer(
         let Object::Subsurface { parent, x, y, .. } = objects.get(&id)? else {
             return None;
         };
+        // Relative to the parent's buffer, not its cropped window.
+        let offset = context
+            .surface_offsets
+            .get(parent)
+            .copied()
+            .unwrap_or((0, 0));
         context
             .shared
             .lock()
@@ -4885,7 +5579,7 @@ fn commit_buffer(
             .find(|candidate| {
                 candidate.client_id == context.client_id && candidate.surface_id == *parent
             })
-            .map(|parent| (parent.x + *x, parent.y + *y))
+            .map(|parent| (parent.x - offset.0 + *x, parent.y - offset.1 + *y))
     });
     let popup_position = popup.map(|(parent, (x, y, _, _))| {
         let parent_position = parent
@@ -4911,17 +5605,17 @@ fn commit_buffer(
     let default_position = match kind {
         SurfaceKind::Wallpaper => (0, 0),
         SurfaceKind::Desktop => (0, 0),
-        SurfaceKind::Panel => (0, output_height.saturating_sub(buffer.height) as i32),
+        SurfaceKind::Panel => (0, output_height.saturating_sub(height) as i32),
         SurfaceKind::TrayPopup => {
             let output_width = output.0;
             (
-                output_width.saturating_sub(buffer.width + 16) as i32,
-                output_height.saturating_sub(buffer.height + 64) as i32,
+                output_width.saturating_sub(width + 16) as i32,
+                output_height.saturating_sub(height + 64) as i32,
             )
         }
         SurfaceKind::Notification => {
             let output_width = output.0;
-            (output_width.saturating_sub(buffer.width + 16) as i32, 16)
+            (output_width.saturating_sub(width + 16) as i32, 16)
         }
         SurfaceKind::Overlay => {
             if matches!(role, Some(SurfaceRole::DragIcon)) {
@@ -4934,7 +5628,7 @@ fn commit_buffer(
         SurfaceKind::Application => {
             let input = context.input.lock().unwrap();
             let area = wm::work_area(output, (input.reserved_top, input.reserved_bottom));
-            centered_position(area, (buffer.width, buffer.height), index)
+            centered_position(area, (width, height), index)
         }
         SurfaceKind::Subsurface => subsurface_position.unwrap_or((0, 0)),
         SurfaceKind::Popup => popup_position.unwrap_or((0, 0)),
@@ -4960,15 +5654,16 @@ fn commit_buffer(
         let now = Instant::now();
         if is_xdg_toplevel {
             if !input.wm.contains(id) {
-                let float_frame = DecorationLayout::frame_for_content(
+                let float_frame = frame_of(
                     Rect {
                         x: default_position.0,
                         y: default_position.1,
-                        width: buffer.width,
-                        height: buffer.height,
+                        width,
+                        height,
                     },
                     maximized && input.wm.layout_mode() == LayoutMode::Floating,
                     fullscreen,
+                    client_decorated,
                 );
                 input
                     .wm
@@ -4976,6 +5671,7 @@ fn commit_buffer(
                 if let Some(w) = input.wm.window_mut(id) {
                     w.maximized = maximized;
                     w.fullscreen = fullscreen;
+                    w.client_decorated = client_decorated;
                 }
                 if maximized || fullscreen {
                     input
@@ -5015,7 +5711,7 @@ fn commit_buffer(
                     && !maximized
                     && !fullscreen
                     && let Some(target) = input.wm.target_content_rect(id)
-                    && (target.width, target.height) != (buffer.width, buffer.height)
+                    && (target.width, target.height) != (width, height)
                 {
                     queue_input(
                         &mut input,
@@ -5043,15 +5739,16 @@ fn commit_buffer(
                         && w.snapped.is_none()
                         && !is_resizing
                     {
-                        let frame = DecorationLayout::frame_for_content(
+                        let frame = frame_of(
                             Rect {
                                 x: position.0,
                                 y: position.1,
-                                width: buffer.width,
-                                height: buffer.height,
+                                width,
+                                height,
                             },
                             false,
                             false,
+                            client_decorated,
                         );
                         w.float_frame = frame;
                         w.target_frame = frame;
@@ -5070,9 +5767,9 @@ fn commit_buffer(
     let snapshot = SurfaceSnapshot {
         client_id: context.client_id,
         surface_id,
-        width: buffer.width,
-        height: buffer.height,
-        buffer_size: (buffer.width, buffer.height),
+        width,
+        height,
+        buffer_size: (width, height),
         pixels,
         title,
         app_id,
@@ -5089,9 +5786,12 @@ fn commit_buffer(
         workspace: placement.map_or(workspace, |value| value.2),
         minimized: placement.is_some_and(|value| value.3),
         kind,
-        argb: buffer.argb,
+        argb,
         glass_regions,
         history,
+        source_offset: if shm.is_some() { (0, 0) } else { source_offset },
+        dmabuf,
+        client_decorated,
     };
     let inserted = if let Some(old) = surfaces
         .iter_mut()
@@ -5110,7 +5810,13 @@ fn commit_buffer(
     }
     drop(input);
     drop(surfaces);
-    connection.send(buffer_id, 0, Arguments::new())?;
+    if shm.is_some() {
+        // SHM contents were copied above.
+        connection.send(buffer_id, 0, Arguments::new())?;
+        retire_dmabuf(context, surface_id, None);
+    } else {
+        retire_dmabuf(context, surface_id, Some(buffer_id));
+    }
     Ok(())
 }
 
@@ -5118,7 +5824,18 @@ fn announce_globals(
     connection: &mut Connection,
     registry: u32,
     trusted_shell: bool,
+    dmabuf: bool,
 ) -> io::Result<()> {
+    if dmabuf {
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_LINUX_DMABUF)
+                .string("zwp_linux_dmabuf_v1")
+                .uint(LINUX_DMABUF_VERSION),
+        )?;
+    }
     connection.send(
         registry,
         0,
@@ -5768,7 +6485,10 @@ fn send_pending_keymap(
     let (format, file, size) = keymap;
     let file = file?;
     for (id, object) in objects.iter_mut() {
-        if let Object::Keyboard { keymap_sent } = object
+        if let Object::Keyboard {
+            keymap_sent,
+            version,
+        } = object
             && !*keymap_sent
         {
             connection.send_fd(
@@ -5777,7 +6497,10 @@ fn send_pending_keymap(
                 Arguments::new().uint(format).uint(size),
                 file.as_fd(),
             )?;
-            connection.send(*id, 5, Arguments::new().int(25).int(600))?;
+            // `repeat_info` arrived in version 4.
+            if *version >= 4 {
+                connection.send(*id, 5, Arguments::new().int(25).int(600))?;
+            }
             *keymap_sent = true;
         }
     }
@@ -5805,6 +6528,8 @@ fn send_pending_input(
     for event in events {
         match event {
             RoutedInput::PointerEnter { surface, x, y } => {
+                context.pointer_surface = Some(surface);
+                let (x, y) = to_buffer_space(context, Some(surface), x, y);
                 if let Some(id) = pointer {
                     let serial = next_serial(context);
                     connection.send(
@@ -5825,6 +6550,7 @@ fn send_pending_input(
                 }
             }
             RoutedInput::PointerMotion { x, y } => {
+                let (x, y) = to_buffer_space(context, context.pointer_surface, x, y);
                 if let Some(id) = pointer {
                     connection.send(
                         id,
@@ -6001,6 +6727,20 @@ fn next_serial(context: &mut ClientContext<'_>) -> u32 {
 fn to_fixed(value: f64) -> i32 {
     (value * 256.0).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
+/// Surface coordinates of the shown (cropped) window to buffer coordinates.
+fn to_buffer_space(
+    context: &ClientContext<'_>,
+    surface: Option<u32>,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    let (dx, dy) = surface
+        .and_then(|surface| context.surface_offsets.get(&surface))
+        .copied()
+        .unwrap_or((0, 0));
+    (x + f64::from(dx), y + f64::from(dy))
+}
+
 fn read_new_id(body: &[u8], objects: &HashMap<u32, Object>) -> io::Result<u32> {
     let mut r = Reader::new(body);
     let id = r.uint()?;
@@ -6032,7 +6772,7 @@ fn peer_shutdown(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use crystal_sys::fd::AsFd;
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
 
     #[test]
     fn shm_client_commits_owned_surface_copy() {
@@ -6067,6 +6807,7 @@ mod tests {
                     input,
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
+                    gpu: GpuShared::default(),
                 },
             )
         });
@@ -6108,9 +6849,11 @@ mod tests {
         ])
         .unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
+        // Created too small and then grown, as Chromium and GTK do.
         client
-            .send_fd(5, 0, Arguments::new().new_id(6).int(16), file.as_fd())
+            .send_fd(5, 0, Arguments::new().new_id(6).int(8), file.as_fd())
             .unwrap();
+        client.send(6, 2, Arguments::new().int(16)).unwrap();
         client
             .send(
                 6,
@@ -6141,6 +6884,12 @@ mod tests {
             &[0xff112233, 0xff445566, 0xff778899, 0xffaabbcc]
         );
         drop(surfaces);
+        // wl_shm announces its two formats, then the buffer is released.
+        for format in [0, 1] {
+            let event = client.receive().unwrap();
+            assert_eq!((event.sender_id, event.opcode), (5, 0));
+            assert_eq!(Reader::new(&event.body).uint().unwrap(), format);
+        }
         assert_eq!(client.receive().unwrap().sender_id, 7);
         client
             .send(
@@ -6161,6 +6910,8 @@ mod tests {
         client
             .send(11, 2, Arguments::new().string("Test Window"))
             .unwrap();
+        // The first configure answers the initial (bufferless) commit.
+        client.send(9, 6, Arguments::new()).unwrap();
         assert_eq!(client.receive().unwrap().sender_id, 11);
         let configure = client.receive().unwrap();
         assert_eq!(configure.sender_id, 10);
@@ -6409,6 +7160,9 @@ mod tests {
             argb: false,
             glass_regions: Vec::new().into(),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -6425,6 +7179,7 @@ mod tests {
             clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
+            gpu: GpuShared::default(),
         };
         server.set_layout_mode(LayoutMode::Floating);
         server.forward_input(InputEvent::PointerMotion { x: 100.0, y: 35.0 });
@@ -6596,6 +7351,9 @@ mod tests {
             argb: true,
             glass_regions: Vec::new().into(),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         });
         server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
         server.forward_input(InputEvent::PointerButton {
@@ -6640,6 +7398,7 @@ mod tests {
                 input: Arc::clone(&input),
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
+                gpu: GpuShared::default(),
             };
             let thread =
                 std::thread::spawn(move || serve_client(server_stream, client_id, false, state));
@@ -6758,6 +7517,7 @@ mod tests {
                 input: Arc::clone(&input),
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
+                gpu: GpuShared::default(),
             };
             let thread =
                 std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -6817,6 +7577,9 @@ mod tests {
                 argb: false,
                 glass_regions: Vec::new().into(),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+                client_decorated: false,
             },
             SurfaceSnapshot {
                 client_id: 82,
@@ -6843,6 +7606,9 @@ mod tests {
                 argb: false,
                 glass_regions: Vec::new().into(),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+                client_decorated: false,
             },
         ]));
         let presentation = Arc::new(AtomicU64::new(0));
@@ -6868,6 +7634,7 @@ mod tests {
                 input: Arc::clone(&input),
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
+                gpu: GpuShared::default(),
             };
             let thread =
                 std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -6941,6 +7708,7 @@ mod tests {
             clipboard,
             theme: Arc::clone(&theme),
             protocol_errors: Arc::new(AtomicU64::new(0)),
+            gpu: GpuShared::default(),
         };
         server.forward_input(InputEvent::PointerButton {
             button: 0x110,
@@ -7171,6 +7939,7 @@ mod tests {
         let input = Mutex::new(InputHub::default());
         let clipboard = Mutex::new(ClipboardHub::default());
         let theme = Mutex::new(ThemeHub::default());
+        let gpu = GpuShared::default();
         let mut context = ClientContext {
             client_id: 101,
             shared: &surfaces,
@@ -7186,6 +7955,14 @@ mod tests {
             next_server_id: 0xff00_0000,
             trusted_shell: false,
             shell_positions: HashMap::new(),
+            gpu: &gpu,
+            current_dmabufs: HashMap::new(),
+            pending_releases: Vec::new(),
+            initial_configures: HashMap::new(),
+            window_geometry: HashMap::new(),
+            surface_offsets: HashMap::new(),
+            pointer_surface: None,
+            server_decorated: HashSet::new(),
         };
 
         for (width, height) in [(800, 600), (1024, 768), (777, 555)] {
@@ -7249,6 +8026,9 @@ mod tests {
             argb: false,
             glass_regions: Vec::new().into(),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         }]));
         let server_shared = Arc::clone(&shared);
         let input = Arc::new(Mutex::new(InputHub::default()));
@@ -7266,6 +8046,7 @@ mod tests {
                     input,
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
+                    gpu: GpuShared::default(),
                 },
             )
         });
@@ -7399,6 +8180,7 @@ mod tests {
             clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
+            gpu: GpuShared::default(),
         }
     }
 
@@ -7428,6 +8210,9 @@ mod tests {
             argb: true,
             glass_regions: Vec::new().into(),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         }
     }
 
@@ -7474,6 +8259,66 @@ mod tests {
         );
         // Its transparent half lets the click reach the window below.
         assert_eq!(hit_window(&surfaces, &wm, 0, 250.0, 470.0).unwrap().0, 5);
+    }
+
+    #[test]
+    fn gpu_buffer_popups_and_subsurfaces_take_clicks_without_cpu_pixels() {
+        // Chromium draws menus in popups and bubbles (the extensions menu)
+        // in subsurfaces.
+        for kind in [SurfaceKind::Popup, SurfaceKind::Subsurface] {
+            let window = SurfaceSnapshot {
+                client_id: 5,
+                argb: false,
+                ..shell_surface(
+                    1,
+                    SurfaceKind::Application,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 400,
+                        height: 400,
+                    },
+                    vec![0xff00_0000; 160_000],
+                )
+            };
+            // A browser menu in a dma-buf: Crystal holds no pixels of it.
+            let fd = OwnedFd::from(memfd().unwrap());
+            let menu = SurfaceSnapshot {
+                client_id: 5,
+                pixels: Arc::from([]),
+                dmabuf: Some(Arc::new(ClientBuffer {
+                    dmabuf: crystal_sys::gpu::Dmabuf {
+                        width: 100,
+                        height: 100,
+                        format: crystal_sys::gpu::Format::Argb8888,
+                        modifier: 0,
+                        planes: vec![crystal_sys::gpu::DmabufPlane {
+                            fd,
+                            offset: 0,
+                            stride: 400,
+                        }],
+                    },
+                })),
+                ..shell_surface(
+                    2,
+                    kind,
+                    Rect {
+                        x: 50,
+                        y: 50,
+                        width: 100,
+                        height: 100,
+                    },
+                    Vec::new(),
+                )
+            };
+            let surfaces = vec![window, menu];
+            let wm = WindowManager::new();
+            assert_eq!(
+                hit_window(&surfaces, &wm, 0, 80.0, 80.0).unwrap().1,
+                2,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -7555,6 +8400,451 @@ mod tests {
     }
 
     #[test]
+    fn linux_dmabuf_feedback_buffers_and_deferred_release() {
+        let server = test_server(Vec::new());
+        let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
+        let device = (226u64 << 8) | 128;
+        server.enable_dmabuf(device, &[(argb, 0)]).unwrap();
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..12 {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [("wl_compositor", 3, 4), ("zwp_linux_dmabuf_v1", 4, 4)] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        // Default feedback: the format table, the device, one tranche.
+        client.register_fd_event(5, 1, 1);
+        client.send(4, 2, Arguments::new().new_id(5)).unwrap();
+        let events: Vec<Message> = (0..7).map(|_| client.receive().unwrap()).collect();
+        let opcodes: Vec<u16> = events.iter().map(|event| event.opcode).collect();
+        assert_eq!(opcodes, [1, 2, 4, 5, 6, 3, 0]);
+        assert!(events.iter().all(|event| event.sender_id == 5));
+        assert_eq!(Reader::new(&events[0].body).uint().unwrap(), 16);
+        let mut table = File::from(events[0].fds[0].try_clone().unwrap());
+        let mut entry = Vec::new();
+        table.seek(SeekFrom::Start(0)).unwrap();
+        table.read_to_end(&mut entry).unwrap();
+        assert_eq!(&entry[..4], &argb.to_ne_bytes());
+        assert_eq!(&entry[8..], &0u64.to_ne_bytes());
+        assert_eq!(
+            Reader::new(&events[1].body).array().unwrap(),
+            &device.to_ne_bytes()
+        );
+        assert_eq!(Reader::new(&events[3].body).array().unwrap(), &[0, 0]);
+
+        let plane = |client: &mut Connection, params: u32, modifier: u64| {
+            let file = memfd().unwrap();
+            file.set_len(4 * 4 * 4).unwrap();
+            client
+                .send_fd(
+                    params,
+                    1,
+                    Arguments::new()
+                        .uint(0)
+                        .uint(0)
+                        .uint(16)
+                        .uint((modifier >> 32) as u32)
+                        .uint(modifier as u32),
+                    file.as_fd(),
+                )
+                .unwrap();
+        };
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        client.send(4, 1, Arguments::new().new_id(7)).unwrap();
+        plane(&mut client, 7, 0);
+        client
+            .send(
+                7,
+                3,
+                Arguments::new().new_id(8).int(4).int(4).uint(argb).uint(0),
+            )
+            .unwrap();
+        client
+            .send(6, 1, Arguments::new().object(8).int(0).int(0))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        // A second buffer through the asynchronous `create`.
+        client.send(4, 1, Arguments::new().new_id(9)).unwrap();
+        plane(&mut client, 9, 0);
+        client
+            .send(9, 2, Arguments::new().int(4).int(4).uint(argb).uint(0))
+            .unwrap();
+        let created = client.receive().unwrap();
+        assert_eq!((created.sender_id, created.opcode), (9, 0));
+        let second = Reader::new(&created.body).uint().unwrap();
+        // An unsupported modifier fails without killing the client.
+        client.send(4, 1, Arguments::new().new_id(10)).unwrap();
+        plane(&mut client, 10, 0x0100_0000_0000_0002);
+        client
+            .send(10, 2, Arguments::new().int(4).int(4).uint(argb).uint(0))
+            .unwrap();
+        let failed = client.receive().unwrap();
+        assert_eq!((failed.sender_id, failed.opcode), (10, 1));
+        {
+            let surfaces = server.surfaces.lock().unwrap();
+            let surface = &surfaces[0];
+            assert!(surface.pixels.is_empty());
+            assert_eq!(surface.buffer_size, (4, 4));
+            assert!(surface.dmabuf.is_some());
+        }
+        assert_eq!(server.buffer_generation(), 0);
+        client
+            .send(6, 1, Arguments::new().object(second).int(0).int(0))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        // Round trip: the commit was handled once the callback arrives,
+        // and the first buffer was not released yet.
+        client.send(1, 0, Arguments::new().new_id(11)).unwrap();
+        let done = client.receive().unwrap();
+        assert_eq!(done.sender_id, 11);
+        assert_eq!(client.receive().unwrap().sender_id, 1);
+        let generation = server.buffer_generation();
+        assert_eq!(generation, 1);
+        // The compositor finished every frame that read the first buffer.
+        server.release_buffers(generation);
+        let release = client.receive().unwrap();
+        assert_eq!((release.sender_id, release.opcode), (8, 0));
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn window_geometry_crops_client_drawn_shadows() {
+        let server = test_server(Vec::new());
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 32, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..11 {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [
+            ("wl_compositor", 3, 4),
+            ("wl_shm", 4, 1),
+            ("xdg_wm_base", 5, 6),
+        ] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        client
+            .send(5, 2, Arguments::new().new_id(7).object(6))
+            .unwrap();
+        client.send(7, 1, Arguments::new().new_id(8)).unwrap();
+        // A 4×4 buffer whose window is the middle 2×2 (a 1px shadow).
+        client
+            .send(7, 3, Arguments::new().int(1).int(1).int(2).int(2))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        let mut serial = None;
+        while serial.is_none() {
+            let message = client.receive().unwrap();
+            if message.sender_id == 7 {
+                serial = Some(Reader::new(&message.body).uint().unwrap());
+            }
+        }
+        client
+            .send(7, 4, Arguments::new().uint(serial.unwrap()))
+            .unwrap();
+        let mut file = memfd().unwrap();
+        let pixels: Vec<u8> = (0..16u32)
+            .flat_map(|i| (0xff00_0000 | i).to_ne_bytes())
+            .collect();
+        file.write_all(&pixels).unwrap();
+        client
+            .send_fd(4, 0, Arguments::new().new_id(9).int(64), file.as_fd())
+            .unwrap();
+        client
+            .send(
+                9,
+                0,
+                Arguments::new()
+                    .new_id(10)
+                    .int(0)
+                    .int(4)
+                    .int(4)
+                    .int(16)
+                    .uint(0),
+            )
+            .unwrap();
+        client
+            .send(6, 1, Arguments::new().object(10).int(0).int(0))
+            .unwrap();
+        client
+            .send(6, 9, Arguments::new().int(0).int(0).int(4).int(4))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        // The buffer release arrives once the commit was handled.
+        while client.receive().unwrap().sender_id != 10 {}
+        {
+            let surfaces = server.surfaces.lock().unwrap();
+            assert_eq!(surfaces[0].buffer_size, (2, 2));
+            assert_eq!(
+                &*surfaces[0].pixels,
+                &[0xff00_0005, 0xff00_0006, 0xff00_0009, 0xff00_000a]
+            );
+        }
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn destroyed_roles_unmap_and_cursor_surfaces_stay_hidden() {
+        let server = test_server(Vec::new());
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 33, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..11 {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [
+            ("wl_compositor", 3, 4),
+            ("wl_shm", 4, 1),
+            ("xdg_wm_base", 5, 6),
+            ("wl_seat", 20, 7),
+        ] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        // Everything the server sent so far, up to a sync callback.
+        let mut next_callback = 100;
+        let mut round_trip = |client: &mut Connection| -> Vec<Message> {
+            next_callback += 1;
+            client
+                .send(1, 0, Arguments::new().new_id(next_callback))
+                .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let message = client.receive().unwrap();
+                if message.sender_id == next_callback {
+                    return seen;
+                }
+                seen.push(message);
+            }
+        };
+        let mut file = memfd().unwrap();
+        file.write_all(&[0xffu8; 64]).unwrap();
+        client
+            .send_fd(4, 0, Arguments::new().new_id(9).int(64), file.as_fd())
+            .unwrap();
+        let buffer = |client: &mut Connection, id: u32| {
+            client
+                .send(
+                    9,
+                    0,
+                    Arguments::new()
+                        .new_id(id)
+                        .int(0)
+                        .int(4)
+                        .int(4)
+                        .int(16)
+                        .uint(0),
+                )
+                .unwrap();
+        };
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        client
+            .send(5, 2, Arguments::new().new_id(7).object(6))
+            .unwrap();
+        client.send(7, 1, Arguments::new().new_id(8)).unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        let serial = round_trip(&mut client)
+            .iter()
+            .find(|message| message.sender_id == 7)
+            .map(|message| Reader::new(&message.body).uint().unwrap())
+            .unwrap();
+        client.send(7, 4, Arguments::new().uint(serial)).unwrap();
+        buffer(&mut client, 10);
+        client
+            .send(6, 1, Arguments::new().object(10).int(0).int(0))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        round_trip(&mut client);
+        assert_eq!(server.surfaces.lock().unwrap().len(), 1);
+        // Destroying the role objects unmaps the window, and the wl_surface
+        // may be committed afterwards.
+        client.send(8, 0, Arguments::new()).unwrap();
+        client.send(7, 0, Arguments::new()).unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        round_trip(&mut client);
+        assert!(server.surfaces.lock().unwrap().is_empty());
+        // A pointer image is handed back, never shown.
+        client.send(20, 0, Arguments::new().new_id(21)).unwrap();
+        client.send(3, 0, Arguments::new().new_id(22)).unwrap();
+        client
+            .send(21, 0, Arguments::new().uint(0).object(22).int(0).int(0))
+            .unwrap();
+        buffer(&mut client, 23);
+        client
+            .send(22, 1, Arguments::new().object(23).int(0).int(0))
+            .unwrap();
+        client.send(22, 6, Arguments::new()).unwrap();
+        let events = round_trip(&mut client);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.sender_id == 23 && event.opcode == 0)
+        );
+        assert!(server.surfaces.lock().unwrap().is_empty());
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn decoration_mode_follows_the_client() {
+        let server = test_server(Vec::new());
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 34, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..11 {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [
+            ("wl_compositor", 3, 4),
+            ("wl_shm", 4, 1),
+            ("xdg_wm_base", 5, 6),
+            ("zxdg_decoration_manager_v1", 6, 1),
+        ] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        let mut file = memfd().unwrap();
+        file.write_all(&[0xffu8; 64]).unwrap();
+        client
+            .send_fd(4, 0, Arguments::new().new_id(7).int(64), file.as_fd())
+            .unwrap();
+        // Three windows: client-side, server-side, and no decoration object.
+        let mut decoration_replies = Vec::new();
+        for (index, mode) in [Some(1u32), Some(2), None].into_iter().enumerate() {
+            let base = 100 + index as u32 * 10;
+            let (surface, xdg, toplevel, decoration, buffer) =
+                (base, base + 1, base + 2, base + 3, base + 4);
+            client.send(3, 0, Arguments::new().new_id(surface)).unwrap();
+            client
+                .send(5, 2, Arguments::new().new_id(xdg).object(surface))
+                .unwrap();
+            client
+                .send(xdg, 1, Arguments::new().new_id(toplevel))
+                .unwrap();
+            if let Some(mode) = mode {
+                client
+                    .send(6, 1, Arguments::new().new_id(decoration).object(toplevel))
+                    .unwrap();
+                client
+                    .send(decoration, 1, Arguments::new().uint(mode))
+                    .unwrap();
+            }
+            client.send(surface, 6, Arguments::new()).unwrap();
+            client
+                .send(
+                    7,
+                    0,
+                    Arguments::new()
+                        .new_id(buffer)
+                        .int(0)
+                        .int(4)
+                        .int(4)
+                        .int(16)
+                        .uint(0),
+                )
+                .unwrap();
+            client
+                .send(surface, 1, Arguments::new().object(buffer).int(0).int(0))
+                .unwrap();
+            client.send(surface, 6, Arguments::new()).unwrap();
+            client
+                .send(1, 0, Arguments::new().new_id(90 + index as u32))
+                .unwrap();
+            loop {
+                let message = client.receive().unwrap();
+                if message.sender_id == 90 + index as u32 {
+                    break;
+                }
+                if message.sender_id == decoration && mode.is_some() {
+                    decoration_replies.push(Reader::new(&message.body).uint().unwrap());
+                }
+            }
+        }
+        // Crystal states its preference, then confirms what each client chose.
+        assert_eq!(decoration_replies, [2, 1, 2, 2]);
+        let surfaces = server.surfaces.lock().unwrap();
+        let decorated = |id: u32| {
+            surfaces
+                .iter()
+                .find(|s| s.surface_id == id)
+                .map(|s| s.client_decorated)
+        };
+        assert_eq!(decorated(100), Some(true));
+        assert_eq!(decorated(110), Some(false));
+        assert_eq!(decorated(120), Some(true));
+        drop(surfaces);
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
     fn protocol_xml_matches_server_opcode_tables() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
         for (file, expected_name, expected_version, expected_reqs, expected_evts) in [
@@ -7624,6 +8914,7 @@ mod tests {
                     input: Arc::new(Mutex::new(InputHub::default())),
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: server_theme,
+                    gpu: GpuShared::default(),
                 },
             )
         });
@@ -7754,6 +9045,7 @@ mod tests {
                     input: Arc::new(Mutex::new(InputHub::default())),
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
+                    gpu: GpuShared::default(),
                 },
             )
         });
@@ -7826,7 +9118,10 @@ mod tests {
             .unwrap();
         client.send(6, 6, Arguments::new()).unwrap();
         client.send(1, 0, Arguments::new().new_id(9)).unwrap();
-        let _ = client.receive().unwrap(); // buffer release
+        // wl_shm's two format events, then the buffer release.
+        for _ in 0..3 {
+            let _ = client.receive().unwrap();
+        }
         assert_eq!(client.receive().unwrap().sender_id, 9);
         assert_eq!(client.receive().unwrap().sender_id, 1);
         assert_eq!(&*surfaces.lock().unwrap()[0].glass_regions, &regions[..]);
@@ -7895,6 +9190,9 @@ mod tests {
             argb: false,
             glass_regions: Vec::new().into(),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         };
         let win2 = SurfaceSnapshot {
             client_id: 2,
@@ -7921,6 +9219,9 @@ mod tests {
             argb: false,
             glass_regions: Vec::new().into(),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         };
         let server = test_server(vec![win1, win2]);
         server.set_animations_enabled(false);
@@ -8127,6 +9428,9 @@ mod tests {
             argb: false,
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         };
         let beta = SurfaceSnapshot {
             client_id: 2,
@@ -8153,6 +9457,9 @@ mod tests {
             argb: false,
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            client_decorated: false,
         };
         let server = test_server(vec![alpha, beta]);
         server.set_output_size(1280, 720);

@@ -507,6 +507,23 @@ i.i.fa-off { opacity: .4; }
 .empty-note { color: var(--text-2); padding: 12px 10px; }
 
 /* Quick settings */
+/* Usage applet: CPU and memory, then the apps using the most. */
+.usage-btn { gap: 6px; }
+.usage { width: 320px; right: 8px; bottom: 64px; padding: 16px; display: grid; gap: 12px; }
+.compact .tb-right .usage-btn { display: none; }
+.use-meter { display: grid; gap: 6px; }
+.use-meter .head { display: flex; align-items: center; gap: 8px; }
+.use-meter .head .i { color: var(--text-2); font-size: 14px; width: 16px; }
+.use-meter .head b { flex: 1; font-weight: 600; font-size: 13px; }
+.use-meter .head span { font-weight: 600; font-variant-numeric: tabular-nums; }
+.use-bar { height: 6px; border-radius: 3px; background: var(--edge); overflow: hidden; }
+.use-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+.use-note { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.use-head { display: flex; justify-content: space-between; align-items: end; font-weight: 600; font-size: 13px; }
+.use-head span { font-size: 12px; font-weight: 400; color: var(--text-2); }
+.use-app { display: grid; grid-template-columns: 18px 1fr 40px 64px; gap: 10px; align-items: center; font-size: 13px; }
+.use-app .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.use-app .v { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .qs { width: 360px; right: 8px; bottom: 64px; padding: 16px; display: grid; gap: 14px; }
 .compact .qs { width: auto; left: 8px; right: 8px; top: 40px; bottom: auto; }
 .qs-tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

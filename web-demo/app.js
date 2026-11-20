@@ -57,7 +57,7 @@ const FA = {
   monitor: 'fa-display', info: 'fa-circle-info', keyboard: 'fa-keyboard', full: 'fa-expand', plus: 'fa-plus', copy: 'fa-copy',
   appearance: 'fa-circle-half-stroke', menu: 'fa-bars', check: 'fa-check', cut: 'fa-scissors', rename: 'fa-i-cursor',
   restore: 'fa-rotate-left', zip: 'fa-file-zipper', path: 'fa-link', window: 'fa-window-restore', sort: 'fa-arrow-down-a-z',
-  view: 'fa-table-cells-large', list: 'fa-list', paste: 'fa-paste', star: 'fa-star', newfile: 'fa-file-circle-plus',
+  chip: 'fa-microchip', memory: 'fa-memory', view: 'fa-table-cells-large', list: 'fa-list', paste: 'fa-paste', star: 'fa-star', newfile: 'fa-file-circle-plus',
   newfolder: 'fa-folder-plus', eye: 'fa-eye',
   globe: 'fa-globe', access: 'fa-universal-access', drive: 'fa-hard-drive', mouse: 'fa-computer-mouse', users: 'fa-user-group',
   shield: 'fa-shield-halved', clock: 'fa-clock', lang: 'fa-language', grid: 'fa-grip', update: 'fa-arrows-rotate', lock: 'fa-lock',
@@ -197,6 +197,8 @@ const S = {
   ws: 1, home: false, switcher: false, wins: [], focus: null, nextId: 1, z: 10, flip: {},
   open: null, notifs: [], unread: 0, nextN: 1, expanded: new Set(), repaints: 0, demoN: 0,
 };
+// Usage applet figures (sampled on the minute and when its panel opens).
+const USE = { cpu: 7, used: 5.7, total: 16 };
 const SAVED = ['res', 'screens', 'layout', 'glass', 'anim', 'accent', 'wall', 'bannerMs'];
 function load() {
   try { const o = JSON.parse(localStorage.getItem('crystal-demo') || '{}'); for (const k of SAVED) if (k in o) S[k] = o[k]; } catch { /* storage unavailable */ }
@@ -276,6 +278,7 @@ function tick(once) {
   updateBadge();
   if (S.open === 'nc') renderNCClock();
   dmg(compact() ? $('#ss-left') : $('#clock-btn'));
+  if (!once) { sampleUsage(); renderUsageBtn(); if (S.open === 'usage') renderUsage(); }
   if (!once) setTimeout(tick, 60000 - d.getSeconds() * 1000 - d.getMilliseconds() + 20);
 }
 
@@ -703,6 +706,7 @@ function settleLayers() {
 const wsEl = $('#ws-switch'), appsEl = $('#tb-apps'), modePill = $('#mode-pill'), trayBtn = $('#tray-btn');
 const appBtns = {};
 function renderTaskbar() {
+  renderUsageBtn();
   const used = new Set(S.wins.map(w => w.ws));
   const count = Math.max(WS_MIN, S.ws, ...used);
   if (wsEl.children.length !== count) {
@@ -764,13 +768,14 @@ function appClick(id) {
 }
 
 /* ───────────── Panels: start, quick settings, notification centre ───────────── */
-const PANEL_BTN = { start: '#start-btn', qs: '#tray-btn', nc: '#clock-btn' };
+const PANEL_BTN = { start: '#start-btn', qs: '#tray-btn', nc: '#clock-btn', usage: '#usage-btn' };
 function openPanel(name) {
   if (S.open === name) { closePanels(); return; }
   closePanels();
   S.open = name;
   if (name === 'start') renderStart();
   if (name === 'qs') renderQS();
+  if (name === 'usage') { sampleUsage(); renderUsage(); renderUsageBtn(); }
   if (name === 'nc') { retireBanner(true); renderNC(); S.unread = 0; updateBadge(); $('#nc-scrim').classList.add('open'); }
   const el = $('#' + name);
   el.classList.add('open');
@@ -859,6 +864,36 @@ function layoutRadio(prefix) {
 function qtile(key, icon, label, sub, on) {
   return `<button class="qtile" type="button" data-q="${key}" aria-pressed="${on}"><span class="ic">${svg(icon)}</span><span class="meta"><b>${label}</b><small>${sub}</small></span></button>`;
 }
+/* Usage applet. Crystal samples once a minute and when the panel opens; the
+   demo invents plausible figures from the open windows. */
+function sampleUsage() {
+  const n = S.wins ? S.wins.length : 0;
+  USE.cpu = Math.min(95, 3 + n * 2 + Math.round(Math.random() * 4));
+  USE.used = +(4.4 + n * 0.3 + Math.random() * 0.3).toFixed(1);
+}
+function useApps() {
+  const per = { onyx: ['Onyx', 'terminal', 12], lattice: ['Lattice', 'folder', 16], refract: ['Refract', 'gear', 12], beryl: ['Beryl', 'pen', 10] };
+  const rows = [['Firefox', 'globe', 1240, 4], ['Crystal', 'crystal', 52, 1]];
+  for (const w of (S.wins || [])) { const p = per[w.app]; if (p && !rows.some(r => r[0] === p[0])) rows.push([p[0], p[1], p[2], 0]); }
+  return rows.sort((a, b) => b[2] - a[2]).slice(0, 6);
+}
+const sizeText = mb => mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
+function renderUsageBtn() {
+  const b = $('#usage-btn'); if (!b) return;
+  b.innerHTML = `${svg('chip')}<span class="pct">${USE.cpu}%</span>${svg('memory')}<span class="pct">${USE.used} GB</span>`;
+  dmg(b);
+}
+function renderUsage() {
+  const meter = (ic, name, val, frac, note) => `<div class="use-meter"><div class="head">${svg(ic)}<b>${name}</b><span>${val}</span></div><div class="use-bar"><i style="width:${Math.round(frac * 100)}%"></i></div><div class="use-note">${note}</div></div>`;
+  const crystal = '<svg class="crystal" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><polygon class="f1" points="12,1.5 4.5,7 12,9"/><polygon class="f2" points="12,1.5 19.5,7 12,9"/><polygon class="f3" points="4.5,7 12,9 12,18 4.5,16.5"/><polygon class="f4" points="19.5,7 12,9 12,18 19.5,16.5"/><polygon class="f5" points="4.5,16.5 12,18 12,22.5"/><polygon class="f6" points="19.5,16.5 12,18 12,22.5"/></svg>';
+  $('#usage').innerHTML = meter('chip', 'CPU', `${USE.cpu}%`, USE.cpu / 100, 'Average since the last update')
+    + meter('memory', 'Memory', `${USE.used} GB`, USE.used / USE.total, `${USE.used} GB of ${USE.total} GB in use`)
+    + '<div class="use-head">Apps<span>CPU · Memory</span></div>'
+    + useApps().map(([n, ic, mb, cpu]) => `<div class="use-app">${ic === 'crystal' ? crystal : svg(ic)}<span class="n">${n}</span><span class="v">${cpu}%</span><span class="v">${sizeText(mb)}</span></div>`).join('')
+    + '<div class="use-note">Updates every minute and when opened</div>';
+  dmg($('#usage'));
+}
+
 function renderQS() {
   qsEl.innerHTML = `
     <div class="qs-tiles">
@@ -1425,7 +1460,7 @@ function powerMenu(e) {
   const demo = label => () => showOSD('power', `${label} is not part of the demo`);
   showMenu(e, { title: 'Power', icon: 'power', items: [
     { label: 'Lock', run: demo('Lock') }, { label: 'Sleep', run: demo('Sleep') },
-    '-', { label: 'Restart', run: demo('Restart') }, { label: 'Shut down', icon: 'power', danger: true, run: demo('Shut down') },
+    '-', { label: 'Log out', run: demo('Log out') }, { label: 'Restart', run: demo('Restart') }, { label: 'Shut down', icon: 'power', danger: true, run: demo('Shut down') },
   ] });
 }
 const osdEl = $('#osd');
@@ -2182,6 +2217,7 @@ desk.addEventListener('wheel', e => {
 
 $('#start-btn').onclick = () => openPanel('start');
 $('#tray-btn').onclick = () => openPanel('qs');
+$('#usage-btn').onclick = () => openPanel('usage');
 $('#clock-btn').onclick = () => openPanel('nc');
 $('#ss-left').onclick = () => openPanel('nc');
 $('#ss-right').onclick = () => openPanel('qs');

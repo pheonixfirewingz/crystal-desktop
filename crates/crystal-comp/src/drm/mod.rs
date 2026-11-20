@@ -8,7 +8,9 @@
 //! Energy rules this backend follows:
 //! - it sleeps in `poll` on the DRM, evdev, signal, and hotplug descriptors;
 //! - frames are paced by page-flip completion and only damaged rows are
-//!   copied into scan-out memory;
+//!   copied into scan-out memory (rendering straight into it would be far
+//!   slower: scan-out memory is write-combined, and compositing reads back);
+//! - the pointer lives on the cursor plane, so moving it renders nothing;
 //! - after an idle timeout the CRTC is switched off (panel and backlight
 //!   power down) and no frames are produced until input arrives;
 //! - while another VT is active the backend releases the display and drops
@@ -18,9 +20,12 @@ mod input;
 pub mod keymap;
 
 use crate::desktop::{Backend, InputEvent, Keymap};
-use crystal_renderer::Rect;
-use crystal_sys::drm::{Card, CrtcState, Framebuffer, Output};
-use crystal_sys::fd::{AsFd, BorrowedFd};
+use crate::gpu::GpuPainter;
+use crate::paint::Painter;
+use crystal_renderer::{Canvas, Rect};
+use crystal_sys::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
+use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crystal_sys::gpu::{Device as GpuDevice, Format, MODIFIER_LINEAR};
 use crystal_sys::signal::{Signal, SignalStream};
 use crystal_sys::vt::Console;
 use crystal_sys::watch::DirectoryWatcher;
@@ -36,6 +41,31 @@ const KEY_F10: u16 = 68;
 const KEY_F11: u16 = 87;
 const KEY_F12: u16 = 88;
 
+/// Which renderer composes frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererChoice {
+    /// Vulkan when the GPU supports it, otherwise software.
+    #[default]
+    Auto,
+    /// Vulkan, falling back to software only if it fails to start.
+    Vulkan,
+    /// The software renderer (the golden reference).
+    Software,
+}
+
+impl std::str::FromStr for RendererChoice {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "vulkan" | "gpu" => Ok(Self::Vulkan),
+            "software" | "cpu" => Ok(Self::Software),
+            other => Err(format!("unknown renderer {other} (auto, vulkan, software)")),
+        }
+    }
+}
+
 /// Direct-session options.
 #[derive(Clone, Debug)]
 pub struct DrmOptions {
@@ -43,6 +73,7 @@ pub struct DrmOptions {
     pub device: Option<PathBuf>,
     /// Switch the display off after this much inactivity.
     pub idle_blank: Option<Duration>,
+    pub renderer: RendererChoice,
 }
 
 impl Default for DrmOptions {
@@ -50,15 +81,33 @@ impl Default for DrmOptions {
         Self {
             device: None,
             idle_blank: Some(Duration::from_secs(300)),
+            renderer: RendererChoice::Auto,
         }
     }
 }
+
+/// Scan-out layouts in order of preference: tiled layouts render faster and
+/// let Intel display hardware compress the framebuffer (FBC), which saves
+/// power on a static screen; linear works everywhere.
+const SCANOUT_MODIFIERS: [u64; 3] = [
+    0x0100_0000_0000_0002, // I915_FORMAT_MOD_Y_TILED
+    0x0100_0000_0000_0001, // I915_FORMAT_MOD_X_TILED
+    MODIFIER_LINEAR,
+];
 
 pub struct DrmBackend {
     card: Card,
     output: Output,
     saved_crtc: Option<CrtcState>,
     framebuffers: [Option<Framebuffer>; 2],
+    /// Composes on the GPU straight into the framebuffers when present;
+    /// otherwise frames are drawn into `pixels` and copied.
+    gpu: Option<GpuPainter>,
+    /// The GPU's completion fence for the frame waiting to be flipped.
+    render_fence: Option<OwnedFd>,
+    /// The next frame must be drawn in full (renderer changed or a frame
+    /// was lost).
+    full_redraw: bool,
     /// Index of the framebuffer currently on screen.
     front: usize,
     /// Damage of the frame shown before the current one; the back buffer
@@ -66,6 +115,12 @@ pub struct DrmBackend {
     previous_damage: Vec<Rect>,
     flip_pending: bool,
     pixels: Vec<u32>,
+    /// The cursor plane image, when the device has one.
+    cursor: Option<Cursor>,
+    /// The plane's top-left corner (pointer minus hotspot) and hotspot.
+    cursor_position: (i32, i32),
+    cursor_hotspot: (i32, i32),
+    cursor_visible: bool,
     console: Console,
     signals: SignalStream,
     input_watcher: Option<DirectoryWatcher>,
@@ -102,13 +157,45 @@ impl DrmBackend {
         })?;
         let (card, output) = open_card(options.device.as_deref())?;
         let saved_crtc = card.save_crtc(&output).ok();
-        let framebuffers = [
-            Some(card.create_framebuffer(output.width, output.height)?),
-            Some(card.create_framebuffer(output.width, output.height)?),
-        ];
+        let (gpu, framebuffers) = match options.renderer {
+            RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?),
+            choice => match open_gpu(&card, &output) {
+                Ok((gpu, framebuffers)) => {
+                    eprintln!(
+                        "crystal-drm: composing with Vulkan on {}",
+                        gpu.device().name()
+                    );
+                    (Some(gpu), framebuffers)
+                }
+                Err(error) => {
+                    let wanted = if choice == RendererChoice::Vulkan {
+                        " (requested)"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "crystal-drm: Vulkan unavailable{wanted}: {error}; using software rendering"
+                    );
+                    (None, dumb_framebuffers(&card, &output)?)
+                }
+            },
+        };
+        let cursor = card
+            .create_cursor()
+            .inspect_err(|error| {
+                eprintln!("crystal-drm: no cursor plane ({error}); drawing the pointer")
+            })
+            .ok();
         console.enter_graphics()?;
         let mut backend = Self {
-            pixels: vec![0; output.width as usize * output.height as usize],
+            pixels: if gpu.is_some() {
+                Vec::new()
+            } else {
+                vec![0; output.width as usize * output.height as usize]
+            },
+            gpu,
+            render_fence: None,
+            full_redraw: false,
             pointer: (
                 f64::from(output.width) / 2.0,
                 f64::from(output.height) / 2.0,
@@ -117,6 +204,10 @@ impl DrmBackend {
             output,
             saved_crtc,
             framebuffers,
+            cursor,
+            cursor_position: (0, 0),
+            cursor_hotspot: (0, 0),
+            cursor_visible: false,
             front: 0,
             previous_damage: Vec::new(),
             flip_pending: false,
@@ -157,7 +248,24 @@ impl DrmBackend {
 
     fn show_front(&mut self) -> io::Result<()> {
         let framebuffer = self.framebuffers[self.front].as_ref();
-        self.card.set_crtc(&self.output, framebuffer)
+        self.card.set_crtc(&self.output, framebuffer)?;
+        // A mode set (VT switch back, unblank) resets the cursor plane.
+        self.apply_cursor();
+        Ok(())
+    }
+
+    fn apply_cursor(&mut self) {
+        if !self.cursor_visible {
+            return;
+        }
+        let (x, y) = self.cursor_position;
+        if let Err(error) = self
+            .card
+            .show_cursor(&self.output, self.cursor.as_ref())
+            .and_then(|()| self.card.move_cursor(&self.output, x, y))
+        {
+            eprintln!("crystal-drm: cursor plane update failed: {error}");
+        }
     }
 
     fn rescan_devices(&mut self) {
@@ -208,6 +316,10 @@ impl DrmBackend {
         self.release_held_input();
         self.session_active = false;
         self.flip_pending = false;
+        if self.render_fence.take().is_some() {
+            // That frame is never shown; redraw everything on return.
+            self.full_redraw = true;
+        }
         let _ = self.card.set_master(false);
         self.console.acknowledge_release()
     }
@@ -362,7 +474,14 @@ impl DrmBackend {
             }
         }
         self.previous_damage = damage.to_vec();
-        let framebuffer = self.framebuffers[back].as_ref().expect("checked above");
+        self.flip_to(back)
+    }
+
+    /// Queues the back framebuffer for the next vblank.
+    fn flip_to(&mut self, back: usize) -> io::Result<()> {
+        let Some(framebuffer) = self.framebuffers[back].as_ref() else {
+            return Ok(());
+        };
         match self.card.page_flip(&self.output, framebuffer) {
             Ok(()) => {
                 self.flip_pending = true;
@@ -374,10 +493,107 @@ impl DrmBackend {
             Err(error) => Err(error),
         }
     }
+
+    /// Flips a GPU frame once its fence has signalled. Checking the fence
+    /// never blocks; the main loop polls the fence descriptor.
+    fn flip_rendered_frame(&mut self) -> io::Result<()> {
+        let Some(fence) = self.render_fence.as_ref() else {
+            return Ok(());
+        };
+        let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
+        if crystal_sys::poll::wait(&mut fds, Some(Duration::ZERO))? == 0 {
+            return Ok(());
+        }
+        self.render_fence = None;
+        if self.session_active && !self.blanked {
+            self.flip_to(1 - self.front)?;
+        }
+        Ok(())
+    }
+
+    /// Gives up on the GPU for the rest of the session: the software
+    /// renderer and dumb buffers take over, and everything is redrawn.
+    fn fall_back_to_software(&mut self, error: &io::Error) -> io::Result<()> {
+        eprintln!(
+            "crystal-drm: Vulkan rendering failed ({error}); switching to software rendering"
+        );
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.abandon();
+        }
+        self.render_fence = None;
+        self.flip_pending = false;
+        for framebuffer in &mut self.framebuffers {
+            if let Some(framebuffer) = framebuffer.take() {
+                self.card.destroy_framebuffer(framebuffer);
+            }
+        }
+        self.gpu = None;
+        self.framebuffers = dumb_framebuffers(&self.card, &self.output)?;
+        self.pixels = vec![0; self.output.width as usize * self.output.height as usize];
+        self.previous_damage.clear();
+        self.front = 0;
+        self.full_redraw = true;
+        if self.session_active && !self.blanked {
+            self.show_front()?;
+        }
+        Ok(())
+    }
+}
+
+fn dumb_framebuffers(card: &Card, output: &Output) -> io::Result<[Option<Framebuffer>; 2]> {
+    Ok([
+        Some(card.create_framebuffer(output.width, output.height)?),
+        Some(card.create_framebuffer(output.width, output.height)?),
+    ])
+}
+
+/// Opens the card's GPU with Vulkan and registers two scan-out images as
+/// framebuffers, trying layouts in [`SCANOUT_MODIFIERS`] order.
+fn open_gpu(card: &Card, output: &Output) -> io::Result<(GpuPainter, [Option<Framebuffer>; 2])> {
+    let device = GpuDevice::open(Some(card.device_number()?), false)?;
+    let supported = device.scanout_modifiers(Format::Xrgb8888);
+    let mut gpu = GpuPainter::new(device, output.width, output.height)?;
+    let mut last_error = io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no scan-out layout in common with the display",
+    );
+    for modifier in SCANOUT_MODIFIERS
+        .into_iter()
+        .filter(|modifier| supported.contains(modifier))
+    {
+        gpu.clear_targets();
+        let mut framebuffers: Vec<Framebuffer> = Vec::new();
+        let attempt = (0..2).try_for_each(|_| {
+            let dmabuf = gpu.add_scanout_target(Format::Xrgb8888, modifier)?;
+            framebuffers.push(card.import_framebuffer(&dmabuf.borrow())?);
+            Ok::<(), io::Error>(())
+        });
+        match attempt {
+            Ok(()) => {
+                gpu.clear_to_black()?;
+                let mut framebuffers = framebuffers.into_iter().map(Some);
+                return Ok((
+                    gpu,
+                    [framebuffers.next().flatten(), framebuffers.next().flatten()],
+                ));
+            }
+            Err(error) => {
+                for framebuffer in framebuffers {
+                    card.destroy_framebuffer(framebuffer);
+                }
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 impl Drop for DrmBackend {
     fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            let _ = self.card.show_cursor(&self.output, None);
+            self.card.destroy_cursor(cursor);
+        }
         for framebuffer in &mut self.framebuffers {
             if let Some(framebuffer) = framebuffer.take() {
                 self.card.destroy_framebuffer(framebuffer);
@@ -402,11 +618,58 @@ impl Backend for DrmBackend {
         Ok(())
     }
 
+    /// With the GPU this reads the shown framebuffer back (blocking): for
+    /// captures only, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
+        if let Some(gpu) = self.gpu.as_ref() {
+            match gpu.read_target(self.front) {
+                Ok(pixels) => self.pixels = pixels,
+                Err(error) => eprintln!("crystal-drm: framebuffer read-back failed: {error}"),
+            }
+        }
         &mut self.pixels
     }
 
+    fn painter(&mut self) -> Painter<'_> {
+        let back = 1 - self.front;
+        match self.gpu.as_mut() {
+            Some(gpu) => {
+                gpu.select_target(back);
+                Painter::Gpu(gpu)
+            }
+            None => Painter::Software(Canvas::new(
+                &mut self.pixels,
+                self.output.width,
+                self.output.height,
+            )),
+        }
+    }
+
+    fn renderer_failed(&mut self, error: io::Error) -> io::Result<()> {
+        if self.gpu.is_some() {
+            self.fall_back_to_software(&error)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn needs_full_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.full_redraw)
+    }
+
     fn present(&mut self, damage: &[Rect], _: Duration) -> io::Result<()> {
+        if let Some(gpu) = self.gpu.as_mut() {
+            return match gpu.finish() {
+                // Shown once the GPU is done (`flip_rendered_frame`).
+                Ok(Some(fence)) if self.session_active && !self.blanked => {
+                    self.render_fence = Some(fence);
+                    Ok(())
+                }
+                Ok(_) if self.session_active && !self.blanked => self.flip_to(1 - self.front),
+                Ok(_) => Ok(()),
+                Err(error) => self.fall_back_to_software(&error),
+            };
+        }
         if !self.session_active || self.blanked {
             return Ok(());
         }
@@ -419,6 +682,7 @@ impl Backend for DrmBackend {
             if self.card.read_flip_events()? > 0 {
                 self.flip_pending = false;
             }
+            self.flip_rendered_frame()?;
             if let Some(watcher) = self.input_watcher.as_mut()
                 && watcher.changed()?
             {
@@ -432,6 +696,9 @@ impl Backend for DrmBackend {
 
     fn wait_fds(&self) -> Vec<BorrowedFd<'_>> {
         let mut fds = vec![self.card.as_fd(), self.signals.as_fd()];
+        if let Some(fence) = &self.render_fence {
+            fds.push(fence.as_fd());
+        }
         if let Some(watcher) = &self.input_watcher {
             fds.push(watcher.as_fd());
         }
@@ -454,7 +721,7 @@ impl Backend for DrmBackend {
     }
 
     fn frame_pending(&self) -> bool {
-        self.flip_pending
+        self.flip_pending || self.render_fence.is_some()
     }
 
     fn output_active(&self) -> bool {
@@ -467,6 +734,52 @@ impl Backend for DrmBackend {
 
     fn monotonic(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
+        self.gpu.as_ref()?.client_buffer_formats()
+    }
+
+    fn cursor_plane(&self) -> Option<(u32, u32)> {
+        self.cursor.as_ref().map(Cursor::size)
+    }
+
+    fn set_cursor_image(&mut self, pixels: &[u32], hotspot: (i32, i32)) -> io::Result<()> {
+        let cursor = self
+            .cursor
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no cursor plane"))?;
+        let (width, height) = cursor.size();
+        let pitch = cursor.pitch() as usize;
+        if pixels.len() != width as usize * height as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cursor image size",
+            ));
+        }
+        let bytes = cursor.bytes_mut();
+        for (row, line) in pixels.chunks_exact(width as usize).enumerate() {
+            for (target, pixel) in bytes[row * pitch..row * pitch + width as usize * 4]
+                .chunks_exact_mut(4)
+                .zip(line)
+            {
+                target.copy_from_slice(&pixel.to_ne_bytes());
+            }
+        }
+        self.cursor_hotspot = hotspot;
+        self.cursor_visible = true;
+        if self.session_active && !self.blanked {
+            self.card.show_cursor(&self.output, self.cursor.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) {
+        self.cursor_position = (x - self.cursor_hotspot.0, y - self.cursor_hotspot.1);
+        if self.session_active && !self.blanked {
+            let (x, y) = self.cursor_position;
+            let _ = self.card.move_cursor(&self.output, x, y);
+        }
     }
 
     fn buffer_age(&self) -> u32 {
@@ -529,7 +842,7 @@ fn open_card(device: Option<&Path>) -> io::Result<(Card, Output)> {
     Err(last_error)
 }
 
-fn builtin_keymap() -> io::Result<Keymap> {
+pub fn builtin_keymap() -> io::Result<Keymap> {
     let text = keymap::us_keymap();
     let mut file = crystal_sys::shm::memfd("crystal-keymap")?;
     file.write_all(text.as_bytes())?;
@@ -550,6 +863,46 @@ mod tests {
         assert_eq!(vt_for_key(KEY_F10), Some(10));
         assert_eq!(vt_for_key(KEY_F12), Some(12));
         assert_eq!(vt_for_key(30), None);
+    }
+
+    /// Everything the Vulkan DRM path does short of the mode set: needs a
+    /// card and GPU, not DRM master, so it also runs inside a desktop.
+    #[test]
+    fn vulkan_scanout_setup_and_frame_without_a_mode_set() {
+        let Ok((card, output)) = open_card(None) else {
+            eprintln!("skipping: no DRM output");
+            return;
+        };
+        let (mut gpu, mut framebuffers) = match open_gpu(&card, &output) {
+            Ok(opened) => opened,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        assert_eq!(gpu.target_count(), 2);
+        let layers = Vec::new();
+        let glass = crystal_renderer::GlassCache::default();
+        gpu.select_target(1);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: output.width,
+            height: output.height,
+        };
+        let damage = gpu.prepare(vec![full], &layers, &glass).unwrap();
+        assert_eq!(damage, vec![full]);
+        gpu.fill(full, 0xff20_4060);
+        if let Some(fence) = gpu.finish().unwrap() {
+            let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
+            assert_eq!(
+                crystal_sys::poll::wait(&mut fds, Some(Duration::from_secs(2))).unwrap(),
+                1
+            );
+        }
+        for framebuffer in framebuffers.iter_mut().filter_map(Option::take) {
+            card.destroy_framebuffer(framebuffer);
+        }
     }
 
     #[test]

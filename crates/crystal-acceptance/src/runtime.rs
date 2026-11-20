@@ -92,10 +92,12 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
             }
         }
         let start = Instant::now();
-        let before_minute = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 60;
+        // The shell's clock timer may fire a moment either side of the
+        // minute, so a boundary within a second of the window counts.
+        let before_minute = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - 1) / 60;
         let before = snapshot(child.id())?;
         std::thread::sleep(Duration::from_secs(10));
-        let after_minute = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 60;
+        let after_minute = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1) / 60;
         let after = snapshot(child.id())?;
         let host = pings_between(start - PING_SLACK, Instant::now() + PING_SLACK);
         let mut failures = wakeup_failures(&before, &after, host, before_minute != after_minute)?;

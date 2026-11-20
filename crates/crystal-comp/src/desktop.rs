@@ -1,8 +1,9 @@
+use crate::paint::{Mask, Painter, hash};
 use crate::phone::{self, SwitcherScene};
 use crate::wm::OsdKind;
 use crystal_renderer::{
     BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassKind,
-    GlassMask, GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme, ThemeWire, Tokens, icon,
+    GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme, ThemeWire, Tokens, icon,
 };
 use crystal_sys::fd::{BorrowedFd, OwnedFd};
 use std::collections::HashMap;
@@ -93,7 +94,28 @@ pub struct SurfaceLayer {
     pub decoration: Option<DecorationMetadata>,
     pub glass_regions: Arc<[GlassRegion]>,
     pub history: DamageHistory,
+    /// The client's GPU buffer, when it shared one instead of `pixels`
+    /// (which is then empty). Only the GPU renderer can draw it.
+    pub dmabuf: Option<Arc<ClientBuffer>>,
+    /// Where the visible window starts in `dmabuf` (its window geometry:
+    /// client-drawn shadows outside it are not shown).
+    pub source_offset: (u32, u32),
 }
+
+/// A dma-buf a client attached to a surface (`zwp_linux_dmabuf_v1`).
+/// Shared by pointer: the GPU renderer keys its imports on the `Arc`.
+#[derive(Debug)]
+pub struct ClientBuffer {
+    pub dmabuf: crystal_sys::gpu::Dmabuf,
+}
+
+/// Buffers compare by identity: each client buffer is one object.
+impl PartialEq for ClientBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for ClientBuffer {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecorationMetadata {
@@ -110,12 +132,23 @@ pub struct DecorationMetadata {
     /// The buffer is scaled to the layer's rectangle (the phone app
     /// following a home bar swipe) and drawn as a rounded card.
     pub scaled: bool,
+    /// The client draws its own title bar and borders
+    /// (`zxdg_decoration_manager_v1` client-side mode, or no decoration
+    /// object, as GTK uses).
+    pub client_decorated: bool,
 }
 
 impl DecorationMetadata {
     /// Whether the server draws a title bar and frame.
     pub const fn has_chrome(&self) -> bool {
-        !self.fullscreen && !self.flat
+        !self.fullscreen && !self.flat && !self.client_decorated
+    }
+
+    /// A client-decorated floating window: Crystal draws only its shadow
+    /// (the client's own shadow lies outside its window geometry, which
+    /// is cropped).
+    pub const fn has_bare_shadow(&self) -> bool {
+        self.client_decorated && !self.fullscreen && !self.flat && !self.maximized && !self.tiled
     }
 }
 
@@ -136,6 +169,19 @@ pub struct DesktopState {
     pointer_y: f64,
     debug_overlay: bool,
     damage_overlay: bool,
+    /// Print each frame's damage and phase timings to stderr.
+    frame_stats: bool,
+    /// Time the last `set_layers` spent diffing layers, for `frame_stats`.
+    layers_time: Duration,
+    /// Skip drawing under layers that fully cover part of the damage.
+    cover_culling: bool,
+    /// The backend shows the pointer on a cursor plane (decided on the
+    /// first frame); frames then never contain the cursor.
+    hardware_cursor: Option<bool>,
+    /// The pointer moved since the cursor plane was last positioned.
+    cursor_moved: bool,
+    /// Pixels composed by the last frame.
+    last_damaged_pixels: u64,
     blur_enabled: bool,
     blur_radius: u32,
     blur_cache: BlurCache,
@@ -185,6 +231,12 @@ impl DesktopState {
             pointer_y: f64::from(height) / 2.0,
             debug_overlay: false,
             damage_overlay: false,
+            frame_stats: false,
+            layers_time: Duration::ZERO,
+            cover_culling: true,
+            hardware_cursor: None,
+            cursor_moved: true,
+            last_damaged_pixels: 0,
             blur_enabled: true,
             blur_radius: Theme::BLUR_RADIUS,
             blur_cache: BlurCache::default(),
@@ -226,6 +278,12 @@ impl DesktopState {
             self.invalidate_full();
         }
     }
+    /// Prints every frame's damaged pixels and the time spent diffing
+    /// layers, composing, drawing text, and presenting (`--frame-stats`).
+    pub fn set_frame_stats(&mut self, enabled: bool) {
+        self.frame_stats = enabled;
+    }
+
     pub fn set_debug_overlay(&mut self, enabled: bool) {
         if self.debug_overlay != enabled {
             self.debug_overlay = enabled;
@@ -310,6 +368,11 @@ impl DesktopState {
         self.glass_cache.hits()
     }
     /// Damage is queued that no presented frame contains yet.
+    /// Pixels composed by the last rendered frame.
+    pub fn last_damaged_pixels(&self) -> u64 {
+        self.last_damaged_pixels
+    }
+
     pub fn has_pending_damage(&self) -> bool {
         !self.pending_damage.is_empty()
     }
@@ -317,6 +380,14 @@ impl DesktopState {
         self.blur_cache.hits()
     }
     pub fn set_layers(&mut self, layers: Vec<SurfaceLayer>) {
+        let started = self.frame_stats.then(Instant::now);
+        self.set_layers_inner(layers);
+        if let Some(started) = started {
+            self.layers_time += started.elapsed();
+        }
+    }
+
+    fn set_layers_inner(&mut self, layers: Vec<SurfaceLayer>) {
         let wallpaper_changed = match (
             self.layers.iter().find(|l| l.kind == LayerKind::Wallpaper),
             layers.iter().find(|l| l.kind == LayerKind::Wallpaper),
@@ -546,6 +617,11 @@ impl DesktopState {
     }
     pub fn handle_input(&mut self, event: InputEvent) -> bool {
         match event {
+            InputEvent::PointerMotion { x, y } if self.hardware_cursor == Some(true) => {
+                self.pointer_x = x;
+                self.pointer_y = y;
+                self.cursor_moved = true;
+            }
             InputEvent::PointerMotion { x, y } => {
                 self.pending_damage.push(icon::cursor_bounds(
                     self.pointer_x as i32,
@@ -570,8 +646,12 @@ impl DesktopState {
     /// touching the backend when nothing changed or the previous frame is
     /// still in flight; the damage then stays queued for the next call.
     pub fn render<B: Backend>(&mut self, backend: &mut B) -> io::Result<bool> {
+        self.sync_cursor_plane(backend);
         if backend.frame_pending() || !backend.output_active() {
             return Ok(false);
+        }
+        if backend.needs_full_redraw() {
+            self.invalidate_full();
         }
         let (w, h) = backend.size();
         let scale = backend.scale().max(1);
@@ -594,12 +674,7 @@ impl DesktopState {
         self.frame_time = now.saturating_duration_since(self.last_frame_at);
         self.last_frame_at = now;
         let live_blur_regions = self.collect_live_blur_regions();
-        let damage = expand_for_blur(
-            coalesce_damage(std::mem::take(&mut self.pending_damage), w, h),
-            &live_blur_regions,
-            w,
-            h,
-        );
+        let damage = coalesce_damage(std::mem::take(&mut self.pending_damage), w, h);
         let buffer_age = backend.buffer_age();
         let labels = self.decoration_labels();
         let switcher_labels = self.switcher_labels();
@@ -607,47 +682,50 @@ impl DesktopState {
             let pill = self.osd_pill_rect(text);
             (pill.x + 50, pill.y + 17, text.clone(), self.tokens.text)
         });
-        let mut canvas = Canvas::new(backend.framebuffer(), w, h);
+        let compose_started = Instant::now();
+        let mut painter = backend.painter();
+        // A GPU target may have missed earlier frames (buffer age).
+        let damage = match painter.prepare(&damage, &self.layers, &self.glass_cache) {
+            Ok(Some(grown)) => coalesce_damage(grown, w, h),
+            Ok(None) => damage,
+            Err(error) => {
+                drop(painter);
+                backend.renderer_failed(error)?;
+                self.invalidate_full();
+                return Ok(false);
+            }
+        };
+        let damage = expand_for_blur(damage, &live_blur_regions, w, h);
         for rect in &damage {
-            canvas.set_clip(*rect);
-            self.compose(&mut canvas);
+            for (clip, first_layer) in self.split_by_cover(*rect, &live_blur_regions) {
+                painter.set_clip(clip);
+                self.compose(&mut painter, first_layer);
+            }
         }
-        drop(canvas);
+        let compose_time = compose_started.elapsed();
         let damaged_pixels = damage
             .iter()
             .map(|rect| u64::from(rect.width) * u64::from(rect.height))
             .sum::<u64>();
+        self.last_damaged_pixels = damaged_pixels;
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        painter.set_clip(full);
         if let Some(font) = self.font.as_mut() {
             for rect in &damage {
                 for (x, y, title, color) in &labels {
-                    font.draw_clipped(
-                        backend.framebuffer(),
-                        w,
-                        h,
-                        *rect,
-                        *x,
-                        *y,
-                        title,
-                        *color,
-                        13,
-                    );
+                    painter.text(font, *rect, *x, *y, title, *color, 13);
                 }
                 if let Some((x, y, ref text, color)) = osd_label {
-                    font.draw_clipped(backend.framebuffer(), w, h, *rect, x, y, text, color, 14);
+                    painter.text(font, *rect, x, y, text, color, 14);
                 }
                 for (x, y, text, color, size) in &switcher_labels {
                     let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
-                    font.draw_clipped(
-                        backend.framebuffer(),
-                        w,
-                        h,
-                        *rect,
-                        x,
-                        *y,
-                        text,
-                        *color,
-                        *size,
-                    );
+                    painter.text(font, *rect, x, *y, text, *color, *size);
                 }
             }
         }
@@ -687,10 +765,8 @@ impl DesktopState {
             };
             let text_color = self.tokens.text;
             for (index, line) in lines.iter().enumerate() {
-                font.draw_clipped(
-                    backend.framebuffer(),
-                    w,
-                    h,
+                painter.text(
+                    font,
                     panel,
                     24,
                     22 + index as i32 * 25,
@@ -700,8 +776,24 @@ impl DesktopState {
                 );
             }
         }
+        drop(painter);
+        let text_time = compose_started.elapsed() - compose_time;
         let timestamp = backend.monotonic();
+        let present_started = Instant::now();
         backend.present(&damage, timestamp)?;
+        if self.frame_stats {
+            let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+            eprintln!(
+                "frame {}: {} px in {} rects, layers {:.2} ms, compose {:.2} ms, text {:.2} ms, present {:.2} ms",
+                self.frames + 1,
+                damaged_pixels,
+                damage.len(),
+                ms(std::mem::take(&mut self.layers_time)),
+                ms(compose_time),
+                ms(text_time),
+                ms(present_started.elapsed()),
+            );
+        }
         if self.damage_overlay {
             for rect in &damage {
                 println!(
@@ -712,6 +804,144 @@ impl DesktopState {
         }
         self.frames += 1;
         Ok(true)
+    }
+
+    /// Hands the pointer to the backend's cursor plane once, then keeps the
+    /// plane on the pointer. Plane moves need no frame, so they happen even
+    /// while a page flip is pending.
+    fn sync_cursor_plane<B: Backend>(&mut self, backend: &mut B) {
+        if self.hardware_cursor.is_none() {
+            let plane = backend.cursor_plane().and_then(|(width, height)| {
+                const HOTSPOT: i32 = 2;
+                let bounds = icon::cursor_bounds(HOTSPOT, HOTSPOT, 1.0);
+                if bounds.x + bounds.width as i32 > width as i32
+                    || bounds.y + bounds.height as i32 > height as i32
+                {
+                    return None;
+                }
+                let mut image = vec![0u32; width as usize * height as usize];
+                icon::cursor(
+                    &mut Canvas::new(&mut image, width, height),
+                    HOTSPOT,
+                    HOTSPOT,
+                    1.0,
+                );
+                backend.set_cursor_image(&image, (HOTSPOT, HOTSPOT)).ok()
+            });
+            self.hardware_cursor = Some(plane.is_some());
+            if plane.is_some() {
+                // Frames drawn so far may contain the software cursor.
+                self.pending_damage.push(icon::cursor_bounds(
+                    self.pointer_x as i32,
+                    self.pointer_y as i32,
+                    1.0,
+                ));
+            }
+        }
+        if self.hardware_cursor == Some(true) && self.cursor_moved && backend.output_active() {
+            backend.move_cursor(self.pointer_x as i32, self.pointer_y as i32);
+            self.cursor_moved = false;
+        }
+    }
+
+    /// Splits damage `rect` so the part fully covered by one layer is
+    /// composed from that layer up, skipping the overdraw beneath it (the
+    /// wallpaper, desktop icons, and shadows under a glass window). Returns
+    /// `(clip, first_layer)` pieces that together cover `rect` exactly.
+    fn split_by_cover(&self, rect: Rect, live_blur: &[Rect]) -> Vec<(Rect, usize)> {
+        let whole = vec![(rect, 0)];
+        if !self.cover_culling {
+            return whole;
+        }
+        // Live blur reads the pixels under its whole region, so pieces must
+        // not split one; the switcher replaces the layers entirely.
+        if self.switcher.is_some()
+            || live_blur
+                .iter()
+                .any(|region| region.intersect(rect).is_some())
+        {
+            return whole;
+        }
+        let area = |r: Rect| u64::from(r.width) * u64::from(r.height);
+        let Some((index, covered)) = (0..self.layers.len()).rev().find_map(|index| {
+            let covered = self.layer_cover(index)?.intersect(rect)?;
+            Some((index, covered))
+        }) else {
+            return whole;
+        };
+        if index == 0 || area(covered) < 4096 || area(covered) * 4 < area(rect) {
+            return whole;
+        }
+        let mut pieces = vec![(covered, index)];
+        pieces.extend(subtract(rect, covered).into_iter().map(|piece| (piece, 0)));
+        pieces
+    }
+
+    /// The rectangle a layer paints completely, whatever lies beneath:
+    /// cached glass with full coverage, or the opaque interior of an XRGB
+    /// window. `None` when nothing is certainly covered.
+    fn layer_cover(&self, index: usize) -> Option<Rect> {
+        let layer = &self.layers[index];
+        let bounds = layer_rect(layer);
+        let blur = self.blur_enabled && self.blur_radius > 0 && self.glass_cache.is_valid();
+        let mut best: Option<Rect> = None;
+        let mut offer = |candidate: Option<Rect>| {
+            if let Some(candidate) = candidate.filter(|r| r.width > 0 && r.height > 0)
+                && best.is_none_or(|b| {
+                    u64::from(candidate.width) * u64::from(candidate.height)
+                        > u64::from(b.width) * u64::from(b.height)
+                })
+            {
+                best = Some(candidate);
+            }
+        };
+        match layer.kind {
+            LayerKind::Wallpaper => offer(Some(bounds)),
+            LayerKind::Application => {
+                let metadata = layer.decoration.as_ref()?;
+                if metadata.scaled {
+                    return None;
+                }
+                let radius = if metadata.maximized || !metadata.has_chrome() {
+                    0
+                } else {
+                    Theme::WINDOW_RADIUS
+                };
+                // Bottom corners are rounded; rows above them are solid.
+                let band = |r: Rect, bottom: u32| Rect {
+                    height: r.height.saturating_sub(bottom),
+                    ..r
+                };
+                let full_buffer = metadata
+                    .buffer_size
+                    .is_none_or(|size| size == (layer.width, layer.height));
+                if !layer.argb && full_buffer {
+                    offer(Some(band(bounds, radius)));
+                }
+                if blur && !has_non_wallpaper_underneath(&self.layers, index, bounds) {
+                    for region in layer.glass_regions.iter() {
+                        let global = Rect {
+                            x: layer.x + region.rect.x,
+                            y: layer.y + region.rect.y,
+                            ..region.rect
+                        };
+                        let Some(target) = global.intersect(bounds) else {
+                            continue;
+                        };
+                        // Region corners (and the window's bottom corners
+                        // where the region meets them) are masked.
+                        let corner = region.radius.max(radius);
+                        offer(Some(Rect {
+                            y: target.y + region.radius as i32,
+                            height: target.height.saturating_sub(region.radius + corner),
+                            ..target
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+        best
     }
 
     /// Collects frosted regions that cannot use the static wallpaper
@@ -844,24 +1074,34 @@ impl DesktopState {
             .collect()
     }
 
-    /// Draws the whole scene, limited by the canvas clip.
-    fn compose(&mut self, canvas: &mut Canvas<'_>) {
+    /// Draws the whole scene, limited by the canvas clip. Layers below
+    /// `first_layer` are skipped: the caller found that layer fully covers
+    /// the clip (see [`Self::split_by_cover`]).
+    fn compose(&mut self, painter: &mut Painter<'_>, first_layer: usize) {
         let (w, h) = self.output_size;
         let tokens = self.tokens;
-        canvas.fill(
-            Rect {
+        if first_layer == 0 {
+            let screen = Rect {
                 x: 0,
                 y: 0,
                 width: w,
                 height: h,
-            },
-            tokens.window,
-        );
-        let clip = canvas.clip();
+            };
+            // Clients but no wallpaper: the shell failed to draw. Say so
+            // instead of showing a plain dark screen.
+            if !self.layers.is_empty()
+                && !self.layers.iter().any(|l| l.kind == LayerKind::Wallpaper)
+            {
+                painter.missing(screen);
+            } else {
+                painter.fill(screen, tokens.window);
+            }
+        }
+        let clip = painter.clip();
         let blur = self.blur_enabled && self.blur_radius > 0;
         if self.switcher.is_some() {
-            self.compose_switcher(canvas, blur);
-            icon::cursor(canvas, self.pointer_x as i32, self.pointer_y as i32, 1.0);
+            self.compose_switcher(painter, blur);
+            self.draw_cursor(painter);
             return;
         }
         // The scrim goes under the first popover, notification, or overlay.
@@ -869,14 +1109,23 @@ impl DesktopState {
         let mut home_bar_pending = self.home_bar;
         let mut scrim_pending = self.scrim;
         for (idx, layer) in self.layers.iter().enumerate() {
+            if idx < first_layer {
+                // Anything drawn here would be covered; so would the home
+                // bar and scrim if they belonged under this layer.
+                if matches!(layer.kind, LayerKind::Overlay | LayerKind::Notification) {
+                    home_bar_pending = false;
+                    scrim_pending = false;
+                }
+                continue;
+            }
             if home_bar_pending
                 && matches!(layer.kind, LayerKind::Overlay | LayerKind::Notification)
             {
-                self.draw_home_bar(canvas, tokens);
+                self.draw_home_bar(painter, tokens);
                 home_bar_pending = false;
             }
             if scrim_pending && matches!(layer.kind, LayerKind::Overlay | LayerKind::Notification) {
-                canvas.blend(clip, tokens.scrim);
+                painter.blend(clip, tokens.scrim);
                 scrim_pending = false;
             }
             let rect = layer_rect(layer);
@@ -899,11 +1148,25 @@ impl DesktopState {
                     .glass_regions
                     .iter()
                     .any(|r| r.kind == GlassKind::Onyx);
+                if metadata.has_bare_shadow() {
+                    let shadow = if metadata.focused {
+                        tokens.shadow
+                    } else {
+                        crystal_renderer::rgba(tokens.shadow & 0xff_ffff, (tokens.shadow >> 24) / 2)
+                    };
+                    painter.shadow(
+                        rect,
+                        Theme::WINDOW_RADIUS,
+                        SHADOW_BLUR,
+                        (0, SHADOW_OFFSET),
+                        shadow,
+                    );
+                }
                 if metadata.has_chrome() {
                     let titlebar_under =
                         has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
                     draw_window_chrome(
-                        canvas,
+                        painter,
                         &tokens,
                         &decoration,
                         metadata,
@@ -952,17 +1215,13 @@ impl DesktopState {
                                     region.radius as f32
                                 },
                             );
-                            let mask = GlassMask::Corners(radii);
+                            let mask = Mask::Corners(radii);
                             if !has_non_wallpaper_underneath(&self.layers, idx, target)
                                 && self.glass_cache.is_valid()
                             {
-                                canvas.glass_backdrop_from_cache(
-                                    target,
-                                    mask,
-                                    &mut self.glass_cache,
-                                );
+                                painter.glass_from_cache(target, mask, &mut self.glass_cache);
                             } else {
-                                canvas.glass_backdrop(
+                                painter.glass_live(
                                     target,
                                     self.blur_radius,
                                     mask,
@@ -975,50 +1234,35 @@ impl DesktopState {
                 let (bw, bh) = metadata.buffer_size.unwrap_or((layer.width, layer.height));
                 if metadata.scaled {
                     if blur && !layer.glass_regions.is_empty() && self.glass_cache.is_valid() {
-                        canvas.glass_backdrop_from_cache(
+                        painter.glass_from_cache(
                             rect,
-                            GlassMask::Corners(CornerRadii::uniform(radius as f32)),
+                            Mask::Corners(CornerRadii::uniform(radius as f32)),
                             &mut self.glass_cache,
                         );
                     }
-                    canvas.shadow(rect, radius, 40, (0, 18), tokens.shadow);
-                    canvas.blit_scaled_rounded(
-                        layer.x,
-                        layer.y,
-                        layer.width,
-                        layer.height,
-                        bw,
-                        bh,
+                    painter.shadow(rect, radius, 40, (0, 18), tokens.shadow);
+                    painter.scaled(
+                        rect,
+                        (bw, bh),
                         &layer.pixels,
                         layer.argb,
                         radius,
                         (!blur).then_some(tokens.window),
                     );
-                    canvas.rounded_border(rect, radius, 1, tokens.edge);
+                    painter.rounded_border(rect, radius, 1, tokens.edge);
                     continue;
                 }
-                canvas.blit_window_buffer(
-                    layer.x,
-                    layer.y,
-                    layer.width,
-                    layer.height,
-                    bw,
-                    bh,
-                    &layer.pixels,
-                    layer.argb,
-                    radius,
-                    tokens.window,
-                );
+                painter.window(layer, (bw, bh), radius, tokens.window);
                 if !metadata.maximized && metadata.has_chrome() {
                     if metadata.focused && metadata.tiled {
-                        canvas.rounded_border_corners(
+                        painter.rounded_border_corners(
                             decoration.frame,
                             CornerRadii::uniform(radius as f32),
                             1.5,
                             tokens.accent,
                         );
                     } else {
-                        canvas.rounded_border(decoration.frame, radius, 1, tokens.edge);
+                        painter.rounded_border(decoration.frame, radius, 1, tokens.edge);
                     }
                 }
                 continue;
@@ -1033,18 +1277,13 @@ impl DesktopState {
                             height: region.rect.height,
                         };
                         if let Some(target) = global.intersect(rect) {
-                            let mask =
-                                GlassMask::Corners(CornerRadii::uniform(region.radius as f32));
+                            let mask = Mask::Corners(CornerRadii::uniform(region.radius as f32));
                             if !has_non_wallpaper_underneath(&self.layers, idx, target)
                                 && self.glass_cache.is_valid()
                             {
-                                canvas.glass_backdrop_from_cache(
-                                    target,
-                                    mask,
-                                    &mut self.glass_cache,
-                                );
+                                painter.glass_from_cache(target, mask, &mut self.glass_cache);
                             } else {
-                                canvas.glass_backdrop(
+                                painter.glass_live(
                                     target,
                                     self.blur_radius,
                                     mask,
@@ -1058,38 +1297,34 @@ impl DesktopState {
                     LayerKind::Panel | LayerKind::Overlay | LayerKind::Notification
                 ) && layer.argb
                 {
-                    let mask = GlassMask::Alpha(&layer.pixels);
+                    let mask = Mask::Surface(layer);
                     if !has_non_wallpaper_underneath(&self.layers, idx, rect)
                         && self.glass_cache.is_valid()
                     {
-                        canvas.glass_backdrop_from_cache(rect, mask, &mut self.glass_cache);
+                        painter.glass_from_cache(rect, mask, &mut self.glass_cache);
                     } else {
-                        canvas.glass_backdrop(rect, self.blur_radius, mask, &mut self.blur_cache);
+                        painter.glass_live(rect, self.blur_radius, mask, &mut self.blur_cache);
                     }
                 }
             }
-            if layer.argb {
-                canvas.blit_argb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
-            } else {
-                canvas.blit_xrgb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
-            }
+            painter.surface(layer);
         }
         if home_bar_pending {
-            self.draw_home_bar(canvas, tokens);
+            self.draw_home_bar(painter, tokens);
         }
         if scrim_pending {
-            canvas.blend(clip, tokens.scrim);
+            painter.blend(clip, tokens.scrim);
         }
         if let Some(snap_rect) = self.snap_preview
             && snap_rect.intersect(clip).is_some()
         {
             let rgb = tokens.accent & 0xff_ffff;
-            canvas.rounded_fill(
+            painter.rounded_fill(
                 snap_rect,
                 Theme::WINDOW_RADIUS,
                 crystal_renderer::rgba(rgb, 46),
             );
-            canvas.rounded_border(
+            painter.rounded_border(
                 snap_rect,
                 Theme::WINDOW_RADIUS,
                 2,
@@ -1101,13 +1336,13 @@ impl DesktopState {
             if osd_pill_damage(pill).intersect(clip).is_some() {
                 let radii = CornerRadii::uniform(Theme::POPOVER_RADIUS as f32);
                 if blur {
-                    let mask = GlassMask::Corners(radii);
+                    let mask = Mask::Corners(radii);
                     if !has_non_wallpaper_underneath(&self.layers, self.layers.len(), pill)
                         && self.glass_cache.is_valid()
                     {
-                        canvas.glass_backdrop_from_cache(pill, mask, &mut self.glass_cache);
+                        painter.glass_from_cache(pill, mask, &mut self.glass_cache);
                     } else {
-                        canvas.glass_backdrop(pill, self.blur_radius, mask, &mut self.blur_cache);
+                        painter.glass_live(pill, self.blur_radius, mask, &mut self.blur_cache);
                     }
                 }
                 let colors = if blur {
@@ -1115,20 +1350,31 @@ impl DesktopState {
                 } else {
                     tokens.glass_strong_colors(true)
                 };
-                canvas.glass_tint(pill, radii, colors);
-                match kind {
-                    OsdKind::Tiling => {
-                        icon::layout_tiling(canvas, pill.x + 20, pill.y + 14, 20, tokens.text)
-                    }
-                    OsdKind::Floating => {
-                        icon::layout_floating(canvas, pill.x + 20, pill.y + 14, 20, tokens.text)
-                    }
-                }
+                painter.glass_tint(pill, radii, colors);
+                let glyph = Rect {
+                    x: pill.x + 18,
+                    y: pill.y + 12,
+                    width: 24,
+                    height: 24,
+                };
+                painter.patch(
+                    glyph,
+                    hash(&(kind as u8, tokens.text)),
+                    &mut |canvas, dx, dy| {
+                        let (x, y) = (pill.x + 20 + dx, pill.y + 14 + dy);
+                        match kind {
+                            OsdKind::Tiling => icon::layout_tiling(canvas, x, y, 20, tokens.text),
+                            OsdKind::Floating => {
+                                icon::layout_floating(canvas, x, y, 20, tokens.text)
+                            }
+                        }
+                    },
+                );
             }
         }
-        icon::cursor(canvas, self.pointer_x as i32, self.pointer_y as i32, 1.0);
+        self.draw_cursor(painter);
         if self.debug_overlay {
-            canvas.blend(
+            painter.blend(
                 Rect {
                     x: 12,
                     y: 12,
@@ -1139,16 +1385,28 @@ impl DesktopState {
             );
         }
         if self.damage_overlay {
-            canvas.blend(
+            painter.blend(
                 clip,
                 crystal_renderer::rgba(tokens.accent & 0xff_ffff, 0x24),
             );
         }
     }
+
+    /// The software cursor, unless a cursor plane shows the pointer.
+    fn draw_cursor(&self, painter: &mut Painter<'_>) {
+        if self.hardware_cursor == Some(true) {
+            return;
+        }
+        let (x, y) = (self.pointer_x as i32, self.pointer_y as i32);
+        let bounds = icon::cursor_bounds(x, y, 1.0);
+        painter.patch(bounds, hash(&"cursor"), &mut |canvas, dx, dy| {
+            icon::cursor(canvas, x + dx, y + dy, 1.0);
+        });
+    }
 }
 
 impl DesktopState {
-    fn draw_home_bar(&self, canvas: &mut Canvas<'_>, tokens: Tokens) {
+    fn draw_home_bar(&self, painter: &mut Painter<'_>, tokens: Tokens) {
         let strip = self.home_bar_strip();
         let (width, height) = Theme::PHONE_HOME_BAR_PILL;
         let pill = Rect {
@@ -1159,7 +1417,7 @@ impl DesktopState {
         };
         // `text` at 70%.
         let alpha = (tokens.text >> 24) * 70 / 100;
-        canvas.rounded_fill(
+        painter.rounded_fill(
             pill,
             3,
             crystal_renderer::rgba(tokens.text & 0xff_ffff, alpha),
@@ -1168,7 +1426,7 @@ impl DesktopState {
 
     /// The app switcher: a blurred backdrop, then one card per app with its
     /// glyph above it (names and the hint are text, drawn in `render`).
-    fn compose_switcher(&mut self, canvas: &mut Canvas<'_>, blur: bool) {
+    fn compose_switcher(&mut self, painter: &mut Painter<'_>, blur: bool) {
         let Some(scene) = self.switcher.as_ref() else {
             return;
         };
@@ -1181,16 +1439,12 @@ impl DesktopState {
         };
         let square = CornerRadii::uniform(0.0);
         if blur && self.glass_cache.is_valid() {
-            canvas.glass_backdrop_from_cache(
-                screen,
-                GlassMask::Corners(square),
-                &mut self.glass_cache,
-            );
-            canvas.glass_tint(screen, square, tokens.glass_colors(false));
+            painter.glass_from_cache(screen, Mask::Corners(square), &mut self.glass_cache);
+            painter.glass_tint(screen, square, tokens.glass_colors(false));
         } else {
-            canvas.glass_tint(screen, square, tokens.glass_strong_colors(false));
+            painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
         }
-        let clip = canvas.clip();
+        let clip = painter.clip();
         for card in &scene.cards {
             let label_y = card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT;
             let bounds = Rect {
@@ -1203,20 +1457,16 @@ impl DesktopState {
                 continue;
             }
             let radius = Theme::PHONE_CARD_RADIUS;
-            canvas.shadow(card.rect, radius, 40, (0, 18), tokens.shadow);
-            canvas.blit_scaled_rounded(
-                card.rect.x,
-                card.rect.y,
-                card.rect.width,
-                card.rect.height,
-                card.size.0,
-                card.size.1,
+            painter.shadow(card.rect, radius, 40, (0, 18), tokens.shadow);
+            painter.scaled(
+                card.rect,
+                card.size,
                 &card.pixels,
                 true,
                 radius,
                 Some(tokens.window),
             );
-            canvas.rounded_border(card.rect, radius, 1, tokens.edge);
+            painter.rounded_border(card.rect, radius, 1, tokens.edge);
             if card.ring {
                 let ring = Rect {
                     x: card.rect.x - 3,
@@ -1224,9 +1474,25 @@ impl DesktopState {
                     width: card.rect.width + 6,
                     height: card.rect.height + 6,
                 };
-                canvas.rounded_border(ring, radius + 3, 2, tokens.accent);
+                painter.rounded_border(ring, radius + 3, 2, tokens.accent);
             }
-            icon::app_glyph(canvas, card.rect.x + 4, label_y, 16, &card.app_id, &tokens);
+            let glyph = Rect {
+                x: card.rect.x + 4,
+                y: label_y,
+                width: 16,
+                height: 16,
+            };
+            let key = hash(&(card.app_id.as_str(), tokens.text, tokens.accent));
+            painter.patch(glyph, key, &mut |canvas, dx, dy| {
+                icon::app_glyph(
+                    canvas,
+                    glyph.x + dx,
+                    glyph.y + dy,
+                    16,
+                    &card.app_id,
+                    &tokens,
+                );
+            });
         }
     }
 }
@@ -1241,9 +1507,14 @@ fn osd_pill_damage(pill: Rect) -> Rect {
     }
 }
 
+/// Whether glass in `region` must blur live because a window, panel, or
+/// popup lies underneath. The wallpaper and the desktop-icon layer (icons
+/// and labels drawn straight on the wallpaper) use the cached wallpaper
+/// blur: per the spec, live blur is only for windows underneath.
 fn has_non_wallpaper_underneath(layers: &[SurfaceLayer], layer_idx: usize, region: Rect) -> bool {
     layers[..layer_idx].iter().any(|under| {
-        under.kind != LayerKind::Wallpaper && layer_damage(under).intersect(region).is_some()
+        !matches!(under.kind, LayerKind::Wallpaper | LayerKind::Desktop)
+            && layer_damage(under).intersect(region).is_some()
     })
 }
 
@@ -1273,7 +1544,7 @@ fn settle_luma(current: Option<f32>, measured: f32) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_window_chrome(
-    canvas: &mut Canvas<'_>,
+    painter: &mut Painter<'_>,
     tokens: &Tokens,
     decoration: &DecorationLayout,
     metadata: &DecorationMetadata,
@@ -1291,7 +1562,7 @@ fn draw_window_chrome(
         } else {
             crystal_renderer::rgba(tokens.shadow & 0xff_ffff, (tokens.shadow >> 24) / 2)
         };
-        canvas.shadow(
+        painter.shadow(
             decoration.frame,
             radius,
             SHADOW_BLUR,
@@ -1301,14 +1572,14 @@ fn draw_window_chrome(
     }
     let titlebar = decoration.titlebar;
     if let Some(blur_radius) = blur {
-        let mask = GlassMask::Rounded {
+        let mask = Mask::Rounded {
             top: radius,
             bottom: 0,
         };
         if !titlebar_under && glass_cache.is_valid() {
-            canvas.glass_backdrop_from_cache(titlebar, mask, glass_cache);
+            painter.glass_from_cache(titlebar, mask, glass_cache);
         } else {
-            canvas.glass_backdrop(titlebar, blur_radius, mask, cache);
+            painter.glass_live(titlebar, blur_radius, mask, cache);
         }
     }
     let tint = if has_onyx_glass {
@@ -1316,84 +1587,141 @@ fn draw_window_chrome(
     } else {
         tokens.window_glass
     };
+    // Everything else in the title bar is drawn once per look and reused.
+    let key = hash(&(
+        (titlebar.width, titlebar.height, radius, tint),
+        (
+            tokens.rim,
+            tokens.edge,
+            tokens.text,
+            tokens.text_2,
+            tokens.hover,
+            tokens.close_hover,
+        ),
+        (
+            metadata.app_id.as_str(),
+            metadata.hovered_control.map(|c| c as u8),
+        ),
+        (
+            metadata.focused,
+            metadata.maximized,
+            metadata.tiled,
+            has_onyx_glass,
+        ),
+        (
+            decoration.frame.x - titlebar.x,
+            decoration.frame.y - titlebar.y,
+            decoration.frame.width,
+            decoration.frame.height,
+        ),
+    ));
+    painter.patch(titlebar, key, &mut |canvas, dx, dy| {
+        draw_titlebar(
+            canvas,
+            (dx, dy),
+            tokens,
+            decoration,
+            metadata,
+            radius,
+            tint,
+            has_onyx_glass,
+        );
+    });
+}
+
+/// The title bar's tint, rim, edge, app glyph, and controls, offset by
+/// `(dx, dy)` and limited to the canvas clip.
+#[allow(clippy::too_many_arguments)]
+fn draw_titlebar(
+    canvas: &mut Canvas<'_>,
+    (dx, dy): (i32, i32),
+    tokens: &Tokens,
+    decoration: &DecorationLayout,
+    metadata: &DecorationMetadata,
+    radius: u32,
+    tint: u32,
+    has_onyx_glass: bool,
+) {
+    let shift = |rect: Rect| Rect {
+        x: rect.x + dx,
+        y: rect.y + dy,
+        ..rect
+    };
+    let titlebar = shift(decoration.titlebar);
     let tint_rect = Rect {
         height: titlebar.height + radius,
         ..titlebar
     };
-    let previous = canvas.clip();
-    if let Some(limited) = previous.intersect(titlebar) {
-        canvas.set_clip(limited);
-        canvas.rounded_fill(tint_rect, radius, tint);
-        if radius > 0 {
-            canvas.inner_stroke(
-                decoration.frame,
-                CornerRadii::uniform(radius as f32),
-                InnerStroke::Top,
-                tokens.rim,
-            );
-        }
-        if !has_onyx_glass {
-            canvas.blend(
-                Rect {
-                    x: titlebar.x,
-                    y: titlebar.y + titlebar.height as i32 - 1,
-                    width: titlebar.width,
-                    height: 1,
-                },
-                tokens.edge,
-            );
-        }
-        let glyph_x = titlebar.x + 10;
-        let glyph_y = titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 16) / 2;
-        icon::app_glyph(canvas, glyph_x, glyph_y, 16, &metadata.app_id, tokens);
+    canvas.rounded_fill(tint_rect, radius, tint);
+    if radius > 0 {
+        canvas.inner_stroke(
+            shift(decoration.frame),
+            CornerRadii::uniform(radius as f32),
+            InnerStroke::Top,
+            tokens.rim,
+        );
+    }
+    if !has_onyx_glass {
+        canvas.blend(
+            Rect {
+                x: titlebar.x,
+                y: titlebar.y + titlebar.height as i32 - 1,
+                width: titlebar.width,
+                height: 1,
+            },
+            tokens.edge,
+        );
+    }
+    let glyph_x = titlebar.x + 10;
+    let glyph_y = titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 16) / 2;
+    icon::app_glyph(canvas, glyph_x, glyph_y, 16, &metadata.app_id, tokens);
 
-        let controls: &[(Rect, DecorationControl)] = if metadata.tiled {
-            &[(decoration.close, DecorationControl::Close)]
-        } else {
-            &[
-                (decoration.minimize, DecorationControl::Minimize),
-                (decoration.maximize, DecorationControl::Maximize),
-                (decoration.close, DecorationControl::Close),
-            ]
-        };
-        for &(rect, control) in controls {
-            let hovered = metadata.hovered_control == Some(control);
-            if hovered {
-                let fill = if control == DecorationControl::Close {
-                    tokens.close_hover
-                } else {
-                    tokens.hover
-                };
-                if control == DecorationControl::Close && radius > 0 {
-                    canvas.rounded_fill_corners(
-                        rect,
-                        CornerRadii::new(0.0, radius as f32, 0.0, 0.0),
-                        fill,
-                    );
-                } else {
-                    canvas.blend(rect, fill);
-                }
-            }
-            let color = if hovered && control == DecorationControl::Close {
-                0xffff_ffff
-            } else if metadata.focused || hovered {
-                tokens.text
+    let controls: &[(Rect, DecorationControl)] = if metadata.tiled {
+        &[(decoration.close, DecorationControl::Close)]
+    } else {
+        &[
+            (decoration.minimize, DecorationControl::Minimize),
+            (decoration.maximize, DecorationControl::Maximize),
+            (decoration.close, DecorationControl::Close),
+        ]
+    };
+    for &(rect, control) in controls {
+        let rect = shift(rect);
+        let hovered = metadata.hovered_control == Some(control);
+        if hovered {
+            let fill = if control == DecorationControl::Close {
+                tokens.close_hover
             } else {
-                tokens.text_2
+                tokens.hover
             };
-            let glyph = 12;
-            let gx = rect.x + (rect.width - glyph) as i32 / 2;
-            let gy = rect.y + (rect.height as i32 - glyph as i32) / 2;
-            match control {
-                DecorationControl::Minimize => icon::minimize(canvas, gx, gy, glyph, color),
-                DecorationControl::Maximize if metadata.maximized => {
-                    icon::restore(canvas, gx, gy, glyph, color)
-                }
-                DecorationControl::Maximize => icon::maximize(canvas, gx, gy, glyph, color),
-                DecorationControl::Close => icon::close(canvas, gx, gy, glyph, color),
+            if control == DecorationControl::Close && radius > 0 {
+                canvas.rounded_fill_corners(
+                    rect,
+                    CornerRadii::new(0.0, radius as f32, 0.0, 0.0),
+                    fill,
+                );
+            } else {
+                canvas.blend(rect, fill);
             }
         }
-        canvas.set_clip(previous);
+        let color = if hovered && control == DecorationControl::Close {
+            0xffff_ffff
+        } else if metadata.focused || hovered {
+            tokens.text
+        } else {
+            tokens.text_2
+        };
+        let glyph = 12;
+        let gx = rect.x + (rect.width - glyph) as i32 / 2;
+        let gy = rect.y + (rect.height as i32 - glyph as i32) / 2;
+        match control {
+            DecorationControl::Minimize => icon::minimize(canvas, gx, gy, glyph, color),
+            DecorationControl::Maximize if metadata.maximized => {
+                icon::restore(canvas, gx, gy, glyph, color)
+            }
+            DecorationControl::Maximize => icon::maximize(canvas, gx, gy, glyph, color),
+            DecorationControl::Close => icon::close(canvas, gx, gy, glyph, color),
+        }
     }
 }
 
@@ -1428,6 +1756,41 @@ fn expand_for_blur(mut damage: Vec<Rect>, regions: &[Rect], width: u32, height: 
         }
         damage = coalesce_damage(damage, width, height);
     }
+}
+
+/// `outer` minus `inner` (which lies inside it) as up to four rectangles.
+fn subtract(outer: Rect, inner: Rect) -> Vec<Rect> {
+    let (ox1, oy1) = (outer.x + outer.width as i32, outer.y + outer.height as i32);
+    let (ix1, iy1) = (inner.x + inner.width as i32, inner.y + inner.height as i32);
+    [
+        Rect {
+            x: outer.x,
+            y: outer.y,
+            width: outer.width,
+            height: (inner.y - outer.y) as u32,
+        },
+        Rect {
+            x: outer.x,
+            y: iy1,
+            width: outer.width,
+            height: (oy1 - iy1) as u32,
+        },
+        Rect {
+            x: outer.x,
+            y: inner.y,
+            width: (inner.x - outer.x) as u32,
+            height: inner.height,
+        },
+        Rect {
+            x: ix1,
+            y: inner.y,
+            width: (ox1 - ix1) as u32,
+            height: inner.height,
+        },
+    ]
+    .into_iter()
+    .filter(|piece| piece.width > 0 && piece.height > 0)
+    .collect()
 }
 
 fn contains(outer: Rect, inner: Rect) -> bool {
@@ -1469,6 +1832,9 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.decoration == right.decoration
         && left.glass_regions == right.glass_regions
         && Arc::ptr_eq(&left.pixels, &right.pixels)
+        // GPU buffers share empty pixels; a commit changes the history.
+        && left.dmabuf.as_ref().map(Arc::as_ptr) == right.dmabuf.as_ref().map(Arc::as_ptr)
+        && left.history == right.history
 }
 
 /// Everything a layer draws: application layers add the decoration frame
@@ -1484,6 +1850,15 @@ pub fn layer_damage(layer: &SurfaceLayer) -> Rect {
                     y: layer.y - (BLUR as i32 - OFFSET_Y),
                     width: layer.width.saturating_add(BLUR * 2),
                     height: layer.height.saturating_add(BLUR * 2),
+                };
+            }
+            if decoration.has_bare_shadow() {
+                const SIDE: u32 = 1 + SHADOW_BLUR + 1;
+                return Rect {
+                    x: layer.x - SIDE as i32,
+                    y: layer.y - SIDE as i32,
+                    width: layer.width.saturating_add(SIDE * 2),
+                    height: layer.height.saturating_add(SIDE * 2 + SHADOW_OFFSET as u32),
                 };
             }
             if !decoration.has_chrome() {
@@ -1588,6 +1963,22 @@ pub trait Backend {
     fn size(&self) -> (u32, u32);
     fn resize(&mut self, width: u32, height: u32) -> io::Result<()>;
     fn framebuffer(&mut self) -> &mut [u32];
+    /// The renderer for the next frame: the software canvas over
+    /// [`Self::framebuffer`] unless the backend composes on the GPU.
+    fn painter(&mut self) -> Painter<'_> {
+        let (width, height) = self.size();
+        Painter::Software(Canvas::new(self.framebuffer(), width, height))
+    }
+    /// The painter could not start a frame. A GPU backend falls back to
+    /// software rendering and returns `Ok`; the frame is then redrawn.
+    fn renderer_failed(&mut self, error: io::Error) -> io::Result<()> {
+        Err(error)
+    }
+    /// The backend lost what it showed (renderer switch, dropped frame), so
+    /// the next frame must be drawn in full.
+    fn needs_full_redraw(&mut self) -> bool {
+        false
+    }
     fn present(&mut self, damage: &[Rect], timestamp: Duration) -> io::Result<()>;
     /// Returns the next queued event without blocking.
     fn poll_event(&mut self) -> io::Result<Option<InputEvent>>;
@@ -1623,6 +2014,24 @@ pub trait Backend {
     }
     fn scale(&self) -> u32 {
         1
+    }
+    /// The image size of a hardware cursor plane, when the backend shows
+    /// the pointer itself. Pointer motion then moves the plane and redraws
+    /// nothing; `None` means the compositor draws the cursor into frames.
+    fn cursor_plane(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Sets the cursor plane image: premultiplied ARGB of the size
+    /// [`Self::cursor_plane`] reported, with the pointer at `hotspot`.
+    fn set_cursor_image(&mut self, _pixels: &[u32], _hotspot: (i32, i32)) -> io::Result<()> {
+        Ok(())
+    }
+    /// Moves the cursor plane so its hotspot lies at `(x, y)`.
+    fn move_cursor(&mut self, _x: i32, _y: i32) {}
+    /// The device (`dev_t`) and (fourcc, modifier) pairs of client dma-bufs
+    /// the painter can draw, while it can. `None`: clients use SHM.
+    fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
+        None
     }
     fn monotonic(&self) -> Duration;
     fn buffer_age(&self) -> u32 {
@@ -1760,6 +2169,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 1,
@@ -1774,6 +2185,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ]);
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
@@ -1800,6 +2213,223 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cover_culling_skips_hidden_layers_without_changing_pixels() {
+        let (w, h) = (256u32, 288u32);
+        let layers = |x: i32| {
+            let wallpaper = (0..w * h)
+                .map(|i| 0xff00_0000 | (i.wrapping_mul(2_654_435_761) >> 8))
+                .collect::<Vec<_>>();
+            let mut icons = vec![0u32; (w * h) as usize];
+            for i in (0..icons.len()).step_by(7) {
+                icons[i] = 0x8040_4040;
+            }
+            let glass = Arc::from([GlassRegion {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 140,
+                    height: 90,
+                },
+                radius: 6,
+                kind: GlassKind::Read,
+            }]);
+            let layer = |client_id, kind, x, y, width, height, pixels: Vec<u32>, argb, glass| {
+                SurfaceLayer {
+                    client_id,
+                    surface_id: 1,
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels: pixels.into(),
+                    kind,
+                    argb,
+                    decoration: (kind == LayerKind::Application).then(|| DecorationMetadata {
+                        focused: client_id == 4,
+                        buffer_size: Some((width, height)),
+                        ..DecorationMetadata::default()
+                    }),
+                    glass_regions: glass,
+                    history: DamageHistory::default(),
+                    dmabuf: None,
+                    source_offset: (0, 0),
+                }
+            };
+            vec![
+                layer(
+                    1,
+                    LayerKind::Wallpaper,
+                    0,
+                    0,
+                    w,
+                    h,
+                    wallpaper,
+                    false,
+                    Arc::from([]),
+                ),
+                layer(
+                    2,
+                    LayerKind::Desktop,
+                    0,
+                    0,
+                    w,
+                    h,
+                    icons,
+                    true,
+                    Arc::from([]),
+                ),
+                layer(
+                    3,
+                    LayerKind::Application,
+                    150,
+                    200,
+                    90,
+                    70,
+                    vec![0xff20_6040; 6300],
+                    false,
+                    Arc::from([]),
+                ),
+                layer(
+                    4,
+                    LayerKind::Application,
+                    x,
+                    30,
+                    140,
+                    90,
+                    vec![0x3010_1010; 140 * 90],
+                    true,
+                    glass,
+                ),
+            ]
+        };
+        let mut culled = DesktopState::new(w, h);
+        let mut plain = DesktopState::new(w, h);
+        plain.cover_culling = false;
+        let mut culled_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut plain_backend = HeadlessBackend::new(w, h).unwrap();
+        for x in [20, 23, 40, 90, 31] {
+            for (desktop, backend) in [
+                (&mut culled, &mut culled_backend),
+                (&mut plain, &mut plain_backend),
+            ] {
+                desktop.set_blur_radius(16);
+                desktop.set_layers(layers(x));
+                desktop.render(backend).unwrap();
+            }
+            assert_eq!(
+                culled_backend.framebuffer(),
+                plain_backend.framebuffer(),
+                "window at {x}"
+            );
+        }
+        // Both kinds of cover apply: cached glass and an opaque window.
+        assert!(
+            culled
+                .split_by_cover(
+                    Rect {
+                        x: 30,
+                        y: 40,
+                        width: 120,
+                        height: 60
+                    },
+                    &[]
+                )
+                .len()
+                > 1
+        );
+        assert!(
+            culled
+                .split_by_cover(
+                    Rect {
+                        x: 140,
+                        y: 190,
+                        width: 110,
+                        height: 90
+                    },
+                    &[]
+                )
+                .len()
+                > 1
+        );
+    }
+    /// A headless backend with a cursor plane, recording plane updates.
+    struct PlaneBackend {
+        inner: HeadlessBackend,
+        image: Option<(Vec<u32>, (i32, i32))>,
+        moves: Vec<(i32, i32)>,
+    }
+
+    impl Backend for PlaneBackend {
+        fn size(&self) -> (u32, u32) {
+            self.inner.size()
+        }
+        fn resize(&mut self, width: u32, height: u32) -> io::Result<()> {
+            self.inner.resize(width, height)
+        }
+        fn framebuffer(&mut self) -> &mut [u32] {
+            self.inner.framebuffer()
+        }
+        fn present(&mut self, damage: &[Rect], timestamp: Duration) -> io::Result<()> {
+            self.inner.present(damage, timestamp)
+        }
+        fn poll_event(&mut self) -> io::Result<Option<InputEvent>> {
+            Ok(None)
+        }
+        fn monotonic(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn cursor_plane(&self) -> Option<(u32, u32)> {
+            Some((64, 64))
+        }
+        fn set_cursor_image(&mut self, pixels: &[u32], hotspot: (i32, i32)) -> io::Result<()> {
+            self.image = Some((pixels.to_vec(), hotspot));
+            Ok(())
+        }
+        fn move_cursor(&mut self, x: i32, y: i32) {
+            self.moves.push((x, y));
+        }
+    }
+
+    #[test]
+    fn cursor_plane_moves_the_pointer_without_frames() {
+        let mut desktop = DesktopState::new(128, 96);
+        desktop.set_layers(scene());
+        let mut backend = PlaneBackend {
+            inner: HeadlessBackend::new(128, 96).unwrap(),
+            image: None,
+            moves: Vec::new(),
+        };
+        assert!(desktop.render(&mut backend).unwrap());
+        let (image, hotspot) = backend.image.clone().expect("cursor image uploaded");
+        assert_eq!(hotspot, (2, 2));
+        assert!(
+            image.iter().any(|pixel| pixel >> 24 == 255),
+            "cursor drawn into the plane"
+        );
+        let frame = backend.framebuffer().to_vec();
+        for (x, y) in [(10.0, 10.0), (60.0, 50.0), (61.0, 51.0)] {
+            desktop.handle_input(InputEvent::PointerMotion { x, y });
+            assert!(
+                !desktop.render(&mut backend).unwrap(),
+                "pointer motion renders nothing"
+            );
+        }
+        assert_eq!(backend.moves.last(), Some(&(61, 51)));
+        // The frame never contains the pointer.
+        assert_eq!(backend.framebuffer(), frame.as_slice());
+        let mut reference = DesktopState::new(128, 96);
+        reference.set_layers(scene());
+        reference.handle_input(InputEvent::PointerMotion { x: 61.0, y: 51.0 });
+        let mut drawn = HeadlessBackend::new(128, 96).unwrap();
+        reference.render(&mut drawn).unwrap();
+        assert_ne!(
+            drawn.framebuffer(),
+            frame.as_slice(),
+            "software path draws the pointer"
+        );
+    }
+
     fn scene() -> Vec<SurfaceLayer> {
         let wallpaper = (0..128 * 96u32)
             .map(|index| 0xff00_0000 | (index.wrapping_mul(2_654_435_761) >> 8))
@@ -1818,6 +2448,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -1835,6 +2467,8 @@ mod tests {
                 }),
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 1,
@@ -1849,6 +2483,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ]
     }
@@ -1934,6 +2570,8 @@ mod tests {
             }),
             glass_regions: Arc::from([]),
             history,
+            dmabuf: None,
+            source_offset: (0, 0),
         };
         let history = DamageHistory::default().after(Rect {
             x: 0,
@@ -1982,7 +2620,28 @@ mod tests {
             decoration: None,
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
         }
+    }
+
+    #[test]
+    fn a_session_without_wallpaper_shows_the_missing_pattern() {
+        let mut backend = HeadlessBackend::new(128, 64).unwrap();
+        let mut desktop = DesktopState::new(128, 64);
+        // A client surface but no wallpaper: the shell failed.
+        let mut panel = solid_wallpaper(32, 8, 0xff40_4040);
+        panel.kind = LayerKind::Panel;
+        panel.y = 56;
+        desktop.set_layers(vec![panel]);
+        desktop.render(&mut backend).unwrap();
+        let pixels = backend.framebuffer();
+        assert_eq!(pixels[0], 0xff00_0000);
+        assert_eq!(pixels[40], crate::paint::MISSING_PURPLE);
+        // With a wallpaper nothing is missing.
+        desktop.set_layers(vec![solid_wallpaper(128, 64, 0xff10_2030)]);
+        desktop.render(&mut backend).unwrap();
+        assert_eq!(backend.framebuffer()[40], 0xff10_2030);
     }
 
     #[test]
@@ -2008,6 +2667,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ];
         desktop.set_layers(layers.clone());
@@ -2051,6 +2712,8 @@ mod tests {
             decoration: None,
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
         };
         let bottom_panel = SurfaceLayer {
             client_id: 1,
@@ -2065,6 +2728,8 @@ mod tests {
             decoration: None,
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -2080,6 +2745,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             top_panel,
             bottom_panel,
@@ -2140,6 +2807,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -2154,12 +2823,74 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::clone(&regions),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ]);
         let mut backend = HeadlessBackend::new(128, 128).unwrap();
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(desktop.glass_cache_rebuilds(), 1);
         assert!(desktop.glass_cache_hits() >= 1);
+        assert_eq!(desktop.blur_cache_hits(), 0);
+
+        // The full-screen desktop-icon layer is drawn straight on the
+        // wallpaper, so glass over it still uses the cache (spec: live blur
+        // only where a window is underneath).
+        let mut icons = vec![0u32; 128 * 128];
+        icons[70 * 128 + 40..70 * 128 + 56].fill(0xffff_ffff);
+        desktop.set_layers(vec![
+            SurfaceLayer {
+                client_id: 1,
+                surface_id: 1,
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+                pixels: wp.clone().into(),
+                kind: LayerKind::Wallpaper,
+                argb: false,
+                decoration: None,
+                glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+            },
+            SurfaceLayer {
+                client_id: 4,
+                surface_id: 4,
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+                pixels: icons.into(),
+                kind: LayerKind::Desktop,
+                argb: true,
+                decoration: None,
+                glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+            },
+            SurfaceLayer {
+                client_id: 2,
+                surface_id: 2,
+                x: 32,
+                y: 64,
+                width: 64,
+                height: 48,
+                pixels: region_panel.clone().into(),
+                kind: LayerKind::Overlay,
+                argb: true,
+                decoration: None,
+                glass_regions: Arc::clone(&regions),
+                history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+            },
+        ]);
+        assert!(desktop.render(&mut backend).unwrap());
+        desktop.handle_input(InputEvent::PointerMotion { x: 40.0, y: 72.0 });
+        assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(desktop.blur_cache_hits(), 0);
 
         // Place an application window underneath the overlay -> falls back to live ¼-scale blur.
@@ -2177,6 +2908,8 @@ mod tests {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 3,
@@ -2191,6 +2924,8 @@ mod tests {
                 decoration: Some(DecorationMetadata::default()),
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -2205,6 +2940,8 @@ mod tests {
                 decoration: None,
                 glass_regions: regions,
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -2236,6 +2973,8 @@ mod tests {
                 }),
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ];
         desktop.set_layers(layers.clone());
@@ -2300,6 +3039,8 @@ mod tests {
             }),
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
         };
         desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -2362,6 +3103,8 @@ mod tests {
             }),
             glass_regions: Arc::from([]),
             history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
         };
         desktop.set_layers(vec![wp, app]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();

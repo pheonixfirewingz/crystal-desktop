@@ -34,7 +34,7 @@ See `ui_design_spec.md` for tokens and the glass material.
    hidden, because floating windows are off.
 4. **Footer:** battery icon, percentage, and time left
    ("84% · about 6 h 10 min left") on the left. A settings button (opens
-   Refract) and a power button (Lock, Sleep, Restart, Shut down) on the
+   Refract) and a power button (Lock, Sleep, Log out, Restart, Shut down) on the
    right.
 
 ## Energy
@@ -53,3 +53,35 @@ See `ui_design_spec.md` for tokens and the glass material.
   Dragging a slider damages only the slider row.
 - Power saver turns off blur and motion and caps the frame rate at 30 Hz.
   It turns on automatically at 15% battery.
+
+## Usage panel
+
+The usage applet sits left of the status button: a microchip icon with the
+CPU percent, then a memory icon with memory in use (`7%  5.7 GB`). Phones
+do not show it.
+
+- **Opening:** click the applet. The panel is 320px wide, 8px above the
+  taskbar, right-aligned like Quick Settings, with the same glass, radius,
+  padding, and motion. Escape, a click outside, or the applet again closes
+  it.
+- **Layout, top to bottom:**
+  1. **CPU:** microchip icon, "CPU", and the percent; an `accent` usage bar;
+     "Average since the last update".
+  2. **Memory:** memory icon, "Memory", and the amount in use; a usage bar;
+     "5.7 GB of 16 GB in use". In use is total minus what the kernel reports
+     available (`MemAvailable`), the same as the `used` column of `free`.
+  3. **Apps:** a header ("Apps", with "CPU · Memory" on the right), then up
+     to six apps ranked by memory. Each row has the app glyph (the Crystal
+     logo for the desktop itself), the name, CPU percent, and memory
+     (`52 MB`, `1.2 GB`). An app's memory is its proportional share (Pss):
+     pages shared between processes are split among them, so multi-process
+     apps are not counted twice. Processes are grouped by app: the compositor and
+     shell are one "Crystal" row, a process whose name matches an app's
+     command is that app, and anything else keeps its process name. Only
+     the user's own processes are listed.
+  4. A footnote: "Updates every minute and when opened".
+- **Energy:** no timer of its own. The applet samples on the clock's minute
+  boundary and when the panel opens, so the taskbar shows the last
+  minute's average CPU load. A sample reads `/proc` once (through
+  `crystal_sys::system`), costing a few milliseconds a minute. The first
+  sample after login gives memory only; CPU shows `–` until the second.

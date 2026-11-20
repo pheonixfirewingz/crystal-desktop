@@ -56,6 +56,10 @@ const CASES: &[Case] = &[
         arguments: &["--open", "quick-settings"],
     },
     Case {
+        name: "usage",
+        arguments: &["--open", "usage"],
+    },
+    Case {
         name: "centre",
         arguments: &[
             "--open",
@@ -325,6 +329,7 @@ fn run_cases(
             for case in cases {
                 let phone = width < 640;
                 if (case.name == "phone-switcher" || case.name == "action-sheet") && !phone
+                    || phone && case.name == "usage"
                     || phone && case.name == "desktop-floating"
                 {
                     continue;

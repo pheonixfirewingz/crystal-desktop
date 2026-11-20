@@ -38,6 +38,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 3,
@@ -67,6 +69,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kind: GlassKind::Read,
                 }]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -81,6 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 decoration: None,
                 glass_regions: Arc::from([]),
                 history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
             },
         ]
     };

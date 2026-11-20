@@ -17,14 +17,15 @@ const KEY_F12: u32 = 88;
 const SHELL_BACKOFF_START: Duration = Duration::from_millis(100);
 const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 
-const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless] [--size WIDTHxHEIGHT] \
-[--fixed-size WIDTHxHEIGHT] [--drm-device PATH] [--idle-blank SECONDS] [--capture FILE.ppm] \
+const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen] [--size WIDTHxHEIGHT] \
+[--fixed-size WIDTHxHEIGHT] [--drm-device PATH] [--idle-blank SECONDS] \
+[--renderer auto|vulkan|software] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
 [--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
-[--trace-wayland=outer|inner|all] [--damage-overlay] [--debug-overlay] \
-[--open start|quick-settings|centre|switcher|home] [--open-desktop-menu] \
+[--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
+[--open start|quick-settings|centre|usage|switcher|home] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic] \
-[--log-host-pings]";
+[--log-host-pings] [--input-script FILE]";
 
 #[derive(Default)]
 struct Options {
@@ -37,6 +38,7 @@ struct Options {
     capture_delay: Duration,
     exit_after_capture: bool,
     damage_overlay: bool,
+    frame_stats: bool,
     debug_overlay: bool,
     no_blur: bool,
     no_animations: bool,
@@ -50,6 +52,8 @@ struct Options {
     debug_apps: Vec<(PathBuf, Vec<String>)>,
     floating: bool,
     acceptance_drag: bool,
+    /// Pointer steps to replay (`--input-script`), for testing apps.
+    input_script: Option<PathBuf>,
     log_host_pings: bool,
     exit_delay: Option<Duration>,
     maximize_debug_app: bool,
@@ -84,6 +88,7 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 options.fixed_size = true;
             }
             "--drm-device" => options.drm.device = Some(value("--drm-device")?.into()),
+            "--renderer" => options.drm.renderer = value("--renderer")?.parse()?,
             "--idle-blank" => {
                 let seconds: u64 = value("--idle-blank")?.parse()?;
                 options.drm.idle_blank = (seconds > 0).then(|| Duration::from_secs(seconds));
@@ -95,6 +100,7 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             }
             "--exit-after-capture" => options.exit_after_capture = true,
             "--damage-overlay" => options.damage_overlay = true,
+            "--frame-stats" => options.frame_stats = true,
             "--debug-overlay" => options.debug_overlay = true,
             "--no-blur" => options.no_blur = true,
             "--no-animations" => options.no_animations = true,
@@ -103,10 +109,11 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 let panel = value("--open")?;
                 if !matches!(
                     panel.as_str(),
-                    "start" | "quick-settings" | "centre" | "switcher" | "home"
+                    "start" | "quick-settings" | "centre" | "usage" | "switcher" | "home"
                 ) {
                     return Err(
-                        "--open takes start, quick-settings, centre, switcher, or home".into(),
+                        "--open takes start, quick-settings, centre, usage, switcher, or home"
+                            .into(),
                     );
                 }
                 options.open_panel = Some(panel);
@@ -124,6 +131,9 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 .1
                 .push(value("--debug-app-arg")?),
             "--acceptance-drag" => options.acceptance_drag = true,
+            "--input-script" => {
+                options.input_script = Some(PathBuf::from(value("--input-script")?))
+            }
             "--log-host-pings" => options.log_host_pings = true,
             "--floating" => options.floating = true,
             "--exit-delay-ms" => {
@@ -229,6 +239,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Opened before any thread exists: it blocks the session signals.
         "drm" => run(DrmBackend::open(&options.drm)?, &options),
+        // The full session composed by Vulkan into an image nobody sees:
+        // tests the GPU renderer and client dma-bufs without a display.
+        "offscreen" => {
+            let device = crystal_sys::gpu::Device::open(None, false)?;
+            let mut gpu =
+                crystal_comp::gpu::GpuPainter::new(device, options.size.0, options.size.1)?;
+            gpu.add_offscreen_target()?;
+            run(crystal_comp::gpu::OffscreenBackend::new(gpu), &options)
+        }
         other => Err(format!("unsupported backend: {other}").into()),
     }
 }
@@ -275,7 +294,7 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<Sessio
         .unwrap_or_else(|| sibling_executable("crystal-shell"));
     let mut command = Command::new(executable);
     command.env("CRYSTAL_SHELL_FD", "3");
-    command.env("WAYLAND_DISPLAY", inner.display_name());
+    command.envs(client_env(inner));
     if options.no_animations {
         command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
     }
@@ -291,7 +310,7 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<Sessio
         command.env("CRYSTAL_OPEN_DESKTOP_MENU", "1");
     }
     if let Some(panel) = options.open_panel.as_deref()
-        && matches!(panel, "start" | "quick-settings" | "centre")
+        && matches!(panel, "start" | "quick-settings" | "centre" | "usage")
     {
         command.env("CRYSTAL_OPEN_PANEL", panel);
     }
@@ -317,7 +336,7 @@ fn spawn_desktop(inner: &InnerServer, options: &Options) -> std::io::Result<Sess
     command
         .arg("--desktop")
         .env("CRYSTAL_DESKTOP_FD", "3")
-        .env("WAYLAND_DISPLAY", inner.display_name());
+        .envs(client_env(inner));
     if options.no_animations {
         command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
     }
@@ -337,9 +356,7 @@ fn spawn_debug_apps(inner: &InnerServer, options: &Options) -> std::io::Result<V
     let mut children = Vec::new();
     for (executable, args) in &options.debug_apps {
         let mut command = Command::new(executable);
-        command
-            .args(args)
-            .env("WAYLAND_DISPLAY", inner.display_name());
+        command.args(args).envs(client_env(inner));
         if options.deterministic {
             command.env("CRYSTAL_DETERMINISTIC", "1");
         }
@@ -531,7 +548,7 @@ impl Scenario<'_> {
         let has = |kind| surfaces.iter().any(|surface| surface.kind == kind);
         let opens_shell_panel = matches!(
             self.options.open_panel.as_deref(),
-            Some("start" | "quick-settings" | "centre")
+            Some("start" | "quick-settings" | "centre" | "usage")
         );
         let status_strip_ready = !inner.is_phone()
             || surfaces
@@ -594,6 +611,7 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
             buffer_size: Some(surface.buffer_size),
             flat: surface.flat,
             scaled: surface.scaled,
+            client_decorated: surface.client_decorated,
         },
     );
     SurfaceLayer {
@@ -618,6 +636,146 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
         decoration,
         glass_regions: surface.glass_regions,
         history: surface.history,
+        dmabuf: surface.dmabuf,
+        source_offset: surface.source_offset,
+    }
+}
+
+/// `--input-script`: pointer steps replayed into the session, one per line
+/// (`#` comments): `wait MS`, `move X Y`, `click [left|right]`,
+/// `capture FILE.ppm`, `exit`. Each step waits on a real deadline.
+#[derive(Default)]
+struct InputScript {
+    steps: std::collections::VecDeque<ScriptStep>,
+    next_at: Option<Instant>,
+    exit: bool,
+}
+
+enum ScriptStep {
+    Wait(Duration),
+    Move(f64, f64),
+    Click(u32),
+    Capture(PathBuf),
+    Exit,
+}
+
+impl InputScript {
+    fn load(path: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut steps = std::collections::VecDeque::new();
+        for (number, line) in std::fs::read_to_string(path)?.lines().enumerate() {
+            let words: Vec<&str> = line
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            let step = match words.as_slice() {
+                [] => continue,
+                ["wait", ms] => ScriptStep::Wait(Duration::from_millis(ms.parse()?)),
+                ["move", x, y] => ScriptStep::Move(x.parse()?, y.parse()?),
+                ["click"] | ["click", "left"] => ScriptStep::Click(0x110),
+                ["click", "right"] => ScriptStep::Click(0x111),
+                ["capture", file] => ScriptStep::Capture(PathBuf::from(file)),
+                ["exit"] => ScriptStep::Exit,
+                _ => return Err(format!("input script line {}: {line}", number + 1).into()),
+            };
+            steps.push_back(step);
+        }
+        Ok(Self {
+            steps,
+            next_at: Some(Instant::now()),
+            exit: false,
+        })
+    }
+
+    /// Runs every step that is due. Returns whether input was injected.
+    fn run_due<B: Backend>(
+        &mut self,
+        inner: &InnerServer,
+        desktop: &mut DesktopState,
+        backend: &mut B,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut injected = false;
+        while self.next_at.is_some_and(|at| Instant::now() >= at) {
+            let Some(step) = self.steps.pop_front() else {
+                self.next_at = None;
+                break;
+            };
+            let mut send = |event: InputEvent| {
+                inner.forward_input(event);
+                desktop.handle_input(event);
+                injected = true;
+            };
+            match step {
+                ScriptStep::Wait(delay) => self.next_at = Some(Instant::now() + delay),
+                ScriptStep::Move(x, y) => send(InputEvent::PointerMotion { x, y }),
+                ScriptStep::Click(button) => {
+                    for pressed in [true, false] {
+                        send(InputEvent::PointerButton { button, pressed });
+                    }
+                }
+                ScriptStep::Capture(path) => {
+                    let (width, height) = backend.size();
+                    write_ppm(&path, backend.framebuffer(), width, height)?;
+                    println!("script captured {}", path.display());
+                    for surface in inner.surfaces() {
+                        println!(
+                            "  client {} surface {} {:?} at {},{} {}x{} buffer {:?}{}",
+                            surface.client_id,
+                            surface.surface_id,
+                            surface.kind,
+                            surface.x,
+                            surface.y,
+                            surface.width,
+                            surface.height,
+                            surface.buffer_size,
+                            if surface.dmabuf.is_some() {
+                                " dma-buf"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+                ScriptStep::Exit => {
+                    self.exit = true;
+                    self.next_at = None;
+                }
+            }
+        }
+        Ok(injected)
+    }
+
+    fn finished_exit(&self) -> bool {
+        self.exit
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        self.next_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+}
+
+/// The environment of processes Crystal starts (the shell passes it on to
+/// the apps it launches). Without GPU buffers (nested, software renderer)
+/// Mesa's GL renders on the CPU into shared memory instead of failing.
+fn client_env(inner: &InnerServer) -> Vec<(&'static str, String)> {
+    let mut env = vec![("WAYLAND_DISPLAY", inner.display_name().to_owned())];
+    if !inner.dmabuf_enabled() {
+        env.push(("LIBGL_ALWAYS_SOFTWARE", "1".to_owned()));
+    }
+    env
+}
+
+/// Offers client dma-bufs while the backend's renderer can draw them.
+fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io::Result<()> {
+    match backend.client_buffer_formats() {
+        Some((device, formats)) if !inner.dmabuf_enabled() => inner.enable_dmabuf(device, formats),
+        None if inner.dmabuf_enabled() => {
+            inner.disable_dmabuf();
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -632,6 +790,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     // initial window placement is derived from it.
     let (width, height) = backend.size();
     inner.set_output_size(width, height);
+    sync_client_buffers(&inner, &backend)?;
     if options.floating
         || options.maximize_debug_app
         || matches!(
@@ -647,6 +806,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     // the configured wallpaper's side, not a default.
     let mut desktop = DesktopState::new(width, height);
     desktop.set_damage_overlay(options.damage_overlay);
+    desktop.set_frame_stats(options.frame_stats);
     desktop.set_debug_overlay(options.debug_overlay);
     desktop.set_deterministic_metrics(options.deterministic);
     desktop.set_blur_enabled(!options.no_blur);
@@ -694,12 +854,24 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         started: Instant::now(),
     };
     let mut surfaces_changed = true;
+    // `InnerServer::buffer_generation` of the snapshots the layers came from.
+    let mut layers_generation = 0;
     let mut capture_quiet_until = None;
     let mut drag_frame = 0;
     let mut drag_origin = (0.0, 0.0);
     let exit_at = options.exit_delay.map(|delay| Instant::now() + delay);
+    let mut script = match options.input_script.as_deref() {
+        Some(path) => InputScript::load(path)?,
+        None => InputScript::default(),
+    };
     loop {
         if exit_at.is_some_and(|at| Instant::now() >= at) {
+            break;
+        }
+        if script.run_due(&inner, &mut desktop, &mut backend)? {
+            surfaces_changed = true;
+        }
+        if script.finished_exit() {
             break;
         }
         for process in &mut debug_children {
@@ -728,7 +900,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if inner.take_terminal_request() {
             match Command::new(sibling_executable("crystal-onyx"))
-                .env("WAYLAND_DISPLAY", inner.display_name())
+                .envs(client_env(&inner))
                 .spawn()
             {
                 Ok(child) => launched.push(child),
@@ -737,7 +909,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if inner.take_files_request() {
             let mut command = Command::new(sibling_executable("crystal-lattice"));
-            command.env("WAYLAND_DISPLAY", inner.display_name());
+            command.envs(client_env(&inner));
             if options.no_animations {
                 command.arg("--no-animations");
             }
@@ -819,6 +991,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let capture_waiting = options.capture.is_some() && scenario.capture == Capture::Waiting;
         if inner.take_wakeup() || surfaces_changed || capture_waiting {
             surfaces_changed = false;
+            // Read before the snapshots: a buffer replaced later may still be
+            // in them.
+            layers_generation = inner.buffer_generation();
             let mut surfaces = inner.surfaces();
             // The shell reserves the work area before mapping its panel. Launch
             // fixture apps after that reservation so their initial configure is stable.
@@ -874,6 +1049,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         } else {
             inner.set_theme(desktop.theme_wire());
         }
+        if !backend.frame_pending() {
+            // No frame drawn from older snapshots is still rendering: the
+            // client dma-bufs they held go back to their clients.
+            inner.release_buffers(layers_generation);
+        }
         if desktop.render(&mut backend)? {
             inner.presented();
             if options.deterministic
@@ -885,6 +1065,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 capture_quiet_until = Some(Instant::now() + CAPTURE_SETTLE);
             }
         }
+        // A renderer that fell back to software stops taking dma-bufs.
+        sync_client_buffers(&inner, &backend)?;
         if scenario.capture == Capture::Ready
             && !desktop.has_pending_damage()
             && capture_quiet_until.is_none_or(|at| Instant::now() >= at)
@@ -917,6 +1099,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .map(|at| at.saturating_duration_since(Instant::now()))
                 .filter(|remaining| !remaining.is_zero()),
             exit_at.map(|at| at.saturating_duration_since(Instant::now())),
+            script.timeout(),
         ]
         .into_iter()
         .flatten()

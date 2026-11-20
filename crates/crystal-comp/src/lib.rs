@@ -3,7 +3,9 @@
 
 pub mod desktop;
 pub mod drm;
+pub mod gpu;
 pub mod inner;
 pub mod nested;
+pub mod paint;
 pub mod phone;
 pub mod wm;

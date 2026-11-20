@@ -86,6 +86,34 @@ pub trait App {
 against the retained tree by widget id, so only nodes that really changed
 are marked dirty.
 
+## GPU content
+
+Widgets draw on the CPU into SHM. A widget frame touches a few thousand
+pixels, which costs less energy than waking the GPU, and SHM needs no
+driver memory in the app. This is the default for every surface.
+
+An app whose content is GPU work (video, 3D, games) uses
+`crystal_ui::gpu::GpuSurface` instead:
+
+- It opens Vulkan (`crystal_sys::gpu::Device`) on the compositor's render
+  node, which `WaylandRuntime::gpu_target` reports from
+  `zwp_linux_dmabuf_v1` feedback.
+- It renders into two images it shares as dma-bufs. Drawing uses a
+  `crystal_sys::gpu::Frame`; `present` submits the frame, attaches the
+  frame's fence to the buffer, and commits.
+- The compositor samples the buffer in place and waits for the fence on
+  its GPU, so the app never blocks on its own rendering.
+- `RuntimeEvent::BufferReleased` returns a buffer. With both buffers held,
+  the app draws nothing, which paces it to the display.
+- When the compositor renders in software (no `gpu_target`),
+  `GpuSurface::new` fails and the app draws into SHM.
+
+Apps reach the GPU only through `crystal-sys`, like any other OS API, so
+there is no raw Vulkan or GL handle. Programs that bring their own GL or
+Vulkan (Firefox, mpv, games) use the standard protocols through their
+toolkit's EGL or Vulkan WSI. `crates/crystal-ui/examples/gpu_demo.rs` is
+the smallest example.
+
 ## Adaptive theme
 
 The compositor already measures the glass cache. It publishes the result

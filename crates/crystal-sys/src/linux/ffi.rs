@@ -121,7 +121,11 @@ pub struct Tm {
     pub zone: *const c_char,
 }
 
+pub const RTLD_NOW: i32 = 2;
+
 unsafe extern "C" {
+    pub fn dlopen(filename: *const c_char, flags: i32) -> *mut std::ffi::c_void;
+    pub fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void;
     pub fn sendmsg(fd: i32, message: *const Msghdr, flags: i32) -> isize;
     pub fn recvmsg(fd: i32, message: *mut Msghdr, flags: i32) -> isize;
     pub fn memfd_create(name: *const c_char, flags: u32) -> i32;

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Tries Crystal on the real display from a text-console login while your
+# other session keeps running on its own VT. No sudo: logind hands the
+# display and input to the VT you log in on.
+#
+#   Ctrl+Alt+F3, log in, run:  crystal-vt-test [vulkan|software] [crystal-comp args]
+#   Ctrl+Alt+F2 (your other session's VT) switches back at any time.
+#
+# Crystal stays on this VT, idle, until it is stopped; from the other
+# session: pkill -f '^/home/[^ ]*/.local/lib/crystal/crystal-comp'. The log
+# is ~/.local/state/crystal/session.log.
+renderer="${1:-vulkan}"
+[ $# -gt 0 ] && shift
+CRYSTAL_RENDERER="$renderer" exec "$HOME/.local/bin/crystal-session" "$@"

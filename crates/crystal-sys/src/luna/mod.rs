@@ -336,6 +336,24 @@ pub mod drm {
         }
     }
 
+    pub struct Cursor {
+        _private: (),
+    }
+
+    impl Cursor {
+        pub fn size(&self) -> (u32, u32) {
+            luna_gap!("a cursor-plane buffer object")
+        }
+
+        pub fn pitch(&self) -> u32 {
+            luna_gap!("a cursor-plane buffer object")
+        }
+
+        pub fn bytes_mut(&mut self) -> &mut [u8] {
+            luna_gap!("MEMORY_MAP of a cursor-plane buffer object")
+        }
+    }
+
     pub struct Card {
         _private: (),
     }
@@ -343,6 +361,33 @@ pub mod drm {
     impl Card {
         pub fn open(path: &Path) -> io::Result<Self> {
             luna_gap!("a display-controller object (mode set, page flip, vblank events)")
+        }
+
+        pub fn create_cursor(&self) -> io::Result<Cursor> {
+            luna_gap!("cursor-plane buffer allocation")
+        }
+
+        pub fn import_framebuffer(
+            &self,
+            dmabuf: &crate::gpu::DmabufRef<'_>,
+        ) -> io::Result<Framebuffer> {
+            luna_gap!("scanning out a GPU buffer object shared by handle")
+        }
+
+        pub fn device_number(&self) -> io::Result<u64> {
+            luna_gap!("a stable identity for the display device")
+        }
+
+        pub fn destroy_cursor(&self, cursor: Cursor) {
+            luna_gap!("cursor-plane buffer release")
+        }
+
+        pub fn show_cursor(&self, output: &Output, cursor: Option<&Cursor>) -> io::Result<()> {
+            luna_gap!("a hardware cursor plane")
+        }
+
+        pub fn move_cursor(&self, output: &Output, x: i32, y: i32) -> io::Result<()> {
+            luna_gap!("hardware cursor plane positioning")
         }
 
         pub fn outputs(&self) -> io::Result<Vec<Output>> {
@@ -480,6 +525,20 @@ pub mod vt {
     }
 }
 
+pub mod system {
+    use crate::system::{CpuTimes, Memory, ProcessUsage};
+    use std::io;
+    pub fn cpu_times() -> io::Result<CpuTimes> {
+        luna_gap!("system-wide CPU busy and idle time (SYSTEM_QUERY)")
+    }
+    pub fn memory() -> io::Result<Memory> {
+        luna_gap!("total and available physical memory (SYSTEM_QUERY)")
+    }
+    pub fn processes() -> io::Result<Vec<ProcessUsage>> {
+        luna_gap!("enumerating the user's tasks with CPU time and resident size")
+    }
+}
+
 pub mod power {
     use std::io;
     pub fn battery() -> Option<crate::power::Battery> {
@@ -516,5 +575,156 @@ pub mod route {
     }
     pub fn hostname() -> io::Result<String> {
         luna_gap!("reading the hostname")
+    }
+}
+
+pub mod gpu {
+    use crate::gpu::{Blend, Dmabuf, DmabufRef, Format};
+    use std::io;
+    use std::os::fd::OwnedFd;
+
+    pub const PUSH_BYTES: usize = 128;
+
+    #[derive(Clone)]
+    pub struct Device {
+        _private: (),
+    }
+
+    pub struct Image {
+        _private: (),
+    }
+
+    pub struct Pipeline {
+        _private: (),
+    }
+
+    pub struct Frame {
+        _private: (),
+    }
+
+    impl Device {
+        pub fn open(node: Option<u64>, allow_software: bool) -> io::Result<Self> {
+            luna_gap!(
+                "a GPU driver with a Vulkan 1.3 ICD (dma-buf import/export, DRM format modifiers, sync_file)"
+            )
+        }
+
+        pub fn name(&self) -> &str {
+            luna_gap!("GPU device identification")
+        }
+
+        pub fn primary_node(&self) -> Option<u64> {
+            luna_gap!("GPU device identification")
+        }
+
+        pub fn render_node(&self) -> Option<u64> {
+            luna_gap!("an unprivileged GPU render node clients can open")
+        }
+
+        pub fn texture_modifiers(&self, format: Format) -> Vec<u64> {
+            luna_gap!("GPU buffer layout (modifier) queries")
+        }
+
+        pub fn scanout_modifiers(&self, format: Format) -> Vec<u64> {
+            luna_gap!("GPU buffer layout (modifier) queries")
+        }
+
+        pub fn create_image(&self, width: u32, height: u32, format: Format) -> io::Result<Image> {
+            luna_gap!("GPU image allocation")
+        }
+
+        pub fn create_scanout(
+            &self,
+            width: u32,
+            height: u32,
+            format: Format,
+            modifier: u64,
+        ) -> io::Result<(Image, Dmabuf)> {
+            luna_gap!("exportable GPU buffer objects shared by handle")
+        }
+
+        pub fn import_dmabuf(&self, dmabuf: &DmabufRef<'_>) -> io::Result<Image> {
+            luna_gap!("importing a client's GPU buffer object by handle")
+        }
+
+        pub fn create_pipeline(
+            &self,
+            vertex: &[u32],
+            fragment: &[u32],
+            blend: Blend,
+        ) -> io::Result<Pipeline> {
+            luna_gap!("a SPIR-V shader compiler in the GPU driver")
+        }
+
+        pub fn begin_frame(&self) -> io::Result<Frame> {
+            luna_gap!("GPU command submission")
+        }
+
+        pub fn read_pixels(&self, image: &Image) -> io::Result<Vec<u32>> {
+            luna_gap!("GPU-to-CPU readback")
+        }
+    }
+
+    impl Image {
+        pub fn width(&self) -> u32 {
+            luna_gap!("GPU image allocation")
+        }
+
+        pub fn height(&self) -> u32 {
+            luna_gap!("GPU image allocation")
+        }
+
+        pub fn format(&self) -> Format {
+            luna_gap!("GPU image allocation")
+        }
+    }
+
+    impl Frame {
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload(
+            &mut self,
+            image: &Image,
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+            pixels: &[u32],
+            stride: usize,
+        ) -> io::Result<()> {
+            luna_gap!("GPU transfer commands")
+        }
+
+        pub fn render(
+            &mut self,
+            target: &Image,
+            area: (i32, i32, u32, u32),
+            clear: Option<[f32; 4]>,
+        ) {
+            luna_gap!("GPU rendering commands")
+        }
+
+        pub fn scissor(&mut self, x: i32, y: i32, width: u32, height: u32) {
+            luna_gap!("GPU rendering commands")
+        }
+
+        pub fn draw(&mut self, pipeline: &Pipeline, textures: &[&Image], push: &[u8]) {
+            luna_gap!("GPU rendering commands")
+        }
+
+        pub fn submit(self) -> io::Result<Option<OwnedFd>> {
+            luna_gap!("GPU submission with a waitable completion fence (wait_events::READABLE)")
+        }
+
+        pub fn wait(&mut self, sync_file: OwnedFd) -> io::Result<()> {
+            luna_gap!("GPU waits on a fence handle from another process")
+        }
+    }
+
+    pub fn read_fence(dmabuf: std::os::fd::BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> {
+        luna_gap!("the pending-writer fence of a shared GPU buffer object")
+    }
+
+    pub fn write_fence(dmabuf: std::os::fd::BorrowedFd<'_>, sync_file: OwnedFd) -> io::Result<()> {
+        luna_gap!("attaching a completion fence to a shared GPU buffer object")
     }
 }

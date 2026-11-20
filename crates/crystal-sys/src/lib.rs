@@ -255,9 +255,132 @@ pub mod signal {
     pub use crate::platform::signal::SignalStream;
 }
 
-/// Direct DRM/KMS scan-out with dumb buffers.
+/// Direct DRM/KMS scan-out with dumb buffers and the cursor plane.
 pub mod drm {
-    pub use crate::platform::drm::{Card, CrtcState, Framebuffer, Output};
+    pub use crate::platform::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
+}
+
+/// GPU rendering through Vulkan, loaded at run time (no link-time
+/// dependency): images, dma-buf import and export, fixed-layout pipelines,
+/// and frames that end in a pollable sync_file. See `linux/gpu.rs`.
+pub mod gpu {
+    use crate::fd::{BorrowedFd, OwnedFd};
+
+    pub use crate::platform::gpu::{
+        Device, Frame, Image, PUSH_BYTES, Pipeline, read_fence, write_fence,
+    };
+
+    /// `DRM_FORMAT_MOD_LINEAR`.
+    pub const MODIFIER_LINEAR: u64 = 0;
+    /// `DRM_FORMAT_MOD_INVALID`: the producer chose a layout implicitly.
+    pub const MODIFIER_INVALID: u64 = (1 << 56) - 1;
+
+    /// The 32-bit pixel formats Crystal renders, samples, and accepts from
+    /// clients, named after their DRM fourcc codes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Format {
+        Argb8888,
+        Xrgb8888,
+        Abgr8888,
+        Xbgr8888,
+    }
+
+    impl Format {
+        pub const ALL: [Self; 4] = [
+            Self::Argb8888,
+            Self::Xrgb8888,
+            Self::Abgr8888,
+            Self::Xbgr8888,
+        ];
+
+        /// The DRM fourcc code.
+        pub const fn fourcc(self) -> u32 {
+            let code = match self {
+                Self::Argb8888 => *b"AR24",
+                Self::Xrgb8888 => *b"XR24",
+                Self::Abgr8888 => *b"AB24",
+                Self::Xbgr8888 => *b"XB24",
+            };
+            u32::from_le_bytes(code)
+        }
+
+        pub fn from_fourcc(fourcc: u32) -> Option<Self> {
+            Self::ALL
+                .into_iter()
+                .find(|format| format.fourcc() == fourcc)
+        }
+
+        /// The alpha channel is padding and must be read as opaque.
+        pub const fn opaque(self) -> bool {
+            matches!(self, Self::Xrgb8888 | Self::Xbgr8888)
+        }
+
+        /// Red and blue are swapped relative to Crystal's ARGB words.
+        pub const fn swapped(self) -> bool {
+            matches!(self, Self::Abgr8888 | Self::Xbgr8888)
+        }
+    }
+
+    /// How a pipeline writes into its target.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Blend {
+        /// The shader output replaces the target.
+        Replace,
+        /// Premultiplied source-over.
+        Over,
+    }
+
+    /// One plane of a dma-buf.
+    #[derive(Debug)]
+    pub struct DmabufPlane {
+        pub fd: OwnedFd,
+        pub offset: u32,
+        pub stride: u32,
+    }
+
+    /// A dma-buf owned by Crystal (exported for scan-out, or received from a
+    /// client and kept).
+    #[derive(Debug)]
+    pub struct Dmabuf {
+        pub width: u32,
+        pub height: u32,
+        pub format: Format,
+        pub modifier: u64,
+        pub planes: Vec<DmabufPlane>,
+    }
+
+    impl Dmabuf {
+        pub fn borrow(&self) -> DmabufRef<'_> {
+            DmabufRef {
+                width: self.width,
+                height: self.height,
+                format: self.format,
+                modifier: self.modifier,
+                planes: self
+                    .planes
+                    .iter()
+                    .map(|plane| {
+                        (
+                            std::os::fd::AsFd::as_fd(&plane.fd),
+                            plane.offset,
+                            plane.stride,
+                        )
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    /// A borrowed view of a dma-buf: `(descriptor, offset, stride)` per
+    /// plane.
+    #[derive(Debug)]
+    pub struct DmabufRef<'a> {
+        pub width: u32,
+        pub height: u32,
+        pub format: Format,
+        pub modifier: u64,
+        pub planes: Vec<(BorrowedFd<'a>, u32, u32)>,
+    }
 }
 
 /// Kernel evdev input devices.
@@ -347,6 +470,138 @@ pub mod power {
         pub minutes_left: Option<u32>,
         /// Full charge as a percentage of the design capacity, when reported.
         pub health_percent: Option<u8>,
+    }
+}
+
+/// Whole-system and per-process CPU and memory use, for the taskbar's usage
+/// applet. Every read is a one-shot sample; callers decide how often.
+pub mod system {
+    pub use crate::platform::system::{cpu_times, memory, processes};
+
+    /// CPU time spent since boot, summed over every CPU, in clock ticks.
+    /// Usage over an interval is `Δbusy / Δtotal`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct CpuTimes {
+        pub busy: u64,
+        pub total: u64,
+    }
+
+    impl CpuTimes {
+        /// Percent of CPU time used between `earlier` and `self` (0–100).
+        pub fn percent_since(self, earlier: Self) -> Option<u8> {
+            let total = self.total.checked_sub(earlier.total)?;
+            let busy = self.busy.checked_sub(earlier.busy)?;
+            (total > 0).then(|| (busy.min(total) * 100 / total) as u8)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Memory {
+        pub total_kib: u64,
+        /// Memory that could be given to new programs without swapping.
+        pub available_kib: u64,
+    }
+
+    impl Memory {
+        pub fn used_kib(self) -> u64 {
+            self.total_kib.saturating_sub(self.available_kib)
+        }
+    }
+
+    /// One of the current user's processes.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProcessUsage {
+        pub pid: u32,
+        /// The kernel's short name (at most 15 bytes).
+        pub name: String,
+        /// User plus system CPU time since the process started, in ticks.
+        pub cpu_ticks: u64,
+        /// Proportional set size: pages shared between processes are split
+        /// among them, so per-app sums do not count shared memory twice.
+        pub memory_kib: u64,
+    }
+
+    /// Parses the aggregate `cpu` line of a `/proc/stat`-style text.
+    pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
+        let line = stat.lines().find(|line| line.starts_with("cpu "))?;
+        let values: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .take(8)
+            .map(|value| value.parse().ok())
+            .collect::<Option<_>>()?;
+        let total: u64 = values.iter().sum();
+        // idle and iowait are the 4th and 5th fields.
+        let idle = values.get(3)? + values.get(4).copied().unwrap_or(0);
+        Some(CpuTimes {
+            busy: total.saturating_sub(idle),
+            total,
+        })
+    }
+
+    /// Parses `MemTotal` and `MemAvailable` from a `/proc/meminfo`-style text.
+    pub fn parse_memory(meminfo: &str) -> Option<Memory> {
+        let field = |key: &str| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(key))?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        };
+        Some(Memory {
+            total_kib: field("MemTotal:")?,
+            available_kib: field("MemAvailable:")?,
+        })
+    }
+
+    /// Parses the name and user plus system ticks from a `/proc/PID/stat`
+    /// line. The name is in parentheses and may itself contain spaces or `)`.
+    pub fn parse_process_stat(stat: &str) -> Option<(String, u64)> {
+        let open = stat.find('(')?;
+        let close = stat.rfind(')')?;
+        let name = stat.get(open + 1..close)?.to_owned();
+        let mut fields = stat.get(close + 1..)?.split_whitespace();
+        // After the name: state is field 3; utime and stime are 14 and 15.
+        let utime: u64 = fields.nth(11)?.parse().ok()?;
+        let stime: u64 = fields.next()?.parse().ok()?;
+        Some((name, utime + stime))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_proc_samples() {
+            let stat = "cpu  100 5 50 800 40 3 2 0 0 0\ncpu0 1 2 3 4 5 6 7 8\n";
+            assert_eq!(
+                parse_cpu_times(stat),
+                Some(CpuTimes {
+                    busy: 160,
+                    total: 1000
+                })
+            );
+            let later = CpuTimes {
+                busy: 260,
+                total: 1400,
+            };
+            assert_eq!(
+                later.percent_since(parse_cpu_times(stat).unwrap()),
+                Some(25)
+            );
+            let meminfo =
+                "MemTotal:       16000000 kB\nMemFree: 1 kB\nMemAvailable:   12000000 kB\n";
+            let memory = parse_memory(meminfo).unwrap();
+            assert_eq!(memory.used_kib(), 4_000_000);
+            assert_eq!(
+                parse_process_stat(
+                    "42 (Web Content) S 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 1"
+                ),
+                Some(("Web Content".into(), 42))
+            );
+        }
     }
 }
 
@@ -472,6 +727,9 @@ mod parity {
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;
             let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
             let _: fn() -> Option<crate::power::Battery> = b::power::battery;
+            let _: fn() -> io::Result<crate::system::CpuTimes> = b::system::cpu_times;
+            let _: fn() -> io::Result<crate::system::Memory> = b::system::memory;
+            let _: fn() -> io::Result<Vec<crate::system::ProcessUsage>> = b::system::processes;
             let _: fn() -> Option<u8> = b::power::brightness;
             let _: fn(u8) -> io::Result<()> = b::power::set_brightness;
             let _: fn() -> Option<crate::time::LocalTime> = b::time::local_time;
@@ -510,6 +768,48 @@ mod parity {
                 b::drm::Card::restore_crtc;
             let _: fn(&b::drm::Framebuffer) -> u32 = b::drm::Framebuffer::pitch;
             let _: fn(&mut b::drm::Framebuffer) -> &mut [u8] = b::drm::Framebuffer::bytes_mut;
+            let _: fn(&b::drm::Card) -> io::Result<b::drm::Cursor> = b::drm::Card::create_cursor;
+            let _: fn(&b::drm::Card, &crate::gpu::DmabufRef<'_>) -> io::Result<b::drm::Framebuffer> =
+                b::drm::Card::import_framebuffer;
+            let _: fn(&b::drm::Card) -> io::Result<u64> = b::drm::Card::device_number;
+            let _: fn(&b::drm::Card, b::drm::Cursor) = b::drm::Card::destroy_cursor;
+            let _: fn(&b::drm::Card, &b::drm::Output, Option<&b::drm::Cursor>) -> io::Result<()> =
+                b::drm::Card::show_cursor;
+            let _: fn(&b::drm::Card, &b::drm::Output, i32, i32) -> io::Result<()> =
+                b::drm::Card::move_cursor;
+            let _: fn(&b::drm::Cursor) -> (u32, u32) = b::drm::Cursor::size;
+            let _: fn(&b::drm::Cursor) -> u32 = b::drm::Cursor::pitch;
+            let _: fn(&mut b::drm::Cursor) -> &mut [u8] = b::drm::Cursor::bytes_mut;
+            let _: usize = b::gpu::PUSH_BYTES;
+            let _: fn(Option<u64>, bool) -> io::Result<b::gpu::Device> = b::gpu::Device::open;
+            let _: fn(&b::gpu::Device) -> &str = b::gpu::Device::name;
+            let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::primary_node;
+            let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::render_node;
+            let _: fn(&b::gpu::Device, crate::gpu::Format) -> Vec<u64> = b::gpu::Device::texture_modifiers;
+            let _: fn(&b::gpu::Device, crate::gpu::Format) -> Vec<u64> = b::gpu::Device::scanout_modifiers;
+            let _: fn(&b::gpu::Device, u32, u32, crate::gpu::Format) -> io::Result<b::gpu::Image> =
+                b::gpu::Device::create_image;
+            let _: fn(&b::gpu::Device, u32, u32, crate::gpu::Format, u64) -> io::Result<(b::gpu::Image, crate::gpu::Dmabuf)> =
+                b::gpu::Device::create_scanout;
+            let _: fn(&b::gpu::Device, &crate::gpu::DmabufRef<'_>) -> io::Result<b::gpu::Image> =
+                b::gpu::Device::import_dmabuf;
+            let _: fn(&b::gpu::Device, &[u32], &[u32], crate::gpu::Blend) -> io::Result<b::gpu::Pipeline> =
+                b::gpu::Device::create_pipeline;
+            let _: fn(&b::gpu::Device) -> io::Result<b::gpu::Frame> = b::gpu::Device::begin_frame;
+            let _: fn(&b::gpu::Device, &b::gpu::Image) -> io::Result<Vec<u32>> = b::gpu::Device::read_pixels;
+            let _: fn(&b::gpu::Image) -> u32 = b::gpu::Image::width;
+            let _: fn(&b::gpu::Image) -> u32 = b::gpu::Image::height;
+            let _: fn(&b::gpu::Image) -> crate::gpu::Format = b::gpu::Image::format;
+            let _: fn(&mut b::gpu::Frame, &b::gpu::Image, u32, u32, u32, u32, &[u32], usize) -> io::Result<()> =
+                b::gpu::Frame::upload;
+            let _: fn(&mut b::gpu::Frame, &b::gpu::Image, (i32, i32, u32, u32), Option<[f32; 4]>) =
+                b::gpu::Frame::render;
+            let _: fn(&mut b::gpu::Frame, i32, i32, u32, u32) = b::gpu::Frame::scissor;
+            let _: fn(&mut b::gpu::Frame, &b::gpu::Pipeline, &[&b::gpu::Image], &[u8]) = b::gpu::Frame::draw;
+            let _: fn(b::gpu::Frame) -> io::Result<Option<OwnedFd>> = b::gpu::Frame::submit;
+            let _: fn(&mut b::gpu::Frame, OwnedFd) -> io::Result<()> = b::gpu::Frame::wait;
+            let _: fn(BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> = b::gpu::read_fence;
+            let _: fn(BorrowedFd<'_>, OwnedFd) -> io::Result<()> = b::gpu::write_fence;
             let _: fn(&Path) -> io::Result<b::input::InputDevice> = b::input::InputDevice::open;
             let _: fn(&b::input::InputDevice) -> String = b::input::InputDevice::name;
             let _: fn(&b::input::InputDevice, u16, u16) -> bool =

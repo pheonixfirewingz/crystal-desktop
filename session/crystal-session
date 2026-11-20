@@ -16,6 +16,12 @@ mkdir -p "$state"
 # Keep the previous session's log for crash reports.
 [ -f "$state/session.log" ] && mv -f "$state/session.log" "$state/session.log.old"
 
+# Renderer: Vulkan when the GPU supports it, else software. Override with
+# CRYSTAL_RENDERER=software|vulkan|auto, or from a text console:
+#   echo software > ~/.local/state/crystal/renderer
+renderer="${CRYSTAL_RENDERER:-}"
+[ -z "$renderer" ] && [ -f "$state/renderer" ] && renderer="$(head -n 1 "$state/renderer")"
+
 # Leaving the session (Start › Power › Log out, or a crash) returns to the
 # greeter. Ctrl+Alt+F1..F12 switches VTs at any time.
-exec "$bin/crystal-comp" --backend drm "$@" >"$state/session.log" 2>&1
+exec "$bin/crystal-comp" --backend drm --renderer "${renderer:-auto}" "$@" >"$state/session.log" 2>&1

@@ -318,6 +318,8 @@ and no gloss.
 | Displays | `display` | `#2f7cf0` |
 | Battery | `battery-three-quarters` | `#22a85a` |
 | About | `circle-info` | `text 2` |
+| CPU (usage applet) | `microchip` | `text` |
+| Memory (usage applet) | `memory` | `text` |
 
 - **Sizes:** 20px glyph in a 26–28px taskbar cell, 30px in banners,
   notification cards, and Start, 14–15px in sidebars and title bars, and
@@ -423,8 +425,11 @@ choices don't block it.
     minimizes it.
   - Middle-click opens a new window. Right-click opens a menu with "New
     window" and "Close window".
-- **Right:** a status button (Do not disturb moon when on, Wi-Fi, volume,
-  battery icon, and percentage) that opens Quick Settings. Then the clock
+- **Right:** the usage applet (microchip icon and CPU percent, memory icon
+  and memory in use, `7%` / `5.7 GB`) that opens the usage panel
+  (`tray_widgets_design_spec.md`, "Usage panel"; not on phones). Then a
+  status button (Do not disturb moon when on, Wi-Fi, volume, battery icon,
+  and percentage) that opens Quick Settings. Then the clock
   button: time over a short date (`12:57` / `Thu 19 Nov`), with an unread
   count badge on its left. The clock button opens the notification centre.
 
@@ -445,9 +450,10 @@ choices don't block it.
   type icon, the file name, and its folder.
 - **Footer:** the user's avatar (an `accent` disc with the initial in
   `on accent`) and name on the left, and a power button on the right
-  (Lock, Sleep, Restart, Shut down). Sleep, Restart, and Shut down act on
-  the machine only in a real (DRM) session; a nested or headless session
-  ends the Crystal session instead.
+  (Lock, Sleep, Log out, Restart, Shut down). Log out ends the Crystal
+  session and returns to the login screen. Sleep, Restart, and Shut down
+  act on the machine only in a real (DRM) session; a nested or headless
+  session ends the Crystal session instead.
 - Escape, a click outside, or the Start button closes it.
 
 ## Quick Settings
@@ -482,6 +488,14 @@ In tiling mode, Super+V floats or re-tiles one window, as in Hyprland.
 Floating windows sit above the tiles.
 
 ### Window frame
+
+Crystal draws this frame for apps that ask for it (`zxdg_decoration_manager_v1`
+server-side mode; every Crystal app does). Apps that draw their own title
+bar get no Crystal frame: those that ask for client-side mode (Chromium,
+Electron) and those with no decoration object (GTK). Crystal crops them to
+their window geometry, so their own shadows and resize margins are not
+shown, adds the floating shadow below, and starts a move or resize when
+they ask (`xdg_toplevel.move`/`resize`). Super+drag moves either kind.
 
 - **Title bar:** 30px, transparent over the window glass, with a 1px
   `edge` line below. It shows a 16px app glyph at x=10, then the title in
@@ -810,6 +824,50 @@ the shell implements this spec.
 | Window drag at 60 Hz, 1080p | damage limited to the old and new window rectangles |
 | Power saver | blur off, motion off, frame rate capped at 30 Hz |
 
+### Rendering
+
+The compositor core describes each frame as painter calls and never knows
+which renderer runs them (`crystal-comp/src/paint.rs`).
+
+- **Vulkan (default on DRM).** The frame is composed by the GPU straight into
+  one of two tiled scan-out images (Intel framebuffer compression needs a
+  tiled layout), repainting only this frame's damage plus whatever that
+  image missed while the other one was shown (buffer age). Client SHM
+  surfaces live in one texture each and upload only their damaged rows.
+  Live blur runs on the GPU at ¼ resolution. Title bars, icons, and text
+  are drawn by the software renderer into small cached textures.
+  The CPU records a frame in under 1 ms.
+- **Software (fallback and golden reference).** The same calls run on the
+  software canvas. Goldens are always rendered this way, so they stay
+  deterministic. A Vulkan error at runtime switches the session to
+  software and redraws everything. `--renderer software` (or the file
+  `~/.local/state/crystal/renderer`) forces it.
+- **Energy rules hold for both.** No frame while blanked, on an inactive VT,
+  or before the previous one has completed: the GPU frame's completion
+  fence is polled with the other descriptors, never waited on. An idle
+  desktop submits nothing.
+- **Pointer.** The DRM cursor plane shows the pointer, so motion alone
+  redraws nothing.
+- **Client GPU buffers.** With Vulkan, `zwp_linux_dmabuf_v1` (version 4
+  feedback) is offered. Client dma-bufs are imported once per buffer and
+  sampled in place. The compositor's GPU waits on the client's fence, so
+  neither process blocks. A buffer goes back to its client once no frame
+  that read it is still rendering. With the software renderer, clients
+  use SHM.
+
+Measured on an i7-1255U with Iris Xe at 1920×1080, blur 28 (`cargo run
+--release -p crystal-comp --example frame_profile [-- --gpu]`). For Vulkan
+the first figure is the end-to-end time, including GPU work; the second is
+CPU time.
+
+| Frame | Before | Software now | Vulkan (end-to-end / CPU) |
+|---|---|---|---|
+| Drag a 1152×781 window over the wallpaper | 32.6 ms | 12.7 ms | 3.0 / 0.4 ms |
+| Drag over another window (live blur) | 81.8 ms | 37.9 ms | 4.9 / 0.7 ms |
+| Pointer over stacked glass | 47.4 ms | 28.1 ms | 3.8 / 0.4 ms |
+| Full redraw (accent change) | 34.0 ms | 14.8 ms | 2.4 / 0.4 ms |
+| Terminal full-window scroll | 27.9 ms | 11.6 ms | 3.6 / 2.0 ms |
+
 ### Memory
 
 The budget covers **Crystal itself**: compositor, shell, and notification
@@ -837,7 +895,7 @@ depend on the screen). The other half scales with pixels.
 | Icon cache (bounded) | fixed | 1 MB |
 | Notification history (50, text only) | fixed | 0.1 MB |
 | Scanout buffers (two XRGB8888) | pixels, per screen | 16.6 MB |
-| Shadow framebuffer (DRM backend today) | pixels, per screen | 8.3 MB |
+| Shadow framebuffer (software renderer only) | pixels, per screen | 8.3 MB |
 | Wallpaper buffer | pixels, per screen | 8.3 MB |
 | Glass cache (wallpaper blur at ¼ scale) | pixels, per screen | 0.5 MB |
 | Shell surfaces (taskbar plus one open panel, double-buffered) | pixels, per screen | 4.3 MB |
@@ -871,11 +929,19 @@ shadow, 12×19 logical px.
 These optimizations are not part of v1. The v1 budget above already
 includes the memory they would save.
 
-- **Drop the shadow framebuffer.** Repaint damage straight into the back
-  buffer, using buffer age. Saves one frame per screen (33 MB at 4K).
+- **Drop the shadow framebuffer.** Done for the Vulkan renderer, which
+  repaints straight into the back buffer using buffer age. The software
+  renderer keeps it: scan-out memory is write-combined, so reading it back
+  (for live blur and blending) costs about 52 ms per 1080p frame against
+  0.7 ms to write it.
 - **Draw procedural wallpapers on demand** into damaged regions instead of
   keeping a full wallpaper buffer. Saves another frame per screen.
 - **Release buffers on screens that are off.** Free the shadow framebuffer
   and glass cache while a screen is blanked or the lid is closed.
-- **Hardware cursor plane.** Use the DRM cursor plane where the device has
-  one, so pointer motion alone redraws nothing.
+- **Hardware cursor plane.** Done: the DRM backend uses the cursor plane
+  where the device has one.
+- **Direct scan-out.** Put a fullscreen client's dma-buf on the primary
+  plane and skip composition.
+- **One poll set in the inner server.** Clients are still served by one
+  thread each. They sleep in `poll`, so an idle desktop stays at zero
+  wakeups, but every presented frame wakes every client thread.

@@ -91,12 +91,14 @@ mistake. The last non-fixed nested size is stored under
 Useful switches:
 
 ```text
---backend auto|nested|drm|headless
+--backend auto|nested|drm|headless|offscreen
+--renderer auto|vulkan|software    (DRM; offscreen is always Vulkan)
 --drm-device PATH
 --idle-blank SECONDS               (DRM; default 300, 0 disables)
 --fixed-size WIDTHxHEIGHT
 --debug-overlay
 --damage-overlay
+--frame-stats                      (per-frame damage and timings on stderr)
 --trace-wayland=outer|inner|all
 --no-blur
 --no-animations
@@ -182,6 +184,29 @@ The greeter starts `~/.local/bin/crystal-session`, which runs the DRM
 backend and logs to `~/.local/state/crystal/session.log` (the previous run is
 kept as `session.log.old`). Log out from Start › Power to return to the
 greeter. Re-run `session/install.sh` after changes and log in again.
+
+## GPU rendering
+
+On DRM, Crystal composes with Vulkan by default, loaded at runtime with
+`dlopen`, so there is no build dependency. The software renderer remains
+the fallback and the reference for the goldens. Vulkan draws straight into
+tiled scan-out images and repaints only damage. It also offers
+`zwp_linux_dmabuf_v1`, so GL and Vulkan clients (Firefox, mpv, alacritty,
+games) share GPU buffers without copies. The pointer uses the hardware
+cursor plane. A Vulkan failure switches the running session to software.
+
+```sh
+echo software > ~/.local/state/crystal/renderer   # or CRYSTAL_RENDERER=software
+cargo run --release -p crystal-comp --example frame_profile -- --gpu
+cargo run -p crystal-comp -- --backend offscreen --debug-app vkcube \
+    --debug-app-arg --wsi --debug-app-arg wayland
+```
+
+`--backend offscreen` runs the whole session with Vulkan into an image that
+is never shown. Use it to test the GPU path and client dma-bufs without a
+VT. It does not pace frames to a display. Architecture and measurements:
+`plan/ui_design_spec.md` (Rendering), and `plan/crystal_ui_framework.md`
+(GPU content) for apps.
 
 ## Rendering and the nested backend
 

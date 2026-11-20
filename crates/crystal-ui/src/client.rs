@@ -51,6 +51,10 @@ const DATA_DEVICE: u32 = 14;
 const CRYSTAL_THEME: u32 = 15;
 const CRYSTAL_GLASS: u32 = 16;
 const CRYSTAL_SHELL: u32 = 17;
+const LINUX_DMABUF: u32 = 18;
+const DMABUF_FEEDBACK: u32 = 19;
+const DMABUF_SYNC: u32 = 20;
+const DECORATION_MANAGER: u32 = 21;
 const FIRST_DYNAMIC_ID: u32 = 32;
 
 /// `crystal_shell_v1` (trusted shell only) version and the requests the
@@ -889,6 +893,10 @@ impl SurfaceSpec {
 /// Events emitted by [`WaylandRuntime::poll_event`], tagged with target [`SurfaceId`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeEvent {
+    /// The compositor no longer reads a GPU buffer the app shared.
+    BufferReleased {
+        buffer: u32,
+    },
     Configure {
         surface: SurfaceId,
         width: u32,
@@ -1032,6 +1040,8 @@ struct RuntimeSurface {
     pending_size: (u32, u32),
     size: (u32, u32),
     configured: bool,
+    /// The toplevel's `zxdg_toplevel_decoration_v1` (Crystal's frame).
+    decoration: Option<u32>,
     slots: [Option<ShmSlot>; 2],
     next_slot: usize,
 }
@@ -1063,6 +1073,83 @@ pub struct WaylandRuntime {
     crystal_shell: bool,
     tokens: Tokens,
     compact: Option<bool>,
+    /// The compositor's GPU and the dma-buf layouts it reads, when it
+    /// takes GPU buffers (`zwp_linux_dmabuf_v1`).
+    gpu: Option<GpuTarget>,
+    /// GPU buffers the app made; their releases are reported as events.
+    gpu_buffers: HashSet<u32>,
+    /// `zxdg_decoration_manager_v1` is bound.
+    decorations: bool,
+}
+
+/// Where an app's GPU rendering goes: the compositor's render node
+/// (`dev_t`) and the (fourcc, modifier) pairs it imports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuTarget {
+    pub device: u64,
+    pub formats: Vec<(u32, u64)>,
+}
+
+/// Binds `zwp_linux_dmabuf_v1` and reads its default feedback with one
+/// blocking round trip during connection setup. Call it before binding
+/// anything else: other events arriving meanwhile would be dropped.
+fn discover_gpu(
+    connection: &mut Connection,
+    globals: &HashMap<String, (u32, u32)>,
+) -> io::Result<Option<GpuTarget>> {
+    if !globals
+        .get("zwp_linux_dmabuf_v1")
+        .is_some_and(|&(_, version)| version >= 4)
+    {
+        return Ok(None);
+    }
+    bind(connection, globals, "zwp_linux_dmabuf_v1", 4, LINUX_DMABUF)?;
+    connection.register_fd_event(DMABUF_FEEDBACK, 1, 1);
+    connection.send(LINUX_DMABUF, 2, Arguments::new().new_id(DMABUF_FEEDBACK))?;
+    connection.send(DISPLAY, 0, Arguments::new().new_id(DMABUF_SYNC))?;
+    let mut table = Vec::new();
+    let mut device = None;
+    let mut indices = Vec::new();
+    loop {
+        let mut message = connection.receive()?;
+        match (message.sender_id, message.opcode) {
+            (DMABUF_FEEDBACK, 1) => {
+                let size = Reader::new(&message.body).uint()? as usize;
+                let fd = message
+                    .fds
+                    .pop()
+                    .ok_or_else(|| io::Error::other("dma-buf format table without fd"))?;
+                // Read with positioned I/O, never mapped.
+                table = vec![0u8; size.min(1 << 20)];
+                crystal_sys::fs::FileExt::read_exact_at(&File::from(fd), &mut table, 0)?;
+            }
+            (DMABUF_FEEDBACK, 2) => {
+                let bytes = Reader::new(&message.body).array()?;
+                device = bytes.try_into().ok().map(u64::from_ne_bytes);
+            }
+            (DMABUF_FEEDBACK, 5) => {
+                let bytes = Reader::new(&message.body).array()?;
+                indices.extend(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|pair| usize::from(u16::from_ne_bytes([pair[0], pair[1]]))),
+                );
+            }
+            (DMABUF_SYNC, 0) => break,
+            _ => {}
+        }
+    }
+    connection.send(DMABUF_FEEDBACK, 0, Arguments::new())?;
+    let formats = indices
+        .into_iter()
+        .filter_map(|index| table.get(index * 16..index * 16 + 16))
+        .map(|entry| {
+            let format = u32::from_ne_bytes(entry[..4].try_into().expect("four bytes"));
+            let modifier = u64::from_ne_bytes(entry[8..].try_into().expect("eight bytes"));
+            (format, modifier)
+        })
+        .collect();
+    Ok(device.map(|device| GpuTarget { device, formats }))
 }
 
 impl WaylandRuntime {
@@ -1099,10 +1186,23 @@ impl WaylandRuntime {
                 _ => {}
             }
         }
+        // First, while nothing else is bound: the round trip below reads
+        // only its own events, and must not swallow keymaps or theme state.
+        let gpu = discover_gpu(&mut connection, &globals)?;
         bind(&mut connection, &globals, "wl_compositor", 4, COMPOSITOR)?;
         bind(&mut connection, &globals, "wl_shm", 1, SHM)?;
         if globals.contains_key("xdg_wm_base") {
             bind(&mut connection, &globals, "xdg_wm_base", 6, WM_BASE)?;
+        }
+        let decorations = globals.contains_key("zxdg_decoration_manager_v1");
+        if decorations {
+            bind(
+                &mut connection,
+                &globals,
+                "zxdg_decoration_manager_v1",
+                1,
+                DECORATION_MANAGER,
+            )?;
         }
         let crystal_shell = globals.contains_key("crystal_shell_v1");
         if crystal_shell {
@@ -1181,7 +1281,85 @@ impl WaylandRuntime {
             crystal_shell,
             tokens: Tokens::default(),
             compact: None,
+            gpu,
+            gpu_buffers: HashSet::new(),
+            decorations,
         })
+    }
+
+    /// The compositor's GPU, when it takes GPU buffers. Apps that render
+    /// with Vulkan open `crystal_sys::gpu::Device::open(Some(device))` on
+    /// it, so their buffers need no copy (see [`crate::gpu::GpuSurface`]).
+    pub fn gpu_target(&self) -> Option<&GpuTarget> {
+        self.gpu.as_ref()
+    }
+
+    /// Shares a single-plane dma-buf as a `wl_buffer`. Its releases come
+    /// back as [`RuntimeEvent::BufferReleased`].
+    pub fn create_gpu_buffer(&mut self, dmabuf: &crystal_sys::gpu::Dmabuf) -> io::Result<u32> {
+        if self.gpu.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the compositor takes no GPU buffers",
+            ));
+        }
+        let [plane] = dmabuf.planes.as_slice() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "multi-plane dma-buf",
+            ));
+        };
+        let params = self.allocate_id();
+        let buffer = self.allocate_id();
+        self.connection
+            .send(LINUX_DMABUF, 1, Arguments::new().new_id(params))?;
+        self.connection.send_fd(
+            params,
+            1,
+            Arguments::new()
+                .uint(0)
+                .uint(plane.offset)
+                .uint(plane.stride)
+                .uint((dmabuf.modifier >> 32) as u32)
+                .uint(dmabuf.modifier as u32),
+            plane.fd.as_fd(),
+        )?;
+        self.connection.send(
+            params,
+            3,
+            Arguments::new()
+                .new_id(buffer)
+                .int(dmabuf.width as i32)
+                .int(dmabuf.height as i32)
+                .uint(dmabuf.format.fourcc())
+                .uint(0),
+        )?;
+        self.connection.send(params, 0, Arguments::new())?;
+        self.gpu_buffers.insert(buffer);
+        Ok(buffer)
+    }
+
+    pub fn destroy_gpu_buffer(&mut self, buffer: u32) -> io::Result<()> {
+        if self.gpu_buffers.remove(&buffer) {
+            self.connection.send(buffer, 0, Arguments::new())?;
+        }
+        Ok(())
+    }
+
+    /// Shows a GPU buffer on `id` with `damage`, asking for a frame
+    /// callback like the SHM commits do.
+    pub fn commit_gpu_buffer(
+        &mut self,
+        id: SurfaceId,
+        buffer: u32,
+        damage: &[Rect],
+    ) -> io::Result<()> {
+        let wl_surface = self
+            .surfaces
+            .get(&id)
+            .map(|surface| surface.wl_surface)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown surface"))?;
+        self.commit_slot(id, wl_surface, buffer, damage)
     }
 
     /// Whether the compositor granted `crystal_theme_v1` compact layout (`None` before first event).
@@ -1306,6 +1484,7 @@ impl WaylandRuntime {
         self.connection
             .send(COMPOSITOR, 0, Arguments::new().new_id(wl_surface))?;
 
+        let mut decoration = None;
         let (xdg_surface, xdg_toplevel, xdg_popup, configured) = match &spec.role {
             SurfaceRoleSpec::Toplevel { title, app_id } => {
                 let xdg_surface = self.allocate_id();
@@ -1321,6 +1500,17 @@ impl WaylandRuntime {
                     .send(toplevel, 2, Arguments::new().string(title))?;
                 self.connection
                     .send(toplevel, 3, Arguments::new().string(app_id))?;
+                // Crystal draws the title bar: ask for server-side frames.
+                if self.decorations {
+                    let object = self.allocate_id();
+                    self.connection.send(
+                        DECORATION_MANAGER,
+                        1,
+                        Arguments::new().new_id(object).object(toplevel),
+                    )?;
+                    self.connection.send(object, 1, Arguments::new().uint(2))?;
+                    decoration = Some(object);
+                }
                 self.connection.send(wl_surface, 6, Arguments::new())?;
                 self.xdg_surface_to_id.insert(xdg_surface, id);
                 self.toplevel_to_id.insert(toplevel, id);
@@ -1419,6 +1609,7 @@ impl WaylandRuntime {
                 pending_size: spec.initial_size,
                 size: spec.initial_size,
                 configured,
+                decoration,
                 slots: [None, None],
                 next_slot: 0,
             },
@@ -1440,6 +1631,10 @@ impl WaylandRuntime {
             self.buffer_to_slot.remove(&slot.buffer_id);
             let _ = self.connection.send(slot.buffer_id, 0, Arguments::new());
             let _ = self.connection.send(slot.pool_id, 1, Arguments::new());
+        }
+        // The decoration object goes before its toplevel.
+        if let Some(decoration) = surf.decoration {
+            let _ = self.connection.send(decoration, 0, Arguments::new());
         }
         if let Some(toplevel) = surf.xdg_toplevel {
             self.toplevel_to_id.remove(&toplevel);
@@ -2113,6 +2308,9 @@ impl WaylandRuntime {
                 {
                     slot.busy = false;
                 }
+            }
+            (sender, 0) if self.gpu_buffers.contains(&sender) => {
+                return Ok(Some(RuntimeEvent::BufferReleased { buffer: sender }));
             }
             (sender, 0) if self.ephemeral_buffers.remove(&sender) => {
                 self.connection.send(sender, 0, Arguments::new())?;

@@ -496,6 +496,8 @@ pub struct ManagedWindow {
     pub target_frame: Rect,
     /// Active floating snap state (`Left` or `Right` half).
     pub snapped: Option<SnapTarget>,
+    /// The client draws its own title bar: the frame is all content.
+    pub client_decorated: bool,
 }
 
 impl ManagedWindow {
@@ -895,6 +897,7 @@ impl WindowManager {
             restore_frame: None,
             target_frame: clamped_float,
             snapped: None,
+            client_decorated: false,
         });
         self.focused = Some(id);
         self.relayout_workspace(ws, output, reserved, now, false);
@@ -931,6 +934,7 @@ impl WindowManager {
             restore_frame: None,
             target_frame: frame,
             snapped: None,
+            client_decorated: false,
         });
         if self.focused.is_none() && !minimized && workspace == self.active_workspace {
             self.focused = Some(id);
@@ -1466,10 +1470,22 @@ impl WindowManager {
         }
     }
 
+    /// Marks whether the client draws its own frame. Returns whether that
+    /// changed (its content rectangle did).
+    pub fn set_client_decorated(&mut self, id: WindowId, value: bool) -> bool {
+        match self.window_mut(id) {
+            Some(window) if window.client_decorated != value => {
+                window.client_decorated = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the window's target client content rectangle (for `xdg_toplevel.configure`).
     pub fn target_content_rect(&self, id: WindowId) -> Option<Rect> {
         let w = self.window(id)?;
-        if self.phone {
+        if self.phone || w.client_decorated {
             // Phone apps have no title bar: the content is the frame.
             return Some(w.target_frame);
         }
@@ -1498,8 +1514,11 @@ impl WindowManager {
             });
         }
         let flat = w.fullscreen || (w.maximized && w.is_floating(self.layout_mode));
-        let mut content =
-            DecorationLayout::content_for_frame(frame, flat && !w.fullscreen, w.fullscreen);
+        let mut content = if w.client_decorated {
+            frame
+        } else {
+            DecorationLayout::content_for_frame(frame, flat && !w.fullscreen, w.fullscreen)
+        };
         if let Some(slide) = self.workspace_slide
             && slide.is_active(now)
         {
