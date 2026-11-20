@@ -119,7 +119,7 @@ Crystal lays out in logical pixels and scales to the panel.
 | `window 2` (solid fallback for panels) | `#eceef3` | `#25272f` |
 | `text` | `#15171c` | `#f2f3f6` |
 | `text 2` (secondary) | `#4f5462` | `#b4b8c3` |
-| `text 3` (disabled, hints) | `#80858f` | `#80848f` |
+| `text 3` (disabled, hints) | `#747982` | `#80848f` |
 | `accent` (configurable) | `#0a66e8` | `#4c96ff` |
 | `on accent` (text on accent fill) | `#ffffff` | `#06142b` |
 | `close hover` | `#c42b1c` | `#c42b1c` |

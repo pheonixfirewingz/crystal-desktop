@@ -58,6 +58,9 @@ pub struct NestedBackend {
     output_scale: u32,
     size_path: Option<PathBuf>,
     frame_number: u64,
+    /// Prints `host-ping` per host `xdg_wm_base.ping`, so idle checks can
+    /// tell host-driven wakeups from Crystal's own.
+    log_host_pings: bool,
     damage_history: VecDeque<(u64, Vec<Rect>)>,
     last_buffer_age: u32,
 }
@@ -260,6 +263,7 @@ impl NestedBackend {
             output_scale: 1,
             size_path,
             frame_number: 0,
+            log_host_pings: false,
             damage_history: VecDeque::new(),
             last_buffer_age: 0,
         };
@@ -404,6 +408,9 @@ impl NestedBackend {
         match (msg.sender_id, msg.opcode) {
             (DISPLAY, 0) => return Err(display_error(&msg.body)),
             (WM_BASE, 0) => {
+                if self.log_host_pings {
+                    println!("host-ping");
+                }
                 let mut r = Reader::new(&msg.body);
                 self.connection
                     .send(WM_BASE, 3, Arguments::new().uint(r.uint()?))?;
@@ -678,6 +685,10 @@ impl Backend for NestedBackend {
 }
 
 impl NestedBackend {
+    pub fn set_log_host_pings(&mut self, enabled: bool) {
+        self.log_host_pings = enabled;
+    }
+
     fn retire_old_buffers(&mut self) -> io::Result<()> {
         let mut index = 0;
         while index < self.buffers.len() {

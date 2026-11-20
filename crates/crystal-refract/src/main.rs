@@ -5,6 +5,8 @@ mod hardware;
 mod pages;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Surface buffers are large; give them back to the system when freed.
+    let _ = crystal_sys::process::return_large_allocations();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         match args.as_slice() {

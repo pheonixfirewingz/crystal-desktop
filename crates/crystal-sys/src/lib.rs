@@ -225,6 +225,13 @@ pub mod process {
     pub fn exit_notifier(child: &Child) -> io::Result<crate::fd::OwnedFd> {
         crate::platform::process::exit_notifier(child)
     }
+
+    /// Makes the allocator give large blocks (pixel buffers, whole surfaces)
+    /// back to the system as soon as they are freed, instead of keeping them
+    /// for reuse. Call once at startup, before other threads exist.
+    pub fn return_large_allocations() -> io::Result<()> {
+        crate::platform::process::return_large_allocations()
+    }
 }
 
 /// Process signals delivered as a readable descriptor.
@@ -481,6 +488,7 @@ mod parity {
             let _: fn(&b::poll::Waker) = b::poll::Waker::wake;
             let _: fn(&b::poll::Waker) -> bool = b::poll::Waker::drain;
             let _: fn(&Child) -> io::Result<OwnedFd> = b::process::exit_notifier;
+            let _: fn() -> io::Result<()> = b::process::return_large_allocations;
             let _: fn(&[crate::signal::Signal]) -> io::Result<b::signal::SignalStream> =
                 b::signal::SignalStream::new;
             let _: fn(&mut b::signal::SignalStream) -> io::Result<Option<crate::signal::Signal>> =

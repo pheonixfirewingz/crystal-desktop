@@ -32,6 +32,9 @@ dependencies = [
 [[package]]
 name = "crystal-acceptance"
 version = "0.1.0"
+dependencies = [
+ "png",
+]
 
 [[package]]
 name = "crystal-beryl"

@@ -171,6 +171,18 @@ API is used.
   and sends key releases, so no key sticks. Exiting, `SIGTERM`, `SIGINT`, or
   `SIGHUP` restores the console's CRTC, text mode, and keyboard mode.
 
+### Login session (dogfooding)
+
+```sh
+session/install.sh            # release build into ~/.local/lib/crystal
+session/install.sh --system   # also add "Crystal" to the greeter (sudo)
+```
+
+The greeter starts `~/.local/bin/crystal-session`, which runs the DRM
+backend and logs to `~/.local/state/crystal/session.log` (the previous run is
+kept as `session.log.old`). Log out from Start › Power to return to the
+greeter. Re-run `session/install.sh` after changes and log in again.
+
 ## Rendering and the nested backend
 
 The shared renderer includes clipped premultiplied source-over composition,
@@ -184,6 +196,7 @@ cargo test --workspace
 cargo run -p crystal-comp -- --backend headless --size 1280x720 --capture crystal.ppm
 cargo run -p crystal-comp -- --backend nested --size 1280x720
 cargo run -p crystal-acceptance -- --audit-lock
+cargo run -p crystal-acceptance -- --case idle   # or damage, or any scene
 ```
 
 The nested backend double-buffers its outer `wl_shm` surface and copies only
@@ -416,35 +429,28 @@ Use `--open-context-menu` to open the file manager's menu in a capture.
 
 ## Acceptance tests
 
-Nested acceptance runs can launch an application and terminate automatically:
+Run the acceptance suite under a scale-1 Wayland host with the DejaVu Sans and
+DejaVu Sans Mono fonts installed. CI uses a private headless Weston session so
+host input and unrelated client activity cannot affect the idle sample.
 
 ```sh
-crystal-comp --backend nested --debug-app target/debug/crystal-lattice \
-  --capture lattice.ppm --capture-delay-ms 2500 --exit-after-capture
+cargo run -p crystal-acceptance
+cargo run -p crystal-acceptance -- --audit-lock
 ```
 
-Repeat `--debug-app-arg ARG` to pass deterministic arguments to the launched
-client. Capture waits until an application surface is mapped, eliminating the
-startup race from visual tests.
+The default suite measures ten seconds of idle context switches and resident
+memory with all four apps open, checks damage over 60 frames of a floating
+window drag, and compares the captured desktop on Aurora and Midnight at
+1280×720, 1920×1080 and 390×844 with committed PNGs. The action sheet and
+switcher are phone states. Floating layout applies to desktop sizes. The UI
+test dump checks foreground and backdrop luminance while painting visible
+text in each scenario.
 
-`crystal-acceptance` runs twenty deterministic nested cases at 800×450 and
-1280×720. They cover the desktop, launcher, notifications, debug overlay,
-desktop menu, tray popups, light theme, blur-disabled rendering, Refract,
-Lattice, and Onyx. Its `--deterministic` compositor mode freezes
-machine-dependent shell data and ignores host input while capturing Crystal's
-internal framebuffer. It never captures the host desktop. Goldens are not
-committed. Record them from a reviewed build, then compare against them:
-
-```sh
-cargo build --workspace
-cargo run -p crystal-acceptance -- --no-build --update --golden-dir /tmp/crystal-goldens
-cargo run -p crystal-acceptance -- --no-build --golden-dir /tmp/crystal-goldens
-```
-
-Use `--case NAME` to select cases. The runner finds the workspace binaries
-beside its own executable, wherever the target directory is configured.
-`crystal-acceptance --audit-lock` enforces the exact third-party
-package/version allowlist used by CI.
+Use `--list` to see the capture scenarios and `--case NAME` to select one
+without running the idle, memory and drag checks. Use `--update` to refresh
+reviewed visual baselines and `--golden-dir DIR` to select another directory.
+The runner finds the binaries beside its own executable in Cargo's target
+directory. Use `--no-build` to reuse those binaries.
 
 ## OS boundary
 

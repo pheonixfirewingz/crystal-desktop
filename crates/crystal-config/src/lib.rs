@@ -43,6 +43,21 @@ impl WallpaperPreset {
         }
     }
 
+    /// Mean Rec. 709 luma (0–1) of the preset as Crystal draws it. The
+    /// compositor derives the adaptive theme from it until the wallpaper
+    /// surface is mapped, so no client paints a first frame on the wrong
+    /// side. `crystal-ui`'s wallpaper tests keep it in step with the pixels.
+    pub const fn nominal_luma(self) -> f32 {
+        match self {
+            Self::Aurora => 0.868,
+            Self::Midnight => 0.159,
+            Self::Dusk => 0.838,
+            Self::Ember => 0.132,
+            Self::Snow => 0.947,
+            Self::Nebula => 0.124,
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "aurora" => Some(Self::Aurora),

@@ -1,4 +1,6 @@
 //! Deterministic nested-frame acceptance and golden comparison runner.
+mod runtime;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -6,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-const WIDTH: u32 = 800;
-const HEIGHT: u32 = 450;
-const SIZES: &[(u32, u32)] = &[(WIDTH, HEIGHT), (1280, 720), (1920, 1080)];
+const SIZES: &[(u32, u32)] = &[(1280, 720), (1920, 1080), (390, 844)];
 const ALLOWED_REGISTRY_PACKAGES: &[(&str, &str)] = &[
     ("adler2", "2.0.1"),
     ("bitflags", "2.13.1"),
@@ -40,21 +40,20 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
-        name: "desktop",
-        arguments: &[],
+        name: "desktop-tiling",
+        arguments: &["--debug-app", "@crystal-beryl"],
+    },
+    Case {
+        name: "desktop-floating",
+        arguments: &["--floating", "--debug-app", "@crystal-beryl"],
     },
     Case {
         name: "start",
         arguments: &["--open", "start"],
     },
     Case {
-        name: "notifications",
-        arguments: &[
-            "--notification",
-            "Crystal update complete",
-            "--notification",
-            "Network connected",
-        ],
+        name: "quick-settings",
+        arguments: &["--open", "quick-settings"],
     },
     Case {
         name: "centre",
@@ -63,127 +62,89 @@ const CASES: &[Case] = &[
             "centre",
             "--notification",
             "Crystal update complete",
-            "--notification",
-            "Network connected",
         ],
     },
     Case {
-        name: "empty-centre",
-        arguments: &["--open", "centre"],
+        name: "banner",
+        arguments: &["--notification", "Crystal update complete"],
     },
     Case {
-        name: "debug-overlay",
-        arguments: &["--debug-overlay"],
-    },
-    Case {
-        name: "desktop-menu",
+        name: "context-menu",
         arguments: &["--open-desktop-menu"],
     },
     Case {
-        name: "quick-settings",
-        arguments: &["--open", "quick-settings"],
-    },
-    Case {
-        name: "snow-desktop",
-        arguments: &[],
-    },
-    Case {
-        name: "midnight-desktop",
-        arguments: &[],
-    },
-    Case {
-        name: "midnight-start",
-        arguments: &["--open", "start"],
-    },
-    Case {
-        name: "midnight-quick-settings",
-        arguments: &["--open", "quick-settings"],
-    },
-    Case {
-        name: "midnight-refract",
-        arguments: &["--debug-app", "target/debug/crystal-refract"],
-    },
-    Case {
-        name: "no-blur",
-        arguments: &["--no-blur"],
-    },
-    Case {
-        name: "refract",
-        arguments: &["--debug-app", "target/debug/crystal-refract"],
-    },
-    Case {
-        name: "window-maximized",
+        name: "action-sheet",
         arguments: &[
             "--debug-app",
-            "target/debug/crystal-refract",
-            "--maximize-debug-app",
-        ],
-    },
-    Case {
-        name: "window-unfocused",
-        arguments: &[
-            "--debug-app",
-            "target/debug/crystal-refract",
-            "--unfocus-debug-app",
-        ],
-    },
-    Case {
-        name: "hover-minimize",
-        arguments: &[
-            "--debug-app",
-            "target/debug/crystal-refract",
-            "--decoration-hover",
-            "minimize",
-        ],
-    },
-    Case {
-        name: "hover-maximize",
-        arguments: &[
-            "--debug-app",
-            "target/debug/crystal-refract",
-            "--decoration-hover",
-            "maximize",
-        ],
-    },
-    Case {
-        name: "hover-close",
-        arguments: &[
-            "--debug-app",
-            "target/debug/crystal-refract",
-            "--decoration-hover",
-            "close",
-        ],
-    },
-    Case {
-        name: "lattice-menu",
-        arguments: &[
-            "--debug-app",
-            "target/debug/crystal-lattice",
+            "@crystal-lattice",
             "--debug-app-arg",
             "--open-context-menu",
         ],
     },
     Case {
-        name: "onyx-tabs",
+        name: "lattice",
+        arguments: &["--debug-app", "@crystal-lattice"],
+    },
+    Case {
+        name: "refract-appearance",
         arguments: &[
             "--debug-app",
-            "target/debug/crystal-onyx",
+            "@crystal-refract",
             "--debug-app-arg",
-            "--tabs",
+            "--page",
             "--debug-app-arg",
-            "3",
+            "appearance",
+        ],
+    },
+    Case {
+        name: "refract-wifi",
+        arguments: &[
+            "--debug-app",
+            "@crystal-refract",
+            "--debug-app-arg",
+            "--page",
+            "--debug-app-arg",
+            "wifi",
+        ],
+    },
+    Case {
+        name: "refract-about",
+        arguments: &[
+            "--debug-app",
+            "@crystal-refract",
+            "--debug-app-arg",
+            "--page",
+            "--debug-app-arg",
+            "about",
+        ],
+    },
+    Case {
+        name: "onyx",
+        arguments: &[
+            "--debug-app",
+            "@crystal-onyx",
+            "--debug-app-arg",
+            "--no-animations",
             "--debug-app-arg",
             "--command",
             "--debug-app-arg",
             "printf 'Crystal acceptance\\n'",
         ],
     },
+    Case {
+        name: "beryl",
+        arguments: &["--debug-app", "@crystal-beryl"],
+    },
+    Case {
+        name: "phone-switcher",
+        arguments: &["--open", "switcher", "--debug-app", "@crystal-beryl"],
+    },
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut update = false;
     let mut no_build = false;
-    let mut golden_dir = PathBuf::from("tests/goldens");
+    let mut golden_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/goldens"));
     let mut requested = Vec::new();
     let mut audit_lock = false;
     let mut arguments = std::env::args().skip(1);
@@ -197,6 +158,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--case" => requested.push(arguments.next().ok_or("--case needs a name")?),
             "--list" => {
+                ["idle", "damage"]
+                    .iter()
+                    .for_each(|name| println!("{name}"));
                 CASES.iter().for_each(|case| println!("{}", case.name));
                 return Ok(());
             }
@@ -231,12 +195,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "crystal-lattice",
                 "-p",
                 "crystal-onyx",
+                "-p",
+                "crystal-beryl",
             ])
             .status()?;
         if !status.success() {
             return Err("acceptance build failed".into());
         }
     }
+    // `idle` and `damage` name the runtime checks; every other case is a scene.
+    let everything = requested.is_empty();
+    let run_idle = everything && !update || requested.iter().any(|name| name == "idle");
+    let run_damage = everything && !update || requested.iter().any(|name| name == "damage");
+    requested.retain(|name| name != "idle" && name != "damage");
+    let run_scenes = everything || !requested.is_empty();
     let selected = CASES
         .iter()
         .filter(|case| requested.is_empty() || requested.iter().any(|name| name == case.name))
@@ -253,7 +225,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         monotonic_suffix()
     ));
     fs::create_dir_all(&temporary)?;
-    let result = run_cases(&selected, &golden_dir, &temporary, update);
+    let result = (|| {
+        let home = temporary.join("home");
+        fs::create_dir(&home)?;
+        fs::write(
+            home.join("notes.txt"),
+            "Crystal acceptance\n\nA note in Beryl.\n",
+        )?;
+        create_lattice_fixture(&home)?;
+        let mut results = Vec::new();
+        if run_idle {
+            results.push(runtime::idle_and_memory(&temporary));
+        }
+        if run_damage {
+            results.push(runtime::damage(&temporary));
+        }
+        if run_scenes {
+            results.push(run_cases(&selected, &golden_dir, &temporary, update));
+        }
+        let failures: Vec<_> = results
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| error.to_string())
+            .collect();
+        if !failures.is_empty() {
+            return Err(failures.join("\n").into());
+        }
+        Ok(())
+    })();
     let _ = fs::remove_dir_all(&temporary);
     result
 }
@@ -262,9 +261,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// is configured (LunaOS builds into its own top-level `target/`).
 fn binary(name: &str) -> PathBuf {
     std::env::current_exe()
-        .ok()
-        .and_then(|runner| runner.parent().map(|directory| directory.join(name)))
-        .unwrap_or_else(|| Path::new("target/debug").join(name))
+        .expect("locate acceptance runner")
+        .with_file_name(name)
+}
+
+fn session(temporary: &Path, size: (u32, u32), wallpaper: &str) -> io::Result<Command> {
+    let config_home = temporary.join("config");
+    let crystal_config = config_home.join("crystal");
+    fs::create_dir_all(&crystal_config)?;
+    fs::write(
+        crystal_config.join("config.json"),
+        format!(
+            r#"{{"schema_version":1,"accent":"system","wallpaper":"{wallpaper}","blur":28,"animations":false,"keyboard_layout":"gb"}}"#
+        ),
+    )?;
+    let font = |name: &str| {
+        ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF"]
+            .into_iter()
+            .map(|directory| Path::new(directory).join(name))
+            .find(|file| file.is_file())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("acceptance requires {name}"),
+                )
+            })
+    };
+    let mut command = Command::new(binary("crystal-comp"));
+    command
+        .args([
+            "--backend",
+            "nested",
+            "--fixed-size",
+            &format!("{}x{}", size.0, size.1),
+            "--no-animations",
+        ])
+        .env("HOME", temporary.join("home"))
+        .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_DATA_HOME", temporary.join("data"))
+        .env("LC_ALL", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("CRYSTAL_FONT", font("DejaVuSans.ttf")?)
+        .env("CRYSTAL_MONO_FONT", font("DejaVuSansMono.ttf")?)
+        .env("XDG_DATA_DIRS", temporary.join("data"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/crystal-acceptance",
+        )
+        .env("PULSE_SERVER", "unix:/nonexistent/crystal-acceptance")
+        .env_remove("CRYSTAL_SHELL_EXECUTABLE");
+    Ok(command)
 }
 
 fn run_cases(
@@ -273,117 +319,121 @@ fn run_cases(
     temporary: &Path,
     update: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for case in cases {
+    let mut failures = Vec::new();
+    for wallpaper in ["aurora", "midnight"] {
         for &(width, height) in SIZES {
-            let suffix = if (width, height) == (WIDTH, HEIGHT) {
-                String::new()
-            } else {
-                format!(".{width}x{height}")
-            };
-            let capture = temporary.join(format!("{}{suffix}.ppm", case.name));
-            let config_home = temporary.join(format!("config-{}", case.name));
-            fs::create_dir_all(&config_home)?;
-            if case.name.starts_with("snow-") {
-                let crystal_config = config_home.join("crystal");
-                fs::create_dir_all(&crystal_config)?;
-                fs::write(
-                    crystal_config.join("config.json"),
-                    b"{\"schema_version\":1,\"accent\":\"system\",\"wallpaper\":\"snow\",\"blur\":28,\"animations\":false,\"keyboard_layout\":\"gb\"}\n",
-                )?;
-            } else if case.name.starts_with("midnight-") {
-                let crystal_config = config_home.join("crystal");
-                fs::create_dir_all(&crystal_config)?;
-                fs::write(
-                    crystal_config.join("config.json"),
-                    b"{\"schema_version\":1,\"accent\":\"system\",\"wallpaper\":\"midnight\",\"blur\":28,\"animations\":false,\"keyboard_layout\":\"gb\"}\n",
-                )?;
-            }
-            let lattice_fixture = (case.name == "lattice-menu")
-                .then(|| create_lattice_fixture(temporary))
-                .transpose()?;
-            let mut command = Command::new(binary("crystal-comp"));
-            let fixed_size = format!("{width}x{height}");
-            command
-                .args([
-                    "--backend",
-                    "nested",
-                    "--fixed-size",
-                    &fixed_size,
-                    "--capture",
-                ])
-                .arg(&capture)
-                .args([
-                    "--capture-delay-ms",
-                    "1200",
-                    "--exit-after-capture",
-                    "--deterministic",
-                    "--no-animations",
-                ])
-                .args(case.arguments.iter().map(|argument| {
-                    argument
-                        .strip_prefix("target/debug/")
-                        .map_or_else(|| PathBuf::from(argument), binary)
-                }))
-                .env("XDG_CONFIG_HOME", &config_home)
-                .env("LC_ALL", "en_GB.UTF-8");
-            if let Some(path) = lattice_fixture.as_deref() {
-                command.args(["--debug-app-arg", path.to_string_lossy().as_ref()]);
-            }
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                let mut child = command.spawn()?;
-                match wait_with_timeout(&mut child, Duration::from_secs(15)) {
-                    Ok(status) if status.success() => break,
-                    Ok(status) if attempt == 3 => {
-                        return Err(format!(
-                            "acceptance case {} exited with {status} after {attempt} attempts",
-                            case.name
-                        )
-                        .into());
-                    }
-                    Err(error) if attempt == 3 => {
-                        return Err(format!(
-                            "acceptance case {} failed after {attempt} attempts: {error}",
-                            case.name
-                        )
-                        .into());
-                    }
-                    Ok(status) => eprintln!(
-                        "retrying acceptance case {} after transient exit {status}",
-                        case.name
-                    ),
-                    Err(error) => eprintln!(
-                        "retrying acceptance case {} after transient error: {error}",
-                        case.name
-                    ),
+            for case in cases {
+                let phone = width < 640;
+                if (case.name == "phone-switcher" || case.name == "action-sheet") && !phone
+                    || phone && case.name == "desktop-floating"
+                {
+                    continue;
                 }
-            }
-            let bytes = fs::read(&capture)?;
-            validate_ppm(&bytes, width, height)?;
-            let golden = golden_dir.join(format!("{}{suffix}.ppm", case.name));
-            if update {
-                fs::copy(&capture, &golden)?;
-                println!("updated {} {:016x}", golden.display(), hash(&bytes));
-            } else {
-                let expected = fs::read(&golden).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("missing golden {}: run with --update", golden.display()),
-                    )
-                })?;
-                if bytes != expected {
-                    return Err(format!(
-                        "golden mismatch for {}: expected {:016x}, got {:016x}; capture {}",
-                        case.name,
-                        hash(&expected),
-                        hash(&bytes),
-                        capture.display()
-                    )
-                    .into());
+                let name = format!("{wallpaper}-{width}x{height}-{}", case.name);
+                let capture = temporary.join("frame.ppm");
+                let mut command = session(temporary, (width, height), wallpaper)?;
+                command
+                    .arg("--capture")
+                    .arg(&capture)
+                    .args([
+                        "--capture-delay-ms",
+                        "500",
+                        "--exit-after-capture",
+                        "--deterministic",
+                    ])
+                    .args(case.arguments.iter().map(|argument| {
+                        argument
+                            .strip_prefix('@')
+                            .map_or_else(|| PathBuf::from(argument), binary)
+                    }));
+                if matches!(case.name, "lattice" | "action-sheet") {
+                    command
+                        .arg("--debug-app-arg")
+                        .arg(temporary.join("home/lattice-fixture"));
                 }
-                println!("verified {} {:016x}", case.name, hash(&bytes));
+                let log = temporary.join("contrast.log");
+                command
+                    .env("CRYSTAL_TEST_CONTRAST", "1")
+                    .args(["--exit-delay-ms", "25000"])
+                    .stderr(fs::File::create(&log)?);
+                let status = wait_with_timeout(&mut command.spawn()?, Duration::from_secs(30))?;
+                let diagnostics = fs::read_to_string(log)?;
+                if !status.success() || !capture.is_file() {
+                    return Err(format!("{name}: capture failed ({status})\n{diagnostics}").into());
+                }
+                check_contrast(&name, case, &diagnostics, &mut failures)?;
+                let bytes = fs::read(&capture)?;
+                fs::remove_file(&capture)?;
+                validate_ppm(&bytes, width, height).map_err(|error| format!("{name}: {error}"))?;
+                let pixels = &bytes[format!("P6\n{width} {height}\n255\n").len()..];
+                let golden = golden_dir.join(format!("{name}.png"));
+                if update {
+                    let mut encoder = png::Encoder::new(fs::File::create(&golden)?, width, height);
+                    encoder.set_color(png::ColorType::Rgb);
+                    encoder.write_header()?.write_image_data(pixels)?;
+                } else {
+                    let file = fs::File::open(&golden).map_err(|error| {
+                        io::Error::new(error.kind(), format!("{}: {error}", golden.display()))
+                    })?;
+                    let mut reader = png::Decoder::new(io::BufReader::new(file)).read_info()?;
+                    let mut expected = vec![0; pixels.len()];
+                    let info = reader.next_frame(&mut expected)?;
+                    if (info.width, info.height, info.color_type, info.bit_depth)
+                        != (width, height, png::ColorType::Rgb, png::BitDepth::Eight)
+                        || pixels != expected
+                    {
+                        failures.push(format!(
+                            "{name}: golden mismatch, expected {:016x}, got {:016x}",
+                            hash(&expected),
+                            hash(pixels)
+                        ));
+                        continue;
+                    }
+                }
+                println!("{name} {:016x}", hash(pixels));
             }
+        }
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("\n").into());
+    }
+    Ok(())
+}
+
+fn check_contrast(
+    scene: &str,
+    case: &Case,
+    diagnostics: &str,
+    failures: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reported = HashSet::new();
+    for record in diagnostics
+        .lines()
+        .filter_map(|line| line.strip_prefix("crystal-contrast "))
+    {
+        let mut fields = record.rsplitn(5, ' ');
+        let _background = fields.next();
+        let _foreground = fields.next();
+        let bg: f32 = fields.next().ok_or("missing background luma")?.parse()?;
+        let fg: f32 = fields.next().ok_or("missing foreground luma")?.parse()?;
+        let program = fields.next().ok_or("missing program name")?;
+        reported.insert(
+            Path::new(program)
+                .file_name()
+                .ok_or("invalid program path")?,
+        );
+        if (fg - 0.5) * (bg - 0.5) >= 0.0 || !fg.is_finite() || !bg.is_finite() {
+            failures.push(format!("{scene}: text contrast violation: {record}"));
+        }
+    }
+    let expected = std::iter::once("crystal-shell").chain(
+        case.arguments
+            .iter()
+            .filter_map(|arg| arg.strip_prefix('@')),
+    );
+    for program in expected {
+        if !reported.contains(std::ffi::OsStr::new(program)) {
+            failures.push(format!("{scene}: {program} produced no contrast records"));
         }
     }
     Ok(())
@@ -395,6 +445,10 @@ fn create_lattice_fixture(temporary: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(root.join("Documents"))?;
     fs::write(root.join("Crystal Notes.txt"), vec![b'N'; 1_536])?;
     fs::write(root.join("Wallpaper.png"), vec![b'P'; 4_096])?;
+    for entry in fs::read_dir(&root)? {
+        fs::File::open(entry?.path())?
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+    }
     Ok(root)
 }
 

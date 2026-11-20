@@ -2171,6 +2171,8 @@ impl App for Shell {
 }
 
 fn main() -> Result<()> {
+    // Surface buffers are large; give them back to the system when freed.
+    let _ = crystal_sys::process::return_large_allocations();
     let fd: RawFd = std::env::var("CRYSTAL_SHELL_FD")?.parse()?;
     // SAFETY: crystal-comp passes unique ownership of this inherited descriptor.
     let stream = unsafe { UnixStream::from_raw_fd(fd) };

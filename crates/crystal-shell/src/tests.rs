@@ -543,7 +543,9 @@ fn the_centre_groups_stacks_expands_and_clears_the_badge() {
     assert_eq!(shell.unread(), 0);
     assert!(shell.notifications.banner.is_none());
     assert!(cx.opened().contains(&CENTRE));
-    assert_eq!(shell.notifications.date, "Thursday 19 November");
+    // Today, from the real clock (format_long_date has its own tests).
+    assert_eq!(shell.notifications.date, crate::status::long_date());
+    assert!(!shell.notifications.date.is_empty());
     // Relative times are fixed when the centre opens.
     shell.notifications.list[3].at = shell.notifications.opened_at - Duration::from_secs(300);
 
@@ -553,9 +555,10 @@ fn the_centre_groups_stacks_expands_and_clears_the_badge() {
     };
     centre.render_node(notify::centre_view(&shell));
     let text = labels(&centre);
+    let today = crate::status::long_date();
     for expected in [
         "09:41",
-        "Thursday 19 November",
+        today.as_str(),
         "Do not disturb",
         "Clear all",
         "Tests passed",

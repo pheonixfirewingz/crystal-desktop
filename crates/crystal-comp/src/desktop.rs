@@ -11,6 +11,74 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The last few commits' damage on one surface, so the compositor repaints
+/// only what changed. Each commit keeps one bounding box in buffer pixels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageHistory {
+    /// Commits counted on this surface; 0 means no history.
+    pub commit: u64,
+    recent: Arc<[(u64, Rect)]>,
+}
+
+impl DamageHistory {
+    /// Bounded: a reader that falls further behind repaints the whole surface.
+    const DEPTH: usize = 8;
+
+    /// The history after one more commit that damaged `rect`.
+    pub fn after(&self, rect: Rect) -> Self {
+        let commit = self.commit + 1;
+        let skip = self.recent.len().saturating_sub(Self::DEPTH - 1);
+        let recent = self.recent[skip..]
+            .iter()
+            .copied()
+            .chain(std::iter::once((commit, rect)))
+            .collect();
+        Self { commit, recent }
+    }
+
+    /// Damage committed after `older`, in buffer pixels, or `None` when the
+    /// history no longer covers it (the caller repaints everything).
+    pub fn since(&self, older: &Self) -> Option<Rect> {
+        if older.commit == 0 || self.commit < older.commit {
+            return None;
+        }
+        let missing = self.commit - older.commit;
+        let entries = self
+            .recent
+            .iter()
+            .filter(|(commit, _)| *commit > older.commit)
+            .map(|(_, rect)| *rect);
+        if entries.clone().count() as u64 != missing {
+            return None;
+        }
+        entries.reduce(union_rect).or(Some(Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }))
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.width == 0 || a.height == 0 {
+        return b;
+    }
+    if b.width == 0 || b.height == 0 {
+        return a;
+    }
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width as i32).max(b.x + b.width as i32);
+    let bottom = (a.y + a.height as i32).max(b.y + b.height as i32);
+    Rect {
+        x,
+        y,
+        width: (right - x) as u32,
+        height: (bottom - y) as u32,
+    }
+}
+
 #[derive(Clone)]
 pub struct SurfaceLayer {
     pub client_id: u64,
@@ -24,6 +92,7 @@ pub struct SurfaceLayer {
     pub argb: bool,
     pub decoration: Option<DecorationMetadata>,
     pub glass_regions: Arc<[GlassRegion]>,
+    pub history: DamageHistory,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,6 +283,17 @@ impl DesktopState {
     pub fn theme_wire(&self) -> ThemeWire {
         ThemeWire::from_tokens(&self.tokens)
     }
+    /// Themes the desktop from `luma` (the configured preset's nominal
+    /// brightness) until the wallpaper surface is mapped and measured, so the
+    /// first frames clients paint are already on the right side.
+    pub fn set_provisional_luma(&mut self, luma: Option<f32>) {
+        if let Some(luma) = luma
+            && !self.glass_cache.is_valid()
+        {
+            self.overall_luma = luma;
+            self.recompute_theme();
+        }
+    }
     pub fn surface_theme_wires(&self) -> HashMap<(u64, u32), ThemeWire> {
         self.surface_wires.clone()
     }
@@ -262,6 +342,21 @@ impl DesktopState {
                     // The switcher covers every layer; nothing shows through.
                     continue;
                 }
+                // Only the pixels changed: repaint just what the client damaged.
+                if let (Some(old), Some(new)) = (old, new)
+                    && same_placement(old, new)
+                    && let Some(local) = new.history.since(&old.history)
+                {
+                    let global = Rect {
+                        x: new.x + local.x,
+                        y: new.y + local.y,
+                        ..local
+                    };
+                    if let Some(rect) = global.intersect(layer_rect(new)) {
+                        self.pending_damage.push(rect);
+                    }
+                    continue;
+                }
                 if let Some(layer) = old {
                     self.pending_damage.push(layer_damage(layer));
                 }
@@ -297,7 +392,8 @@ impl DesktopState {
                     self.output_scale,
                 );
                 if self.glass_cache.is_valid() {
-                    self.overall_luma = self.glass_cache.overall_luma();
+                    self.overall_luma =
+                        settle_luma(Some(self.overall_luma), self.glass_cache.overall_luma());
                 }
             } else {
                 self.glass_cache.clear();
@@ -332,11 +428,15 @@ impl DesktopState {
             }
             let key = (layer.client_id, layer.surface_id);
             present.push(key);
-            let local_luma = if self.glass_cache.is_valid() {
+            let measured = if self.glass_cache.is_valid() {
                 self.glass_cache.mean_luma(layer_rect(layer))
             } else {
                 self.overall_luma
             };
+            // A new surface was painted with the global theme; keep that
+            // unless its backdrop is visibly different.
+            let current = self.surface_lumas.get(&key).copied();
+            let local_luma = settle_luma(current.or(Some(self.overall_luma)), measured);
             self.surface_lumas.insert(key, local_luma);
             let prev = self.surface_sides.get(&key).copied().or(self.previous_side);
             let local_tokens = Tokens::derive(local_luma, prev, self.accent, glass_on);
@@ -602,6 +702,14 @@ impl DesktopState {
         }
         let timestamp = backend.monotonic();
         backend.present(&damage, timestamp)?;
+        if self.damage_overlay {
+            for rect in &damage {
+                println!(
+                    "damage {} {} {} {}",
+                    rect.x, rect.y, rect.width, rect.height
+                );
+            }
+        }
         self.frames += 1;
         Ok(true)
     }
@@ -1151,6 +1259,18 @@ fn layer_rect(layer: &SurfaceLayer) -> Rect {
 /// Server-side window chrome drawn beneath the client buffer: shadow, the
 /// frosted 30 px title bar with a 16 px app glyph at x=10, a 1 px bottom edge
 /// divider, and the 40×30 Windows-style controls on the right.
+/// Brightness changes smaller than this keep the current theme: clients
+/// would repaint every surface for a difference nobody can see (for example
+/// a preset's nominal luma versus the blurred cache's measurement).
+const THEME_LUMA_STEP: f32 = 0.02;
+
+fn settle_luma(current: Option<f32>, measured: f32) -> f32 {
+    match current {
+        Some(current) if (current - measured).abs() < THEME_LUMA_STEP => current,
+        _ => measured,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_window_chrome(
     canvas: &mut Canvas<'_>,
@@ -1317,6 +1437,26 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && inner.y + inner.height as i32 <= outer.y + outer.height as i32
 }
 
+/// Everything but the pixels matches, so a pixel change damages only the
+/// client's damage rectangles. Scaled layers resample the whole buffer.
+fn same_placement(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
+    left.client_id == right.client_id
+        && left.surface_id == right.surface_id
+        && left.x == right.x
+        && left.y == right.y
+        && left.width == right.width
+        && left.height == right.height
+        && left.kind == right.kind
+        && left.argb == right.argb
+        && left.decoration == right.decoration
+        && left.glass_regions == right.glass_regions
+        && !left.decoration.as_ref().is_some_and(|d| d.scaled)
+        && left
+            .decoration
+            .as_ref()
+            .is_none_or(|d| d.buffer_size == Some((left.width, left.height)))
+}
+
 fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
     left.client_id == right.client_id
         && left.surface_id == right.surface_id
@@ -1333,7 +1473,7 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
 
 /// Everything a layer draws: application layers add the decoration frame
 /// (1px border, title bar) and the soft shadow around it.
-fn layer_damage(layer: &SurfaceLayer) -> Rect {
+pub fn layer_damage(layer: &SurfaceLayer) -> Rect {
     if layer.kind == LayerKind::Application {
         if let Some(decoration) = &layer.decoration {
             if decoration.scaled {
@@ -1619,6 +1759,7 @@ mod tests {
                 argb: false,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             SurfaceLayer {
                 client_id: 1,
@@ -1632,6 +1773,7 @@ mod tests {
                 argb: true,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
         ]);
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
@@ -1675,6 +1817,7 @@ mod tests {
                 argb: false,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -1691,6 +1834,7 @@ mod tests {
                     ..DecorationMetadata::default()
                 }),
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             SurfaceLayer {
                 client_id: 1,
@@ -1704,6 +1848,7 @@ mod tests {
                 argb: true,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
         ]
     }
@@ -1747,6 +1892,82 @@ mod tests {
         assert_eq!(backend.framebuffer(), reference.framebuffer());
     }
 
+    #[test]
+    fn damage_history_unions_unseen_commits_and_gives_up_when_trimmed() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let first = DamageHistory::default().after(rect(0, 0, 100, 100));
+        let second = first.after(rect(10, 10, 5, 5));
+        let third = second.after(rect(50, 2, 4, 4));
+        assert_eq!(third.since(&first), Some(rect(10, 2, 44, 13)));
+        assert_eq!(third.since(&third), Some(rect(0, 0, 0, 0)));
+        assert_eq!(third.since(&DamageHistory::default()), None);
+        let mut long = third.clone();
+        for _ in 0..DamageHistory::DEPTH {
+            long = long.after(rect(0, 0, 1, 1));
+        }
+        assert_eq!(long.since(&first), None, "history no longer covers it");
+        assert!(long.since(&long).is_some());
+    }
+
+    #[test]
+    fn pixel_only_commit_damages_just_the_client_damage() {
+        let mut desktop = DesktopState::new(200, 200);
+        let wallpaper = solid_wallpaper(200, 200, 0xff10_2030);
+        let window = |pixels: Arc<[u32]>, history: DamageHistory| SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 40,
+            y: 60,
+            width: 100,
+            height: 80,
+            pixels,
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: Some(DecorationMetadata {
+                buffer_size: Some((100, 80)),
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: Arc::from([]),
+            history,
+        };
+        let history = DamageHistory::default().after(Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 80,
+        });
+        desktop.set_layers(vec![
+            wallpaper.clone(),
+            window(vec![0xff00_0000; 8000].into(), history.clone()),
+        ]);
+        let mut backend = HeadlessBackend::new(200, 200).unwrap();
+        desktop.render(&mut backend).unwrap();
+        let caret = Rect {
+            x: 10,
+            y: 20,
+            width: 2,
+            height: 14,
+        };
+        desktop.set_layers(vec![
+            wallpaper,
+            window(vec![0xffff_ffff; 8000].into(), history.after(caret)),
+        ]);
+        assert_eq!(
+            desktop.pending_damage,
+            vec![Rect {
+                x: 50,
+                y: 80,
+                width: 2,
+                height: 14
+            }]
+        );
+    }
+
     fn solid_wallpaper(width: u32, height: u32, color: u32) -> SurfaceLayer {
         SurfaceLayer {
             client_id: 1,
@@ -1760,6 +1981,7 @@ mod tests {
             argb: false,
             decoration: None,
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         }
     }
 
@@ -1785,6 +2007,7 @@ mod tests {
                 argb: true,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
         ];
         desktop.set_layers(layers.clone());
@@ -1827,6 +2050,7 @@ mod tests {
             argb: true,
             decoration: None,
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         };
         let bottom_panel = SurfaceLayer {
             client_id: 1,
@@ -1840,6 +2064,7 @@ mod tests {
             argb: true,
             decoration: None,
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -1854,6 +2079,7 @@ mod tests {
                 argb: false,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             top_panel,
             bottom_panel,
@@ -1913,6 +2139,7 @@ mod tests {
                 argb: false,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -1926,6 +2153,7 @@ mod tests {
                 argb: true,
                 decoration: None,
                 glass_regions: Arc::clone(&regions),
+                history: DamageHistory::default(),
             },
         ]);
         let mut backend = HeadlessBackend::new(128, 128).unwrap();
@@ -1948,6 +2176,7 @@ mod tests {
                 argb: false,
                 decoration: None,
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             SurfaceLayer {
                 client_id: 3,
@@ -1961,6 +2190,7 @@ mod tests {
                 argb: false,
                 decoration: Some(DecorationMetadata::default()),
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -1974,6 +2204,7 @@ mod tests {
                 argb: true,
                 decoration: None,
                 glass_regions: regions,
+                history: DamageHistory::default(),
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -2004,6 +2235,7 @@ mod tests {
                     ..DecorationMetadata::default()
                 }),
                 glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
             },
         ];
         desktop.set_layers(layers.clone());
@@ -2067,6 +2299,7 @@ mod tests {
                 ..DecorationMetadata::default()
             }),
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         };
         desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -2128,6 +2361,7 @@ mod tests {
                 ..DecorationMetadata::default()
             }),
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         };
         desktop.set_layers(vec![wp, app]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();

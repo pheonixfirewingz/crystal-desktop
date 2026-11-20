@@ -63,6 +63,8 @@ enum Msg {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Surface buffers are large; give them back to the system when freed.
+    let _ = crystal_sys::process::return_large_allocations();
     let mut args = std::env::args().skip(1);
     let mut command = None;
     let mut initial_tabs = 1usize;

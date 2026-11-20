@@ -1,5 +1,5 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
-use crate::desktop::InputEvent;
+use crate::desktop::{DamageHistory, InputEvent};
 use crate::phone::{self, CardSource, HomeGesture, Switcher, SwitcherAction, SwitcherScene};
 use crate::wm::{self, Direction, LayoutMode, OsdKind, PhoneDrag, SnapTarget, WindowManager};
 use crystal_renderer::{
@@ -345,6 +345,7 @@ pub struct SurfaceSnapshot {
     pub kind: SurfaceKind,
     pub argb: bool,
     pub glass_regions: Arc<[GlassRegion]>,
+    pub history: DamageHistory,
 }
 
 #[derive(Clone)]
@@ -2490,6 +2491,9 @@ enum Object {
         frame_callbacks: Vec<u32>,
         glass_regions: Vec<GlassRegion>,
         glass_dirty: bool,
+        /// Bounding box of `damage`/`damage_buffer` since the last commit,
+        /// in buffer pixels (Crystal uses buffer scale 1).
+        damage: Option<Rect>,
     },
     Pool {
         file: File,
@@ -3096,6 +3100,7 @@ fn dispatch(
                         frame_callbacks: Vec::new(),
                         glass_regions: Vec::new(),
                         glass_dirty: false,
+                        damage: None,
                     },
                 );
             }
@@ -3180,6 +3185,7 @@ fn dispatch(
             frame_callbacks,
             glass_regions,
             glass_dirty,
+            damage,
         } => match message.opcode {
             0 => {
                 let id = message.sender_id;
@@ -3221,7 +3227,25 @@ fn dispatch(
                 let _y = reader.int()?;
                 *attached = Some((buffer != 0).then_some(buffer));
             }
-            2 | 9 => {}
+            2 | 9 => {
+                let mut reader = Reader::new(&message.body);
+                let (x, y) = (reader.int()?, reader.int()?);
+                let (width, height) = (reader.int()?, reader.int()?);
+                // Clamp absurd values (clients pass i32::MAX for "everything").
+                let x0 = x.clamp(0, MAX_DAMAGE_EXTENT);
+                let y0 = y.clamp(0, MAX_DAMAGE_EXTENT);
+                let x1 = x.saturating_add(width).clamp(0, MAX_DAMAGE_EXTENT);
+                let y1 = y.saturating_add(height).clamp(0, MAX_DAMAGE_EXTENT);
+                if x1 > x0 && y1 > y0 {
+                    let rect = Rect {
+                        x: x0,
+                        y: y0,
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    };
+                    *damage = Some(damage.map_or(rect, |old| union_damage(old, rect)));
+                }
+            }
             3 => {
                 let mut reader = Reader::new(&message.body);
                 let id = reader.uint()?;
@@ -3241,6 +3265,7 @@ fn dispatch(
             7 | 8 | 10 => {}
             6 => {
                 let buffer_change = attached.take();
+                let committed_damage = damage.take();
                 let surface_role = *role;
                 let callbacks = std::mem::take(frame_callbacks);
                 let regions: Arc<[GlassRegion]> = Arc::from(glass_regions.as_slice());
@@ -3255,6 +3280,7 @@ fn dispatch(
                         objects,
                         buffer_id,
                         message.sender_id,
+                        committed_damage,
                         connection,
                         surface_role,
                         regions,
@@ -4659,10 +4685,52 @@ fn popup_geometry(positioner: &PositionerState) -> (i32, i32, i32, i32) {
     (x, y, width, height)
 }
 
+/// Damage coordinates beyond any supported buffer are clamped here.
+const MAX_DAMAGE_EXTENT: i32 = 16_384;
+
+fn union_damage(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width as i32).max(b.x + b.width as i32);
+    let bottom = (a.y + a.height as i32).max(b.y + b.height as i32);
+    Rect {
+        x,
+        y,
+        width: (right - x) as u32,
+        height: (bottom - y) as u32,
+    }
+}
+
+/// Reads rows `rows` of `buffer` (columns `columns`) from the client's pool
+/// into `pixels` (`buffer.width` wide). Positioned reads only: peer memory is
+/// never mapped.
+fn read_buffer_rows(
+    buffer: &Buffer,
+    pixels: &mut [u32],
+    rows: std::ops::Range<usize>,
+    columns: std::ops::Range<usize>,
+) -> io::Result<()> {
+    let width = buffer.width as usize;
+    let mut row = vec![0u8; columns.len() * 4];
+    for y in rows {
+        buffer.file.read_exact_at(
+            &mut row,
+            (buffer.offset + y * buffer.stride + columns.start * 4) as u64,
+        )?;
+        let destination = &mut pixels[y * width + columns.start..y * width + columns.end];
+        for (pixel, bytes) in destination.iter_mut().zip(row.as_chunks::<4>().0) {
+            *pixel = u32::from_ne_bytes(*bytes);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commit_buffer(
     objects: &HashMap<u32, Object>,
     buffer_id: u32,
     surface_id: u32,
+    damage: Option<Rect>,
     connection: &mut Connection,
     role: Option<SurfaceRole>,
     glass_regions: Arc<[GlassRegion]>,
@@ -4674,22 +4742,52 @@ fn commit_buffer(
     else {
         return Err(protocol_error("attached object is not a buffer"));
     };
-    let mut packed = vec![0u8; buffer.width as usize * buffer.height as usize * 4];
-    let mut row = vec![0u8; buffer.width as usize * 4];
-    for y in 0..buffer.height as usize {
-        buffer
-            .file
-            .read_exact_at(&mut row, (buffer.offset + y * buffer.stride) as u64)?;
-        packed[y * row.len()..(y + 1) * row.len()].copy_from_slice(&row);
-    }
-    debug_assert!(buffer.size >= packed.len());
-    let pixels = packed
-        .as_chunks::<4>()
-        .0
+    debug_assert!(buffer.size >= buffer.width as usize * buffer.height as usize * 4);
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: buffer.width,
+        height: buffer.height,
+    };
+    // With the previous contents at the same size, only the damaged rows are
+    // read from the client; everything else is copied from the last commit.
+    let previous = context
+        .shared
+        .lock()
+        .unwrap()
         .iter()
-        .map(|p| u32::from_ne_bytes(*p))
-        .collect::<Vec<_>>()
-        .into();
+        .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
+        .filter(|s| s.buffer_size == (buffer.width, buffer.height))
+        .map(|s| (Arc::clone(&s.pixels), s.history.clone()));
+    let damaged = damage.and_then(|rect| rect.intersect(full));
+    let (pixels, history): (Arc<[u32]>, DamageHistory) = match (previous, damaged) {
+        (Some((old, history)), Some(rect)) => {
+            let mut pixels: Arc<[u32]> = Arc::from(&old[..]);
+            drop(old);
+            let target = Arc::get_mut(&mut pixels).expect("freshly copied pixels are unique");
+            read_buffer_rows(
+                buffer,
+                target,
+                rect.y as usize..(rect.y as usize + rect.height as usize),
+                rect.x as usize..(rect.x as usize + rect.width as usize),
+            )?;
+            (pixels, history.after(rect))
+        }
+        // A commit without damage changes nothing visible.
+        (Some((old, history)), None) => (old, history),
+        (None, _) => {
+            let mut pixels: Arc<[u32]> =
+                vec![0u32; buffer.width as usize * buffer.height as usize].into();
+            let target = Arc::get_mut(&mut pixels).expect("new pixels are unique");
+            read_buffer_rows(
+                buffer,
+                target,
+                0..buffer.height as usize,
+                0..buffer.width as usize,
+            )?;
+            (pixels, DamageHistory::default().after(full))
+        }
+    };
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
             return None;
@@ -4910,6 +5008,25 @@ fn commit_buffer(
                         }
                     }
                 }
+                // The new window drew at the size of its initial configure,
+                // which predates windows mapped since (apps started
+                // together). Tell it the size the layout actually gave it.
+                if input.wm.is_window_tiled(id)
+                    && !maximized
+                    && !fullscreen
+                    && let Some(target) = input.wm.target_content_rect(id)
+                    && (target.width, target.height) != (buffer.width, buffer.height)
+                {
+                    queue_input(
+                        &mut input,
+                        context.client_id,
+                        RoutedInput::Configure {
+                            surface: surface_id,
+                            width: target.width,
+                            height: target.height,
+                        },
+                    );
+                }
             } else {
                 let mode = input.wm.layout_mode();
                 let is_resizing = input.resizing.is_some();
@@ -4974,6 +5091,7 @@ fn commit_buffer(
         kind,
         argb: buffer.argb,
         glass_regions,
+        history,
     };
     let inserted = if let Some(old) = surfaces
         .iter_mut()
@@ -6290,6 +6408,7 @@ mod tests {
             kind: SurfaceKind::Application,
             argb: false,
             glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -6476,6 +6595,7 @@ mod tests {
             kind: SurfaceKind::Desktop,
             argb: true,
             glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
         });
         server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
         server.forward_input(InputEvent::PointerButton {
@@ -6696,6 +6816,7 @@ mod tests {
                 kind: SurfaceKind::Application,
                 argb: false,
                 glass_regions: Vec::new().into(),
+                history: DamageHistory::default(),
             },
             SurfaceSnapshot {
                 client_id: 82,
@@ -6721,6 +6842,7 @@ mod tests {
                 kind: SurfaceKind::Application,
                 argb: false,
                 glass_regions: Vec::new().into(),
+                history: DamageHistory::default(),
             },
         ]));
         let presentation = Arc::new(AtomicU64::new(0));
@@ -7019,6 +7141,7 @@ mod tests {
                     frame_callbacks: Vec::new(),
                     glass_regions: Vec::new(),
                     glass_dirty: false,
+                    damage: None,
                 },
             ),
             (
@@ -7125,6 +7248,7 @@ mod tests {
             kind: SurfaceKind::Application,
             argb: false,
             glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
         }]));
         let server_shared = Arc::clone(&shared);
         let input = Arc::new(Mutex::new(InputHub::default()));
@@ -7303,6 +7427,7 @@ mod tests {
             kind,
             argb: true,
             glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
         }
     }
 
@@ -7769,6 +7894,7 @@ mod tests {
             kind: SurfaceKind::Application,
             argb: false,
             glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
         };
         let win2 = SurfaceSnapshot {
             client_id: 2,
@@ -7794,6 +7920,7 @@ mod tests {
             kind: SurfaceKind::Application,
             argb: false,
             glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
         };
         let server = test_server(vec![win1, win2]);
         server.set_animations_enabled(false);
@@ -7999,6 +8126,7 @@ mod tests {
             kind: SurfaceKind::Application,
             argb: false,
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         };
         let beta = SurfaceSnapshot {
             client_id: 2,
@@ -8024,6 +8152,7 @@ mod tests {
             kind: SurfaceKind::Application,
             argb: false,
             glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
         };
         let server = test_server(vec![alpha, beta]);
         server.set_output_size(1280, 720);

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+const CAPTURE_SETTLE: Duration = Duration::from_millis(200);
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 const SHELL_BACKOFF_START: Duration = Duration::from_millis(100);
@@ -19,10 +20,11 @@ const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless] [--size WIDTHxHEIGHT] \
 [--fixed-size WIDTHxHEIGHT] [--drm-device PATH] [--idle-blank SECONDS] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
-[--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
+[--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--debug-overlay] \
 [--open start|quick-settings|centre|switcher|home] [--open-desktop-menu] \
-[--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic]";
+[--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic] \
+[--log-host-pings]";
 
 #[derive(Default)]
 struct Options {
@@ -45,8 +47,11 @@ struct Options {
     open_panel: Option<String>,
     startup_notifications: Vec<String>,
     wait_for_notification: bool,
-    debug_app: Option<PathBuf>,
-    debug_app_args: Vec<String>,
+    debug_apps: Vec<(PathBuf, Vec<String>)>,
+    floating: bool,
+    acceptance_drag: bool,
+    log_host_pings: bool,
+    exit_delay: Option<Duration>,
     maximize_debug_app: bool,
     unfocus_debug_app: bool,
     decoration_hover: Option<String>,
@@ -109,8 +114,21 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             "--open-desktop-menu" => options.open_desktop_menu = true,
             "--notification" => options.startup_notifications.push(value("--notification")?),
             "--wait-for-notification" => options.wait_for_notification = true,
-            "--debug-app" => options.debug_app = Some(value("--debug-app")?.into()),
-            "--debug-app-arg" => options.debug_app_args.push(value("--debug-app-arg")?),
+            "--debug-app" => options
+                .debug_apps
+                .push((value("--debug-app")?.into(), Vec::new())),
+            "--debug-app-arg" => options
+                .debug_apps
+                .last_mut()
+                .ok_or("--debug-app-arg requires a preceding --debug-app")?
+                .1
+                .push(value("--debug-app-arg")?),
+            "--acceptance-drag" => options.acceptance_drag = true,
+            "--log-host-pings" => options.log_host_pings = true,
+            "--floating" => options.floating = true,
+            "--exit-delay-ms" => {
+                options.exit_delay = Some(Duration::from_millis(value("--exit-delay-ms")?.parse()?))
+            }
             "--maximize-debug-app" => options.maximize_debug_app = true,
             "--unfocus-debug-app" => options.unfocus_debug_app = true,
             "--decoration-hover" => {
@@ -138,6 +156,16 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
+    if options.acceptance_drag
+        && (!options.floating
+            || !options.damage_overlay
+            || !options.deterministic
+            || options.capture.is_none()
+            || options.exit_after_capture
+            || options.debug_apps.len() != 1)
+    {
+        return Err("--acceptance-drag requires a deterministic capture, floating layout, damage overlay, and one debug app".into());
+    }
     if options.backend == "auto" {
         options.backend = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             "nested".into()
@@ -149,6 +177,8 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
 }
 
 fn main() -> std::process::ExitCode {
+    // Surface buffers are large; give them back to the system when freed.
+    let _ = crystal_sys::process::return_large_allocations();
     match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -180,12 +210,13 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "nested" => {
-            let backend = NestedBackend::connect_with_persistence(
+            let mut backend = NestedBackend::connect_with_persistence(
                 options.size.0,
                 options.size.1,
                 options.fixed_size,
                 !options.size_explicit && !options.deterministic,
             )?;
+            backend.set_log_host_pings(options.log_host_pings);
             println!(
                 "host shortcut inhibition: {}",
                 if backend.shortcut_inhibition_available() {
@@ -202,28 +233,42 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// The supervised `crystal-shell` process and a descriptor that becomes
-/// readable when it exits.
-struct ShellProcess {
+/// A session child and a descriptor that becomes readable when it exits.
+struct SessionChild {
     child: Child,
     exited: OwnedFd,
     started: Instant,
 }
 
-impl ShellProcess {
+impl SessionChild {
+    fn new(mut child: Child) -> std::io::Result<Self> {
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exited) => Ok(Self {
+                child,
+                exited,
+                started: Instant::now(),
+            }),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
     fn was_stable(&self) -> bool {
         self.started.elapsed() >= Duration::from_secs(10)
     }
 }
 
-impl Drop for ShellProcess {
+impl Drop for SessionChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<ShellProcess> {
+fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<SessionChild> {
     let (server, client) = crystal_sys::net::UnixStream::pair()?;
     let executable = std::env::var_os("CRYSTAL_SHELL_EXECUTABLE")
         .map(PathBuf::from)
@@ -256,18 +301,17 @@ fn spawn_shell(inner: &InnerServer, options: &Options) -> std::io::Result<ShellP
             options.startup_notifications.join("\u{1f}"),
         );
     }
-    let child = crystal_sys::process::spawn_with_fd(&mut command, client.as_fd(), 3)?;
+    let process = SessionChild::new(crystal_sys::process::spawn_with_fd(
+        &mut command,
+        client.as_fd(),
+        3,
+    )?)?;
     drop(client);
-    let exited = crystal_sys::process::exit_notifier(&child)?;
     inner.attach_shell(server);
-    Ok(ShellProcess {
-        child,
-        exited,
-        started: Instant::now(),
-    })
+    Ok(process)
 }
 
-fn spawn_desktop(inner: &InnerServer, options: &Options) -> std::io::Result<ShellProcess> {
+fn spawn_desktop(inner: &InnerServer, options: &Options) -> std::io::Result<SessionChild> {
     let (server, client) = crystal_sys::net::UnixStream::pair()?;
     let mut command = Command::new(sibling_executable("crystal-lattice"));
     command
@@ -280,21 +324,31 @@ fn spawn_desktop(inner: &InnerServer, options: &Options) -> std::io::Result<Shel
     if options.open_desktop_menu {
         command.arg("--open-context-menu");
     }
-    let mut child = crystal_sys::process::spawn_with_fd(&mut command, client.as_fd(), 3)?;
-    let exited = match crystal_sys::process::exit_notifier(&child) {
-        Ok(fd) => fd,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
+    let process = SessionChild::new(crystal_sys::process::spawn_with_fd(
+        &mut command,
+        client.as_fd(),
+        3,
+    )?)?;
     inner.attach_desktop(server);
-    Ok(ShellProcess {
-        child,
-        exited,
-        started: Instant::now(),
-    })
+    Ok(process)
+}
+
+fn spawn_debug_apps(inner: &InnerServer, options: &Options) -> std::io::Result<Vec<SessionChild>> {
+    let mut children = Vec::new();
+    for (executable, args) in &options.debug_apps {
+        let mut command = Command::new(executable);
+        command
+            .args(args)
+            .env("WAYLAND_DISPLAY", inner.display_name());
+        if options.deterministic {
+            command.env("CRYSTAL_DETERMINISTIC", "1");
+        }
+        if options.no_animations {
+            command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
+        }
+        children.push(SessionChild::new(command.spawn()?)?);
+    }
+    Ok(children)
 }
 
 fn sibling_executable(name: &str) -> PathBuf {
@@ -306,7 +360,7 @@ fn sibling_executable(name: &str) -> PathBuf {
 /// Restarts the shell with bounded exponential backoff.
 struct ShellSupervisor {
     enabled: bool,
-    process: Option<ShellProcess>,
+    process: Option<SessionChild>,
     restart_at: Option<Instant>,
     backoff: Duration,
 }
@@ -398,12 +452,21 @@ impl Scenario<'_> {
         if self.applied {
             return Ok(false);
         }
-        if self.options.debug_app.is_some() {
+        if !self.options.debug_apps.is_empty() {
+            if surfaces
+                .iter()
+                .filter(|surface| surface.kind == SurfaceKind::Application)
+                .count()
+                < self.options.debug_apps.len()
+            {
+                return Ok(false);
+            }
             // Wait until the app has drawn at the size Crystal configured.
             let configured = inner.new_window_size();
             let Some(surface) = surfaces.iter().find(|surface| {
                 surface.kind == SurfaceKind::Application
-                    && (surface.width, surface.height) == configured
+                    && (self.options.debug_apps.len() > 1
+                        || (surface.width, surface.height) == configured)
             }) else {
                 return Ok(false);
             };
@@ -487,6 +550,9 @@ impl Scenario<'_> {
                 && status_strip_ready
                 && phone_home_dock_ready
                 && (!opens_shell_panel || has(SurfaceKind::TrayPopup))
+                && (!self.options.open_desktop_menu
+                    || !self.options.deterministic
+                    || has(SurfaceKind::Overlay))
                 && ((!self.options.wait_for_notification
                     && self.options.startup_notifications.is_empty())
                     // The open centre lists notifications instead of a banner.
@@ -551,6 +617,7 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
         argb: surface.argb,
         decoration,
         glass_regions: surface.glass_regions,
+        history: surface.history,
     }
 }
 
@@ -565,7 +632,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     // initial window placement is derived from it.
     let (width, height) = backend.size();
     inner.set_output_size(width, height);
-    if options.maximize_debug_app
+    if options.floating
+        || options.maximize_debug_app
         || matches!(
             options.decoration_hover.as_deref(),
             Some("minimize" | "maximize")
@@ -575,36 +643,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let _ = inner.tick_animations(Instant::now() + Duration::from_secs(2));
     }
     println!("inner Wayland display: {}", inner.display_name());
-    let mut shell = ShellSupervisor::start(&inner, options)?;
-    let mut desktop_client = if options.deterministic {
-        None
-    } else {
-        match spawn_desktop(&inner, options) {
-            Ok(process) => Some(process),
-            Err(e) => {
-                eprintln!("crystal-lattice desktop: {e}");
-                None
-            }
-        }
-    };
-    let mut debug_child = options
-        .debug_app
-        .as_ref()
-        .map(|executable| {
-            let mut command = Command::new(executable);
-            command
-                .args(&options.debug_app_args)
-                .env("WAYLAND_DISPLAY", inner.display_name());
-            if options.deterministic {
-                command.env("CRYSTAL_DETERMINISTIC", "1");
-            }
-            if options.no_animations {
-                command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
-            }
-            command.spawn()
-        })
-        .transpose()?;
-    let mut launched = Vec::<Child>::new();
+    // Theme state exists before the shell connects: its first frames use
+    // the configured wallpaper's side, not a default.
     let mut desktop = DesktopState::new(width, height);
     desktop.set_damage_overlay(options.damage_overlay);
     desktop.set_debug_overlay(options.debug_overlay);
@@ -618,11 +658,35 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         |desktop: &mut DesktopState, inner: &InnerServer, config: &crystal_config::Config| {
             desktop.set_blur_radius(config.effective_blur_radius());
             desktop.set_accent(config.accent_rgb());
+            desktop.set_provisional_luma(
+                crystal_config::WallpaperPreset::parse(&config.wallpaper)
+                    .map(crystal_config::WallpaperPreset::nominal_luma),
+            );
             inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
         };
     apply_config(&mut desktop, &inner, config.current());
+    let mut shell = ShellSupervisor::start(&inner, options)?;
+    let mut desktop_client = if options.deterministic {
+        None
+    } else {
+        match spawn_desktop(&inner, options) {
+            Ok(process) => Some(process),
+            Err(e) => {
+                eprintln!("crystal-lattice desktop: {e}");
+                None
+            }
+        }
+    };
+    let mut debug_apps_pending =
+        options.deterministic && shell.enabled && !options.debug_apps.is_empty();
+    let mut debug_children = if debug_apps_pending {
+        Vec::new()
+    } else {
+        spawn_debug_apps(&inner, options)?
+    };
+    let mut launched = Vec::<Child>::new();
     let mut scenario = Scenario {
         options,
         applied: false,
@@ -630,7 +694,21 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         started: Instant::now(),
     };
     let mut surfaces_changed = true;
+    let mut capture_quiet_until = None;
+    let mut drag_frame = 0;
+    let mut drag_origin = (0.0, 0.0);
+    let exit_at = options.exit_delay.map(|delay| Instant::now() + delay);
     loop {
+        if exit_at.is_some_and(|at| Instant::now() >= at) {
+            break;
+        }
+        for process in &mut debug_children {
+            if let Some(status) = process.child.try_wait()? {
+                return Err(
+                    format!("debug app {} exited with {status}", process.child.id()).into(),
+                );
+            }
+        }
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
         }
@@ -698,11 +776,74 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let output_scale = backend.scale().max(1);
         inner.set_output_size(output_width, output_height);
         desktop.set_output_geometry(output_width, output_height, output_scale);
+        if options.acceptance_drag
+            && scenario.capture == Capture::Done
+            && !desktop.has_pending_damage()
+            && !backend.frame_pending()
+        {
+            let window = || {
+                inner
+                    .surfaces()
+                    .into_iter()
+                    .find(|surface| surface.kind == SurfaceKind::Application)
+                    .ok_or("drag window disappeared")
+            };
+            if drag_frame == 60 {
+                inner.forward_input(InputEvent::PointerButton {
+                    button: 0x110,
+                    pressed: false,
+                });
+                break;
+            }
+            let old = window()?;
+            drag_frame += 1;
+            let event = InputEvent::PointerMotion {
+                x: drag_origin.0 + f64::from(drag_frame + 5),
+                y: drag_origin.1,
+            };
+            inner.forward_input(event);
+            desktop.handle_input(event);
+            let new = window()?;
+            if old.x == new.x || old.y != new.y {
+                return Err("scripted drag did not move horizontally".into());
+            }
+            print!("drag");
+            for rect in
+                [old, new].map(|surface| crystal_comp::desktop::layer_damage(&layer(surface)))
+            {
+                print!(" {} {} {} {}", rect.x, rect.y, rect.width, rect.height);
+            }
+            println!();
+            surfaces_changed = true;
+        }
         let capture_waiting = options.capture.is_some() && scenario.capture == Capture::Waiting;
         if inner.take_wakeup() || surfaces_changed || capture_waiting {
             surfaces_changed = false;
             let mut surfaces = inner.surfaces();
+            // The shell reserves the work area before mapping its panel. Launch
+            // fixture apps after that reservation so their initial configure is stable.
+            let launch_debug_apps = debug_apps_pending
+                && inner.shell_ready()
+                && surfaces.iter().any(|s| s.kind == SurfaceKind::Panel)
+                && surfaces.iter().any(|s| s.kind == SurfaceKind::Wallpaper);
             if scenario.apply(&inner, &surfaces, shell.enabled)? {
+                if options.acceptance_drag
+                    && let Some(window) =
+                        surfaces.iter().find(|s| s.kind == SurfaceKind::Application)
+                {
+                    drag_origin = (f64::from(window.x + 80), f64::from(window.y - 15));
+                    let event = InputEvent::PointerMotion {
+                        x: drag_origin.0,
+                        y: drag_origin.1,
+                    };
+                    inner.forward_input(event);
+                    desktop.handle_input(event);
+                    inner.forward_input(InputEvent::PointerButton {
+                        button: 0x110,
+                        pressed: true,
+                    });
+                    scenario.started = Instant::now();
+                }
                 surfaces = inner.surfaces();
             }
             if scenario.capture == Capture::Waiting
@@ -720,6 +861,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_switcher(inner.switcher_scene());
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
+            if launch_debug_apps {
+                debug_children = spawn_debug_apps(&inner, options)?;
+                debug_apps_pending = false;
+            }
             desktop.set_debug_snapshot(DebugSnapshot {
                 surface_count: debug.surface_count,
                 focused_window: debug.focused_window,
@@ -731,9 +876,18 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if desktop.render(&mut backend)? {
             inner.presented();
+            if options.deterministic
+                && options.capture.is_some()
+                && scenario.capture != Capture::Done
+            {
+                // Let configure, theme, and frame events settle before recording
+                // a deterministic screenshot. Any new damage moves this deadline.
+                capture_quiet_until = Some(Instant::now() + CAPTURE_SETTLE);
+            }
         }
         if scenario.capture == Capture::Ready
             && !desktop.has_pending_damage()
+            && capture_quiet_until.is_none_or(|at| Instant::now() >= at)
             && let Some(path) = options.capture.as_deref()
         {
             let (width, height) = backend.size();
@@ -744,7 +898,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
             println!("captured {}", path.display());
         }
-        if backend.has_buffered_work() {
+        if backend.has_buffered_work()
+            || (options.acceptance_drag
+                && scenario.capture == Capture::Done
+                && !backend.frame_pending())
+        {
             continue;
         }
         let timeout = [
@@ -754,6 +912,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .restart_at
                 .map(|at| at.saturating_duration_since(Instant::now())),
             scenario.timeout(),
+            capture_quiet_until
+                .filter(|_| scenario.capture == Capture::Ready)
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .filter(|remaining| !remaining.is_zero()),
+            exit_at.map(|at| at.saturating_duration_since(Instant::now())),
         ]
         .into_iter()
         .flatten()
@@ -771,11 +934,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         {
             fds.push(PollFd::readable(process.exited.as_fd()));
         }
+        fds.extend(
+            debug_children
+                .iter()
+                .map(|process| PollFd::readable(process.exited.as_fd())),
+        );
         crystal_sys::poll::wait(&mut fds, timeout)?;
-    }
-    if let Some(mut child) = debug_child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
     }
     Ok(())
 }

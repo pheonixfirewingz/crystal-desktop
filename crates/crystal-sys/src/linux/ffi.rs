@@ -138,6 +138,7 @@ unsafe extern "C" {
     pub fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> i32;
     pub fn getpid() -> i32;
     pub fn getuid() -> u32;
+    pub fn mallopt(param: i32, value: i32) -> i32;
     pub fn getgid() -> u32;
     pub fn dup2(old: i32, new: i32) -> i32;
     pub fn posix_openpt(flags: i32) -> i32;

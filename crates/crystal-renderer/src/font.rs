@@ -276,6 +276,7 @@ pub struct SoftwareFont {
     raw_path: Path,
     filler: PathFiller,
     mask_scratch: AlphaMask,
+    contrast: Option<(u32, u16)>,
 }
 
 impl SoftwareFont {
@@ -294,6 +295,7 @@ impl SoftwareFont {
             raw_path: Path::new(),
             filler: PathFiller::new(),
             mask_scratch: AlphaMask::default(),
+            contrast: None,
         })
     }
 
@@ -524,6 +526,12 @@ impl SoftwareFont {
         }
     }
 
+    /// Enables the UI acceptance dump and updates the backdrop for transparent surfaces.
+    pub fn set_contrast_backdrop(&mut self, color: u32) {
+        let seen = self.contrast.map_or(0, |(_, seen)| seen);
+        self.contrast = Some((color, seen));
+    }
+
     /// Blends a laid-out [`TextRun`] at `(x, top)` onto `canvas` with
     /// gamma-correct coverage, returning the final pen X coordinate (`x + run.width`).
     pub fn draw_run(
@@ -541,14 +549,37 @@ impl SoftwareFont {
         for positioned in &run.glyphs {
             let mask = self.glyph_mask(run.face, GlyphId(positioned.glyph_id), run.pixel_size);
             if mask.width > 0 && mask.height > 0 {
-                canvas.blit_mask_gamma(
-                    x + positioned.x + mask.left,
-                    baseline + positioned.y - mask.top,
-                    mask.width,
-                    mask.height,
-                    &mask.alpha,
-                    color,
-                );
+                let left = x + positioned.x + mask.left;
+                let top = baseline + positioned.y - mask.top;
+                if let Some((backdrop, seen)) = self.contrast.as_mut()
+                    && let Some(rect) = canvas.clip.intersect(Rect {
+                        x: left,
+                        y: top,
+                        width: mask.width,
+                        height: mask.height,
+                    })
+                    && color >> 24 != 0
+                {
+                    let x = rect.x as usize + rect.width as usize / 2;
+                    let y = rect.y as usize + rect.height as usize / 2;
+                    let background =
+                        crate::over(canvas.pixels[y * canvas.width as usize + x], *backdrop);
+                    let alpha = color >> 24;
+                    let rgb = [16, 8, 0]
+                        .map(|shift| ((((color >> shift) & 255) * 255 / alpha).min(255)) as u8);
+                    let fg = crate::rgb_luma(rgb);
+                    let bg = crate::rgb_luma([16, 8, 0].map(|shift| (background >> shift) as u8));
+                    let side = |luma| u32::from(luma >= 0.5) + u32::from(luma > 0.5);
+                    let bit = 1 << (3 * side(fg) + side(bg));
+                    if *seen & bit == 0 {
+                        *seen |= bit;
+                        eprintln!(
+                            "crystal-contrast {} {fg:.9} {bg:.9} {color:08x} {background:08x}",
+                            std::env::args().next().unwrap_or_default()
+                        );
+                    }
+                }
+                canvas.blit_mask_gamma(left, top, mask.width, mask.height, &mask.alpha, color);
             }
         }
         x + run.width
@@ -967,12 +998,14 @@ pub fn default_font_path() -> Option<PathBuf> {
     )
 }
 
-/// Returns the default monospace font path: Geist Mono, then JetBrains Mono,
+/// Returns the default monospace font path: `CRYSTAL_MONO_FONT` (if set and
+/// valid), then Geist Mono, JetBrains Mono,
 /// DejaVu Sans Mono, and Adwaita/Liberation Mono.
 pub fn default_mono_font_path() -> Option<PathBuf> {
+    let override_path = std::env::var_os("CRYSTAL_MONO_FONT").map(PathBuf::from);
     let roots = font_search_roots();
     resolve_font_path(
-        None,
+        override_path.as_deref(),
         &roots,
         &[MONO_GEIST, MONO_JETBRAINS, MONO_DEJAVU, MONO_FALLBACK],
     )

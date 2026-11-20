@@ -79,7 +79,7 @@ cargo fmt --all -- --check
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p crystal-acceptance -- --audit-lock
-cargo run -p crystal-acceptance -- --golden-dir DIR [--update]   # live Wayland session
+cargo run -p crystal-acceptance   # isolated scale-1 Wayland session
 ```
 
 Build output goes to the LunaOS top-level `target/`. Do not hard-code

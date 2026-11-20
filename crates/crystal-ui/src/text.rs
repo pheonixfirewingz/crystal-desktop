@@ -246,17 +246,25 @@ impl TextLayout {
 /// glyph cache).
 pub struct TextEngine {
     font: SoftwareFont,
+    contrast_dump: bool,
 }
 
 impl TextEngine {
     pub fn open_default() -> io::Result<Self> {
-        Ok(Self {
-            font: SoftwareFont::open_default()?,
-        })
+        Ok(Self::from_font(SoftwareFont::open_default()?))
     }
 
     pub fn from_font(font: SoftwareFont) -> Self {
-        Self { font }
+        Self {
+            font,
+            contrast_dump: std::env::var_os("CRYSTAL_TEST_CONTRAST").is_some(),
+        }
+    }
+
+    pub(crate) fn set_contrast_backdrop(&mut self, color: u32) {
+        if self.contrast_dump {
+            self.font.set_contrast_backdrop(color);
+        }
     }
 
     pub fn font(&self) -> &SoftwareFont {

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Crystal
+Comment=Crystal desktop (LunaOS, dogfood build)
+Exec=@SESSION@
+Type=Application
+DesktopNames=Crystal

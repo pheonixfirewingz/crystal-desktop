@@ -357,6 +357,15 @@ mod tests {
             );
             let derived = Tokens::derive(luma, None, None, true);
             assert_eq!(derived.side, expected_side, "{name} side");
+            // The compositor themes clients from this constant until the
+            // wallpaper surface arrives; it must match what is drawn.
+            let nominal = crystal_config::WallpaperPreset::parse(name)
+                .expect("preset")
+                .nominal_luma();
+            assert!(
+                (nominal - luma).abs() < 0.01,
+                "{name} nominal luma {nominal} drifted from measured {luma}"
+            );
         }
     }
 

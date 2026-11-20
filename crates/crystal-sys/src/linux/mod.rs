@@ -197,6 +197,20 @@ pub mod process {
         // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
         Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
     }
+
+    pub fn return_large_allocations() -> io::Result<()> {
+        // glibc raises its mmap threshold after the first large free and then
+        // keeps freed surface buffers in the heap. A fixed threshold makes
+        // every block of 128 KiB or more an mmap that is unmapped on free.
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: mallopt only adjusts allocator tunables; it is called
+        // before the caller starts other threads.
+        if unsafe { ffi::mallopt(M_MMAP_THRESHOLD, 128 * 1024) } == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("mallopt(M_MMAP_THRESHOLD) failed"))
+        }
+    }
 }
 
 pub mod poll {

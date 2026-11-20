@@ -141,6 +141,10 @@ pub mod process {
     pub fn exit_notifier(child: &Child) -> io::Result<crate::fd::OwnedFd> {
         luna_gap!("a task handle registrable in WAIT_SET for exit (pidfd equivalent)")
     }
+
+    pub fn return_large_allocations() -> io::Result<()> {
+        luna_gap!("a libc malloc tunable that unmaps freed large blocks (M_MMAP_THRESHOLD)")
+    }
 }
 
 pub mod pty {

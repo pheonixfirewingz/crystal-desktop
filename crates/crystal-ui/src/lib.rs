@@ -796,6 +796,7 @@ impl<Msg> SurfaceState<Msg> {
         self.damage.clip_to(bounds);
         if !self.damage.as_slice().is_empty() {
             let (w, h) = self.viewport_px;
+            text.set_contrast_backdrop(self.theme.tokens().window);
             for &dmg in self.damage.as_slice() {
                 clear_rect(pixels, w, dmg, bg);
                 let mut canvas = Canvas::new(pixels, w, h);

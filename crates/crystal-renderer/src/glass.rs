@@ -395,9 +395,10 @@ impl Canvas<'_> {
             cache.hits += 1;
         }
         let blurred = &cache.entries[&key].pixels;
+        let mask = PreparedMask::new(rect, mask);
         for y in target.y..target.y + target.height as i32 {
             for x in target.x..target.x + target.width as i32 {
-                let coverage = mask_coverage(rect, mask, x, y);
+                let coverage = mask.coverage(x, y);
                 if coverage == 0 {
                     continue;
                 }
@@ -430,24 +431,39 @@ impl Canvas<'_> {
         {
             return;
         }
-        let max_sx = (cache.small_width - 1) as f32;
-        let max_sy = (cache.small_height - 1) as f32;
+        let mask = PreparedMask::new(rect, mask);
+        let (small_width, small_height) = (cache.small_width, cache.small_height);
+        let small = &cache.small_pixels;
+        // Output pixel x samples the ¼-scale cache at (x + 0.5) / 4 - 0.5;
+        // in 1/256 units that is 64x - 96, clamped to the cache.
+        let max_x = (small_width as i32 - 1) << 8;
+        let max_y = (small_height as i32 - 1) << 8;
         for y in target.y..target.y + target.height as i32 {
-            let sy = ((y as f32 + 0.5) * 0.25 - 0.5).clamp(0.0, max_sy);
+            let fixed_y = (y * 64 - 96).clamp(0, max_y);
+            let y0 = (fixed_y >> 8) as usize;
+            let y1 = (y0 + 1).min(small_height as usize - 1);
+            let fy = (fixed_y & 255) as u32;
+            let (row0, row1) = (y0 * small_width as usize, y1 * small_width as usize);
+            let destination = y as usize * self.width as usize;
             for x in target.x..target.x + target.width as i32 {
-                let coverage = mask_coverage(rect, mask, x, y);
+                let coverage = mask.coverage(x, y);
                 if coverage == 0 {
                     continue;
                 }
-                let sx = ((x as f32 + 0.5) * 0.25 - 0.5).clamp(0.0, max_sx);
-                let blurred_px = crate::bilinear_sample(
-                    &cache.small_pixels,
-                    cache.small_width,
-                    cache.small_height,
-                    sx,
-                    sy,
+                let fixed_x = (x * 64 - 96).clamp(0, max_x);
+                let x0 = (fixed_x >> 8) as usize;
+                let x1 = (x0 + 1).min(small_width as usize - 1);
+                let blurred_px = crate::bilinear_mix(
+                    [
+                        small[row0 + x0],
+                        small[row0 + x1],
+                        small[row1 + x0],
+                        small[row1 + x1],
+                    ],
+                    (fixed_x & 255) as u32,
+                    fy,
                 );
-                let index = y as usize * self.width as usize + x as usize;
+                let index = destination + x as usize;
                 self.pixels[index] = mix(self.pixels[index], blurred_px, coverage);
             }
         }
@@ -456,20 +472,38 @@ impl Canvas<'_> {
     }
 }
 
-fn mask_coverage(rect: Rect, mask: GlassMask<'_>, x: i32, y: i32) -> u8 {
-    match mask {
-        GlassMask::Rounded { top, bottom } => {
-            let radius = if y < rect.y + rect.height as i32 / 2 {
-                top
-            } else {
-                bottom
-            };
-            rounded_coverage(rect, radius, x, y)
+/// A [`GlassMask`] with its per-shape work done once, outside pixel loops.
+enum PreparedMask<'a> {
+    Rounded { rect: Rect, top: u32, bottom: u32 },
+    Corners(crate::CornerMask),
+    Alpha { rect: Rect, alpha: &'a [u32] },
+}
+
+impl<'a> PreparedMask<'a> {
+    fn new(rect: Rect, mask: GlassMask<'a>) -> Self {
+        match mask {
+            GlassMask::Rounded { top, bottom } => Self::Rounded { rect, top, bottom },
+            GlassMask::Corners(radii) => Self::Corners(crate::CornerMask::new(rect, radii)),
+            GlassMask::Alpha(alpha) => Self::Alpha { rect, alpha },
         }
-        GlassMask::Corners(radii) => crate::rounded_corners_coverage(rect, radii, x, y),
-        GlassMask::Alpha(alpha) => {
-            let index = (y - rect.y) as usize * rect.width as usize + (x - rect.x) as usize;
-            ((alpha[index] >> 24).saturating_sub(ALPHA_MASK_THRESHOLD) * 4).min(255) as u8
+    }
+
+    #[inline]
+    fn coverage(&self, x: i32, y: i32) -> u8 {
+        match *self {
+            Self::Rounded { rect, top, bottom } => {
+                let radius = if y < rect.y + rect.height as i32 / 2 {
+                    top
+                } else {
+                    bottom
+                };
+                rounded_coverage(rect, radius, x, y)
+            }
+            Self::Corners(ref mask) => mask.coverage(x, y),
+            Self::Alpha { rect, alpha } => {
+                let index = (y - rect.y) as usize * rect.width as usize + (x - rect.x) as usize;
+                ((alpha[index] >> 24).saturating_sub(ALPHA_MASK_THRESHOLD) * 4).min(255) as u8
+            }
         }
     }
 }

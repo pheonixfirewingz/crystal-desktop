@@ -298,7 +298,7 @@ const WALLS = {
   snow: { name: 'Snow', L: 0.90, kind: 'Gradient' }, nebula: { name: 'Nebula', L: 0.06, kind: 'Image' },
 };
 const SIDE = {
-  bright: { '--text': '#15171c', '--text-2': '#4f5462', '--text-3': '#80858f', '--hover': 'rgba(20,30,60,0.07)', '--press': 'rgba(20,30,60,0.12)',
+  bright: { '--text': '#15171c', '--text-2': '#4f5462', '--text-3': '#747982', '--hover': 'rgba(20,30,60,0.07)', '--press': 'rgba(20,30,60,0.12)',
     '--edge': 'rgba(20,30,60,0.11)', '--rim': 'rgba(255,255,255,0.95)', '--shade': 'rgba(20,30,60,0.06)', '--shadow': 'rgba(24,32,64,0.18)',
     '--win': '#f6f7fa', '--win-2': '#eceef3', '--accent': '#0a66e8', '--on-accent': '#ffffff', '--ok': '#1f9d55', '--warn': '#d97a00', '--err': '#d93a2f' },
   dim: { '--text': '#f2f3f6', '--text-2': '#b4b8c3', '--text-3': '#80848f', '--hover': 'rgba(255,255,255,0.09)', '--press': 'rgba(255,255,255,0.15)',

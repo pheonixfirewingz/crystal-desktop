@@ -374,6 +374,8 @@ fn save_note(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // Surface buffers are large; give them back to the system when freed.
+    let _ = crystal_sys::process::return_large_allocations();
     let path = std::env::args_os().nth(1).map_or_else(
         || {
             std::env::var_os("HOME")

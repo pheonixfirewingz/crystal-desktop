@@ -312,7 +312,7 @@ impl Tokens {
                 0xffec_eef3,
                 0xff15_171c,
                 0xff4f_5462,
-                0xff80_858f,
+                0xff74_7982,
                 rgba_f([255, 255, 255], 0.70),
                 0xff0a_66e8,
                 0xffff_ffff,
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(bright.window_2, 0xffec_eef3);
         assert_eq!(bright.text, 0xff15_171c);
         assert_eq!(bright.text_2, 0xff4f_5462);
-        assert_eq!(bright.text_3, 0xff80_858f);
+        assert_eq!(bright.text_3, 0xff74_7982);
         assert_eq!(bright.accent, 0xff0a_66e8);
         assert_eq!(bright.on_accent, 0xffff_ffff);
         assert_eq!(bright.close_hover, 0xffc4_2b1c);

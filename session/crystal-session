@@ -1,0 +1,21 @@
+#!/bin/sh
+# Crystal desktop session. The display manager (greetd/tuigreet here) starts
+# this on its VT after login; logind has already set XDG_RUNTIME_DIR and
+# given the seat's DRM and input devices to the user.
+set -u
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Crystal
+export XDG_SESSION_DESKTOP=crystal
+unset WAYLAND_DISPLAY DISPLAY
+: "${DBUS_SESSION_BUS_ADDRESS:=unix:path=${XDG_RUNTIME_DIR:?}/bus}"
+export DBUS_SESSION_BUS_ADDRESS
+
+bin="${CRYSTAL_HOME:-$HOME/.local/lib/crystal}"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/crystal"
+mkdir -p "$state"
+# Keep the previous session's log for crash reports.
+[ -f "$state/session.log" ] && mv -f "$state/session.log" "$state/session.log.old"
+
+# Leaving the session (Start › Power › Log out, or a crash) returns to the
+# greeter. Ctrl+Alt+F1..F12 switches VTs at any time.
+exec "$bin/crystal-comp" --backend drm "$@" >"$state/session.log" 2>&1

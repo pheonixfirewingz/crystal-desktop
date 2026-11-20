@@ -1,0 +1,27 @@
+#!/bin/sh
+# Builds Crystal in release mode and installs it as a login session for the
+# current user. Re-run after pulling changes; the running session keeps its
+# own copy of the binaries until you log out.
+#
+#   session/install.sh           build, install binaries and launcher
+#   session/install.sh --system  also register the session with the greeter
+#                                (writes /usr/share/wayland-sessions, sudo)
+set -eu
+cd "$(dirname "$0")/.."
+bins="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl"
+cargo build --release $(for b in $bins; do printf ' -p %s' "$b"; done)
+target="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release"
+
+lib="$HOME/.local/lib/crystal"
+mkdir -p "$lib.new" "$HOME/.local/bin"
+for b in $bins; do install -m 755 "$target/$b" "$lib.new/$b"; done
+# Swap the whole directory so a half-copied install never runs.
+rm -rf "$lib.old"; [ -d "$lib" ] && mv "$lib" "$lib.old"; mv "$lib.new" "$lib"; rm -rf "$lib.old"
+install -m 755 session/crystal-session "$HOME/.local/bin/crystal-session"
+echo "installed to $lib and $HOME/.local/bin/crystal-session"
+
+if [ "${1:-}" = "--system" ]; then
+    sed "s|@SESSION@|$HOME/.local/bin/crystal-session|" session/crystal.desktop |
+        sudo install -m 644 /dev/stdin /usr/share/wayland-sessions/crystal.desktop
+    echo "registered /usr/share/wayland-sessions/crystal.desktop"
+fi
