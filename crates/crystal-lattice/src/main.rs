@@ -15,6 +15,7 @@ use crystal_ui::{
     event::{Key, KeyEvent},
     geom::Point,
     tree::Node,
+    userdirs::{self, UserDir},
     widgets::{Dialog, Drawer, InlineRename, MenuAnchor, MenuEvent, MenuResult, MenuState},
 };
 use files::{Entry, data_home, unique_destination};
@@ -42,6 +43,7 @@ enum Msg {
     Scroll(f32),
     Grid(bool),
     Sort(bool),
+    ShowHidden,
     Context(Target, Point),
     Menu(MenuEvent),
     Action(Action),
@@ -80,6 +82,8 @@ enum Action {
 struct Lattice {
     home: PathBuf,
     trash: PathBuf,
+    /// The XDG user directories that exist, for Places and folder emblems.
+    user_dirs: Vec<(UserDir, PathBuf)>,
     tabs: Vec<PathBuf>,
     active: usize,
     entries: Vec<Entry>,
@@ -126,6 +130,11 @@ impl Lattice {
     }
 
     fn reload(&mut self) -> io::Result<()> {
+        // User directories live in home: re-read them when it changes, so a
+        // new ~/Music shows up in Places.
+        if self.path() == self.home {
+            self.user_dirs = userdirs::load(&self.home);
+        }
         self.entries = files::read_entries(self.path(), self.show_hidden || self.in_trash())?;
         if self.sort_date {
             self.entries
@@ -410,6 +419,17 @@ impl Lattice {
                 self.sort_date = date;
                 self.reload()?;
             }
+            Msg::ShowHidden => {
+                let _ = self.config.reload();
+                let mut config = self.config.current().clone();
+                let next = !config.show_hidden_files();
+                config.set_show_hidden_files(next);
+                self.config.save(config).map_err(io::Error::other)?;
+                self.show_hidden = next;
+                if self.desktop.is_none() || files::is_directory(self.path()) {
+                    self.reload()?;
+                }
+            }
             Msg::Context(target, point) => {
                 let point = cx.pointer().unwrap_or(point);
                 self.breakpoint = cx.breakpoint().unwrap_or(self.breakpoint);
@@ -543,6 +563,13 @@ impl App for Lattice {
             if self.config_watch.changed().unwrap_or(false) && self.config.reload().unwrap_or(false)
             {
                 self.apply_motion(cx);
+                let show_hidden = self.config.current().show_hidden_files();
+                if self.show_hidden != show_hidden {
+                    self.show_hidden = show_hidden;
+                    if self.desktop.is_none() || files::is_directory(self.path()) {
+                        let _ = self.reload();
+                    }
+                }
                 return Redraw::View;
             }
             return Redraw::None;
@@ -684,11 +711,6 @@ impl App for Lattice {
             }
             return Some(Redraw::None);
         }
-        if modifiers.ctrl && key.code == 35 {
-            self.show_hidden = !self.show_hidden;
-            let result = self.reload().map(|()| Redraw::View);
-            return Some(self.report(result));
-        }
         let selected = self.selected.clone();
         let action = Msg::Action;
         let msg = match (key.key, modifiers.ctrl, modifiers.shift, modifiers.alt) {
@@ -698,6 +720,7 @@ impl App for Lattice {
             }
             (Key::Raw(20), true, false, false) if self.desktop.is_none() => Msg::NewTab(None),
             (Key::Raw(17), true, false, false) => Msg::CloseTab(self.active),
+            (Key::Raw(35), true, false, false) => Msg::ShowHidden,
             (Key::Raw(49), true, true, false) => Msg::New(true),
             (Key::Raw(46), true, true, false) => action(Action::CopyPath(
                 selected.unwrap_or_else(|| self.path().into()),
@@ -758,8 +781,14 @@ fn main() -> io::Result<()> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
     }
+    let user_dirs = userdirs::load(&home);
     let initial = if desktop {
-        initial.unwrap_or_else(|| home.join("Desktop"))
+        initial.unwrap_or_else(|| {
+            user_dirs
+                .iter()
+                .find(|(dir, _)| *dir == UserDir::Desktop)
+                .map_or_else(|| home.join("Desktop"), |(_, path)| path.clone())
+        })
     } else {
         fs::canonicalize(initial.unwrap_or_else(|| home.clone()))?
     };
@@ -770,16 +799,18 @@ fn main() -> io::Result<()> {
     let config_watch =
         crystal_config::ConfigWatcher::new(config.path()).map_err(io::Error::other)?;
     let now = Instant::now();
+    let home = fs::canonicalize(&home).unwrap_or(home);
     let mut app = Lattice {
         home,
         trash,
+        user_dirs,
         tabs: vec![initial],
         active: 0,
         entries: Vec::new(),
         selected: None,
         grid: true,
         sort_date: false,
-        show_hidden: false,
+        show_hidden: config.current().show_hidden_files(),
         collapsed: [false; 2],
         watch: None,
         watching_parent: false,

@@ -265,6 +265,23 @@ parent ownership and are composed relative to their parent; decoration requests
 negotiate Crystal's server-side mode; viewport source/destination state is
 validated and retained per surface.
 
+`wp_presentation` reports when each content update reached the screen, on
+`CLOCK_MONOTONIC`, with the frame's sequence number, for video players and
+games that pace themselves. The time is sampled when the frame is
+submitted, so it carries no vsync or hardware-clock flags. A second commit
+before the frame discards the first update's feedback, as does destroying
+the surface.
+
+`xdg_wm_dialog_v1` and `xdg_toplevel.set_parent` make dialogs: they float,
+open centred over their parent, stay stacked above it, and a modal dialog
+takes its parent's focus. `xdg_toplevel_icon_manager_v1` (preferred size
+48) lets a window set its own icon: Crystal reads the best-fitting SHM
+buffer once, when the icon is assigned, and keeps it at 48px (9 KiB) or
+smaller, plus a 16px copy for the title bar. The taskbar uses it, or the
+stock icon name, for apps without a logo. `xdg_toplevel_drag_manager_v1`
+moves a window with a drag-and-drop operation (tearing out a browser tab)
+and leaves it out of drop-target hit testing.
+
 `wl_data_device_manager` provides clipboard sources, MIME offers, selection
 replacement/cancellation, and cross-client transfers. Transfer descriptors are
 forwarded directly to the selection owner through SCM_RIGHTS, so Crystal never

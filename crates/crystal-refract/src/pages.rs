@@ -1,34 +1,34 @@
 use crate::gui::{Msg, Refract};
 use crystal_ui::ViewCx;
 use crystal_ui::icon::IconName;
-use crystal_ui::layout::{Align, Column, Grid, Row};
+use crystal_ui::layout::{Column, Grid, Row};
 use crystal_ui::theme::Side;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::*;
 use crystal_ui::widgets::{Avatar, Button, DiagramKind, Icon, Logo, Slider, radio_cards};
 
-type Item = Node<Msg>;
+pub(crate) type Item = Node<Msg>;
 const APPS_PER_PAGE: usize = 24;
 
-fn shown(label: &str, text: impl Into<String>) -> Item {
+pub(crate) fn shown(label: &str, text: impl Into<String>) -> Item {
     row(label, value(text))
 }
-fn change(key: &'static str, on: bool) -> Msg {
+pub(crate) fn change(key: &'static str, on: bool) -> Msg {
     Msg::Set(key, if on { "on" } else { "off" }.into())
 }
-fn toggle(label: &str, key: &'static str, on: bool) -> Item {
+pub(crate) fn toggle(label: &str, key: &'static str, on: bool) -> Item {
     row(label, switch(on, change(key, !on)))
 }
-fn action(label: &str, title: &str, msg: Msg) -> Item {
+pub(crate) fn action(label: &str, title: &str, msg: Msg) -> Item {
     row(label, Node::button(Button::new(title).on_click(msg)))
 }
-fn section(rows: Vec<Item>, note: &str) -> Item {
+pub(crate) fn section(rows: Vec<Item>, note: &str) -> Item {
     Node::column(Column::new(vec![group(rows), footnote(note)]).with_gap(6.0)).fill_width()
 }
-fn graphic(icon: IconName) -> Item {
+pub(crate) fn graphic(icon: IconName) -> Item {
     Node::icon(Icon::new(icon).with_size(46.0))
 }
-fn percent(key: &'static str, fraction: f32) -> Msg {
+pub(crate) fn percent(key: &'static str, fraction: f32) -> Msg {
     let value = (fraction * 100.0).round() as u8;
     Msg::Slide(
         key,
@@ -45,7 +45,7 @@ fn wall_name(preset: crystal_config::WallpaperPreset) -> String {
 }
 
 impl Refract {
-    fn slider(&self, label: &str, key: &str, value: u8, to_msg: fn(f32) -> Msg) -> Item {
+    pub(crate) fn slider(&self, label: &str, key: &str, value: u8, to_msg: fn(f32) -> Msg) -> Item {
         let value = self
             .slider
             .filter(|(active, _)| *active == key)
@@ -61,7 +61,13 @@ impl Refract {
         )
     }
 
-    fn choice(&self, label: &str, key: &'static str, current: &str, choices: &[&str]) -> Item {
+    pub(crate) fn choice(
+        &self,
+        label: &str,
+        key: &'static str,
+        current: &str,
+        choices: &[&str],
+    ) -> Item {
         self.choices(
             label,
             key,
@@ -70,7 +76,7 @@ impl Refract {
         )
     }
 
-    fn choices<'a>(
+    pub(crate) fn choices<'a>(
         &self,
         label: &str,
         key: &'static str,
@@ -129,122 +135,11 @@ impl Refract {
         let choice = |label, key, choices: &[&str]| {
             self.choice(label, key, c.preference(key, choices[0]), choices)
         };
-        let range = |label, key, default, update| {
-            self.slider(label, key, p(key, default).parse().unwrap_or(0), update)
-        };
         let unavailable = "Unavailable on this system";
         match self.page() {
-            "wifi" => {
-                let mut content = vec![group(vec![toggle("Wi-Fi", "wifi", c.quick.wifi)])];
-                if c.quick.wifi {
-                    let mut networks = vec![shown(
-                        "Current network",
-                        self.hardware.ssid.as_deref().unwrap_or("Not connected"),
-                    )];
-                    for network in &self.hardware.networks {
-                        networks.push(row(
-                            &network.name,
-                            Node::row(
-                                Row::new(vec![
-                                    signal_bars(network.signal),
-                                    Node::button(
-                                        Button::new(if network.secured {
-                                            "Join secured"
-                                        } else {
-                                            "Join"
-                                        })
-                                        .on_click(Msg::Join(network.bssid.clone())),
-                                    ),
-                                ])
-                                .with_gap(6.0)
-                                .with_align(Align::Center),
-                            ),
-                        ));
-                    }
-                    networks.push(action("Other network…", "Join", Msg::OtherNetwork));
-                    if let Some(error) = &self.hardware.wifi_error {
-                        networks.push(footnote(error));
-                    }
-                    content.push(section(
-                        networks,
-                        "Crystal requests scans when this page is open.",
-                    ));
-                }
-                content.push(group(vec![
-                    flag("Ask to join new networks", "ask_join", true),
-                    shown(
-                        "Known networks",
-                        format!("{} saved", self.hardware.known_networks),
-                    ),
-                ]));
-                content
-            }
-            "bluetooth" => {
-                let mut content = vec![group(vec![toggle(
-                    "Bluetooth",
-                    "bluetooth",
-                    c.quick.bluetooth,
-                )])];
-                if c.quick.bluetooth {
-                    let mut rows = Vec::new();
-                    if let Some(bluetooth) = &self.hardware.bluetooth {
-                        for device in &bluetooth.devices {
-                            let (icon, kind) = match device.kind.as_str() {
-                                "audio-headphones" | "audio-headset" => {
-                                    (IconName::Headphones, "Headphones")
-                                }
-                                "input-keyboard" => (IconName::Keyboard, "Keyboard"),
-                                "input-mouse" => (IconName::ComputerMouse, "Mouse"),
-                                _ => (IconName::Bluetooth, "Bluetooth device"),
-                            };
-                            let status = if device.connected {
-                                device.battery.map_or_else(
-                                    || "Connected".into(),
-                                    |battery| format!("Connected · battery {battery}%"),
-                                )
-                            } else {
-                                "Not connected".into()
-                            };
-                            rows.push(crystal_ui::widgets::list_row(
-                                Node::icon(Icon::new(icon).with_size(20.0)),
-                                &device.name,
-                                &format!("{kind} · {status}"),
-                                false,
-                                Msg::BluetoothDevice(device.path.clone()),
-                            ));
-                        }
-                        if let Some(error) = &bluetooth.error {
-                            rows.push(footnote(error));
-                        }
-                    }
-                    if let Some(error) = &self.hardware.bluetooth_error {
-                        rows.push(footnote(error));
-                    }
-                    if rows.is_empty() {
-                        rows.push(shown("Devices", "No devices found"));
-                    }
-                    content.push(section(rows, "Discovery runs while this page is open."));
-                }
-                content
-            }
-            "network" => vec![
-                section(
-                    vec![
-                        flag("Airplane mode", "airplane", false),
-                        shown("Ethernet", self.hardware.ethernet()),
-                        flag("VPN · Home", "vpn", false),
-                    ],
-                    "Airplane mode turns Wi-Fi and Bluetooth off together.",
-                ),
-                section(
-                    vec![
-                        flag("Metered connection", "metered", false),
-                        shown("Host name", &self.hardware.hostname),
-                        shown("IP address", self.hardware.address()),
-                    ],
-                    "Metered connections pause updates and background syncing where supported.",
-                ),
-            ],
+            "wifi" => self.wifi_page(c),
+            "bluetooth" => self.bluetooth_page(),
+            "network" => self.network_page(c),
             "notifications" => {
                 let mut apps: Vec<_> = self
                     .hardware
@@ -320,52 +215,7 @@ impl Refract {
                     ]),
                 ]
             }
-            "sound" => vec![
-                section(
-                    vec![
-                        self.slider(
-                            "Output volume",
-                            "volume",
-                            self.hardware
-                                .sink
-                                .as_ref()
-                                .map_or(c.quick.volume, |s| s.percent().min(100) as u8),
-                            |v| percent("volume", v),
-                        ),
-                        toggle(
-                            "Mute",
-                            "mute",
-                            self.hardware
-                                .sink
-                                .as_ref()
-                                .map_or(p("mute", "off") == "on", |s| s.muted),
-                        ),
-                        shown(
-                            "Output",
-                            self.hardware
-                                .sink
-                                .as_ref()
-                                .map_or("Default sink unavailable", |s| s.name.as_str()),
-                        ),
-                    ],
-                    "The mixer runs only while something plays.",
-                ),
-                group(vec![
-                    choice("Input", "input", &["Default microphone", "Headset"]),
-                    range("Input volume", "input_volume", "70", |v| {
-                        percent("input_volume", v)
-                    }),
-                ]),
-                group(vec![
-                    choice(
-                        "Alert sound",
-                        "alert_sound",
-                        &["Crystal", "Chime", "Pop", "None"],
-                    ),
-                    flag("Play feedback when volume changes", "volume_feedback", true),
-                    flag("Mono audio", "mono_audio", false),
-                ]),
-            ],
+            "sound" => self.sound_page(c),
             "appearance" => {
                 let luma = cx.tokens().luma;
                 let look = if cx.tokens().side == Side::Bright {
@@ -468,7 +318,17 @@ impl Refract {
                     "Smoked glass · light text"
                 };
                 vec![
-                    hero(wallpaper_preview(&c.wallpaper), &name, look),
+                    hero(
+                        match &self.custom_preview {
+                            Some((_, thumbnail)) => thumbnail
+                                .node(10.0)
+                                .width_px(crate::gui::WALLPAPER_PREVIEW.0)
+                                .height_px(crate::gui::WALLPAPER_PREVIEW.1),
+                            None => wallpaper_preview(&c.wallpaper),
+                        },
+                        &name,
+                        look,
+                    ),
                     section(
                         vec![
                             stacked_row(
@@ -478,57 +338,13 @@ impl Refract {
                                         .with_gap(8.0),
                                 ),
                             ),
-                            action("Wallpaper file", "Choose PNG…", Msg::WallpaperFile),
+                            action("Wallpaper file", "Browse…", Msg::WallpaperFile),
                         ],
                         "Gradient wallpapers are drawn at the screen resolution.",
                     ),
                 ]
             }
-            "display" => {
-                let mut display = vec![
-                    self.slider(
-                        "Brightness",
-                        "brightness",
-                        self.hardware.brightness.unwrap_or(c.quick.brightness),
-                        |v| percent("brightness", v),
-                    ),
-                    flag("Night light", "night_light", false),
-                ];
-                if p("night_light", "off") == "on" {
-                    display.extend([
-                        range("Warmth", "warmth", "40", |v| percent("warmth", v)),
-                        choice(
-                            "Schedule",
-                            "night_schedule",
-                            &["Sunset to sunrise", "22:00 to 07:00", "Manual"],
-                        ),
-                    ]);
-                }
-                vec![
-                    group(display),
-                    section(
-                        vec![
-                            choice(
-                                "Resolution",
-                                "resolution",
-                                &["System default", "1920 × 1080", "1280 × 720"],
-                            ),
-                            shown("Scale", format!("{:.0}%", cx.scale().factor() * 100.0)),
-                            choice("Refresh rate", "refresh", &["60 Hz", "120 Hz"]),
-                            shown("Turn off screen", "After 5 minutes"),
-                        ],
-                        "Crystal draws only when something changes.",
-                    ),
-                    section(
-                        vec![
-                            shown("Screens", "1"),
-                            shown("Scanout memory", "Depends on output resolution"),
-                            shown("Memory ceiling", "128 MB at 1080p"),
-                        ],
-                        "Multiple screens arrive in v3.",
-                    ),
-                ]
-            }
+            "display" => self.display_page(c, cx),
             "accessibility" => vec![
                 group(vec![
                     choice("Text size", "text_size", &["Default", "Large", "Larger"]),
@@ -558,55 +374,7 @@ impl Refract {
                     shown("Screen reader", "Not installed"),
                 ]),
             ],
-            "battery" => {
-                let (charge, detail) = self.hardware.battery.as_ref().map_or_else(
-                    || ("No battery".into(), String::new()),
-                    |b| {
-                        let detail = if b.charging {
-                            "Plugged in".into()
-                        } else {
-                            b.minutes_left.map_or_else(
-                                || "Discharging".into(),
-                                |m| format!("About {} h {} min left", m / 60, m % 60),
-                            )
-                        };
-                        (format!("{}%", b.percent), detail)
-                    },
-                );
-                vec![
-                    hero(graphic(IconName::BatteryThreeQuarters), &charge, &detail),
-                    section(
-                        vec![
-                            toggle("Power saver", "power_saver", c.quick.power_saver),
-                            self.choice(
-                                "Turn on power saver at",
-                                "auto_saver",
-                                p("auto_saver", "15%"),
-                                &["10%", "15%", "20%", "Never"],
-                            ),
-                        ],
-                        "Power saver turns off glass and motion and caps the frame rate at 30 Hz.",
-                    ),
-                    group(vec![
-                        shown(
-                            "Battery health",
-                            self.hardware
-                                .battery
-                                .and_then(|b| b.health_percent)
-                                .map_or_else(
-                                    || unavailable.to_owned(),
-                                    |percent| format!("{percent}% of design capacity"),
-                                ),
-                        ),
-                        flag("Limit charging to 80%", "charge_limit", false),
-                    ]),
-                    group(vec![
-                        shown("Usage by app", "No measurements"),
-                        shown("Wakeups when idle", "0 per second target"),
-                        shown("Clock", "Once a minute"),
-                    ]),
-                ]
-            }
+            "battery" => self.battery_page(c),
             "storage" => vec![
                 hero(
                     graphic(IconName::HardDrive),
@@ -628,62 +396,8 @@ impl Refract {
                     ),
                 ]),
             ],
-            "keyboard" => vec![
-                group(vec![
-                    self.choice(
-                        "Layout",
-                        "keyboard",
-                        if c.keyboard_layout == "us" {
-                            "English (US)"
-                        } else {
-                            "English (UK)"
-                        },
-                        &["English (US)", "English (UK)"],
-                    ),
-                    range("Key repeat rate", "repeat_rate", "60", |v| {
-                        percent("repeat_rate", v)
-                    }),
-                    range("Delay until repeat", "repeat_delay", "40", |v| {
-                        percent("repeat_delay", v)
-                    }),
-                ]),
-                group(vec![
-                    choice(
-                        "Caps Lock key",
-                        "caps_key",
-                        &["Caps Lock", "Escape", "Control"],
-                    ),
-                    flag("Right Alt acts as Super", "right_alt_super", true),
-                ]),
-                group(vec![
-                    shown("Super+Q / E / C", "Terminal / Files / Close"),
-                    shown("Super+1…9", "Go to workspace"),
-                    action(
-                        "All shortcuts",
-                        "View",
-                        Msg::Info(
-                            "Super+R Search · Super+A Quick Settings · Super+N Notifications · Super+Shift+Space Window layout",
-                        ),
-                    ),
-                ]),
-            ],
-            "mouse" => vec![
-                group(vec![
-                    range("Pointer speed", "pointer_speed", "50", |v| {
-                        percent("pointer_speed", v)
-                    }),
-                    flag("Natural scrolling", "natural_scroll", true),
-                ]),
-                group(vec![
-                    flag("Tap to click", "tap_click", true),
-                    flag("Two-finger click for menus", "two_finger", true),
-                    flag(
-                        "Three-finger swipe between workspaces",
-                        "three_finger",
-                        true,
-                    ),
-                ]),
-            ],
+            "keyboard" => self.keyboard_page(c),
+            "mouse" => self.mouse_page(c),
             "users" => vec![
                 hero(
                     Node::avatar(Avatar::new(&self.name, 56.0)),
@@ -737,29 +451,7 @@ impl Refract {
                     "Crystal currently sends no diagnostics.",
                 ),
             ],
-            "datetime" => vec![section(
-                vec![
-                    flag("Set time automatically", "auto_time", true),
-                    choice(
-                        "Time zone",
-                        "timezone",
-                        &[
-                            "System local time",
-                            "Europe/London",
-                            "Europe/Berlin",
-                            "America/New_York",
-                            "Asia/Tokyo",
-                        ],
-                    ),
-                    flag("24-hour time", "clock_24h", true),
-                    choice("First day of week", "week_start", &["Monday", "Sunday"]),
-                    shown(
-                        "System clock",
-                        self.hardware.clock(p("clock_24h", "on") == "on"),
-                    ),
-                ],
-                "The clock displays minutes to avoid waking the processor every second.",
-            )],
+            "datetime" => self.datetime_page(c),
             "language" => vec![group(vec![
                 choice(
                     "Language",

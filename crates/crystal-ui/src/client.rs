@@ -460,7 +460,14 @@ impl Window {
             }
             (DATA_DEVICE, 5) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
-                self.selection_offer = (offer != 0).then_some(offer);
+                let next = (offer != 0).then_some(offer);
+                if let Some(previous) = self.selection_offer.take()
+                    && Some(previous) != next
+                {
+                    self.data_offers.remove(&previous);
+                    let _ = self.connection.send(previous, 2, Arguments::new());
+                }
+                self.selection_offer = next;
             }
             (sender, 0) if self.data_offers.contains_key(&sender) => {
                 let mime_type = Reader::new(&message.body).string()?.to_owned();
@@ -747,6 +754,8 @@ impl Window {
             Arguments::new().string("text/plain;charset=utf-8"),
         )?;
         self.connection
+            .send(source, 0, Arguments::new().string("UTF8_STRING"))?;
+        self.connection
             .send(source, 0, Arguments::new().string("text/plain"))?;
         self.connection.send(
             DATA_DEVICE,
@@ -764,14 +773,15 @@ impl Window {
         let Some(mime_types) = self.data_offers.get(&offer) else {
             return Ok(false);
         };
-        let mime_type = if mime_types
-            .iter()
-            .any(|mime| mime == "text/plain;charset=utf-8")
-        {
-            "text/plain;charset=utf-8"
-        } else if mime_types.iter().any(|mime| mime == "text/plain") {
-            "text/plain"
-        } else {
+        let mime_type = [
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            "TEXT",
+        ]
+        .into_iter()
+        .find(|candidate| mime_types.iter().any(|mime| mime == candidate));
+        let Some(mime_type) = mime_type else {
             return Ok(false);
         };
         let (reader, writer) = pipe()?;
@@ -950,6 +960,7 @@ pub enum RuntimeEvent {
         depressed: u32,
         locked: u32,
     },
+    Keymap(crate::event::Keymap),
     Frame {
         surface: SurfaceId,
     },
@@ -2020,6 +2031,8 @@ impl WaylandRuntime {
             Arguments::new().string("text/plain;charset=utf-8"),
         )?;
         self.connection
+            .send(source, 0, Arguments::new().string("UTF8_STRING"))?;
+        self.connection
             .send(source, 0, Arguments::new().string("text/plain"))?;
         self.connection.send(
             DATA_DEVICE,
@@ -2042,14 +2055,15 @@ impl WaylandRuntime {
         let Some(mime_types) = self.data_offers.get(&offer) else {
             return Ok(false);
         };
-        let mime_type = if mime_types
-            .iter()
-            .any(|mime| mime == "text/plain;charset=utf-8")
-        {
-            "text/plain;charset=utf-8"
-        } else if mime_types.iter().any(|mime| mime == "text/plain") {
-            "text/plain"
-        } else {
+        let mime_type = [
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            "TEXT",
+        ]
+        .into_iter()
+        .find(|candidate| mime_types.iter().any(|mime| mime == candidate));
+        let Some(mime_type) = mime_type else {
             return Ok(false);
         };
         let (reader, writer) = pipe()?;
@@ -2227,6 +2241,31 @@ impl WaylandRuntime {
                     }));
                 }
             }
+            (KEYBOARD, 0) => {
+                let mut reader = Reader::new(&message.body);
+                let format = reader.uint()?;
+                let size = reader.uint()? as usize;
+                if let Some(fd) = message.fds.pop()
+                    && format == 1
+                    && size > 0
+                    && size <= 256 * 1024
+                {
+                    let mut bytes = vec![0u8; size];
+                    if crystal_sys::fs::FileExt::read_exact_at(&File::from(fd), &mut bytes, 0)
+                        .is_ok()
+                    {
+                        if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+                            bytes.truncate(nul);
+                        }
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            let keymap = crate::event::Keymap::parse_xkb(text);
+                            if !keymap.is_empty() {
+                                return Ok(Some(RuntimeEvent::Keymap(keymap)));
+                            }
+                        }
+                    }
+                }
+            }
             (KEYBOARD, 1) => {
                 let mut reader = Reader::new(&message.body);
                 self.last_serial = reader.uint()?;
@@ -2279,7 +2318,14 @@ impl WaylandRuntime {
             }
             (DATA_DEVICE, 5) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
-                self.selection_offer = (offer != 0).then_some(offer);
+                let next = (offer != 0).then_some(offer);
+                if let Some(previous) = self.selection_offer.take()
+                    && Some(previous) != next
+                {
+                    self.data_offers.remove(&previous);
+                    let _ = self.connection.send(previous, 2, Arguments::new());
+                }
+                self.selection_offer = next;
             }
             (sender, 0) if self.data_offers.contains_key(&sender) => {
                 let mime_type = Reader::new(&message.body).string()?.to_owned();

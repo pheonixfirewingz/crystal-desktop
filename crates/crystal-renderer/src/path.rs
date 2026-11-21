@@ -695,16 +695,13 @@ impl PathFiller {
         let write_start = (x_start - clip.x) as usize;
         self.sweep(clip, y_start, y_end, sweep_cols, |y, accum| {
             let row = (y - clip.y) as usize * stride;
-            let mut acc = 0.0f32;
-            for (col, &delta) in accum.iter().take(sweep_cols).enumerate() {
-                acc += delta;
-                if col >= write_start {
-                    let coverage = (acc.abs().min(1.0) * 255.0 + 0.5) as u8;
-                    if coverage > 0 {
-                        dst[row + col] = coverage;
-                    }
+            drain_row(accum, sweep_cols, |start, end, acc| {
+                let coverage = coverage_of(acc);
+                let start = start.max(write_start);
+                if coverage > 0 && start < end {
+                    dst[row + start..row + end].fill(coverage);
                 }
-            }
+            });
         });
     }
 
@@ -744,23 +741,22 @@ impl PathFiller {
             let color = row_color(y);
             let opaque_src = (color >> 24) == 255;
             let row = y as usize * stride + clip.x as usize;
-            let mut acc = 0.0f32;
-            for (col, &delta) in accum.iter().take(sweep_cols).enumerate() {
-                acc += delta;
-                if col < write_start {
-                    continue;
+            drain_row(accum, sweep_cols, |start, end, acc| {
+                let coverage = coverage_of(acc);
+                let start = start.max(write_start);
+                if coverage == 0 || start >= end {
+                    return;
                 }
-                let coverage = (acc.abs().min(1.0) * 255.0 + 0.5) as u8;
-                if coverage == 0 {
-                    continue;
-                }
-                let index = row + col;
-                pixels[index] = if coverage == 255 && opaque_src {
-                    color
+                let span = &mut pixels[row + start..row + end];
+                if coverage == 255 && opaque_src {
+                    span.fill(color);
                 } else {
-                    over(scale_argb(color, coverage), pixels[index])
-                };
-            }
+                    let source = scale_argb(color, coverage);
+                    for pixel in span {
+                        *pixel = over(source, *pixel);
+                    }
+                }
+            });
         });
         canvas.push_damage(Rect {
             x: x_start,
@@ -977,7 +973,7 @@ impl PathFiller {
         y_start: i32,
         y_end: i32,
         sweep_cols: usize,
-        mut emit_row: impl FnMut(i32, &[f32]),
+        mut emit_row: impl FnMut(i32, &mut [f32]),
     ) {
         if sweep_cols == 0 || y_start >= y_end {
             return;
@@ -1006,8 +1002,9 @@ impl PathFiller {
                 }
             }
 
+            // Every row's `emit_row` drains what it reads back to zero
+            // (see `drain_row`), so the buffer starts each row clear.
             let accum = &mut self.accum[..=sweep_cols];
-            accum.fill(0.0);
 
             for edge in &self.active {
                 let y_top = edge.y0.max(yf);
@@ -1085,7 +1082,8 @@ impl PathFiller {
             }
 
             self.active.retain(|edge| edge.y1 > yf1);
-            emit_row(y, accum);
+            emit_row(y, &mut accum[..sweep_cols]);
+            accum[sweep_cols] = 0.0;
         }
     }
 
@@ -1102,6 +1100,55 @@ impl PathFiller {
             self.accum.clear();
             self.accum.shrink_to(SCRATCH_MAX_ACCUM);
         }
+    }
+}
+
+/// 8-bit coverage of an accumulated signed area.
+#[inline]
+fn coverage_of(acc: f32) -> u8 {
+    (acc.abs().min(1.0) * 255.0 + 0.5) as u8
+}
+
+/// Runs the prefix sum over one row of area deltas and zeroes them.
+/// Calls `run(start, end, acc)` for each span of columns that share one
+/// accumulated value: a span starts at every non-zero delta and continues
+/// through the zero deltas after it, which leave the sum unchanged bit for
+/// bit. Shape interiors and exteriors are long zero runs, skipped eight
+/// columns at a time, so a row costs little more than its edge crossings.
+#[inline]
+fn drain_row(accum: &mut [f32], columns: usize, mut run: impl FnMut(usize, usize, f32)) {
+    const CHUNK: usize = 8;
+    let accum = &mut accum[..columns];
+    let mut acc = 0.0f32;
+    let mut start = 0;
+    let mut column = 0;
+    while column < columns {
+        // Skip zero deltas (`to_bits` treats -0.0 as a change, which is
+        // only a shorter run).
+        while column + CHUNK <= columns
+            && accum[column..column + CHUNK]
+                .iter()
+                .fold(0, |any, delta| any | delta.to_bits())
+                == 0
+        {
+            column += CHUNK;
+        }
+        while column < columns && accum[column].to_bits() == 0 {
+            column += 1;
+        }
+        if column == columns {
+            break;
+        }
+        if column > start {
+            run(start, column, acc);
+        }
+        acc += accum[column];
+        accum[column] = 0.0;
+        start = column;
+        column += 1;
+    }
+    if columns > start {
+        run(start, columns, acc);
     }
 }
 
@@ -1288,5 +1335,43 @@ mod tests {
         assert_eq!(ring_mask.pixels()[12 * 32 + 2], 255);
         assert_eq!(ring_mask.pixels()[12 * 32 + 29], 255);
         assert_eq!(ring_mask.pixels()[12 * 32 + 16], 0);
+    }
+
+    #[test]
+    fn row_drain_matches_the_prefix_sum_and_clears() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let columns = (next() % 90) as usize;
+            let mut accum = vec![0.0f32; columns + 1];
+            for _ in 0..next() % 8 {
+                if columns > 0 {
+                    let column = (next() % columns as u64) as usize;
+                    accum[column] = match next() % 4 {
+                        0 => -0.0,
+                        1 => 1.0,
+                        2 => -0.75,
+                        _ => (next() % 1000) as f32 / 997.0 - 0.5,
+                    };
+                }
+            }
+            let mut expected = Vec::with_capacity(columns);
+            let mut acc = 0.0f32;
+            for delta in &accum[..columns] {
+                acc += delta;
+                expected.push(acc.to_bits());
+            }
+            let mut drained = vec![u32::MAX; columns];
+            drain_row(&mut accum, columns, |start, end, acc| {
+                drained[start..end].fill(acc.to_bits());
+            });
+            assert_eq!(drained, expected);
+            assert!(accum.iter().all(|delta| *delta == 0.0));
+        }
     }
 }

@@ -94,6 +94,7 @@ pub const ST_RENDERING_INFO: u32 = 1_000_044_000;
 pub const ST_RENDERING_ATTACHMENT_INFO: u32 = 1_000_044_001;
 pub const ST_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
 pub const ST_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES: u32 = 1_000_044_003;
+pub const ST_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: u32 = 1_000_276_000;
 
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const FORMAT_B8G8R8A8_UNORM: u32 = 44;
@@ -302,6 +303,15 @@ pub struct PhysicalDeviceDynamicRenderingFeatures {
     pub sType: u32,
     pub pNext: *mut c_void,
     pub dynamicRendering: Bool32,
+}
+
+/// Lets fragment shaders `discard` (SPIR-V `OpDemoteToHelperInvocation`);
+/// every Vulkan 1.3 device supports it.
+#[repr(C)]
+pub struct PhysicalDeviceShaderDemoteToHelperInvocationFeatures {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub shaderDemoteToHelperInvocation: Bool32,
 }
 
 #[repr(C)]
@@ -933,6 +943,22 @@ pub struct RenderingAttachmentInfo {
     pub clearValue: [f32; 4],
 }
 
+/// `VkClearAttachment` for a color attachment.
+#[repr(C)]
+pub struct ClearAttachment {
+    pub aspectMask: u32,
+    pub colorAttachment: u32,
+    /// `VkClearValue`: four floats for a color attachment.
+    pub clearValue: [f32; 4],
+}
+
+#[repr(C)]
+pub struct ClearRect {
+    pub rect: Rect2D,
+    pub baseArrayLayer: u32,
+    pub layerCount: u32,
+}
+
 #[repr(C)]
 pub struct RenderingInfo {
     pub sType: u32,
@@ -1091,6 +1117,7 @@ entry_points!(DeviceFns {
     vkCmdPushConstants: fn(CommandBuffer, PipelineLayout, Flags, u32, u32, *const c_void);
     vkCmdPushDescriptorSetKHR: fn(CommandBuffer, u32, PipelineLayout, u32, u32, *const WriteDescriptorSet);
     vkCmdDraw: fn(CommandBuffer, u32, u32, u32, u32);
+    vkCmdClearAttachments: fn(CommandBuffer, u32, *const ClearAttachment, u32, *const ClearRect);
 });
 
 #[cfg(test)]
@@ -1113,6 +1140,10 @@ mod tests {
         assert_eq!(size_of::<DeviceQueueCreateInfo>(), 40);
         assert_eq!(size_of::<DeviceCreateInfo>(), 72);
         assert_eq!(size_of::<PhysicalDeviceDynamicRenderingFeatures>(), 24);
+        assert_eq!(
+            size_of::<PhysicalDeviceShaderDemoteToHelperInvocationFeatures>(),
+            24
+        );
         assert_eq!(size_of::<FormatProperties2>(), 32);
         assert_eq!(size_of::<DrmFormatModifierPropertiesEXT>(), 16);
         assert_eq!(size_of::<DrmFormatModifierPropertiesListEXT>(), 32);
@@ -1149,6 +1180,8 @@ mod tests {
         assert_eq!(size_of::<BufferImageCopy>(), 56);
         assert_eq!(size_of::<RenderingAttachmentInfo>(), 72);
         assert_eq!(size_of::<RenderingInfo>(), 72);
+        assert_eq!(size_of::<ClearAttachment>(), 24);
+        assert_eq!(size_of::<ClearRect>(), 24);
         assert_eq!(size_of::<DescriptorImageInfo>(), 24);
         assert_eq!(size_of::<WriteDescriptorSet>(), 64);
         assert_eq!(size_of::<SemaphoreGetFdInfoKHR>(), 32);

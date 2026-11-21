@@ -10,6 +10,9 @@ pub struct AppEntry {
     /// What it is ("Terminal", "Files"…), shown in Start search results.
     pub kind: String,
     pub command: Vec<String>,
+    /// The desktop entry's `Icon=`: a theme icon name or an absolute path
+    /// (`crate::appicon` finds its logo). Crystal's own apps have none.
+    pub icon: Option<String>,
 }
 
 /// Crystal's own apps, pinned to the taskbar and Start in the spec's order
@@ -29,6 +32,7 @@ pub fn builtin_apps() -> Vec<AppEntry> {
         name: name.into(),
         kind: kind.into(),
         command: vec![binary.into()],
+        icon: None,
     })
     .collect()
 }
@@ -159,6 +163,7 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
     let mut hidden = false;
     let mut kind = None;
     let mut category = None;
+    let mut icon = None;
     for line in contents.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -176,6 +181,7 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
             "Exec" => exec = Some(value),
             "Type" => application = value == "Application",
             "GenericName" => kind = Some(value.to_owned()),
+            "Icon" if !value.trim().is_empty() => icon = Some(value.trim().to_owned()),
             "Categories" => {
                 category = value.split(';').find_map(|item| match item {
                     "TerminalEmulator" => Some("Terminal"),
@@ -199,6 +205,7 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
             .or(kind)
             .unwrap_or_else(|| "App".into()),
         command,
+        icon,
     })
 }
 
@@ -272,6 +279,7 @@ mod tests {
         .unwrap();
         assert_eq!(app.name, "Crystal Test");
         assert_eq!(app.kind, "Tester");
+        assert_eq!(app.icon.as_deref(), Some("crystal-test"));
         assert_eq!(
             app.command,
             [

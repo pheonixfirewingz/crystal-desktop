@@ -185,8 +185,24 @@ const MODIFIER_MAPS: &str = r#"
         modifier_map Mod4 { <I133>, <I134> };
 "#;
 
-/// The complete keymap text, NUL-terminated as `wl_keyboard.keymap` requires.
+/// Keys that differ from the US layout in the UK (`gb`) layout.
+const GB: &[(u16, &[&str])] = &[
+    (3, &["2", "quotedbl"]),
+    (4, &["3", "sterling"]),
+    (40, &["apostrophe", "at"]),
+    (41, &["grave", "notsign"]),
+    (43, &["numbersign", "asciitilde"]),
+    (86, &["backslash", "bar"]),
+];
+
+/// The complete US keymap text, NUL-terminated as `wl_keyboard.keymap`
+/// requires.
 pub fn us_keymap() -> String {
+    keymap("us")
+}
+
+/// The keymap for `layout` (`us` or `gb`; anything else is US).
+pub fn keymap(layout: &str) -> String {
     let mut text = String::from("xkb_keymap {\n    xkb_keycodes \"crystal\" {\n");
     text.push_str("        minimum = 8;\n        maximum = 255;\n");
     for (code, _, _) in KEYS {
@@ -196,7 +212,12 @@ pub fn us_keymap() -> String {
     text.push_str(TYPES);
     text.push_str(COMPAT);
     text.push_str("    xkb_symbols \"crystal\" {\n");
+    let overrides: &[(u16, &[&str])] = if layout == "gb" { GB } else { &[] };
     for (code, kind, symbols) in KEYS {
+        let symbols = overrides
+            .iter()
+            .find(|(key, _)| key == code)
+            .map_or(*symbols, |(_, symbols)| *symbols);
         let kind = match (*kind, symbols.len()) {
             ("", 1) => "ONE_LEVEL",
             ("", _) => "TWO_LEVEL",
@@ -283,6 +304,16 @@ impl Modifiers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uk_layout_moves_the_punctuation_keys() {
+        let uk = keymap("gb");
+        assert!(uk.contains("key <I12> { type = \"TWO_LEVEL\", [ 3, sterling ] };"));
+        assert!(uk.contains("key <I48> { type = \"TWO_LEVEL\", [ apostrophe, at ] };"));
+        assert!(uk.contains("key <I51> { type = \"TWO_LEVEL\", [ numbersign, asciitilde ] };"));
+        assert!(!us_keymap().contains("sterling"));
+        assert_eq!(keymap("fr"), us_keymap());
+    }
 
     #[test]
     fn keymap_is_terminated_and_names_every_modifier_key() {

@@ -11,6 +11,7 @@ pub mod controls;
 pub mod custom;
 pub mod divider;
 mod editor;
+pub mod file_chooser;
 pub mod icon;
 pub mod icon_button;
 pub mod label;
@@ -23,16 +24,18 @@ pub mod tabs;
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
-    app_tile, file_icon, icon_chip, list_row, menu, menu_item, menu_separator, popover,
-    radio_cards, section_header, slider_row, status_strip, status_strip_button, taskbar_app,
-    taskbar_button, tile_grid, toggle_tile, workspace_pill,
+    AppIcon, app_tile, file_icon, folder_icon, icon_chip, list_row, menu, menu_item,
+    menu_separator, popover, radio_cards, section_header, slider_row, status_strip,
+    status_strip_button, taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{
-    Avatar, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo, SearchField, Slider,
+    AppLogoView, Avatar, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo, SearchField,
+    Slider,
 };
 pub use custom::{Custom, CustomDiff, CustomWidget};
 pub use divider::Divider;
 pub use editor::{EditResult, EditorPointer, TextArea, TextField};
+pub use file_chooser::{FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Thumbnail};
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonVariant};
 pub use label::Label;
@@ -41,10 +44,10 @@ pub use menu::{
     MenuResult, MenuSpec, MenuState,
 };
 pub use notification::{
-    CardStyle, NotificationContent, empty_state, notification_card, notification_stack,
-    pill_button, text_button,
+    CardStyle, NotificationContent, empty_state, empty_state_with_hint, notification_card,
+    notification_stack, pill_button, text_button,
 };
-pub use overlays::{Dialog, Drawer, OSD_DURATION, OsdToast, PushStack, Tooltip};
+pub use overlays::{Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
 pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabStyle, Tabs};
 
@@ -172,6 +175,7 @@ pub enum LeafWidget<Msg> {
     Logo(Logo),
     Indicator(Indicator),
     Avatar(Avatar),
+    AppLogo(AppLogoView),
     Scrollbar(Scrollbar<Msg>),
     Custom(Custom),
 }
@@ -192,6 +196,7 @@ impl<Msg> LeafWidget<Msg> {
             Self::Logo(_) => 111,
             Self::Indicator(_) => 112,
             Self::Avatar(_) => 113,
+            Self::AppLogo(_) => 115,
             Self::Scrollbar(_) => 114,
             Self::Custom(c) => 0x1000 ^ c.0.tag(),
         }
@@ -212,6 +217,7 @@ impl<Msg> LeafWidget<Msg> {
             (Self::Logo(a), Self::Logo(b)) => Some(a.diff(b)),
             (Self::Indicator(a), Self::Indicator(b)) => Some(a.diff(b)),
             (Self::Avatar(a), Self::Avatar(b)) => Some(a.diff(b)),
+            (Self::AppLogo(a), Self::AppLogo(b)) => Some(a.diff(b)),
             (Self::Scrollbar(a), Self::Scrollbar(b)) => Some(a.diff(b)),
             _ => None,
         }
@@ -282,6 +288,7 @@ impl<Msg> LeafWidget<Msg> {
             Self::Logo(l) => l.measure(constraints),
             Self::Indicator(i) => i.measure(constraints),
             Self::Avatar(a) => a.measure(constraints),
+            Self::AppLogo(a) => a.measure(constraints),
             Self::Scrollbar(s) => s.measure(constraints),
             Self::Custom(c) => c.0.measure(constraints, scale, breakpoint, text, theme),
         }
@@ -335,6 +342,7 @@ impl<Msg> LeafWidget<Msg> {
             Self::Logo(l) => l.paint(canvas, rect, scale, theme),
             Self::Indicator(i) => i.paint(canvas, rect, scale, theme),
             Self::Avatar(a) => a.paint(canvas, rect, scale, theme, text, cached_text),
+            Self::AppLogo(a) => a.paint(canvas, rect, scale),
             Self::Scrollbar(s) => s.paint(canvas, rect, scale, state, theme, now),
             Self::Custom(c) => {
                 c.0.paint(canvas, rect, scale, breakpoint, state, theme, text, icons)

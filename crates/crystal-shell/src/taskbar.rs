@@ -14,8 +14,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Badge, Diagram, DiagramKind, Divider, Icon, Label, Logo, status_strip, status_strip_button,
-    taskbar_app, taskbar_button, workspace_pill,
+    AppIcon, Badge, Diagram, DiagramKind, Divider, Icon, Label, Logo, status_strip,
+    status_strip_button, taskbar_app, taskbar_button, workspace_pill,
 };
 
 /// Workspaces always shown; higher ones appear while occupied or active.
@@ -30,8 +30,19 @@ const PADDING: f32 = 6.0;
 pub struct Item {
     /// The pinned app's id, or the lower-cased window app id.
     pub key: String,
-    pub glyph: IconName,
-    pub color: ColorToken,
+    /// The app's logo, or its glyph when it has none.
+    pub icon: AppIcon,
+}
+
+/// The icon for taskbar `key`: its logo when one was loaded, else its glyph.
+pub fn app_icon(shell: &Shell, key: &str) -> AppIcon {
+    match shell.logos.get(key) {
+        Some(Some(logo)) => AppIcon::Logo(logo.clone()),
+        _ => {
+            let (glyph, color) = app_glyph(key);
+            AppIcon::Glyph(glyph, color)
+        }
+    }
 }
 
 pub fn items(shell: &Shell) -> Vec<Item> {
@@ -39,13 +50,9 @@ pub fn items(shell: &Shell) -> Vec<Item> {
         .apps
         .iter()
         .filter(|app| app.id.starts_with("crystal."))
-        .map(|app| {
-            let (glyph, color) = app_glyph(&app.id);
-            Item {
-                key: app.id.clone(),
-                glyph,
-                color,
-            }
+        .map(|app| Item {
+            key: app.id.clone(),
+            icon: app_icon(shell, &app.id),
         })
         .collect();
     for window in &shell.windows {
@@ -54,8 +61,14 @@ pub fn items(shell: &Shell) -> Vec<Item> {
             None => window.app_id.to_lowercase(),
         };
         if !items.iter().any(|item| item.key == key) {
-            let (glyph, color) = app_glyph(&key);
-            items.push(Item { key, glyph, color });
+            let mut icon = app_icon(shell, &key);
+            // An app without a logo shows the icon its window set.
+            if matches!(icon, AppIcon::Glyph(..))
+                && let Some(logo) = shell.window_icons.get(&window.id())
+            {
+                icon = AppIcon::Logo(logo.clone());
+            }
+            items.push(Item { key, icon });
         }
     }
     items
@@ -112,7 +125,7 @@ fn status_button(shell: &Shell) -> Node<Msg> {
     icons.push(small_icon(
         IconName::Wifi,
         ColorToken::Text,
-        !quick.wifi || shell.status.network.is_none(),
+        !shell.wifi_on() || shell.status.network.is_none(),
     ));
     let volume = if shell.status.muted() || shell.volume() == 0 {
         IconName::VolumeXmark
@@ -227,7 +240,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     for item in &items {
         let running = !shell.taskbar_windows(&item.key).is_empty();
         let focused = focused_key.as_deref() == Some(item.key.as_str());
-        let mut button = taskbar_app(item.glyph, item.color, running, focused)
+        let mut button = taskbar_app(&item.icon, running, focused)
             .on_click(Msg::TaskbarApp(item.key.clone()))
             .on_middle(Msg::TaskbarNew(item.key.clone()))
             .on_secondary(Msg::TaskbarMenu(item.key.clone()));
@@ -370,7 +383,7 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
     right_icons.push(small_icon(
         IconName::Wifi,
         ColorToken::Text,
-        !quick.wifi || shell.status.network.is_none(),
+        !shell.wifi_on() || shell.status.network.is_none(),
     ));
     if let Some(battery) = shell.status.battery {
         right_icons.push(small_icon(

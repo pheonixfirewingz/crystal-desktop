@@ -123,8 +123,15 @@ impl Session {
     }
 }
 
+#[cfg(test)]
 /// Encodes an evdev physical key code and XKB modifiers into terminal bytes.
 pub fn key_bytes(code: u32, modifiers: Modifiers) -> Option<Vec<u8>> {
+    key_bytes_mapped(code, modifiers, None)
+}
+
+/// Encodes an evdev physical key code, XKB modifiers, and optional keymap-resolved
+/// character into terminal bytes.
+pub fn key_bytes_mapped(code: u32, modifiers: Modifiers, mapped: Option<char>) -> Option<Vec<u8>> {
     let shifted = modifiers.shift;
     let mut out = match code {
         1 => return Some(vec![0x1b]),
@@ -149,7 +156,7 @@ pub fn key_bytes(code: u32, modifiers: Modifiers) -> Option<Vec<u8>> {
         111 => return Some(b"\x1b[3~".to_vec()),
         _ => {
             if modifiers.ctrl {
-                let raw = crystal_ui::event::key_text(code, shifted)?;
+                let raw = mapped.or_else(|| crystal_ui::event::key_text(code, shifted))?;
                 let byte = match raw.to_ascii_lowercase() {
                     'a'..='z' => (raw.to_ascii_uppercase() as u8) & 0x1f,
                     '[' => 0x1b,
@@ -166,14 +173,19 @@ pub fn key_bytes(code: u32, modifiers: Modifiers) -> Option<Vec<u8>> {
                     vec![byte]
                 });
             }
-            let mut ch = crystal_ui::event::key_text(code, shifted)?;
-            if modifiers.caps_lock && ch.is_ascii_alphabetic() {
-                ch = if ch.is_ascii_uppercase() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    ch.to_ascii_uppercase()
-                };
-            }
+            let ch = if let Some(ch) = mapped {
+                ch
+            } else {
+                let mut ch = crystal_ui::event::key_text(code, shifted)?;
+                if modifiers.caps_lock && ch.is_ascii_alphabetic() {
+                    ch = if ch.is_ascii_uppercase() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch.to_ascii_uppercase()
+                    };
+                }
+                ch
+            };
             let mut buf = [0u8; 4];
             ch.encode_utf8(&mut buf).as_bytes().to_vec()
         }
@@ -218,6 +230,14 @@ mod tests {
         assert_eq!(key_bytes(103, none), Some(b"\x1b[A".to_vec()));
         assert_eq!(key_bytes(15, shift), Some(b"\x1b[Z".to_vec()));
         assert_eq!(key_bytes(30, alt), Some(b"\x1ba".to_vec()));
+        // UK keymap-resolved characters (e.g. Shift+3 -> £, key 86 -> \, Ctrl+\ -> 0x1c).
+        assert_eq!(
+            key_bytes_mapped(4, shift, Some('£')),
+            Some("£".as_bytes().to_vec())
+        );
+        assert_eq!(key_bytes_mapped(43, none, Some('#')), Some(vec![b'#']));
+        assert_eq!(key_bytes_mapped(86, none, Some('\\')), Some(vec![b'\\']));
+        assert_eq!(key_bytes_mapped(86, ctrl, Some('\\')), Some(vec![0x1c]));
     }
 
     #[test]

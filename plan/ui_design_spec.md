@@ -299,6 +299,17 @@ and no gloss.
   the bounded icon cache.
 - **UI icons** (tray, menus, toolbars, Quick Settings, file types) take the
   current text color: `text`, `text 2`, or `on accent` on accent fills.
+- **Other apps' logos:** on the taskbar and in Start search results, an
+  app that is not Crystal's shows its own logo: the PNG its desktop entry's
+  `Icon=` names (or its window app id), from the hicolor icon theme or
+  `pixmaps`, drawn 24px in the 26px (taskbar) or 28px (Start) box. Logos
+  are decoded once, when the app's first window opens or it appears in
+  Start's first 24 results, kept at 48px or smaller, box-filtered to size,
+  and capped at 48. Closing Start frees the logos only its results used. An app
+  with no PNG logo shows the icon its window set for itself
+  (`xdg_toplevel_icon_v1`: its pixels, or a stock icon name resolved the
+  same way), else the generic window glyph. Crystal apps always use their
+  glyphs below.
 - **App and category icons** are one glyph in one color, with no
   background:
 
@@ -484,8 +495,27 @@ Super+Shift+Space. Switching is instant and never moves a window:
 A short on-screen pill ("Tiling" or "Floating windows") confirms the
 switch for 1.1s.
 
-In tiling mode, Super+V floats or re-tiles one window, as in Hyprland.
+In tiling mode, the window title bar menu floats or re-tiles one window.
 Floating windows sit above the tiles.
+
+### Dialogs
+
+A window with a parent (`xdg_toplevel.set_parent`) is a dialog. It floats
+in both modes at the size it picks (its first configure is 0×0), opens
+centred over its parent inside the work area, and is raised with the
+parent so it never falls behind it. A modal dialog (`xdg_dialog_v1`)
+takes the focus whenever its parent would get it, from a click, the
+taskbar, or a closing window. Closing a dialog focuses its parent again.
+The parent still receives pointer events: apps filter them, as the
+protocol asks. On a phone, dialogs open full-screen like other apps.
+
+### Dragging a window with a drop (`xdg_toplevel_drag_v1`)
+
+An app may attach a window to its drag-and-drop, as browsers do to tear
+out a tab. The window then follows the pointer at the offset the app gave,
+floating if it was tiled, and is never itself the drop target. It stays
+where it was dropped. A window that opens during the drag opens under
+the pointer.
 
 ### Window frame
 
@@ -498,8 +528,9 @@ shown, adds the floating shadow below, and starts a move or resize when
 they ask (`xdg_toplevel.move`/`resize`). Super+drag moves either kind.
 
 - **Title bar:** 30px, transparent over the window glass, with a 1px
-  `edge` line below. It shows a 16px app glyph at x=10, then the title in
-  12.5px `body` (`text` when focused, `text 2` when not).
+  `edge` line below. It shows a 16px app glyph at x=10 (or the pixel icon
+  the window set with `xdg_toplevel_icon_v1`, box-filtered to 16px), then
+  the title in 12.5px `body` (`text` when focused, `text 2` when not).
 - **Controls (right):** three 40×30 zones for minimize, maximize, and close,
   drawn as 12px line glyphs. Hover fills a zone with `hover`. Close hover
   fills with `close hover` and turns the glyph white. In tiling mode, tiled
@@ -510,7 +541,17 @@ they ask (`xdg_toplevel.move`/`resize`). Super+drag moves either kind.
 - Double-clicking the title bar maximizes or restores a window (floating).
   Right-clicking it opens the window menu: float/tile, maximize,
   fullscreen, move to workspace, and close.
-- Resize from the bottom-right corner, or with Super+right-drag.
+- **Resize** a floating window from any edge or corner, or with
+  Super+right-drag. The border is invisible: it reaches 8px outside the
+  frame and 5px inside a Crystal frame (none inside a client-drawn one),
+  grabs both edges within 16px of a corner, and adds the 16px square
+  inside the bottom-right corner. Windows stacked above cover it. Over it,
+  the pointer turns into a double arrow along the edge or diagonal.
+- Crystal chooses the size; the app only draws it. Each step is an
+  `xdg_toplevel.configure` with the `resizing` state, one in flight at a
+  time: the next size goes out when the app commits the last one. The
+  edge opposite the one dragged stays put, placed from the size the app
+  actually committed. Release sends a final configure without `resizing`.
 
 ### Snapping (floating)
 
@@ -544,7 +585,7 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+Q | Open Onyx (terminal) | Hyprland |
 | Super+E | Open Lattice (files) | Hyprland |
 | Super+C | Close window | Hyprland (`killactive`) |
-| Super+V | Float or tile the window | Hyprland (`togglefloating`) |
+| Super+V | Clipboard history (paste, pin, delete, clear all) | Windows 11 |
 | Super+J | Flip the split | Hyprland (`togglesplit`) |
 | Super+F | Fullscreen | common Hyprland binding |
 | Super+Arrows | Move focus | Hyprland (`movefocus`) |
@@ -613,6 +654,12 @@ wait.
   - Cards show ✕ on hover. Clicking a card opens the app.
 - **Empty state:** a bell icon and "No notifications".
 
+Every empty state uses this one look (`empty_state` in `crystal-ui`): a 26px
+`text 3` icon over a centred `text 2` line, 28px above and below, with an
+optional 12px caption hint. The clipboard panel shows "Nothing here" with its
+hint, and an empty Lattice folder shows a folder (or Trash) icon and "This
+folder is empty" ("Trash is empty"), centred in the file view.
+
 ### Why this is cheap
 
 - The centre is drawn only while it is open. When closed, a notification
@@ -642,7 +689,7 @@ Phone mode applies when the logical width is below 640px. It follows iOS.
   apply.
 - **No floating windows.** Floating is off on phones, along with every way
   to reach it: the layout cards in Quick Settings and Refract, the desktop
-  menu item, the Start search actions, Super+Shift+Space, and Super+V.
+  menu item, the Start search actions, and Super+Shift+Space.
   Refract › Desktop & Windows reads "Window layout: Full screen". The
   user's desktop choice of tiling or floating is kept and comes back when
   the screen is desktop-sized again.
@@ -741,10 +788,10 @@ Right opens a submenu, Left or Backspace returns, and Escape dismisses.
 |---|---|
 | File or folder | strip: Cut, Copy, Rename, Delete · rows: Open · Open in new window (folders) · Open in new tab (folders in Lattice) · Open with ▸ · Compress to ZIP · Copy path · Add to Places (folders) · Properties |
 | Item in Trash | Restore · Delete forever · Properties |
-| Empty space in a folder | View ▸ (Grid, List) · Sort by ▸ (Name, Date modified) · New ▸ (Folder, Text file) · Paste · Empty Trash (Trash only) · Open terminal here · Properties |
+| Empty space in a folder | View ▸ (Grid, List, Show hidden files) · Sort by ▸ (Name, Date modified) · New ▸ (Folder, Text file) · Paste · Empty Trash (Trash only) · Open terminal here · Properties |
 | Places sidebar entry | Open · Open in new window · Remove from Places · Empty Trash (Trash) · Properties |
-| Empty desktop | View ▸ (Large, Medium, Small icons, Show desktop icons, Snap to grid) · Sort by ▸ · New ▸ (Folder, Text file) · Paste · Open terminal · Open files · Switch to tiling/floating (desktop only) · Change wallpaper · Display settings · Personalize |
-| Desktop shortcut (Home, Projects, Trash) | Open · Open in new window · Empty Trash (Trash) · Properties |
+| Empty desktop | View ▸ (Large, Medium, Small icons, Show desktop icons, Snap to grid, Show hidden files) · Sort by ▸ · New ▸ (Folder, Text file) · Paste · Open terminal · Open files · Switch to tiling/floating (desktop only) · Change wallpaper · Display settings · Personalize |
+| Desktop Trash | Open · Open in new window · Empty Trash · Properties |
 | Window title bar | Float/Tile · Maximize · Fullscreen · Move to workspace N · Close |
 | Taskbar app | New window · Close window(s) |
 
@@ -762,7 +809,9 @@ until it is pasted.
 
 A 340px glass card (full width on phones) with the item's glyph, name, and
 kind, then rows for Type, Location, Size or Contains, and Modified, plus
-the original location for items in Trash, and a Close button. Escape or a
+the original location for items in Trash, a persistent **Show hidden files**
+switch (synced with `View ▸ Show hidden files` and `Ctrl+H` in
+`config.json`), and a Close button. Escape or a
 click outside closes it.
 
 ## Wallpapers

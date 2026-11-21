@@ -362,6 +362,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("crystal-lattice-sort-{}", std::process::id()));
         fs::create_dir_all(root.join("z-dir")).unwrap();
+        fs::create_dir_all(root.join(".local")).unwrap();
         fs::write(root.join("a-file"), b"a").unwrap();
         fs::write(root.join(".hidden"), b"h").unwrap();
         let entries = read_entries(&root, false).unwrap();
@@ -371,6 +372,14 @@ mod tests {
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
             ["z-dir", "a-file"]
+        );
+        let with_hidden = read_entries(&root, true).unwrap();
+        assert_eq!(
+            with_hidden
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            [".local", "z-dir", ".hidden", "a-file"]
         );
         fs::remove_dir_all(&root).unwrap();
     }

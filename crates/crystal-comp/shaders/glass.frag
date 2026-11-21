@@ -17,6 +17,9 @@ void main() {
         float alpha = texelFetch(mask, ivec2(pixel - pc.extra.xy), 0).a * 255.0;
         amount = clamp((alpha - 80.0) * 4.0 / 255.0, 0.0, 1.0);
     }
+    if (amount == 0.0) {
+        discard;
+    }
     vec2 uv = (pixel - pc.extra2.xy) / pc.extra2.z / vec2(textureSize(blurred, 0));
     vec3 color = texture(blurred, uv).rgb;
     float luma = dot(color, vec3(77.0, 150.0, 29.0) / 256.0);

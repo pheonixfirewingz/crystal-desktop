@@ -42,14 +42,14 @@ enum FieldValue {
 }
 
 #[derive(Debug)]
-struct Message {
+struct WireMessage {
     kind: u8,
     serial: u32,
     fields: HashMap<u8, FieldValue>,
     body: Vec<u8>,
 }
 
-impl Message {
+impl WireMessage {
     fn text(&self, field: u8) -> Option<&str> {
         match self.fields.get(&field) {
             Some(FieldValue::Text(value)) => Some(value),
@@ -281,7 +281,7 @@ fn call_and_wait(
     destination: &str,
     signature: &str,
     body: &[u8],
-) -> io::Result<Message> {
+) -> io::Result<WireMessage> {
     let call_serial = *serial;
     let mut writer = stream;
     writer.write_all(&method(
@@ -310,7 +310,7 @@ fn call_and_wait(
 fn send_return(
     stream: &UnixStream,
     serial: &mut u32,
-    request: &Message,
+    request: &WireMessage,
     destination: &str,
     signature: &str,
     body: &[u8],
@@ -329,7 +329,7 @@ fn send_return(
 fn send_error(
     stream: &UnixStream,
     serial: &mut u32,
-    request: &Message,
+    request: &WireMessage,
     destination: &str,
     name: &str,
     description: &str,
@@ -479,7 +479,7 @@ fn encode_message(
     message
 }
 
-fn read_message(stream: &mut impl Read) -> io::Result<Message> {
+fn read_message(stream: &mut impl Read) -> io::Result<WireMessage> {
     let mut fixed = [0u8; 16];
     stream.read_exact(&mut fixed)?;
     if fixed[0] != b'l' || fixed[3] != 1 {
@@ -501,7 +501,7 @@ fn read_message(stream: &mut impl Read) -> io::Result<Message> {
     let mut remainder = vec![0; padded_fields + body_len];
     stream.read_exact(&mut remainder)?;
     let fields = decode_fields(&remainder[..fields_len])?;
-    Ok(Message {
+    Ok(WireMessage {
         kind: fixed[1],
         serial,
         fields,
@@ -680,8 +680,14 @@ mod tests {
     }
 }
 
-mod bluez;
+pub mod bluez;
+mod bus;
+pub mod nm;
+pub mod system;
+mod value;
 pub use bluez::{Bluetooth, BluetoothDevice};
+pub use bus::{Bus, BusKind, Kind, Message, error_of, reply_result};
+pub use value::Value;
 
 pub fn send_test_notification() -> io::Result<()> {
     send_notification(

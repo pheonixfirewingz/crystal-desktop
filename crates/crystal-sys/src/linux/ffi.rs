@@ -122,6 +122,13 @@ pub struct Tm {
 }
 
 pub const RTLD_NOW: i32 = 2;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+#[repr(C)]
+pub struct Timespec {
+    pub seconds: i64,
+    pub nanoseconds: i64,
+}
 
 unsafe extern "C" {
     pub fn dlopen(filename: *const c_char, flags: i32) -> *mut std::ffi::c_void;
@@ -161,6 +168,8 @@ unsafe extern "C" {
     pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     pub fn time(value: *mut i64) -> i64;
     pub fn localtime_r(value: *const i64, result: *mut Tm) -> *mut Tm;
+    pub fn tzset();
+    pub fn clock_gettime(clock: i32, value: *mut Timespec) -> i32;
     pub fn poll(fds: *mut PollFd, count: u64, timeout_ms: i32) -> i32;
     pub fn eventfd(initial: u32, flags: i32) -> i32;
     pub fn mmap(

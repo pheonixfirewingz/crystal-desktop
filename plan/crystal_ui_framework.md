@@ -35,7 +35,7 @@ memory rules come from `CLAUDE.md` and override everything here.
 crates/crystal-ui/
   src/lib.rs        App trait, run loop, window
   src/client.rs     Wayland client foundation (was crystal-client)
-  src/dbus.rs       session-bus wire support (was crystal-dbus)
+  src/dbus.rs       session- and system-bus wire support (notifications, NetworkManager, BlueZ, logind, timedated)
   src/theme.rs      crystal_theme_v1 → adaptive tokens (the derivation
                     itself lives in crystal-renderer, shared with the
                     compositor's window frames)
@@ -185,6 +185,7 @@ Built in the order the apps need them (see `build_prompts.md`):
 | Data | Grid view, List view, SubGroup header (Windows 11 style, collapsible), Gauge, UsageBar, SegmentedBar, SignalBars | Lattice, Refract |
 | Navigation | Sidebar, Toolbar (back/forward, title), Breadcrumb, Tabs (pills and attached), Drawer, PushStack (iOS list → detail) | Lattice, Refract |
 | Overlays | ContextMenu (strip + rows + flyouts), ActionSheet, Popover, Dialog (Properties), Tooltip, Toast/OSD | Lattice |
+| Choosers | FileChooser (Places, breadcrumb, filtered list, image preview), Thumbnail | Refract |
 | Feedback | Focus ring, scroll bars that auto-hide, pressed and hover states | all |
 
 ### Menus

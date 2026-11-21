@@ -310,6 +310,7 @@ mod tests {
             name: "Onyx".into(),
             kind: "Terminal".into(),
             command: vec!["/opt/crystal/crystal-onyx".into()],
+            icon: None,
         }];
         let process = |pid, name: &str, cpu_ticks, memory_kib| ProcessUsage {
             pid,

@@ -240,24 +240,55 @@ Settings, and the window layout with the taskbar button.
 ## Native backend coverage
 
 The web demo uses representative data to show each layout. In a native session,
-Refract displays data from available services and marks missing values as
+Refract displays live data from available services and marks missing values as
 unavailable. Telemetry such as app battery use, per-category storage, permission
 history, and update progress has no native provider yet.
 
-Wi-Fi requests a scan from the open page and joins saved supplicant profiles.
-Creating profiles and entering credentials are still pending. The Bluetooth
-page uses the adapter's existing name and scopes BlueZ discovery to its bus
-connection. Output volume, mute, and backlight can be applied live. Input
-audio and device selection need additional mixer support.
+Wi-Fi talks to NetworkManager over the system bus: it switches the radio
+(lifting a soft rfkill block first), requests a scan when the page opens, lists
+networks with signal strength and security, joins saved, secured (through
+`crystal-ui`'s masked password prompt), or hidden networks, and disconnects or
+forgets them. Bluetooth talks to BlueZ over the system bus: it switches adapter
+power (lifting a soft rfkill block first), enables discovery and discoverability
+only while the page is open, pairs (with a `KeyboardDisplay` `org.bluez.Agent1`
+for passkey confirmation, PIN/passkey entry, display, and authorization),
+trusts, connects, disconnects, and removes devices. Quick Settings and the tray
+subscribe only to NetworkManager's manager object and BlueZ's adapter so they
+stay in sync with Refract without waking on access-point or device chatter.
 
+Network exposes live Airplane mode (rfkill), Ethernet link state, primary
+connection, host name, and IP address (netlink). Sound uses the PulseAudio /
+PipeWire-Pulse mixer live for output volume, output mute, output device
+selection, input device selection, input volume, and microphone mute, reacting
+to server subscription events. Displays reads the native DRM panel mode, sets
+backlight brightness directly in sysfs or via `systemd-logind`'s `SetBrightness`
+when sysfs is root-owned, and applies the idle screen-off timeout live in the
+compositor. Battery updates on power-supply uevents for charge, time left,
+health, and charge-limit state (writable when permitted by udev), alongside
+power saver and the auto-saver threshold. Date & Time reads and updates the
+host time zone and NTP through `systemd-timedated` (using interactive polkit
+authorization) and updates the 12/24-hour clock live.
+
+Keyboard (US/UK layout, repeat rate and delay, Caps Lock mapping, Right Alt as
+Super) and Mouse & Touchpad (pointer speed, natural scrolling, tap to click,
+two-finger click) persist in `crystal-config` and apply live in `crystal-comp`.
 Layout changes travel through the watched configuration to the trusted shell,
-which sends the compositor's layout request. The native wallpaper file
-control accepts a PNG path. Built-in thumbnails use the matching wallpaper's
-adaptive text colour. Custom wallpaper thumbnails and a graphical file
-chooser are pending.
+which sends the compositor's layout request. Wallpaper › Wallpaper file ›
+Browse… opens the `crystal-ui` file chooser (`widgets::file_chooser`), a modal
+card over the window (full window when compact) like the GNOME and KDE open
+dialogs: Places (Home, the XDG user directories, Computer), a breadcrumb with a
+parent button, folders then PNG files, and on the desktop a preview of the
+selected image with its size. It starts in the current custom wallpaper's
+folder, else Pictures, else Home. A click opens a folder or selects a file;
+a double-click, Enter, or Set Wallpaper applies it. Keys: arrows, Page Up/Down,
+Home/End, type-ahead, Backspace or Alt+Up for the parent, Ctrl+H for hidden
+files, Escape to cancel. A PNG that does not decode cannot be chosen. Folders
+are read once on entry and not watched, so an open chooser makes no wakeups;
+the chooser holds one preview of at most 440×280 pixels. The Wallpaper page's
+hero shows a thumbnail of a custom wallpaper, held only while that page is
+shown.
 
-Preferences with no native consumer are saved for later use. Account
-administration, storage cleanup, and update actions need their respective
-services. The clock display uses the system's local time and the configured
-12- or 24-hour format. Changing the host time zone or time-sync service is
-outside the current backend.
+Preferences with no native consumer (Night light, refresh rate switching,
+multi-screen, per-app battery usage, storage breakdown and cleanup, account
+administration, firewall/encryption/permission records, system locale, and
+software updates) are either saved for later use or shown as unavailable.

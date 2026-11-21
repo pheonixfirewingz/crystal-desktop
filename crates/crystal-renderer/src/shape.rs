@@ -123,17 +123,59 @@ fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// Signed distance to a simple polygon (negative inside).
+///
+/// Pixel coverage only needs the exact distance within half a pixel of an
+/// edge. Squared distances, without `hypot`, settle every other pixel: 1.0
+/// outside and -1.0 inside give the same coverage (0 and 1) as the exact
+/// distance there.
 fn polygon_distance(points: &[(f32, f32)], p: (f32, f32)) -> f32 {
+    // Comfortably above 0.5², so rounding never misclassifies a pixel.
+    const NEAR_SQUARED: f32 = 0.36;
+    let mut nearest = f32::MAX;
+    let mut inside = false;
+    let mut previous = points[points.len() - 1];
+    for &current in points {
+        nearest = nearest.min(segment_distance_squared(p, previous, current));
+        if crosses(p, previous, current) {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    if nearest > NEAR_SQUARED {
+        return if inside { -1.0 } else { 1.0 };
+    }
+    exact_polygon_distance(points, p)
+}
+
+/// Whether a ray from `p` towards +x crosses the edge `previous`–`current`.
+#[inline]
+fn crosses(p: (f32, f32), previous: (f32, f32), current: (f32, f32)) -> bool {
+    (current.1 > p.1) != (previous.1 > p.1)
+        && p.0 < (previous.0 - current.0) * (p.1 - current.1) / (previous.1 - current.1) + current.0
+}
+
+/// [`segment_distance`] squared, without `hypot`.
+#[inline]
+fn segment_distance_squared(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (pax, pay) = (p.0 - a.0, p.1 - a.1);
+    let (bax, bay) = (b.0 - a.0, b.1 - a.1);
+    let length = bax * bax + bay * bay;
+    let h = if length == 0.0 {
+        0.0
+    } else {
+        ((pax * bax + pay * bay) / length).clamp(0.0, 1.0)
+    };
+    let (dx, dy) = (pax - bax * h, pay - bay * h);
+    dx * dx + dy * dy
+}
+
+fn exact_polygon_distance(points: &[(f32, f32)], p: (f32, f32)) -> f32 {
     let mut distance = f32::MAX;
     let mut inside = false;
     let mut previous = points[points.len() - 1];
     for &current in points {
         distance = distance.min(segment_distance(p, previous, current));
-        if (current.1 > p.1) != (previous.1 > p.1)
-            && p.0
-                < (previous.0 - current.0) * (p.1 - current.1) / (previous.1 - current.1)
-                    + current.0
-        {
+        if crosses(p, previous, current) {
             inside = !inside;
         }
         previous = current;
@@ -394,6 +436,92 @@ pub mod icon {
             height: (20.0 * scale).ceil() as u32 + 3,
         }
     }
+
+    /// The pointer image the compositor shows.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum CursorShape {
+        #[default]
+        Arrow,
+        /// Left or right window edge.
+        ResizeHorizontal,
+        /// Top or bottom window edge.
+        ResizeVertical,
+        /// Top-left or bottom-right corner.
+        ResizeDiagonalDown,
+        /// Top-right or bottom-left corner.
+        ResizeDiagonalUp,
+    }
+
+    /// Half the side of the square a resize arrow fits in, at scale 1.
+    const RESIZE_REACH: f32 = 12.0;
+
+    /// Draws `shape` with its hotspot at `(x, y)`: the arrow's tip, or a
+    /// resize arrow's centre.
+    pub fn pointer(canvas: &mut Canvas<'_>, x: i32, y: i32, scale: f32, shape: CursorShape) {
+        let angle = match shape {
+            CursorShape::Arrow => return cursor(canvas, x, y, scale),
+            CursorShape::ResizeHorizontal => 0.0f32,
+            CursorShape::ResizeVertical => std::f32::consts::FRAC_PI_2,
+            CursorShape::ResizeDiagonalDown => std::f32::consts::FRAC_PI_4,
+            CursorShape::ResizeDiagonalUp => -std::f32::consts::FRAC_PI_4,
+        };
+        // A double-headed arrow along +u, drawn twice: a dark outline and
+        // a white fill inset by 1.3 px.
+        let arrow = |tip: f32, base: f32, head: f32, shaft: f32| {
+            [
+                (-tip, 0.0),
+                (-base, -head),
+                (-base, -shaft),
+                (base, -shaft),
+                (base, -head),
+                (tip, 0.0),
+                (base, head),
+                (base, shaft),
+                (-base, shaft),
+                (-base, head),
+            ]
+        };
+        let (sin, cos) = angle.sin_cos();
+        let place = |points: [(f32, f32); 10], dx: f32, dy: f32| {
+            points
+                .iter()
+                .map(|(u, v)| {
+                    (
+                        x as f32 + 0.5 + dx + (u * cos - v * sin) * scale,
+                        y as f32 + 0.5 + dy + (u * sin + v * cos) * scale,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let outer = arrow(11.0, 4.0, 6.5, 2.6);
+        canvas.polygon(&place(outer, 0.6, 1.2), 0x3a00_0000);
+        canvas.polygon(&place(outer, 0.0, 0.0), 0xff10_1014);
+        canvas.polygon(&place(arrow(9.1, 5.3, 3.5, 1.3), 0.0, 0.0), 0xffff_ffff);
+    }
+
+    /// Damage rectangle covering `shape` drawn at `(x, y)` with `scale`.
+    pub fn pointer_bounds(x: i32, y: i32, scale: f32, shape: CursorShape) -> Rect {
+        if shape == CursorShape::Arrow {
+            return cursor_bounds(x, y, scale);
+        }
+        let reach = (RESIZE_REACH * scale).ceil() as i32 + 2;
+        Rect {
+            x: x - reach,
+            y: y - reach,
+            width: 2 * reach as u32 + 1,
+            height: 2 * reach as u32 + 1,
+        }
+    }
+
+    /// Where the hotspot sits inside an image drawn for a cursor plane.
+    pub fn pointer_hotspot(scale: f32, shape: CursorShape) -> (i32, i32) {
+        if shape == CursorShape::Arrow {
+            (2, 2)
+        } else {
+            let reach = (RESIZE_REACH * scale).ceil() as i32 + 2;
+            (reach, reach)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,8 +531,17 @@ mod tests {
     #[test]
     fn polygon_distance_is_signed() {
         let square = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
-        assert!(polygon_distance(&square, (2.0, 2.0)) < -1.9);
-        assert!((polygon_distance(&square, (6.0, 2.0)) - 2.0).abs() < 1e-4);
+        assert!(exact_polygon_distance(&square, (2.0, 2.0)) < -1.9);
+        assert!((exact_polygon_distance(&square, (6.0, 2.0)) - 2.0).abs() < 1e-4);
+        // Away from the edges only the sign (and so the coverage) is kept.
+        assert_eq!(polygon_distance(&square, (2.0, 2.0)), -1.0);
+        assert_eq!(polygon_distance(&square, (6.0, 2.0)), 1.0);
+        for (x, y) in [(0.2, 2.0), (4.3, 1.0), (3.9, 3.9), (-0.4, -0.1)] {
+            assert_eq!(
+                polygon_distance(&square, (x, y)),
+                exact_polygon_distance(&square, (x, y))
+            );
+        }
     }
 
     #[test]
@@ -442,5 +579,43 @@ mod tests {
                 .iter()
                 .all(|(x, y)| (9..34).contains(x) && (9..34).contains(y))
         );
+    }
+
+    #[test]
+    fn resize_pointers_stay_inside_their_bounds() {
+        use icon::CursorShape;
+        for shape in [
+            CursorShape::Arrow,
+            CursorShape::ResizeHorizontal,
+            CursorShape::ResizeVertical,
+            CursorShape::ResizeDiagonalDown,
+            CursorShape::ResizeDiagonalUp,
+        ] {
+            let mut pixels = vec![0u32; 64 * 64];
+            let mut canvas = Canvas::new(&mut pixels, 64, 64);
+            icon::pointer(&mut canvas, 32, 32, 1.0, shape);
+            let bounds = icon::pointer_bounds(32, 32, 1.0, shape);
+            let painted = pixels
+                .iter()
+                .enumerate()
+                .filter(|(_, pixel)| **pixel != 0)
+                .map(|(index, _)| ((index % 64) as i32, (index / 64) as i32))
+                .collect::<Vec<_>>();
+            assert!(!painted.is_empty(), "{shape:?} drew nothing");
+            assert!(
+                painted.iter().all(|&(x, y)| x >= bounds.x
+                    && y >= bounds.y
+                    && x < bounds.x + bounds.width as i32
+                    && y < bounds.y + bounds.height as i32),
+                "{shape:?} drew outside its bounds"
+            );
+            // A resize arrow's hotspot is its white centre, and a plane
+            // image the size of its bounds holds it at that hotspot.
+            if shape != CursorShape::Arrow {
+                assert_eq!(pixels[32 * 64 + 32], 0xffff_ffff, "{shape:?}");
+                let hotspot = icon::pointer_hotspot(1.0, shape);
+                assert_eq!(hotspot, (32 - bounds.x, 32 - bounds.y), "{shape:?}");
+            }
+        }
     }
 }

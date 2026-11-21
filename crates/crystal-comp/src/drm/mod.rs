@@ -10,6 +10,11 @@
 //! - frames are paced by page-flip completion and only damaged rows are
 //!   copied into scan-out memory (rendering straight into it would be far
 //!   slower: scan-out memory is write-combined, and compositing reads back);
+//! - with Vulkan, a frame's completion fence is attached to its scan-out
+//!   buffer and the flip is queued at once: the kernel waits for the GPU,
+//!   so the compositor does not wake up just to see the GPU finish;
+//! - an opaque full-screen client dma-buf with no overlays is flipped onto
+//!   the display directly, skipping composition altogether;
 //! - the pointer lives on the cursor plane, so moving it renders nothing;
 //! - after an idle timeout the CRTC is switched off (panel and backlight
 //!   power down) and no frames are produced until input arrives;
@@ -19,20 +24,21 @@
 mod input;
 pub mod keymap;
 
-use crate::desktop::{Backend, InputEvent, Keymap};
+use crate::desktop::{Backend, ClientBuffer, InputEvent, Keymap};
 use crate::gpu::GpuPainter;
 use crate::paint::Painter;
 use crystal_renderer::{Canvas, Rect};
 use crystal_sys::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
-use crystal_sys::gpu::{Device as GpuDevice, Format, MODIFIER_LINEAR};
+use crystal_sys::gpu::{Device as GpuDevice, Dmabuf, Format, MODIFIER_LINEAR};
 use crystal_sys::signal::{Signal, SignalStream};
 use crystal_sys::vt::Console;
 use crystal_sys::watch::DirectoryWatcher;
 use input::{Device, Frame};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const INPUT_DIRECTORY: &str = "/dev/input";
@@ -40,6 +46,9 @@ const KEY_F1: u16 = 59;
 const KEY_F10: u16 = 68;
 const KEY_F11: u16 = 87;
 const KEY_F12: u16 = 88;
+const KEY_ESC: u16 = 1;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_CAPSLOCK: u16 = 58;
 
 /// Which renderer composes frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,16 +104,40 @@ const SCANOUT_MODIFIERS: [u64; 3] = [
     MODIFIER_LINEAR,
 ];
 
+/// A client dma-buf imported as a DRM framebuffer for direct scan-out
+/// (`fb == None`: the display rejected this buffer; do not retry).
+struct DirectFb {
+    buffer: Arc<ClientBuffer>,
+    fb: Option<Framebuffer>,
+}
+
 pub struct DrmBackend {
     card: Card,
     output: Output,
     saved_crtc: Option<CrtcState>,
     framebuffers: [Option<Framebuffer>; 2],
+    /// The GPU targets behind `framebuffers`, as dma-bufs: a frame's fence
+    /// is attached to its buffer so the flip waits for the GPU.
+    scanout: Vec<Dmabuf>,
+    /// Client dma-bufs imported for direct scan-out, keyed by buffer address.
+    direct_fbs: HashMap<usize, DirectFb>,
+    /// The client buffer currently on screen, kept alive until the next flip
+    /// completes so its DRM framebuffer is not removed while scanned out.
+    direct_front: Option<Arc<ClientBuffer>>,
+    /// The client buffer queued in an in-flight flip.
+    direct_pending: Option<Arc<ClientBuffer>>,
+    /// The kernel accepts fences on scan-out buffers (Linux 6.0+); without
+    /// that, the flip waits for `render_fence` to be readable.
+    fenced_flips: bool,
     /// Composes on the GPU straight into the framebuffers when present;
     /// otherwise frames are drawn into `pixels` and copied.
     gpu: Option<GpuPainter>,
-    /// The GPU's completion fence for the frame waiting to be flipped.
+    /// The GPU's completion fence for the frame waiting to be flipped, and
+    /// when that frame was submitted.
     render_fence: Option<OwnedFd>,
+    submitted_at: Instant,
+    /// Submit to completion of the last GPU frame (`--frame-stats`).
+    gpu_time: Option<Duration>,
     /// The next frame must be drawn in full (renderer changed or a frame
     /// was lost).
     full_redraw: bool,
@@ -136,6 +169,7 @@ pub struct DrmBackend {
     idle_blank: Option<Duration>,
     last_activity: Instant,
     started: Instant,
+    input_settings: crate::desktop::InputSettings,
 }
 
 impl DrmBackend {
@@ -157,15 +191,15 @@ impl DrmBackend {
         })?;
         let (card, output) = open_card(options.device.as_deref())?;
         let saved_crtc = card.save_crtc(&output).ok();
-        let (gpu, framebuffers) = match options.renderer {
-            RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?),
+        let (gpu, framebuffers, scanout) = match options.renderer {
+            RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?, Vec::new()),
             choice => match open_gpu(&card, &output) {
-                Ok((gpu, framebuffers)) => {
+                Ok((gpu, framebuffers, scanout)) => {
                     eprintln!(
                         "crystal-drm: composing with Vulkan on {}",
                         gpu.device().name()
                     );
-                    (Some(gpu), framebuffers)
+                    (Some(gpu), framebuffers, scanout)
                 }
                 Err(error) => {
                     let wanted = if choice == RendererChoice::Vulkan {
@@ -176,7 +210,7 @@ impl DrmBackend {
                     eprintln!(
                         "crystal-drm: Vulkan unavailable{wanted}: {error}; using software rendering"
                     );
-                    (None, dumb_framebuffers(&card, &output)?)
+                    (None, dumb_framebuffers(&card, &output)?, Vec::new())
                 }
             },
         };
@@ -195,6 +229,8 @@ impl DrmBackend {
             },
             gpu,
             render_fence: None,
+            submitted_at: Instant::now(),
+            gpu_time: None,
             full_redraw: false,
             pointer: (
                 f64::from(output.width) / 2.0,
@@ -204,6 +240,11 @@ impl DrmBackend {
             output,
             saved_crtc,
             framebuffers,
+            scanout,
+            direct_fbs: HashMap::new(),
+            direct_front: None,
+            direct_pending: None,
+            fenced_flips: true,
             cursor,
             cursor_position: (0, 0),
             cursor_hotspot: (0, 0),
@@ -225,6 +266,7 @@ impl DrmBackend {
             idle_blank: options.idle_blank.filter(|timeout| !timeout.is_zero()),
             last_activity: Instant::now(),
             started: Instant::now(),
+            input_settings: crate::desktop::InputSettings::default(),
         };
         backend.show_front()?;
         backend.rescan_devices();
@@ -249,9 +291,33 @@ impl DrmBackend {
     fn show_front(&mut self) -> io::Result<()> {
         let framebuffer = self.framebuffers[self.front].as_ref();
         self.card.set_crtc(&self.output, framebuffer)?;
+        self.direct_front = None;
+        self.direct_pending = None;
+        self.prune_direct_fbs();
         // A mode set (VT switch back, unblank) resets the cursor plane.
         self.apply_cursor();
         Ok(())
+    }
+
+    fn prune_direct_fbs(&mut self) {
+        let card = &self.card;
+        self.direct_fbs.retain(|_, entry| {
+            let keep = Arc::strong_count(&entry.buffer) > 1;
+            if !keep && let Some(fb) = entry.fb.take() {
+                card.destroy_framebuffer(fb);
+            }
+            keep
+        });
+    }
+
+    fn clear_direct_fbs(&mut self) {
+        self.direct_front = None;
+        self.direct_pending = None;
+        for (_, mut entry) in self.direct_fbs.drain() {
+            if let Some(fb) = entry.fb.take() {
+                self.card.destroy_framebuffer(fb);
+            }
+        }
     }
 
     fn apply_cursor(&mut self) {
@@ -286,7 +352,8 @@ impl DrmBackend {
             if self.devices.iter().any(|device| device.path == path) {
                 continue;
             }
-            if let Some(device) = Device::open(&path) {
+            if let Some(mut device) = Device::open(&path) {
+                device.configure(&self.input_settings);
                 eprintln!(
                     "crystal-drm: {} {:?} ({})",
                     path.display(),
@@ -393,6 +460,8 @@ impl DrmBackend {
             self.key(key, pressed, now);
         }
         if frame.motion != (0.0, 0.0) {
+            let speed = self.input_settings.pointer_speed;
+            frame.motion = (frame.motion.0 * speed, frame.motion.1 * speed);
             let max_x = f64::from(self.output.width.saturating_sub(1));
             let max_y = f64::from(self.output.height.saturating_sub(1));
             self.pointer = (
@@ -408,6 +477,13 @@ impl DrmBackend {
     }
 
     fn key(&mut self, key: u16, pressed: bool, now: Instant) {
+        // Remap before modifier tracking so a Caps Lock acting as Control
+        // is a real Control for clients.
+        let key = match (key, self.input_settings.caps_lock) {
+            (KEY_CAPSLOCK, crate::desktop::CapsLockKey::Escape) => KEY_ESC,
+            (KEY_CAPSLOCK, crate::desktop::CapsLockKey::Control) => KEY_LEFTCTRL,
+            (key, _) => key,
+        };
         if pressed
             && self.modifiers.control_alt()
             && let Some(vt) = vt_for_key(key)
@@ -447,6 +523,9 @@ impl DrmBackend {
         {
             self.blanked = true;
             self.flip_pending = false;
+            self.direct_front = None;
+            self.direct_pending = None;
+            self.prune_direct_fbs();
         }
     }
 
@@ -485,6 +564,7 @@ impl DrmBackend {
         match self.card.page_flip(&self.output, framebuffer) {
             Ok(()) => {
                 self.flip_pending = true;
+                self.direct_pending = None;
                 self.front = back;
                 Ok(())
             }
@@ -505,6 +585,7 @@ impl DrmBackend {
             return Ok(());
         }
         self.render_fence = None;
+        self.gpu_time = Some(self.submitted_at.elapsed());
         if self.session_active && !self.blanked {
             self.flip_to(1 - self.front)?;
         }
@@ -528,6 +609,8 @@ impl DrmBackend {
             }
         }
         self.gpu = None;
+        self.scanout.clear();
+        self.clear_direct_fbs();
         self.framebuffers = dumb_framebuffers(&self.card, &self.output)?;
         self.pixels = vec![0; self.output.width as usize * self.output.height as usize];
         self.previous_damage.clear();
@@ -547,9 +630,12 @@ fn dumb_framebuffers(card: &Card, output: &Output) -> io::Result<[Option<Framebu
     ])
 }
 
+/// The GPU renderer, its two scan-out framebuffers, and their dma-bufs.
+type GpuOutput = (GpuPainter, [Option<Framebuffer>; 2], Vec<Dmabuf>);
+
 /// Opens the card's GPU with Vulkan and registers two scan-out images as
 /// framebuffers, trying layouts in [`SCANOUT_MODIFIERS`] order.
-fn open_gpu(card: &Card, output: &Output) -> io::Result<(GpuPainter, [Option<Framebuffer>; 2])> {
+fn open_gpu(card: &Card, output: &Output) -> io::Result<GpuOutput> {
     let device = GpuDevice::open(Some(card.device_number()?), false)?;
     let supported = device.scanout_modifiers(Format::Xrgb8888);
     let mut gpu = GpuPainter::new(device, output.width, output.height)?;
@@ -563,9 +649,11 @@ fn open_gpu(card: &Card, output: &Output) -> io::Result<(GpuPainter, [Option<Fra
     {
         gpu.clear_targets();
         let mut framebuffers: Vec<Framebuffer> = Vec::new();
+        let mut dmabufs = Vec::new();
         let attempt = (0..2).try_for_each(|_| {
             let dmabuf = gpu.add_scanout_target(Format::Xrgb8888, modifier)?;
             framebuffers.push(card.import_framebuffer(&dmabuf.borrow())?);
+            dmabufs.push(dmabuf);
             Ok::<(), io::Error>(())
         });
         match attempt {
@@ -575,6 +663,7 @@ fn open_gpu(card: &Card, output: &Output) -> io::Result<(GpuPainter, [Option<Fra
                 return Ok((
                     gpu,
                     [framebuffers.next().flatten(), framebuffers.next().flatten()],
+                    dmabufs,
                 ));
             }
             Err(error) => {
@@ -594,6 +683,7 @@ impl Drop for DrmBackend {
             let _ = self.card.show_cursor(&self.output, None);
             self.card.destroy_cursor(cursor);
         }
+        self.clear_direct_fbs();
         for framebuffer in &mut self.framebuffers {
             if let Some(framebuffer) = framebuffer.take() {
                 self.card.destroy_framebuffer(framebuffer);
@@ -622,7 +712,14 @@ impl Backend for DrmBackend {
     /// captures only, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
         if let Some(gpu) = self.gpu.as_ref() {
-            match gpu.read_target(self.front) {
+            let result = if let Some(buffer) = self.direct_front.as_ref() {
+                gpu.device()
+                    .import_dmabuf(&buffer.dmabuf.borrow())
+                    .and_then(|image| gpu.device().read_pixels(&image))
+            } else {
+                gpu.read_target(self.front)
+            };
+            match result {
                 Ok(pixels) => self.pixels = pixels,
                 Err(error) => eprintln!("crystal-drm: framebuffer read-back failed: {error}"),
             }
@@ -657,12 +754,76 @@ impl Backend for DrmBackend {
         std::mem::take(&mut self.full_redraw)
     }
 
+    fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {
+        // Legacy page flips keep the CRTC's pixel format (XRGB8888), and the
+        // client's dma-buf carries its own implicit render fence for the kernel.
+        if !self.session_active
+            || self.blanked
+            || self.gpu.is_none()
+            || buffer.dmabuf.format != Format::Xrgb8888
+        {
+            return Ok(false);
+        }
+        let key = Arc::as_ptr(buffer) as usize;
+        let card = &self.card;
+        let entry = self.direct_fbs.entry(key).or_insert_with(|| DirectFb {
+            buffer: Arc::clone(buffer),
+            fb: card.import_framebuffer(&buffer.dmabuf.borrow()).ok(),
+        });
+        let Some(fb) = entry.fb.as_ref() else {
+            return Ok(false);
+        };
+        match self.card.page_flip(&self.output, fb) {
+            Ok(()) => {
+                self.flip_pending = true;
+                self.direct_pending = Some(Arc::clone(buffer));
+                self.gpu_time = None;
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.invalidate_targets();
+                }
+                Ok(true)
+            }
+            // Lost DRM master mid-switch: the frame is simply not shown.
+            Err(error) if error.raw_os_error() == Some(13) => Ok(true),
+            // Modifier or layout rejected by the display: remember and compose.
+            Err(_) => {
+                if let Some(fb) = entry.fb.take() {
+                    self.card.destroy_framebuffer(fb);
+                }
+                Ok(false)
+            }
+        }
+    }
+
     fn present(&mut self, damage: &[Rect], _: Duration) -> io::Result<()> {
         if let Some(gpu) = self.gpu.as_mut() {
             return match gpu.finish() {
-                // Shown once the GPU is done (`flip_rendered_frame`).
                 Ok(Some(fence)) if self.session_active && !self.blanked => {
+                    let back = 1 - self.front;
+                    if self.fenced_flips
+                        && let Some(plane) = self.scanout.get(back).and_then(|b| b.planes.first())
+                    {
+                        // The flip waits for the GPU in the kernel.
+                        match fence
+                            .try_clone()
+                            .and_then(|copy| crystal_sys::gpu::write_fence(plane.fd.as_fd(), copy))
+                        {
+                            Ok(()) => {
+                                self.gpu_time = None;
+                                return self.flip_to(back);
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "crystal-drm: cannot fence scan-out buffers ({error}); \
+                                     flipping after the GPU finishes"
+                                );
+                                self.fenced_flips = false;
+                            }
+                        }
+                    }
+                    // Shown once the GPU is done (`flip_rendered_frame`).
                     self.render_fence = Some(fence);
+                    self.submitted_at = Instant::now();
                     Ok(())
                 }
                 Ok(_) if self.session_active && !self.blanked => self.flip_to(1 - self.front),
@@ -681,6 +842,8 @@ impl Backend for DrmBackend {
             self.handle_signals()?;
             if self.card.read_flip_events()? > 0 {
                 self.flip_pending = false;
+                self.direct_front = self.direct_pending.take();
+                self.prune_direct_fbs();
             }
             self.flip_rendered_frame()?;
             if let Some(watcher) = self.input_watcher.as_mut()
@@ -730,6 +893,24 @@ impl Backend for DrmBackend {
 
     fn take_keymap(&mut self) -> Option<Keymap> {
         self.keymap.take()
+    }
+
+    fn configure_input(&mut self, settings: &crate::desktop::InputSettings) {
+        if settings.layout != self.input_settings.layout {
+            match keymap_for(&settings.layout) {
+                Ok(keymap) => self.keymap = Some(keymap),
+                Err(error) => eprintln!("crystal-drm: cannot build the keymap: {error}"),
+            }
+        }
+        for device in &mut self.devices {
+            device.configure(settings);
+        }
+        self.input_settings = settings.clone();
+    }
+
+    fn set_idle_blank(&mut self, timeout: Option<Duration>) {
+        self.idle_blank = timeout.filter(|timeout| !timeout.is_zero());
+        self.last_activity = Instant::now();
     }
 
     fn monotonic(&self) -> Duration {
@@ -784,6 +965,10 @@ impl Backend for DrmBackend {
 
     fn buffer_age(&self) -> u32 {
         2
+    }
+
+    fn gpu_time(&self) -> Option<Duration> {
+        self.gpu_time
     }
 }
 
@@ -843,7 +1028,12 @@ fn open_card(device: Option<&Path>) -> io::Result<(Card, Output)> {
 }
 
 pub fn builtin_keymap() -> io::Result<Keymap> {
-    let text = keymap::us_keymap();
+    keymap_for("us")
+}
+
+/// The built-in keymap for an XKB layout name (`us`, `gb`).
+pub fn keymap_for(layout: &str) -> io::Result<Keymap> {
+    let text = keymap::keymap(layout);
     let mut file = crystal_sys::shm::memfd("crystal-keymap")?;
     file.write_all(text.as_bytes())?;
     Ok(Keymap {
@@ -873,7 +1063,7 @@ mod tests {
             eprintln!("skipping: no DRM output");
             return;
         };
-        let (mut gpu, mut framebuffers) = match open_gpu(&card, &output) {
+        let (mut gpu, mut framebuffers, _) = match open_gpu(&card, &output) {
             Ok(opened) => opened,
             Err(error) => {
                 eprintln!("skipping: {error}");

@@ -19,6 +19,7 @@ const CHECKPOINT_ROWS: usize = 128;
 // Width alone cannot bound a run of zero-advance characters.
 const MAX_ROW_BYTES: usize = 4096;
 const BLINK: Duration = Duration::from_millis(500);
+const MASK: &str = "\u{2022}";
 
 #[derive(Clone, Copy, Debug)]
 pub enum EditorPointer {
@@ -99,6 +100,8 @@ struct State {
     text: String,
     limit: usize,
     multiline: bool,
+    /// Shows every character as a bullet and refuses to copy (passwords).
+    masked: bool,
     selection: Selection,
     row_hint: Option<usize>,
     preferred_x: Option<i32>,
@@ -126,6 +129,7 @@ impl State {
             text,
             limit,
             multiline,
+            masked: false,
             selection: Selection::default(),
             row_hint: None,
             preferred_x: None,
@@ -246,10 +250,20 @@ impl State {
         (row, line)
     }
 
+    /// The text of `range` as drawn: bullets when masked.
+    fn shown(&self, range: Range<usize>) -> std::borrow::Cow<'_, str> {
+        let text = &self.text[range];
+        if self.masked {
+            MASK.repeat(text.chars().count()).into()
+        } else {
+            text.into()
+        }
+    }
+
     fn x(&self, line: Line, offset: usize) -> i32 {
         self.metrics.as_ref().map_or(0, |m| {
             m.font
-                .positions(&self.text[line.start..offset.min(line.end)], m.size)
+                .positions(&self.shown(line.start..offset.min(line.end)), m.size)
                 .last()
                 .map_or(0, |(_, x)| x)
         })
@@ -260,11 +274,19 @@ impl State {
             return line.start;
         };
         let mut previous = (0, 0);
-        for (offset, x) in m.font.positions(&self.text[line.start..line.end], m.size) {
+        for (offset, x) in m.font.positions(&self.shown(line.start..line.end), m.size) {
             if target < previous.1 + (x - previous.1) / 2 {
                 break;
             }
             previous = (offset, x);
+        }
+        if self.masked {
+            // Map the bullet count back to a byte offset in the real text.
+            let chars = previous.0 / MASK.len();
+            return self.text[line.start..line.end]
+                .char_indices()
+                .nth(chars)
+                .map_or(line.end, |(byte, _)| line.start + byte);
         }
         line.start + previous.0
     }
@@ -540,7 +562,7 @@ impl TextArea {
                 state.select(end, true, None);
             }
             Key::Raw(46 | 45) if ctrl => {
-                if range.is_empty() {
+                if range.is_empty() || state.masked {
                     return EditResult::default();
                 }
                 cx.set_clipboard(&state.text[range.clone()]);
@@ -671,6 +693,44 @@ impl TextField {
         Self(TextArea(Arc::new(Mutex::new(State::new(
             text, 4096, false,
         )))))
+    }
+
+    /// A field that shows bullets instead of its text and cannot be copied
+    /// from. The text is cleared from memory when the field is dropped.
+    pub fn password() -> Self {
+        let field = Self::new(String::new());
+        field.0.0.lock().unwrap().masked = true;
+        field
+    }
+
+    /// Takes the text out, leaving the field empty.
+    pub fn take_text(&self) -> String {
+        let mut state = self.0.0.lock().unwrap();
+        state.undo.clear();
+        state.redo.clear();
+        state.history_bytes = 0;
+        state.selection = Selection::default();
+        state.checkpoints.truncate(1);
+        state.revision = state.revision.wrapping_add(1);
+        std::mem::take(&mut state.text)
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.masked {
+            // Overwrite secrets before the allocator reuses the memory.
+            let mut bytes = std::mem::take(&mut self.text).into_bytes();
+            bytes.iter_mut().for_each(|byte| *byte = 0);
+            std::hint::black_box(&bytes);
+            for change in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+                for text in [&mut change.removed, &mut change.inserted] {
+                    let mut bytes = std::mem::take(text).into_bytes();
+                    bytes.iter_mut().for_each(|byte| *byte = 0);
+                    std::hint::black_box(&bytes);
+                }
+            }
+        }
     }
 }
 
@@ -870,11 +930,11 @@ impl CustomWidget for EditorPaint {
                     with_alpha_factor(theme.tokens().accent, 0.30),
                 );
             }
-            let line_text = &state.text[line.start..line.end];
+            let line_text = state.shown(line.start..line.end);
             let line_text = if line_text.contains('\t') {
                 std::borrow::Cow::Owned(line_text.replace('\t', "    "))
             } else {
-                line_text.into()
+                line_text
             };
             let run = text
                 .font()
@@ -934,6 +994,37 @@ mod tests {
         press(&editor, 105, false, false);
         press(&editor, 14, false, false); // Backspace past CRLF
         assert_eq!(editor.with_text(str::to_owned), "caféλ");
+    }
+
+    #[test]
+    fn password_fields_draw_bullets_and_map_offsets_back() {
+        let field = TextField::password();
+        assert!(field.paste("pässwörd").changed);
+        {
+            let state = field.0.0.lock().unwrap();
+            assert_eq!(state.shown(0..state.text.len()), "\u{2022}".repeat(8));
+        }
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let mut surface = crate::HeadlessSurface::new(200, 40, Scale::ONE, font);
+        surface.render_node(field.node(
+            EditorPointer::Press,
+            EditorPointer::Drag,
+            EditorPointer::Scroll(-1),
+            EditorPointer::Scroll(1),
+        ));
+        {
+            let state = field.0.0.lock().unwrap();
+            let line = state.line(0);
+            let end = state.x(line, state.text.len());
+            // Every bullet has the same advance, whatever the character.
+            let two = state.x(line, "pä".len());
+            assert!(end > 0 && two * 4 == end);
+            assert_eq!(state.offset(line, two), "pä".len());
+        }
+        assert_eq!(field.take_text(), "pässwörd");
+        assert_eq!(field.with_text(str::len), 0);
     }
 
     #[test]

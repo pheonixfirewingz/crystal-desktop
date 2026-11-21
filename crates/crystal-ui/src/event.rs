@@ -146,16 +146,33 @@ pub struct KeyEvent {
     pub code: u32,
     pub pressed: bool,
     pub modifiers: Modifiers,
-    /// The character the key types (US/UK base layout), if any.
+    /// The character the key types under the active keymap when no Ctrl/Alt/Super
+    /// modifier is held, or `None`.
     pub text: Option<char>,
+    /// The character mapped by the active keymap for `(code, shift, caps_lock)`,
+    /// even when Ctrl or Alt is held (used by terminals for `Ctrl+\`, `Alt+key`, etc.).
+    pub mapped: Option<char>,
 }
 
 impl KeyEvent {
     pub fn new(code: u32, pressed: bool, modifiers: Modifiers) -> Self {
+        Self::with_keymap(code, pressed, modifiers, None)
+    }
+
+    pub fn with_keymap(
+        code: u32,
+        pressed: bool,
+        modifiers: Modifiers,
+        keymap: Option<&Keymap>,
+    ) -> Self {
+        let mapped = match keymap {
+            Some(km) if !km.is_empty() => km.lookup(code, modifiers.shift, modifiers.caps_lock),
+            _ => key_text_with_caps(code, modifiers.shift, modifiers.caps_lock),
+        };
         let text = if modifiers.ctrl || modifiers.alt || modifiers.super_key {
             None
         } else {
-            key_text(code, modifiers.shift ^ modifiers.caps_lock)
+            mapped
         };
         Self {
             key: Key::from_evdev(code),
@@ -163,11 +180,277 @@ impl KeyEvent {
             pressed,
             modifiers,
             text,
+            mapped,
         }
     }
 }
 
-/// The character evdev key `code` types on a US/UK base layout, or `None`
+/// Compact keyboard layout parsed from the compositor's `wl_keyboard.keymap`
+/// XKB text (evdev keycode -> plain and shifted characters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keymap {
+    entries: std::collections::HashMap<u32, (Option<char>, Option<char>)>,
+}
+
+impl Keymap {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Parses the `xkb_keycodes` and `xkb_symbols` blocks of a Wayland XKB
+    /// keymap. Works with both Crystal's built-in keymaps (`<Inn>`) and host
+    /// `libxkbcommon` keymaps (`<AE02>`, `<AC11>`, aliases, etc.).
+    pub fn parse_xkb(text: &str) -> Self {
+        use std::collections::HashMap;
+
+        let mut name_to_evdev: HashMap<&str, u32> = HashMap::new();
+        let mut aliases: Vec<(&str, &str)> = Vec::new();
+        if let Some(block) = xkb_section(text, "xkb_keycodes") {
+            for stmt in block.split(';') {
+                let stmt = stmt.trim();
+                if let Some(rest) = stmt.strip_prefix("alias") {
+                    let rest = rest.trim();
+                    if let Some((lhs, rhs)) = rest.split_once('=')
+                        && let (Some(a), Some(b)) = (angle_name(lhs), angle_name(rhs))
+                    {
+                        aliases.push((a, b));
+                    }
+                } else if let Some((lhs, rhs)) = stmt.split_once('=')
+                    && let Some(name) = angle_name(lhs)
+                    && let Ok(code) = rhs.trim().parse::<u32>()
+                    && code >= 8
+                {
+                    name_to_evdev.insert(name, code - 8);
+                }
+            }
+        }
+        // Resolve aliases (up to 4 hops to avoid cycles).
+        for _ in 0..4 {
+            let mut progress = false;
+            for &(a, b) in &aliases {
+                if !name_to_evdev.contains_key(a)
+                    && let Some(&code) = name_to_evdev.get(b)
+                {
+                    name_to_evdev.insert(a, code);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        let mut entries = HashMap::new();
+        if let Some(block) = xkb_section(text, "xkb_symbols") {
+            let mut rest = block;
+            while let Some(pos) = rest.find("key") {
+                let before_ok = pos == 0
+                    || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && rest.as_bytes()[pos - 1] != b'_';
+                rest = &rest[pos + 3..];
+                if !before_ok {
+                    continue;
+                }
+                let trimmed = rest.trim_start();
+                if !trimmed.starts_with('<') {
+                    continue;
+                }
+                let Some(end_name) = trimmed.find('>') else {
+                    break;
+                };
+                let key_name = &trimmed[1..end_name];
+                let after_name = &trimmed[end_name + 1..];
+                let Some(open_brace) = after_name.find('{') else {
+                    break;
+                };
+                let body_start = &after_name[open_brace + 1..];
+                let Some(close_brace) = matching_brace(body_start) else {
+                    break;
+                };
+                let body = &body_start[..close_brace];
+                rest = &body_start[close_brace + 1..];
+
+                let Some(&evdev) = name_to_evdev.get(key_name) else {
+                    continue;
+                };
+                if let Some(levels) = group1_symbols(body) {
+                    let mut iter = levels.split(',').map(str::trim);
+                    let plain = iter.next().and_then(xkb_keysym_to_char);
+                    let shifted = iter.next().and_then(xkb_keysym_to_char);
+                    if plain.is_some() || shifted.is_some() {
+                        entries.insert(evdev, (plain, shifted));
+                    }
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn lookup(&self, code: u32, shift: bool, caps_lock: bool) -> Option<char> {
+        let &(plain, shifted) = self.entries.get(&code)?;
+        let alphabetic = plain.is_some_and(char::is_alphabetic);
+        let level2 = if alphabetic { shift ^ caps_lock } else { shift };
+        if level2 { shifted.or(plain) } else { plain }
+    }
+}
+
+fn xkb_section<'a>(text: &'a str, header: &str) -> Option<&'a str> {
+    let start = text.find(header)?;
+    let after = &text[start + header.len()..];
+    let open = after.find('{')?;
+    let body = &after[open + 1..];
+    let close = matching_brace(body)?;
+    Some(&body[..close])
+}
+
+fn matching_brace(s: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn angle_name(s: &str) -> Option<&str> {
+    let s = s.trim();
+    let open = s.find('<')?;
+    let rest = &s[open + 1..];
+    let close = rest.find('>')?;
+    Some(&rest[..close])
+}
+
+fn group1_symbols(body: &str) -> Option<&str> {
+    // Prefer explicit `symbols[Group1]= [ ... ]` when present (host xkbcommon),
+    // otherwise fall back to the first `[ ... ]` list that isn't an index like `[Group1]`.
+    if let Some(pos) = body.find("symbols[Group1]") {
+        let after = &body[pos + "symbols[Group1]".len()..];
+        let open = after.find('[')?;
+        let inner = &after[open + 1..];
+        let close = inner.find(']')?;
+        return Some(&inner[..close]);
+    }
+    let mut rest = body;
+    while let Some(open) = rest.find('[') {
+        let inner = &rest[open + 1..];
+        let close = inner.find(']')?;
+        let candidate = inner[..close].trim();
+        let before = rest[..open].trim_end();
+        let is_attr_index = before.ends_with("type")
+            || before.ends_with("symbols")
+            || before.ends_with("actions")
+            || candidate.starts_with("Group");
+        if !is_attr_index {
+            return Some(candidate);
+        }
+        rest = &inner[close + 1..];
+    }
+    None
+}
+
+fn xkb_keysym_to_char(sym: &str) -> Option<char> {
+    let sym = sym.trim();
+    if sym.len() == 1 {
+        let ch = sym.chars().next()?;
+        return ch.is_ascii_alphanumeric().then_some(ch);
+    }
+    if let Some(hex) = sym.strip_prefix('U')
+        && (4..=6).contains(&hex.len())
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|c| !c.is_control());
+    }
+    if let Some(hex) = sym
+        .strip_prefix("0x0100")
+        .or_else(|| sym.strip_prefix("0x100"))
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|c| !c.is_control());
+    }
+    Some(match sym {
+        "space" => ' ',
+        "exclam" => '!',
+        "quotedbl" => '"',
+        "numbersign" => '#',
+        "dollar" => '$',
+        "percent" => '%',
+        "ampersand" => '&',
+        "apostrophe" | "quoteright" => '\'',
+        "parenleft" => '(',
+        "parenright" => ')',
+        "asterisk" | "KP_Multiply" => '*',
+        "plus" | "KP_Add" => '+',
+        "comma" => ',',
+        "minus" | "KP_Subtract" => '-',
+        "period" => '.',
+        "slash" | "KP_Divide" => '/',
+        "colon" => ':',
+        "semicolon" => ';',
+        "less" => '<',
+        "equal" => '=',
+        "greater" => '>',
+        "question" => '?',
+        "at" => '@',
+        "bracketleft" => '[',
+        "backslash" => '\\',
+        "bracketright" => ']',
+        "asciicircum" => '^',
+        "underscore" => '_',
+        "grave" | "quoteleft" => '`',
+        "braceleft" => '{',
+        "bar" => '|',
+        "braceright" => '}',
+        "asciitilde" => '~',
+        "sterling" => '£',
+        "notsign" => '¬',
+        "brokenbar" => '¦',
+        "EuroSign" => '€',
+        "section" => '§',
+        "degree" => '°',
+        "plusminus" => '±',
+        "mu" => 'µ',
+        "currency" => '¤',
+        "cent" => '¢',
+        "yen" => '¥',
+        "cedilla" => '¸',
+        "diaeresis" => '¨',
+        "acute" => '´',
+        "masculine" => 'º',
+        "ordfeminine" => 'ª',
+        "guillemotleft" => '«',
+        "guillemotright" => '»',
+        "questiondown" => '¿',
+        "exclamdown" => '¡',
+        "nobreakspace" => '\u{00A0}',
+        _ => return None,
+    })
+}
+
+fn key_text_with_caps(code: u32, shift: bool, caps_lock: bool) -> Option<char> {
+    let plain = key_text(code, false)?;
+    let level2 = if plain.is_ascii_alphabetic() {
+        shift ^ caps_lock
+    } else {
+        shift
+    };
+    key_text(code, level2)
+}
+
+/// The character evdev key `code` types on the fallback US layout, or `None`
 /// for keys that type nothing.
 pub fn key_text(code: u32, shift: bool) -> Option<char> {
     const ROWS: [(u32, &str, &str); 4] = [
@@ -181,6 +464,9 @@ pub fn key_text(code: u32, shift: bool) -> Option<char> {
     }
     if code == 43 {
         return Some(if shift { '|' } else { '\\' });
+    }
+    if code == 86 {
+        return Some(if shift { '>' } else { '<' });
     }
     ROWS.iter().find_map(|&(start, plain, shifted)| {
         let index = code.checked_sub(start)? as usize;
@@ -1002,5 +1288,69 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn xkb_keymap_maps_uk_symbols_aliases_and_caps_lock_only_on_letters() {
+        let uk_crystal = r#"xkb_keymap {
+    xkb_keycodes "crystal" {
+        minimum = 8;
+        maximum = 255;
+        <I11> = 11;
+        <I12> = 12;
+        <I38> = 38;
+        <I48> = 48;
+        <I49> = 49;
+        <I51> = 51;
+        <I94> = 94;
+    };
+    xkb_symbols "crystal" {
+        key <I11> { type = "TWO_LEVEL", [ 2, quotedbl ] };
+        key <I12> { type = "TWO_LEVEL", [ 3, sterling ] };
+        key <I38> { type = "ALPHABETIC", [ a, A ] };
+        key <I48> { type = "TWO_LEVEL", [ apostrophe, at ] };
+        key <I49> { type = "TWO_LEVEL", [ grave, notsign ] };
+        key <I51> { type = "TWO_LEVEL", [ numbersign, asciitilde ] };
+        key <I94> { type = "TWO_LEVEL", [ backslash, bar ] };
+    };
+};"#;
+        let km = Keymap::parse_xkb(uk_crystal);
+        assert_eq!(km.lookup(3, false, false), Some('2'));
+        assert_eq!(km.lookup(3, true, false), Some('"'));
+        assert_eq!(km.lookup(3, false, true), Some('2')); // Caps Lock must not shift digits
+        assert_eq!(km.lookup(4, true, false), Some('£'));
+        assert_eq!(km.lookup(40, false, false), Some('\''));
+        assert_eq!(km.lookup(40, true, false), Some('@'));
+        assert_eq!(km.lookup(41, true, false), Some('¬'));
+        assert_eq!(km.lookup(43, false, false), Some('#'));
+        assert_eq!(km.lookup(43, true, false), Some('~'));
+        assert_eq!(km.lookup(86, false, false), Some('\\'));
+        assert_eq!(km.lookup(86, true, false), Some('|'));
+        assert_eq!(km.lookup(30, false, true), Some('A')); // Caps Lock shifts letters
+        assert_eq!(km.lookup(30, true, true), Some('a'));
+
+        // Also test standard host xkbcommon format with named keys and aliases.
+        let uk_host = r#"xkb_keymap {
+    xkb_keycodes "evdev" {
+        <AE02> = 11;
+        <AE03> = 12;
+        <BKSL> = 51;
+        alias <AC12> = <BKSL>;
+        <LSGT> = 94;
+    };
+    xkb_symbols "pc+gb" {
+        key <AE02> { type= "TWO_LEVEL", symbols[Group1]= [ 2, quotedbl ] };
+        key <AE03> { [ 3, sterling, sterling, sterling ] };
+        key <AC12> { [ numbersign, asciitilde ] };
+        key <LSGT> { [ backslash, bar ] };
+    };
+};"#;
+        let host = Keymap::parse_xkb(uk_host);
+        assert_eq!(host.lookup(3, true, false), Some('"'));
+        assert_eq!(host.lookup(4, true, false), Some('£'));
+        assert_eq!(host.lookup(43, false, false), Some('#'));
+        assert_eq!(host.lookup(43, true, false), Some('~'));
+        assert_eq!(host.lookup(86, false, false), Some('\\'));
+        assert_eq!(host.lookup(86, true, false), Some('|'));
     }
 }

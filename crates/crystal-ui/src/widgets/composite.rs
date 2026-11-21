@@ -9,7 +9,7 @@ use crate::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row, Sta
 use crate::text::{FontWeight, TextStyle};
 use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
-use crate::widgets::{Diagram, DiagramKind, Icon, Indicator, Label, Slider};
+use crate::widgets::{AppLogoView, Diagram, DiagramKind, Icon, Indicator, Label, Slider};
 
 /// Popover radius (Start, Quick Settings).
 pub const POPOVER_RADIUS: f32 = 18.0;
@@ -245,6 +245,50 @@ pub fn file_icon<Msg>(icon: IconName) -> Node<Msg> {
     ))
 }
 
+/// A `size` folder glyph in `color`, with `emblem` (an XDG user
+/// directory's glyph, see [`crate::userdirs`]) drawn on its body in
+/// `emblem_color` at 40% of the size. Without an emblem it is the plain
+/// folder.
+pub fn folder_icon<Msg>(
+    emblem: Option<IconName>,
+    size: f32,
+    color: ColorToken,
+    emblem_color: ColorToken,
+    opacity: f32,
+) -> Node<Msg> {
+    let folder = Node::icon(
+        Icon::new(IconName::Folder)
+            .with_size(size)
+            .with_box_size(size)
+            .with_color(color)
+            .with_opacity(opacity),
+    );
+    let Some(emblem) = emblem else {
+        return folder;
+    };
+    let emblem = Node::icon(
+        Icon::new(emblem)
+            .with_size((size * 0.4).round())
+            .with_color(emblem_color)
+            .with_opacity(opacity),
+    );
+    // The folder's body sits 1/16 of the glyph below its centre (the tab
+    // takes the top): pad the emblem down by twice that.
+    Node::stack(
+        Stack::new(vec![
+            folder,
+            Node::column(
+                Column::new(vec![emblem])
+                    .with_align(Align::Center)
+                    .with_padding(Insets::new((size / 8.0).round(), 0.0, 0.0, 0.0)),
+            ),
+        ])
+        .with_align(Align::Center, Align::Center),
+    )
+    .width_px(size)
+    .height_px(size)
+}
+
 /// The `.ficon` chip around any 32px content (an icon or a layout diagram).
 pub fn icon_chip<Msg>(content: Node<Msg>) -> Node<Msg> {
     Node::panel_box(
@@ -323,22 +367,39 @@ pub fn taskbar_button<Msg>(content: Node<Msg>, padding_x: f32, on: bool) -> Node
     .height_px(40.0)
 }
 
-/// A taskbar app (`.tb-app`): a 20px glyph in a 26px box, centred in a
-/// 44×40 button, with the running indicator below.
-pub fn taskbar_app<Msg>(
-    glyph: IconName,
-    color: ColorToken,
-    running: bool,
-    focused: bool,
-) -> Node<Msg> {
+/// How an app is drawn: its own logo when it has one, else a glyph.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppIcon {
+    Glyph(IconName, ColorToken),
+    Logo(crate::appicon::AppLogo),
+}
+
+impl AppIcon {
+    /// A `glyph`-px glyph or a `logo`-px logo, centred in a `size` box.
+    pub fn view<Msg>(&self, glyph: f32, logo: f32, size: f32) -> Node<Msg> {
+        match self {
+            Self::Glyph(name, color) => Node::icon(
+                Icon::new(*name)
+                    .with_size(glyph)
+                    .with_box_size(size)
+                    .with_color(*color),
+            ),
+            Self::Logo(image) => Node::stack(
+                Stack::new(vec![Node::app_logo(AppLogoView::new(image.clone(), logo))])
+                    .with_align(Align::Center, Align::Center),
+            )
+            .width_px(size)
+            .height_px(size),
+        }
+    }
+}
+
+/// A taskbar app (`.tb-app`): a 20px glyph or 24px logo in a 26px box,
+/// centred in a 44×40 button, with the running indicator below.
+pub fn taskbar_app<Msg>(icon: &AppIcon, running: bool, focused: bool) -> Node<Msg> {
     let cell = Node::stack(
         Stack::new(vec![
-            Node::icon(
-                Icon::new(glyph)
-                    .with_size(20.0)
-                    .with_box_size(26.0)
-                    .with_color(color),
-            ),
+            icon.view(20.0, 24.0, 26.0),
             Node::indicator(Indicator::new(running, focused))
                 .width_px(44.0)
                 .height_px(40.0),

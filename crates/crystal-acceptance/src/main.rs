@@ -279,6 +279,18 @@ fn session(temporary: &Path, size: (u32, u32), wallpaper: &str) -> io::Result<Co
             r#"{{"schema_version":1,"accent":"system","wallpaper":"{wallpaper}","blur":28,"animations":false,"keyboard_layout":"gb"}}"#
         ),
     )?;
+    // XDG user directories inside the Lattice fixture, so its grid shows
+    // folder emblems and Places lists them. Templates points at home
+    // (unset), and Videos does not exist: neither is shown.
+    fs::write(
+        config_home.join("user-dirs.dirs"),
+        concat!(
+            "XDG_DOCUMENTS_DIR=\"$HOME/lattice-fixture/Documents\"\n",
+            "XDG_MUSIC_DIR=\"$HOME/lattice-fixture/Music\"\n",
+            "XDG_VIDEOS_DIR=\"$HOME/Videos\"\n",
+            "XDG_TEMPLATES_DIR=\"$HOME/\"\n",
+        ),
+    )?;
     let font = |name: &str| {
         ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF"]
             .into_iter()
@@ -448,6 +460,7 @@ fn create_lattice_fixture(temporary: &Path) -> io::Result<PathBuf> {
     let root = temporary.join("lattice-fixture");
     fs::create_dir_all(root.join("Applications"))?;
     fs::create_dir_all(root.join("Documents"))?;
+    fs::create_dir_all(root.join("Music"))?;
     fs::write(root.join("Crystal Notes.txt"), vec![b'N'; 1_536])?;
     fs::write(root.join("Wallpaper.png"), vec![b'P'; 4_096])?;
     for entry in fs::read_dir(&root)? {

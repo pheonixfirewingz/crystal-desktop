@@ -4,12 +4,13 @@ use crystal_ui::{
     ViewCx,
     geom::{Insets, Point, Radii},
     icon::IconName as I,
-    layout::{Align, Column, PanelBox, PressStyle, Row, Scroll, Stack},
+    layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack},
     text::TextStyle,
     theme::{ColorToken as C, WidgetGlass},
     tree::Node,
     widgets::{
         Breadcrumb, Dialog, GridView, Icon, IconButton, Label, ListView, SubGroup, TabItem, Tabs,
+        empty_state, folder_icon,
     },
 };
 use std::{io, path::Path, time::UNIX_EPOCH};
@@ -51,6 +52,23 @@ fn button(name: I, title: &str, size: f32, msg: Msg) -> Node<Msg> {
 }
 
 impl Lattice {
+    /// The glyph an XDG user directory draws on its folder.
+    pub fn emblem(&self, path: &Path) -> Option<I> {
+        self.user_dirs
+            .iter()
+            .find(|(_, dir)| dir == path)
+            .map(|(dir, _)| dir.glyph())
+    }
+
+    /// [`glyph`], with a user directory's own glyph in place of the folder
+    /// where an emblem would be too small (lists, menus, Places).
+    pub fn small_glyph(&self, path: &Path, directory: bool) -> I {
+        directory
+            .then(|| self.emblem(path))
+            .flatten()
+            .unwrap_or_else(|| glyph(path, directory))
+    }
+
     pub fn place_name(&self, path: &Path) -> String {
         if path == self.home {
             "Home".into()
@@ -67,16 +85,15 @@ impl Lattice {
                 .secondary()
                 .with_style(TextStyle::caption()),
         )];
-        let places = [
-            (self.home.clone(), I::House),
-            (self.home.join("Desktop"), I::Display),
-            (self.home.join("Documents"), I::FileLines),
-            (self.home.join("Downloads"), I::Download),
-            (self.home.join("Pictures"), I::Image),
-            (self.trash.clone(), I::TrashCan),
-        ];
+        // Home, the XDG user directories that exist, Trash, then pins.
+        let places = std::iter::once((self.home.clone(), I::House))
+            .chain(
+                self.user_dirs
+                    .iter()
+                    .map(|(dir, path)| (path.clone(), dir.glyph())),
+            )
+            .chain(std::iter::once((self.trash.clone(), I::TrashCan)));
         for (index, (path, glyph)) in places
-            .into_iter()
             .chain(self.pins.iter().cloned().map(|p| (p, I::Star)))
             .enumerate()
         {
@@ -143,12 +160,23 @@ impl Lattice {
             .clipboard
             .as_ref()
             .is_some_and(|(p, cut)| *cut && p == &entry.path);
-        let image = Node::icon(
-            Icon::new(glyph(&entry.path, entry.directory))
-                .with_size(if self.grid { 36.0 } else { 16.0 })
-                .with_color(if entry.directory { C::Accent } else { C::Text2 })
-                .with_opacity(if cut { 0.5 } else { 1.0 }),
-        );
+        let opacity = if cut { 0.5 } else { 1.0 };
+        let image = if entry.directory && self.grid {
+            folder_icon(
+                self.emblem(&entry.path),
+                36.0,
+                C::Accent,
+                C::OnAccent,
+                opacity,
+            )
+        } else {
+            Node::icon(
+                Icon::new(self.small_glyph(&entry.path, entry.directory))
+                    .with_size(if self.grid { 36.0 } else { 16.0 })
+                    .with_color(if entry.directory { C::Accent } else { C::Text2 })
+                    .with_opacity(opacity),
+            )
+        };
         let name = editing.map_or_else(
             || {
                 Node::label(
@@ -314,32 +342,36 @@ impl Lattice {
                 .key(format!("group-{group}")),
             );
         }
-        let items = if groups.is_empty() {
-            Node::label(
-                Label::new(if self.in_trash() {
-                    "Trash is empty."
-                } else {
-                    "This folder is empty."
-                })
-                .secondary(),
+        let mut files = if groups.is_empty() {
+            // The same empty state as empty shell panels, centred in the view.
+            let (icon, text) = if self.in_trash() {
+                (I::TrashCan, "Trash is empty")
+            } else {
+                (I::Folder, "This folder is empty")
+            };
+            Node::column(
+                Column::new(vec![empty_state(icon, text)])
+                    .with_align(Align::Center)
+                    .with_justify(Justify::Center),
             )
+            .key("files-empty")
         } else {
-            Node::panel_box(
+            let items = Node::panel_box(
                 PanelBox::new(ListView::build(groups))
                     .with_background(C::WindowPanel)
                     .with_padding(Insets::all(8.0))
                     .with_border(C::Edge)
                     .with_radii(Radii::uniform(14.0)),
             )
-            .fill_width()
-        };
-        let mut files = Node::scroll(Scroll::vertical(items).with_offset(offset))
-            .key("files")
-            .on_scroll_position(Msg::Scroll)
-            .grow(1.0)
-            .fill_width()
-            .on_click(Msg::Select(None))
-            .on_secondary_at(|p| Msg::Context(Target::Background, p));
+            .fill_width();
+            Node::scroll(Scroll::vertical(items).with_offset(offset))
+                .key("files")
+                .on_scroll_position(Msg::Scroll)
+        }
+        .grow(1.0)
+        .fill_width()
+        .on_click(Msg::Select(None))
+        .on_secondary_at(|p| Msg::Context(Target::Background, p));
         if compact {
             files = files.on_long_press_at(|p| Msg::Context(Target::Background, p));
         }
@@ -428,7 +460,13 @@ impl Lattice {
             layers.push(menu.view(viewport, Msg::Menu));
         }
         if let Some(dialog) = &self.dialog {
-            layers.push(dialog.view(viewport, cx.breakpoint(), Msg::Dismiss, Msg::Inside));
+            layers.push(dialog.view_with_toggles(
+                viewport,
+                cx.breakpoint(),
+                Msg::Dismiss,
+                Msg::Inside,
+                vec![("Show hidden files", self.show_hidden, Msg::ShowHidden)],
+            ));
         }
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()

@@ -45,18 +45,21 @@ fn test_shell(name: &str) -> Shell {
                 name: "Onyx".into(),
                 kind: "Terminal".into(),
                 command: vec!["crystal-onyx".into()],
+                icon: None,
             },
             AppEntry {
                 id: "crystal.lattice".into(),
                 name: "Lattice".into(),
                 kind: "Files".into(),
                 command: vec!["crystal-lattice".into()],
+                icon: None,
             },
             AppEntry {
                 id: "crystal.refract".into(),
                 name: "Refract".into(),
                 kind: "Settings".into(),
                 command: vec!["crystal-refract".into()],
+                icon: None,
             },
         ],
         windows: vec![Window {
@@ -70,6 +73,8 @@ fn test_shell(name: &str) -> Shell {
             maximized: false,
             fullscreen: false,
         }],
+        logos: std::collections::HashMap::new(),
+        window_icons: std::collections::HashMap::new(),
         focus: (7, 3),
         workspace: 0,
         occupancy: 0b10_0001,
@@ -81,7 +86,7 @@ fn test_shell(name: &str) -> Shell {
         dock_y: None,
         output: (1920, 1080),
         status,
-        wifi_status: None,
+        radios: None,
         route_status: None,
         uevents: None,
         uevents_armed: true,
@@ -92,6 +97,8 @@ fn test_shell(name: &str) -> Shell {
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),
         usage_popover: Popover::new(USAGE),
+        clipboard_popover: Popover::new(CLIPBOARD),
+        clipboard: crate::clipboard::ClipboardState::default(),
         usage: crate::usage::Usage::default(),
         start: start::StartState::default(),
         menu: None,
@@ -126,6 +133,137 @@ fn click(surface: &mut HeadlessSurface<Msg>, x: f32, y: f32, button: PointerButt
     let mut msgs = surface.pointer_button(button, true);
     msgs.extend(surface.pointer_button(button, false));
     msgs
+}
+
+#[test]
+fn taskbar_shows_app_logos_and_falls_back_to_glyphs() {
+    use crystal_ui::widgets::AppIcon;
+    let mut shell = test_shell("taskbar-logos");
+    for (app_id, surface) in [("brave-browser", 4), ("no-logo", 5)] {
+        shell.windows.push(Window {
+            client: 8,
+            surface,
+            workspace: 0,
+            minimized: false,
+            title: app_id.into(),
+            app_id: app_id.into(),
+            floating: false,
+            maximized: false,
+            fullscreen: false,
+        });
+    }
+    let logo = crystal_ui::appicon::AppLogo {
+        width: 2,
+        height: 2,
+        pixels: vec![0xff11_2233; 4].into(),
+    };
+    shell
+        .logos
+        .insert("brave-browser".into(), Some(logo.clone()));
+    shell.logos.insert("no-logo".into(), None);
+    let items = taskbar::items(&shell);
+    let icon = |key: &str| &items.iter().find(|item| item.key == key).unwrap().icon;
+    assert_eq!(icon("brave-browser"), &AppIcon::Logo(logo));
+    assert!(matches!(icon("no-logo"), AppIcon::Glyph(..)));
+    // Crystal's own apps keep their glyphs.
+    assert!(matches!(icon("crystal.onyx"), AppIcon::Glyph(..)));
+}
+
+#[test]
+fn window_icons_fill_in_for_apps_without_logos_and_leave_with_the_window() {
+    use crystal_ui::widgets::AppIcon;
+    let mut shell = test_shell("taskbar-window-icons");
+    for (app_id, surface) in [("brave-browser", 4), ("no-logo", 5)] {
+        shell.windows.push(Window {
+            client: 8,
+            surface,
+            workspace: 0,
+            minimized: false,
+            title: app_id.into(),
+            app_id: app_id.into(),
+            floating: false,
+            maximized: false,
+            fullscreen: false,
+        });
+    }
+    let logo = crystal_ui::appicon::AppLogo {
+        width: 2,
+        height: 2,
+        pixels: vec![0xff11_2233; 4].into(),
+    };
+    shell
+        .logos
+        .insert("brave-browser".into(), Some(logo.clone()));
+    shell.logos.insert("no-logo".into(), None);
+    fn event(shell: &mut Shell, surface: u32, size: u32, pixels: &[u32]) {
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_ne_bytes()).collect();
+        let body = crystal_wayland::Arguments::new()
+            .uint(8)
+            .uint(0)
+            .uint(surface)
+            .string("")
+            .uint(size)
+            .array(&bytes)
+            .finish();
+        shell.on_window_icon(&body).unwrap();
+    }
+    event(&mut shell, 4, 1, &[0xff00_ff00]);
+    event(&mut shell, 5, 2, &[0xff44_5566; 4]);
+    let items = taskbar::items(&shell);
+    let icon = |key: &str| {
+        items
+            .iter()
+            .find(|item| item.key == key)
+            .unwrap()
+            .icon
+            .clone()
+    };
+    // The app's own logo wins; the window icon fills in for the other.
+    assert_eq!(icon("brave-browser"), AppIcon::Logo(logo));
+    match icon("no-logo") {
+        AppIcon::Logo(window_logo) => {
+            assert_eq!((window_logo.width, window_logo.height), (2, 2));
+            assert_eq!(&*window_logo.pixels, &[0xff44_5566; 4]);
+        }
+        other => panic!("expected the window icon, got {other:?}"),
+    }
+    // An empty icon resets the window to its default.
+    event(&mut shell, 5, 0, &[]);
+    assert!(!shell.window_icons.contains_key(&(8, 5)));
+    event(&mut shell, 5, 2, &[0xff44_5566; 4]);
+    shell.windows.retain(|window| window.surface != 5);
+    shell
+        .window_icons
+        .retain(|id, _| shell.windows.iter().any(|w| w.id() == *id));
+    assert!(!shell.window_icons.contains_key(&(8, 5)));
+}
+
+#[test]
+fn start_results_show_logos_and_closing_start_frees_theirs() {
+    use crystal_ui::widgets::AppIcon;
+    let mut shell = test_shell("start-logos");
+    let logo = crystal_ui::appicon::AppLogo {
+        width: 1,
+        height: 1,
+        pixels: vec![0xff00_00ff].into(),
+    };
+    shell.apps.push(AppEntry {
+        id: "org.example.Paint".into(),
+        name: "Paint".into(),
+        kind: "App".into(),
+        command: vec!["paint".into()],
+        icon: Some("paint".into()),
+    });
+    shell
+        .logos
+        .insert("org.example.Paint".into(), Some(logo.clone()));
+    assert_eq!(
+        taskbar::app_icon(&shell, "org.example.Paint"),
+        AppIcon::Logo(logo)
+    );
+    // Start is closed and Paint has no window: trimming frees its logo.
+    shell.trim_logos();
+    assert!(shell.logos.is_empty());
 }
 
 #[test]
@@ -963,4 +1101,74 @@ fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
     assert!(desk_cx.closed().contains(&STATUS_STRIP));
     assert_eq!(shell.dock_y, Some(1080 - TASKBAR_SURFACE_HEIGHT as i32));
     assert!(shell.next_frame.is_none());
+}
+
+#[test]
+fn clipboard_history_panel_renders_navigates_and_sends_paste_pin_delete_clear() {
+    let mut shell = test_shell("clipboard");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_open_panel(protocol::PANEL_CLIPBOARD, &mut cx);
+    assert_eq!(shell.panel(), Some(Panel::Clipboard));
+
+    // Empty state renders cleanly.
+    if let Some(mut s) = surface(
+        (shell.popover_surface_width(Panel::Clipboard), 320),
+        Tokens::default(),
+    ) {
+        let frame = s.render_node(crate::clipboard::view(&shell));
+        assert!(!frame.damage.is_empty());
+    }
+
+    // Receive two clipboard items from the compositor.
+    let item_body = |id: u64, pinned: bool, text: &str| {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(id as u32).to_ne_bytes());
+        bytes.extend_from_slice(&((id >> 32) as u32).to_ne_bytes());
+        bytes.extend_from_slice(&u32::from(pinned).to_ne_bytes());
+        let len = (text.len() + 1) as u32;
+        bytes.extend_from_slice(&len.to_ne_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(0);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        bytes
+    };
+    let mut proto_cx = UpdateCx::detached(TASKBAR);
+    shell.on_protocol(protocol::SHELL_EVT_CLIPBOARD_CLEAR, &[], &mut proto_cx);
+    shell.on_protocol(
+        protocol::SHELL_EVT_CLIPBOARD_ITEM,
+        &item_body(1, false, "First snippet"),
+        &mut proto_cx,
+    );
+    shell.on_protocol(
+        protocol::SHELL_EVT_CLIPBOARD_ITEM,
+        &item_body(2, true, "Pinned snippet"),
+        &mut proto_cx,
+    );
+    assert_eq!(shell.clipboard.items.len(), 2);
+    assert_eq!(shell.clipboard.selected, 0);
+
+    if let Some(mut s) = surface(
+        (shell.popover_surface_width(Panel::Clipboard), 400),
+        Tokens::default(),
+    ) {
+        let frame = s.render_node(crate::clipboard::view(&shell));
+        assert!(!frame.damage.is_empty());
+    }
+
+    // Down arrow moves selection to item 2, Enter pastes it and closes the panel.
+    let mut key_cx = UpdateCx::detached(CLIPBOARD);
+    shell.on_key(
+        CLIPBOARD,
+        &KeyEvent::new(108, true, crystal_ui::event::Modifiers::default()),
+        &mut key_cx,
+    );
+    assert_eq!(shell.clipboard.selected, 1);
+    shell.on_key(
+        CLIPBOARD,
+        &KeyEvent::new(28, true, crystal_ui::event::Modifiers::default()),
+        &mut key_cx,
+    );
+    assert_eq!(shell.panel(), None);
 }

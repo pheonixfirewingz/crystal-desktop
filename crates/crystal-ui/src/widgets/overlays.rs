@@ -84,6 +84,17 @@ impl Dialog {
         dismiss: M,
         inside: M,
     ) -> Node<M> {
+        self.view_with_toggles(viewport, breakpoint, dismiss, inside, Vec::new())
+    }
+
+    pub fn view_with_toggles<M: Clone>(
+        &self,
+        viewport: Size,
+        breakpoint: Breakpoint,
+        dismiss: M,
+        inside: M,
+        toggles: Vec<(&str, bool, M)>,
+    ) -> Node<M> {
         let width = (viewport.width - 16.0).max(0.0);
         let (width, y) = if breakpoint == Breakpoint::Compact {
             (width, 64.0_f32.min(viewport.height / 4.0))
@@ -106,6 +117,23 @@ impl Dialog {
                                 .align(TextAlign::End),
                         )
                         .grow(1.0),
+                    ])
+                    .with_align(Align::Center)
+                    .with_gap(12.0)
+                    .with_padding(Insets::xy(12.0, 0.0)),
+                )
+                .height_px(40.0),
+            );
+        }
+        for (label, on, toggle) in toggles {
+            if !fields.is_empty() {
+                fields.push(Node::divider(Divider::horizontal()));
+            }
+            fields.push(
+                Node::row(
+                    Row::new(vec![
+                        text(label, 13.5, ColorToken::Text).grow(1.0),
+                        crate::widgets::settings::switch(on, toggle),
                     ])
                     .with_align(Align::Center)
                     .with_gap(12.0)
@@ -141,6 +169,7 @@ impl Dialog {
             Insets::all(16.0),
         )
         .width_px(width)
+        .on_click(inside.clone())
         .on_hover(inside.clone(), inside);
         Node::stack(
             Stack::new(vec![
@@ -153,6 +182,80 @@ impl Dialog {
 
     pub fn dismisses(key: Key) -> bool {
         key == Key::Escape
+    }
+}
+
+/// A modal question over a window: a title, an optional message, an
+/// optional input (a password [`crate::widgets::TextField`]), and Cancel and
+/// confirm buttons. Clicking outside the card cancels. Stack the node over
+/// the window content.
+pub struct Prompt<M> {
+    pub title: String,
+    pub message: Option<String>,
+    pub icon: Option<IconName>,
+    pub field: Option<Node<M>>,
+    /// The confirm button's label and message; `None` shows Cancel only.
+    pub confirm: Option<(String, M)>,
+    pub cancel: (String, M),
+    /// Sent when the card itself is clicked (for example to focus the
+    /// field); it also keeps such clicks from reaching the scrim.
+    pub inside: M,
+}
+
+impl<M: Clone> Prompt<M> {
+    pub fn view(self, viewport: Size, breakpoint: Breakpoint) -> Node<M> {
+        let width = (viewport.width - 16.0).max(0.0);
+        let (width, y) = if breakpoint == Breakpoint::Compact {
+            (width, 64.0_f32.min(viewport.height / 4.0))
+        } else {
+            (width.min(360.0), viewport.height * 0.2)
+        };
+        let mut children = vec![header(&self.title, None, self.icon).height_px(36.0)];
+        if let Some(message) = &self.message {
+            children.push(Node::label(
+                Label::new(message.as_str())
+                    .secondary()
+                    .with_style(TextStyle::body().with_size(13.0))
+                    .wrap(Some(6)),
+            ));
+        }
+        if let Some(field) = self.field {
+            children.push(
+                Node::panel_box(
+                    PanelBox::new(field.glass(WidgetGlass::None).fill_width().fill_height())
+                        .with_background(ColorToken::Window2)
+                        .with_border(ColorToken::Accent)
+                        .with_radii(Radii::uniform(8.0)),
+                )
+                .height_px(36.0)
+                .fill_width(),
+            );
+        }
+        let mut buttons = vec![Node::button(
+            Button::new(self.cancel.0.as_str()).on_click(self.cancel.1.clone()),
+        )];
+        if let Some((label, msg)) = self.confirm {
+            buttons.push(Node::button(Button::new(label).primary().on_click(msg)));
+        }
+        children.push(
+            Node::row(Row::new(buttons).with_gap(8.0).with_justify(Justify::End)).fill_width(),
+        );
+        let card = Node::panel_box(
+            PanelBox::new(Node::column(Column::new(children).with_gap(12.0)))
+                .with_background(ColorToken::Window)
+                .with_border(ColorToken::Edge)
+                .with_radii(Radii::uniform(18.0))
+                .with_padding(Insets::all(16.0)),
+        )
+        .width_px(width)
+        .on_click(self.inside);
+        Node::stack(
+            Stack::new(vec![
+                scrim(0.38, self.cancel.1),
+                placed(card, (viewport.width - width) * 0.5, y),
+            ])
+            .with_align(Align::Stretch, Align::Stretch),
+        )
     }
 }
 

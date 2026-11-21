@@ -18,7 +18,15 @@ pub const MAX_WORKSPACE: u8 = (WORKSPACE_COUNT - 1) as u8;
 pub const TILING_GAP: u32 = Theme::TILING_GAP;
 pub const SNAP_GAP: u32 = 8;
 pub const SNAP_EDGE_THRESHOLD: i32 = 6;
+/// The bottom-right grab square inside a frame, and how far a corner grab
+/// reaches along each edge.
 pub const RESIZE_HANDLE_SIZE: i32 = 16;
+/// How far a floating window's resize border reaches outside its frame.
+/// It is invisible: only the pointer image shows it.
+pub const RESIZE_BORDER_OUTSIDE: i32 = 8;
+/// How far the border reaches inside a frame Crystal draws. Client-drawn
+/// frames get none: their inside is the client's.
+pub const RESIZE_BORDER_INSIDE: i32 = 5;
 pub const MIN_CONTENT_WIDTH: u32 = 160;
 pub const MIN_CONTENT_HEIGHT: u32 = 100;
 pub const MIN_FRAME_WIDTH: u32 = MIN_CONTENT_WIDTH + 2;
@@ -475,6 +483,9 @@ pub fn neighbor_in_direction(
     best.map(|(id, _)| id)
 }
 
+/// Bounds walks along `parent` links (clients may nest dialogs).
+const MAX_TRANSIENT_DEPTH: usize = 8;
+
 /// Per-window state owned by [`WindowManager`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedWindow {
@@ -498,6 +509,12 @@ pub struct ManagedWindow {
     pub snapped: Option<SnapTarget>,
     /// The client draws its own title bar: the frame is all content.
     pub client_decorated: bool,
+    /// The toplevel this one is transient for (`xdg_toplevel.set_parent`):
+    /// it floats, opens over the parent, and stays stacked above it.
+    pub parent: Option<WindowId>,
+    /// A modal dialog (`xdg_dialog_v1.set_modal`): focusing the parent
+    /// focuses this window instead.
+    pub modal: bool,
 }
 
 impl ManagedWindow {
@@ -680,17 +697,87 @@ impl WindowManager {
         self.focused
     }
 
+    /// Focuses and raises `focus`, with the dialogs open over it. A modal
+    /// dialog takes the focus from its parent.
     pub fn set_focused(&mut self, focus: Option<WindowId>) {
-        if let Some(id) = focus
-            && let Some(win) = self.windows.iter_mut().find(|w| w.id == id)
-        {
-            win.minimized = false;
-            self.next_z += 1;
-            win.z_order = self.next_z;
-            self.focused = Some(id);
-        } else {
+        let Some(id) = focus.filter(|&id| self.contains(id)) else {
             self.focused = None;
+            return;
+        };
+        // Raise from the outermost parent so the whole family stays in
+        // order above other windows.
+        let mut root = id;
+        for _ in 0..MAX_TRANSIENT_DEPTH {
+            match self.window(root).and_then(|w| w.parent) {
+                Some(parent) if self.contains(parent) => root = parent,
+                _ => break,
+            }
         }
+        if let Some(win) = self.window_mut(id) {
+            win.minimized = false;
+        }
+        self.raise_family(root, 0);
+        self.focused = Some(self.modal_target(id));
+    }
+
+    /// Raises `id`, then its non-minimized dialogs above it in their
+    /// current order, recursively.
+    fn raise_family(&mut self, id: WindowId, depth: usize) {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        self.next_z += 1;
+        win.z_order = self.next_z;
+        if depth >= MAX_TRANSIENT_DEPTH {
+            return;
+        }
+        let mut children: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|w| w.parent == Some(id) && !w.minimized)
+            .map(|w| (w.z_order, w.id))
+            .collect();
+        children.sort_unstable();
+        for (_, child) in children {
+            self.raise_family(child, depth + 1);
+        }
+    }
+
+    /// The window that takes focus for `id`: its topmost modal dialog
+    /// (and that dialog's own modal dialog), or `id` itself.
+    pub fn modal_target(&self, id: WindowId) -> WindowId {
+        let mut target = id;
+        for _ in 0..MAX_TRANSIENT_DEPTH {
+            let dialog = self
+                .windows
+                .iter()
+                .filter(|w| w.parent == Some(target) && w.modal && !w.minimized)
+                .max_by_key(|w| w.z_order);
+            match dialog {
+                Some(dialog) => target = dialog.id,
+                None => break,
+            }
+        }
+        target
+    }
+
+    /// Records that `id` is transient for `parent` (a dialog when
+    /// `modal`). Transient windows float. Returns whether anything changed.
+    pub fn set_transient(&mut self, id: WindowId, parent: Option<WindowId>, modal: bool) -> bool {
+        let parent = parent.filter(|&parent| parent != id && self.contains(parent));
+        let Some(win) = self.window_mut(id) else {
+            return false;
+        };
+        let modal = modal && parent.is_some();
+        if win.parent == parent && win.modal == modal {
+            return false;
+        }
+        win.parent = parent;
+        win.modal = modal;
+        if parent.is_some() {
+            win.floating = true;
+        }
+        true
     }
 
     pub const fn animations_enabled(&self) -> bool {
@@ -898,6 +985,8 @@ impl WindowManager {
             target_frame: clamped_float,
             snapped: None,
             client_decorated: false,
+            parent: None,
+            modal: false,
         });
         self.focused = Some(id);
         self.relayout_workspace(ws, output, reserved, now, false);
@@ -935,6 +1024,8 @@ impl WindowManager {
             target_frame: frame,
             snapped: None,
             client_decorated: false,
+            parent: None,
+            modal: false,
         });
         if self.focused.is_none() && !minimized && workspace == self.active_workspace {
             self.focused = Some(id);
@@ -952,13 +1043,29 @@ impl WindowManager {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return false;
         };
-        let ws = self.windows.remove(pos).workspace;
+        let removed = self.windows.remove(pos);
+        let ws = removed.workspace;
         self.glides.remove(&id);
+        // Dialogs of a closed window move up to its parent.
+        for win in &mut self.windows {
+            if win.parent == Some(id) {
+                win.parent = removed.parent;
+                win.modal &= removed.parent.is_some();
+            }
+        }
         if self.focused == Some(id) {
             self.focused = None;
             // On a phone, closing the app in front returns home.
             if !self.phone {
-                self.focused = self.top_window(self.active_workspace);
+                // A closed dialog hands the focus back to its parent.
+                self.focused = removed
+                    .parent
+                    .filter(|&parent| {
+                        self.window(parent)
+                            .is_some_and(|w| !w.minimized && w.workspace == self.active_workspace)
+                    })
+                    .map(|parent| self.modal_target(parent))
+                    .or_else(|| self.top_window(self.active_workspace));
             }
         }
         self.relayout_workspace(ws, output, reserved, now, true);
@@ -1603,12 +1710,134 @@ impl WindowManager {
     }
 }
 
+/// The window edges a resize grabs: one side, or two for a corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResizeEdges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+impl ResizeEdges {
+    pub const BOTTOM_RIGHT: Self = Self {
+        left: false,
+        right: true,
+        top: false,
+        bottom: true,
+    };
+
+    /// From `xdg_toplevel.resize_edge` bits (top 1, bottom 2, left 4,
+    /// right 8).
+    pub const fn from_xdg(bits: u32) -> Self {
+        Self {
+            top: bits & 1 != 0,
+            bottom: bits & 2 != 0,
+            left: bits & 4 != 0,
+            right: bits & 8 != 0,
+        }
+    }
+
+    pub const fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+
+    pub fn cursor(self) -> crystal_renderer::icon::CursorShape {
+        use crystal_renderer::icon::CursorShape;
+        let horizontal = self.left || self.right;
+        let vertical = self.top || self.bottom;
+        match (horizontal, vertical) {
+            (true, true) if self.left == self.top => CursorShape::ResizeDiagonalDown,
+            (true, true) => CursorShape::ResizeDiagonalUp,
+            (true, false) => CursorShape::ResizeHorizontal,
+            (false, true) => CursorShape::ResizeVertical,
+            (false, false) => CursorShape::Arrow,
+        }
+    }
+}
+
+/// The edges a press at `(x, y)` resizes `frame` by, or `None` when the
+/// point is in neither the border around it nor the bottom-right grab
+/// square. The border reaches [`RESIZE_BORDER_OUTSIDE`] outside the frame
+/// and `inside` px into it; within [`RESIZE_HANDLE_SIZE`] of a corner it
+/// grabs both edges.
+pub fn resize_edges_at(frame: Rect, x: f64, y: f64, inside: i32) -> Option<ResizeEdges> {
+    let outside = f64::from(RESIZE_BORDER_OUTSIDE);
+    let inside = f64::from(inside);
+    let corner = f64::from(RESIZE_HANDLE_SIZE);
+    // Distances into the frame from each edge; negative outside it.
+    let from_left = x - f64::from(frame.x);
+    let from_right = f64::from(frame.x) + f64::from(frame.width) - x;
+    let from_top = y - f64::from(frame.y);
+    let from_bottom = f64::from(frame.y) + f64::from(frame.height) - y;
+    if from_left.min(from_right).min(from_top).min(from_bottom) < -outside {
+        return None;
+    }
+    // On a narrow frame both sides can be in reach: take the nearer.
+    let near = |a: f64, b: f64, reach: f64| (a < reach && a <= b, b < reach && b < a);
+    let (mut left, mut right) = near(from_left, from_right, inside);
+    let (mut top, mut bottom) = near(from_top, from_bottom, inside);
+    if left || right {
+        (top, bottom) = near(from_top, from_bottom, corner);
+    } else if top || bottom {
+        (left, right) = near(from_left, from_right, corner);
+    } else if from_right < corner && from_bottom < corner {
+        (right, bottom) = (true, true);
+    }
+    let edges = ResizeEdges {
+        left,
+        right,
+        top,
+        bottom,
+    };
+    edges.any().then_some(edges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const FHD: (u32, u32) = (1920, 1080);
     const RESERVE: (u32, u32) = (0, Theme::TASKBAR_RESERVE);
+
+    #[test]
+    fn dialogs_float_stack_above_their_parent_and_modal_ones_take_focus() {
+        let now = Instant::now();
+        let mut wm = WindowManager::new();
+        let frame = Rect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        for id in [(1, 1), (1, 2), (2, 1)] {
+            wm.insert_window(id, frame, FHD, RESERVE, now);
+        }
+        assert!(wm.set_transient((1, 2), Some((1, 1)), true));
+        assert!(!wm.set_transient((1, 2), Some((1, 1)), true));
+        // A window cannot be its own parent; modal needs a parent.
+        assert!(!wm.set_transient((2, 1), Some((2, 1)), true));
+        assert!(wm.window((1, 2)).unwrap().floating);
+        assert!(!wm.is_window_tiled((1, 2)));
+        // Focusing the parent raises it with its dialog on top and hands
+        // the focus to the modal dialog.
+        wm.set_focused(Some((2, 1)));
+        wm.set_focused(Some((1, 1)));
+        assert_eq!(wm.focused(), Some((1, 2)));
+        assert!(wm.stacking_key((1, 2)) > wm.stacking_key((1, 1)));
+        assert!(wm.window((1, 1)).unwrap().z_order > wm.window((2, 1)).unwrap().z_order);
+        // Closing the dialog returns the focus to its parent.
+        wm.remove_window((1, 2), FHD, RESERVE, now);
+        assert_eq!(wm.focused(), Some((1, 1)));
+        // A non-modal dialog leaves the focus where it was asked for.
+        wm.insert_window((1, 3), frame, FHD, RESERVE, now);
+        wm.set_transient((1, 3), Some((1, 1)), false);
+        wm.set_focused(Some((1, 1)));
+        assert_eq!(wm.focused(), Some((1, 1)));
+        // Dialogs of a closed parent move up to its own parent (none).
+        wm.remove_window((1, 1), FHD, RESERVE, now);
+        assert_eq!(wm.window((1, 3)).unwrap().parent, None);
+    }
 
     #[test]
     fn dwindle_splits_along_longer_side_with_10px_gaps_and_flips_first_split() {
@@ -2011,5 +2240,93 @@ mod tests {
         wm.set_focused(Some((1, 1)));
         assert!(wm.remove_window((1, 1), PHONE, (0, 0), t0));
         assert_eq!(wm.phone_front(), None);
+    }
+
+    #[test]
+    fn resize_border_reaches_outside_corners_and_the_grab_square() {
+        let frame = Rect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        let at = |x: f64, y: f64| resize_edges_at(frame, x, y, RESIZE_BORDER_INSIDE);
+        let edges = |left, right, top, bottom| {
+            Some(ResizeEdges {
+                left,
+                right,
+                top,
+                bottom,
+            })
+        };
+        // Outside each side, within the border.
+        assert_eq!(at(95.0, 250.0), edges(true, false, false, false));
+        assert_eq!(at(506.0, 250.0), edges(false, true, false, false));
+        assert_eq!(at(300.0, 93.0), edges(false, false, true, false));
+        assert_eq!(at(300.0, 407.0), edges(false, false, false, true));
+        // Just inside the frame edge.
+        assert_eq!(at(103.0, 250.0), edges(true, false, false, false));
+        // Corners grab both edges along RESIZE_HANDLE_SIZE.
+        assert_eq!(at(95.0, 110.0), edges(true, false, true, false));
+        assert_eq!(at(490.0, 405.0), edges(false, true, false, true));
+        assert_eq!(at(505.0, 95.0), edges(false, true, true, false));
+        // The bottom-right grab square inside the frame.
+        assert_eq!(at(490.0, 390.0), edges(false, true, false, true));
+        // The body and beyond the border are not resize targets.
+        assert_eq!(at(300.0, 250.0), None);
+        assert_eq!(at(110.0, 250.0), None);
+        assert_eq!(at(91.0, 250.0), None);
+        assert_eq!(at(300.0, 409.0), None);
+        // Client-drawn frames keep their inside.
+        assert_eq!(resize_edges_at(frame, 103.0, 250.0, 0), None);
+        assert_eq!(
+            resize_edges_at(frame, 97.0, 250.0, 0),
+            edges(true, false, false, false)
+        );
+        // A frame narrower than both reaches picks the nearer side.
+        let thin = Rect {
+            x: 0,
+            y: 0,
+            width: 6,
+            height: 300,
+        };
+        assert_eq!(
+            resize_edges_at(thin, 1.0, 150.0, RESIZE_BORDER_INSIDE),
+            edges(true, false, false, false)
+        );
+        assert_eq!(
+            resize_edges_at(thin, 5.0, 150.0, RESIZE_BORDER_INSIDE),
+            edges(false, true, false, false)
+        );
+    }
+
+    #[test]
+    fn resize_edges_pick_their_cursor() {
+        use crystal_renderer::icon::CursorShape;
+        assert_eq!(
+            ResizeEdges::from_xdg(4).cursor(),
+            CursorShape::ResizeHorizontal
+        );
+        assert_eq!(
+            ResizeEdges::from_xdg(2).cursor(),
+            CursorShape::ResizeVertical
+        );
+        assert_eq!(
+            ResizeEdges::from_xdg(5).cursor(),
+            CursorShape::ResizeDiagonalDown
+        );
+        assert_eq!(
+            ResizeEdges::from_xdg(10).cursor(),
+            CursorShape::ResizeDiagonalDown
+        );
+        assert_eq!(
+            ResizeEdges::from_xdg(9).cursor(),
+            CursorShape::ResizeDiagonalUp
+        );
+        assert_eq!(
+            ResizeEdges::from_xdg(6).cursor(),
+            CursorShape::ResizeDiagonalUp
+        );
+        assert_eq!(ResizeEdges::default().cursor(), CursorShape::Arrow);
     }
 }

@@ -237,6 +237,13 @@ pub mod uevent {
 pub mod time {
     use crate::time::LocalTime;
 
+    /// `clock_kind::MONOTONIC`, as Luna libc's `CLOCK_MONOTONIC`.
+    pub const MONOTONIC_CLOCK_ID: u32 = 1;
+
+    pub fn monotonic() -> std::time::Duration {
+        luna_gap!("CLOCK_SAMPLE(MONOTONIC) exposed as libc clock_gettime(CLOCK_MONOTONIC)")
+    }
+
     pub fn local_time() -> Option<LocalTime> {
         luna_gap!("CLOCK_SAMPLE(REALTIME) and libc localtime_r with timezone data")
     }
@@ -550,6 +557,45 @@ pub mod power {
     pub fn set_brightness(_percent: u8) -> io::Result<()> {
         luna_gap!("setting the display backlight")
     }
+    pub fn backlight() -> Option<crate::power::Backlight> {
+        luna_gap!("naming the display backlight and its range")
+    }
+    pub fn charge_limit() -> Option<crate::power::ChargeLimit> {
+        luna_gap!("reading the battery charge limit")
+    }
+    pub fn set_charge_limit(_enabled: bool) -> io::Result<()> {
+        luna_gap!("setting the battery charge limit")
+    }
+}
+
+pub mod rfkill {
+    use std::io;
+    pub struct Rfkill {
+        _private: (),
+    }
+    impl std::os::fd::AsFd for Rfkill {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a waitable radio kill-switch notification descriptor")
+        }
+    }
+    impl Rfkill {
+        pub fn open() -> io::Result<Self> {
+            luna_gap!("radio kill-switch state and notifications")
+        }
+        pub fn read(&mut self) -> io::Result<bool> {
+            luna_gap!("draining radio kill-switch notifications")
+        }
+        pub fn radios(&self) -> &[crate::rfkill::Radio] {
+            luna_gap!("radio kill-switch state")
+        }
+        pub fn set_blocked(
+            &mut self,
+            _kind: Option<crate::rfkill::RadioKind>,
+            _blocked: bool,
+        ) -> io::Result<()> {
+            luna_gap!("setting a radio kill switch")
+        }
+    }
 }
 
 pub mod route {
@@ -694,6 +740,10 @@ pub mod gpu {
             luna_gap!("GPU transfer commands")
         }
 
+        pub fn prepare_sample(&mut self, image: &Image) {
+            luna_gap!("GPU rendering commands (pre-pass texture layout transition)")
+        }
+
         pub fn render(
             &mut self,
             target: &Image,
@@ -709,6 +759,10 @@ pub mod gpu {
 
         pub fn draw(&mut self, pipeline: &Pipeline, textures: &[&Image], push: &[u8]) {
             luna_gap!("GPU rendering commands")
+        }
+
+        pub fn clear(&mut self, x: i32, y: i32, width: u32, height: u32, color: [f32; 4]) {
+            luna_gap!("GPU rendering commands (a rectangle clear)")
         }
 
         pub fn submit(self) -> io::Result<Option<OwnedFd>> {

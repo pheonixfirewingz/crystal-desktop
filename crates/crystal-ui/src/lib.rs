@@ -13,6 +13,7 @@
 //! - Basic [`widgets`] (`Label`, `Icon`, `Button`, `IconButton`, `Chip`, `Divider`)
 
 pub mod anim;
+pub mod appicon;
 pub mod apps;
 pub mod client;
 pub mod dbus;
@@ -25,9 +26,9 @@ pub mod pulse;
 pub mod text;
 pub mod theme;
 pub mod tree;
+pub mod userdirs;
 pub mod wallpaper;
 pub mod widgets;
-pub mod wifi;
 
 use anim::{Animator, MotionPolicy};
 use client::{RuntimeEvent, WaylandRuntime};
@@ -1084,6 +1085,7 @@ pub fn run_with_options<A: App>(
     let mut buffer_pointer = Point::ZERO;
     let mut buffer_long_press: Option<(SurfaceId, LongPress)> = None;
     let mut modifiers = Modifiers::default();
+    let mut keymap: Option<event::Keymap> = None;
     {
         let mut pending_actions = Vec::new();
         let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
@@ -1347,6 +1349,9 @@ pub fn run_with_options<A: App>(
                         st.input.set_modifiers(modifiers);
                     }
                 }
+                RuntimeEvent::Keymap(next) => {
+                    keymap = Some(next);
+                }
                 RuntimeEvent::Protocol { opcode, body } => {
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     let redraw = app.on_protocol(opcode, &body, &mut cx);
@@ -1358,7 +1363,7 @@ pub fn run_with_options<A: App>(
                     key,
                     pressed,
                 } => {
-                    let event = KeyEvent::new(key, pressed, modifiers);
+                    let event = KeyEvent::with_keymap(key, pressed, modifiers, keymap.as_ref());
                     let mut cx = UpdateCx::new(surface);
                     let consumed = app.on_key(surface, &event, &mut cx);
                     if let Some(redraw) = consumed

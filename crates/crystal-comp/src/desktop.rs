@@ -1,6 +1,7 @@
 use crate::paint::{Mask, Painter, hash};
 use crate::phone::{self, SwitcherScene};
 use crate::wm::OsdKind;
+use crystal_renderer::icon::CursorShape;
 use crystal_renderer::{
     BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassKind,
     GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme, ThemeWire, Tokens, icon,
@@ -136,6 +137,9 @@ pub struct DecorationMetadata {
     /// (`zxdg_decoration_manager_v1` client-side mode, or no decoration
     /// object, as GTK uses).
     pub client_decorated: bool,
+    /// The window's own icon (`xdg_toplevel_icon_v1`), 16×16 premultiplied
+    /// ARGB; the app's glyph is drawn without one.
+    pub icon: Option<Arc<[u32]>>,
 }
 
 impl DecorationMetadata {
@@ -180,6 +184,10 @@ pub struct DesktopState {
     hardware_cursor: Option<bool>,
     /// The pointer moved since the cursor plane was last positioned.
     cursor_moved: bool,
+    /// The pointer image (a resize arrow over a window border).
+    cursor_shape: CursorShape,
+    /// `cursor_shape` changed since the cursor plane image was drawn.
+    cursor_shape_changed: bool,
     /// Pixels composed by the last frame.
     last_damaged_pixels: u64,
     blur_enabled: bool,
@@ -236,6 +244,8 @@ impl DesktopState {
             cover_culling: true,
             hardware_cursor: None,
             cursor_moved: true,
+            cursor_shape: CursorShape::Arrow,
+            cursor_shape_changed: false,
             last_damaged_pixels: 0,
             blur_enabled: true,
             blur_radius: Theme::BLUR_RADIUS,
@@ -379,6 +389,16 @@ impl DesktopState {
     pub fn blur_cache_hits(&self) -> u64 {
         self.blur_cache.hits()
     }
+    /// Whether the surface `(client, surface)` is on screen: one of the
+    /// shown layers, with no switcher covering them.
+    pub fn shows_surface(&self, (client, surface): (u64, u32)) -> bool {
+        self.switcher.is_none()
+            && self
+                .layers
+                .iter()
+                .any(|layer| layer.client_id == client && layer.surface_id == surface)
+    }
+
     pub fn set_layers(&mut self, layers: Vec<SurfaceLayer>) {
         let started = self.frame_stats.then(Instant::now);
         self.set_layers_inner(layers);
@@ -538,6 +558,29 @@ impl DesktopState {
         }
         self.debug = debug;
     }
+    /// Shows `shape` as the pointer from the next frame.
+    pub fn set_cursor_shape(&mut self, shape: CursorShape) {
+        if self.cursor_shape == shape {
+            return;
+        }
+        if self.hardware_cursor == Some(true) {
+            self.cursor_shape = shape;
+            self.cursor_shape_changed = true;
+        } else {
+            self.damage_cursor();
+            self.cursor_shape = shape;
+            self.damage_cursor();
+        }
+    }
+    /// Damages the software cursor where it is drawn now.
+    fn damage_cursor(&mut self) {
+        self.pending_damage.push(icon::pointer_bounds(
+            self.pointer_x as i32,
+            self.pointer_y as i32,
+            1.0,
+            self.cursor_shape,
+        ));
+    }
     pub fn set_snap_preview(&mut self, preview: Option<Rect>) {
         if self.snap_preview != preview {
             if let Some(old) = self.snap_preview {
@@ -623,15 +666,10 @@ impl DesktopState {
                 self.cursor_moved = true;
             }
             InputEvent::PointerMotion { x, y } => {
-                self.pending_damage.push(icon::cursor_bounds(
-                    self.pointer_x as i32,
-                    self.pointer_y as i32,
-                    1.0,
-                ));
+                self.damage_cursor();
                 self.pointer_x = x;
                 self.pointer_y = y;
-                self.pending_damage
-                    .push(icon::cursor_bounds(x as i32, y as i32, 1.0));
+                self.damage_cursor();
             }
             InputEvent::Key {
                 key: 88,
@@ -673,6 +711,25 @@ impl DesktopState {
         let now = Instant::now();
         self.frame_time = now.saturating_duration_since(self.last_frame_at);
         self.last_frame_at = now;
+        if let Some(buffer) = self.direct_scanout_candidate(w, h) {
+            let present_started = Instant::now();
+            let timestamp = backend.monotonic();
+            if backend.try_direct_scanout(&buffer, timestamp)? {
+                self.pending_damage.clear();
+                self.last_damaged_pixels = 0;
+                if self.frame_stats {
+                    let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "frame {}: direct scanout, layers {:.2} ms, present {:.2} ms",
+                        self.frames + 1,
+                        ms(std::mem::take(&mut self.layers_time)),
+                        ms(present_started.elapsed()),
+                    );
+                }
+                self.frames += 1;
+                return Ok(true);
+            }
+        }
         let live_blur_regions = self.collect_live_blur_regions();
         let damage = coalesce_damage(std::mem::take(&mut self.pending_damage), w, h);
         let buffer_age = backend.buffer_age();
@@ -784,7 +841,7 @@ impl DesktopState {
         if self.frame_stats {
             let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
             eprintln!(
-                "frame {}: {} px in {} rects, layers {:.2} ms, compose {:.2} ms, text {:.2} ms, present {:.2} ms",
+                "frame {}: {} px in {} rects, layers {:.2} ms, compose {:.2} ms, text {:.2} ms, present {:.2} ms{}",
                 self.frames + 1,
                 damaged_pixels,
                 damage.len(),
@@ -792,6 +849,10 @@ impl DesktopState {
                 ms(compose_time),
                 ms(text_time),
                 ms(present_started.elapsed()),
+                backend
+                    .gpu_time()
+                    .map(|gpu| format!(", gpu {:.2} ms", ms(gpu)))
+                    .unwrap_or_default(),
             );
         }
         if self.damage_overlay {
@@ -811,37 +872,65 @@ impl DesktopState {
     /// while a page flip is pending.
     fn sync_cursor_plane<B: Backend>(&mut self, backend: &mut B) {
         if self.hardware_cursor.is_none() {
-            let plane = backend.cursor_plane().and_then(|(width, height)| {
-                const HOTSPOT: i32 = 2;
-                let bounds = icon::cursor_bounds(HOTSPOT, HOTSPOT, 1.0);
-                if bounds.x + bounds.width as i32 > width as i32
-                    || bounds.y + bounds.height as i32 > height as i32
-                {
-                    return None;
-                }
-                let mut image = vec![0u32; width as usize * height as usize];
-                icon::cursor(
-                    &mut Canvas::new(&mut image, width, height),
-                    HOTSPOT,
-                    HOTSPOT,
-                    1.0,
-                );
-                backend.set_cursor_image(&image, (HOTSPOT, HOTSPOT)).ok()
-            });
-            self.hardware_cursor = Some(plane.is_some());
-            if plane.is_some() {
+            let plane = upload_cursor_image(backend, self.cursor_shape);
+            self.hardware_cursor = Some(plane);
+            self.cursor_shape_changed = false;
+            if plane {
                 // Frames drawn so far may contain the software cursor.
-                self.pending_damage.push(icon::cursor_bounds(
-                    self.pointer_x as i32,
-                    self.pointer_y as i32,
-                    1.0,
-                ));
+                self.damage_cursor();
             }
+        } else if self.cursor_shape_changed && self.hardware_cursor == Some(true) {
+            // A shape that does not fit the plane keeps the old image.
+            upload_cursor_image(backend, self.cursor_shape);
+            self.cursor_shape_changed = false;
+            // The hotspot moved with the image.
+            self.cursor_moved = true;
         }
         if self.hardware_cursor == Some(true) && self.cursor_moved && backend.output_active() {
             backend.move_cursor(self.pointer_x as i32, self.pointer_y as i32);
             self.cursor_moved = false;
         }
+    }
+
+    /// The topmost client dma-buf when it fills the output opaquely with no
+    /// overlays or software cursor above it, so a display backend can flip
+    /// straight to it without composing.
+    fn direct_scanout_candidate(&self, w: u32, h: u32) -> Option<Arc<ClientBuffer>> {
+        if self.hardware_cursor != Some(true)
+            || self.switcher.is_some()
+            || self.osd_pill.is_some()
+            || self.snap_preview.is_some()
+            || self.scrim
+            || self.home_bar
+            || self.debug_overlay
+            || self.damage_overlay
+        {
+            return None;
+        }
+        let top = self.layers.last()?;
+        if top.kind != LayerKind::Application
+            || top.argb
+            || top.x != 0
+            || top.y != 0
+            || top.width != w
+            || top.height != h
+            || top.source_offset != (0, 0)
+            || !top.glass_regions.is_empty()
+        {
+            return None;
+        }
+        if let Some(decoration) = top.decoration.as_ref()
+            && (decoration.has_chrome()
+                || decoration.has_bare_shadow()
+                || decoration.scaled
+                || decoration
+                    .buffer_size
+                    .is_some_and(|(bw, bh)| bw != w || bh != h))
+        {
+            return None;
+        }
+        let buffer = top.dmabuf.as_ref()?;
+        (buffer.dmabuf.width == w && buffer.dmabuf.height == h).then(|| Arc::clone(buffer))
     }
 
     /// Splits damage `rect` so the part fully covered by one layer is
@@ -919,6 +1008,7 @@ impl DesktopState {
                     offer(Some(band(bounds, radius)));
                 }
                 if blur && !has_non_wallpaper_underneath(&self.layers, index, bounds) {
+                    let mut solid = Vec::new();
                     for region in layer.glass_regions.iter() {
                         let global = Rect {
                             x: layer.x + region.rect.x,
@@ -931,11 +1021,18 @@ impl DesktopState {
                         // Region corners (and the window's bottom corners
                         // where the region meets them) are masked.
                         let corner = region.radius.max(radius);
-                        offer(Some(Rect {
+                        let rows = Rect {
                             y: target.y + region.radius as i32,
                             height: target.height.saturating_sub(region.radius + corner),
                             ..target
-                        }));
+                        };
+                        if rows.width > 0 && rows.height > 0 {
+                            solid.push(rows);
+                        }
+                    }
+                    merge_adjacent(&mut solid);
+                    for rect in solid {
+                        offer(Some(rect));
                     }
                 }
             }
@@ -1080,7 +1177,19 @@ impl DesktopState {
     fn compose(&mut self, painter: &mut Painter<'_>, first_layer: usize) {
         let (w, h) = self.output_size;
         let tokens = self.tokens;
-        if first_layer == 0 {
+        // An opaque wallpaper replaces every pixel it covers, so clearing
+        // under it first would only be overwritten.
+        let wallpaper_covers = self.switcher.is_none()
+            && self.layers.first().is_some_and(|layer| {
+                layer.kind == LayerKind::Wallpaper
+                    && !layer.argb
+                    && layer.pixels.len() == layer.width as usize * layer.height as usize
+                    && painter
+                        .clip()
+                        .intersect(layer_rect(layer))
+                        .is_some_and(|covered| covered == painter.clip())
+            });
+        if first_layer == 0 && !wallpaper_covers {
             let screen = Rect {
                 x: 0,
                 y: 0,
@@ -1148,13 +1257,18 @@ impl DesktopState {
                     .glass_regions
                     .iter()
                     .any(|r| r.kind == GlassKind::Onyx);
+                // What this layer paints over completely: its shadow and
+                // chrome beneath that area would never show.
+                let cover = self.layer_cover(idx);
                 if metadata.has_bare_shadow() {
                     let shadow = if metadata.focused {
                         tokens.shadow
                     } else {
                         crystal_renderer::rgba(tokens.shadow & 0xff_ffff, (tokens.shadow >> 24) / 2)
                     };
-                    painter.shadow(
+                    shadow_around(
+                        painter,
+                        cover,
                         rect,
                         Theme::WINDOW_RADIUS,
                         SHADOW_BLUR,
@@ -1167,6 +1281,7 @@ impl DesktopState {
                         has_non_wallpaper_underneath(&self.layers, idx, decoration.titlebar);
                     draw_window_chrome(
                         painter,
+                        cover,
                         &tokens,
                         &decoration,
                         metadata,
@@ -1179,6 +1294,11 @@ impl DesktopState {
                     );
                 }
                 if blur && !metadata.scaled {
+                    // Cached glass already drawn in this window. A cached
+                    // region inside one of them would rewrite the same
+                    // wallpaper pixels (the cache is sampled by screen
+                    // position, and mixing a pixel with itself keeps it).
+                    let mut cached: Vec<Rect> = Vec::new();
                     for region in layer.glass_regions.iter() {
                         let global = Rect {
                             x: layer.x + region.rect.x,
@@ -1219,7 +1339,11 @@ impl DesktopState {
                             if !has_non_wallpaper_underneath(&self.layers, idx, target)
                                 && self.glass_cache.is_valid()
                             {
+                                if cached.iter().any(|outer| contains(*outer, target)) {
+                                    continue;
+                                }
                                 painter.glass_from_cache(target, mask, &mut self.glass_cache);
+                                cached.extend(solid_interior(target, radii));
                             } else {
                                 painter.glass_live(
                                     target,
@@ -1227,6 +1351,7 @@ impl DesktopState {
                                     mask,
                                     &mut self.blur_cache,
                                 );
+                                cached.clear();
                             }
                         }
                     }
@@ -1398,11 +1523,39 @@ impl DesktopState {
             return;
         }
         let (x, y) = (self.pointer_x as i32, self.pointer_y as i32);
-        let bounds = icon::cursor_bounds(x, y, 1.0);
-        painter.patch(bounds, hash(&"cursor"), &mut |canvas, dx, dy| {
-            icon::cursor(canvas, x + dx, y + dy, 1.0);
+        let shape = self.cursor_shape;
+        let bounds = icon::pointer_bounds(x, y, 1.0, shape);
+        painter.patch(bounds, hash(&("cursor", shape)), &mut |canvas, dx, dy| {
+            icon::pointer(canvas, x + dx, y + dy, 1.0, shape);
         });
     }
+}
+
+/// Draws `shape` into the backend's cursor plane. `false` when the backend
+/// has no plane or the image does not fit it.
+fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape) -> bool {
+    let Some((width, height)) = backend.cursor_plane() else {
+        return false;
+    };
+    let (hx, hy) = icon::pointer_hotspot(1.0, shape);
+    let bounds = icon::pointer_bounds(hx, hy, 1.0, shape);
+    if bounds.x < 0
+        || bounds.y < 0
+        || bounds.x + bounds.width as i32 > width as i32
+        || bounds.y + bounds.height as i32 > height as i32
+    {
+        return false;
+    }
+    // Drawn once per shape change; the plane keeps the pixels.
+    let mut image = vec![0u32; width as usize * height as usize];
+    icon::pointer(
+        &mut Canvas::new(&mut image, width, height),
+        hx,
+        hy,
+        1.0,
+        shape,
+    );
+    backend.set_cursor_image(&image, (hx, hy)).is_ok()
 }
 
 impl DesktopState {
@@ -1542,9 +1695,86 @@ fn settle_luma(current: Option<f32>, measured: f32) -> f32 {
     }
 }
 
+/// A window shadow everywhere in the clip except `hole`, which the layer
+/// paints over completely afterwards. Shadow pixels depend only on their
+/// position, so the clipped pieces draw exactly what one call would.
+fn shadow_around(
+    painter: &mut Painter<'_>,
+    hole: Option<Rect>,
+    rect: Rect,
+    radius: u32,
+    blur: u32,
+    offset: (i32, i32),
+    color: u32,
+) {
+    let clip = painter.clip();
+    let Some(hole) = hole.and_then(|hole| hole.intersect(clip)) else {
+        painter.shadow(rect, radius, blur, offset, color);
+        return;
+    };
+    for piece in subtract(clip, hole) {
+        painter.set_clip(piece);
+        painter.shadow(rect, radius, blur, offset, color);
+    }
+    painter.set_clip(clip);
+}
+
+/// The part of a rounded rectangle certainly at full coverage, whatever
+/// its corners: `rect` inset by its largest radius on every side.
+fn solid_interior(rect: Rect, radii: CornerRadii) -> Option<Rect> {
+    let inset = radii
+        .top_left
+        .max(radii.top_right)
+        .max(radii.bottom_right)
+        .max(radii.bottom_left)
+        .max(0.0)
+        .ceil() as u32;
+    (rect.width > inset * 2 && rect.height > inset * 2).then(|| Rect {
+        x: rect.x + inset as i32,
+        y: rect.y + inset as i32,
+        width: rect.width - inset * 2,
+        height: rect.height - inset * 2,
+    })
+}
+
+/// Joins rectangles that share a whole edge, so a cover made of adjacent
+/// glass regions (a sidebar beside a page) counts as one.
+fn merge_adjacent(rects: &mut Vec<Rect>) {
+    let joined = |a: Rect, b: Rect| {
+        if a.y == b.y && a.height == b.height && a.x + a.width as i32 == b.x {
+            Some(Rect {
+                width: a.width + b.width,
+                ..a
+            })
+        } else if a.x == b.x && a.width == b.width && a.y + a.height as i32 == b.y {
+            Some(Rect {
+                height: a.height + b.height,
+                ..a
+            })
+        } else {
+            None
+        }
+    };
+    'merging: loop {
+        for i in 0..rects.len() {
+            for j in 0..rects.len() {
+                if i != j
+                    && let Some(merged) = joined(rects[i], rects[j])
+                {
+                    rects[i] = merged;
+                    rects.swap_remove(j);
+                    continue 'merging;
+                }
+            }
+        }
+        return;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_window_chrome(
     painter: &mut Painter<'_>,
+    cover: Option<Rect>,
     tokens: &Tokens,
     decoration: &DecorationLayout,
     metadata: &DecorationMetadata,
@@ -1562,7 +1792,9 @@ fn draw_window_chrome(
         } else {
             crystal_renderer::rgba(tokens.shadow & 0xff_ffff, (tokens.shadow >> 24) / 2)
         };
-        painter.shadow(
+        shadow_around(
+            painter,
+            cover,
             decoration.frame,
             radius,
             SHADOW_BLUR,
@@ -1674,7 +1906,12 @@ fn draw_titlebar(
     }
     let glyph_x = titlebar.x + 10;
     let glyph_y = titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 16) / 2;
-    icon::app_glyph(canvas, glyph_x, glyph_y, 16, &metadata.app_id, tokens);
+    match &metadata.icon {
+        Some(pixels) if pixels.len() == 16 * 16 => {
+            canvas.blit_argb(glyph_x, glyph_y, 16, 16, pixels);
+        }
+        _ => icon::app_glyph(canvas, glyph_x, glyph_y, 16, &metadata.app_id, tokens),
+    }
 
     let controls: &[(Rect, DecorationControl)] = if metadata.tiled {
         &[(decoration.close, DecorationControl::Close)]
@@ -1945,6 +2182,45 @@ pub enum InputEvent {
     Close,
 }
 
+/// What the Caps Lock key does (Refract › Keyboard).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CapsLockKey {
+    #[default]
+    CapsLock,
+    Escape,
+    Control,
+}
+
+/// The user's keyboard and pointer preferences, for backends that read
+/// input devices themselves. Backends fed by a host (nested) ignore them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputSettings {
+    /// XKB layout: `us` or `gb`.
+    pub layout: String,
+    pub caps_lock: CapsLockKey,
+    /// Pointer motion multiplier (1.0 is the built-in speed).
+    pub pointer_speed: f64,
+    /// Two-finger touchpad scrolling moves content with the fingers.
+    pub natural_scroll: bool,
+    pub tap_to_click: bool,
+    /// Two- and three-finger clicks on a clickpad press the right and middle
+    /// buttons.
+    pub clickfinger: bool,
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self {
+            layout: "us".into(),
+            caps_lock: CapsLockKey::CapsLock,
+            pointer_speed: 1.0,
+            natural_scroll: false,
+            tap_to_click: true,
+            clickfinger: true,
+        }
+    }
+}
+
 /// An XKB keymap the backend provides for clients (`wl_keyboard.keymap`).
 #[derive(Debug)]
 pub struct Keymap {
@@ -1979,6 +2255,16 @@ pub trait Backend {
     fn needs_full_redraw(&mut self) -> bool {
         false
     }
+    /// Scans out a full-screen opaque client dma-buf directly on the
+    /// display, skipping composition. Returning `false` falls back to
+    /// normal composition for this frame.
+    fn try_direct_scanout(
+        &mut self,
+        _buffer: &Arc<ClientBuffer>,
+        _timestamp: Duration,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
     fn present(&mut self, damage: &[Rect], timestamp: Duration) -> io::Result<()>;
     /// Returns the next queued event without blocking.
     fn poll_event(&mut self) -> io::Result<Option<InputEvent>>;
@@ -2009,6 +2295,11 @@ pub trait Backend {
     fn take_keymap(&mut self) -> Option<Keymap> {
         None
     }
+    /// Applies keyboard and pointer preferences (a new layout arrives
+    /// through [`Self::take_keymap`]).
+    fn configure_input(&mut self, _settings: &InputSettings) {}
+    /// Turns the output off after `timeout` without input; `None` never.
+    fn set_idle_blank(&mut self, _timeout: Option<Duration>) {}
     fn toggle_fullscreen(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -2036,6 +2327,11 @@ pub trait Backend {
     fn monotonic(&self) -> Duration;
     fn buffer_age(&self) -> u32 {
         0
+    }
+    /// How long the GPU took for the last frame it finished, from submit
+    /// to completion (`--frame-stats`); `None` without a GPU renderer.
+    fn gpu_time(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -2389,6 +2685,40 @@ mod tests {
         fn move_cursor(&mut self, x: i32, y: i32) {
             self.moves.push((x, y));
         }
+    }
+
+    #[test]
+    fn cursor_shape_changes_the_plane_image_and_the_software_cursor() {
+        let mut desktop = DesktopState::new(128, 96);
+        desktop.set_layers(scene());
+        let mut backend = PlaneBackend {
+            inner: HeadlessBackend::new(128, 96).unwrap(),
+            image: None,
+            moves: Vec::new(),
+        };
+        assert!(desktop.render(&mut backend).unwrap());
+        let (arrow, _) = backend.image.clone().unwrap();
+        desktop.handle_input(InputEvent::PointerMotion { x: 40.0, y: 40.0 });
+        desktop.set_cursor_shape(CursorShape::ResizeHorizontal);
+        desktop.render(&mut backend).unwrap();
+        let (resize, hotspot) = backend.image.clone().unwrap();
+        assert_ne!(resize, arrow, "plane shows the resize arrow");
+        assert_eq!(
+            hotspot,
+            icon::pointer_hotspot(1.0, CursorShape::ResizeHorizontal)
+        );
+        assert_eq!(backend.moves.last(), Some(&(40, 40)));
+
+        // Without a plane the frame itself shows the new shape.
+        let mut desktop = DesktopState::new(128, 96);
+        desktop.set_layers(scene());
+        let mut backend = HeadlessBackend::new(128, 96).unwrap();
+        desktop.handle_input(InputEvent::PointerMotion { x: 40.0, y: 40.0 });
+        assert!(desktop.render(&mut backend).unwrap());
+        let before = backend.framebuffer().to_vec();
+        desktop.set_cursor_shape(CursorShape::ResizeVertical);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_ne!(backend.framebuffer(), before.as_slice());
     }
 
     #[test]
@@ -3132,5 +3462,125 @@ mod tests {
         assert_ne!(pill_center, 0xff22_3344);
         // Outside the 134px pill stays untouched wallpaper.
         assert_eq!(fb[(820 + 12) * 390 + 10], 0xff22_3344);
+    }
+
+    #[test]
+    fn fullscreen_opaque_dmabuf_uses_direct_scanout_and_falls_back_when_blocked() {
+        struct ScanoutBackend {
+            inner: HeadlessBackend,
+            accept: bool,
+            direct_flips: u32,
+            composed_frames: u32,
+        }
+        impl Backend for ScanoutBackend {
+            fn size(&self) -> (u32, u32) {
+                self.inner.size()
+            }
+            fn resize(&mut self, w: u32, h: u32) -> io::Result<()> {
+                self.inner.resize(w, h)
+            }
+            fn framebuffer(&mut self) -> &mut [u32] {
+                self.inner.framebuffer()
+            }
+            fn cursor_plane(&self) -> Option<(u32, u32)> {
+                Some((64, 64))
+            }
+            fn try_direct_scanout(
+                &mut self,
+                _: &Arc<ClientBuffer>,
+                _: Duration,
+            ) -> io::Result<bool> {
+                if self.accept {
+                    self.direct_flips += 1;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            fn present(&mut self, damage: &[Rect], timestamp: Duration) -> io::Result<()> {
+                self.composed_frames += 1;
+                self.inner.present(damage, timestamp)
+            }
+            fn poll_event(&mut self) -> io::Result<Option<InputEvent>> {
+                Ok(None)
+            }
+            fn monotonic(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        let (w, h) = (320, 240);
+        let fd = crystal_sys::shm::pixel_memfd("direct-scanout-test", &[0]).unwrap();
+        let buffer = Arc::new(ClientBuffer {
+            dmabuf: crystal_sys::gpu::Dmabuf {
+                width: w,
+                height: h,
+                format: crystal_sys::gpu::Format::Xrgb8888,
+                modifier: crystal_sys::gpu::MODIFIER_LINEAR,
+                planes: vec![crystal_sys::gpu::DmabufPlane {
+                    fd: fd.into(),
+                    offset: 0,
+                    stride: w * 4,
+                }],
+            },
+        });
+        let fullscreen = SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            pixels: Arc::from([]),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: Some(DecorationMetadata {
+                focused: true,
+                title: "Player".into(),
+                app_id: "mpv".into(),
+                fullscreen: true,
+                buffer_size: Some((w, h)),
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: Some(Arc::clone(&buffer)),
+            source_offset: (0, 0),
+        };
+
+        let mut desktop = DesktopState::new(w, h);
+        let mut backend = ScanoutBackend {
+            inner: HeadlessBackend::new(w, h).unwrap(),
+            accept: true,
+            direct_flips: 0,
+            composed_frames: 0,
+        };
+        desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), fullscreen.clone()]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 1);
+        assert_eq!(backend.composed_frames, 0);
+
+        // Backend rejection falls back to normal composition.
+        backend.accept = false;
+        desktop.invalidate_full();
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 1);
+        assert_eq!(backend.composed_frames, 1);
+
+        // An overlay (debug overlay) prevents direct scanout.
+        backend.accept = true;
+        desktop.set_debug_overlay(true);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 1);
+        assert_eq!(backend.composed_frames, 2);
+
+        // A translucent fullscreen client cannot bypass composition.
+        desktop.set_debug_overlay(false);
+        let mut argb_app = fullscreen;
+        argb_app.argb = true;
+        desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), argb_app]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 1);
+        assert_eq!(backend.composed_frames, 3);
     }
 }

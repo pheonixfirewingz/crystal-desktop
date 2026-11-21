@@ -619,3 +619,64 @@ pub fn icon_row<M>(label: &str, icon: IconName, color: ColorToken, control: Node
     .height_px(44.0)
     .fill_width()
 }
+
+/// A two-line row for a network or device (`.net-row` in the demo): a
+/// leading glyph or meter, the name, a status line in `text 2`, and
+/// trailing controls. With `msg` the whole row is pressable.
+pub fn detail_row<M>(
+    leading: Node<M>,
+    title: &str,
+    subtitle: &str,
+    trailing: Vec<Node<M>>,
+    msg: Option<M>,
+) -> Node<M> {
+    let meta = Node::column(Column::new(vec![
+        Node::label(Label::new(title).with_style(TextStyle::body().with_ellipsis(true))),
+        Node::label(
+            Label::new(subtitle)
+                .secondary()
+                .with_style(TextStyle::caption().with_size(11.5).with_ellipsis(true)),
+        ),
+    ]))
+    .grow(1.0);
+    let mut children = vec![leading, meta];
+    children.extend(trailing);
+    let content = Node::row(Row::new(children).with_align(Align::Center).with_gap(10.0));
+    let mut node = match msg {
+        Some(msg) => Node::panel_box(
+            PanelBox::new(content)
+                .pressable(PressStyle::Hover)
+                .with_radii(Radii::uniform(10.0))
+                .with_padding(Insets::xy(14.0, 0.0)),
+        )
+        .on_click(msg),
+        None => content.padding(Insets::xy(14.0, 0.0)),
+    };
+    node = node.height_px(52.0).fill_width();
+    node
+}
+
+/// A round tinted glyph for a device row (headphones, keyboard, mouse).
+pub fn device_glyph<M>(icon: IconName, active: bool) -> Node<M> {
+    Node::panel_box(
+        PanelBox::new(Node::icon(
+            Icon::new(icon)
+                .with_size(14.0)
+                .with_box_size(16.0)
+                .with_color(if active {
+                    ColorToken::OnAccent
+                } else {
+                    ColorToken::Text2
+                }),
+        ))
+        .with_background(if active {
+            ColorToken::Accent
+        } else {
+            ColorToken::Hover
+        })
+        .with_radii(Radii::uniform(15.0))
+        .with_padding(Insets::all(7.0)),
+    )
+    .width_px(30.0)
+    .height_px(30.0)
+}

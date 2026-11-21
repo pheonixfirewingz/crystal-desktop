@@ -188,6 +188,62 @@ pub fn scale_pixels(
     output
 }
 
+/// Shrinks premultiplied ARGB `source` to `target_width`×`target_height`
+/// by averaging each target pixel's box of source pixels, so small icons
+/// stay smooth. Targets larger than the source take the nearest pixel.
+pub fn downscale_argb_box(
+    source: &[u32],
+    width: u32,
+    height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> Vec<u32> {
+    let mut output = vec![0; target_width as usize * target_height as usize];
+    if source.len() != width as usize * height as usize || width == 0 || height == 0 {
+        return output;
+    }
+    for y in 0..target_height {
+        for x in 0..target_width {
+            output[(y * target_width + x) as usize] =
+                box_sample(source, width, height, target_width, target_height, x, y);
+        }
+    }
+    output
+}
+
+/// The average of the source box under target pixel `(x, y)`.
+pub(crate) fn box_sample(
+    source: &[u32],
+    width: u32,
+    height: u32,
+    target_width: u32,
+    target_height: u32,
+    x: u32,
+    y: u32,
+) -> u32 {
+    let x0 = x * width / target_width;
+    let x1 = ((x + 1) * width)
+        .div_ceil(target_width)
+        .clamp(x0 + 1, width);
+    let y0 = y * height / target_height;
+    let y1 = ((y + 1) * height)
+        .div_ceil(target_height)
+        .clamp(y0 + 1, height);
+    let mut sum = [0u32; 4];
+    for sy in y0..y1 {
+        for sx in x0..x1 {
+            let pixel = source[(sy * width + sx) as usize];
+            for (channel, total) in sum.iter_mut().enumerate() {
+                *total += (pixel >> (24 - channel * 8)) & 0xff;
+            }
+        }
+    }
+    let count = (x1 - x0) * (y1 - y0);
+    sum.iter().enumerate().fold(0, |pixel, (channel, total)| {
+        pixel | ((total + count / 2) / count) << (24 - channel * 8)
+    })
+}
+
 fn premultiply(red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
     let alpha_u32 = u32::from(alpha);
     let scale = |channel: u8| (u32::from(channel) * alpha_u32 + 127) / 255;
@@ -226,5 +282,29 @@ mod tests {
         assert_eq!(contained.len(), 16);
         assert_eq!(&contained[..4], &[0; 4]);
         assert_ne!(contained[4], 0);
+    }
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+
+    #[test]
+    fn box_downscale_averages_each_block() {
+        // 4×2 → 2×1: each target pixel averages a 2×2 block.
+        let source = [
+            0xff00_0000,
+            0xffff_ffff,
+            0x0000_0000,
+            0x0000_0000,
+            0xff00_0000,
+            0xffff_ffff,
+            0xff20_4060,
+            0xff20_4060,
+        ];
+        assert_eq!(
+            downscale_argb_box(&source, 4, 2, 2, 1),
+            [0xff80_8080, 0x8010_2030]
+        );
     }
 }

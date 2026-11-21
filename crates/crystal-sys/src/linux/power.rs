@@ -60,6 +60,21 @@ pub fn brightness() -> Option<u8> {
     Some((u64::from(current) * 100 / u64::from(max)) as u8)
 }
 
+/// The first backlight's name, level, and whether it is writable here.
+pub fn backlight() -> Option<crate::power::Backlight> {
+    let (path, current, max) = backlight_device()?;
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("brightness"))
+        .is_ok();
+    Some(crate::power::Backlight {
+        name: path.file_name()?.to_string_lossy().into_owned(),
+        current,
+        max,
+        writable,
+    })
+}
+
 /// Sets the backlight. Writing needs permission on the sysfs node (for
 /// example a udev rule granting the `video` group); failures are returned.
 pub fn set_brightness(percent: u8) -> std::io::Result<()> {
@@ -68,4 +83,58 @@ pub fn set_brightness(percent: u8) -> std::io::Result<()> {
     // Never switch the panel fully off from a slider.
     let value = (u64::from(max) * u64::from(percent.clamp(1, 100)) / 100).max(1);
     std::fs::write(path.join("brightness"), value.to_string())
+}
+
+/// The first battery's directory.
+fn battery_directory() -> Option<std::path::PathBuf> {
+    std::fs::read_dir("/sys/class/power_supply")
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|entry| {
+            std::fs::read_to_string(entry.path().join("type"))
+                .is_ok_and(|kind| kind.trim() == "Battery")
+        })
+        .map(|entry| entry.path())
+}
+
+fn writable(path: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+/// The charge limit through `charge_types` (`Long_Life`) or
+/// `charge_control_end_threshold`, whichever the battery offers.
+pub fn charge_limit() -> Option<crate::power::ChargeLimit> {
+    let directory = battery_directory()?;
+    let types = directory.join("charge_types");
+    if let Ok(text) = std::fs::read_to_string(&types)
+        && text.contains("Long_Life")
+    {
+        return Some(crate::power::ChargeLimit {
+            enabled: text.contains("[Long_Life]"),
+            writable: writable(&types),
+        });
+    }
+    let threshold = directory.join("charge_control_end_threshold");
+    let value: u8 = std::fs::read_to_string(&threshold)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(crate::power::ChargeLimit {
+        enabled: value < 100,
+        writable: writable(&threshold),
+    })
+}
+
+pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
+    let directory = battery_directory()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no battery"))?;
+    let types = directory.join("charge_types");
+    if std::fs::read_to_string(&types).is_ok_and(|text| text.contains("Long_Life")) {
+        return std::fs::write(types, if enabled { "Long_Life" } else { "Standard" });
+    }
+    std::fs::write(
+        directory.join("charge_control_end_threshold"),
+        if enabled { "80" } else { "100" },
+    )
 }

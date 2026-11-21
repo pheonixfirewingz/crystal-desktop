@@ -164,6 +164,41 @@ impl Default for QuickSettings {
 
 pub const MIN_BRIGHTNESS: u8 = 5;
 
+/// Refract › Keyboard slider defaults (percent), matching 25 keys a second
+/// after 600 ms.
+pub const DEFAULT_REPEAT_RATE: &str = "44";
+pub const DEFAULT_REPEAT_DELAY: &str = "50";
+
+/// Key repeat rate for the `repeat_rate` slider: 5 to 50 keys a second.
+pub fn repeat_rate_hz(percent: u8) -> u32 {
+    5 + (u32::from(percent.min(100)) * 45 + 50) / 100
+}
+
+/// Delay before repeat for the `repeat_delay` slider: 1000 down to 200 ms.
+pub fn repeat_delay_ms(percent: u8) -> u32 {
+    1000 - u32::from(percent.min(100)) * 8
+}
+
+/// Pointer speed multiplier for the `pointer_speed` slider: half to double
+/// speed, 1.0 at the middle.
+pub fn pointer_speed(percent: u8) -> f64 {
+    2f64.powf((f64::from(percent.min(100)) - 50.0) / 50.0)
+}
+
+/// Idle time before the screen turns off for the `screen_off` choice;
+/// `None` for Never.
+pub fn screen_off(choice: &str) -> Option<std::time::Duration> {
+    let minutes = match choice {
+        "Never" => return None,
+        "After 1 minute" => 1,
+        "After 2 minutes" => 2,
+        "After 10 minutes" => 10,
+        "After 15 minutes" => 15,
+        _ => 5,
+    };
+    Some(std::time::Duration::from_secs(minutes * 60))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -425,6 +460,18 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
 impl Config {
     pub fn preference<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         self.preferences.get(key).map_or(default, String::as_str)
+    }
+
+    /// Whether Lattice shows hidden dotfiles and dot-directories.
+    pub fn show_hidden_files(&self) -> bool {
+        self.preference("show_hidden_files", "off") == "on"
+    }
+
+    pub fn set_show_hidden_files(&mut self, show: bool) {
+        self.preferences.insert(
+            "show_hidden_files".into(),
+            if show { "on" } else { "off" }.into(),
+        );
     }
 
     /// The accent as `0xRRGGBB`, or `None` for the adaptive system accent.
@@ -689,6 +736,18 @@ mod tests {
             Config::parse(&enabled.to_pretty_json().unwrap())
                 .unwrap()
                 .desktop_snap_to_grid
+        );
+        assert!(!defaults.show_hidden_files());
+        let mut hidden = defaults;
+        hidden.set_show_hidden_files(true);
+        let roundtrip = Config::parse(&hidden.to_pretty_json().unwrap()).unwrap();
+        assert!(roundtrip.show_hidden_files());
+        let mut hidden_off = roundtrip;
+        hidden_off.set_show_hidden_files(false);
+        assert!(
+            !Config::parse(&hidden_off.to_pretty_json().unwrap())
+                .unwrap()
+                .show_hidden_files()
         );
     }
 

@@ -26,7 +26,7 @@ use crystal_ui::{
     ViewCx,
 };
 use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
-use pty::{Session, key_bytes};
+use pty::{Session, key_bytes_mapped};
 use std::io::Write;
 use std::sync::Arc;
 use terminal::SearchMatch;
@@ -737,7 +737,7 @@ impl App for OnyxApp {
             return Some(Redraw::None);
         }
 
-        if let Some(bytes) = key_bytes(key.code, key.modifiers) {
+        if let Some(bytes) = key_bytes_mapped(key.code, key.modifiers, key.mapped) {
             self.close_menu(cx);
             let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
             if let Some(pty) = self.sessions[self.active].pty.as_ref() {

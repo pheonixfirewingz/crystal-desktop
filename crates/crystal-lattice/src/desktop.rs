@@ -11,7 +11,7 @@ use crystal_ui::{
     layout::{Align, Column, PanelBox, PressStyle, Stack},
     theme::ColorToken,
     tree::Node,
-    widgets::{Icon, Label, MenuAnchor, MenuState},
+    widgets::{Icon, Label, MenuAnchor, MenuState, folder_icon},
 };
 use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
 
@@ -221,12 +221,7 @@ impl Lattice {
     }
 
     pub(super) fn desktop_items(&self) -> Vec<DesktopItem> {
-        items(
-            self.desktop.as_ref().unwrap(),
-            &self.entries,
-            &self.home,
-            &self.trash,
-        )
+        items(self.desktop.as_ref().unwrap(), &self.entries, &self.trash)
     }
 
     pub(super) fn desktop_view(&self, cx: &ViewCx<'_, Msg>) -> Node<Msg> {
@@ -272,11 +267,21 @@ impl Lattice {
                 let node = Node::panel_box(
                     PanelBox::new(Node::column(
                         Column::new(vec![
-                            Node::icon(
-                                Icon::new(glyph)
-                                    .with_size(size * 0.42)
-                                    .with_opacity(if cut { 0.5 } else { 1.0 }),
-                            ),
+                            if glyph == I::Folder {
+                                folder_icon(
+                                    self.emblem(&path),
+                                    (size * 0.42).round(),
+                                    ColorToken::Text,
+                                    ColorToken::Window,
+                                    if cut { 0.5 } else { 1.0 },
+                                )
+                            } else {
+                                Node::icon(
+                                    Icon::new(glyph)
+                                        .with_size(size * 0.42)
+                                        .with_opacity(if cut { 0.5 } else { 1.0 }),
+                                )
+                            },
                             label,
                         ])
                         .with_align(Align::Center)
@@ -329,7 +334,13 @@ impl Lattice {
             layers.push(menu.view(cx.viewport(), Msg::Menu));
         }
         if let Some(dialog) = &self.dialog {
-            layers.push(dialog.view(cx.viewport(), cx.breakpoint(), Msg::Dismiss, Msg::Inside));
+            layers.push(dialog.view_with_toggles(
+                cx.viewport(),
+                cx.breakpoint(),
+                Msg::Dismiss,
+                Msg::Inside,
+                vec![("Show hidden files", self.show_hidden, Msg::ShowHidden)],
+            ));
         }
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
@@ -349,44 +360,34 @@ impl Lattice {
 
 type DesktopItem = (PathBuf, String, I, bool, Point, f32);
 
-fn items(
-    desk: &Desktop,
-    files: &[super::Entry],
-    home: &std::path::Path,
-    trash: &std::path::Path,
-) -> Vec<DesktopItem> {
+fn items(desk: &Desktop, files: &[super::Entry], trash: &std::path::Path) -> Vec<DesktopItem> {
     let size = [76.0, 96.0, 120.0][desk.size as usize];
     let top = if desk.phone == 0 { 8.0 } else { 44.0 };
     let rows = ((desk.output.1 as f32 - top - 64.0) / size)
         .floor()
         .max(1.0) as usize;
     let cols = ((desk.output.0 as f32 - 16.0) / size).floor().max(1.0) as usize;
-    [
-        (home.to_path_buf(), "Home".into(), I::House, true),
-        (home.join("Projects"), "Projects".into(), I::Folder, true),
-        (trash.to_path_buf(), "Trash".into(), I::TrashCan, true),
-    ]
-    .into_iter()
-    .chain(files.iter().take(rows * cols).map(|e| {
-        (
-            e.path.clone(),
-            e.name.clone(),
-            view::glyph(&e.path, e.directory),
-            false,
-        )
-    }))
-    .take(rows * cols)
-    .enumerate()
-    .map(|(i, (path, name, glyph, shortcut))| {
-        let point = desk.positions.get(&path).copied().unwrap_or_else(|| {
-            Point::new(
-                8.0 + (i / rows) as f32 * size,
-                top + (i % rows) as f32 * size,
+    std::iter::once((trash.to_path_buf(), "Trash".into(), I::TrashCan, true))
+        .chain(files.iter().take(rows * cols).map(|e| {
+            (
+                e.path.clone(),
+                e.name.clone(),
+                view::glyph(&e.path, e.directory),
+                false,
             )
-        });
-        (path, name, glyph, shortcut, point, size)
-    })
-    .collect()
+        }))
+        .take(rows * cols)
+        .enumerate()
+        .map(|(i, (path, name, glyph, shortcut))| {
+            let point = desk.positions.get(&path).copied().unwrap_or_else(|| {
+                Point::new(
+                    8.0 + (i / rows) as f32 * size,
+                    top + (i % rows) as f32 * size,
+                )
+            });
+            (path, name, glyph, shortcut, point, size)
+        })
+        .collect()
 }
 
 fn inside(at: Point, origin: Point, size: f32) -> bool {
@@ -401,4 +402,45 @@ fn drag(p: Point) -> Msg {
 }
 fn end(p: Point) -> Msg {
     Msg::Desktop(Action::End(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn desktop_shows_only_trash_and_desktop_directory_entries() {
+        let desk = Desktop {
+            output: (1280, 720),
+            ..Desktop::default()
+        };
+        let trash = PathBuf::from("/home/user/.local/share/Trash/files");
+        let empty = items(&desk, &[], &trash);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].0, trash);
+        assert_eq!(empty[0].1, "Trash");
+        assert!(empty[0].3);
+
+        let entries = vec![
+            super::super::Entry {
+                name: "Screenshots".into(),
+                path: PathBuf::from("/home/user/Desktop/Screenshots"),
+                directory: true,
+                modified: UNIX_EPOCH,
+            },
+            super::super::Entry {
+                name: "todo.txt".into(),
+                path: PathBuf::from("/home/user/Desktop/todo.txt"),
+                directory: false,
+                modified: UNIX_EPOCH,
+            },
+        ];
+        let listed = items(&desk, &entries, &trash);
+        let names: Vec<_> = listed.iter().map(|item| item.1.as_str()).collect();
+        assert_eq!(names, ["Trash", "Screenshots", "todo.txt"]);
+        assert!(listed[0].3);
+        assert!(!listed[1].3);
+        assert!(!listed[2].3);
+    }
 }

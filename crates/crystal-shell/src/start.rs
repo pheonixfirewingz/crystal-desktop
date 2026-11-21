@@ -12,8 +12,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Avatar, Diagram, DiagramKind, Divider, Icon, IconButton, Label, SearchField, app_tile,
-    file_icon, icon_chip, list_row, popover, section_header, tile_grid,
+    Avatar, Diagram, DiagramKind, Divider, IconButton, Label, SearchField, app_tile, file_icon,
+    icon_chip, list_row, popover, section_header, tile_grid,
 };
 
 /// Longest query kept.
@@ -211,14 +211,8 @@ fn result_row(shell: &Shell, item: Item, selected: bool) -> Node<Msg> {
     match item {
         Item::App(index) => {
             let app = &shell.apps[index];
-            let (glyph, color) = app_glyph(&app.id);
             list_row(
-                Node::icon(
-                    Icon::new(glyph)
-                        .with_size(20.0)
-                        .with_box_size(28.0)
-                        .with_color(color),
-                ),
+                crate::taskbar::app_icon(shell, &app.id).view(20.0, 24.0, 28.0),
                 &app.name,
                 &format!("App · {}", app.kind),
                 selected,

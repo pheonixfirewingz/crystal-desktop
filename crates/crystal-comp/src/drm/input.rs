@@ -1,7 +1,7 @@
 //! evdev keyboards, mice, and touchpads translated into Crystal input.
 //!
 //! Touchpads are first-class (Crystal is laptop-first): relative motion with
-//! mild acceleration, two-finger scrolling, tap-to-click (one finger left,
+//! acceleration, two-finger scrolling, tap-to-click (one finger left,
 //! two right, three middle), clickfinger buttons on clickpads, and
 //! disable-while-typing.
 
@@ -24,7 +24,15 @@ const TAP_MOVEMENT_MM: f64 = 1.5;
 /// Touchpad input ignored after typing, so palms do not move the pointer.
 const TYPING_TIMEOUT: Duration = Duration::from_millis(300);
 /// Pointer pixels per millimetre of finger travel at low speed.
-const TOUCHPAD_SPEED: f64 = 2.6;
+const TOUCHPAD_SPEED: f64 = 4.0;
+/// Finger speed (mm/s) that adds one pixel per millimetre of gain.
+const TOUCHPAD_ACCEL: f64 = 10.0;
+/// Most gain acceleration adds: a quick flick across the pad crosses a
+/// 1080p screen.
+const TOUCHPAD_ACCEL_MAX: f64 = 30.0;
+/// Mouse speed (counts/ms) that adds 1× gain, up to `MOUSE_ACCEL_MAX`.
+const MOUSE_ACCEL: f64 = 6.0;
+const MOUSE_ACCEL_MAX: f64 = 2.0;
 /// Scroll units per millimetre of two-finger travel.
 const SCROLL_SPEED: f64 = 3.0;
 
@@ -48,6 +56,8 @@ pub struct Device {
     pub kind: Kind,
     pending: Vec<RawInputEvent>,
     rel: (i32, i32),
+    /// When the mouse last reported motion, for its acceleration.
+    last_rel_at: Option<Instant>,
     touchpad: Option<Touchpad>,
     dropped: bool,
 }
@@ -76,9 +86,19 @@ impl Device {
             kind,
             pending: Vec::new(),
             rel: (0, 0),
+            last_rel_at: None,
             touchpad,
             dropped: false,
         })
+    }
+
+    /// Applies the touchpad preferences (Refract › Mouse & Touchpad).
+    pub fn configure(&mut self, settings: &crate::desktop::InputSettings) {
+        if let Some(touchpad) = &mut self.touchpad {
+            touchpad.natural_scroll = settings.natural_scroll;
+            touchpad.tap_to_click = settings.tap_to_click;
+            touchpad.clickfinger = settings.clickfinger;
+        }
     }
 
     /// Reads queued events. Keys go to `keys` as `(code, pressed)`; pointer
@@ -153,9 +173,22 @@ impl Device {
             }
         }
         let (dx, dy) = std::mem::take(&mut self.rel);
-        frame.motion.0 += f64::from(dx);
-        frame.motion.1 += f64::from(dy);
+        if (dx, dy) != (0, 0) {
+            let gain = mouse_gain(f64::from(dx).hypot(f64::from(dy)), self.last_rel_at, now);
+            self.last_rel_at = Some(now);
+            frame.motion.0 += f64::from(dx) * gain;
+            frame.motion.1 += f64::from(dy) * gain;
+        }
     }
+}
+
+/// Mouse acceleration: slow movement maps a count to a pixel, fast
+/// movement up to three. A pause restarts slow.
+fn mouse_gain(counts: f64, last: Option<Instant>, now: Instant) -> f64 {
+    let elapsed_ms = last.map_or(50.0, |at| {
+        (now.duration_since(at).as_secs_f64() * 1000.0).clamp(1.0, 50.0)
+    });
+    1.0 + (counts / elapsed_ms / MOUSE_ACCEL).min(MOUSE_ACCEL_MAX)
 }
 
 struct Touchpad {
@@ -168,6 +201,9 @@ struct Touchpad {
     fingers: u8,
     tap: Option<TapCandidate>,
     pressed_button: Option<u32>,
+    natural_scroll: bool,
+    tap_to_click: bool,
+    clickfinger: bool,
 }
 
 struct TapCandidate {
@@ -200,6 +236,9 @@ impl Touchpad {
             fingers: 0,
             tap: None,
             pressed_button: None,
+            natural_scroll: false,
+            tap_to_click: true,
+            clickfinger: true,
         }
     }
 
@@ -273,23 +312,25 @@ impl Touchpad {
             return;
         }
         if self.fingers >= 2 {
+            // Natural scrolling moves the content with the fingers.
+            let direction = if self.natural_scroll { -1.0 } else { 1.0 };
             if dy != 0.0 {
                 frame.events.push(InputEvent::PointerAxis {
                     axis: 0,
-                    value: dy * SCROLL_SPEED,
+                    value: dy * SCROLL_SPEED * direction,
                 });
             }
             if dx != 0.0 {
                 frame.events.push(InputEvent::PointerAxis {
                     axis: 1,
-                    value: dx * SCROLL_SPEED,
+                    value: dx * SCROLL_SPEED * direction,
                 });
             }
         } else if self.pressed_button.is_none() || self.buttonpad {
-            // Gentle acceleration: slow strokes stay precise, fast flicks
-            // cross the screen.
+            // Acceleration: slow strokes stay precise, fast flicks cross
+            // the screen.
             let speed = distance / elapsed;
-            let gain = TOUCHPAD_SPEED + (speed / 40.0).min(4.5);
+            let gain = TOUCHPAD_SPEED + (speed / TOUCHPAD_ACCEL).min(TOUCHPAD_ACCEL_MAX);
             frame.motion.0 += dx * gain;
             frame.motion.1 += dy * gain;
         }
@@ -299,7 +340,7 @@ impl Touchpad {
         // A physical click is never also a tap.
         self.tap = None;
         if pressed {
-            let button = if self.buttonpad {
+            let button = if self.buttonpad && self.clickfinger {
                 match self.fingers {
                     2 => u32::from(BTN_RIGHT),
                     3 => u32::from(BTN_MIDDLE),
@@ -322,7 +363,7 @@ impl Touchpad {
     }
 
     fn finish_tap(&mut self, frame: &mut Frame, now: Instant) {
-        let Some(tap) = self.tap.take() else {
+        let Some(tap) = self.tap.take().filter(|_| self.tap_to_click) else {
             return;
         };
         if now.duration_since(tap.started) > TAP_TIME || tap.travelled_mm > TAP_MOVEMENT_MM {
@@ -356,6 +397,9 @@ mod tests {
             fingers: 0,
             tap: None,
             pressed_button: None,
+            natural_scroll: false,
+            tap_to_click: true,
+            clickfinger: true,
         }
     }
 
@@ -398,6 +442,39 @@ mod tests {
                     }
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn preferences_turn_off_taps_and_reverse_scrolling() {
+        let start = Instant::now();
+        let mut touchpad = pad();
+        touchpad.tap_to_click = false;
+        let mut frame = Frame::default();
+        touchpad.frame(&down(BTN_TOOL_FINGER), &mut frame, false, start);
+        touchpad.frame(
+            &[ev(EV_KEY, BTN_TOUCH, 0)],
+            &mut frame,
+            false,
+            start + Duration::from_millis(80),
+        );
+        assert!(frame.events.is_empty());
+
+        for (natural, sign) in [(false, 1.0), (true, -1.0)] {
+            let mut touchpad = pad();
+            touchpad.natural_scroll = natural;
+            let mut frame = Frame::default();
+            touchpad.frame(&down(BTN_TOOL_DOUBLETAP), &mut frame, false, start);
+            touchpad.frame(
+                &[ev(EV_ABS, ABS_Y, 600)],
+                &mut frame,
+                false,
+                start + Duration::from_millis(16),
+            );
+            let InputEvent::PointerAxis { axis: 0, value } = frame.events[0] else {
+                panic!("expected a vertical scroll");
+            };
+            assert!(value * sign > 0.0, "natural={natural} value={value}");
         }
     }
 
@@ -486,5 +563,38 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn pointer_acceleration_keeps_slow_moves_precise_and_flicks_long() {
+        let start = Instant::now();
+        let later = |ms| start + Duration::from_millis(ms);
+        // Mouse: a count per 8 ms report is nearly one pixel; fast
+        // reports reach three.
+        assert!(mouse_gain(1.0, Some(start), later(8)) < 1.05);
+        assert_eq!(
+            mouse_gain(40.0, Some(start), later(1)),
+            1.0 + MOUSE_ACCEL_MAX
+        );
+        assert!(mouse_gain(40.0, None, start) < 1.2, "a pause restarts slow");
+        // Touchpad: a slow 1 mm move stays near TOUCHPAD_SPEED, while a
+        // 60 mm flick in 200 ms crosses a 1920 px screen.
+        let mut slow = Frame::default();
+        let mut pad_slow = pad();
+        pad_slow.frame(&down(BTN_TOOL_FINGER), &mut slow, false, start);
+        pad_slow.frame(&[ev(EV_ABS, ABS_X, 510)], &mut slow, false, later(100));
+        assert!(slow.motion.0 < 1.5 * TOUCHPAD_SPEED, "{}", slow.motion.0);
+        let mut flick = Frame::default();
+        let mut pad_flick = pad();
+        pad_flick.frame(&down(BTN_TOOL_FINGER), &mut flick, false, start);
+        for step in 1..=10 {
+            pad_flick.frame(
+                &[ev(EV_ABS, ABS_X, 500 + step * 60)],
+                &mut flick,
+                false,
+                later(step as u64 * 20),
+            );
+        }
+        assert!(flick.motion.0 > 1920.0, "{}", flick.motion.0);
     }
 }

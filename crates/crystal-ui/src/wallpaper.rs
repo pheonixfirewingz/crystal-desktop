@@ -82,7 +82,8 @@ pub fn pixels(width: u32, height: u32, configured: &str) -> Vec<u32> {
     }
 }
 
-fn expand_home(value: &str) -> PathBuf {
+/// `value` with a leading `~/` replaced by the home directory.
+pub fn expand_home(value: &str) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
     {

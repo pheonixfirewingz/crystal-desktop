@@ -4,14 +4,19 @@ use crystal_ui::anim::MotionPolicy;
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::Insets;
+use crystal_ui::geom::Point;
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::*;
-use crystal_ui::widgets::{Avatar, IconButton, Label, SearchField};
+use crystal_ui::widgets::{
+    Avatar, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, IconButton,
+    Label, Prompt, SearchField, TextField, Thumbnail,
+};
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
+use std::sync::Arc;
 
 type Category = (
     &'static str,
@@ -202,30 +207,50 @@ pub enum Msg {
     Slide(&'static str, u8),
     CommitSlider,
     WallpaperFile,
+    Chooser(FileChooserMsg),
     OtherNetwork,
     Scroll(f32),
     Info(&'static str),
     Join(String),
+    Disconnect,
+    Forget(String),
     BluetoothDevice(String),
+    RemoveDevice(String),
+    Confirm,
+    Cancel,
+    FieldPress(Point),
+    FieldDrag(Point),
+    FieldFocus,
+    Noop,
     TestNotification,
 }
 
-#[derive(Clone, Copy)]
-enum Input {
-    Wallpaper,
-    Network,
+impl From<FileChooserMsg> for Msg {
+    fn from(msg: FileChooserMsg) -> Self {
+        Self::Chooser(msg)
+    }
 }
 
-impl Input {
-    fn field(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Wallpaper => ("PNG path · Enter to open", "Path to wallpaper"),
-            Self::Network => (
-                "Saved network · Enter to join",
-                "Name of a saved Wi-Fi network",
-            ),
-        }
-    }
+/// The hero preview's size; its thumbnail is decoded at 2× for sharpness.
+pub const WALLPAPER_PREVIEW: (f32, f32) = (192.0, 90.0);
+
+/// A modal question over the page.
+enum Dialog {
+    /// The password for `ssid`; `hidden` networks are joined by name.
+    WifiPassword {
+        ssid: String,
+        hidden: bool,
+        error: Option<String>,
+    },
+    /// The name of a network that does not broadcast it.
+    HiddenNetwork,
+    /// A question from BlueZ's pairing agent (the request lives in
+    /// `Hardware::bluetooth`).
+    Pairing,
+    /// Confirm forgetting a saved network.
+    Forget(String),
+    /// Confirm removing a paired device.
+    RemoveDevice(String),
 }
 
 pub struct Refract {
@@ -241,7 +266,14 @@ pub struct Refract {
     pub app_page: usize,
     pub slider: Option<(&'static str, u8)>,
     pub selected: Option<&'static str>,
-    input: Option<(Input, String)>,
+    /// The wallpaper file chooser, while it is open.
+    chooser: Option<FileChooser>,
+    /// The custom wallpaper's thumbnail, held only on the Wallpaper page.
+    pub custom_preview: Option<(String, Arc<Thumbnail>)>,
+    dialog: Option<Dialog>,
+    /// The dialog's text field (a password field for Wi-Fi).
+    field: Option<TextField>,
+    window_focused: bool,
     status: Option<String>,
     offset: f32,
     pub name: String,
@@ -300,7 +332,11 @@ impl Refract {
             selected: None,
             slider: None,
             app_page: 0,
-            input: None,
+            chooser: None,
+            custom_preview: None,
+            dialog: None,
+            field: None,
+            window_focused: true,
             status,
             offset: 0.0,
             name,
@@ -339,8 +375,273 @@ impl Refract {
         self.app_page = 0;
         self.selected = None;
         self.searching = false;
-        self.input = None;
+        self.chooser = None;
+        self.close_dialog();
         self.status = None;
+    }
+
+    fn open_dialog(&mut self, dialog: Dialog, field: Option<TextField>) {
+        if let Some(field) = &field {
+            field.set_focus(self.window_focused);
+        }
+        self.dialog = Some(dialog);
+        self.field = field;
+    }
+
+    fn close_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Pairing)) {
+            let _ = self.hardware.answer_agent(false, None);
+        }
+        self.dialog = None;
+        self.field = None;
+    }
+
+    /// Opens or closes the pairing dialog as BlueZ's agent asks and cancels.
+    fn sync_pairing(&mut self) {
+        let request = self
+            .hardware
+            .bluetooth
+            .as_ref()
+            .and_then(|bluetooth| bluetooth.prompt.as_ref())
+            .map(|prompt| prompt.request.clone());
+        match (&self.dialog, request) {
+            (Some(Dialog::Pairing), None) => {
+                self.dialog = None;
+                self.field = None;
+            }
+            (None | Some(Dialog::Pairing), Some(request)) => {
+                let field = request.needs_text().then(|| TextField::new(String::new()));
+                if !matches!(self.dialog, Some(Dialog::Pairing))
+                    || field.is_some() != self.field.is_some()
+                {
+                    self.open_dialog(Dialog::Pairing, field);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reopens the password dialog when NetworkManager rejected one.
+    fn sync_wifi_failure(&mut self) {
+        let Some(nm) = &mut self.hardware.wifi else {
+            return;
+        };
+        if let crystal_ui::dbus::nm::Activity::Failed {
+            ssid,
+            message,
+            needs_password,
+        } = nm.activity.clone()
+        {
+            nm.clear_failure();
+            if needs_password && self.dialog.is_none() {
+                self.open_dialog(
+                    Dialog::WifiPassword {
+                        ssid,
+                        hidden: false,
+                        error: Some(message),
+                    },
+                    Some(TextField::password()),
+                );
+            } else {
+                self.status = Some(format!("{ssid}: {message}"));
+            }
+        }
+    }
+
+    fn join(&mut self, ssid: String, password: Option<String>, hidden: bool) {
+        self.status = None;
+        match self.hardware.join(&ssid, password.as_deref(), hidden) {
+            Ok(crystal_ui::dbus::nm::Join::Started) => {}
+            Ok(crystal_ui::dbus::nm::Join::NeedsPassword) => self.open_dialog(
+                Dialog::WifiPassword {
+                    ssid,
+                    hidden,
+                    error: None,
+                },
+                Some(TextField::password()),
+            ),
+            Err(error) if password.is_some() => self.open_dialog(
+                Dialog::WifiPassword {
+                    ssid,
+                    hidden,
+                    error: Some(error.to_string()),
+                },
+                Some(TextField::password()),
+            ),
+            Err(error) => self.status = Some(error.to_string()),
+        }
+    }
+
+    fn confirm_dialog(&mut self, cx: &mut UpdateCx) {
+        let text = self.field.as_ref().map(|field| field.take_text());
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        self.field = None;
+        match dialog {
+            Dialog::WifiPassword { ssid, hidden, .. } => {
+                let password = text.filter(|text| !text.is_empty());
+                if password.is_none() && !hidden {
+                    self.open_dialog(
+                        Dialog::WifiPassword {
+                            ssid,
+                            hidden,
+                            error: Some("Enter the network's password".into()),
+                        },
+                        Some(TextField::password()),
+                    );
+                    return;
+                }
+                self.join(ssid, password, hidden);
+            }
+            Dialog::HiddenNetwork => {
+                let ssid = text.unwrap_or_default().trim().to_owned();
+                if ssid.is_empty() || ssid.len() > 32 {
+                    self.open_dialog(Dialog::HiddenNetwork, Some(TextField::new(ssid)));
+                    return;
+                }
+                self.open_dialog(
+                    Dialog::WifiPassword {
+                        ssid,
+                        hidden: true,
+                        error: None,
+                    },
+                    Some(TextField::password()),
+                );
+            }
+            Dialog::Pairing => {
+                self.status = self
+                    .hardware
+                    .answer_agent(true, text.as_deref())
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            Dialog::Forget(ssid) => {
+                self.status = self
+                    .hardware
+                    .forget_wifi(&ssid)
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            Dialog::RemoveDevice(path) => {
+                self.status = self
+                    .hardware
+                    .bluetooth_device(&path, crate::hardware::DeviceAction::Remove)
+                    .err()
+                    .map(|e| e.to_string());
+            }
+        }
+        let _ = cx;
+    }
+
+    fn dialog_view(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        use crystal_ui::dbus::bluez::AgentRequest;
+        let dialog = self.dialog.as_ref()?;
+        let field = self
+            .field
+            .as_ref()
+            .map(|field| field.node(Msg::FieldPress, Msg::FieldDrag, Msg::Noop, Msg::Noop));
+        let cancel = ("Cancel".to_owned(), Msg::Cancel);
+        let (title, message, icon, confirm): (String, Option<String>, IconName, Option<&str>) =
+            match dialog {
+                Dialog::WifiPassword { ssid, hidden, error } => (
+                    format!("Join “{ssid}”"),
+                    Some(error.clone().unwrap_or_else(|| {
+                        if *hidden {
+                            "Enter the password, or leave it empty for an open network.".into()
+                        } else {
+                            "Enter the network's password.".into()
+                        }
+                    })),
+                    IconName::Lock,
+                    Some("Join"),
+                ),
+                Dialog::HiddenNetwork => (
+                    "Other network".into(),
+                    Some("Enter the name of a network that does not broadcast it.".into()),
+                    IconName::Wifi,
+                    Some("Next"),
+                ),
+                Dialog::Forget(ssid) => (
+                    format!("Forget “{ssid}”?"),
+                    Some("Crystal will no longer join this network by itself, and its password is deleted.".into()),
+                    IconName::Wifi,
+                    Some("Forget"),
+                ),
+                Dialog::RemoveDevice(path) => {
+                    let name = self
+                        .hardware
+                        .bluetooth
+                        .as_ref()
+                        .and_then(|bluetooth| bluetooth.device(path))
+                        .map_or("this device", |device| device.label());
+                    (
+                        format!("Remove {name}?"),
+                        Some("It is unpaired. Pair it again to use it.".into()),
+                        IconName::Bluetooth,
+                        Some("Remove"),
+                    )
+                }
+                Dialog::Pairing => {
+                    let request = self
+                        .hardware
+                        .bluetooth
+                        .as_ref()
+                        .and_then(|bluetooth| bluetooth.prompt.as_ref())
+                        .map(|prompt| prompt.request.clone())?;
+                    let device = request.device().to_owned();
+                    match request {
+                        AgentRequest::Confirm { passkey, .. } => (
+                            format!("Pair with {device}?"),
+                            Some(format!("Check that {device} shows {passkey:06}.")),
+                            IconName::Bluetooth,
+                            Some("Pair"),
+                        ),
+                        AgentRequest::Authorize { .. } => (
+                            format!("Pair with {device}?"),
+                            None,
+                            IconName::Bluetooth,
+                            Some("Pair"),
+                        ),
+                        AgentRequest::Service { .. } => (
+                            format!("Allow {device} to connect?"),
+                            Some("It is paired but not trusted.".into()),
+                            IconName::Bluetooth,
+                            Some("Allow"),
+                        ),
+                        AgentRequest::PinCode { .. } => (
+                            format!("Pair with {device}"),
+                            Some("Enter the PIN shown on the device or in its manual (often 0000).".into()),
+                            IconName::Bluetooth,
+                            Some("Pair"),
+                        ),
+                        AgentRequest::Passkey { .. } => (
+                            format!("Pair with {device}"),
+                            Some("Enter the six-digit code shown on the device.".into()),
+                            IconName::Bluetooth,
+                            Some("Pair"),
+                        ),
+                        AgentRequest::Display { code, .. } => (
+                            format!("Pair with {device}"),
+                            Some(format!("Type {code} on {device}, then press Enter on it.")),
+                            IconName::Bluetooth,
+                            None,
+                        ),
+                    }
+                }
+            };
+        Some(
+            Prompt {
+                title,
+                message,
+                icon: Some(icon),
+                field,
+                confirm: confirm.map(|label| (label.to_owned(), Msg::Confirm)),
+                cancel,
+                inside: Msg::FieldFocus,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
     }
 
     fn matches(&self, title: &str, keywords: &str) -> bool {
@@ -419,7 +720,8 @@ impl Refract {
         } else {
             self.page()
         };
-        self.hardware.show(page, self.store.current());
+        self.hardware.show(page);
+        self.sync_custom_preview(page == "wallpaper");
         if page == "datetime" {
             if self.next_minute.is_none() {
                 self.arm_clock();
@@ -427,6 +729,68 @@ impl Refract {
         } else {
             self.next_minute = None;
         }
+    }
+
+    /// Loads the custom wallpaper's thumbnail on the Wallpaper page and drops
+    /// it elsewhere. A wallpaper that does not decode shows the image glyph.
+    fn sync_custom_preview(&mut self, shown: bool) {
+        let wallpaper = &self.store.current().wallpaper;
+        if !shown || crystal_config::WallpaperPreset::parse(wallpaper).is_some() {
+            self.custom_preview = None;
+            return;
+        }
+        if self
+            .custom_preview
+            .as_ref()
+            .is_some_and(|(path, _)| path == wallpaper)
+        {
+            return;
+        }
+        let path = crystal_ui::wallpaper::expand_home(wallpaper);
+        let (width, height) = WALLPAPER_PREVIEW;
+        self.custom_preview =
+            Thumbnail::load_png(&path, (width * 2.0) as u32, (height * 2.0) as u32)
+                .ok()
+                .map(|thumbnail| (wallpaper.clone(), thumbnail));
+    }
+
+    fn open_chooser(&mut self) {
+        let configured = &self.store.current().wallpaper;
+        let current = (crystal_config::WallpaperPreset::parse(configured).is_none())
+            .then(|| crystal_ui::wallpaper::expand_home(configured))
+            .filter(|path| path.exists());
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let pictures = home.as_deref().and_then(|home| {
+            crystal_ui::userdirs::load(home)
+                .into_iter()
+                .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)
+                .map(|(_, path)| path)
+        });
+        let start = current.or(pictures);
+        self.chooser = Some(FileChooser::new(
+            "Choose a wallpaper",
+            "Set Wallpaper",
+            FileFilter::PNG,
+            start.as_deref(),
+        ));
+    }
+
+    fn chooser_event(&mut self, event: FileChooserEvent, cx: &mut UpdateCx) -> Redraw {
+        match event {
+            FileChooserEvent::Unchanged => return Redraw::None,
+            FileChooserEvent::Changed => {}
+            FileChooserEvent::Cancelled => self.chooser = None,
+            FileChooserEvent::Picked(path) => {
+                let preview = self.chooser.take().and_then(|c| c.preview().cloned());
+                let value = path.to_string_lossy().into_owned();
+                self.save("wallpaper", value.clone(), cx);
+                // The chooser already decoded it; reuse that for the hero.
+                if self.store.current().wallpaper == value {
+                    self.custom_preview = preview.map(|thumbnail| (value, thumbnail));
+                }
+            }
+        }
+        Redraw::View
     }
 
     fn arm_clock(&mut self) {
@@ -457,12 +821,18 @@ impl Refract {
             }
             Ok::<_, crystal_config::ConfigError>(())
         })();
+        let config = self.store.current().clone();
         self.status = match result {
-            Ok(()) => self
-                .hardware
-                .set_output(key, self.store.current())
-                .err()
-                .map(|e| e.to_string()),
+            Ok(()) => match key {
+                "wifi" => self.hardware.set_wifi(config.quick.wifi),
+                "bluetooth" => self.hardware.set_bluetooth(config.quick.bluetooth),
+                "airplane" => self
+                    .hardware
+                    .set_airplane(config.preference("airplane", "off") == "on"),
+                _ => self.hardware.set_output(key, &config),
+            }
+            .err()
+            .map(|e| e.to_string()),
             Err(e) => Some(e.to_string()),
         };
         self.apply_theme(cx);
@@ -562,17 +932,6 @@ impl App for Refract {
             ]
         };
         let mut content = self.content(cx);
-        if let Some((kind, input)) = &self.input {
-            let (label, placeholder) = kind.field();
-            content.insert(
-                0,
-                group(vec![stacked_row(
-                    label,
-                    Node::search_field(SearchField::new(input, placeholder).focused(true))
-                        .fill_width(),
-                )]),
-            );
-        }
         if let Some(status) = &self.status {
             content.insert(0, footnote(status));
         }
@@ -592,12 +951,25 @@ impl App for Refract {
             .glass(WidgetGlass::Page)
             .grow(1.0)
             .fill_height();
-        if compact {
+        let window = if compact {
             detail
         } else {
             Node::row(Row::new(vec![sidebar(self.navigation(false)), detail]))
                 .fill_width()
                 .fill_height()
+        };
+        let overlay = match &self.chooser {
+            Some(chooser) => Some(chooser.view(cx.viewport(), cx.breakpoint())),
+            None => self.dialog_view(cx),
+        };
+        match overlay {
+            Some(dialog) => Node::stack(
+                crystal_ui::layout::Stack::new(vec![window, dialog])
+                    .with_align(Align::Stretch, Align::Stretch),
+            )
+            .fill_width()
+            .fill_height(),
+            None => window,
         }
     }
 
@@ -617,13 +989,16 @@ impl App for Refract {
             }
             Msg::Search => self.searching = true,
             Msg::Select(key) => self.selected = (self.selected != Some(key)).then_some(key),
-            Msg::WallpaperFile => {
-                self.offset = 0.0;
-                self.input = Some((Input::Wallpaper, String::new()));
+            Msg::WallpaperFile => self.open_chooser(),
+            Msg::Chooser(msg) => {
+                let Some(chooser) = &mut self.chooser else {
+                    return Redraw::None;
+                };
+                let event = chooser.update(msg);
+                return self.chooser_event(event, cx);
             }
             Msg::OtherNetwork => {
-                self.offset = 0.0;
-                self.input = Some((Input::Network, String::new()));
+                self.open_dialog(Dialog::HiddenNetwork, Some(TextField::new(String::new())));
             }
             Msg::Slide(key, value) => {
                 self.slider = Some((key, value));
@@ -644,23 +1019,51 @@ impl App for Refract {
             }
             Msg::Set(key, value) => {
                 self.selected = None;
-                self.save(key, value, cx);
+                // Settings the system keeps itself are not written to config.
+                let result = match key {
+                    "output_device" => Some(self.hardware.set_output_device(&value)),
+                    "input_device" => Some(self.hardware.set_input_device(&value)),
+                    "timezone" => Some(self.hardware.set_timezone(&value)),
+                    "auto_time" => Some(self.hardware.set_ntp(value == "on")),
+                    _ => None,
+                };
+                match result {
+                    Some(result) => self.status = result.err().map(|e| e.to_string()),
+                    None => self.save(key, value, cx),
+                }
             }
             Msg::Scroll(offset) => {
                 self.offset = offset;
                 return Redraw::None;
             }
             Msg::Info(info) => self.status = Some(info.into()),
-            Msg::Join(bssid) => {
-                self.status = self.hardware.join(&bssid).err().map(|e| e.to_string())
+            Msg::Join(ssid) => self.join(ssid, None, false),
+            Msg::Disconnect => {
+                self.status = self.hardware.disconnect_wifi().err().map(|e| e.to_string())
             }
+            Msg::Forget(ssid) => self.open_dialog(Dialog::Forget(ssid), None),
             Msg::BluetoothDevice(path) => {
                 self.status = self
                     .hardware
-                    .toggle_bluetooth_device(&path)
+                    .bluetooth_device(&path, crate::hardware::DeviceAction::Toggle)
                     .err()
                     .map(|e| e.to_string());
             }
+            Msg::RemoveDevice(path) => self.open_dialog(Dialog::RemoveDevice(path), None),
+            Msg::Confirm => self.confirm_dialog(cx),
+            Msg::Cancel => self.close_dialog(),
+            Msg::FieldPress(point) | Msg::FieldDrag(point) => {
+                let Some(field) = &self.field else {
+                    return Redraw::None;
+                };
+                let event = if matches!(msg, Msg::FieldPress(_)) {
+                    EditorPointer::Press(point)
+                } else {
+                    EditorPointer::Drag(point)
+                };
+                return field.pointer(event, cx.modifiers().shift);
+            }
+            Msg::FieldFocus | Msg::Noop => return Redraw::None,
             Msg::TestNotification => {
                 self.status = crystal_ui::dbus::send_test_notification()
                     .err()
@@ -688,12 +1091,37 @@ impl App for Refract {
 
     fn next_deadline(&self) -> Option<std::time::Instant> {
         self.next_minute
+            .into_iter()
+            .chain(self.field.as_ref().and_then(|field| field.deadline()))
+            .min()
     }
 
-    fn on_deadline(&mut self, _: std::time::Instant, _: &mut UpdateCx) -> Redraw {
-        self.hardware.read_clock();
-        self.arm_clock();
-        Redraw::View
+    fn on_deadline(&mut self, now: std::time::Instant, _: &mut UpdateCx) -> Redraw {
+        let mut redraw = self
+            .field
+            .as_ref()
+            .map_or(Redraw::None, |field| field.tick(now));
+        if self.next_minute.is_some_and(|minute| minute <= now) {
+            self.hardware.read_clock();
+            self.arm_clock();
+            redraw = Redraw::View;
+        }
+        redraw
+    }
+
+    fn on_keyboard_focus(&mut self, focused: bool, _: &mut UpdateCx) -> Redraw {
+        self.window_focused = focused;
+        if let Some(field) = &self.field {
+            field.set_focus(focused);
+            return Redraw::View;
+        }
+        Redraw::None
+    }
+
+    fn on_clipboard(&mut self, text: String, _: &mut UpdateCx) -> Redraw {
+        self.field
+            .as_ref()
+            .map_or(Redraw::None, |field| field.paste(&text).redraw())
     }
 
     fn on_breakpoint(&mut self, breakpoint: crystal_ui::event::Breakpoint, _: &mut UpdateCx) {
@@ -705,32 +1133,22 @@ impl App for Refract {
         if !key.pressed {
             return None;
         }
-        if let Some((_, input)) = &mut self.input {
+        if let Some(chooser) = &mut self.chooser {
+            let event = chooser.key(key);
+            return Some(self.chooser_event(event, cx));
+        }
+        if self.dialog.is_some() {
             match key.key {
-                Key::Escape => self.input = None,
-                Key::Enter => {
-                    let (kind, input) = self.input.take().unwrap();
-                    match kind {
-                        Input::Wallpaper => self.save("wallpaper", input, cx),
-                        Input::Network => {
-                            self.status = self
-                                .hardware
-                                .join_named(&input)
-                                .err()
-                                .map(|e| e.to_string());
-                        }
-                    }
-                }
-                Key::Backspace => {
-                    input.pop();
-                }
+                Key::Escape => return Some(self.update(Msg::Cancel, cx)),
+                Key::Enter => return Some(self.update(Msg::Confirm, cx)),
                 _ => {
-                    if let Some(c) = key.text.filter(|_| input.len() < 4096) {
-                        input.push(c);
-                    }
+                    let field = self.field.as_ref()?;
+                    // Keep typing out of focus navigation even when it is a no-op.
+                    return Some(field.key(key, cx).redraw());
                 }
             }
-        } else if self.searching {
+        }
+        if self.searching {
             match key.key {
                 Key::Escape => {
                     self.searching = false;
@@ -768,7 +1186,12 @@ impl App for Refract {
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
         if id != 0 {
-            return self.hardware.ready(id);
+            let redraw = self.hardware.ready(id);
+            if redraw != Redraw::None {
+                self.sync_pairing();
+                self.sync_wifi_failure();
+            }
+            return redraw;
         }
         if !self.watch.changed().unwrap_or(false) {
             return Redraw::None;
@@ -777,7 +1200,7 @@ impl App for Refract {
             Ok(false) => Redraw::None,
             Ok(true) => {
                 self.apply_theme(cx);
-                self.hardware.refresh_config(self.store.current());
+                self.sync_custom_preview(self.page() == "wallpaper");
                 Redraw::View
             }
             Err(e) => {

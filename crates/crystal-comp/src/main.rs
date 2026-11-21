@@ -15,6 +15,8 @@ const CAPTURE_SETTLE: Duration = Duration::from_millis(200);
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 const SHELL_BACKOFF_START: Duration = Duration::from_millis(100);
+/// Pace of frame callbacks released without a rendered frame.
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 
 const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen] [--size WIDTHxHEIGHT] \
@@ -612,6 +614,7 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
             flat: surface.flat,
             scaled: surface.scaled,
             client_decorated: surface.client_decorated,
+            icon: surface.icon.as_ref().and_then(|icon| icon.titlebar.clone()),
         },
     );
     SurfaceLayer {
@@ -643,7 +646,7 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
 
 /// `--input-script`: pointer steps replayed into the session, one per line
 /// (`#` comments): `wait MS`, `move X Y`, `click [left|right]`,
-/// `capture FILE.ppm`, `exit`. Each step waits on a real deadline.
+/// `press [left|right]`, `release [left|right]`, `capture FILE.ppm`, `exit`. Each step waits on a real deadline.
 #[derive(Default)]
 struct InputScript {
     steps: std::collections::VecDeque<ScriptStep>,
@@ -655,6 +658,7 @@ enum ScriptStep {
     Wait(Duration),
     Move(f64, f64),
     Click(u32),
+    Button(u32, bool),
     Capture(PathBuf),
     Exit,
 }
@@ -675,6 +679,10 @@ impl InputScript {
                 ["move", x, y] => ScriptStep::Move(x.parse()?, y.parse()?),
                 ["click"] | ["click", "left"] => ScriptStep::Click(0x110),
                 ["click", "right"] => ScriptStep::Click(0x111),
+                ["press"] | ["press", "left"] => ScriptStep::Button(0x110, true),
+                ["press", "right"] => ScriptStep::Button(0x111, true),
+                ["release"] | ["release", "left"] => ScriptStep::Button(0x110, false),
+                ["release", "right"] => ScriptStep::Button(0x111, false),
                 ["capture", file] => ScriptStep::Capture(PathBuf::from(file)),
                 ["exit"] => ScriptStep::Exit,
                 _ => return Err(format!("input script line {}: {line}", number + 1).into()),
@@ -713,6 +721,9 @@ impl InputScript {
                     for pressed in [true, false] {
                         send(InputEvent::PointerButton { button, pressed });
                     }
+                }
+                ScriptStep::Button(button, pressed) => {
+                    send(InputEvent::PointerButton { button, pressed })
                 }
                 ScriptStep::Capture(path) => {
                     let (width, height) = backend.size();
@@ -783,6 +794,40 @@ fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io:
 /// `poll` on the backend, the inner server, config changes, and the shell;
 /// it never wakes on a timer unless a deadline (capture, shell restart,
 /// idle blank) is actually pending.
+/// Keyboard, pointer, and screen-off preferences for backends that read
+/// devices themselves.
+fn apply_input_config<B: Backend>(
+    backend: &mut B,
+    config: &crystal_config::Config,
+    options: &Options,
+) {
+    if options.deterministic {
+        return;
+    }
+    let flag = |key: &str| config.preference(key, "on") == "on";
+    backend.configure_input(&crystal_comp::desktop::InputSettings {
+        layout: config.keyboard_layout.clone(),
+        caps_lock: match config.preference("caps_key", "Caps Lock") {
+            "Escape" => crystal_comp::desktop::CapsLockKey::Escape,
+            "Control" => crystal_comp::desktop::CapsLockKey::Control,
+            _ => crystal_comp::desktop::CapsLockKey::CapsLock,
+        },
+        pointer_speed: crystal_config::pointer_speed(
+            config
+                .preference("pointer_speed", "50")
+                .parse()
+                .unwrap_or(50),
+        ),
+        natural_scroll: flag("natural_scroll"),
+        tap_to_click: flag("tap_click"),
+        clickfinger: flag("two_finger"),
+    });
+    // The command line's --idle-blank holds until Refract sets a time.
+    if let Some(choice) = config.preferences.get("screen_off") {
+        backend.set_idle_blank(crystal_config::screen_off(choice));
+    }
+}
+
 fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
     let inner = InnerServer::start(std::path::Path::new(&runtime))?;
@@ -814,19 +859,34 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let (mut config, _) =
         crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
     let mut config_watcher = crystal_config::ConfigWatcher::new(config.path())?;
-    let apply_config =
-        |desktop: &mut DesktopState, inner: &InnerServer, config: &crystal_config::Config| {
-            desktop.set_blur_radius(config.effective_blur_radius());
-            desktop.set_accent(config.accent_rgb());
-            desktop.set_provisional_luma(
-                crystal_config::WallpaperPreset::parse(&config.wallpaper)
-                    .map(crystal_config::WallpaperPreset::nominal_luma),
-            );
-            inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
-            inner.set_theme(desktop.theme_wire());
-            inner.set_surface_themes(desktop.surface_theme_wires());
-        };
+    let apply_config = |desktop: &mut DesktopState,
+                        inner: &InnerServer,
+                        config: &crystal_config::Config| {
+        desktop.set_blur_radius(config.effective_blur_radius());
+        desktop.set_accent(config.accent_rgb());
+        desktop.set_provisional_luma(
+            crystal_config::WallpaperPreset::parse(&config.wallpaper)
+                .map(crystal_config::WallpaperPreset::nominal_luma),
+        );
+        inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
+        let percent =
+            |key: &str, default: &str| config.preference(key, default).parse::<u8>().unwrap_or(50);
+        inner.set_repeat_info(
+            crystal_config::repeat_rate_hz(percent(
+                "repeat_rate",
+                crystal_config::DEFAULT_REPEAT_RATE,
+            )) as i32,
+            crystal_config::repeat_delay_ms(percent(
+                "repeat_delay",
+                crystal_config::DEFAULT_REPEAT_DELAY,
+            )) as i32,
+        );
+        inner.set_right_alt_super(config.preference("right_alt_super", "on") == "on");
+        inner.set_theme(desktop.theme_wire());
+        inner.set_surface_themes(desktop.surface_theme_wires());
+    };
     apply_config(&mut desktop, &inner, config.current());
+    apply_input_config(&mut backend, config.current(), options);
     let mut shell = ShellSupervisor::start(&inner, options)?;
     let mut desktop_client = if options.deterministic {
         None
@@ -854,10 +914,19 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         started: Instant::now(),
     };
     let mut surfaces_changed = true;
-    // `InnerServer::buffer_generation` of the snapshots the layers came from.
+    // `InnerServer::buffer_generation` of the snapshots the layers came from,
+    // and of the most recently presented frame (buffers replaced by a newer
+    // commit stay held until the flip away from the previous frame finishes).
     let mut layers_generation = 0;
+    let mut presented_generation = 0;
     let mut capture_quiet_until = None;
     let mut drag_frame = 0;
+    // When the last frame was presented, to pace frame callbacks of commits
+    // that changed nothing on screen.
+    let mut last_presented = Instant::now();
+    // A shown surface waits on frame callbacks a rendered frame did not
+    // release.
+    let mut frame_tick_wanted = false;
     let mut drag_origin = (0.0, 0.0);
     let exit_at = options.exit_delay.map(|delay| Instant::now() + delay);
     let mut script = match options.input_script.as_deref() {
@@ -883,6 +952,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
+            apply_input_config(&mut backend, config.current(), options);
         }
         shell.supervise(&inner, options);
         if desktop_client
@@ -937,6 +1007,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 event => inner.forward_input(event),
             }
             running &= desktop.handle_input(event);
+            desktop.set_cursor_shape(inner.cursor_shape());
         }
         if !running {
             break;
@@ -1050,12 +1121,18 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             inner.set_theme(desktop.theme_wire());
         }
         if !backend.frame_pending() {
-            // No frame drawn from older snapshots is still rendering: the
-            // client dma-bufs they held go back to their clients.
-            inner.release_buffers(layers_generation);
+            // The last presented frame reached the display: client dma-bufs
+            // it replaced are no longer being read or scanned out.
+            inner.release_buffers(presented_generation);
         }
         if desktop.render(&mut backend)? {
+            presented_generation = layers_generation;
+            if !backend.frame_pending() {
+                inner.release_buffers(presented_generation);
+            }
             inner.presented();
+            last_presented = Instant::now();
+            frame_tick_wanted = false;
             if options.deterministic
                 && options.capture.is_some()
                 && scenario.capture != Capture::Done
@@ -1063,6 +1140,34 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 // Let configure, theme, and frame events settle before recording
                 // a deterministic screenshot. Any new damage moves this deadline.
                 capture_quiet_until = Some(Instant::now() + CAPTURE_SETTLE);
+            }
+        } else if !backend.frame_pending() && !desktop.has_pending_damage() {
+            // A hidden or unchanged surface replaced its buffer without
+            // producing a frame: release it once no flip is in flight.
+            presented_generation = layers_generation;
+            inner.release_buffers(presented_generation);
+        }
+        // Commits that changed nothing on screen still wait for their
+        // frame callbacks (Firefox paces its refresh driver on them): release
+        // them one frame interval after the last frame, never while the
+        // output is off.
+        // Hidden surfaces (minimized, other workspaces, under the
+        // switcher) wait for a real frame, so their apps stay asleep.
+        if inner.frame_wanted() {
+            frame_tick_wanted |= inner
+                .take_frame_surfaces()
+                .into_iter()
+                .any(|surface| desktop.shows_surface(surface));
+        }
+        let mut frame_tick_at = None;
+        if frame_tick_wanted && !backend.frame_pending() && backend.output_active() {
+            let at = last_presented + FRAME_INTERVAL;
+            if Instant::now() >= at {
+                inner.presented();
+                last_presented = Instant::now();
+                frame_tick_wanted = false;
+            } else {
+                frame_tick_at = Some(at);
             }
         }
         // A renderer that fell back to software stops taking dma-bufs.
@@ -1100,6 +1205,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .filter(|remaining| !remaining.is_zero()),
             exit_at.map(|at| at.saturating_duration_since(Instant::now())),
             script.timeout(),
+            frame_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
         ]
         .into_iter()
         .flatten()

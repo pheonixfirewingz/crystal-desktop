@@ -14,6 +14,14 @@ const COMMAND_AUTH: u32 = 8;
 const COMMAND_SET_CLIENT_NAME: u32 = 9;
 const COMMAND_GET_SERVER_INFO: u32 = 20;
 const COMMAND_GET_SINK_INFO: u32 = 21;
+const COMMAND_GET_SINK_INFO_LIST: u32 = 22;
+const COMMAND_GET_SOURCE_INFO_LIST: u32 = 24;
+const COMMAND_SET_SOURCE_VOLUME: u32 = 38;
+const COMMAND_SET_SOURCE_MUTE: u32 = 40;
+const COMMAND_SET_DEFAULT_SINK: u32 = 44;
+const COMMAND_SET_DEFAULT_SOURCE: u32 = 45;
+const SUBSCRIPTION_MASK_SOURCE: u32 = 0x0002;
+const MAX_DEVICES: usize = 32;
 const COMMAND_SET_SINK_VOLUME: u32 = 36;
 const COMMAND_SET_SINK_MUTE: u32 = 39;
 const COMMAND_SUBSCRIBE: u32 = 35;
@@ -50,6 +58,103 @@ impl SinkState {
 
 pub fn read_default_sink() -> io::Result<SinkState> {
     Client::connect()?.default_sink()
+}
+
+/// A sink or a (non-monitor) source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub index: u32,
+    pub name: String,
+    /// The human-readable name ("Built-in Audio Analog Stereo").
+    pub description: String,
+    pub volumes: Vec<u32>,
+    pub muted: bool,
+}
+
+impl AudioDevice {
+    pub fn percent(&self) -> u32 {
+        SinkState {
+            index: self.index,
+            name: String::new(),
+            volumes: self.volumes.clone(),
+            muted: self.muted,
+        }
+        .percent()
+    }
+}
+
+/// Every output and input with the current defaults, read in one
+/// connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mixer {
+    pub sinks: Vec<AudioDevice>,
+    pub sources: Vec<AudioDevice>,
+    pub default_sink: String,
+    pub default_source: String,
+}
+
+impl Mixer {
+    pub fn read() -> io::Result<Self> {
+        let mut client = Client::connect()?;
+        let (default_sink, default_source) = client.defaults()?;
+        let sinks = client.devices(COMMAND_GET_SINK_INFO_LIST)?;
+        let sources = client.devices(COMMAND_GET_SOURCE_INFO_LIST)?;
+        Ok(Self {
+            sinks,
+            sources,
+            default_sink,
+            default_source,
+        })
+    }
+
+    pub fn sink(&self) -> Option<&AudioDevice> {
+        self.sinks
+            .iter()
+            .find(|sink| sink.name == self.default_sink)
+    }
+
+    pub fn source(&self) -> Option<&AudioDevice> {
+        self.sources
+            .iter()
+            .find(|source| source.name == self.default_source)
+    }
+}
+
+pub fn set_default_sink(name: &str) -> io::Result<()> {
+    set_default(COMMAND_SET_DEFAULT_SINK, name)
+}
+
+pub fn set_default_source(name: &str) -> io::Result<()> {
+    set_default(COMMAND_SET_DEFAULT_SOURCE, name)
+}
+
+fn set_default(command: u32, name: &str) -> io::Result<()> {
+    let mut client = Client::connect()?;
+    let mut request = Tags::command(command, client.next_tag());
+    request.string(name);
+    client.request_ack(request)
+}
+
+/// Sets every channel of a source to `percent` (0–150) of normal volume.
+pub fn set_source_volume(source: &AudioDevice, percent: u32) -> io::Result<()> {
+    let target = u64::from(percent.min(150));
+    let volume = ((target * u64::from(NORMAL_VOLUME) + 50) / 100) as u32;
+    let channels = source.volumes.len().clamp(1, 32);
+    let mut client = Client::connect()?;
+    let mut request = Tags::command(COMMAND_SET_SOURCE_VOLUME, client.next_tag());
+    request.u32(source.index);
+    request.null_string();
+    request.cvolume(&vec![volume; channels]);
+    client.request_ack(request)
+}
+
+pub fn set_source_muted(source: &AudioDevice, muted: bool) -> io::Result<()> {
+    let mut client = Client::connect()?;
+    let mut request = Tags::command(COMMAND_SET_SOURCE_MUTE, client.next_tag());
+    request.u32(source.index);
+    request.null_string();
+    request.boolean(muted);
+    client.request_ack(request)
 }
 
 pub fn set_muted(state: &SinkState, muted: bool) -> io::Result<()> {
@@ -90,7 +195,7 @@ impl Subscription {
     pub fn connect() -> io::Result<Self> {
         let mut client = Client::connect()?;
         let mut request = Tags::command(COMMAND_SUBSCRIBE, client.next_tag());
-        request.u32(SUBSCRIPTION_MASK_SINK | SUBSCRIPTION_MASK_SERVER);
+        request.u32(SUBSCRIPTION_MASK_SINK | SUBSCRIPTION_MASK_SOURCE | SUBSCRIPTION_MASK_SERVER);
         client
             .request_ack(request)
             .map_err(|error| contextual("subscribe", error))?;
@@ -180,6 +285,62 @@ impl Client {
             volumes,
             muted,
         })
+    }
+
+    fn defaults(&mut self) -> io::Result<(String, String)> {
+        let tag = self.next_tag();
+        let mut server = self
+            .request(Tags::command(COMMAND_GET_SERVER_INFO, tag))
+            .map_err(|error| contextual("get server info", error))?;
+        for _ in 0..4 {
+            server.string()?;
+        }
+        server.sample_spec()?;
+        let sink = server.string()?.unwrap_or_default();
+        let source = server.string()?.unwrap_or_default();
+        Ok((sink, source))
+    }
+
+    /// Reads a sink or source list. Both share the protocol-15 layout;
+    /// monitor sources are left out.
+    fn devices(&mut self, command: u32) -> io::Result<Vec<AudioDevice>> {
+        let tag = self.next_tag();
+        let mut reply = self
+            .request(Tags::command(command, tag))
+            .map_err(|error| contextual("list devices", error))?;
+        let mut devices = Vec::new();
+        while !reply.at_end() {
+            let index = reply.u32()?;
+            let name = reply.string()?.unwrap_or_default();
+            let description = reply.string()?.unwrap_or_default();
+            reply.sample_spec()?;
+            reply.channel_map()?;
+            reply.u32()?; // owner module
+            let volumes = reply.cvolume()?;
+            let muted = reply.boolean()?;
+            let monitor = reply.u32()?; // a sink's monitor, or a source's monitored sink
+            reply.string()?;
+            reply.usec()?; // latency
+            reply.string()?; // driver
+            reply.u32()?; // flags
+            reply.proplist()?;
+            reply.usec()?; // configured latency
+            reply.volume()?; // base volume
+            reply.u32()?; // state
+            reply.u32()?; // volume steps
+            reply.u32()?; // card
+            let is_monitor = command == COMMAND_GET_SOURCE_INFO_LIST && monitor != INVALID_INDEX;
+            if !is_monitor && devices.len() < MAX_DEVICES {
+                devices.push(AudioDevice {
+                    index,
+                    name,
+                    description: description.chars().take(96).collect(),
+                    volumes,
+                    muted,
+                });
+            }
+        }
+        Ok(devices)
     }
 
     fn request_ack(&mut self, request: Tags) -> io::Result<()> {
@@ -449,6 +610,47 @@ impl TagReader {
         }
         (0..channels).map(|_| self.raw_u32()).collect()
     }
+    fn at_end(&self) -> bool {
+        self.offset >= self.bytes.len()
+    }
+    fn usec(&mut self) -> io::Result<u64> {
+        if self.byte()? != b'U' {
+            return Err(invalid("expected usec"));
+        }
+        let high = u64::from(self.raw_u32()?);
+        Ok(high << 32 | u64::from(self.raw_u32()?))
+    }
+    fn volume(&mut self) -> io::Result<u32> {
+        if self.byte()? != b'V' {
+            return Err(invalid("expected volume"));
+        }
+        self.raw_u32()
+    }
+    fn arbitrary(&mut self) -> io::Result<()> {
+        if self.byte()? != b'x' {
+            return Err(invalid("expected arbitrary data"));
+        }
+        let length = self.raw_u32()? as usize;
+        if self.offset + length > self.bytes.len() {
+            return Err(invalid("truncated arbitrary data"));
+        }
+        self.offset += length;
+        Ok(())
+    }
+    /// Skips a property list: key, length, value triples ending in `N`.
+    fn proplist(&mut self) -> io::Result<()> {
+        if self.byte()? != b'P' {
+            return Err(invalid("expected property list"));
+        }
+        for _ in 0..4096 {
+            if self.string()?.is_none() {
+                return Ok(());
+            }
+            self.u32()?;
+            self.arbitrary()?;
+        }
+        Err(invalid("property list too long"))
+    }
     fn boolean(&mut self) -> io::Result<bool> {
         match self.byte()? {
             b'1' => Ok(true),
@@ -506,6 +708,14 @@ mod tests {
         assert!(reader.cvolume().is_err());
         let mut reader = TagReader::new(vec![b't', b'x']);
         assert!(reader.string().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a live PulseAudio-compatible session socket"]
+    fn live_mixer_lists_devices() {
+        let mixer = Mixer::read().expect("read the live mixer");
+        eprintln!("{mixer:#?}");
+        assert!(mixer.sink().is_some());
     }
 
     #[test]

@@ -21,7 +21,8 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 ### Left Sidebar
 - **Style**: Flush Left Panel (attached to the left edge of the window, sitting underneath the toolbar).
 - **Background**: Completely transparent: it shows the full window glass. Separated from the main grid only by a subtle 1px right border.
-- **Content**: Quick locations (Home, Desktop, Documents, Downloads, Pictures, Trash) and starred pinned folders.
+- **Content**: Home, then the XDG user directories that exist (Desktop, Documents, Downloads, Music, Pictures, Videos, Projects, Templates, Public, read from `~/.config/user-dirs.dirs`; an entry set to home itself is unset), Trash, and starred pinned folders.
+- **User directory glyphs**: each user directory has its own glyph (display, file lines, download, music, image, film, code, layer group, share nodes). Places and list rows show it in place of the folder; the grid and desktop icons draw it at 40% size on the folder's body (`on accent` on the accent folder, `window` on the desktop's `text` folder).
 - **Items**: Flat and clean. No background at rest, subtle fill on hover, distinct highlight on selection. Sections include small collapsible chevrons.
 
 ### Main Area
@@ -61,9 +62,9 @@ files, Lattice or Onyx for folders) · Compress to ZIP · Copy path · Add to Pl
 In Trash: Restore · Delete forever · Properties.
 
 ### Background menu
-View ▸ (Grid, List) · Sort by ▸ (Name, Date modified) · New ▸ (Folder,
-Text file) · Paste · Empty Trash (in Trash) · Open terminal here ·
-Properties.
+View ▸ (Grid, List, Show hidden files) · Sort by ▸ (Name, Date modified) ·
+New ▸ (Folder, Text file) · Paste · Empty Trash (in Trash) · Open terminal
+here · Properties.
 
 ### Behavior
 - **Clipboard:** Cut and Copy keep one item. Paste copies it, or moves it
@@ -76,16 +77,18 @@ Properties.
 - **Add to Places** pins a folder to the sidebar with a star glyph.
 - **List view** shows one row per item: icon, name, date modified, and
   kind.
-- **Keyboard:** Enter opens, F2 renames, Delete moves to Trash, Ctrl+C/X/V
-  copy, cut, and paste (pasting into the same folder makes a numbered
-  copy), Ctrl+Shift+N makes a new folder, Ctrl+Shift+C copies the path, and Alt+Enter shows Properties.
+- **Show hidden files** is persisted in `config.json` (`preferences.show_hidden_files`) and can be toggled from `View ▸ Show hidden files`, `Ctrl+H`, or the **Properties** card.
+- **Keyboard:** Enter opens, F2 renames, Delete moves to Trash, Ctrl+H
+  toggles hidden files, Ctrl+C/X/V copy, cut, and paste (pasting into the
+  same folder makes a numbered copy), Ctrl+Shift+N makes a new folder,
+  Ctrl+Shift+C copies the path, and Alt+Enter shows Properties.
 - **Phone:** a tap opens an item (no double-tap), and a long-press opens
   its action sheet.
 
 ### Desktop mode
-The desktop shows shortcuts (Home, Projects, Trash) and the contents of
-`~/Desktop`. Desktop items have the full file menu. The desktop menu adds
-icon size (Large, Medium, Small), Show desktop icons, and Sort by.
+The desktop shows Trash and the contents of `~/Desktop`. Desktop items have
+the full file menu. The desktop menu adds icon size (Large, Medium, Small),
+Show desktop icons, and Sort by.
 
 ---
 

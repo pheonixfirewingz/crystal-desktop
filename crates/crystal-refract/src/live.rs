@@ -1,0 +1,637 @@
+//! Pages backed by live services: Wi-Fi, Bluetooth, Network, Sound,
+//! Displays, Battery, Date & Time, Keyboard, and Mouse & Touchpad.
+use crate::gui::{Msg, Refract};
+use crate::pages::{Item, action, graphic, percent, section, shown, toggle};
+use crystal_config::Config;
+use crystal_sys::rfkill::RadioKind;
+use crystal_ui::ViewCx;
+use crystal_ui::icon::IconName;
+use crystal_ui::theme::ColorToken;
+use crystal_ui::tree::Node;
+use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::{Button, Icon};
+
+/// Time zones offered besides the current one.
+pub const TIME_ZONES: &[&str] = &[
+    "Europe/London",
+    "Europe/Dublin",
+    "Europe/Lisbon",
+    "Europe/Paris",
+    "Europe/Berlin",
+    "Europe/Madrid",
+    "Europe/Rome",
+    "Europe/Amsterdam",
+    "Europe/Stockholm",
+    "Europe/Warsaw",
+    "Europe/Athens",
+    "Europe/Helsinki",
+    "Europe/Istanbul",
+    "Europe/Moscow",
+    "Africa/Cairo",
+    "Africa/Johannesburg",
+    "Africa/Lagos",
+    "Asia/Dubai",
+    "Asia/Kolkata",
+    "Asia/Bangkok",
+    "Asia/Singapore",
+    "Asia/Shanghai",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Australia/Perth",
+    "Australia/Sydney",
+    "Pacific/Auckland",
+    "America/Sao_Paulo",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "America/Anchorage",
+    "Pacific/Honolulu",
+    "UTC",
+];
+
+pub const SCREEN_OFF: &[&str] = &[
+    "After 1 minute",
+    "After 2 minutes",
+    "After 5 minutes",
+    "After 10 minutes",
+    "After 15 minutes",
+    "Never",
+];
+
+fn icon(name: IconName, color: ColorToken) -> Item {
+    Node::icon(
+        Icon::new(name)
+            .with_size(14.0)
+            .with_box_size(18.0)
+            .with_color(color),
+    )
+}
+
+fn small(label: &str, msg: Msg) -> Item {
+    Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
+}
+
+fn flag(c: &Config, label: &str, key: &'static str, default: bool) -> Item {
+    toggle(
+        label,
+        key,
+        c.preference(key, if default { "on" } else { "off" }) == "on",
+    )
+}
+
+fn device_icon(kind: &str) -> IconName {
+    match kind {
+        "Headphones" | "Speaker" => IconName::Headphones,
+        "Keyboard" => IconName::Keyboard,
+        "Mouse" => IconName::ComputerMouse,
+        "Computer" => IconName::Display,
+        "Camera" => IconName::Camera,
+        _ => IconName::Bluetooth,
+    }
+}
+
+impl Refract {
+    fn errors(&self, rows: &mut Vec<Item>, error: Option<&String>) {
+        for error in error.into_iter().chain(&self.hardware.bus_error) {
+            rows.push(footnote(error));
+        }
+    }
+
+    pub(crate) fn wifi_page(&self, c: &Config) -> Vec<Item> {
+        let hw = &self.hardware;
+        let Some(nm) = hw.wifi.as_ref().filter(|nm| nm.present) else {
+            let note = match hw.wifi.as_ref().and_then(|nm| nm.error.as_ref()) {
+                Some(error) => format!("{error}. Crystal manages Wi-Fi through NetworkManager."),
+                None => hw.bus_error.clone().unwrap_or_else(|| {
+                    "Networks appear here when NetworkManager is running.".into()
+                }),
+            };
+            let state = if c.quick.wifi { "On" } else { "Off" };
+            return vec![section(vec![shown("Wi-Fi", state)], &note)];
+        };
+        let on = nm.enabled();
+        let mut first = vec![toggle("Wi-Fi", "wifi", on)];
+        let networks = nm.networks();
+        if on {
+            if let Some(current) = networks.iter().find(|network| network.active) {
+                first.push(detail_row(
+                    icon(IconName::Wifi, ColorToken::Accent),
+                    &current.ssid,
+                    &format!(
+                        "Connected · {} · {}",
+                        current.band(),
+                        if current.security.secured() {
+                            "Secured"
+                        } else {
+                            "Open"
+                        }
+                    ),
+                    vec![icon(IconName::Check, ColorToken::Accent)],
+                    None,
+                ));
+                first.push(row(
+                    "",
+                    Node::row(
+                        crystal_ui::layout::Row::new(vec![
+                            small("Forget", Msg::Forget(current.ssid.clone())),
+                            small("Disconnect", Msg::Disconnect),
+                        ])
+                        .with_gap(6.0),
+                    ),
+                ));
+            } else if let crystal_ui::dbus::nm::Activity::Connecting(ssid) = &nm.activity {
+                first.push(detail_row(
+                    icon(IconName::Wifi, ColorToken::Text2),
+                    ssid,
+                    "Joining…",
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+        let note = if hw.hard_blocked(RadioKind::Wlan) || (!nm.hardware_enabled && nm.present) {
+            "A hardware switch turns Wi-Fi off."
+        } else if !on && hw.soft_blocked(RadioKind::Wlan) {
+            "Wi-Fi is off. Airplane mode is on."
+        } else if !on {
+            "Wi-Fi is off."
+        } else if !nm.has_wifi_device() {
+            "No Wi-Fi adapter was found."
+        } else {
+            ""
+        };
+        let mut content = vec![if note.is_empty() {
+            group(first)
+        } else {
+            section(first, note)
+        }];
+        if on && nm.has_wifi_device() {
+            let mut rows: Vec<Item> = networks
+                .iter()
+                .filter(|network| !network.active)
+                .map(|network| {
+                    let mut trailing = Vec::new();
+                    if network.saved {
+                        trailing.push(small("Forget", Msg::Forget(network.ssid.clone())));
+                    }
+                    if network.security.secured() {
+                        trailing.push(icon(IconName::Lock, ColorToken::Text3));
+                    }
+                    detail_row(
+                        signal_bars(network.bars()),
+                        &network.ssid,
+                        if network.saved {
+                            "Saved"
+                        } else {
+                            network.band()
+                        },
+                        trailing,
+                        Some(Msg::Join(network.ssid.clone())),
+                    )
+                })
+                .collect();
+            if rows.is_empty() {
+                rows.push(shown("Networks", "Searching…"));
+            }
+            rows.push(action("Other network…", "Join", Msg::OtherNetwork));
+            self.errors(&mut rows, nm.error.as_ref());
+            content.push(section(
+                rows,
+                "Crystal asks for a scan when this page opens and never scans in the background.",
+            ));
+        }
+        content.push(group(vec![shown(
+            "Known networks",
+            format!("{} saved", nm.known_networks()),
+        )]));
+        content
+    }
+
+    pub(crate) fn bluetooth_page(&self) -> Vec<Item> {
+        let hw = &self.hardware;
+        let c = self.store.current();
+        let Some(bluetooth) = hw.bluetooth.as_ref().filter(|bluetooth| bluetooth.present) else {
+            let note = match hw.bluetooth.as_ref().and_then(|b| b.error.as_ref()) {
+                Some(error) => format!(
+                    "{error}. Start it once with “sudo systemctl enable --now bluetooth.service”; Crystal picks it up as soon as it runs."
+                ),
+                None => hw
+                    .bus_error
+                    .clone()
+                    .unwrap_or_else(|| "Devices appear here when bluetoothd is running.".into()),
+            };
+            let _ = c;
+            return vec![section(vec![shown("Bluetooth", "Unavailable")], &note)];
+        };
+        if !bluetooth.has_adapter() {
+            return vec![section(
+                vec![shown("Bluetooth", "No adapter")],
+                "No Bluetooth adapter was found.",
+            )];
+        }
+        let on = bluetooth.powered;
+        let note = if hw.hard_blocked(RadioKind::Bluetooth) {
+            "A hardware switch turns Bluetooth off.".to_owned()
+        } else if on && bluetooth.discoverable {
+            format!(
+                "Visible to nearby devices as “{}” while this page is open.",
+                bluetooth.alias
+            )
+        } else if on {
+            "Bluetooth is on.".into()
+        } else if hw.soft_blocked(RadioKind::Bluetooth) {
+            "Bluetooth is off. Airplane mode is on.".into()
+        } else {
+            "Bluetooth is off.".into()
+        };
+        let mut content = vec![section(vec![toggle("Bluetooth", "bluetooth", on)], &note)];
+        if !on {
+            if let Some(error) = &bluetooth.error {
+                content.push(footnote(error));
+            }
+            return content;
+        }
+        let devices = bluetooth.devices();
+        let row = |device: &crystal_ui::dbus::BluetoothDevice| {
+            let busy = bluetooth
+                .busy
+                .as_ref()
+                .filter(|(path, _)| *path == device.path)
+                .map(|(_, what)| *what);
+            let kind = device.kind();
+            let status = match (busy, device.connected, device.battery) {
+                (Some(busy), ..) => busy.to_owned(),
+                (None, true, Some(battery)) => format!("Connected · battery {battery}%"),
+                (None, true, None) => "Connected".into(),
+                (None, false, _) if device.paired => "Not connected".into(),
+                (None, false, _) => "Click to pair".into(),
+            };
+            let mut trailing = Vec::new();
+            if device.paired {
+                trailing.push(small("Remove", Msg::RemoveDevice(device.path.clone())));
+            }
+            if device.connected {
+                trailing.push(icon(IconName::Check, ColorToken::Accent));
+            }
+            detail_row(
+                device_glyph(device_icon(kind), device.connected),
+                device.label(),
+                &format!("{kind} · {status}"),
+                trailing,
+                Some(Msg::BluetoothDevice(device.path.clone())),
+            )
+        };
+        let mut known: Vec<Item> = devices
+            .iter()
+            .filter(|d| d.paired)
+            .map(|d| row(d))
+            .collect();
+        if known.is_empty() {
+            known.push(shown("My devices", "None paired yet"));
+        }
+        content.push(section(
+            known,
+            "Click a device to connect or disconnect it. Paired devices are trusted, so they reconnect by themselves.",
+        ));
+        let mut nearby: Vec<Item> = devices
+            .iter()
+            .filter(|d| !d.paired)
+            .map(|d| row(d))
+            .collect();
+        if nearby.is_empty() {
+            nearby.push(shown(
+                "Nearby devices",
+                if bluetooth.discovering {
+                    "Searching…"
+                } else {
+                    "None found"
+                },
+            ));
+        }
+        if let Some(error) = &bluetooth.error {
+            nearby.push(footnote(error));
+        }
+        content.push(section(
+            nearby,
+            "Put a device in pairing mode to see it here. Crystal searches only while this page is open.",
+        ));
+        content
+    }
+
+    pub(crate) fn network_page(&self, c: &Config) -> Vec<Item> {
+        let hw = &self.hardware;
+        let airplane = hw
+            .airplane()
+            .unwrap_or_else(|| c.preference("airplane", "off") == "on");
+        vec![
+            section(
+                vec![
+                    toggle("Airplane mode", "airplane", airplane),
+                    shown("Ethernet", hw.ethernet()),
+                    shown("Connection", hw.primary()),
+                ],
+                "Airplane mode turns Wi-Fi and Bluetooth off together.",
+            ),
+            group(vec![
+                shown("Host name", &hw.hostname),
+                shown("IP address", hw.address()),
+            ]),
+        ]
+    }
+
+    pub(crate) fn sound_page(&self, c: &Config) -> Vec<Item> {
+        let hw = &self.hardware;
+        let Some(mixer) = &hw.mixer else {
+            return vec![section(
+                vec![
+                    self.slider("Output volume", "volume", c.quick.volume, |v| {
+                        percent("volume", v)
+                    }),
+                    shown("Output", "Unavailable"),
+                ],
+                hw.mixer_error
+                    .as_deref()
+                    .unwrap_or("The audio server is not running."),
+            )];
+        };
+        let sink = mixer.sink();
+        let source = mixer.source();
+        let mut output = vec![
+            self.slider(
+                "Output volume",
+                "volume",
+                sink.map_or(c.quick.volume, |sink| sink.percent().min(100) as u8),
+                |v| percent("volume", v),
+            ),
+            toggle("Mute", "mute", sink.is_some_and(|sink| sink.muted)),
+        ];
+        output.push(
+            self.choices(
+                "Output",
+                "output_device",
+                sink.map_or("None", |sink| sink.description.as_str()),
+                mixer
+                    .sinks
+                    .iter()
+                    .map(|sink| (sink.name.as_str(), sink.description.as_str())),
+            ),
+        );
+        let mut input = Vec::new();
+        if mixer.sources.is_empty() {
+            input.push(shown("Input", "No microphone"));
+        } else {
+            input.push(
+                self.choices(
+                    "Input",
+                    "input_device",
+                    source.map_or("None", |source| source.description.as_str()),
+                    mixer
+                        .sources
+                        .iter()
+                        .map(|source| (source.name.as_str(), source.description.as_str())),
+                ),
+            );
+            if let Some(source) = source {
+                input.push(self.slider(
+                    "Input volume",
+                    "input_volume",
+                    source.percent().min(100) as u8,
+                    |v| percent("input_volume", v),
+                ));
+                input.push(toggle("Mute microphone", "input_mute", source.muted));
+            }
+        }
+        vec![
+            section(
+                output,
+                "The audio server keeps the device choice. Bluetooth headphones appear here once connected.",
+            ),
+            group(input),
+        ]
+    }
+
+    pub(crate) fn display_page(&self, c: &Config, cx: &ViewCx<'_, Msg>) -> Vec<Item> {
+        let hw = &self.hardware;
+        let mut brightness = vec![if hw.brightness.is_some() {
+            self.slider(
+                "Brightness",
+                "brightness",
+                hw.brightness.unwrap_or(c.quick.brightness),
+                |v| percent("brightness", v),
+            )
+        } else {
+            shown("Brightness", "No backlight")
+        }];
+        brightness.push(shown("Night light", "Not available yet"));
+        vec![
+            group(brightness),
+            section(
+                vec![
+                    shown("Resolution", hw.display()),
+                    shown("Scale", format!("{:.0}%", cx.scale().factor() * 100.0)),
+                    self.choice(
+                        "Turn off screen",
+                        "screen_off",
+                        c.preference("screen_off", "After 5 minutes"),
+                        SCREEN_OFF,
+                    ),
+                ],
+                "Crystal draws only when something changes. The screen turns off after the chosen idle time in a session on its own VT.",
+            ),
+            section(
+                vec![
+                    shown("Screens", "1"),
+                    shown("Scanout memory", "Depends on output resolution"),
+                    shown("Memory ceiling", "128 MB at 1080p"),
+                ],
+                "Multiple screens arrive in v3.",
+            ),
+        ]
+    }
+
+    pub(crate) fn battery_page(&self, c: &Config) -> Vec<Item> {
+        let hw = &self.hardware;
+        let (charge, detail) = hw.battery.as_ref().map_or_else(
+            || ("No battery".into(), String::new()),
+            |b| {
+                let detail = if b.charging {
+                    "Plugged in".into()
+                } else {
+                    b.minutes_left.map_or_else(
+                        || "On battery".into(),
+                        |m| format!("About {} h {} min left", m / 60, m % 60),
+                    )
+                };
+                (format!("{}%", b.percent), detail)
+            },
+        );
+        let mut health = vec![shown(
+            "Battery health",
+            hw.battery.and_then(|b| b.health_percent).map_or_else(
+                || "Unavailable".to_owned(),
+                |percent| format!("{percent}% of design capacity"),
+            ),
+        )];
+        let mut health_note = "";
+        match hw.charge_limit {
+            Some(limit) if limit.writable => {
+                health.push(toggle("Limit charging", "charge_limit", limit.enabled));
+            }
+            Some(limit) => {
+                health.push(shown(
+                    "Limit charging",
+                    if limit.enabled { "On" } else { "Off" },
+                ));
+                health_note = "Changing the charge limit needs write access to the battery's charge_types file (a udev rule).";
+            }
+            None => {}
+        }
+        vec![
+            hero(graphic(IconName::BatteryThreeQuarters), &charge, &detail),
+            section(
+                vec![
+                    toggle("Power saver", "power_saver", c.quick.power_saver),
+                    self.choice(
+                        "Turn on power saver at",
+                        "auto_saver",
+                        c.preference("auto_saver", "15%"),
+                        &["10%", "15%", "20%", "Never"],
+                    ),
+                ],
+                "Power saver turns off glass and motion and caps the frame rate at 30 Hz.",
+            ),
+            if health_note.is_empty() {
+                group(health)
+            } else {
+                section(health, health_note)
+            },
+            group(vec![
+                shown("Wakeups when idle", "0 per second target"),
+                shown("Clock", "Once a minute"),
+            ]),
+        ]
+    }
+
+    pub(crate) fn datetime_page(&self, c: &Config) -> Vec<Item> {
+        let hw = &self.hardware;
+        let mut rows = Vec::new();
+        let timedate = hw.timedate.as_ref().filter(|t| t.present);
+        match timedate {
+            Some(timedate) if timedate.can_ntp => {
+                rows.push(toggle("Set time automatically", "auto_time", timedate.ntp))
+            }
+            Some(_) => rows.push(shown("Set time automatically", "No time service")),
+            None => rows.push(shown("Set time automatically", "Unavailable")),
+        }
+        let current = timedate.map_or("System local time", |t| t.timezone.as_str());
+        let mut zones: Vec<&str> = TIME_ZONES.to_vec();
+        if !zones.contains(&current) && timedate.is_some() {
+            zones.insert(0, current);
+        }
+        if timedate.is_some() {
+            rows.push(self.choices(
+                "Time zone",
+                "timezone",
+                current,
+                zones.into_iter().map(|zone| (zone, zone)),
+            ));
+        } else {
+            rows.push(shown("Time zone", current));
+        }
+        rows.push(flag(c, "24-hour time", "clock_24h", true));
+        rows.push(shown(
+            "Time",
+            hw.clock(c.preference("clock_24h", "on") == "on"),
+        ));
+        let mut content = vec![section(
+            rows,
+            "The clock never shows seconds: that would wake the processor every second.",
+        )];
+        if let Some(error) = hw
+            .timedate
+            .as_ref()
+            .and_then(|t| t.error.as_ref())
+            .or(hw.bus_error.as_ref())
+        {
+            content.push(footnote(error));
+        }
+        content
+    }
+
+    pub(crate) fn keyboard_page(&self, c: &Config) -> Vec<Item> {
+        let pref = |key, default| c.preference(key, default).parse().unwrap_or(0);
+        let rate = pref("repeat_rate", crystal_config::DEFAULT_REPEAT_RATE);
+        let delay = pref("repeat_delay", crystal_config::DEFAULT_REPEAT_DELAY);
+        vec![
+            group(vec![
+                self.choice(
+                    "Layout",
+                    "keyboard",
+                    if c.keyboard_layout == "us" {
+                        "English (US)"
+                    } else {
+                        "English (UK)"
+                    },
+                    &["English (US)", "English (UK)"],
+                ),
+                self.slider("Key repeat rate", "repeat_rate", rate, |v| {
+                    percent("repeat_rate", v)
+                }),
+                self.slider("Delay until repeat", "repeat_delay", delay, |v| {
+                    percent("repeat_delay", v)
+                }),
+                shown(
+                    "Repeat",
+                    format!(
+                        "{} per second after {} ms",
+                        crystal_config::repeat_rate_hz(rate),
+                        crystal_config::repeat_delay_ms(delay)
+                    ),
+                ),
+            ]),
+            section(
+                vec![
+                    self.choice(
+                        "Caps Lock key",
+                        "caps_key",
+                        c.preference("caps_key", "Caps Lock"),
+                        &["Caps Lock", "Escape", "Control"],
+                    ),
+                    flag(c, "Right Alt acts as Super", "right_alt_super", true),
+                ],
+                "Repeat applies to every app at once. The layout and key changes apply when Crystal runs on its own VT; a nested session follows its host.",
+            ),
+            group(vec![
+                shown("Super+Q / E / C", "Terminal / Files / Close"),
+                shown("Super+1…9", "Go to workspace"),
+                action(
+                    "All shortcuts",
+                    "View",
+                    Msg::Info(
+                        "Super+R Search · Super+A Quick Settings · Super+N Notifications · Super+Shift+Space Window layout",
+                    ),
+                ),
+            ]),
+        ]
+    }
+
+    pub(crate) fn mouse_page(&self, c: &Config) -> Vec<Item> {
+        let speed = c.preference("pointer_speed", "50").parse().unwrap_or(50);
+        vec![
+            group(vec![
+                self.slider("Pointer speed", "pointer_speed", speed, |v| {
+                    percent("pointer_speed", v)
+                }),
+                flag(c, "Natural scrolling", "natural_scroll", true),
+            ]),
+            section(
+                vec![
+                    flag(c, "Tap to click", "tap_click", true),
+                    flag(c, "Two-finger click for menus", "two_finger", true),
+                ],
+                "These apply at once when Crystal runs on its own VT; a nested session follows its host.",
+            ),
+        ]
+    }
+}

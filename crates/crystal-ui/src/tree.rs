@@ -244,6 +244,10 @@ impl<Msg> Node<Msg> {
         Self::leaf(LeafWidget::Avatar(avatar))
     }
 
+    pub fn app_logo(logo: crate::widgets::AppLogoView) -> Self {
+        Self::leaf(LeafWidget::AppLogo(logo))
+    }
+
     pub fn scrollbar(scrollbar: Scrollbar<Msg>) -> Self {
         Self::leaf(LeafWidget::Scrollbar(scrollbar))
     }
@@ -600,6 +604,25 @@ impl<Msg> RetainedNode<Msg> {
         }
         self.interaction.is_some()
             || matches!(&self.kind, NodeKind::Leaf(leaf) if leaf.is_interactive())
+    }
+
+    /// Whether visual output can change when `state.hovered` or
+    /// `state.pressed` flips. Containers like the full-screen desktop
+    /// background receive pointer hit-tests without painting hover chrome;
+    /// skipping paint-dirty on them avoids full-screen recommits on pointer
+    /// enter/leave.
+    fn paints_pointer_state(&self) -> bool {
+        match &self.kind {
+            NodeKind::Leaf(
+                LeafWidget::Button(_)
+                | LeafWidget::IconButton(_)
+                | LeafWidget::Chip(_)
+                | LeafWidget::Scrollbar(_)
+                | LeafWidget::Custom(_),
+            ) => true,
+            NodeKind::Container(ContainerKind::Box(props)) => props.press.is_some(),
+            _ => false,
+        }
     }
 
     /// Bounding box in logical pixels covering both the widget and any overflow
@@ -1533,7 +1556,9 @@ impl<Msg> Tree<Msg> {
             {
                 node.state.scrollbar_pending_reveal = true;
             }
-            self.mark_paint_dirty(idx);
+            if node.paints_pointer_state() {
+                self.mark_paint_dirty(idx);
+            }
         }
     }
 
@@ -1555,7 +1580,9 @@ impl<Msg> Tree<Msg> {
             {
                 node.state.scrollbar_pending_reveal = true;
             }
-            self.mark_paint_dirty(idx);
+            if node.paints_pointer_state() {
+                self.mark_paint_dirty(idx);
+            }
         }
     }
 
@@ -1824,5 +1851,50 @@ mod tests {
                 height: 12,
             }]
         );
+    }
+
+    #[test]
+    fn pointer_hover_skips_damage_on_non_visual_containers() {
+        let mut tree: Tree<()> = Tree::new();
+        let root = Node::column(Column::new(vec![
+            Node::column(Column::new(vec![]))
+                .key("bg")
+                .on_pointer_down(|_| ()),
+            Node::panel_box(
+                PanelBox::new(Node::column(Column::new(vec![])))
+                    .pressable(crate::layout::PressStyle::Selection),
+            )
+            .key("icon"),
+            Node::button(Button::new("OK")).key("btn"),
+        ]))
+        .key("root");
+        tree.reconcile(root);
+        for slot in tree.nodes.iter_mut().flatten() {
+            slot.dirty = DirtyFlags::NONE;
+            slot.cached_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        }
+        tree.take_damage();
+
+        // Plain Column with pointer handlers updates hover state without
+        // damaging its full bounds.
+        let bg = WidgetId::from_str("bg");
+        tree.set_hovered(bg, true);
+        assert!(tree.node(tree.index_of(bg).unwrap()).unwrap().state.hovered);
+        assert!(!tree.has_paint_dirty());
+        assert!(tree.take_damage().is_empty());
+        tree.set_hovered(bg, false);
+        assert!(tree.take_damage().is_empty());
+
+        // Pressable PanelBox and Button still mark paint-dirty on hover.
+        let icon = WidgetId::from_str("icon");
+        tree.set_hovered(icon, true);
+        assert!(tree.has_paint_dirty());
+        assert!(!tree.take_damage().is_empty());
+        tree.clear_paint_flags();
+
+        let btn = WidgetId::from_str("btn");
+        tree.set_hovered(btn, true);
+        assert!(tree.has_paint_dirty());
+        assert!(!tree.take_damage().is_empty());
     }
 }

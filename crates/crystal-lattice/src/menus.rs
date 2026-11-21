@@ -32,7 +32,7 @@ impl Lattice {
                     I::CircleInfo,
                     action(Properties(path.clone())),
                 );
-                let icon = super::view::glyph(&path, directory);
+                let icon = self.small_glyph(&path, directory);
                 if self.in_trash() {
                     return MenuSpec::new(vec![
                         row("Restore", I::RotateLeft, action(Restore(path.clone()))),
@@ -176,10 +176,7 @@ impl Lattice {
                     submenu(
                         "View",
                         I::TableCellsLarge,
-                        vec![
-                            checked("Grid", I::Grip, Msg::Grid(true), self.grid),
-                            checked("List", I::List, Msg::Grid(false), !self.grid),
-                        ],
+                        view_items(self.grid, self.show_hidden),
                     ),
                     submenu(
                         "Sort by",
@@ -229,6 +226,41 @@ fn checked(label: &str, icon: I, msg: Msg, checked: bool) -> MenuItem<Msg> {
     item.into()
 }
 
+fn show_hidden_item(shown: bool) -> MenuItem<Msg> {
+    let mut item =
+        MenuAction::new("Show hidden files", Some(I::Eye), Msg::ShowHidden).with_shortcut("Ctrl+H");
+    item.checked = shown;
+    item.into()
+}
+
+fn view_items(grid: bool, show_hidden: bool) -> Vec<MenuItem<Msg>> {
+    vec![
+        checked("Grid", I::Grip, Msg::Grid(true), grid),
+        checked("List", I::List, Msg::Grid(false), !grid),
+        MenuItem::Separator,
+        show_hidden_item(show_hidden),
+    ]
+}
+
+fn desktop_view_items(
+    icon_size: u32,
+    shown: bool,
+    snap: bool,
+    show_hidden: bool,
+) -> Vec<MenuItem<Msg>> {
+    use super::desktop::Action as D;
+    let desk = Msg::Desktop;
+    vec![
+        checked("Large icons", I::Grip, desk(D::Size(2)), icon_size == 2),
+        checked("Medium icons", I::Grip, desk(D::Size(1)), icon_size == 1),
+        checked("Small icons", I::Grip, desk(D::Size(0)), icon_size == 0),
+        MenuItem::Separator,
+        checked("Show desktop icons", I::Eye, desk(D::Show), shown),
+        checked("Snap to grid", I::Grip, desk(D::Snap), snap),
+        show_hidden_item(show_hidden),
+    ]
+}
+
 impl Lattice {
     fn desktop_menu(&self) -> MenuSpec<Msg> {
         use super::desktop::Action as D;
@@ -248,13 +280,7 @@ impl Lattice {
             submenu(
                 "View",
                 I::TableCellsLarge,
-                vec![
-                    checked("Large icons", I::Grip, desk(D::Size(2)), icon_size == 2),
-                    checked("Medium icons", I::Grip, desk(D::Size(1)), icon_size == 1),
-                    checked("Small icons", I::Grip, desk(D::Size(0)), icon_size == 0),
-                    checked("Show desktop icons", I::Eye, desk(D::Show), shown),
-                    checked("Snap to grid", I::Grip, desk(D::Snap), snap),
-                ],
+                desktop_view_items(icon_size, shown, snap, self.show_hidden),
             ),
             submenu(
                 "Sort by",
@@ -301,5 +327,37 @@ impl Lattice {
             row("Personalize", I::Gear, desk(D::Settings("appearance"))),
         ]);
         MenuSpec::new(rows).with_header("Desktop", I::Display)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_hidden(items: &[MenuItem<Msg>]) -> &MenuAction<Msg> {
+        items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Action(action) if action.label == "Show hidden files" => Some(action),
+                _ => None,
+            })
+            .expect("Show hidden files menu item")
+    }
+
+    #[test]
+    fn view_menus_include_show_hidden_files_toggle() {
+        let hidden_off = view_items(true, false);
+        let item = find_hidden(&hidden_off);
+        assert!(!item.checked);
+        assert_eq!(item.shortcut.as_deref(), Some("Ctrl+H"));
+        assert_eq!(item.msg, Msg::ShowHidden);
+
+        let hidden_on = view_items(false, true);
+        assert!(find_hidden(&hidden_on).checked);
+
+        let desktop_on = desktop_view_items(1, true, false, true);
+        let desktop_item = find_hidden(&desktop_on);
+        assert!(desktop_item.checked);
+        assert_eq!(desktop_item.msg, Msg::ShowHidden);
     }
 }

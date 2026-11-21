@@ -89,6 +89,9 @@ struct Staging {
 /// One frame's command buffer and the resources that live with it.
 struct Slot {
     commands: vk::CommandBuffer,
+    /// Recorded before `commands` in the same submit: uploads, so they never
+    /// interrupt a rendering pass.
+    setup: vk::CommandBuffer,
     fence: vk::Fence,
     done: vk::Semaphore,
     staging: Option<Staging>,
@@ -449,9 +452,14 @@ impl Device {
             queueCount: 1,
             pQueuePriorities: &priority,
         };
+        let mut demote = vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures {
+            sType: vk::ST_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES,
+            pNext: ptr::null_mut(),
+            shaderDemoteToHelperInvocation: 1,
+        };
         let dynamic_rendering = vk::PhysicalDeviceDynamicRenderingFeatures {
             sType: vk::ST_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
-            pNext: ptr::null_mut(),
+            pNext: (&raw mut demote).cast(),
             dynamicRendering: 1,
         };
         let extensions: Vec<*const c_char> =
@@ -617,19 +625,20 @@ impl Device {
                 ),
                 "vkCreatePipelineLayout",
             )?;
-            let mut commands = [ptr::null_mut(); SLOTS];
+            let mut commands = [ptr::null_mut(); 2 * SLOTS];
             let allocate = vk::CommandBufferAllocateInfo {
                 sType: vk::ST_COMMAND_BUFFER_ALLOCATE_INFO,
                 pNext: ptr::null(),
                 commandPool: inner.pool,
                 level: 0,
-                commandBufferCount: SLOTS as u32,
+                commandBufferCount: 2 * SLOTS as u32,
             };
             check(
                 (fns.vkAllocateCommandBuffers)(device, &allocate, commands.as_mut_ptr()),
                 "vkAllocateCommandBuffers",
             )?;
-            for commands in commands {
+            let (commands, setups) = commands.split_at(SLOTS);
+            for (&commands, &setup) in commands.iter().zip(setups) {
                 let fence_info = vk::FenceCreateInfo {
                     sType: vk::ST_FENCE_CREATE_INFO,
                     pNext: ptr::null(),
@@ -659,6 +668,7 @@ impl Device {
                 }
                 inner.slots.borrow_mut().push(Slot {
                     commands,
+                    setup,
                     fence,
                     done,
                     staging: None,
@@ -1030,6 +1040,8 @@ impl Device {
                     ownership,
                     acquired: Cell::new(0),
                     initialized: Cell::new(false),
+                    used: Cell::new(0),
+                    staged: Cell::new(0),
                 }),
                 memory,
                 format,
@@ -1225,9 +1237,13 @@ impl Device {
         let inner = &self.inner;
         let index = inner.next_slot.get();
         inner.next_slot.set((index + 1) % SLOTS);
-        let (commands, fence) = {
+        let (commands, setup, fence) = {
             let slots = inner.slots.borrow();
-            (slots[index].commands, slots[index].fence)
+            (
+                slots[index].commands,
+                slots[index].setup,
+                slots[index].fence,
+            )
         };
         // SAFETY: the fence and command buffer belong to this device; once
         // the fence has signalled the command buffer may be reset.
@@ -1239,6 +1255,10 @@ impl Device {
             check(waited, "vkWaitForFences")?;
             check(
                 (inner.fns.vkResetCommandBuffer)(commands, 0),
+                "vkResetCommandBuffer",
+            )?;
+            check(
+                (inner.fns.vkResetCommandBuffer)(setup, 0),
                 "vkResetCommandBuffer",
             )?;
             let begin = vk::CommandBufferBeginInfo {
@@ -1257,6 +1277,11 @@ impl Device {
             device: self.clone(),
             slot: index,
             commands,
+            setup,
+            setup_open: false,
+            staged: Vec::new(),
+            bound_pipeline: 0,
+            bound_views: [0; 2],
             waits: 0,
             staging_used: 0,
             rendering: None,
@@ -1598,6 +1623,10 @@ struct ImageState {
     /// A foreign image has been rendered into (or sampled) once, so its
     /// contents must be preserved from now on.
     initialized: Cell<bool>,
+    /// Serial of the last frame whose main commands used this image.
+    used: Cell<u64>,
+    /// Serial of the last frame whose setup commands uploaded into it.
+    staged: Cell<u64>,
 }
 
 /// A 2D image on the GPU.
@@ -1657,6 +1686,17 @@ pub struct Frame {
     device: Device,
     slot: usize,
     commands: vk::CommandBuffer,
+    /// Runs before `commands`: uploads into images the frame has not used
+    /// yet, so no upload ends and reopens a rendering pass.
+    setup: vk::CommandBuffer,
+    setup_open: bool,
+    /// Images uploaded in `setup` (with their layout before), made
+    /// sampleable at its end.
+    staged: Vec<(Rc<ImageState>, u32)>,
+    /// The pipeline and textures the last draw bound (bindings persist
+    /// across draws, so repeating them is skipped).
+    bound_pipeline: vk::Pipeline,
+    bound_views: [vk::ImageView; 2],
     /// Semaphores of this slot's pool the submit waits on.
     waits: usize,
     staging_used: usize,
@@ -1675,6 +1715,7 @@ impl Frame {
     /// first use in this frame. Never called inside a rendering pass.
     fn transition(&mut self, image: &Rc<ImageState>, layout: u32) {
         let serial = self.inner().serial.get();
+        image.used.set(serial);
         let (mut old, mut source_family, mut destination_family) = (
             image.layout.get(),
             vk::QUEUE_FAMILY_IGNORED,
@@ -1844,8 +1885,6 @@ impl Frame {
                 );
             }
         }
-        let resume = self.suspend();
-        self.transition(&image.state, vk::LAYOUT_TRANSFER_DST);
         let region = vk::BufferImageCopy {
             bufferOffset: offset as u64,
             bufferRowLength: width,
@@ -1862,19 +1901,169 @@ impl Frame {
                 depth: 1,
             },
         };
-        // SAFETY: the region lies inside both the buffer and the image.
+        let serial = self.inner().serial.get();
+        let state = &image.state;
+        let commands = if state.ownership == Ownership::Owned && state.used.get() != serial {
+            // Nothing in this frame sampled the image yet: copy in the setup
+            // commands, which run first, and leave any rendering pass open.
+            self.stage(state)?;
+            self.setup
+        } else {
+            let resume = self.suspend();
+            self.transition(state, vk::LAYOUT_TRANSFER_DST);
+            self.end_upload_inline(resume, state, buffer, &region);
+            return Ok(());
+        };
+        // SAFETY: the region lies inside both the buffer and the image,
+        // which `stage` moved to transfer layout in the setup commands.
         unsafe {
             (self.inner().fns.vkCmdCopyBufferToImage)(
-                self.commands,
+                commands,
                 buffer,
-                image.state.image,
+                state.image,
                 vk::LAYOUT_TRANSFER_DST,
                 1,
                 &region,
             );
         }
-        self.resume(resume);
         Ok(())
+    }
+
+    fn end_upload_inline(
+        &mut self,
+        resume: Option<Rendering>,
+        state: &Rc<ImageState>,
+        buffer: vk::Buffer,
+        region: &vk::BufferImageCopy,
+    ) {
+        // SAFETY: the region lies inside both the buffer and the image.
+        unsafe {
+            (self.inner().fns.vkCmdCopyBufferToImage)(
+                self.commands,
+                buffer,
+                state.image,
+                vk::LAYOUT_TRANSFER_DST,
+                1,
+                region,
+            );
+        }
+        self.resume(resume);
+    }
+
+    /// Opens the setup commands if needed and moves `state` to transfer
+    /// layout there. The main commands see it in shader-read layout: the
+    /// setup commands end by putting it there.
+    fn stage(&mut self, state: &Rc<ImageState>) -> io::Result<()> {
+        let inner = Rc::clone(&self.device.inner);
+        if !self.setup_open {
+            let begin = vk::CommandBufferBeginInfo {
+                sType: vk::ST_COMMAND_BUFFER_BEGIN_INFO,
+                pNext: ptr::null(),
+                flags: vk::BEGIN_ONE_TIME_SUBMIT,
+                pInheritanceInfo: ptr::null(),
+            };
+            // SAFETY: the setup buffer was reset in `begin_frame`.
+            check(
+                unsafe { (inner.fns.vkBeginCommandBuffer)(self.setup, &begin) },
+                "vkBeginCommandBuffer",
+            )?;
+            self.setup_open = true;
+        }
+        let serial = inner.serial.get();
+        let (old, src_stage, src_access) = if state.staged.get() == serial {
+            // A second copy into the same image: order it after the first.
+            (
+                vk::LAYOUT_TRANSFER_DST,
+                vk::STAGE_TRANSFER,
+                vk::ACCESS_TRANSFER_WRITE,
+            )
+        } else {
+            // Earlier frames may still sample or render it.
+            (
+                state.layout.get(),
+                vk::STAGE_ALL_COMMANDS,
+                vk::ACCESS_MEMORY_READ | vk::ACCESS_MEMORY_WRITE,
+            )
+        };
+        let barrier = vk::ImageMemoryBarrier {
+            sType: vk::ST_IMAGE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: src_access,
+            dstAccessMask: vk::ACCESS_TRANSFER_WRITE,
+            oldLayout: old,
+            newLayout: vk::LAYOUT_TRANSFER_DST,
+            srcQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+            dstQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+            image: state.image,
+            subresourceRange: color_range(),
+        };
+        // SAFETY: recording into the open setup buffer.
+        unsafe {
+            (inner.fns.vkCmdPipelineBarrier)(
+                self.setup,
+                src_stage,
+                vk::STAGE_TRANSFER,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &barrier,
+            );
+        }
+        if state.staged.get() != serial {
+            state.staged.set(serial);
+            self.staged.push((Rc::clone(state), state.layout.get()));
+            state.layout.set(vk::LAYOUT_SHADER_READ_ONLY);
+        }
+        Ok(())
+    }
+
+    /// Ends the setup commands with every staged image made sampleable, in
+    /// one barrier. Returns whether there are setup commands to submit.
+    fn close_setup(&mut self) -> io::Result<bool> {
+        if !self.setup_open {
+            return Ok(false);
+        }
+        self.setup_open = false;
+        let barriers: Vec<vk::ImageMemoryBarrier> = self
+            .staged
+            .drain(..)
+            .map(|(state, _)| vk::ImageMemoryBarrier {
+                sType: vk::ST_IMAGE_MEMORY_BARRIER,
+                pNext: ptr::null(),
+                srcAccessMask: vk::ACCESS_TRANSFER_WRITE,
+                dstAccessMask: vk::ACCESS_SHADER_READ,
+                oldLayout: vk::LAYOUT_TRANSFER_DST,
+                newLayout: vk::LAYOUT_SHADER_READ_ONLY,
+                srcQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+                dstQueueFamilyIndex: vk::QUEUE_FAMILY_IGNORED,
+                image: state.image,
+                subresourceRange: color_range(),
+            })
+            .collect();
+        let inner = self.inner();
+        // SAFETY: recording into the open setup buffer, then ending it.
+        unsafe {
+            (inner.fns.vkCmdPipelineBarrier)(
+                self.setup,
+                vk::STAGE_TRANSFER,
+                vk::STAGE_ALL_COMMANDS,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                barriers.len() as u32,
+                barriers.as_ptr(),
+            );
+            check(
+                (inner.fns.vkEndCommandBuffer)(self.setup),
+                "vkEndCommandBuffer",
+            )?;
+        }
+        Ok(true)
     }
 
     fn ensure_staging(&mut self, bytes: usize) -> io::Result<()> {
@@ -1935,6 +2124,15 @@ impl Frame {
         }
     }
 
+    /// Transitions `image` to shader-read layout (acquiring it from its
+    /// foreign owner when needed) outside any rendering pass, so a later
+    /// [`Self::draw`] that samples it does not have to suspend and resume.
+    pub fn prepare_sample(&mut self, image: &Image) {
+        if self.rendering.is_none() && self.needs_sampling_transition(image) {
+            self.transition(&image.state, vk::LAYOUT_SHADER_READ_ONLY);
+        }
+    }
+
     /// Makes later draws target `target`, restricted to `area` (x, y,
     /// width, height). `clear` fills the area first; otherwise its contents
     /// are kept.
@@ -1980,51 +2178,57 @@ impl Frame {
         if self.rendering.is_none() {
             return;
         }
+        let serial = self.inner().serial.get();
+        let mut views = [0; 2];
+        for (binding, view) in views.iter_mut().enumerate() {
+            if let Some(texture) = textures.get(binding).or(textures.first()) {
+                texture.state.used.set(serial);
+                *view = texture.state.view;
+            }
+        }
         let inner = Rc::clone(&self.device.inner);
-        let images: Vec<vk::DescriptorImageInfo> = (0..2)
-            .map(|binding| {
-                let texture = textures.get(binding).or(textures.first());
-                vk::DescriptorImageInfo {
-                    sampler: inner.sampler,
-                    imageView: texture.map_or(0, |texture| texture.state.view),
-                    imageLayout: vk::LAYOUT_SHADER_READ_ONLY,
-                }
-            })
-            .collect();
-        let writes: Vec<vk::WriteDescriptorSet> = images
-            .iter()
-            .enumerate()
-            .filter(|(_, image)| image.imageView != 0)
-            .map(|(binding, image)| vk::WriteDescriptorSet {
-                sType: vk::ST_WRITE_DESCRIPTOR_SET,
-                pNext: ptr::null(),
-                dstSet: 0,
-                dstBinding: binding as u32,
-                dstArrayElement: 0,
-                descriptorCount: 1,
-                descriptorType: vk::DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
-                pImageInfo: image,
-                pBufferInfo: ptr::null(),
-                pTexelBufferView: ptr::null(),
-            })
-            .collect();
+        let images = views.map(|view| vk::DescriptorImageInfo {
+            sampler: inner.sampler,
+            imageView: view,
+            imageLayout: vk::LAYOUT_SHADER_READ_ONLY,
+        });
+        let write = |binding: usize| vk::WriteDescriptorSet {
+            sType: vk::ST_WRITE_DESCRIPTOR_SET,
+            pNext: ptr::null(),
+            dstSet: 0,
+            dstBinding: binding as u32,
+            dstArrayElement: 0,
+            descriptorCount: 1,
+            descriptorType: vk::DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            pImageInfo: &images[binding],
+            pBufferInfo: ptr::null(),
+            pTexelBufferView: ptr::null(),
+        };
+        // A pipeline without textures leaves the previous ones bound (it
+        // never reads them); unchanged textures are not pushed again.
+        let push_textures = views[0] != 0 && views != self.bound_views;
         // SAFETY: recording inside a rendering pass with images in
         // shader-read layout; all pointers are locals.
         unsafe {
-            (inner.fns.vkCmdBindPipeline)(
-                self.commands,
-                vk::BIND_POINT_GRAPHICS,
-                pipeline.pipeline,
-            );
-            if !writes.is_empty() {
+            if self.bound_pipeline != pipeline.pipeline {
+                (inner.fns.vkCmdBindPipeline)(
+                    self.commands,
+                    vk::BIND_POINT_GRAPHICS,
+                    pipeline.pipeline,
+                );
+                self.bound_pipeline = pipeline.pipeline;
+            }
+            if push_textures {
+                let writes = [write(0), write(1)];
                 (inner.fns.vkCmdPushDescriptorSetKHR)(
                     self.commands,
                     vk::BIND_POINT_GRAPHICS,
                     inner.pipeline_layout,
                     0,
-                    writes.len() as u32,
+                    2,
                     writes.as_ptr(),
                 );
+                self.bound_views = views;
             }
             if !push.is_empty() {
                 (inner.fns.vkCmdPushConstants)(
@@ -2037,6 +2241,33 @@ impl Frame {
                 );
             }
             (inner.fns.vkCmdDraw)(self.commands, 4, 1, 0, 0);
+        }
+    }
+
+    /// Replaces the pixels of a rectangle of the current target with
+    /// `color` (premultiplied RGBA), limited to the scissor.
+    pub fn clear(&mut self, x: i32, y: i32, width: u32, height: u32, color: [f32; 4]) {
+        let Some(rendering) = self.rendering.as_ref() else {
+            return;
+        };
+        let rect = rect2d(&rendering.target, (x, y, width, height));
+        let Some(rect) = intersect2d(rect, rendering.scissor) else {
+            return;
+        };
+        let attachment = vk::ClearAttachment {
+            aspectMask: vk::ASPECT_COLOR,
+            colorAttachment: 0,
+            clearValue: color,
+        };
+        let clear_rect = vk::ClearRect {
+            rect,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        // SAFETY: recording inside a rendering pass with one color
+        // attachment; the rectangle lies inside its render area.
+        unsafe {
+            (self.inner().fns.vkCmdClearAttachments)(self.commands, 1, &attachment, 1, &clear_rect);
         }
     }
 
@@ -2115,12 +2346,21 @@ impl Frame {
             );
             image.layout.set(vk::LAYOUT_GENERAL);
         }
+        let setup = self.close_setup()?;
         self.submitted = true;
-        let (fence, done) = {
+        let (fence, done, waits) = {
             let mut slots = inner.slots.borrow_mut();
             let slot = &mut slots[self.slot];
             slot.serial = inner.serial.get();
-            (slot.fence, slot.done)
+            (slot.fence, slot.done, slot.waits[..self.waits].to_vec())
+        };
+        // Client buffers are only read by fragment shaders.
+        let wait_stages = vec![vk::STAGE_FRAGMENT_SHADER; waits.len()];
+        let command_buffers = [self.setup, self.commands];
+        let command_buffers = if setup {
+            &command_buffers[..]
+        } else {
+            &command_buffers[1..]
         };
         inner.serial.set(inner.serial.get() + 1);
         let release_staging = {
@@ -2143,11 +2383,11 @@ impl Frame {
             let submit = vk::SubmitInfo {
                 sType: vk::ST_SUBMIT_INFO,
                 pNext: ptr::null(),
-                waitSemaphoreCount: 0,
-                pWaitSemaphores: ptr::null(),
-                pWaitDstStageMask: ptr::null(),
-                commandBufferCount: 1,
-                pCommandBuffers: &self.commands,
+                waitSemaphoreCount: waits.len() as u32,
+                pWaitSemaphores: waits.as_ptr(),
+                pWaitDstStageMask: wait_stages.as_ptr(),
+                commandBufferCount: command_buffers.len() as u32,
+                pCommandBuffers: command_buffers.as_ptr(),
                 signalSemaphoreCount: 1,
                 pSignalSemaphores: &done,
             };
@@ -2192,6 +2432,15 @@ impl Drop for Frame {
         for image in self.foreign.drain(..) {
             image.acquired.set(0);
             image.layout.set(vk::LAYOUT_GENERAL);
+        }
+        // The setup commands never ran: staged images keep their layout.
+        for (image, layout) in self.staged.drain(..) {
+            image.layout.set(layout);
+            image.staged.set(0);
+        }
+        if self.setup_open {
+            // SAFETY: ending the open setup buffer.
+            unsafe { (self.device.inner.fns.vkEndCommandBuffer)(self.setup) };
         }
         // SAFETY: ending an open command buffer.
         unsafe { (self.device.inner.fns.vkEndCommandBuffer)(self.commands) };
@@ -2298,6 +2547,20 @@ fn rect2d(target: &ImageState, (x, y, width, height): (i32, i32, u32, u32)) -> v
             height: (y1 - y0) as u32,
         },
     }
+}
+
+fn intersect2d(a: vk::Rect2D, b: vk::Rect2D) -> Option<vk::Rect2D> {
+    let x0 = a.offset.x.max(b.offset.x);
+    let y0 = a.offset.y.max(b.offset.y);
+    let x1 = (a.offset.x + a.extent.width as i32).min(b.offset.x + b.extent.width as i32);
+    let y1 = (a.offset.y + a.extent.height as i32).min(b.offset.y + b.extent.height as i32);
+    (x1 > x0 && y1 > y0).then(|| vk::Rect2D {
+        offset: vk::Offset2D { x: x0, y: y0 },
+        extent: vk::Extent2D {
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        },
+    })
 }
 
 /// `dup(2)` with close-on-exec.

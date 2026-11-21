@@ -460,7 +460,36 @@ pub mod route {
 }
 
 pub mod power {
-    pub use crate::platform::power::{battery, brightness, set_brightness};
+    pub use crate::platform::power::{
+        backlight, battery, brightness, charge_limit, set_brightness, set_charge_limit,
+    };
+
+    /// A battery charge limit (`charge_types` Long_Life or an 80% end
+    /// threshold), which keeps a laptop that is usually plugged in healthy.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChargeLimit {
+        pub enabled: bool,
+        /// Whether this process may change it.
+        pub writable: bool,
+    }
+
+    /// The first display backlight.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Backlight {
+        /// The device name (`intel_backlight`), as session managers name it.
+        pub name: String,
+        pub current: u32,
+        pub max: u32,
+        /// Whether this process may write the level directly.
+        pub writable: bool,
+    }
+
+    impl Backlight {
+        /// The raw level for `percent`, never fully off.
+        pub fn level(&self, percent: u8) -> u32 {
+            ((u64::from(self.max) * u64::from(percent.clamp(1, 100)) / 100) as u32).max(1)
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Battery {
@@ -470,6 +499,96 @@ pub mod power {
         pub minutes_left: Option<u32>,
         /// Full charge as a percentage of the design capacity, when reported.
         pub health_percent: Option<u8>,
+    }
+}
+
+/// Radio kill switches (`/dev/rfkill`): airplane mode and the Wi-Fi and
+/// Bluetooth soft blocks. The descriptor is readable when a switch
+/// changes, so state follows without polling.
+pub mod rfkill {
+    pub use crate::platform::rfkill::Rfkill;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RadioKind {
+        Wlan,
+        Bluetooth,
+        Other(u8),
+    }
+
+    impl RadioKind {
+        pub fn code(self) -> u8 {
+            match self {
+                Self::Wlan => 1,
+                Self::Bluetooth => 2,
+                Self::Other(code) => code,
+            }
+        }
+
+        pub fn from_code(code: u8) -> Self {
+            match code {
+                1 => Self::Wlan,
+                2 => Self::Bluetooth,
+                code => Self::Other(code),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Radio {
+        pub index: u32,
+        pub kind: RadioKind,
+        /// Blocked by software (airplane mode, a settings switch).
+        pub soft_blocked: bool,
+        /// Blocked by a hardware switch the user must flip.
+        pub hard_blocked: bool,
+    }
+
+    /// Operations of `struct rfkill_event`.
+    pub const OP_ADD: u8 = 0;
+    pub const OP_DEL: u8 = 1;
+    pub const OP_CHANGE: u8 = 2;
+    pub const OP_CHANGE_ALL: u8 = 3;
+
+    /// Applies one 8-byte `rfkill_event` to `radios`; returns whether it
+    /// changed anything.
+    pub fn apply_event(radios: &mut Vec<Radio>, event: &[u8; 8]) -> bool {
+        let radio = Radio {
+            index: u32::from_ne_bytes([event[0], event[1], event[2], event[3]]),
+            kind: RadioKind::from_code(event[4]),
+            soft_blocked: event[6] != 0,
+            hard_blocked: event[7] != 0,
+        };
+        let position = radios.iter().position(|known| known.index == radio.index);
+        match (event[5], position) {
+            (OP_DEL, Some(position)) => {
+                radios.remove(position);
+                true
+            }
+            (OP_ADD | OP_CHANGE, Some(position)) => {
+                let changed = radios[position] != radio;
+                radios[position] = radio;
+                changed
+            }
+            (OP_ADD | OP_CHANGE, None) if radios.len() < 64 => {
+                radios.push(radio);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The 8-byte request that blocks or unblocks `kind`, or every radio.
+    pub fn block_request(kind: Option<RadioKind>, blocked: bool) -> [u8; 8] {
+        [
+            0,
+            0,
+            0,
+            0,
+            kind.map_or(0, RadioKind::code),
+            OP_CHANGE_ALL,
+            u8::from(blocked),
+            0,
+        ]
     }
 }
 
@@ -680,6 +799,17 @@ pub mod time {
     pub fn local_time() -> Option<LocalTime> {
         crate::platform::time::local_time()
     }
+
+    /// The presentation clock's identifier (a POSIX `clockid_t`), sent to
+    /// Wayland clients as `wp_presentation.clock_id`.
+    pub const MONOTONIC_CLOCK_ID: u32 = crate::platform::time::MONOTONIC_CLOCK_ID;
+
+    /// Time since an arbitrary fixed point on the monotonic clock, which
+    /// never jumps and is not slewed. Clients read the same clock, so the
+    /// value is meaningful to them (unlike [`std::time::Instant`]).
+    pub fn monotonic() -> std::time::Duration {
+        crate::platform::time::monotonic()
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -732,7 +862,17 @@ mod parity {
             let _: fn() -> io::Result<Vec<crate::system::ProcessUsage>> = b::system::processes;
             let _: fn() -> Option<u8> = b::power::brightness;
             let _: fn(u8) -> io::Result<()> = b::power::set_brightness;
+            let _: fn() -> Option<crate::power::Backlight> = b::power::backlight;
+            let _: fn() -> Option<crate::power::ChargeLimit> = b::power::charge_limit;
+            let _: fn(bool) -> io::Result<()> = b::power::set_charge_limit;
+            let _: fn() -> io::Result<b::rfkill::Rfkill> = b::rfkill::Rfkill::open;
+            let _: fn(&mut b::rfkill::Rfkill) -> io::Result<bool> = b::rfkill::Rfkill::read;
+            let _: fn(&b::rfkill::Rfkill) -> &[crate::rfkill::Radio] = b::rfkill::Rfkill::radios;
+            let _: fn(&mut b::rfkill::Rfkill, Option<crate::rfkill::RadioKind>, bool) -> io::Result<()> =
+                b::rfkill::Rfkill::set_blocked;
             let _: fn() -> Option<crate::time::LocalTime> = b::time::local_time;
+            let _: fn() -> std::time::Duration = b::time::monotonic;
+            let _: u32 = b::time::MONOTONIC_CLOCK_ID;
             let _: fn() -> io::Result<b::uevent::UeventSocket> = b::uevent::UeventSocket::open;
             let _: fn(&mut b::uevent::UeventSocket) -> io::Result<Option<crate::uevent::Uevent>> =
                 b::uevent::UeventSocket::read;
@@ -802,10 +942,12 @@ mod parity {
             let _: fn(&b::gpu::Image) -> crate::gpu::Format = b::gpu::Image::format;
             let _: fn(&mut b::gpu::Frame, &b::gpu::Image, u32, u32, u32, u32, &[u32], usize) -> io::Result<()> =
                 b::gpu::Frame::upload;
+            let _: fn(&mut b::gpu::Frame, &b::gpu::Image) = b::gpu::Frame::prepare_sample;
             let _: fn(&mut b::gpu::Frame, &b::gpu::Image, (i32, i32, u32, u32), Option<[f32; 4]>) =
                 b::gpu::Frame::render;
             let _: fn(&mut b::gpu::Frame, i32, i32, u32, u32) = b::gpu::Frame::scissor;
             let _: fn(&mut b::gpu::Frame, &b::gpu::Pipeline, &[&b::gpu::Image], &[u8]) = b::gpu::Frame::draw;
+            let _: fn(&mut b::gpu::Frame, i32, i32, u32, u32, [f32; 4]) = b::gpu::Frame::clear;
             let _: fn(b::gpu::Frame) -> io::Result<Option<OwnedFd>> = b::gpu::Frame::submit;
             let _: fn(&mut b::gpu::Frame, OwnedFd) -> io::Result<()> = b::gpu::Frame::wait;
             let _: fn(BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> = b::gpu::read_fence;

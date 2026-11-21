@@ -50,9 +50,11 @@ fn words(spirv: &[u8]) -> Vec<u32> {
 }
 
 struct Pipelines {
-    fill: Pipeline,
     solid: Pipeline,
     texture: Pipeline,
+    /// The texture shader without blending, for opaque surfaces that cover
+    /// their whole quad (the wallpaper): no framebuffer read.
+    opaque: Pipeline,
     glass: Pipeline,
     downsample: Pipeline,
     blur: Pipeline,
@@ -64,9 +66,9 @@ impl Pipelines {
         let pipeline =
             |fragment: &[u8], blend| device.create_pipeline(&quad, &words(fragment), blend);
         Ok(Self {
-            fill: pipeline(SOLID, Blend::Replace)?,
             solid: pipeline(SOLID, Blend::Over)?,
             texture: pipeline(TEXTURE, Blend::Over)?,
+            opaque: pipeline(TEXTURE, Blend::Replace)?,
             glass: pipeline(GLASS, Blend::Over)?,
             downsample: pipeline(DOWNSAMPLE, Blend::Replace)?,
             blur: pipeline(BLUR, Blend::Replace)?,
@@ -88,8 +90,9 @@ struct Push {
 }
 
 impl Push {
-    fn bytes(&self) -> Vec<u8> {
-        [
+    fn bytes(&self) -> [u8; 128] {
+        let mut bytes = [0; 128];
+        let values = [
             self.rect,
             self.viewport,
             self.color,
@@ -98,11 +101,11 @@ impl Push {
             self.params,
             self.extra,
             self.extra2,
-        ]
-        .iter()
-        .flatten()
-        .flat_map(|value| value.to_le_bytes())
-        .collect()
+        ];
+        for (chunk, value) in bytes.chunks_exact_mut(4).zip(values.iter().flatten()) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
     }
 }
 
@@ -136,6 +139,8 @@ struct SurfaceTexture {
     /// Address of the pixels last uploaded (identity only, never read).
     pixels: usize,
     seen: u64,
+    /// Changes whenever the contents do (see [`Record`]).
+    content: u64,
 }
 
 /// A client dma-buf imported for sampling (`None`: the import failed and
@@ -151,12 +156,14 @@ struct ClientFrame {
     buffer: usize,
     history: DamageHistory,
     seen: u64,
+    content: u64,
 }
 
 struct CachedTexture {
     image: Image,
     last_used: u64,
     bytes: usize,
+    content: u64,
 }
 
 /// A render target and whether it has ever been drawn.
@@ -165,11 +172,43 @@ struct Target {
     fresh: bool,
 }
 
-/// Two images of one size, for blur ping-pong.
+/// One live-glass region's blur, kept at reduced size (the passes
+/// ping-pong through the painter's shared scratch image).
 struct BlurPair {
-    size: (u32, u32),
-    images: [Image; 2],
+    region: Rect,
+    factor: u32,
+    image: Image,
     last_used: u64,
+    /// The backdrop the result was blurred from, when it is known exactly.
+    backdrop: Option<u64>,
+}
+
+/// Which pipeline a draw uses.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Pipe {
+    Solid,
+    Texture,
+    Opaque,
+    Glass,
+}
+
+/// One draw of the frame, for working out whether a live-glass backdrop is
+/// what it was last frame. Every draw that sampled the same contents with
+/// the same parameters in the same order paints the same pixels.
+struct Record {
+    /// Pixels the draw may change (its quad inside the clip).
+    area: Rect,
+    /// Every pixel of `area` is replaced, whatever was there.
+    replaces: bool,
+    /// The pipeline, push constants, and texture contents.
+    hash: u64,
+}
+
+/// Mixes `value` into a 64-bit hash (FNV-style, cheap enough per draw).
+fn mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value)
+        .wrapping_mul(0x0100_0000_01b3)
+        .rotate_left(29)
 }
 
 /// The GPU renderer for one output.
@@ -190,8 +229,16 @@ pub struct GpuPainter {
     client_frames: HashMap<(u64, u32), ClientFrame>,
     pixel_textures: HashMap<(usize, usize), CachedTexture>,
     patches: HashMap<u64, CachedTexture>,
-    glass: Option<(Image, u64)>,
+    /// The wallpaper glass texture, its cache's rebuild count, and content.
+    glass: Option<(Image, u64, u64)>,
     blur: Vec<BlurPair>,
+    /// The other half of every blur's ping-pong, as large as the largest
+    /// blur needs; dropped with the last blur.
+    blur_scratch: Option<Image>,
+    /// This frame's draws (see [`Record`]).
+    records: Vec<Record>,
+    /// Source of content identities.
+    next_content: u64,
     scratch: Vec<u32>,
     error: Option<io::Error>,
     /// The (fourcc, modifier) pairs clients may share as dma-bufs.
@@ -232,6 +279,9 @@ impl GpuPainter {
             patches: HashMap::new(),
             glass: None,
             blur: Vec::new(),
+            blur_scratch: None,
+            records: Vec::new(),
+            next_content: 0,
             scratch: Vec::new(),
             error: None,
             client_formats,
@@ -240,6 +290,12 @@ impl GpuPainter {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// A content identity never handed out before.
+    fn fresh_content(&mut self) -> u64 {
+        self.next_content += 1;
+        self.next_content
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -277,6 +333,15 @@ impl GpuPainter {
         self.history.clear();
     }
 
+    /// Marks every render target stale (for example after direct scan-out
+    /// skipped composition), so the next composited frame redraws in full.
+    pub fn invalidate_targets(&mut self) {
+        for target in &mut self.targets {
+            target.fresh = true;
+        }
+        self.history.clear();
+    }
+
     pub fn target_count(&self) -> usize {
         self.targets.len()
     }
@@ -305,6 +370,7 @@ impl GpuPainter {
         }
         self.serial += 1;
         self.error = None;
+        self.records.clear();
         let mut frame = self.device.begin_frame()?;
         self.sync_surfaces(&mut frame, layers)?;
         self.sync_glass(&mut frame, glass)?;
@@ -331,6 +397,30 @@ impl GpuPainter {
         }
         self.history.push_front(damage);
         self.history.truncate(self.targets.len());
+        // Acquire foreign client dma-bufs that intersect this frame's damage
+        // before opening the rendering pass, avoiding a mid-pass suspend.
+        for layer in layers {
+            let Some(buffer) = &layer.dmabuf else {
+                continue;
+            };
+            let bounds = Rect {
+                x: layer.x,
+                y: layer.y,
+                width: layer.width,
+                height: layer.height,
+            };
+            if !composed.iter().any(|rect| rect.intersect(bounds).is_some()) {
+                continue;
+            }
+            let address = Arc::as_ptr(buffer) as usize;
+            if let Some(image) = self
+                .imports
+                .get(&address)
+                .and_then(|import| import.image.as_ref())
+            {
+                frame.prepare_sample(image);
+            }
+        }
         frame.render(
             &self.targets[self.current].image,
             (0, 0, self.size.0, self.size.1),
@@ -382,6 +472,14 @@ impl GpuPainter {
         for target in &mut self.targets {
             target.fresh = true;
         }
+        // Its uploads never ran, so no cached texture can be trusted.
+        self.surfaces.clear();
+        self.client_frames.clear();
+        self.pixel_textures.clear();
+        self.patches.clear();
+        self.glass = None;
+        self.blur.clear();
+        self.blur_scratch = None;
     }
 
     fn evict(&mut self) {
@@ -397,6 +495,9 @@ impl GpuPainter {
             .retain(|_, cached| serial - cached.last_used < CACHE_FRAMES);
         self.blur
             .retain(|pair| serial - pair.last_used < CACHE_FRAMES);
+        if self.blur.is_empty() {
+            self.blur_scratch = None;
+        }
         self.patches
             .retain(|_, cached| serial - cached.last_used < CACHE_FRAMES);
         let mut bytes: usize = self.patches.values().map(|patch| patch.bytes).sum();
@@ -429,6 +530,7 @@ impl GpuPainter {
             if stale {
                 let image = self.device.create_image(width, height, Format::Argb8888)?;
                 frame.upload(&image, 0, 0, width, height, &layer.pixels, width as usize)?;
+                let content = self.fresh_content();
                 self.surfaces.insert(
                     key,
                     SurfaceTexture {
@@ -436,15 +538,19 @@ impl GpuPainter {
                         history: layer.history.clone(),
                         pixels: address,
                         seen: self.serial,
+                        content,
                     },
                 );
                 continue;
             }
+            let content = self.next_content + 1;
             let surface = self.surfaces.get_mut(&key).expect("checked above");
             surface.seen = self.serial;
             if surface.pixels == address && surface.history == layer.history {
                 continue;
             }
+            surface.content = content;
+            self.next_content = content;
             let full = Rect {
                 x: 0,
                 y: 0,
@@ -508,12 +614,14 @@ impl GpuPainter {
         {
             frame.wait(fence)?;
         }
+        let content = self.fresh_content();
         self.client_frames.insert(
             key,
             ClientFrame {
                 buffer: address,
                 history: history.clone(),
                 seen: serial,
+                content,
             },
         );
         Ok(())
@@ -527,14 +635,15 @@ impl GpuPainter {
         if self
             .glass
             .as_ref()
-            .is_some_and(|(_, rebuilds)| *rebuilds == glass.rebuilds())
+            .is_some_and(|(_, rebuilds, _)| *rebuilds == glass.rebuilds())
         {
             return Ok(());
         }
         let (pixels, width, height) = glass.small_pixels();
         let image = self.device.create_image(width, height, Format::Argb8888)?;
         frame.upload(&image, 0, 0, width, height, pixels, width as usize)?;
-        self.glass = Some((image, glass.rebuilds()));
+        let content = self.fresh_content();
+        self.glass = Some((image, glass.rebuilds(), content));
         Ok(())
     }
 
@@ -573,19 +682,57 @@ impl GpuPainter {
         self.frame.is_some() && rect.intersect(self.clip).is_some()
     }
 
-    fn draw(&mut self, pipeline: fn(&Pipelines) -> &Pipeline, textures: &[&Image], push: &Push) {
-        if let Some(frame) = self.frame.as_mut() {
-            frame.draw(pipeline(&self.pipelines), textures, &push.bytes());
+    /// Records one draw. `content` identifies what the textures hold.
+    fn draw(&mut self, pipe: Pipe, textures: &[&Image], push: &Push, content: u64) {
+        let Some(frame) = self.frame.as_mut() else {
+            return;
+        };
+        let pipeline = match pipe {
+            Pipe::Solid => &self.pipelines.solid,
+            Pipe::Texture => &self.pipelines.texture,
+            Pipe::Opaque => &self.pipelines.opaque,
+            Pipe::Glass => &self.pipelines.glass,
+        };
+        let bytes = push.bytes();
+        frame.draw(pipeline, textures, &bytes);
+        let quad = Rect {
+            x: push.rect[0] as i32,
+            y: push.rect[1] as i32,
+            width: push.rect[2] as u32,
+            height: push.rect[3] as u32,
+        };
+        let Some(area) = quad.intersect(self.clip) else {
+            return;
+        };
+        let mut hash = mix(pipe as u64, content);
+        for word in bytes.chunks_exact(8) {
+            hash = mix(
+                hash,
+                u64::from_le_bytes(word.try_into().expect("eight bytes")),
+            );
         }
+        self.records.push(Record {
+            area,
+            replaces: pipe == Pipe::Opaque,
+            hash,
+        });
     }
 
+    /// Replaces `rect` with `color`: a clear, which runs no shader.
     pub fn fill(&mut self, rect: Rect, color: u32) {
         if !self.visible(rect) {
             return;
         }
-        let mut push = self.base(rect);
-        push.color = color4(color);
-        self.draw(|p| &p.fill, &[], &push);
+        if let Some(frame) = self.frame.as_mut() {
+            frame.clear(rect.x, rect.y, rect.width, rect.height, color4(color));
+        }
+        if let Some(area) = rect.intersect(self.clip) {
+            self.records.push(Record {
+                area,
+                replaces: true,
+                hash: u64::from(color),
+            });
+        }
     }
 
     /// A rounded rectangle, filled or (with `border`) outlined.
@@ -602,7 +749,26 @@ impl GpuPainter {
             0.0,
             0.0,
         ];
-        self.draw(|p| &p.solid, &[], &push);
+        let Some(thickness) = border else {
+            self.draw(Pipe::Solid, &[], &push, 0);
+            return;
+        };
+        // A border covers nothing farther than its thickness or corner
+        // radius from the edge: draw four strips, not the whole rectangle.
+        let reach = radii
+            .top_left
+            .max(radii.top_right)
+            .max(radii.bottom_right)
+            .max(radii.bottom_left)
+            .max(thickness)
+            .ceil() as u32
+            + 1;
+        for strip in edge_strips(rect, reach) {
+            if strip.intersect(self.clip).is_some() {
+                push.rect = rect4(strip);
+                self.draw(Pipe::Solid, &[], &push, 0);
+            }
+        }
     }
 
     pub fn shadow(&mut self, rect: Rect, radius: u32, blur: u32, offset: (i32, i32), color: u32) {
@@ -626,7 +792,7 @@ impl GpuPainter {
         push.color = color4(color);
         push.radii = [radius as f32; 4];
         push.params = [2.0, blur as f32, 0.0, 0.0];
-        self.draw(|p| &p.solid, &[], &push);
+        self.draw(Pipe::Solid, &[], &push, 0);
     }
 
     pub fn window(
@@ -657,9 +823,13 @@ impl GpuPainter {
             };
             let image = import.image.as_ref().expect("filtered");
             let offset = layer.source_offset;
+            let content = self
+                .client_frames
+                .get(&(layer.client_id, layer.surface_id))
+                .map_or(0, |frame| frame.content);
             self.draw_window_image(
                 rect,
-                image,
+                (image, content),
                 layer.argb,
                 buffer_limit,
                 offset,
@@ -677,7 +847,7 @@ impl GpuPainter {
         };
         self.draw_window_image(
             rect,
-            &surface.image,
+            (&surface.image, surface.content),
             layer.argb,
             buffer_limit,
             (0, 0),
@@ -691,7 +861,7 @@ impl GpuPainter {
     fn draw_window_image(
         &mut self,
         rect: Rect,
-        image: &Image,
+        (image, content): (&Image, u64),
         argb: bool,
         buffer: (u32, u32),
         offset: (u32, u32),
@@ -707,13 +877,23 @@ impl GpuPainter {
         push.radii = [0.0, 0.0, radius, radius];
         push.color = color4(fallback);
         push.params = [flags as f32, 0.0, 0.0, 0.0];
+        let shown = (
+            buffer.0.min(image.width().saturating_sub(offset.0)),
+            buffer.1.min(image.height().saturating_sub(offset.1)),
+        );
         push.extra = [
-            buffer.0.min(image.width().saturating_sub(offset.0)) as f32,
-            buffer.1.min(image.height().saturating_sub(offset.1)) as f32,
+            shown.0 as f32,
+            shown.1 as f32,
             offset.0 as f32,
             offset.1 as f32,
         ];
-        self.draw(|p| &p.texture, &[image], &push);
+        // Opaque, square, and no fallback colour inside the quad: every
+        // pixel is replaced, so blending would only read the target.
+        if flags == 1 && shown.0 >= rect.width && shown.1 >= rect.height {
+            self.draw(Pipe::Opaque, &[image], &push, content);
+        } else {
+            self.draw(Pipe::Texture, &[image], &push, content);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -745,12 +925,14 @@ impl GpuPainter {
                 });
             match uploaded {
                 Ok(image) => {
+                    let content = self.fresh_content();
                     self.pixel_textures.insert(
                         key,
                         CachedTexture {
                             image,
                             last_used: self.serial,
                             bytes: size.0 as usize * size.1 as usize * 4,
+                            content,
                         },
                     );
                 }
@@ -770,7 +952,7 @@ impl GpuPainter {
         push.radii = [radius as f32; 4];
         push.params = [(4 | 8 | u32::from(!argb)) as f32, 0.0, 0.0, 0.0];
         push.extra = [size.0 as f32, size.1 as f32, 0.0, 0.0];
-        self.draw(|p| &p.texture, &[&cached.image], &push);
+        self.draw(Pipe::Texture, &[&cached.image], &push, cached.content);
         self.pixel_textures.insert(
             key,
             CachedTexture {
@@ -800,26 +982,32 @@ impl GpuPainter {
         if !self.visible(rect) {
             return;
         }
-        let Some((image, rebuilds)) = self.glass.take() else {
+        let Some((image, rebuilds, content)) = self.glass.take() else {
             return;
         };
         let (mut push, mask_surface) = self.glass_push(rect, mask);
         push.params[1] = 1.0;
         push.extra2 = [0.0, 0.0, 4.0, 0.0];
-        self.draw_glass(&image, mask_surface, &push);
-        self.glass = Some((image, rebuilds));
+        self.draw_glass((&image, content), mask_surface, &push);
+        self.glass = Some((image, rebuilds, content));
     }
 
-    fn draw_glass(&mut self, blurred: &Image, mask_surface: Option<(u64, u32)>, push: &Push) {
+    fn draw_glass(
+        &mut self,
+        (blurred, content): (&Image, u64),
+        mask_surface: Option<(u64, u32)>,
+        push: &Push,
+    ) {
         match mask_surface {
             Some(key) => {
                 let Some(surface) = self.surfaces.remove(&key) else {
                     return;
                 };
-                self.draw(|p| &p.glass, &[blurred, &surface.image], push);
+                let content = mix(content, surface.content);
+                self.draw(Pipe::Glass, &[blurred, &surface.image], push, content);
                 self.surfaces.insert(key, surface);
             }
-            None => self.draw(|p| &p.glass, &[blurred], push),
+            None => self.draw(Pipe::Glass, &[blurred], push, content),
         }
     }
 
@@ -841,14 +1029,74 @@ impl GpuPainter {
             region.width.div_ceil(factor),
             region.height.div_ceil(factor),
         );
-        let pair = match self.blur_pair(small) {
+        let box_radius = (radius / factor / 2).max(1);
+        let backdrop = self
+            .backdrop(region)
+            .map(|backdrop| mix(mix(backdrop, u64::from(factor)), u64::from(box_radius)));
+        let pair = match self.blur_pair(region, factor) {
             Ok(index) => index,
             Err(error) => {
                 self.error = Some(error);
                 return;
             }
         };
-        let box_radius = (radius / factor / 2).max(1) as f32;
+        // The same backdrop as when this region was last blurred: the
+        // small images still hold the result.
+        let reuse = backdrop.is_some() && self.blur[pair].backdrop == backdrop;
+        if !reuse {
+            if let Err(error) = self.ensure_blur_scratch(small) {
+                self.error = Some(error);
+                return;
+            }
+            self.blur[pair].backdrop = backdrop;
+            self.run_blur(pair, region, factor, small, box_radius);
+        }
+        let (mut push, mask_surface) = self.glass_push(rect, mask);
+        push.params[1] = SATURATION;
+        push.extra2 = [region.x as f32, region.y as f32, factor as f32, 0.0];
+        // An unknown backdrop gets a content identity of its own, so glass
+        // above it cannot be reused either.
+        let content = match backdrop {
+            Some(backdrop) => backdrop,
+            None => self.fresh_content(),
+        };
+        let pair = self.blur.remove(pair);
+        self.draw_glass((&pair.image, content), mask_surface, &push);
+        self.blur.push(pair);
+    }
+
+    /// A signature of what this frame drew under `region` so far, when that
+    /// alone decides its pixels: the clip covers the region and a draw
+    /// that replaced all of it comes first.
+    fn backdrop(&self, region: Rect) -> Option<u64> {
+        if !contains(self.clip, region) {
+            return None;
+        }
+        let start = self
+            .records
+            .iter()
+            .rposition(|record| record.replaces && contains(record.area, region))?;
+        let mut hash = rect_key(region);
+        for record in &self.records[start..] {
+            // What a draw does outside the region (where the clip allowed
+            // it this frame) does not matter.
+            if let Some(inside) = record.area.intersect(region) {
+                hash = mix(mix(hash, record.hash), rect_key(inside));
+            }
+        }
+        Some(hash)
+    }
+
+    /// Downsamples `region` of the target into the pair's first image and
+    /// blurs it there with three box-pass pairs.
+    fn run_blur(
+        &mut self,
+        pair: usize,
+        region: Rect,
+        factor: u32,
+        small: (u32, u32),
+        box_radius: u32,
+    ) {
         let small_rect = Rect {
             x: 0,
             y: 0,
@@ -866,51 +1114,80 @@ impl GpuPainter {
             return;
         };
         let target = &self.targets[self.current].image;
-        let [first, second] = &self.blur[pair].images;
+        let first = &self.blur[pair].image;
+        let second = self.blur_scratch.as_ref().expect("ensured by the caller");
         // Down to the small image, straight from what is drawn so far.
         frame.render(first, (0, 0, small.0, small.1), None);
         let mut push = small_push;
         push.params = [0.0, factor as f32, 0.0, 0.0];
-        push.extra = [region.x as f32, region.y as f32, 0.0, 0.0];
+        push.extra = [
+            region.x as f32,
+            region.y as f32,
+            region.width as f32,
+            region.height as f32,
+        ];
         frame.draw(&self.pipelines.downsample, &[target], &push.bytes());
         for _ in 0..3 {
             for (source, destination, direction) in [(first, second, 0.0), (second, first, 1.0)] {
                 frame.render(destination, (0, 0, small.0, small.1), None);
                 let mut push = small_push;
-                push.params = [0.0, box_radius, direction, 0.0];
+                // Positions are relative to the whole destination image.
+                push.viewport = [
+                    destination.width() as f32,
+                    destination.height() as f32,
+                    0.0,
+                    0.0,
+                ];
+                push.params = [0.0, box_radius as f32, direction, 0.0];
+                push.extra = [small.0 as f32, small.1 as f32, 0.0, 0.0];
                 frame.draw(&self.pipelines.blur, &[source], &push.bytes());
             }
         }
         frame.render(target, (0, 0, self.size.0, self.size.1), None);
         frame.scissor(clip.x, clip.y, clip.width, clip.height);
-        let (mut push, mask_surface) = self.glass_push(rect, mask);
-        push.params[1] = SATURATION;
-        push.extra2 = [region.x as f32, region.y as f32, factor as f32, 0.0];
-        let pair = self.blur.remove(pair);
-        self.draw_glass(&pair.images[0], mask_surface, &push);
-        self.blur.push(pair);
     }
 
-    fn blur_pair(&mut self, size: (u32, u32)) -> io::Result<usize> {
+    fn blur_pair(&mut self, region: Rect, factor: u32) -> io::Result<usize> {
         let serial = self.serial;
-        if let Some(index) = self.blur.iter().position(|pair| pair.size == size) {
+        if let Some(index) = self
+            .blur
+            .iter()
+            .position(|pair| pair.region == region && pair.factor == factor)
+        {
             self.blur[index].last_used = serial;
             return Ok(index);
         }
-        // Bounded: a handful of distinct glass regions per screen.
+        // Bounded: a handful of live-glass regions per screen.
         if self.blur.len() >= 8
             && let Some(oldest) =
                 (0..self.blur.len()).min_by_key(|&index| self.blur[index].last_used)
         {
             self.blur.remove(oldest);
         }
-        let image = || self.device.create_image(size.0, size.1, Format::Argb8888);
+        let (width, height) = (
+            region.width.div_ceil(factor),
+            region.height.div_ceil(factor),
+        );
         self.blur.push(BlurPair {
-            size,
-            images: [image()?, image()?],
+            region,
+            factor,
+            image: self.device.create_image(width, height, Format::Argb8888)?,
             last_used: serial,
+            backdrop: None,
         });
         Ok(self.blur.len() - 1)
+    }
+
+    fn ensure_blur_scratch(&mut self, (width, height): (u32, u32)) -> io::Result<()> {
+        let current = self
+            .blur_scratch
+            .as_ref()
+            .map_or((0, 0), |image| (image.width(), image.height()));
+        if current.0 < width || current.1 < height {
+            let size = (current.0.max(width), current.1.max(height));
+            self.blur_scratch = Some(self.device.create_image(size.0, size.1, Format::Argb8888)?);
+        }
+        Ok(())
     }
 
     pub fn patch(&mut self, rect: Rect, key: u64, draw: &mut dyn FnMut(&mut Canvas<'_>, i32, i32)) {
@@ -955,6 +1232,8 @@ impl GpuPainter {
                             image,
                             last_used: self.serial,
                             bytes: pixels * 4,
+                            // The key names what the patch shows.
+                            content: key,
                         },
                     );
                 }
@@ -970,9 +1249,56 @@ impl GpuPainter {
         cached.last_used = self.serial;
         let mut push = self.base(rect);
         push.extra = [rect.width as f32, rect.height as f32, 0.0, 0.0];
-        self.draw(|p| &p.texture, &[&cached.image], &push);
+        self.draw(Pipe::Texture, &[&cached.image], &push, cached.content);
         self.patches.insert(key, cached);
     }
+}
+
+/// Packs a rectangle into one hash word.
+fn rect_key(rect: Rect) -> u64 {
+    (rect.x as u16 as u64)
+        | (rect.y as u16 as u64) << 16
+        | (rect.width as u16 as u64) << 32
+        | (rect.height as u16 as u64) << 48
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width as i32 <= outer.x + outer.width as i32
+        && inner.y + inner.height as i32 <= outer.y + outer.height as i32
+}
+
+/// The parts of `rect` within `reach` of its edges: the whole of it when
+/// they would overlap.
+fn edge_strips(rect: Rect, reach: u32) -> Vec<Rect> {
+    if rect.width <= 2 * reach || rect.height <= 2 * reach {
+        return vec![rect];
+    }
+    let inner_height = rect.height - 2 * reach;
+    vec![
+        Rect {
+            height: reach,
+            ..rect
+        },
+        Rect {
+            y: rect.y + (rect.height - reach) as i32,
+            height: reach,
+            ..rect
+        },
+        Rect {
+            y: rect.y + reach as i32,
+            width: reach,
+            height: inner_height,
+            ..rect
+        },
+        Rect {
+            x: rect.x + (rect.width - reach) as i32,
+            y: rect.y + reach as i32,
+            width: reach,
+            height: inner_height,
+        },
+    ]
 }
 
 fn buffer_size(layer: &SurfaceLayer) -> (u32, u32) {
@@ -991,6 +1317,8 @@ pub struct OffscreenBackend {
     readback: Vec<u32>,
     /// Time spent waiting for the GPU (not CPU work).
     pub waited: std::time::Duration,
+    /// The last frame's wait, for `--frame-stats`.
+    last_wait: std::time::Duration,
     /// Handed to clients like the DRM backend's, so a session here sees
     /// the same startup events as on a display.
     keymap: Option<crate::desktop::Keymap>,
@@ -1002,6 +1330,7 @@ impl OffscreenBackend {
             gpu,
             readback: Vec::new(),
             waited: std::time::Duration::ZERO,
+            last_wait: std::time::Duration::ZERO,
             keymap: crate::drm::builtin_keymap().ok(),
         }
     }
@@ -1023,15 +1352,20 @@ impl crate::desktop::Backend for OffscreenBackend {
         crate::paint::Painter::Gpu(&mut self.gpu)
     }
     fn present(&mut self, _: &[Rect], _: std::time::Duration) -> io::Result<()> {
+        self.last_wait = std::time::Duration::ZERO;
         if let Some(fence) = self.gpu.finish()? {
             let started = std::time::Instant::now();
             let mut fds = [crystal_sys::poll::PollFd::readable(
                 crystal_sys::fd::AsFd::as_fd(&fence),
             )];
             crystal_sys::poll::wait(&mut fds, None)?;
-            self.waited += started.elapsed();
+            self.last_wait = started.elapsed();
+            self.waited += self.last_wait;
         }
         Ok(())
+    }
+    fn gpu_time(&self) -> Option<std::time::Duration> {
+        Some(self.last_wait)
     }
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
         self.gpu.client_buffer_formats()
@@ -1439,6 +1773,118 @@ mod tests {
         }
     }
 
+    /// Typing into a window over another one leaves the backdrop of its
+    /// live glass as it was: the blur is reused, and the frame is the same
+    /// as one blurred from scratch. Moving the window changes the backdrop
+    /// and blurs again.
+    #[test]
+    fn live_glass_reuses_an_unchanged_backdrop() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (480, 360);
+        let open = || {
+            let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+            gpu.add_offscreen_target().unwrap();
+            let mut desktop = DesktopState::new(w, h);
+            desktop.set_blur_radius(28);
+            (OffscreenBackend::new(gpu), desktop)
+        };
+        let (mut warm, mut warm_desktop) = open();
+        let mut layers = scene(w, h, 150);
+        warm_desktop.set_layers(layers.clone());
+        warm_desktop.render(&mut warm).unwrap();
+        let backdrops = |backend: &OffscreenBackend| {
+            backend
+                .gpu
+                .blur
+                .iter()
+                .map(|pair| pair.backdrop)
+                .collect::<Vec<_>>()
+        };
+        let before = backdrops(&warm);
+        assert!(before.iter().any(Option::is_some), "no live glass to reuse");
+        // New text in the front window only.
+        let front = &mut layers[3];
+        let mut pixels = front.pixels.to_vec();
+        pixels[20 * front.width as usize + 30] = 0xffff_ffff;
+        front.pixels = pixels.into();
+        front.history = front.history.after(Rect {
+            x: 30,
+            y: 20,
+            width: 1,
+            height: 1,
+        });
+        warm_desktop.set_layers(layers.clone());
+        warm_desktop.render(&mut warm).unwrap();
+        assert_eq!(backdrops(&warm), before, "the blur was not reused");
+        let (mut cold, mut cold_desktop) = open();
+        cold_desktop.set_layers(layers.clone());
+        cold_desktop.render(&mut cold).unwrap();
+        assert_eq!(
+            warm.gpu.read_target(0).unwrap(),
+            cold.gpu.read_target(0).unwrap(),
+            "a reused blur differs from a fresh one"
+        );
+        // Moving the window moves what lies under its glass.
+        layers[3].x += 8;
+        warm_desktop.set_layers(layers);
+        warm_desktop.render(&mut warm).unwrap();
+        assert_ne!(backdrops(&warm), before);
+    }
+
+    /// Fills are clears, which ignore the scissor: they must still keep to
+    /// the clip.
+    #[test]
+    fn fills_stay_inside_the_clip() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (32, 32);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        gpu.clear_to_black().unwrap();
+        let clip = Rect {
+            x: 4,
+            y: 6,
+            width: 10,
+            height: 8,
+        };
+        gpu.prepare(vec![clip], &[], &GlassCache::default())
+            .unwrap();
+        gpu.set_clip(clip);
+        gpu.fill(
+            Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            0x8040_2010,
+        );
+        gpu.finish().unwrap();
+        let pixels = gpu.read_target(0).unwrap();
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let inside = (4..14).contains(&x) && (6..14).contains(&y);
+                let expected = if inside { 0x8040_2010 } else { 0xff00_0000 };
+                assert_eq!(
+                    pixels[(y as u32 * w + x as u32) as usize],
+                    expected,
+                    "({x}, {y})"
+                );
+            }
+        }
+    }
+
     /// What the display reads from a scan-out target (the exported dma-buf,
     /// imported again with its modifier) must be the frame the GPU drew.
     #[test]
@@ -1512,5 +1958,208 @@ mod shader_tests {
             );
         }
         let _ = std::fs::remove_file(output);
+    }
+}
+
+/// Frame costs of typical 1080p scenes on the GPU, for before/after
+/// comparisons: `cargo test --release -p crystal-comp bench_frames --
+/// --ignored --nocapture`. GPU times follow the GPU clock, which the driver
+/// changes freely; compare runs made back to back.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::desktop::{DecorationMetadata, DesktopState, InputEvent, LayerKind};
+    use crystal_renderer::{GlassKind, GlassRegion};
+
+    fn layer(id: u64, kind: LayerKind, rect: Rect, color: u32, glass: bool) -> SurfaceLayer {
+        SurfaceLayer {
+            client_id: id,
+            surface_id: 1,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            pixels: vec![color; (rect.width * rect.height) as usize].into(),
+            kind,
+            argb: kind != LayerKind::Wallpaper,
+            decoration: (kind == LayerKind::Application).then(|| DecorationMetadata {
+                title: format!("Window {id}"),
+                app_id: "crystal-onyx".into(),
+                focused: id == 4,
+                buffer_size: Some((rect.width, rect.height)),
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: if glass {
+                vec![GlassRegion {
+                    rect: Rect { x: 0, y: 0, ..rect },
+                    radius: 0,
+                    kind: GlassKind::Onyx,
+                }]
+                .into()
+            } else {
+                Vec::new().into()
+            },
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_frames() {
+        let device = Device::open(None, false).unwrap();
+        let (w, h) = (1920u32, 1080u32);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let mut backend = OffscreenBackend::new(gpu);
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_blur_radius(28);
+        let wallpaper: Vec<u32> = (0..w * h)
+            .map(|i| 0xff00_0000 | ((i % w) * 255 / w) << 16 | ((i / w) * 255 / h) << 8)
+            .collect();
+        let mut wall = layer(
+            1,
+            LayerKind::Wallpaper,
+            Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            0,
+            false,
+        );
+        wall.pixels = wallpaper.into();
+        let back = layer(
+            3,
+            LayerKind::Application,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 900,
+                height: 650,
+            },
+            0x6020_3040,
+            true,
+        );
+        let front = layer(
+            4,
+            LayerKind::Application,
+            Rect {
+                x: 700,
+                y: 300,
+                width: 900,
+                height: 600,
+            },
+            0x5010_1010,
+            true,
+        );
+        let panel = layer(
+            5,
+            LayerKind::Panel,
+            Rect {
+                x: 0,
+                y: h as i32 - 48,
+                width: w,
+                height: 48,
+            },
+            0x4010_1018,
+            false,
+        );
+        let layers = |x: i32| {
+            vec![
+                wall.clone(),
+                back.clone(),
+                SurfaceLayer { x, ..front.clone() },
+                panel.clone(),
+            ]
+        };
+        let measure =
+            |label: &str,
+             desktop: &mut DesktopState,
+             backend: &mut OffscreenBackend,
+             step: &mut dyn FnMut(&mut DesktopState, &mut OffscreenBackend, u32)| {
+                let mut gpu_total = 0.0;
+                let mut cpu_total = 0.0;
+                let n = 40;
+                for i in 0..n + 5 {
+                    step(desktop, backend, i);
+                    let started = std::time::Instant::now();
+                    desktop.render(backend).unwrap();
+                    let all = started.elapsed().as_secs_f64() * 1000.0;
+                    let gpu = backend.last_wait.as_secs_f64() * 1000.0;
+                    if i >= 5 {
+                        gpu_total += gpu;
+                        cpu_total += all - gpu;
+                    }
+                }
+                eprintln!(
+                    "{label}: gpu {:.3} ms, cpu {:.3} ms",
+                    gpu_total / n as f64,
+                    cpu_total / n as f64
+                );
+            };
+        desktop.set_layers(layers(700));
+        desktop.render(&mut backend).unwrap();
+        measure("full redraw", &mut desktop, &mut backend, &mut |d, b, i| {
+            b.gpu.targets.iter_mut().for_each(|t| t.fresh = true);
+            d.handle_input(InputEvent::PointerMotion {
+                x: 10.0 + f64::from(i % 2),
+                y: 10.0,
+            });
+        });
+        measure(
+            "pointer over glass",
+            &mut desktop,
+            &mut backend,
+            &mut |d, _, i| {
+                d.handle_input(InputEvent::PointerMotion {
+                    x: 500.0 + f64::from(i * 3),
+                    y: 400.0,
+                });
+            },
+        );
+        measure("window drag", &mut desktop, &mut backend, &mut |d, _, i| {
+            d.set_layers(layers(700 + (i as i32 % 20) * 4));
+        });
+        let mut typed = SurfaceLayer {
+            x: 700,
+            ..front.clone()
+        };
+        measure(
+            "typing in live-glass window",
+            &mut desktop,
+            &mut backend,
+            &mut |d, _, i| {
+                let line = Rect {
+                    x: 20 + (i as i32 % 40) * 9,
+                    y: 200,
+                    width: 9,
+                    height: 18,
+                };
+                typed.history = typed.history.after(line);
+                typed.pixels = typed.pixels.to_vec().into();
+                d.set_layers(vec![
+                    wall.clone(),
+                    back.clone(),
+                    typed.clone(),
+                    panel.clone(),
+                ]);
+            },
+        );
+        desktop.set_blur_radius(0);
+        measure(
+            "full redraw no blur",
+            &mut desktop,
+            &mut backend,
+            &mut |d, b, i| {
+                b.gpu.targets.iter_mut().for_each(|t| t.fresh = true);
+                d.handle_input(InputEvent::PointerMotion {
+                    x: 10.0 + f64::from(i % 2),
+                    y: 10.0,
+                });
+            },
+        );
     }
 }

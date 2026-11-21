@@ -10,9 +10,11 @@
 //! popover or the banner moves.
 
 use crystal_ui::apps;
+mod clipboard;
 mod menu;
 mod notify;
 mod quick;
+mod radios;
 mod recent;
 mod start;
 mod status;
@@ -38,6 +40,7 @@ use crystal_ui::{
 };
 use notify::{Banner, Notification, Notifications};
 use status::Status;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -61,12 +64,19 @@ pub mod protocol {
     pub const SHELL_REQ_LOGOUT: u16 = 12;
     pub const SHELL_REQ_SET_LAYOUT_MODE: u16 = 13;
     pub const SHELL_REQ_SET_FLOATING: u16 = 14;
+    pub const SHELL_REQ_CLIPBOARD_PASTE: u16 = 15;
+    pub const SHELL_REQ_CLIPBOARD_PIN: u16 = 16;
+    pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
+    pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
     pub const SHELL_EVT_STATE: u16 = 2;
     pub const SHELL_EVT_OPEN_PANEL: u16 = 3;
     pub const SHELL_EVT_WINDOW_MENU: u16 = 4;
+    pub const SHELL_EVT_CLIPBOARD_CLEAR: u16 = 5;
+    pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
+    pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -84,6 +94,10 @@ pub mod protocol {
         (SHELL_REQ_LOGOUT, "logout"),
         (SHELL_REQ_SET_LAYOUT_MODE, "set_layout_mode"),
         (SHELL_REQ_SET_FLOATING, "set_floating"),
+        (SHELL_REQ_CLIPBOARD_PASTE, "clipboard_paste"),
+        (SHELL_REQ_CLIPBOARD_PIN, "clipboard_pin"),
+        (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
+        (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -91,6 +105,9 @@ pub mod protocol {
         (SHELL_EVT_STATE, "state"),
         (SHELL_EVT_OPEN_PANEL, "open_panel"),
         (SHELL_EVT_WINDOW_MENU, "window_menu"),
+        (SHELL_EVT_CLIPBOARD_CLEAR, "clipboard_clear"),
+        (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
+        (SHELL_EVT_WINDOW_ICON, "window_icon"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -102,6 +119,7 @@ pub mod protocol {
     pub const PANEL_CLOSE: u32 = 5;
     pub const PANEL_MENU: u32 = 6;
     pub const PANEL_USAGE: u32 = 7;
+    pub const PANEL_CLIPBOARD: u32 = 8;
 
     /// `state.phone` modes.
     pub const PHONE_OFF: u32 = 0;
@@ -133,6 +151,10 @@ pub mod protocol {
 
 /// Shell surfaces. The taskbar is the run loop's primary surface.
 pub const TASKBAR: SurfaceId = SurfaceId::PRIMARY;
+/// Most app logos kept (48×48 ARGB, 9 KiB each).
+const MAX_LOGOS: usize = 48;
+/// Start search loads logos for at most this many results (more than fit).
+const MAX_START_LOGOS: usize = 24;
 pub const WALLPAPER: SurfaceId = SurfaceId(1);
 pub const START: SurfaceId = SurfaceId(2);
 pub const QUICK: SurfaceId = SurfaceId(3);
@@ -141,6 +163,7 @@ pub const BANNER: SurfaceId = SurfaceId(5);
 pub const CENTRE: SurfaceId = SurfaceId(6);
 pub const STATUS_STRIP: SurfaceId = SurfaceId(7);
 pub const USAGE: SurfaceId = SurfaceId(8);
+pub const CLIPBOARD: SurfaceId = SurfaceId(9);
 
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
@@ -164,7 +187,7 @@ const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
 const SOURCE_PULSE: u32 = 3;
 const SOURCE_NOTIFY: u32 = 4;
-const SOURCE_WIFI: u32 = 5;
+const SOURCE_RADIOS: u32 = 5;
 const SOURCE_ROUTE: u32 = 6;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
@@ -251,6 +274,11 @@ pub enum Msg {
     Collapse(String),
     ClearApp(String),
     ClearAll,
+    /// Clipboard history actions (`Super+V`).
+    ClipboardPaste(u64),
+    ClipboardPin(u64, bool),
+    ClipboardDelete(u64),
+    ClipboardClear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,9 +289,17 @@ pub enum Panel {
     Centre,
     /// CPU and memory, with the apps using the most.
     Usage,
+    /// Windows 11-style clipboard history (`Super+V`).
+    Clipboard,
 }
 
-const PANELS: [Panel; 4] = [Panel::Start, Panel::Quick, Panel::Centre, Panel::Usage];
+const PANELS: [Panel; 5] = [
+    Panel::Start,
+    Panel::Quick,
+    Panel::Centre,
+    Panel::Usage,
+    Panel::Clipboard,
+];
 
 /// A popover surface's fade (opacity 0–1) and the 8px rise that goes with it.
 #[derive(Clone, Copy, Debug)]
@@ -335,6 +371,13 @@ pub struct Shell {
     system_session: bool,
     pub apps: Vec<AppEntry>,
     pub windows: Vec<Window>,
+    /// App logos by taskbar key, loaded once when a window of the app
+    /// first appears (`None`: the app has no PNG logo). Bounded by
+    /// [`MAX_LOGOS`].
+    pub logos: HashMap<String, Option<crystal_ui::appicon::AppLogo>>,
+    /// Icons windows set for themselves (`xdg_toplevel_icon_v1`), shown
+    /// for apps without a logo. Only open windows keep one.
+    pub window_icons: HashMap<(u64, u32), crystal_ui::appicon::AppLogo>,
     pub focus: (u64, u32),
     pub workspace: u32,
     pub occupancy: u16,
@@ -346,7 +389,8 @@ pub struct Shell {
     dock_y: Option<i32>,
     pub output: (u32, u32),
     pub status: Status,
-    wifi_status: Option<crystal_ui::wifi::Status>,
+    /// NetworkManager, BlueZ, and logind on the system bus.
+    radios: Option<radios::Radios>,
     route_status: Option<crystal_sys::route::Monitor>,
     uevents: Option<crystal_sys::uevent::UeventSocket>,
     /// Whether uevents wake the shell. After one batch the socket leaves the
@@ -361,6 +405,8 @@ pub struct Shell {
     quick_popover: Popover,
     centre_popover: Popover,
     usage_popover: Popover,
+    clipboard_popover: Popover,
+    pub clipboard: clipboard::ClipboardState,
     pub usage: usage::Usage,
     pub start: start::StartState,
     pub menu: Option<MenuState<menu::Action>>,
@@ -438,6 +484,23 @@ impl Shell {
             .unwrap_or(self.quick().brightness)
     }
 
+    /// Wi-Fi's switch as NetworkManager reports it, else the config.
+    pub fn wifi_on(&self) -> bool {
+        self.radios
+            .as_ref()
+            .and_then(radios::Radios::wifi_on)
+            .unwrap_or(self.quick().wifi)
+    }
+
+    /// Bluetooth's switch as BlueZ reports it; `None` when no adapter or
+    /// bluetoothd is available (deterministic sessions use the config).
+    pub fn bluetooth_on(&self) -> Option<bool> {
+        match &self.radios {
+            Some(radios) => radios.bluetooth_on(),
+            None => Some(self.quick().bluetooth),
+        }
+    }
+
     /// Shown volume: the dragged value, the sink, or the config.
     pub fn volume(&self) -> u8 {
         self.dragging_volume
@@ -485,12 +548,54 @@ impl Shell {
         }
     }
 
-    fn apply_wifi_from_config(&self) {
-        if self.quick().wifi != self.applied_quick.wifi
-            && let Some(status) = &self.wifi_status
-            && let Err(error) = status.set_connected(self.quick().wifi)
+    /// Switches the radios that another program (Refract, the CLI) changed
+    /// in the configuration.
+    fn apply_wifi_from_config(&mut self) {
+        let quick = *self.quick();
+        let applied = self.applied_quick;
+        let Some(radios) = &mut self.radios else {
+            return;
+        };
+        if quick.wifi != applied.wifi
+            && radios.wifi_on() != Some(quick.wifi)
+            && let Err(error) = radios.set_wifi(quick.wifi)
         {
             eprintln!("crystal-shell: failed to change Wi-Fi state: {error}");
+        }
+        if quick.bluetooth != applied.bluetooth
+            && radios.bluetooth_on() != Some(quick.bluetooth)
+            && let Err(error) = radios.set_bluetooth(quick.bluetooth)
+        {
+            eprintln!("crystal-shell: failed to change Bluetooth state: {error}");
+        }
+    }
+
+    /// Follows radio changes made elsewhere (nmcli, rfkill, another
+    /// session) so the config, and with it Refract, agrees with the services.
+    fn mirror_radios(&mut self) {
+        let Some(radios) = &self.radios else {
+            return;
+        };
+        let wifi = radios.wifi_on();
+        let bluetooth = radios.bluetooth_on();
+        let quick = *self.quick();
+        if wifi.is_some_and(|on| on != quick.wifi)
+            || bluetooth.is_some_and(|on| on != quick.bluetooth)
+        {
+            self.save_quick(|quick| {
+                quick.wifi = wifi.unwrap_or(quick.wifi);
+                quick.bluetooth = bluetooth.unwrap_or(quick.bluetooth);
+            });
+        }
+    }
+
+    fn set_brightness(&mut self, percent: u8) {
+        let result = match &mut self.radios {
+            Some(radios) => radios.set_brightness(percent),
+            None => status::set_brightness(percent),
+        };
+        if let Err(error) = result {
+            eprintln!("crystal-shell: cannot set brightness: {error}");
         }
     }
 
@@ -506,9 +611,9 @@ impl Shell {
             eprintln!("crystal-shell: failed to change volume: {error}");
         }
         if quick.brightness != self.applied_quick.brightness
-            && let Err(error) = status::set_brightness(quick.brightness)
+            && self.status.brightness != Some(quick.brightness)
         {
-            eprintln!("crystal-shell: cannot set brightness: {error}");
+            self.set_brightness(quick.brightness);
         }
         self.applied_quick = quick;
     }
@@ -634,7 +739,7 @@ impl Shell {
         let (width, height) = (self.output.0 as i32, self.output.1 as i32);
         let panel_width = self.popover_surface_width(panel) as i32 - SHADOW_SIDE * 2;
         let x = match panel {
-            Panel::Start | Panel::Centre => (width - panel_width) / 2,
+            Panel::Start | Panel::Centre | Panel::Clipboard => (width - panel_width) / 2,
             Panel::Quick | Panel::Usage => width - Theme::TASKBAR_MARGIN as i32 - panel_width,
         };
         if panel == Panel::Centre || (panel == Panel::Quick && compact) {
@@ -668,6 +773,7 @@ impl Shell {
             Panel::Start => Theme::START_WIDTH,
             Panel::Quick => Theme::QUICK_SETTINGS_WIDTH,
             Panel::Usage => USAGE_WIDTH,
+            Panel::Clipboard => clipboard::WIDTH,
         };
         width + SHADOW_SIDE as u32 * 2
     }
@@ -678,6 +784,7 @@ impl Shell {
             Panel::Quick => &self.quick_popover,
             Panel::Centre => &self.centre_popover,
             Panel::Usage => &self.usage_popover,
+            Panel::Clipboard => &self.clipboard_popover,
         }
     }
 
@@ -687,6 +794,7 @@ impl Shell {
             Panel::Quick => &mut self.quick_popover,
             Panel::Centre => &mut self.centre_popover,
             Panel::Usage => &mut self.usage_popover,
+            Panel::Clipboard => &mut self.clipboard_popover,
         }
     }
 
@@ -720,6 +828,14 @@ impl Shell {
             }
             if open && which == Panel::Start {
                 self.start.open(self.compact());
+            }
+            if !open && which == Panel::Start {
+                // Logos only Start's results used are not needed any more.
+                self.trim_logos();
+            }
+            if open && which == Panel::Clipboard {
+                self.clipboard.open();
+                cx.invalidate_surface(CLIPBOARD, Redraw::View);
             }
             if which == Panel::Centre {
                 if open {
@@ -1090,6 +1206,7 @@ impl Shell {
             (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
             (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
             (false, Some(Panel::Usage)) => (protocol::PANEL_USAGE, false),
+            (false, Some(Panel::Clipboard)) => (protocol::PANEL_CLIPBOARD, true),
             (false, None) => (protocol::PANEL_CLOSE, false),
         };
         if !force && self.sent_panel == Some((panel, keyboard)) {
@@ -1098,10 +1215,10 @@ impl Shell {
         self.sent_panel = Some((panel, keyboard));
         let mut args = vec![WireArg::Uint(panel)];
         args.push(if keyboard {
-            WireArg::Surface(if panel == protocol::PANEL_MENU {
-                MENU
-            } else {
-                START
+            WireArg::Surface(match panel {
+                protocol::PANEL_MENU => MENU,
+                protocol::PANEL_CLIPBOARD => CLIPBOARD,
+                _ => START,
             })
         } else {
             WireArg::Uint(0)
@@ -1198,6 +1315,9 @@ impl Shell {
         let layout = reader.uint()?;
         let occupancy = reader.uint()? as u16;
         let phone = reader.uint()?;
+        // The window list is complete: drop icons of closed windows.
+        let open: std::collections::HashSet<_> = self.windows.iter().map(Window::id).collect();
+        self.window_icons.retain(|id, _| open.contains(id));
         let prev_phone = self.phone;
         let output_changed = output != self.output;
         self.workspace = workspace;
@@ -1234,6 +1354,11 @@ impl Shell {
                     USAGE,
                     self.usage_popover.mapped,
                     self.popover_surface_width(Panel::Usage),
+                ),
+                (
+                    CLIPBOARD,
+                    self.clipboard_popover.mapped,
+                    self.popover_surface_width(Panel::Clipboard),
                 ),
             ];
             for (id, mapped, width) in popover_sizes {
@@ -1279,6 +1404,7 @@ impl Shell {
                     "quick-settings" => Panel::Quick,
                     "centre" => Panel::Centre,
                     "usage" => Panel::Usage,
+                    "clipboard" => Panel::Clipboard,
                     _ => Panel::Start,
                 };
                 self.set_panel(Some(panel), cx);
@@ -1297,10 +1423,11 @@ impl Shell {
         let workspace = reader.uint()?;
         let minimized = reader.uint()? != 0;
         let title = reader.string()?.chars().take(256).collect();
-        let app_id = reader.string()?.chars().take(256).collect();
+        let app_id: String = reader.string()?.chars().take(256).collect();
         let maximized = reader.uint()? != 0;
         let fullscreen = reader.uint()? != 0;
         let floating = reader.uint()? != 0;
+        self.load_logo(&app_id);
         if self.windows.len() < 512 {
             self.windows.push(Window {
                 client,
@@ -1315,6 +1442,119 @@ impl Shell {
             });
         }
         Ok(())
+    }
+
+    /// A window's own icon: its pixels, else its stock icon name resolved
+    /// from the icon theme.
+    fn on_window_icon(&mut self, body: &[u8]) -> Result<()> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let surface = reader.uint()?;
+        let name = reader.string()?.to_owned();
+        let size = reader.uint()?;
+        let bytes = reader.array()?;
+        let pixels: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| u32::from_ne_bytes(*pixel))
+            .collect();
+        let logo = if size > 0 && size <= 256 && pixels.len() == (size * size) as usize {
+            Some(crystal_ui::appicon::AppLogo {
+                width: size,
+                height: size,
+                pixels: pixels.into(),
+            })
+        } else if !name.is_empty() && !self.deterministic {
+            crystal_ui::appicon::load(&name)
+        } else {
+            None
+        };
+        match logo {
+            Some(logo) if self.window_icons.len() < 512 => {
+                self.window_icons.insert((client, surface), logo);
+            }
+            _ => {
+                self.window_icons.remove(&(client, surface));
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads the logo of the app behind a window with `app_id`, once. The
+    /// desktop entry's `Icon=` comes first, then the app id itself (many
+    /// apps name their icon after it).
+    fn load_logo(&mut self, app_id: &str) {
+        let app = apps::app_for_window(&self.apps, app_id).cloned();
+        let key = app
+            .as_ref()
+            .map_or_else(|| app_id.to_lowercase(), |app| app.id.clone());
+        self.ensure_logo(key, app.as_ref(), Some(app_id));
+    }
+
+    /// Loads `key`'s logo unless it is cached, or a Crystal app.
+    fn ensure_logo(&mut self, key: String, app: Option<&AppEntry>, app_id: Option<&str>) {
+        // Deterministic runs (goldens) must not depend on the host's icons.
+        if self.deterministic
+            || key.is_empty()
+            || key.starts_with("crystal.")
+            || self.logos.contains_key(&key)
+        {
+            return;
+        }
+        if self.logos.len() >= MAX_LOGOS {
+            self.trim_logos();
+        }
+        let logo = app
+            .and_then(|app| app.icon.as_deref())
+            .and_then(crystal_ui::appicon::load)
+            .or_else(|| app_id.and_then(crystal_ui::appicon::load));
+        self.logos.insert(key, logo);
+    }
+
+    /// The taskbar keys of apps with open windows.
+    fn window_app_keys(&self) -> Vec<String> {
+        self.windows
+            .iter()
+            .map(|w| {
+                apps::app_for_window(&self.apps, &w.app_id)
+                    .map_or_else(|| w.app_id.to_lowercase(), |app| app.id.clone())
+            })
+            .collect()
+    }
+
+    /// Drops every logo but those of open windows and of the results Start
+    /// shows now.
+    fn trim_logos(&mut self) {
+        let mut keep = self.window_app_keys();
+        if self.panel() == Some(Panel::Start) {
+            keep.extend(
+                self.start_result_apps()
+                    .map(|index| self.apps[index].id.clone()),
+            );
+        }
+        self.logos.retain(|key, _| keep.contains(key));
+    }
+
+    /// Indices of the apps in Start's first [`MAX_START_LOGOS`] results.
+    fn start_result_apps(&self) -> impl Iterator<Item = usize> + '_ {
+        self.start
+            .items(&self.apps, self.compact())
+            .into_iter()
+            .filter_map(|item| match item {
+                start::Item::App(index) => Some(index),
+                _ => None,
+            })
+            .take(MAX_START_LOGOS)
+    }
+
+    /// Loads logos for the apps Start's search shows (after each edit).
+    fn load_start_logos(&mut self) {
+        let indices: Vec<usize> = self.start_result_apps().collect();
+        for index in indices {
+            let app = self.apps[index].clone();
+            self.ensure_logo(app.id.clone(), Some(&app), None);
+        }
     }
 
     fn on_window_menu(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
@@ -1351,6 +1591,12 @@ impl Shell {
                 self.close_menu(cx);
                 if self.panel() != Some(Panel::Centre) {
                     self.set_panel(Some(Panel::Centre), cx);
+                }
+            }
+            protocol::PANEL_CLIPBOARD => {
+                self.close_menu(cx);
+                if self.panel() != Some(Panel::Clipboard) {
+                    self.set_panel(Some(Panel::Clipboard), cx);
                 }
             }
             protocol::PANEL_SWITCHER => {
@@ -1656,13 +1902,77 @@ impl Shell {
                 });
             }
             Key::Backspace => self.start.backspace(),
+            Key::Raw(47) if key.modifiers.ctrl => {
+                cx.request_clipboard();
+                return Redraw::None;
+            }
             _ => {
                 if let Some(text) = key.text {
                     self.start.type_char(text);
                 }
             }
         }
+        self.load_start_logos();
         Redraw::View
+    }
+
+    fn on_clipboard_key(&mut self, key: &KeyEvent, cx: &mut UpdateCx) -> Redraw {
+        let count = self.clipboard.items.len();
+        match key.key {
+            Key::Escape => {
+                self.set_panel(None, cx);
+                return Redraw::None;
+            }
+            Key::Enter => {
+                if let Some(item) = self.clipboard.selected_item().cloned() {
+                    self.paste_clipboard_item(item.id, cx);
+                }
+                return Redraw::None;
+            }
+            Key::Down | Key::Tab if count > 0 => {
+                self.clipboard.selected = (self.clipboard.selected + 1) % count;
+            }
+            Key::Up if count > 0 => {
+                self.clipboard.selected = (self.clipboard.selected + count - 1) % count;
+            }
+            Key::Delete | Key::Backspace => {
+                if let Some(item) = self.clipboard.selected_item().cloned() {
+                    self.request(
+                        cx,
+                        protocol::SHELL_REQ_CLIPBOARD_DELETE,
+                        vec![
+                            WireArg::Uint(item.id as u32),
+                            WireArg::Uint((item.id >> 32) as u32),
+                        ],
+                    );
+                }
+            }
+            _ => {}
+        }
+        Redraw::View
+    }
+
+    fn paste_clipboard_item(&mut self, id: u64, cx: &mut UpdateCx) {
+        self.set_panel(None, cx);
+        self.request(
+            cx,
+            protocol::SHELL_REQ_CLIPBOARD_PASTE,
+            vec![WireArg::Uint(id as u32), WireArg::Uint((id >> 32) as u32)],
+        );
+    }
+
+    fn on_clipboard_item(&mut self, body: &[u8]) -> Result<()> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let pinned = reader.uint()? != 0;
+        let text = reader.string()?.to_owned();
+        if self.clipboard.items.len() < 64 {
+            self.clipboard
+                .items
+                .push(clipboard::ClipboardItem { id, text, pinned });
+            self.clipboard.clamp_selection();
+        }
+        Ok(())
     }
 }
 
@@ -1678,6 +1988,7 @@ impl App for Shell {
             START => start::view(self),
             QUICK => quick::view(self),
             USAGE => usage::view(self),
+            CLIPBOARD => clipboard::view(self),
             MENU => self.menu.as_ref().map_or_else(
                 || Node::column(crystal_ui::layout::Column::new(Vec::new())),
                 |menu| {
@@ -1816,9 +2127,21 @@ impl App for Shell {
             Msg::StartPower => self.power_menu(Panel::Start, cx),
             Msg::QuickPower => self.power_menu(Panel::Quick, cx),
             Msg::Toggle(toggle) => {
+                let wifi = !self.wifi_on();
+                let bluetooth = !self.bluetooth_on().unwrap_or(self.quick().bluetooth);
+                // Switch the service; its signal confirms the change to every
+                // surface. The config records the choice for the next start.
+                let result = match (&mut self.radios, toggle) {
+                    (Some(radios), Toggle::Wifi) => radios.set_wifi(wifi),
+                    (Some(radios), Toggle::Bluetooth) => radios.set_bluetooth(bluetooth),
+                    _ => Ok(()),
+                };
+                if let Err(error) = result {
+                    eprintln!("crystal-shell: cannot switch the radio: {error}");
+                }
                 self.save_quick(|quick| match toggle {
-                    Toggle::Wifi => quick.wifi = !quick.wifi,
-                    Toggle::Bluetooth => quick.bluetooth = !quick.bluetooth,
+                    Toggle::Wifi => quick.wifi = wifi,
+                    Toggle::Bluetooth => quick.bluetooth = bluetooth,
                     Toggle::DoNotDisturb => quick.do_not_disturb = !quick.do_not_disturb,
                     Toggle::PowerSaver => quick.power_saver = !quick.power_saver,
                 });
@@ -1833,9 +2156,7 @@ impl App for Shell {
                 let percent = (min + fraction * (100.0 - min)).round() as u8;
                 if self.dragging_brightness != Some(percent) {
                     self.dragging_brightness = Some(percent);
-                    if let Err(error) = status::set_brightness(percent) {
-                        eprintln!("crystal-shell: cannot set brightness: {error}");
-                    }
+                    self.set_brightness(percent);
                 }
             }
             Msg::BrightnessDone => {
@@ -1932,6 +2253,34 @@ impl App for Shell {
                 self.notifications.clear();
                 self.after_list_change(cx);
             }
+            Msg::ClipboardPaste(id) => {
+                self.paste_clipboard_item(id, cx);
+                return Redraw::None;
+            }
+            Msg::ClipboardPin(id, pinned) => {
+                self.request(
+                    cx,
+                    protocol::SHELL_REQ_CLIPBOARD_PIN,
+                    vec![
+                        WireArg::Uint(id as u32),
+                        WireArg::Uint((id >> 32) as u32),
+                        WireArg::Uint(u32::from(pinned)),
+                    ],
+                );
+                return Redraw::None;
+            }
+            Msg::ClipboardDelete(id) => {
+                self.request(
+                    cx,
+                    protocol::SHELL_REQ_CLIPBOARD_DELETE,
+                    vec![WireArg::Uint(id as u32), WireArg::Uint((id >> 32) as u32)],
+                );
+                return Redraw::None;
+            }
+            Msg::ClipboardClear => {
+                self.request(cx, protocol::SHELL_REQ_CLIPBOARD_CLEAR, Vec::new());
+                return Redraw::None;
+            }
         }
         Redraw::View
     }
@@ -1973,12 +2322,28 @@ impl App for Shell {
                 Ok(())
             }
             protocol::SHELL_EVT_WINDOW => self.on_window(body),
+            protocol::SHELL_EVT_WINDOW_ICON => self.on_window_icon(body),
             protocol::SHELL_EVT_STATE => self.on_state(body, cx),
             protocol::SHELL_EVT_OPEN_PANEL => crystal_wayland::Reader::new(body)
                 .uint()
                 .map(|panel| self.on_open_panel(panel, cx))
                 .map_err(Into::into),
             protocol::SHELL_EVT_WINDOW_MENU => self.on_window_menu(body, cx),
+            protocol::SHELL_EVT_CLIPBOARD_CLEAR => {
+                self.clipboard.items.clear();
+                self.clipboard.clamp_selection();
+                if self.clipboard_popover.mapped {
+                    cx.invalidate_surface(CLIPBOARD, Redraw::View);
+                }
+                Ok(())
+            }
+            protocol::SHELL_EVT_CLIPBOARD_ITEM => {
+                let res = self.on_clipboard_item(body);
+                if self.clipboard_popover.mapped {
+                    cx.invalidate_surface(CLIPBOARD, Redraw::View);
+                }
+                res
+            }
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -2008,15 +2373,36 @@ impl App for Shell {
             cx.invalidate_surface(START, redraw);
             return Some(Redraw::None);
         }
+        if surface == CLIPBOARD && self.panel() == Some(Panel::Clipboard) {
+            let redraw = self.on_clipboard_key(key, cx);
+            if redraw != Redraw::None {
+                cx.invalidate_surface(CLIPBOARD, redraw);
+            }
+            return Some(Redraw::None);
+        }
         None
+    }
+
+    fn on_clipboard(&mut self, text: String, cx: &mut UpdateCx) -> Redraw {
+        if self.panel() == Some(Panel::Start) {
+            for ch in text.chars() {
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                self.start.type_char(ch);
+            }
+            self.load_start_logos();
+            cx.invalidate_surface(START, Redraw::View);
+        }
+        Redraw::None
     }
 
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
         sources.push(Source::new(SOURCE_CONFIG, self.config_watcher.as_fd()));
         sources.push(Source::new(SOURCE_NOTIFY, self.notification_waker.as_fd()));
-        if let Some(wifi) = &self.wifi_status {
-            sources.push(Source::new(SOURCE_WIFI, wifi.as_fd()));
+        if let Some(fd) = self.radios.as_ref().and_then(radios::Radios::fd) {
+            sources.push(Source::new(SOURCE_RADIOS, fd));
         }
         if let Some(route) = &self.route_status {
             sources.push(Source::new(SOURCE_ROUTE, route.as_fd()));
@@ -2045,16 +2431,15 @@ impl App for Shell {
                 }
                 Redraw::View
             }
-            SOURCE_WIFI | SOURCE_ROUTE => {
-                if source_id == SOURCE_WIFI {
-                    match self
-                        .wifi_status
-                        .as_mut()
-                        .map(crystal_ui::wifi::Status::ready)
-                    {
-                        Some(Ok(true)) => {}
-                        Some(Err(_)) => self.wifi_status = None,
-                        _ => return Redraw::None,
+            SOURCE_RADIOS | SOURCE_ROUTE => {
+                if source_id == SOURCE_RADIOS {
+                    if !self.radios.as_mut().is_some_and(radios::Radios::ready) {
+                        return Redraw::None;
+                    }
+                    self.mirror_radios();
+                    self.invalidate_chrome(cx);
+                    if self.panel() == Some(Panel::Quick) {
+                        cx.invalidate_surface(QUICK, Redraw::View);
                     }
                 } else {
                     match self
@@ -2067,11 +2452,8 @@ impl App for Shell {
                         _ => return Redraw::None,
                     }
                 }
-                let ssid = self
-                    .wifi_status
-                    .as_ref()
-                    .and_then(|wifi| wifi.ssid.as_deref());
-                if self.status.refresh_network(ssid) {
+                let network = self.radios.as_ref().and_then(radios::Radios::network);
+                if self.status.refresh_network(network) {
                     self.invalidate_chrome(cx);
                     cx.invalidate_surface(QUICK, Redraw::View);
                 }
@@ -2192,6 +2574,13 @@ impl App for Shell {
             self.pulse = crystal_ui::pulse::Subscription::connect().ok();
             changed |= self.status.refresh_sink();
         }
+        if self
+            .radios
+            .as_mut()
+            .is_some_and(radios::Radios::reconnect_if_lost)
+        {
+            changed = true;
+        }
         self.check_auto_saver();
         if !self.compact() && self.usage.sample(&self.apps, self.deterministic) {
             changed = true;
@@ -2247,6 +2636,8 @@ fn main() -> Result<()> {
         system_session: std::env::var_os("CRYSTAL_SYSTEM_SESSION").is_some(),
         apps,
         windows: Vec::new(),
+        logos: HashMap::new(),
+        window_icons: HashMap::new(),
         focus: (0, 0),
         workspace: 0,
         occupancy: 0,
@@ -2257,9 +2648,7 @@ fn main() -> Result<()> {
         dock_fade: Fade::settled(1.0),
         dock_y: None,
         output: (0, 0),
-        wifi_status: (!deterministic)
-            .then(|| crystal_ui::wifi::Status::open().ok())
-            .flatten(),
+        radios: (!deterministic).then(radios::Radios::open),
         route_status: (!deterministic)
             .then(|| crystal_sys::route::Monitor::open().ok())
             .flatten(),
@@ -2277,6 +2666,8 @@ fn main() -> Result<()> {
         quick_popover: Popover::new(QUICK),
         centre_popover: Popover::new(CENTRE),
         usage_popover: Popover::new(USAGE),
+        clipboard_popover: Popover::new(CLIPBOARD),
+        clipboard: clipboard::ClipboardState::default(),
         usage: first_usage,
         start: start::StartState::default(),
         menu: None,

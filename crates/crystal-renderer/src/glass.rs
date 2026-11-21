@@ -11,7 +11,8 @@
 use crate::path::{self, CornerRadii, InnerStroke};
 use crate::theme::rgb_luma;
 use crate::{
-    BlurCache, Canvas, MAX_BLUR_CACHE_ENTRIES, Rect, interpolate_argb, mix, rounded_coverage,
+    BlurCache, Canvas, Divider, LANES, MAX_BLUR_CACHE_ENTRIES, Rect, interpolate_argb, mix,
+    rounded_coverage,
 };
 
 /// Default backdrop Gaussian blur radius from `plan/ui_design_spec.md`.
@@ -131,9 +132,7 @@ pub struct GlassCache {
     overall_luma: f32,
     rebuilds: u64,
     hits: u64,
-    /// Horizontal taps and interpolated rows of the region being
-    /// composited, reused per call.
-    columns: Vec<Tap>,
+    /// Interpolated rows of the region being composited, reused per call.
     lines: RowLines,
 }
 
@@ -202,7 +201,7 @@ impl GlassCache {
         let mut small = downsample(wallpaper, width, height, 4, small_width, small_height);
         if blur_radius > 0 {
             let effective = blur_radius.saturating_mul(scale).min(64);
-            let box_radius = (effective / 4 / 2).max(1) as usize;
+            let box_radius = (effective / 4 / 2).clamp(1, 128) as usize;
             let mut scratch = vec![0u32; small.len()];
             for _ in 0..3 {
                 box_pass(
@@ -400,31 +399,39 @@ impl Canvas<'_> {
             ..
         } = cache;
         let small = &entries[&key];
-        small.column_taps(target.width, columns);
+        let x_mode = if small.factor == 4 {
+            RowX::Factor4 {
+                x0: 0,
+                width: target.width,
+            }
+        } else {
+            small.column_taps(target.width, columns);
+            RowX::Taps(columns)
+        };
         lines.reset();
         let stride = self.width as usize;
         for y in target.y..target.y + target.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y - target.y, small.factor, small.height);
-            let (upper, lower) = lines.pair(small.image(), columns, row);
-            let destination = y as usize * stride;
-            for ((above, below), x) in upper.iter().zip(lower).zip(target.x..) {
-                let coverage = if x >= full_start && x < full_end {
-                    255
-                } else {
-                    mask.coverage(x, y)
-                };
-                if coverage == 0 {
-                    continue;
-                }
-                let blurred = saturate_pixel(crate::lerp_pixel(*above, *below, row.weight), scale);
-                let pixel = &mut self.pixels[destination + x as usize];
-                *pixel = if coverage == 255 {
-                    blurred
-                } else {
-                    mix(*pixel, blurred, coverage)
-                };
-            }
+            let (upper, lower) = lines.pair(small.image(), x_mode, row);
+            let line = &mut self.pixels[y as usize * stride + target.x as usize..]
+                [..target.width as usize];
+            let blurred = |index: usize| {
+                saturate_pixel(
+                    crate::lerp_pixel(upper[index], lower[index], row.weight),
+                    scale,
+                )
+            };
+            mask.compose_row(
+                line,
+                target.x,
+                y,
+                (full_start, full_end),
+                blurred,
+                |pixels, start| {
+                    lerp_saturate_row(pixels, &upper[start..], &lower[start..], row.weight, scale);
+                },
+            );
         }
         self.push_damage(target);
     }
@@ -454,7 +461,6 @@ impl Canvas<'_> {
             small_pixels,
             small_width,
             small_height,
-            columns,
             lines,
             hits,
             ..
@@ -468,32 +474,28 @@ impl Canvas<'_> {
         // the same taps as a region starting at the canvas origin. Each
         // cache row is interpolated across once and shared by the output
         // rows that sample it.
-        columns.clear();
-        columns.extend((target.x..target.x + target.width as i32).map(|x| small.tap_x(x, 4)));
+        let x_mode = RowX::Factor4 {
+            x0: target.x,
+            width: target.width,
+        };
         lines.reset();
         let stride = self.width as usize;
         for y in target.y..target.y + target.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y, 4, small.height);
-            let (upper, lower) = lines.pair(small, columns, row);
-            let destination = y as usize * stride;
-            for ((above, below), x) in upper.iter().zip(lower).zip(target.x..) {
-                let coverage = if x >= full_start && x < full_end {
-                    255
-                } else {
-                    mask.coverage(x, y)
-                };
-                if coverage == 0 {
-                    continue;
-                }
-                let blurred = crate::lerp_pixel(*above, *below, row.weight);
-                let pixel = &mut self.pixels[destination + x as usize];
-                *pixel = if coverage == 255 {
-                    blurred
-                } else {
-                    mix(*pixel, blurred, coverage)
-                };
-            }
+            let (upper, lower) = lines.pair(small, x_mode, row);
+            let line = &mut self.pixels[y as usize * stride + target.x as usize..]
+                [..target.width as usize];
+            mask.compose_row(
+                line,
+                target.x,
+                y,
+                (full_start, full_end),
+                |index| crate::lerp_pixel(upper[index], lower[index], row.weight),
+                |pixels, start| {
+                    crate::lerp_row(pixels, &upper[start..], &lower[start..], row.weight);
+                },
+            );
         }
         *hits += 1;
         self.push_damage(target);
@@ -530,6 +532,17 @@ impl SmallImage<'_> {
     }
 }
 
+/// Horizontal sampling plan for [`RowLines`].
+#[derive(Clone, Copy)]
+pub(crate) enum RowX<'a> {
+    /// Exact 4× upsampling starting at output column `x0` for `width` pixels:
+    /// avoids building a `Tap` table and runs shift-only 1/8 interpolation on
+    /// four output pixels per adjacent source pair.
+    Factor4 { x0: i32, width: u32 },
+    /// General per-column taps (used for 2× upsampling).
+    Taps(&'a [Tap]),
+}
+
 /// Two cache rows interpolated across the output columns of one region.
 /// Neighbouring output rows sample the same pair, so each row is computed
 /// once instead of once per output row.
@@ -548,15 +561,15 @@ impl RowLines {
     pub(crate) fn pair(
         &mut self,
         image: SmallImage<'_>,
-        columns: &[Tap],
+        x_mode: RowX<'_>,
         row: Tap,
     ) -> (&[u32], &[u32]) {
-        let upper = self.slot(image, columns, row.first, row.second);
-        let lower = self.slot(image, columns, row.second, row.first);
+        let upper = self.slot(image, x_mode, row.first, row.second);
+        let lower = self.slot(image, x_mode, row.second, row.first);
         (&self.lines[upper], &self.lines[lower])
     }
 
-    fn slot(&mut self, image: SmallImage<'_>, columns: &[Tap], row: u32, keep: u32) -> usize {
+    fn slot(&mut self, image: SmallImage<'_>, x_mode: RowX<'_>, row: u32, keep: u32) -> usize {
         if let Some(slot) = self.rows.iter().position(|held| *held == Some(row)) {
             return slot;
         }
@@ -564,16 +577,108 @@ impl RowLines {
         let start = (row * image.width) as usize;
         let source = &image.pixels[start..start + image.width as usize];
         let line = &mut self.lines[slot];
-        line.clear();
-        line.extend(columns.iter().map(|tap| {
-            crate::lerp_pixel(
-                source[tap.first as usize],
-                source[tap.second as usize],
-                tap.weight,
-            )
-        }));
+        match x_mode {
+            RowX::Factor4 { x0, width } => {
+                line.resize(width as usize, 0);
+                upsample_row_4x(line, source, x0);
+            }
+            RowX::Taps(columns) => {
+                line.resize(columns.len(), 0);
+                for (dst, tap) in line.iter_mut().zip(columns) {
+                    *dst = crate::lerp_pixel(
+                        source[tap.first as usize],
+                        source[tap.second as usize],
+                        tap.weight,
+                    );
+                }
+            }
+        }
         self.rows[slot] = Some(row);
         slot
+    }
+}
+
+/// Horizontal 4× bilinear upsampling of one reduced-scale row starting at
+/// output coordinate `x0`, bit-identical to `tap(x, 4, source.len())` +
+/// `lerp_pixel`.
+fn upsample_row_4x(dst: &mut [u32], source: &[u32], x0: i32) {
+    let n = dst.len();
+    if n == 0 || source.is_empty() {
+        return;
+    }
+    let last_src = source.len() - 1;
+    if last_src == 0 {
+        dst.fill(source[0]);
+        return;
+    }
+    // For x < 2, `tap(x, 4, w)` clamps to (0, 1, 0) => source[0].
+    // For x >= 4 * last_src + 2, `tap` clamps to (last_src, last_src, 0) => source[last_src].
+    // For 2 <= x < 4 * last_src + 2, let u = x - 2:
+    //   sx = u / 4, phase = u % 4 -> weights (32, 96, 160, 224) = (1, 3, 5, 7) / 8.
+    let x_end = x0 + n as i32;
+    let ramp_start = 2i32;
+    let ramp_end = (last_src as i32) * 4 + 2;
+
+    let mut i = 0usize;
+    if x0 < ramp_start {
+        let count = (ramp_start.min(x_end) - x0) as usize;
+        dst[..count].fill(source[0]);
+        i = count;
+    }
+
+    let mid_start = x0.max(ramp_start);
+    let mid_end = x_end.min(ramp_end);
+    if mid_start < mid_end {
+        let mut x = mid_start;
+        // Align to phase 0 ((x - 2) % 4 == 0).
+        while x < mid_end && (x - 2) & 3 != 0 {
+            let u = (x - 2) as usize;
+            let sx = u >> 2;
+            let weight = ((u & 3) * 64 + 32) as u32;
+            dst[i] = crate::lerp_pixel(source[sx], source[sx + 1], weight);
+            x += 1;
+            i += 1;
+        }
+        // Main loop: 4 output pixels per adjacent source pair (a, b),
+        // using pure shifts and adds for weights (1, 3, 5, 7) / 8.
+        let full_quads = ((mid_end - x) / 4) as usize;
+        if full_quads > 0 {
+            let sx0 = ((x - 2) >> 2) as usize;
+            let out_quads = &mut dst[i..i + full_quads * 4];
+            let src_slice = &source[sx0..sx0 + full_quads + 1];
+            for (quad, pair) in out_quads.chunks_exact_mut(4).zip(src_slice.windows(2)) {
+                let (a, b) = (pair[0], pair[1]);
+                let (a_rb, b_rb) = (a & LANES, b & LANES);
+                let (a_ag, b_ag) = ((a >> 8) & LANES, (b >> 8) & LANES);
+                let p0_rb = (((a_rb << 3) - a_rb + b_rb + 0x0004_0004) >> 3) & LANES;
+                let p0_ag = (((a_ag << 3) - a_ag + b_ag + 0x0004_0004) >> 3) & LANES;
+                let p1_rb = (((a_rb << 2) + a_rb + (b_rb << 1) + b_rb + 0x0004_0004) >> 3) & LANES;
+                let p1_ag = (((a_ag << 2) + a_ag + (b_ag << 1) + b_ag + 0x0004_0004) >> 3) & LANES;
+                let p2_rb = (((a_rb << 1) + a_rb + (b_rb << 2) + b_rb + 0x0004_0004) >> 3) & LANES;
+                let p2_ag = (((a_ag << 1) + a_ag + (b_ag << 2) + b_ag + 0x0004_0004) >> 3) & LANES;
+                let p3_rb = ((a_rb + (b_rb << 3) - b_rb + 0x0004_0004) >> 3) & LANES;
+                let p3_ag = ((a_ag + (b_ag << 3) - b_ag + 0x0004_0004) >> 3) & LANES;
+                quad[0] = p0_rb | (p0_ag << 8);
+                quad[1] = p1_rb | (p1_ag << 8);
+                quad[2] = p2_rb | (p2_ag << 8);
+                quad[3] = p3_rb | (p3_ag << 8);
+            }
+            x += (full_quads * 4) as i32;
+            i += full_quads * 4;
+        }
+        // Trailing phase pixels.
+        while x < mid_end {
+            let u = (x - 2) as usize;
+            let sx = u >> 2;
+            let weight = ((u & 3) * 64 + 32) as u32;
+            dst[i] = crate::lerp_pixel(source[sx], source[sx + 1], weight);
+            x += 1;
+            i += 1;
+        }
+    }
+
+    if i < n {
+        dst[i..].fill(source[last_src]);
     }
 }
 
@@ -625,19 +730,26 @@ impl SmallBlur {
         columns: &mut Vec<Tap>,
         lines: &mut RowLines,
     ) {
-        self.column_taps(rect.width, columns);
+        let x_mode = if self.factor == 4 {
+            RowX::Factor4 {
+                x0: 0,
+                width: rect.width,
+            }
+        } else {
+            self.column_taps(rect.width, columns);
+            RowX::Taps(columns)
+        };
         lines.reset();
         for y in 0..rect.height as i32 {
             let row = tap(y, self.factor, self.height);
-            let (upper, lower) = lines.pair(self.image(), columns, row);
+            let (upper, lower) = lines.pair(self.image(), x_mode, row);
             let start = (rect.y + y) as usize * stride as usize + rect.x as usize;
-            for ((pixel, above), below) in pixels[start..start + rect.width as usize]
-                .iter_mut()
-                .zip(upper)
-                .zip(lower)
-            {
-                *pixel = crate::lerp_pixel(*above, *below, row.weight);
-            }
+            crate::lerp_row(
+                &mut pixels[start..start + rect.width as usize],
+                upper,
+                lower,
+                row.weight,
+            );
         }
     }
 }
@@ -678,7 +790,9 @@ impl BlurCache {
         downsample_region(pixels, stride, rect, factor, &mut small);
         // Three box passes of half-width r approximate a Gaussian; r =
         // radius / factor / 2 keeps the visual radius near the configured one.
-        let box_radius = (radius / factor / 2).max(1) as usize;
+        // At most 128 keeps `box_pass` lanes in range; that window is
+        // already wider than any region at reduced scale.
+        let box_radius = (radius / factor / 2).clamp(1, 128) as usize;
         self.scratch.clear();
         self.scratch.resize(small.len(), 0);
         for _ in 0..3 {
@@ -758,6 +872,89 @@ impl<'a> PreparedMask<'a> {
         }
     }
 
+    /// Writes `blurred` into row `y` of the region (`line`, starting at
+    /// column `left`) inside the mask: `full` is the row's [`Self::full_span`],
+    /// replaced wholesale by `fill(pixels, first_index)`; the columns either
+    /// side are mixed by coverage pixel by pixel.
+    #[inline(always)]
+    fn compose_row(
+        &self,
+        line: &mut [u32],
+        left: i32,
+        y: i32,
+        full: (i32, i32),
+        blurred: impl Fn(usize) -> u32,
+        mut fill: impl FnMut(&mut [u32], usize),
+    ) {
+        if let Self::Alpha { rect, alpha } = *self {
+            // Classify 8-pixel chunks: fully below threshold skips all work,
+            // fully at saturation writes `blurred` directly via `fill`, and
+            // only anti-aliased edge chunks run `mix`.
+            const CHUNK: usize = 8;
+            const FULL_ALPHA: u32 = ALPHA_MASK_THRESHOLD + 64;
+            let start = (y - rect.y) as usize * rect.width as usize + (left - rect.x) as usize;
+            let alpha = &alpha[start..start + line.len()];
+            let mut line_chunks = line.chunks_exact_mut(CHUNK);
+            let mut alpha_chunks = alpha.chunks_exact(CHUNK);
+            let mut base = 0usize;
+            for (line_chunk, alpha_chunk) in (&mut line_chunks).zip(&mut alpha_chunks) {
+                let (max_a, min_a) =
+                    alpha_chunk
+                        .iter()
+                        .fold((0u32, 255u32), |(max_a, min_a), &p| {
+                            let a = p >> 24;
+                            (max_a.max(a), min_a.min(a))
+                        });
+                if max_a <= ALPHA_MASK_THRESHOLD {
+                    base += CHUNK;
+                    continue;
+                }
+                if min_a >= FULL_ALPHA {
+                    fill(line_chunk, base);
+                    base += CHUNK;
+                    continue;
+                }
+                for (offset, (pixel, &a)) in line_chunk.iter_mut().zip(alpha_chunk).enumerate() {
+                    *pixel = mix(*pixel, blurred(base + offset), alpha_coverage(a));
+                }
+                base += CHUNK;
+            }
+            for (offset, (pixel, &a)) in line_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(alpha_chunks.remainder())
+                .enumerate()
+            {
+                *pixel = mix(*pixel, blurred(base + offset), alpha_coverage(a));
+            }
+            return;
+        }
+        let right = left + line.len() as i32;
+        let full_start = full.0.clamp(left, right);
+        let full_end = full.1.clamp(full_start, right);
+        let (before, rest) = line.split_at_mut((full_start - left) as usize);
+        let (inside, after) = rest.split_at_mut((full_end - full_start) as usize);
+        let edge = |pixels: &mut [u32], first: i32| {
+            for (pixel, x) in pixels.iter_mut().zip(first..) {
+                let coverage = self.coverage(x, y);
+                if coverage == 0 {
+                    continue;
+                }
+                let color = blurred((x - left) as usize);
+                *pixel = if coverage == 255 {
+                    color
+                } else {
+                    mix(*pixel, color, coverage)
+                };
+            }
+        };
+        edge(before, left);
+        if !inside.is_empty() {
+            fill(inside, (full_start - left) as usize);
+        }
+        edge(after, full_end);
+    }
+
     /// The columns `[start, end)` of row `y` where coverage is certainly
     /// 255, so pixel loops can skip `coverage` there. Empty when unknown.
     #[inline]
@@ -791,10 +988,17 @@ impl<'a> PreparedMask<'a> {
             Self::Corners(ref mask) => mask.coverage(x, y),
             Self::Alpha { rect, alpha } => {
                 let index = (y - rect.y) as usize * rect.width as usize + (x - rect.x) as usize;
-                ((alpha[index] >> 24).saturating_sub(ALPHA_MASK_THRESHOLD) * 4).min(255) as u8
+                alpha_coverage(alpha[index])
             }
         }
     }
+}
+
+/// Backdrop coverage of an alpha-masked surface pixel: none up to the glass
+/// threshold, then fading in over the next 64 alpha steps.
+#[inline]
+fn alpha_coverage(pixel: u32) -> u8 {
+    ((pixel >> 24).saturating_sub(ALPHA_MASK_THRESHOLD) * 4).min(255) as u8
 }
 
 /// The fixed-point form of a saturation `factor` used by [`saturate_pixel`].
@@ -802,9 +1006,15 @@ fn saturation_scale(factor: f32) -> i32 {
     (factor * 256.0) as i32
 }
 
+/// Fixed-point scale for [`DEFAULT_SATURATION`] (`(1.7 * 256.0) as i32`).
+const DEFAULT_SATURATION_SCALE: i32 = 435;
+
 /// Scales chroma around luma by `scale / 256`; 256 is identity.
 #[inline]
 fn saturate_pixel(pixel: u32, scale: i32) -> u32 {
+    if scale == DEFAULT_SATURATION_SCALE {
+        return saturate_pixel_default(pixel);
+    }
     let a = pixel >> 24;
     let r = ((pixel >> 16) & 255) as i32;
     let g = ((pixel >> 8) & 255) as i32;
@@ -813,6 +1023,43 @@ fn saturate_pixel(pixel: u32, scale: i32) -> u32 {
     let adjust =
         |channel: i32| (luma + (((channel - luma) * scale) >> 8)).clamp(0, a as i32) as u32;
     (a << 24) | (adjust(r) << 16) | (adjust(g) << 8) | adjust(b)
+}
+
+/// Exact [`saturate_pixel`] for `DEFAULT_SATURATION_SCALE == 435`:
+/// `435 = 512 - 77`, so `luma + (((c - luma) * 435) >> 8)` equals
+/// `(c << 1) - luma + (((luma - c) * 77) >> 8)`. Every product stays within
+/// `±19_635` (`i16`), avoiding 32-bit multiplies so SSE2 vectorizes natively
+/// with `pmullw`.
+#[inline]
+fn saturate_pixel_default(pixel: u32) -> u32 {
+    let a = (pixel >> 24) as u16;
+    let r = ((pixel >> 16) & 255) as u16;
+    let g = ((pixel >> 8) & 255) as u16;
+    let b = (pixel & 255) as u16;
+    let luma = ((r * 77 + g * 150 + b * 29) >> 8) as i16;
+    let max = a as i16;
+    let adjust = |channel: u16| -> u32 {
+        let c = channel as i16;
+        let v = (c << 1) - luma + (((luma - c) * 77) >> 8);
+        v.clamp(0, max) as u32
+    };
+    (u32::from(a) << 24) | (adjust(r) << 16) | (adjust(g) << 8) | adjust(b)
+}
+
+/// Vertical bilinear interpolation followed by saturation, using the
+/// shift-only [`crate::lerp_row`] fast path then 16-bit saturation.
+#[inline]
+fn lerp_saturate_row(dst: &mut [u32], upper: &[u32], lower: &[u32], weight: u32, scale: i32) {
+    crate::lerp_row(dst, upper, lower, weight);
+    if scale == DEFAULT_SATURATION_SCALE {
+        for pixel in dst {
+            *pixel = saturate_pixel_default(*pixel);
+        }
+    } else {
+        for pixel in dst {
+            *pixel = saturate_pixel(*pixel, scale);
+        }
+    }
 }
 
 /// Scales chroma around luma; `factor` 1.0 is identity.
@@ -849,23 +1096,70 @@ fn downsample_region(source: &[u32], stride: u32, rect: Rect, factor: u32, outpu
     let (out_w, out_h) = (width.div_ceil(factor), height.div_ceil(factor));
     output.clear();
     output.reserve(out_w as usize * out_h as usize);
+    // Channel sums two to a word (`LANES`): a block holds at most 256
+    // pixels (factor 16), so no 16-bit lane overflows.
+    debug_assert!(factor <= 16);
+    let full = Divider::new(factor * factor);
     for y in 0..out_h {
+        let rows = (y * factor..((y + 1) * factor).min(height)).map(|sy| {
+            let start = (rect.y as u32 + sy) as usize * stride as usize + rect.x as usize;
+            &source[start..start + width as usize]
+        });
+        let block_rows = rows.len() as u32;
+        let rows = rows.collect::<SmallRows>();
         for x in 0..out_w {
-            let mut sums = [0u32; 4];
-            let mut count = 0;
-            for sy in y * factor..((y + 1) * factor).min(height) {
-                let row = (rect.y as u32 + sy) as usize * stride as usize + rect.x as usize;
-                for sx in x * factor..((x + 1) * factor).min(width) {
-                    let pixel = source[row + sx as usize];
-                    sums[0] += pixel >> 24;
-                    sums[1] += (pixel >> 16) & 255;
-                    sums[2] += (pixel >> 8) & 255;
-                    sums[3] += pixel & 255;
-                    count += 1;
+            let (from, to) = (
+                (x * factor) as usize,
+                ((x + 1) * factor).min(width) as usize,
+            );
+            let (mut red_blue, mut alpha_green) = (0u32, 0u32);
+            for row in rows.iter() {
+                for pixel in &row[from..to] {
+                    red_blue += pixel & LANES;
+                    alpha_green += (pixel >> 8) & LANES;
                 }
             }
-            output.push(crate::pack_average(sums, count.max(1)));
+            let count = block_rows * (to - from) as u32;
+            let pixel = if count == 16 {
+                // Exact rounded division by 16 in both 16-bit lanes at once.
+                ((((alpha_green + 0x0008_0008) >> 4) & LANES) << 8)
+                    | (((red_blue + 0x0008_0008) >> 4) & LANES)
+            } else {
+                let divider = if count == factor * factor {
+                    full
+                } else {
+                    Divider::new(count.max(1))
+                };
+                divider.pack(alpha_green, red_blue)
+            };
+            output.push(pixel);
         }
+    }
+}
+
+/// The source rows of one block row (at most 16), without allocating.
+struct SmallRows<'a> {
+    rows: [&'a [u32]; 16],
+    len: usize,
+}
+
+impl<'a> FromIterator<&'a [u32]> for SmallRows<'a> {
+    fn from_iter<I: IntoIterator<Item = &'a [u32]>>(iter: I) -> Self {
+        let mut rows = SmallRows {
+            rows: [&[]; 16],
+            len: 0,
+        };
+        for row in iter {
+            rows.rows[rows.len] = row;
+            rows.len += 1;
+        }
+        rows
+    }
+}
+
+impl<'a> SmallRows<'a> {
+    fn iter(&self) -> impl Iterator<Item = &&'a [u32]> {
+        self.rows[..self.len].iter()
     }
 }
 
@@ -893,6 +1187,9 @@ fn downsample(
 }
 
 /// One sliding-window box pass with clamped edges; O(1) per pixel.
+/// Channel sums run two to a word (`LANES`): a window of at most 257
+/// pixels keeps every 16-bit lane below 65536, and each lane only ever
+/// loses a pixel it gained, so no lane borrows from its neighbour.
 fn box_pass(
     source: &[u32],
     output: &mut [u32],
@@ -901,41 +1198,95 @@ fn box_pass(
     radius: usize,
     horizontal: bool,
 ) {
-    let (lines, length) = if horizontal {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let index = |line: usize, position: usize| {
-        if horizontal {
-            line * width + position
-        } else {
-            position * width + line
-        }
-    };
+    debug_assert!(radius <= 128);
     let window = (radius * 2 + 1) as u32;
-    for line in 0..lines {
-        let sample = |position: isize| {
-            let clamped = position.clamp(0, length as isize - 1) as usize;
-            source[index(line, clamped)]
-        };
-        let mut sums = [0u32; 4];
-        for position in -(radius as isize)..=radius as isize {
-            let pixel = sample(position);
-            sums[0] += pixel >> 24;
-            sums[1] += (pixel >> 16) & 255;
-            sums[2] += (pixel >> 8) & 255;
-            sums[3] += pixel & 255;
+    let divider = Divider::new(window);
+    if horizontal {
+        let last = width as isize - 1;
+        for line in 0..height {
+            let base = line * width;
+            let src = &source[base..base + width];
+            let dst = &mut output[base..base + width];
+            let sample = |position: isize| src[position.clamp(0, last) as usize];
+            let (mut red_blue, mut alpha_green) = (0u32, 0u32);
+            for position in -(radius as isize)..=radius as isize {
+                let pixel = sample(position);
+                red_blue += pixel & LANES;
+                alpha_green += (pixel >> 8) & LANES;
+            }
+            if width > radius * 2 + 1 {
+                for position in 0..radius {
+                    dst[position] = divider.pack(alpha_green, red_blue);
+                    let leaving = src[0];
+                    let entering = src[position + radius + 1];
+                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
+                    alpha_green =
+                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
+                }
+                for position in radius..width - radius - 1 {
+                    dst[position] = divider.pack(alpha_green, red_blue);
+                    let leaving = src[position - radius];
+                    let entering = src[position + radius + 1];
+                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
+                    alpha_green =
+                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
+                }
+                for (offset, slot) in dst[width - radius - 1..].iter_mut().enumerate() {
+                    let position = width - radius - 1 + offset;
+                    *slot = divider.pack(alpha_green, red_blue);
+                    let leaving = sample(position as isize - radius as isize);
+                    let entering = src[width - 1];
+                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
+                    alpha_green =
+                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
+                }
+            } else {
+                for (position, slot) in dst.iter_mut().enumerate() {
+                    *slot = divider.pack(alpha_green, red_blue);
+                    let leaving = sample(position as isize - radius as isize);
+                    let entering = sample(position as isize + radius as isize + 1);
+                    red_blue = red_blue - (leaving & LANES) + (entering & LANES);
+                    alpha_green =
+                        alpha_green - ((leaving >> 8) & LANES) + ((entering >> 8) & LANES);
+                }
+            }
         }
-        for position in 0..length {
-            output[index(line, position)] = crate::pack_average(sums, window);
-            let leaving = sample(position as isize - radius as isize);
-            let entering = sample(position as isize + radius as isize + 1);
-            sums[0] = sums[0] + (entering >> 24) - (leaving >> 24);
-            sums[1] = sums[1] + ((entering >> 16) & 255) - ((leaving >> 16) & 255);
-            sums[2] = sums[2] + ((entering >> 8) & 255) - ((leaving >> 8) & 255);
-            sums[3] = sums[3] + (entering & 255) - (leaving & 255);
-        }
+    } else {
+        // Row-major vertical pass: keeps every read/write contiguous and
+        // lets the per-column accumulator update vectorize.
+        let last = height as isize - 1;
+        crate::with_row_scratch(width * 2, |scratch| {
+            let (rb, ag) = scratch.split_at_mut(width);
+            rb.fill(0);
+            ag.fill(0);
+            for position in -(radius as isize)..=radius as isize {
+                let row = position.clamp(0, last) as usize * width;
+                for ((rb, ag), &pixel) in rb
+                    .iter_mut()
+                    .zip(ag.iter_mut())
+                    .zip(&source[row..row + width])
+                {
+                    *rb += pixel & LANES;
+                    *ag += (pixel >> 8) & LANES;
+                }
+            }
+            for y in 0..height {
+                let out_row = &mut output[y * width..(y + 1) * width];
+                for ((slot, &ag_v), &rb_v) in out_row.iter_mut().zip(ag.iter()).zip(rb.iter()) {
+                    *slot = divider.pack(ag_v, rb_v);
+                }
+                let leave_row = (y as isize - radius as isize).clamp(0, last) as usize * width;
+                let enter_row = (y as isize + radius as isize + 1).clamp(0, last) as usize * width;
+                let leaving = &source[leave_row..leave_row + width];
+                let entering = &source[enter_row..enter_row + width];
+                for (((rb, ag), &enter), &leave) in
+                    rb.iter_mut().zip(ag.iter_mut()).zip(entering).zip(leaving)
+                {
+                    *rb = *rb - (leave & LANES) + (enter & LANES);
+                    *ag = *ag - ((leave >> 8) & LANES) + ((enter >> 8) & LANES);
+                }
+            }
+        });
     }
 }
 
@@ -1194,5 +1545,313 @@ mod tests {
         assert!(GlassRegion::decode_slice(&bad_kind).is_none());
         let too_many = vec![0u8; (MAX_GLASS_REGIONS + 1) * GlassRegion::WIRE_SIZE];
         assert!(GlassRegion::decode_slice(&too_many).is_none());
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+
+        fn image(&mut self, length: usize) -> Vec<u32> {
+            (0..length)
+                .map(|_| {
+                    let alpha = if self.next().is_multiple_of(3) {
+                        255
+                    } else {
+                        self.next() % 256
+                    };
+                    let channel = |random: &mut Self| random.next() % 256 * alpha / 255;
+                    (alpha << 24) | (channel(self) << 16) | (channel(self) << 8) | channel(self)
+                })
+                .collect()
+        }
+    }
+
+    /// The per-channel loops the lane arithmetic replaced.
+    fn reference_downsample(source: &[u32], stride: u32, rect: Rect, factor: u32) -> Vec<u32> {
+        let (width, height) = (rect.width, rect.height);
+        let mut output = Vec::new();
+        for y in 0..height.div_ceil(factor) {
+            for x in 0..width.div_ceil(factor) {
+                let mut sums = [0u32; 4];
+                let mut count = 0;
+                for sy in y * factor..((y + 1) * factor).min(height) {
+                    let row = (rect.y as u32 + sy) as usize * stride as usize + rect.x as usize;
+                    for sx in x * factor..((x + 1) * factor).min(width) {
+                        let pixel = source[row + sx as usize];
+                        for (sum, shift) in sums.iter_mut().zip([24, 16, 8, 0]) {
+                            *sum += (pixel >> shift) & 255;
+                        }
+                        count += 1;
+                    }
+                }
+                output.push(reference_pack(sums, count));
+            }
+        }
+        output
+    }
+
+    fn reference_pack(sums: [u32; 4], count: u32) -> u32 {
+        let average = |value: u32| (value + count / 2) / count;
+        (average(sums[0]) << 24)
+            | (average(sums[1]) << 16)
+            | (average(sums[2]) << 8)
+            | average(sums[3])
+    }
+
+    fn reference_box_pass(
+        source: &[u32],
+        output: &mut [u32],
+        width: usize,
+        height: usize,
+        radius: usize,
+        horizontal: bool,
+    ) {
+        let (lines, length) = if horizontal {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let index = |line: usize, position: usize| {
+            if horizontal {
+                line * width + position
+            } else {
+                position * width + line
+            }
+        };
+        let window = (radius * 2 + 1) as u32;
+        for line in 0..lines {
+            let sample = |position: isize| {
+                source[index(line, position.clamp(0, length as isize - 1) as usize)]
+            };
+            for position in 0..length {
+                let mut sums = [0u32; 4];
+                for offset in -(radius as isize)..=radius as isize {
+                    let pixel = sample(position as isize + offset);
+                    for (sum, shift) in sums.iter_mut().zip([24, 16, 8, 0]) {
+                        *sum += (pixel >> shift) & 255;
+                    }
+                }
+                output[index(line, position)] = reference_pack(sums, window);
+            }
+        }
+    }
+
+    #[test]
+    fn lane_downsample_and_box_blur_match_per_channel_sums() {
+        let mut random = Lcg(3);
+        for _ in 0..40 {
+            let (stride, rows) = (1 + random.next() % 70, 1 + random.next() % 50);
+            let source = random.image((stride * rows) as usize);
+            let rect = Rect {
+                x: (random.next() % stride) as i32,
+                y: (random.next() % rows) as i32,
+                width: 0,
+                height: 0,
+            };
+            let rect = Rect {
+                width: 1 + random.next() % (stride - rect.x as u32),
+                height: 1 + random.next() % (rows - rect.y as u32),
+                ..rect
+            };
+            for factor in [1, 2, 4, 16] {
+                let mut fast = Vec::new();
+                downsample_region(&source, stride, rect, factor, &mut fast);
+                assert_eq!(fast, reference_downsample(&source, stride, rect, factor));
+            }
+            let (width, height) = (stride as usize, rows as usize);
+            for radius in [1, 3, 16, 128] {
+                for horizontal in [true, false] {
+                    let mut fast = vec![0; source.len()];
+                    let mut expected = vec![0; source.len()];
+                    box_pass(&source, &mut fast, width, height, radius, horizontal);
+                    reference_box_pass(&source, &mut expected, width, height, radius, horizontal);
+                    assert_eq!(fast, expected, "radius {radius} horizontal {horizontal}");
+                }
+            }
+        }
+    }
+
+    /// Glass composited pixel by pixel, as before rows were split into
+    /// coverage spans.
+    fn reference_glass_from_cache(
+        pixels: &mut [u32],
+        width: u32,
+        clip: Rect,
+        rect: Rect,
+        mask: GlassMask<'_>,
+        cache: &GlassCache,
+    ) {
+        let Some(target) = rect.intersect(clip) else {
+            return;
+        };
+        let mask = PreparedMask::new(rect, mask);
+        let small = SmallImage {
+            pixels: &cache.small_pixels,
+            width: cache.small_width,
+            height: cache.small_height,
+        };
+        let columns: Vec<Tap> = (target.x..target.x + target.width as i32)
+            .map(|x| small.tap_x(x, 4))
+            .collect();
+        let mut lines = RowLines::default();
+        for y in target.y..target.y + target.height as i32 {
+            let row = tap(y, 4, small.height);
+            let (upper, lower) = lines.pair(small, RowX::Taps(&columns), row);
+            for ((above, below), x) in upper.iter().zip(lower).zip(target.x..) {
+                let coverage = mask.coverage(x, y);
+                if coverage == 0 {
+                    continue;
+                }
+                let blurred = crate::lerp_pixel(*above, *below, row.weight);
+                let pixel = &mut pixels[y as usize * width as usize + x as usize];
+                *pixel = if coverage == 255 {
+                    blurred
+                } else {
+                    mix(*pixel, blurred, coverage)
+                };
+            }
+        }
+    }
+
+    #[test]
+    fn glass_spans_match_per_pixel_coverage() {
+        let mut random = Lcg(9);
+        let (width, height) = (120u32, 90u32);
+        let wallpaper: Vec<u32> = random
+            .image((width * height) as usize)
+            .iter()
+            .map(|p| p | 0xff00_0000)
+            .collect();
+        let mut cache = GlassCache::default();
+        cache.rebuild(&wallpaper, width, height, 20, 1);
+        assert!(cache.is_valid());
+        for _ in 0..120 {
+            let rect = Rect {
+                x: (random.next() % 100) as i32 - 10,
+                y: (random.next() % 80) as i32 - 10,
+                width: 1 + random.next() % 90,
+                height: 1 + random.next() % 70,
+            };
+            let clip = Rect {
+                x: (random.next() % 60) as i32,
+                y: (random.next() % 50) as i32,
+                width: 1 + random.next() % 120,
+                height: 1 + random.next() % 90,
+            };
+            let alpha = random.image((rect.width * rect.height) as usize);
+            let mut radius = || (random.next() % 40) as f32 / 2.0;
+            let radii = CornerRadii::new(radius(), radius(), radius(), radius());
+            let masks = [
+                GlassMask::Corners(radii),
+                GlassMask::Rounded {
+                    top: random.next() % 20,
+                    bottom: random.next() % 20,
+                },
+                GlassMask::Alpha(&alpha),
+            ];
+            for mask in masks {
+                let background = random.image((width * height) as usize);
+                let mut fast = background.clone();
+                let mut canvas = Canvas::new(&mut fast, width, height);
+                canvas.set_clip(clip);
+                canvas.glass_backdrop_from_cache(rect, mask, &mut cache);
+                let mut expected = background;
+                let clip = clip
+                    .intersect(Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    })
+                    .unwrap();
+                reference_glass_from_cache(&mut expected, width, clip, rect, mask, &cache);
+                assert!(fast == expected, "{rect:?} {clip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_saturation_lerp_and_4x_upsample_match_references() {
+        let mut random = Lcg(42);
+        // Check default saturation fast path against the i32 reference.
+        let ref_sat = |pixel: u32, scale: i32| -> u32 {
+            let a = pixel >> 24;
+            let r = ((pixel >> 16) & 255) as i32;
+            let g = ((pixel >> 8) & 255) as i32;
+            let b = (pixel & 255) as i32;
+            let luma = (r * 77 + g * 150 + b * 29) >> 8;
+            let adjust =
+                |channel: i32| (luma + (((channel - luma) * scale) >> 8)).clamp(0, a as i32) as u32;
+            (a << 24) | (adjust(r) << 16) | (adjust(g) << 8) | adjust(b)
+        };
+        assert_eq!(
+            saturation_scale(DEFAULT_SATURATION),
+            DEFAULT_SATURATION_SCALE
+        );
+        for _ in 0..200_000 {
+            let pixel = random.next();
+            assert_eq!(
+                saturate_pixel_default(pixel),
+                ref_sat(pixel, DEFAULT_SATURATION_SCALE),
+                "saturate {pixel:08x}"
+            );
+        }
+
+        // Check shift-only lerp_row against lerp_pixel for all weights.
+        let a = random.image(137);
+        let b = random.image(137);
+        let mut fast = vec![0u32; 137];
+        for f in [0u32, 32, 64, 96, 128, 160, 192, 224, 17, 255] {
+            crate::lerp_row(&mut fast, &a, &b, f);
+            let expected: Vec<u32> = a
+                .iter()
+                .zip(&b)
+                .map(|(&pa, &pb)| crate::lerp_pixel(pa, pb, f))
+                .collect();
+            assert_eq!(fast, expected, "lerp_row weight {f}");
+        }
+
+        // Check upsample_row_4x against tap() + lerp_pixel across alignments and widths.
+        for small_w in [1u32, 2, 3, 5, 17, 64] {
+            let src = random.image(small_w as usize);
+            let small = SmallImage {
+                pixels: &src,
+                width: small_w,
+                height: 1,
+            };
+            for x0 in [
+                0i32,
+                1,
+                2,
+                3,
+                4,
+                5,
+                10,
+                (small_w as i32 * 4).saturating_sub(3),
+            ] {
+                for width in [0u32, 1, 2, 3, 4, 5, 13, small_w * 4 + 3] {
+                    let mut fast = vec![0u32; width as usize];
+                    upsample_row_4x(&mut fast, &src, x0);
+                    let expected: Vec<u32> = (x0..x0 + width as i32)
+                        .map(|x| {
+                            let t = small.tap_x(x, 4);
+                            crate::lerp_pixel(
+                                src[t.first as usize],
+                                src[t.second as usize],
+                                t.weight,
+                            )
+                        })
+                        .collect();
+                    assert_eq!(fast, expected, "small_w={small_w} x0={x0} width={width}");
+                }
+            }
+        }
     }
 }

@@ -1,196 +1,381 @@
+//! Live system state behind Refract's pages. Each page opens only the
+//! services it shows, and everything is dropped when the page changes, so a
+//! closed page holds no connection and wakes nothing.
 use crystal_config::Config;
 use crystal_sys::fd::AsFd;
+use crystal_sys::rfkill::{RadioKind, Rfkill};
 use crystal_sys::{power, route, time, uevent};
-use crystal_ui::{Redraw, Source, SourceSet, pulse, wifi};
+use crystal_ui::dbus::bluez::Bluetooth;
+use crystal_ui::dbus::nm::{Join, NetworkManager, Primary};
+use crystal_ui::dbus::system::TimeDate;
+use crystal_ui::dbus::{Bus, BusKind};
+use crystal_ui::{Redraw, Source, SourceSet, pulse};
 use std::io;
 
-const WPA_COMMAND: u32 = 1;
-const WPA_EVENTS: u32 = 2;
+const BUS: u32 = 1;
 const ROUTE: u32 = 3;
 const POWER: u32 = 4;
 const PULSE: u32 = 5;
-const BLUEZ: u32 = 6;
+const RFKILL: u32 = 6;
 
 #[derive(Default)]
 pub struct Hardware {
     page: &'static str,
-    wifi_enabled: bool,
-    pub bluetooth: Option<crystal_ui::dbus::Bluetooth>,
-    pub bluetooth_error: Option<String>,
-    wifi: Option<Wireless>,
-    pub ssid: Option<String>,
-    pub networks: Vec<Network>,
-    pub known_networks: usize,
-    profiles: Vec<(u32, String)>,
-    pub wifi_error: Option<String>,
+    bus: Option<Bus>,
+    pub wifi: Option<NetworkManager>,
+    pub bluetooth: Option<Bluetooth>,
+    pub timedate: Option<TimeDate>,
+    /// Why the system bus or a service is unavailable.
+    pub bus_error: Option<String>,
+    rfkill: Option<Rfkill>,
     routes: Option<route::Monitor>,
     links: Vec<route::Link>,
     pub hostname: String,
     pub apps: Vec<crystal_ui::apps::AppEntry>,
     power_events: Option<uevent::UeventSocket>,
     pub battery: Option<power::Battery>,
+    pub charge_limit: Option<power::ChargeLimit>,
     pub brightness: Option<u8>,
     pulse_events: Option<pulse::Subscription>,
-    pub sink: Option<pulse::SinkState>,
+    pub mixer: Option<pulse::Mixer>,
+    pub mixer_error: Option<String>,
     local_time: Option<time::LocalTime>,
+    pub native_mode: Option<String>,
     pub viewport: (u32, u32),
 }
 
-pub struct Network {
-    pub bssid: String,
-    pub name: String,
-    pub signal: u8,
-    pub secured: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Reply {
-    Status,
-    Known,
-    Scan,
-    Results,
-    Join,
-}
-
-struct Wireless {
-    commands: wifi::Control,
-    events: wifi::Control,
-    pending: std::collections::VecDeque<Reply>,
-    scanning: bool,
-}
-
-impl Drop for Wireless {
-    fn drop(&mut self) {
-        if self.scanning {
-            let _ = self.commands.send("ABORT_SCAN");
-        }
-        let _ = self.events.send("DETACH");
-    }
-}
-
-impl Wireless {
-    fn open() -> io::Result<Self> {
-        let (commands, path) = wifi::Control::open()?;
-        let events = wifi::Control::connect(&path)?;
-        events.send("ATTACH")?;
-        let mut wlan = Self {
-            commands,
-            events,
-            pending: Default::default(),
-            scanning: false,
-        };
-        wlan.send("STATUS", Reply::Status)?;
-        wlan.send("LIST_NETWORKS", Reply::Known)?;
-        Ok(wlan)
-    }
-
-    fn send(&mut self, command: &str, reply: Reply) -> io::Result<()> {
-        if self.pending.len() >= 12 {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Wi-Fi control queue is full",
-            ));
-        }
-        self.commands.send(command)?;
-        self.pending.push_back(reply);
-        Ok(())
-    }
+fn deterministic() -> bool {
+    std::env::var_os("CRYSTAL_DETERMINISTIC").is_some()
 }
 
 impl Hardware {
-    pub fn show(&mut self, page: &'static str, config: &Config) {
+    pub fn show(&mut self, page: &'static str) {
         if self.page == page {
-            self.refresh_config(config);
             return;
         }
-        let viewport = self.viewport;
-        *self = Self {
-            page,
-            viewport,
-            ..Self::default()
-        };
+        // Replacing the state drops the old page's services (see `Drop`).
+        let mut fresh = Self::default();
+        fresh.page = page;
+        fresh.viewport = self.viewport;
+        *self = fresh;
         if matches!(page, "notifications" | "defaults") {
             self.apps = crystal_ui::apps::discover_apps();
         }
-        if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
+        if deterministic() {
             return;
         }
         match page {
-            "bluetooth" => match crystal_ui::dbus::Bluetooth::open(config.quick.bluetooth) {
-                Ok(bluetooth) => self.bluetooth = Some(bluetooth),
-                Err(error) => self.bluetooth_error = Some(error.to_string()),
-            },
+            "wifi" => {
+                self.rfkill = Rfkill::open().ok();
+                self.open_bus(|bus, hardware| {
+                    let mut nm = NetworkManager::full();
+                    nm.start(bus)?;
+                    hardware.wifi = Some(nm);
+                    Ok(())
+                });
+            }
+            "bluetooth" => {
+                self.rfkill = Rfkill::open().ok();
+                self.open_bus(|bus, hardware| {
+                    let mut bluetooth = Bluetooth::full();
+                    bluetooth.start(bus)?;
+                    hardware.bluetooth = Some(bluetooth);
+                    Ok(())
+                });
+            }
             "network" => {
+                self.rfkill = Rfkill::open().ok();
                 self.routes = route::Monitor::open().ok();
                 self.links = route::links().unwrap_or_default();
                 self.hostname = route::hostname().unwrap_or_else(|_| "Unavailable".into());
+                self.open_bus(|bus, hardware| {
+                    let mut nm = NetworkManager::light();
+                    nm.start(bus)?;
+                    hardware.wifi = Some(nm);
+                    Ok(())
+                });
             }
-            "battery" | "display" => {
+            "battery" => {
                 self.power_events = uevent::UeventSocket::open().ok();
                 self.read_power();
             }
+            "display" => {
+                self.power_events = uevent::UeventSocket::open().ok();
+                self.native_mode = native_mode();
+                self.read_power();
+                // logind sets the backlight when sysfs is not writable.
+                if power::backlight().is_some_and(|backlight| !backlight.writable) {
+                    self.open_bus(|_, _| Ok(()));
+                }
+            }
             "sound" => {
                 self.pulse_events = pulse::Subscription::connect().ok();
-                self.sink = pulse::read_default_sink().ok();
+                self.read_mixer();
             }
-            "datetime" | "language" => self.read_clock(),
+            "datetime" => {
+                self.read_clock();
+                self.open_bus(|bus, hardware| {
+                    let mut timedate = TimeDate::default();
+                    timedate.start(bus)?;
+                    hardware.timedate = Some(timedate);
+                    Ok(())
+                });
+            }
+            "language" => self.read_clock(),
             _ => {}
         }
-        self.refresh_config(config);
     }
 
-    pub fn refresh_config(&mut self, config: &Config) {
-        if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
-            return;
-        }
-        if let Some(bluetooth) = &mut self.bluetooth
-            && let Err(error) = bluetooth.set_enabled(config.quick.bluetooth)
-        {
-            self.bluetooth_error = Some(error.to_string());
-            self.bluetooth = None;
-        }
-        let enabled = self.page == "wifi" && config.quick.wifi;
-        if self.wifi_enabled != enabled {
-            self.wifi_enabled = enabled;
-            self.wifi = if enabled { Wireless::open().ok() } else { None };
-            self.ssid = None;
-            self.known_networks = 0;
-            self.networks.clear();
+    fn open_bus(&mut self, start: impl FnOnce(&mut Bus, &mut Self) -> io::Result<()>) {
+        let result = Bus::open(BusKind::System).and_then(|mut bus| {
+            start(&mut bus, self)?;
+            Ok(bus)
+        });
+        match result {
+            Ok(bus) => self.bus = Some(bus),
+            Err(error) => self.bus_error = Some(format!("The system bus is unavailable: {error}")),
         }
     }
 
+    /// Leaves services as the page found them (discoverability, pending
+    /// pairing questions).
+    pub fn close(&mut self) {
+        if let (Some(bluetooth), Some(bus)) = (&mut self.bluetooth, &mut self.bus) {
+            bluetooth.stop(bus);
+        }
+    }
+
+    pub fn read_mixer(&mut self) {
+        match pulse::Mixer::read() {
+            Ok(mixer) => {
+                self.mixer = Some(mixer);
+                self.mixer_error = None;
+            }
+            Err(error) => {
+                self.mixer = None;
+                self.mixer_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Applies a slider or switch that has a live consumer.
     pub fn set_output(&mut self, key: &str, config: &Config) -> io::Result<()> {
-        if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
+        if deterministic() {
             return Ok(());
         }
         match key {
             "volume" => {
-                if let Some(sink) = &self.sink {
-                    pulse::set_volume(sink, u32::from(config.quick.volume))?;
-                    self.sink = pulse::read_default_sink().ok();
+                if let Some(sink) = self.mixer.as_ref().and_then(pulse::Mixer::sink) {
+                    let state = sink_state(sink);
+                    pulse::set_volume(&state, u32::from(config.quick.volume))?;
+                    self.read_mixer();
                 }
             }
             "mute" => {
-                if let Some(sink) = &self.sink {
-                    pulse::set_muted(sink, config.preference("mute", "off") == "on")?;
-                    self.sink = pulse::read_default_sink().ok();
+                if let Some(sink) = self.mixer.as_ref().and_then(pulse::Mixer::sink) {
+                    pulse::set_muted(&sink_state(sink), config.preference("mute", "off") == "on")?;
+                    self.read_mixer();
+                }
+            }
+            "input_volume" => {
+                if let Some(source) = self.mixer.as_ref().and_then(pulse::Mixer::source) {
+                    let percent = config
+                        .preference("input_volume", "70")
+                        .parse()
+                        .unwrap_or(70);
+                    pulse::set_source_volume(source, percent)?;
+                    self.read_mixer();
+                }
+            }
+            "input_mute" => {
+                if let Some(source) = self.mixer.as_ref().and_then(pulse::Mixer::source) {
+                    pulse::set_source_muted(
+                        source,
+                        config.preference("input_mute", "off") == "on",
+                    )?;
+                    self.read_mixer();
                 }
             }
             "brightness" if self.brightness.is_some() => {
-                power::set_brightness(config.quick.brightness)?;
-                self.brightness = power::brightness();
+                crystal_ui::dbus::system::set_brightness(
+                    self.bus.as_mut(),
+                    config.quick.brightness,
+                )?;
+                self.brightness = Some(config.quick.brightness);
+            }
+            "charge_limit" => {
+                power::set_charge_limit(config.preference("charge_limit", "off") == "on")?;
+                self.charge_limit = power::charge_limit();
             }
             _ => {}
         }
         Ok(())
     }
 
-    pub fn toggle_bluetooth_device(&mut self, path: &str) -> io::Result<()> {
-        let bluetooth = self
-            .bluetooth
+    pub fn set_output_device(&mut self, name: &str) -> io::Result<()> {
+        pulse::set_default_sink(name)?;
+        self.read_mixer();
+        Ok(())
+    }
+
+    pub fn set_input_device(&mut self, name: &str) -> io::Result<()> {
+        pulse::set_default_source(name)?;
+        self.read_mixer();
+        Ok(())
+    }
+
+    fn with_bus<T>(
+        &mut self,
+        action: impl FnOnce(&mut Bus, &mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut bus = self
+            .bus
+            .take()
+            .ok_or_else(|| io::Error::other("The system bus is unavailable"))?;
+        let result = action(&mut bus, self);
+        self.bus = Some(bus);
+        result
+    }
+
+    /// Switches Wi-Fi through NetworkManager, lifting an rfkill block first.
+    pub fn set_wifi(&mut self, on: bool) -> io::Result<()> {
+        if deterministic() {
+            return Ok(());
+        }
+        if on {
+            self.unblock(RadioKind::Wlan)?;
+        }
+        self.with_bus(|bus, hardware| match &mut hardware.wifi {
+            Some(nm) => nm.set_enabled(bus, on),
+            None => Ok(()),
+        })
+    }
+
+    pub fn set_bluetooth(&mut self, on: bool) -> io::Result<()> {
+        if deterministic() {
+            return Ok(());
+        }
+        self.with_bus(|bus, hardware| match &mut hardware.bluetooth {
+            Some(bluetooth) => bluetooth.set_powered(bus, on),
+            None => Ok(()),
+        })
+    }
+
+    fn unblock(&mut self, kind: RadioKind) -> io::Result<()> {
+        if let Some(rfkill) = &mut self.rfkill
+            && rfkill
+                .radios()
+                .iter()
+                .any(|radio| radio.kind == kind && radio.soft_blocked)
+        {
+            rfkill.set_blocked(Some(kind), false)?;
+        }
+        Ok(())
+    }
+
+    /// Airplane mode: every radio soft-blocked.
+    pub fn airplane(&self) -> Option<bool> {
+        let radios = self.rfkill.as_ref()?.radios();
+        (!radios.is_empty()).then(|| radios.iter().all(|radio| radio.soft_blocked))
+    }
+
+    pub fn set_airplane(&mut self, on: bool) -> io::Result<()> {
+        if deterministic() {
+            return Ok(());
+        }
+        let rfkill = self
+            .rfkill
             .as_mut()
-            .ok_or_else(|| io::Error::other("Bluetooth is unavailable"))?;
-        bluetooth.toggle_device(path)
+            .ok_or_else(|| io::Error::other("Radio switches are unavailable"))?;
+        rfkill.set_blocked(None, on)
+    }
+
+    /// A hardware switch blocks this kind of radio.
+    pub fn hard_blocked(&self, kind: RadioKind) -> bool {
+        self.rfkill.as_ref().is_some_and(|rfkill| {
+            rfkill
+                .radios()
+                .iter()
+                .any(|radio| radio.kind == kind && radio.hard_blocked)
+        })
+    }
+
+    pub fn soft_blocked(&self, kind: RadioKind) -> bool {
+        self.rfkill.as_ref().is_some_and(|rfkill| {
+            rfkill
+                .radios()
+                .iter()
+                .any(|radio| radio.kind == kind && radio.soft_blocked)
+        })
+    }
+
+    pub fn join(&mut self, ssid: &str, password: Option<&str>, hidden: bool) -> io::Result<Join> {
+        self.with_bus(|bus, hardware| match &mut hardware.wifi {
+            Some(nm) => nm.join(bus, ssid, password, hidden),
+            None => Err(io::Error::other("NetworkManager is unavailable")),
+        })
+    }
+
+    pub fn disconnect_wifi(&mut self) -> io::Result<()> {
+        self.with_bus(|bus, hardware| match &mut hardware.wifi {
+            Some(nm) => nm.disconnect(bus),
+            None => Ok(()),
+        })
+    }
+
+    pub fn forget_wifi(&mut self, ssid: &str) -> io::Result<()> {
+        self.with_bus(|bus, hardware| match &mut hardware.wifi {
+            Some(nm) => nm.forget(bus, ssid),
+            None => Ok(()),
+        })
+    }
+
+    pub fn bluetooth_device(&mut self, path: &str, action: DeviceAction) -> io::Result<()> {
+        self.with_bus(|bus, hardware| {
+            let Some(bluetooth) = &mut hardware.bluetooth else {
+                return Ok(());
+            };
+            match action {
+                DeviceAction::Toggle => {
+                    if bluetooth
+                        .device(path)
+                        .is_some_and(|device| device.connected)
+                    {
+                        bluetooth.disconnect(bus, path)
+                    } else {
+                        bluetooth.connect(bus, path)
+                    }
+                }
+                DeviceAction::Remove => bluetooth.remove(bus, path),
+            }
+        })
+    }
+
+    pub fn answer_agent(&mut self, accept: bool, text: Option<&str>) -> io::Result<()> {
+        self.with_bus(|bus, hardware| {
+            let Some(bluetooth) = &mut hardware.bluetooth else {
+                return Ok(());
+            };
+            if accept {
+                bluetooth.accept(bus, text)
+            } else {
+                bluetooth.reject(bus)
+            }
+        })
+    }
+
+    pub fn set_timezone(&mut self, zone: &str) -> io::Result<()> {
+        self.with_bus(|bus, hardware| match &mut hardware.timedate {
+            Some(timedate) => timedate.set_timezone(bus, zone),
+            None => Err(io::Error::other("timedated is unavailable")),
+        })
+    }
+
+    pub fn set_ntp(&mut self, on: bool) -> io::Result<()> {
+        self.with_bus(|bus, hardware| match &mut hardware.timedate {
+            Some(timedate) => timedate.set_ntp(bus, on),
+            None => Err(io::Error::other("timedated is unavailable")),
+        })
     }
 
     pub fn read_clock(&mut self) {
@@ -220,16 +405,34 @@ impl Hardware {
     }
 
     pub fn display(&self) -> String {
-        format!("{} × {}", self.viewport.0, self.viewport.1)
+        self.native_mode
+            .clone()
+            .unwrap_or_else(|| format!("{} × {}", self.viewport.0, self.viewport.1))
     }
 
+    /// Ethernet state, preferring NetworkManager's view of the primary
+    /// connection.
     pub fn ethernet(&self) -> &str {
-        if self.links.iter().any(|link| link.ethernet && link.up) {
+        if self
+            .wifi
+            .as_ref()
+            .is_some_and(|nm| nm.primary == Primary::Wired)
+            || self.links.iter().any(|link| link.ethernet && link.up)
+        {
             "Connected"
         } else if self.links.iter().any(|link| link.ethernet) {
-            "Disconnected"
+            "Cable unplugged"
         } else {
-            "No Ethernet interface"
+            "No Ethernet port"
+        }
+    }
+
+    pub fn primary(&self) -> String {
+        match self.wifi.as_ref().map(|nm| &nm.primary) {
+            Some(Primary::Wifi(ssid)) => format!("Wi-Fi · {ssid}"),
+            Some(Primary::Wired) => "Ethernet".into(),
+            Some(Primary::Other(name)) => name.clone(),
+            _ => "Offline".into(),
         }
     }
 
@@ -238,6 +441,7 @@ impl Hardware {
             .iter()
             .filter(|link| link.up)
             .flat_map(|link| &link.addresses)
+            .filter(|ip| !ip.is_loopback())
             .max_by_key(|ip| ip.is_ipv4())
             .map_or_else(|| "—".into(), ToString::to_string)
     }
@@ -245,6 +449,7 @@ impl Hardware {
     fn read_power(&mut self) {
         if self.page == "battery" {
             self.battery = power::battery();
+            self.charge_limit = power::charge_limit();
         }
         if self.page == "display" {
             self.brightness = power::brightness();
@@ -252,9 +457,11 @@ impl Hardware {
     }
 
     pub fn sources<'a>(&'a self, sources: &mut SourceSet<'a>) {
-        if let Some(wifi) = &self.wifi {
-            sources.push(Source::new(WPA_COMMAND, wifi.commands.as_fd()));
-            sources.push(Source::new(WPA_EVENTS, wifi.events.as_fd()));
+        if let Some(bus) = &self.bus {
+            sources.push(Source::new(BUS, bus.as_fd()));
+        }
+        if let Some(rfkill) = &self.rfkill {
+            sources.push(Source::new(RFKILL, rfkill.as_fd()));
         }
         if let Some(monitor) = &self.routes {
             sources.push(Source::new(ROUTE, monitor.as_fd()));
@@ -262,45 +469,32 @@ impl Hardware {
         if let Some(events) = &self.power_events {
             sources.push(Source::new(POWER, events.as_fd()));
         }
-        if let Some(bluetooth) = &self.bluetooth {
-            sources.push(Source::new(BLUEZ, bluetooth.as_fd()));
-        }
         if let Some(events) = &self.pulse_events {
             sources.push(Source::new(PULSE, events.as_fd()));
         }
     }
 
     pub fn ready(&mut self, id: u32) -> Redraw {
-        match id {
-            BLUEZ => {
-                let Some(bluetooth) = &mut self.bluetooth else {
-                    return Redraw::None;
-                };
-                match bluetooth
-                    .ready()
-                    .and_then(|changed| bluetooth.flush_refresh().map(|()| changed))
-                {
-                    Ok(false) => return Redraw::None,
-                    Ok(true) => {}
-                    Err(error) => {
-                        self.bluetooth_error = Some(error.to_string());
-                        self.bluetooth = None;
-                    }
+        let changed = match id {
+            BUS => self.bus_ready(),
+            RFKILL => match self.rfkill.as_mut().map(Rfkill::read) {
+                Some(Ok(changed)) => changed,
+                Some(Err(_)) => {
+                    self.rfkill = None;
+                    true
                 }
-            }
-            WPA_COMMAND | WPA_EVENTS => match self.wifi_event(id) {
-                Ok(false) => return Redraw::None,
-                Ok(true) => {}
-                Err(_) => {
-                    self.wifi = None;
-                    self.networks.clear();
-                    self.ssid = None;
-                }
+                None => false,
             },
             ROUTE => match self.routes.as_mut().map(route::Monitor::changed) {
-                Some(Ok(true)) => self.links = route::links().unwrap_or_default(),
-                Some(Err(_)) => self.routes = None,
-                _ => return Redraw::None,
+                Some(Ok(true)) => {
+                    self.links = route::links().unwrap_or_default();
+                    true
+                }
+                Some(Err(_)) => {
+                    self.routes = None;
+                    false
+                }
+                _ => false,
             },
             POWER => {
                 let mut changed = false;
@@ -317,139 +511,110 @@ impl Hardware {
                         _ => break,
                     }
                 }
-                if !changed {
-                    return Redraw::None;
+                if changed {
+                    self.read_power();
                 }
-                self.read_power();
+                changed
             }
-            PULSE => match self.pulse_events.as_mut().map(pulse::Subscription::drain) {
-                Some(Ok(true)) => self.sink = pulse::read_default_sink().ok(),
-                Some(Err(_)) => {
-                    self.pulse_events = None;
-                    self.sink = None;
+            PULSE => {
+                let mut changed = false;
+                // Drain every queued event, then read the mixer once.
+                for _ in 0..64 {
+                    match self.pulse_events.as_mut().map(pulse::Subscription::drain) {
+                        Some(Ok(event)) => changed |= event,
+                        Some(Err(_)) => {
+                            self.pulse_events = None;
+                            break;
+                        }
+                        None => break,
+                    }
+                    if !self.pulse_events.as_ref().is_some_and(readable) {
+                        break;
+                    }
                 }
-                _ => return Redraw::None,
-            },
-            _ => return Redraw::None,
-        }
-        Redraw::View
-    }
-
-    pub fn join(&mut self, bssid: &str) -> io::Result<()> {
-        let network = self
-            .networks
-            .iter()
-            .find(|net| net.bssid == bssid)
-            .ok_or_else(|| io::Error::other("Network is no longer available"))?;
-        let name = network.name.clone();
-        self.join_named(&name)
-    }
-
-    pub fn join_named(&mut self, name: &str) -> io::Result<()> {
-        let wireless = self
-            .wifi
-            .as_mut()
-            .ok_or_else(|| io::Error::other("Wi-Fi is unavailable"))?;
-        let (id, _) = wireless_profiles(&self.profiles)
-            .find(|(_, saved)| *saved == name)
-            .ok_or_else(|| io::Error::other("This network needs a saved Wi-Fi profile"))?;
-        wireless.send(&format!("SELECT_NETWORK {id}"), Reply::Join)
-    }
-
-    fn wifi_event(&mut self, id: u32) -> io::Result<bool> {
-        let Some(wlan) = &mut self.wifi else {
-            return Ok(false);
+                if changed || self.pulse_events.is_none() {
+                    self.read_mixer();
+                }
+                true
+            }
+            _ => false,
         };
-        let mut bytes = [0; 16_384];
-        if id == WPA_EVENTS {
-            let Some(length) = wlan.events.receive(&mut bytes)? else {
-                return Ok(false);
-            };
-            let event = String::from_utf8_lossy(&bytes[..length]);
-            if event.trim() == "OK" {
-                wlan.send("SCAN", Reply::Scan)?;
-                wlan.send("SCAN_RESULTS", Reply::Results)?;
-            } else if event.contains("CTRL-EVENT-SCAN-RESULTS") {
-                wlan.scanning = false;
-                wlan.send("SCAN_RESULTS", Reply::Results)?;
-            } else if event.contains("CTRL-EVENT-CONNECTED")
-                || event.contains("CTRL-EVENT-DISCONNECTED")
-            {
-                wlan.send("STATUS", Reply::Status)?;
-            }
-            return Ok(false);
-        }
-        let Some(length) = wlan.commands.receive(&mut bytes)? else {
-            return Ok(false);
+        if changed { Redraw::View } else { Redraw::None }
+    }
+
+    fn bus_ready(&mut self) -> bool {
+        let Some(mut bus) = self.bus.take() else {
+            return false;
         };
-        let response = String::from_utf8_lossy(&bytes[..length]);
-        match wlan.pending.pop_front() {
-            Some(Reply::Status) => self.ssid = wifi::connected_ssid(&response),
-            Some(Reply::Known) => {
-                self.profiles = response
-                    .lines()
-                    .skip(1)
-                    .take(128)
-                    .filter_map(|line| {
-                        let mut fields = line.split('\t');
-                        Some((fields.next()?.parse().ok()?, fields.next()?.to_owned()))
-                    })
-                    .collect();
-                self.known_networks = self.profiles.len();
+        let messages = match bus.receive() {
+            Ok(messages) => messages,
+            Err(error) => {
+                self.bus_error = Some(format!("The system bus disconnected: {error}"));
+                self.wifi = None;
+                self.bluetooth = None;
+                self.timedate = None;
+                return true;
             }
-            Some(Reply::Scan) => {
-                wlan.scanning = response.trim() == "OK";
-                return Ok(false);
+        };
+        let mut changed = false;
+        for message in &messages {
+            if let Some(nm) = &mut self.wifi {
+                changed |= nm.handle(&mut bus, message).unwrap_or(false);
             }
-            Some(Reply::Results) => {
-                self.networks = response
-                    .lines()
-                    .skip(1)
-                    .take(64)
-                    .filter_map(network)
-                    .collect();
-                self.networks
-                    .sort_by_key(|network| std::cmp::Reverse(network.signal));
+            if let Some(bluetooth) = &mut self.bluetooth {
+                changed |= bluetooth.handle(&mut bus, message).unwrap_or(false);
             }
-            Some(Reply::Join) => {
-                if response.trim() == "OK" {
-                    wlan.send("STATUS", Reply::Status)?;
-                } else {
-                    self.wifi_error = Some("The supplicant rejected the connection request".into());
-                }
+            if let Some(timedate) = &mut self.timedate {
+                changed |= timedate.handle(message);
             }
-            _ => return Ok(false),
         }
-        Ok(true)
+        if changed && self.page == "datetime" {
+            self.read_clock();
+        }
+        self.bus = Some(bus);
+        changed
     }
 }
 
-fn wireless_profiles(profiles: &[(u32, String)]) -> impl Iterator<Item = (u32, &str)> {
-    profiles.iter().map(|(id, name)| (*id, name.as_str()))
+impl Drop for Hardware {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
-fn network(line: &str) -> Option<Network> {
-    let mut parts = line.splitn(5, '\t');
-    let bssid = parts.next()?;
-    if bssid.len() != 17 || !bssid.bytes().all(|b| b == b':' || b.is_ascii_hexdigit()) {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceAction {
+    Toggle,
+    Remove,
+}
+
+fn readable(source: &pulse::Subscription) -> bool {
+    let mut fds = [crystal_sys::poll::PollFd::readable(source.as_fd())];
+    crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::ZERO)).unwrap_or(0) > 0
+}
+
+fn sink_state(device: &pulse::AudioDevice) -> pulse::SinkState {
+    pulse::SinkState {
+        index: device.index,
+        name: device.name.clone(),
+        volumes: device.volumes.clone(),
+        muted: device.muted,
     }
-    parts.next()?;
-    let dbm = parts.next()?.parse::<i16>().ok()?;
-    let flags = parts.next()?;
-    let name = parts.next()?;
-    if name.is_empty() {
-        return None;
-    }
-    Some(Network {
-        bssid: bssid.into(),
-        name: name.chars().take(128).collect(),
-        signal: match dbm {
-            -55.. => 4,
-            -67..=-56 => 3,
-            -78..=-68 => 2,
-            _ => 1,
-        },
-        secured: flags.contains("WPA") || flags.contains("WEP") || flags.contains("RSN"),
-    })
+}
+
+/// The built-in panel's native mode, from the kernel's connector list.
+fn native_mode() -> Option<String> {
+    let mut connectors: Vec<_> = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            std::fs::read_to_string(path.join("status")).is_ok_and(|s| s.trim() == "connected")
+        })
+        .collect();
+    // The internal panel first.
+    connectors.sort_by_key(|path| !path.to_string_lossy().contains("eDP"));
+    let modes = std::fs::read_to_string(connectors.first()?.join("modes")).ok()?;
+    let (width, height) = modes.lines().next()?.split_once('x')?;
+    Some(format!("{width} × {height}"))
 }

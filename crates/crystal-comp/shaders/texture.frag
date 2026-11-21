@@ -30,5 +30,9 @@ void main() {
     if ((flags & 8) != 0) {
         texel *= coverage(pixel, pc.shape, pc.radii);
     }
+    // Transparent: blending would leave the target as it is.
+    if (texel == vec4(0.0)) {
+        discard;
+    }
     result = texel;
 }

@@ -1,364 +1,908 @@
-use super::*;
-use crystal_sys::fd::BorrowedFd;
+//! BlueZ over the system bus: adapter power, discovery, pairing with a
+//! confirmation/PIN agent, and connecting known devices.
+//!
+//! Like [`super::nm::NetworkManager`], [`Bluetooth`] is a state machine over
+//! a shared [`Bus`]. The shell's light mode follows only the adapter's
+//! power; Refract's full mode also tracks devices, discovers while its page
+//! is open, and answers BlueZ's pairing questions through [`Prompt`].
+use super::bus::{Bus, DBUS, Kind, Message, OBJECT_MANAGER, PROPERTIES, error_of};
+use super::value::Value;
+use std::collections::BTreeMap;
+use std::io;
 
-const BLUEZ: &str = "org.bluez";
-const DBUS: &str = "org.freedesktop.DBus";
+pub const SERVICE: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
 const BATTERY: &str = "org.bluez.Battery1";
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
-const MAX_MESSAGE: usize = 256 * 1024;
+const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
+const AGENT: &str = "org.bluez.Agent1";
+/// The object Crystal's pairing agent answers on.
+pub const AGENT_PATH: &str = "/org/crystal/BluetoothAgent";
+const MAX_DEVICES: usize = 128;
+const MAX_PENDING: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BluetoothDevice {
     pub path: String,
+    pub address: String,
+    /// The remote name; empty when the device never sent one.
     pub name: String,
-    pub kind: String,
+    pub alias: String,
+    pub icon: String,
+    pub paired: bool,
+    pub trusted: bool,
     pub connected: bool,
     pub battery: Option<u8>,
+    pub rssi: Option<i16>,
 }
 
-pub struct Bluetooth {
-    stream: UnixStream,
-    received: Vec<u8>,
-    serial: u32,
-    snapshot: Option<u32>,
-    refresh_pending: bool,
-    adapter: Option<(String, bool)>,
-    enabled: bool,
-    requested_power: Option<bool>,
-    discovering: bool,
-    pub devices: Vec<BluetoothDevice>,
-    pub error: Option<String>,
-}
-
-impl AsFd for Bluetooth {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.stream.as_fd()
+impl BluetoothDevice {
+    pub fn label(&self) -> &str {
+        if self.alias.is_empty() {
+            &self.address
+        } else {
+            &self.alias
+        }
     }
+
+    pub fn kind(&self) -> &'static str {
+        match self.icon.as_str() {
+            "audio-headphones" | "audio-headset" => "Headphones",
+            "audio-card" | "audio-speakers" => "Speaker",
+            "input-keyboard" => "Keyboard",
+            "input-mouse" => "Mouse",
+            "input-gaming" => "Game controller",
+            "input-tablet" => "Tablet",
+            "phone" => "Phone",
+            "computer" => "Computer",
+            "camera-video" | "camera-photo" => "Camera",
+            "printer" => "Printer",
+            _ => "Device",
+        }
+    }
+}
+
+/// A question BlueZ asked the agent during pairing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentRequest {
+    /// Both sides show `passkey`; the user confirms they match.
+    Confirm { device: String, passkey: u32 },
+    /// Accept pairing without a code.
+    Authorize { device: String },
+    /// Allow a paired but untrusted device to use a service.
+    Service { device: String },
+    /// Type the PIN shown on, or printed for, the device.
+    PinCode { device: String },
+    /// Type the six-digit passkey shown on the device.
+    Passkey { device: String },
+    /// Type `code` on the device (a keyboard).
+    Display { device: String, code: String },
+}
+
+impl AgentRequest {
+    pub fn device(&self) -> &str {
+        match self {
+            Self::Confirm { device, .. }
+            | Self::Authorize { device }
+            | Self::Service { device }
+            | Self::PinCode { device }
+            | Self::Passkey { device }
+            | Self::Display { device, .. } => device,
+        }
+    }
+
+    /// Whether the answer is typed text.
+    pub fn needs_text(&self) -> bool {
+        matches!(self, Self::PinCode { .. } | Self::Passkey { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub request: AgentRequest,
+    call: Option<Message>,
+}
+
+#[derive(Clone, Debug)]
+enum Pending {
+    Objects,
+    Pair(String),
+    Trust(String),
+    Connect(String),
+    Disconnect(String),
+    Action(&'static str),
+    Ignore,
+}
+
+#[derive(Default)]
+pub struct Bluetooth {
+    full: bool,
+    /// BlueZ answered on the bus.
+    pub present: bool,
+    adapter: Option<String>,
+    pub powered: bool,
+    pub discovering: bool,
+    pub discoverable: bool,
+    /// The name nearby devices see.
+    pub alias: String,
+    devices: BTreeMap<String, BluetoothDevice>,
+    pending: Vec<(u32, Pending)>,
+    pub prompt: Option<Prompt>,
+    /// A device with an operation in flight and what is happening.
+    pub busy: Option<(String, &'static str)>,
+    pub error: Option<String>,
+    discovery_requested: bool,
+    made_discoverable: bool,
 }
 
 impl Bluetooth {
-    pub fn open(enabled: bool) -> io::Result<Self> {
-        let path = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().map_or_else(
-            || Ok("/run/dbus/system_bus_socket".into()),
-            |address| session_bus_path(&address),
-        )?;
-        let stream = UnixStream::connect(path)?;
-        authenticate(&stream)?;
-        stream.set_nonblocking(true)?;
-        let mut this = Self {
-            stream,
-            received: Vec::new(),
-            serial: 1,
-            snapshot: None,
-            refresh_pending: false,
-            adapter: None,
-            enabled,
-            requested_power: None,
-            discovering: false,
-            devices: Vec::new(),
-            error: None,
-        };
-        this.send(DBUS, "/org/freedesktop/DBus", DBUS, "Hello", "", &[])?;
-        let mut rule = Vec::new();
-        put_string(&mut rule, "type='signal',sender='org.bluez'");
-        this.send(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch", "s", &rule)?;
-        this.refresh()?;
-        Ok(this)
+    pub fn light() -> Self {
+        Self::default()
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) -> io::Result<()> {
-        if self.enabled != enabled {
-            self.enabled = enabled;
-            self.requested_power = Some(enabled);
-            self.sync_adapter()?;
+    pub fn full() -> Self {
+        Self {
+            full: true,
+            ..Self::default()
         }
-        Ok(())
     }
 
-    fn sync_adapter(&mut self) -> io::Result<()> {
-        let Some((path, powered)) = self.adapter.clone() else {
-            return Ok(());
-        };
-        if self.discovering && (!powered || !self.enabled) {
-            self.discovering = false;
-            if powered {
-                self.send(BLUEZ, &path, ADAPTER, "StopDiscovery", "", &[])?;
-            }
-        }
-        if let Some(power) = self
-            .requested_power
-            .take()
-            .filter(|power| *power != powered)
-        {
-            let mut body = Vec::new();
-            put_string(&mut body, ADAPTER);
-            put_string(&mut body, "Powered");
-            put_signature(&mut body, "b");
-            put_u32(&mut body, 4, u32::from(power));
-            self.send(BLUEZ, &path, PROPERTIES, "Set", "ssv", &body)?;
-        } else if self.enabled && powered && !self.discovering {
-            self.send(BLUEZ, &path, ADAPTER, "StartDiscovery", "", &[])?;
-            self.discovering = true;
-        }
-        Ok(())
-    }
-
-    fn send(
-        &mut self,
-        destination: &str,
-        path: &str,
-        interface: &str,
-        member: &str,
-        signature: &str,
-        body: &[u8],
-    ) -> io::Result<u32> {
-        let serial = self.serial;
-        self.serial = self.serial.wrapping_add(1).max(1);
-        let mut writer = &self.stream;
-        writer.write_all(&method(
-            serial,
-            path,
-            interface,
-            member,
-            destination,
-            signature,
-            body,
-        ))?;
-        Ok(serial)
-    }
-
-    fn refresh(&mut self) -> io::Result<()> {
-        if self.snapshot.is_none() {
-            self.snapshot =
-                Some(self.send(BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects", "", &[])?);
+    pub fn start(&mut self, bus: &mut Bus) -> io::Result<()> {
+        let sender = format!("type='signal',sender='{SERVICE}'");
+        bus.add_match(&format!("{sender},interface='{OBJECT_MANAGER}'"))?;
+        if self.full {
+            bus.add_match(&format!(
+                "{sender},interface='{PROPERTIES}',member='PropertiesChanged'"
+            ))?;
+            bus.call(
+                SERVICE,
+                "/org/bluez",
+                AGENT_MANAGER,
+                "RegisterAgent",
+                &[Value::path(AGENT_PATH), Value::str("KeyboardDisplay")],
+            )
+            .map(|serial| self.expect(serial, Pending::Ignore))?;
+            bus.call(
+                SERVICE,
+                "/org/bluez",
+                AGENT_MANAGER,
+                "RequestDefaultAgent",
+                &[Value::path(AGENT_PATH)],
+            )
+            .map(|serial| self.expect(serial, Pending::Ignore))?;
         } else {
-            self.refresh_pending = true;
+            bus.add_match(&format!(
+                "{sender},interface='{PROPERTIES}',member='PropertiesChanged',arg0='{ADAPTER}'"
+            ))?;
         }
+        bus.add_match(&format!(
+            "type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{SERVICE}'"
+        ))?;
+        self.refresh(bus)
+    }
+
+    fn refresh(&mut self, bus: &mut Bus) -> io::Result<()> {
+        let serial = bus.call(SERVICE, "/", OBJECT_MANAGER, "GetManagedObjects", &[])?;
+        self.expect(serial, Pending::Objects);
         Ok(())
     }
 
-    pub fn toggle_device(&mut self, path: &str) -> io::Result<()> {
+    /// Leaves the adapter as Refract found it before the page closes.
+    pub fn stop(&mut self, bus: &mut Bus) {
+        if let Some(adapter) = self.adapter.clone()
+            && self.made_discoverable
+            && self.powered
+        {
+            let _ = bus.call_no_reply(
+                SERVICE,
+                &adapter,
+                PROPERTIES,
+                "Set",
+                &[
+                    Value::str(ADAPTER),
+                    Value::str("Discoverable"),
+                    Value::variant(Value::Bool(false)),
+                ],
+            );
+        }
+        if let Some(prompt) = self.prompt.take()
+            && let Some(call) = prompt.call
+        {
+            let _ = bus.reply_error(&call, "org.bluez.Error.Canceled", "Settings closed");
+        }
+    }
+
+    fn expect(&mut self, serial: u32, pending: Pending) {
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.remove(0);
+        }
+        self.pending.push((serial, pending));
+    }
+
+    pub fn has_adapter(&self) -> bool {
+        self.adapter.is_some()
+    }
+
+    /// Known devices first (connected leading), then devices in range that
+    /// sent a name, strongest first.
+    pub fn devices(&self) -> Vec<&BluetoothDevice> {
+        let mut devices: Vec<_> = self
+            .devices
+            .values()
+            .filter(|device| device.paired || !device.name.is_empty())
+            .collect();
+        devices.sort_by(|a, b| {
+            b.paired
+                .cmp(&a.paired)
+                .then(b.connected.cmp(&a.connected))
+                .then(b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
+                .then(a.label().cmp(b.label()))
+        });
+        devices
+    }
+
+    pub fn device(&self, path: &str) -> Option<&BluetoothDevice> {
+        self.devices.get(path)
+    }
+
+    /// Switches the radio, lifting a soft rfkill block first so the switch
+    /// works after airplane mode.
+    pub fn set_powered(&mut self, bus: &mut Bus, powered: bool) -> io::Result<()> {
+        if powered
+            && let Ok(mut rfkill) = crystal_sys::rfkill::Rfkill::open()
+            && rfkill.radios().iter().any(|radio| {
+                radio.kind == crystal_sys::rfkill::RadioKind::Bluetooth && radio.soft_blocked
+            })
+        {
+            rfkill.set_blocked(Some(crystal_sys::rfkill::RadioKind::Bluetooth), false)?;
+        }
+        let Some(adapter) = self.adapter.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "No Bluetooth adapter is available",
+            ));
+        };
+        let serial = bus.set(SERVICE, &adapter, ADAPTER, "Powered", Value::Bool(powered))?;
+        self.expect(serial, Pending::Action("Bluetooth could not be switched"));
+        Ok(())
+    }
+
+    /// Connects a known device, or pairs, trusts, and connects a new one.
+    pub fn connect(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
         let device = self
             .devices
-            .iter()
-            .find(|d| d.path == path)
-            .ok_or_else(|| io::Error::other("Bluetooth device is no longer available"))?;
-        let member = if device.connected {
-            "Disconnect"
+            .get(path)
+            .ok_or_else(|| io::Error::other("The device is no longer available"))?;
+        self.error = None;
+        if device.paired {
+            let serial = bus.call(SERVICE, path, DEVICE, "Connect", &[])?;
+            self.expect(serial, Pending::Connect(path.into()));
+            self.busy = Some((path.into(), "Connecting…"));
         } else {
-            "Connect"
-        };
-        self.send(BLUEZ, path, DEVICE, member, "", &[])?;
+            let serial = bus.call(SERVICE, path, DEVICE, "Pair", &[])?;
+            self.expect(serial, Pending::Pair(path.into()));
+            self.busy = Some((path.into(), "Pairing…"));
+        }
         Ok(())
     }
 
-    pub fn ready(&mut self) -> io::Result<bool> {
-        let mut changed = false;
-        let mut chunk = [0; 8192];
-        for _ in 0..32 {
-            let count = match (&self.stream).read(&mut chunk) {
-                Ok(0) => return Err(io::Error::other("The system bus disconnected")),
-                Ok(count) => count,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            self.received.extend_from_slice(&chunk[..count]);
-            let mut offset = 0;
-            while self.received.len() - offset >= 16 {
-                let rest = &self.received[offset..];
-                let fields = read_u32(rest, 12)? as usize;
-                let body = read_u32(rest, 4)? as usize;
-                let end = 16 + align_offset(fields, 8) + body;
-                if rest[0] != b'l' || end > MAX_MESSAGE {
-                    return Err(io::Error::other("Invalid BlueZ message"));
-                }
-                if rest.len() < end {
-                    break;
-                }
-                let message = read_message(&mut &rest[..end])?;
-                offset += end;
-                changed |= self.handle(message)?;
-            }
-            self.received.drain(..offset);
-        }
-        Ok(changed)
+    pub fn disconnect(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
+        let serial = bus.call(SERVICE, path, DEVICE, "Disconnect", &[])?;
+        self.expect(serial, Pending::Disconnect(path.into()));
+        self.busy = Some((path.into(), "Disconnecting…"));
+        Ok(())
     }
 
-    fn handle(&mut self, message: Message) -> io::Result<bool> {
-        if message.kind == SIGNAL {
-            let relevant = match message.text(FIELD_MEMBER) {
-                Some("InterfacesAdded" | "InterfacesRemoved") => true,
-                Some("PropertiesChanged") => {
-                    let mut body = BodyReader::new(&message.body);
-                    let interface = body.string()?;
-                    matches!(interface, ADAPTER | DEVICE | BATTERY)
+    /// Unpairs and forgets a device.
+    pub fn remove(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
+        let adapter = self
+            .adapter
+            .clone()
+            .ok_or_else(|| io::Error::other("No Bluetooth adapter is available"))?;
+        let serial = bus.call(
+            SERVICE,
+            &adapter,
+            ADAPTER,
+            "RemoveDevice",
+            &[Value::path(path)],
+        )?;
+        self.expect(serial, Pending::Action("Could not remove the device"));
+        Ok(())
+    }
+
+    /// Answers the open prompt. `text` carries a typed PIN or passkey.
+    pub fn accept(&mut self, bus: &mut Bus, text: Option<&str>) -> io::Result<()> {
+        let Some(prompt) = self.prompt.take() else {
+            return Ok(());
+        };
+        let Some(call) = prompt.call else {
+            return Ok(());
+        };
+        match prompt.request {
+            AgentRequest::PinCode { .. } => {
+                let pin = text.unwrap_or_default().trim();
+                if pin.is_empty() || pin.len() > 16 {
+                    bus.reply_error(&call, "org.bluez.Error.Rejected", "No PIN entered")?;
+                } else {
+                    bus.reply(&call, &[Value::str(pin)])?;
                 }
-                _ => false,
-            };
-            self.refresh_pending |= relevant;
-            return Ok(false);
+            }
+            AgentRequest::Passkey { .. } => {
+                match text.and_then(|text| text.trim().parse::<u32>().ok()) {
+                    Some(passkey) if passkey <= 999_999 => {
+                        bus.reply(&call, &[Value::U32(passkey)])?
+                    }
+                    _ => {
+                        bus.reply_error(&call, "org.bluez.Error.Rejected", "No passkey entered")?
+                    }
+                }
+            }
+            _ => bus.reply(&call, &[])?,
         }
-        if self.snapshot.is_some() && self.snapshot == message.uint(FIELD_REPLY_SERIAL) {
-            self.snapshot = None;
-            if message.kind == ERROR {
-                self.error = Some("BlueZ service unavailable".into());
+        Ok(())
+    }
+
+    pub fn reject(&mut self, bus: &mut Bus) -> io::Result<()> {
+        if let Some(prompt) = self.prompt.take()
+            && let Some(call) = prompt.call
+        {
+            bus.reply_error(&call, "org.bluez.Error.Rejected", "Declined")?;
+        }
+        Ok(())
+    }
+
+    /// Applies one received message; returns whether visible state changed.
+    pub fn handle(&mut self, bus: &mut Bus, message: &Message) -> io::Result<bool> {
+        match message.kind {
+            Some(Kind::Return | Kind::Error) => {
+                let Some(index) = message
+                    .reply_serial
+                    .and_then(|serial| self.pending.iter().position(|(s, _)| *s == serial))
+                else {
+                    return Ok(false);
+                };
+                let (_, pending) = self.pending.remove(index);
+                if message.kind == Some(Kind::Error) {
+                    return Ok(self.failed(pending, message));
+                }
+                self.reply(bus, pending, &message.args)
+            }
+            Some(Kind::Signal) => self.signal(bus, message),
+            Some(Kind::Call) if message.path == AGENT_PATH && self.full => self.agent(bus, message),
+            Some(Kind::Call) if message.path == AGENT_PATH => {
+                bus.reply_error(
+                    message,
+                    "org.bluez.Error.Rejected",
+                    "No pairing window is open",
+                )?;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn failed(&mut self, pending: Pending, message: &Message) -> bool {
+        let text = match message.error_name.as_str() {
+            "org.bluez.Error.AuthenticationFailed" | "org.bluez.Error.AuthenticationRejected" => {
+                "Pairing failed. Check the code and try again.".into()
+            }
+            "org.bluez.Error.AuthenticationCanceled" => "Pairing was cancelled".into(),
+            "org.bluez.Error.AuthenticationTimeout" | "org.freedesktop.DBus.Error.NoReply" => {
+                "The device did not answer in time".into()
+            }
+            "org.bluez.Error.ConnectionAttemptFailed" | "org.bluez.Error.Failed" => {
+                format!("Could not connect: {}", error_of(message))
+            }
+            "org.bluez.Error.AlreadyConnected" | "org.bluez.Error.AlreadyExists" => String::new(),
+            _ => error_of(message).to_string(),
+        };
+        match pending {
+            Pending::Objects => {
+                let changed = self.present || self.error.is_none();
+                *self = Self {
+                    full: self.full,
+                    // Any failure here means nothing answers for org.bluez
+                    // (not installed, or the unit is disabled).
+                    error: Some("The Bluetooth service (bluetoothd) is not running".into()),
+                    ..Self::default()
+                };
+                changed
+            }
+            Pending::Pair(path)
+            | Pending::Trust(path)
+            | Pending::Connect(path)
+            | Pending::Disconnect(path) => {
+                if self.busy.as_ref().is_some_and(|(busy, _)| *busy == path) {
+                    self.busy = None;
+                }
+                self.prompt = None;
+                if !text.is_empty() {
+                    self.error = Some(text);
+                }
+                true
+            }
+            Pending::Action(context) => {
+                self.error = Some(format!("{context}: {}", error_of(message)));
+                true
+            }
+            Pending::Ignore => false,
+        }
+    }
+
+    fn reply(&mut self, bus: &mut Bus, pending: Pending, args: &[Value]) -> io::Result<bool> {
+        match pending {
+            Pending::Objects => {
+                self.present = true;
+                self.error = None;
+                self.devices.clear();
+                self.adapter = None;
+                for (path, interfaces) in args.first().map_or(&[][..], Value::entries) {
+                    if let Some(path) = path.as_str() {
+                        self.interfaces_added(path, interfaces);
+                    }
+                }
+                self.sync_adapter(bus)?;
+                Ok(true)
+            }
+            Pending::Pair(path) => {
+                // Trust the device so it may reconnect by itself, then connect.
+                let serial = bus.set(SERVICE, &path, DEVICE, "Trusted", Value::Bool(true))?;
+                self.expect(serial, Pending::Trust(path.clone()));
+                self.busy = Some((path, "Connecting…"));
+                Ok(true)
+            }
+            Pending::Trust(path) => {
+                let serial = bus.call(SERVICE, &path, DEVICE, "Connect", &[])?;
+                self.expect(serial, Pending::Connect(path));
+                Ok(false)
+            }
+            Pending::Connect(path) | Pending::Disconnect(path) => {
+                if self.busy.as_ref().is_some_and(|(busy, _)| *busy == path) {
+                    self.busy = None;
+                }
+                Ok(true)
+            }
+            Pending::Action(_) | Pending::Ignore => Ok(false),
+        }
+    }
+
+    fn interfaces_added(&mut self, path: &str, interfaces: &Value) {
+        if let Some(adapter) = interfaces.get(ADAPTER)
+            && self
+                .adapter
+                .as_deref()
+                .is_none_or(|current| current == path)
+        {
+            self.adapter = Some(path.into());
+            self.adapter_properties(adapter);
+        }
+        if !self.full {
+            return;
+        }
+        let device = interfaces.get(DEVICE);
+        if device.is_none() && !self.devices.contains_key(path) {
+            return;
+        }
+        if !self.devices.contains_key(path) && self.devices.len() >= MAX_DEVICES {
+            return;
+        }
+        let entry = self
+            .devices
+            .entry(path.into())
+            .or_insert_with(|| BluetoothDevice {
+                path: path.into(),
+                ..BluetoothDevice::default()
+            });
+        if let Some(device) = device {
+            update_device(entry, device);
+        }
+        if let Some(battery) = interfaces.get(BATTERY) {
+            update_battery(entry, battery);
+        }
+    }
+
+    fn adapter_properties(&mut self, properties: &Value) {
+        if let Some(powered) = properties.get("Powered").and_then(Value::as_bool) {
+            self.powered = powered;
+            if !powered {
+                self.discovering = false;
+                self.discovery_requested = false;
+            }
+        }
+        if let Some(discovering) = properties.get("Discovering").and_then(Value::as_bool) {
+            self.discovering = discovering;
+        }
+        if let Some(discoverable) = properties.get("Discoverable").and_then(Value::as_bool) {
+            self.discoverable = discoverable;
+        }
+        if let Some(alias) = properties.get("Alias").and_then(Value::as_str) {
+            self.alias = alias.chars().take(64).collect();
+        }
+    }
+
+    /// Discovery and visibility follow the page: on while it is open and
+    /// the radio is on.
+    fn sync_adapter(&mut self, bus: &mut Bus) -> io::Result<()> {
+        let Some(adapter) = self.adapter.clone() else {
+            return Ok(());
+        };
+        if !self.full || !self.powered {
+            return Ok(());
+        }
+        if !self.discovery_requested {
+            self.discovery_requested = true;
+            let serial = bus.call(SERVICE, &adapter, ADAPTER, "StartDiscovery", &[])?;
+            self.expect(serial, Pending::Ignore);
+        }
+        if !self.discoverable && !self.made_discoverable {
+            self.made_discoverable = true;
+            let serial = bus.set(
+                SERVICE,
+                &adapter,
+                ADAPTER,
+                "Discoverable",
+                Value::Bool(true),
+            )?;
+            self.expect(serial, Pending::Ignore);
+        }
+        Ok(())
+    }
+
+    fn signal(&mut self, bus: &mut Bus, message: &Message) -> io::Result<bool> {
+        if message.is_signal(DBUS, "NameOwnerChanged") {
+            if message.args.first().and_then(Value::as_str) != Some(SERVICE) {
+                return Ok(false);
+            }
+            let owner = message
+                .args
+                .get(2)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            *self = Self {
+                full: self.full,
+                ..Self::default()
+            };
+            if owner.is_empty() {
+                self.error = Some("The Bluetooth service (bluetoothd) is not running".into());
+            } else {
+                // A restarted bluetoothd forgets agents and discovery.
+                self.start(bus)?;
+            }
+            return Ok(true);
+        }
+        if message.is_signal(OBJECT_MANAGER, "InterfacesAdded") {
+            let path = message
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let had_adapter = self.adapter.is_some();
+            if let Some(interfaces) = message.args.get(1) {
+                self.interfaces_added(path, interfaces);
+            }
+            if !had_adapter && self.adapter.is_some() {
+                self.sync_adapter(bus)?;
                 return Ok(true);
             }
-            let (adapter, devices) = managed_objects(&message.body)?;
-            if self.adapter.as_ref().map(|a| &a.0) != adapter.as_ref().map(|a| &a.0) {
-                self.discovering = false;
-            }
-            let changed = self.devices != devices || self.adapter != adapter;
-            self.adapter = adapter;
-            self.sync_adapter()?;
-            self.devices = devices;
-            return Ok(changed);
+            return Ok(self.full);
         }
-        if message.kind == ERROR {
-            self.error = Some(
-                message
-                    .text(FIELD_ERROR_NAME)
-                    .unwrap_or("Bluetooth request failed")
-                    .into(),
-            );
-            return Ok(true);
+        if message.is_signal(OBJECT_MANAGER, "InterfacesRemoved") {
+            let path = message
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let removed = message.args.get(1).map_or(&[][..], Value::items);
+            let names: Vec<_> = removed.iter().filter_map(Value::as_str).collect();
+            if names.contains(&ADAPTER) && self.adapter.as_deref() == Some(path) {
+                self.adapter = None;
+                self.powered = false;
+                self.discovering = false;
+                self.devices.clear();
+                return Ok(true);
+            }
+            if names.contains(&DEVICE) {
+                return Ok(self.devices.remove(path).is_some());
+            }
+            if names.contains(&BATTERY)
+                && let Some(device) = self.devices.get_mut(path)
+            {
+                device.battery = None;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if message.is_signal(PROPERTIES, "PropertiesChanged") {
+            let interface = message
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(changed) = message.args.get(1) else {
+                return Ok(false);
+            };
+            let path = message.path.as_str();
+            match interface {
+                ADAPTER if self.adapter.as_deref() == Some(path) => {
+                    let was_powered = self.powered;
+                    self.adapter_properties(changed);
+                    if self.powered && !was_powered {
+                        self.sync_adapter(bus)?;
+                    }
+                    return Ok(true);
+                }
+                DEVICE | BATTERY => {
+                    let Some(device) = self.devices.get_mut(path) else {
+                        return Ok(false);
+                    };
+                    let before = device.clone();
+                    if interface == DEVICE {
+                        update_device(device, changed);
+                    } else {
+                        update_battery(device, changed);
+                    }
+                    return Ok(*device != before);
+                }
+                _ => {}
+            }
         }
         Ok(false)
     }
 
-    pub fn flush_refresh(&mut self) -> io::Result<()> {
-        if self.refresh_pending && self.snapshot.is_none() {
-            self.refresh_pending = false;
-            self.refresh()?;
+    fn agent(&mut self, bus: &mut Bus, call: &Message) -> io::Result<bool> {
+        if call.interface != AGENT {
+            bus.reply_error(
+                call,
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "Unknown method",
+            )?;
+            return Ok(false);
         }
-        Ok(())
-    }
-}
-
-// BlueZ discovery is scoped to the lifetime of this bus connection.
-type ManagedObjects = (Option<(String, bool)>, Vec<BluetoothDevice>);
-
-fn managed_objects(bytes: &[u8]) -> io::Result<ManagedObjects> {
-    let mut body = BodyReader::new(bytes);
-    let end = array_end(&mut body, 8)?;
-    let mut adapter = None;
-    let mut devices = Vec::new();
-    while body.offset < end {
-        body.offset = align_offset(body.offset, 8);
-        let path = body.string()?;
-        let interfaces = array_end(&mut body, 8)?;
-        let mut device = BluetoothDevice::default();
-        let mut is_device = false;
-        while body.offset < interfaces {
-            body.offset = align_offset(body.offset, 8);
-            let interface = body.string()?;
-            if interface == ADAPTER && adapter.is_none() {
-                adapter = Some((path.into(), false));
+        let device_path = call
+            .args
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let device = self
+            .devices
+            .get(device_path)
+            .map_or_else(|| "A device".to_owned(), |device| device.label().to_owned());
+        let request = match call.member.as_str() {
+            "Release" => {
+                bus.reply(call, &[])?;
+                return Ok(false);
             }
-            is_device |= interface == DEVICE;
-            let properties = array_end(&mut body, 8)?;
-            while body.offset < properties {
-                body.offset = align_offset(body.offset, 8);
-                let name = body.string()?;
-                let ty = signature(&mut body)?;
-                match (interface, name, ty) {
-                    (ADAPTER, "Powered", "b") => {
-                        let powered = body.uint()? != 0;
-                        if let Some((_, state)) =
-                            adapter.as_mut().filter(|(first, _)| first == path)
-                        {
-                            *state = powered;
-                        }
-                    }
-                    (DEVICE, "Alias", "s") => {
-                        device.name = body.string()?.chars().take(128).collect()
-                    }
-                    (DEVICE, "Icon", "s") => {
-                        device.kind = body.string()?.chars().take(64).collect()
-                    }
-                    (DEVICE, "Connected", "b") => device.connected = body.uint()? != 0,
-                    (BATTERY, "Percentage", "y") => {
-                        device.battery = Some(*body.bytes.get(body.offset).ok_or_else(short)?);
-                        body.offset += 1;
-                    }
-                    _ => skip_variant(&mut body, ty)?,
+            "Cancel" => {
+                bus.reply(call, &[])?;
+                return Ok(self.prompt.take().is_some());
+            }
+            "RequestPinCode" => AgentRequest::PinCode { device },
+            "RequestPasskey" => AgentRequest::Passkey { device },
+            "RequestConfirmation" => AgentRequest::Confirm {
+                device,
+                passkey: call.args.get(1).and_then(Value::as_u32).unwrap_or(0),
+            },
+            "RequestAuthorization" => AgentRequest::Authorize { device },
+            "AuthorizeService" => {
+                if self
+                    .devices
+                    .get(device_path)
+                    .is_some_and(|device| device.paired && device.trusted)
+                {
+                    bus.reply(call, &[])?;
+                    return Ok(false);
                 }
-                if body.offset > properties {
-                    return Err(short());
-                }
+                AgentRequest::Service { device }
             }
-            if body.offset > interfaces {
-                return Err(short());
+            "DisplayPinCode" | "DisplayPasskey" => {
+                let code = match call.args.get(1) {
+                    Some(Value::Str(pin)) => pin.chars().take(16).collect(),
+                    Some(value) => format!("{:06}", value.as_u32().unwrap_or(0)),
+                    None => String::new(),
+                };
+                bus.reply(call, &[])?;
+                self.prompt = Some(Prompt {
+                    request: AgentRequest::Display { device, code },
+                    call: None,
+                });
+                return Ok(true);
             }
-        }
-        if is_device && devices.len() < 64 {
-            device.path = path.into();
-            if device.name.is_empty() {
-                device.name = "Bluetooth device".into();
+            _ => {
+                bus.reply_error(
+                    call,
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    "Unknown method",
+                )?;
+                return Ok(false);
             }
-            devices.push(device);
-        }
-    }
-    if body.offset != end {
-        return Err(short());
-    }
-    devices.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((adapter, devices))
-}
-
-fn signature<'a>(body: &mut BodyReader<'a>) -> io::Result<&'a str> {
-    let len = *body.bytes.get(body.offset).ok_or_else(short)? as usize;
-    body.offset += 1;
-    let end = body.offset + len;
-    let text = read_text(body.bytes, body.offset, len)?;
-    if body.bytes.get(end) != Some(&0) {
-        return Err(short());
-    }
-    body.offset = end + 1;
-    Ok(text)
-}
-
-fn array_end(body: &mut BodyReader<'_>, alignment: usize) -> io::Result<usize> {
-    let len = body.uint()? as usize;
-    body.offset = align_offset(body.offset, alignment);
-    let end = body.offset + len;
-    if end > body.bytes.len() {
-        return Err(short());
-    }
-    Ok(end)
-}
-
-fn alignment(ty: u8) -> io::Result<usize> {
-    match ty {
-        b'y' | b'g' | b'v' => Ok(1),
-        b'n' | b'q' => Ok(2),
-        b'b' | b'i' | b'u' | b's' | b'o' | b'a' | b'h' => Ok(4),
-        b'x' | b't' | b'd' | b'(' | b'{' => Ok(8),
-        _ => Err(io::Error::other("Unknown BlueZ property type")),
+        };
+        // One question at a time: a newer one replaces (and declines) the older.
+        self.reject(bus)?;
+        self.prompt = Some(Prompt {
+            request,
+            call: Some(call.clone()),
+        });
+        Ok(true)
     }
 }
 
-fn skip_variant(body: &mut BodyReader<'_>, ty: &str) -> io::Result<()> {
-    let code = *ty.as_bytes().first().ok_or_else(short)?;
-    match code {
-        b'a' => {
-            body.offset = array_end(body, alignment(*ty.as_bytes().get(1).ok_or_else(short)?)?)?
-        }
-        b's' | b'o' => {
-            body.string()?;
-        }
-        b'g' => {
-            signature(body)?;
-        }
-        b'y' | b'n' | b'q' | b'b' | b'i' | b'u' | b'h' | b'x' | b't' | b'd' => {
-            let alignment = alignment(code)?;
-            body.offset = align_offset(body.offset, alignment) + alignment;
-        }
-        _ => return Err(io::Error::other("Unsupported BlueZ property type")),
+fn update_device(device: &mut BluetoothDevice, properties: &Value) {
+    let text = |name: &str, limit: usize| {
+        properties
+            .get(name)
+            .and_then(Value::as_str)
+            .map(|text| text.chars().take(limit).collect::<String>())
+    };
+    if let Some(address) = text("Address", 32) {
+        device.address = address;
     }
-    Ok(())
+    if let Some(name) = text("Name", 128) {
+        device.name = name;
+    }
+    if let Some(alias) = text("Alias", 128) {
+        device.alias = alias;
+    }
+    if let Some(icon) = text("Icon", 64) {
+        device.icon = icon;
+    }
+    let flag = |name: &str| properties.get(name).and_then(Value::as_bool);
+    if let Some(paired) = flag("Paired") {
+        device.paired = paired;
+    }
+    if let Some(trusted) = flag("Trusted") {
+        device.trusted = trusted;
+    }
+    if let Some(connected) = flag("Connected") {
+        device.connected = connected;
+    }
+    if let Some(rssi) = properties.get("RSSI").and_then(Value::as_i64) {
+        device.rssi = i16::try_from(rssi).ok();
+    }
+}
+
+fn update_battery(device: &mut BluetoothDevice, properties: &Value) {
+    if let Some(percent) = properties.get("Percentage").and_then(Value::as_u32) {
+        device.battery = Some(percent.min(100) as u8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(path: &str, interfaces: Vec<(&str, Value)>) -> (Value, Value) {
+        (
+            Value::path(path),
+            Value::Dict {
+                key: "s".into(),
+                value: "a{sv}".into(),
+                entries: interfaces
+                    .into_iter()
+                    .map(|(name, properties)| (Value::str(name), properties))
+                    .collect(),
+            },
+        )
+    }
+
+    fn reply(serial: u32, args: Vec<Value>) -> Message {
+        Message {
+            kind: Some(Kind::Return),
+            reply_serial: Some(serial),
+            args,
+            ..Message::default()
+        }
+    }
+
+    #[test]
+    fn managed_objects_list_known_devices_first_and_hide_nameless_ones() {
+        let (a, _b) = crystal_sys::net::UnixStream::pair().unwrap();
+        let mut bus = Bus::for_test(a);
+        let mut bluetooth = Bluetooth::full();
+        bluetooth.expect(7, Pending::Objects);
+        let objects = Value::Dict {
+            key: "o".into(),
+            value: "a{sa{sv}}".into(),
+            entries: vec![
+                object(
+                    "/org/bluez/hci0",
+                    vec![(
+                        ADAPTER,
+                        Value::properties([
+                            ("Powered", Value::Bool(false)),
+                            ("Alias", Value::str("crystal")),
+                        ]),
+                    )],
+                ),
+                object(
+                    "/org/bluez/hci0/dev_1",
+                    vec![
+                        (
+                            DEVICE,
+                            Value::properties([
+                                ("Alias", Value::str("Studio Headphones")),
+                                ("Name", Value::str("Studio Headphones")),
+                                ("Icon", Value::str("audio-headphones")),
+                                ("Paired", Value::Bool(true)),
+                                ("Connected", Value::Bool(true)),
+                            ]),
+                        ),
+                        (
+                            BATTERY,
+                            Value::properties([("Percentage", Value::Byte(72))]),
+                        ),
+                    ],
+                ),
+                object(
+                    "/org/bluez/hci0/dev_2",
+                    vec![(
+                        DEVICE,
+                        Value::properties([
+                            ("Alias", Value::str("AA-BB")),
+                            ("RSSI", Value::I16(-40)),
+                        ]),
+                    )],
+                ),
+                object(
+                    "/org/bluez/hci0/dev_3",
+                    vec![(
+                        DEVICE,
+                        Value::properties([
+                            ("Alias", Value::str("MX Keys")),
+                            ("Name", Value::str("MX Keys")),
+                            ("Icon", Value::str("input-keyboard")),
+                            ("RSSI", Value::I16(-60)),
+                        ]),
+                    )],
+                ),
+            ],
+        };
+        assert!(
+            bluetooth
+                .handle(&mut bus, &reply(7, vec![objects]))
+                .unwrap()
+        );
+        assert!(bluetooth.has_adapter() && !bluetooth.powered);
+        assert_eq!(bluetooth.alias, "crystal");
+        let devices = bluetooth.devices();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].label(), "Studio Headphones");
+        assert_eq!(devices[0].kind(), "Headphones");
+        assert_eq!(devices[0].battery, Some(72));
+        assert_eq!(devices[1].kind(), "Keyboard");
+        assert!(!devices[1].paired);
+    }
+
+    #[test]
+    fn agent_questions_wait_for_an_answer() {
+        let (a, _b) = crystal_sys::net::UnixStream::pair().unwrap();
+        let mut bus = Bus::for_test(a);
+        let mut bluetooth = Bluetooth::full();
+        let call = Message {
+            kind: Some(Kind::Call),
+            serial: 3,
+            path: AGENT_PATH.into(),
+            interface: AGENT.into(),
+            member: "RequestConfirmation".into(),
+            sender: ":1.2".into(),
+            args: vec![Value::path("/org/bluez/hci0/dev_9"), Value::U32(123_456)],
+            ..Message::default()
+        };
+        assert!(bluetooth.handle(&mut bus, &call).unwrap());
+        assert_eq!(
+            bluetooth.prompt.as_ref().map(|prompt| &prompt.request),
+            Some(&AgentRequest::Confirm {
+                device: "A device".into(),
+                passkey: 123_456
+            })
+        );
+        bluetooth.accept(&mut bus, None).unwrap();
+        assert!(bluetooth.prompt.is_none());
+        let light_call = Message {
+            member: "RequestPinCode".into(),
+            ..call
+        };
+        let mut light = Bluetooth::light();
+        assert!(!light.handle(&mut bus, &light_call).unwrap());
+        assert!(light.prompt.is_none());
+    }
 }

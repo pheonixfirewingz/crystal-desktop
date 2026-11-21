@@ -206,7 +206,6 @@ pub fn window(shell: &Shell, window: &Window) -> MenuSpec<Action> {
                     Some(u32::from(!window.floating)),
                 ),
             )
-            .with_shortcut("Super+V")
             .into(),
         );
     }

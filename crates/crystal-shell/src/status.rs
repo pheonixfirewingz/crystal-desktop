@@ -82,17 +82,18 @@ impl Status {
         std::mem::replace(&mut self.brightness, brightness) != self.brightness
     }
 
-    pub fn refresh_network(&mut self, ssid: Option<&str>) -> bool {
+    /// `network` is NetworkManager's primary connection when it answers;
+    /// without it, a connected Ethernet link counts as `Wired`.
+    pub fn refresh_network(&mut self, network: Option<Option<String>>) -> bool {
         let network = if deterministic() {
             Some("crystal-home".to_owned())
+        } else if let Some(network) = network {
+            network
         } else {
-            ssid.map(str::to_owned).or_else(|| {
-                crystal_sys::route::links()
-                    .ok()?
-                    .iter()
-                    .any(|link| link.ethernet && link.up)
-                    .then(|| "Wired".to_owned())
-            })
+            crystal_sys::route::links()
+                .ok()
+                .filter(|links| links.iter().any(|link| link.ethernet && link.up))
+                .map(|_| "Wired".to_owned())
         };
         std::mem::replace(&mut self.network, network) != self.network
     }
@@ -287,19 +288,5 @@ mod tests {
         let clock = local_clock(true);
         assert_eq!(clock.len(), 5);
         assert_eq!(clock.as_bytes()[2], b':');
-    }
-
-    #[test]
-    fn reads_connected_ssid_from_wpa_status() {
-        assert_eq!(
-            crystal_ui::wifi::connected_ssid(
-                "bssid=00:11\nssid=Crystal Lab\nwpa_state=COMPLETED\n"
-            ),
-            Some("Crystal Lab".into())
-        );
-        assert_eq!(
-            crystal_ui::wifi::connected_ssid("wpa_state=SCANNING\n"),
-            None
-        );
     }
 }

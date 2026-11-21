@@ -7,7 +7,7 @@
 use crate::geom::{Insets, Radii};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};
-use crate::text::{FontWeight, TextAlign, TextStyle};
+use crate::text::{FontWeight, TextAlign, TextStyle, TextWrap};
 use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
 use crate::widgets::{Icon, Label};
@@ -243,21 +243,45 @@ pub fn text_button<Msg>(label: &str, msg: Msg) -> Node<Msg> {
 }
 
 /// An empty state (`.nc-empty`): a 26px `text 3` icon over a `text 2`
-/// line, centred, with 28px above and below.
+/// line, centred, with 28px above and below. Empty panels, windows, and
+/// folders all use it.
 pub fn empty_state<Msg>(icon: IconName, text: &str) -> Node<Msg> {
+    empty_state_with_hint(icon, text, None)
+}
+
+/// [`empty_state`] with a 12px caption under the line saying how to fill
+/// the space, wrapped to two lines.
+pub fn empty_state_with_hint<Msg>(icon: IconName, text: &str, hint: Option<&str>) -> Node<Msg> {
+    let mut children = vec![
+        Node::icon(
+            Icon::new(icon)
+                .with_size(26.0)
+                .with_box_size(28.0)
+                .with_color(ColorToken::Text3),
+        ),
+        Node::label(Label::new(text).align(TextAlign::Center).secondary()),
+    ];
+    if let Some(hint) = hint {
+        children.push(
+            Node::label(
+                Label::new(hint)
+                    .secondary()
+                    .with_style(
+                        TextStyle::caption()
+                            .with_size(12.0)
+                            .with_align(TextAlign::Center)
+                            .with_wrap(TextWrap::Word),
+                    )
+                    .wrap(Some(2)),
+            )
+            .fill_width(),
+        );
+    }
     Node::column(
-        Column::new(vec![
-            Node::icon(
-                Icon::new(icon)
-                    .with_size(26.0)
-                    .with_box_size(28.0)
-                    .with_color(ColorToken::Text3),
-            ),
-            Node::label(Label::new(text).align(TextAlign::Center).secondary()),
-        ])
-        .with_gap(6.0)
-        .with_align(Align::Center)
-        .with_padding(Insets::xy(0.0, 28.0)),
+        Column::new(children)
+            .with_gap(6.0)
+            .with_align(Align::Center)
+            .with_padding(Insets::xy(12.0, 28.0)),
     )
     .fill_width()
 }

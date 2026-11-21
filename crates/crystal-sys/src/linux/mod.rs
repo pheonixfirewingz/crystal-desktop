@@ -506,7 +506,27 @@ pub mod time {
     use super::ffi;
     use crate::time::LocalTime;
 
+    pub const MONOTONIC_CLOCK_ID: u32 = ffi::CLOCK_MONOTONIC as u32;
+
+    pub fn monotonic() -> std::time::Duration {
+        let mut now = ffi::Timespec {
+            seconds: 0,
+            nanoseconds: 0,
+        };
+        // SAFETY: clock_gettime writes one timespec to a valid pointer.
+        // CLOCK_MONOTONIC always exists on Linux, so it cannot fail.
+        unsafe { ffi::clock_gettime(ffi::CLOCK_MONOTONIC, &mut now) };
+        std::time::Duration::new(
+            u64::try_from(now.seconds).unwrap_or(0),
+            u32::try_from(now.nanoseconds).unwrap_or(0),
+        )
+    }
+
     pub fn local_time() -> Option<LocalTime> {
+        // `localtime_r` reads the zone only once; `tzset` re-reads it when
+        // /etc/localtime changed, so a new time zone applies at once.
+        // SAFETY: tzset takes no arguments and updates libc's zone state.
+        unsafe { ffi::tzset() };
         // SAFETY: time accepts a null output pointer.
         let timestamp = unsafe { ffi::time(std::ptr::null_mut()) };
         let mut local = std::mem::MaybeUninit::<ffi::Tm>::uninit();
@@ -628,6 +648,14 @@ mod tests {
     }
 
     #[test]
+    fn monotonic_never_goes_back() {
+        let first = time::monotonic();
+        let second = time::monotonic();
+        assert!(second >= first && first > std::time::Duration::ZERO);
+        assert_eq!(time::MONOTONIC_CLOCK_ID, 1);
+    }
+
+    #[test]
     fn local_time_is_in_range() {
         let now = time::local_time().unwrap();
         assert!((1..=12).contains(&now.month) && (1..=31).contains(&now.day));
@@ -667,5 +695,6 @@ mod directory_watcher_tests {
 }
 
 pub mod power;
+pub mod rfkill;
 pub mod route;
 pub mod system;

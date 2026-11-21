@@ -1,7 +1,7 @@
 //! Leaf controls first needed by the shell (`plan/ui_design_spec.md`,
 //! "Taskbar", "Start menu", and `plan/tray_widgets_design_spec.md`):
 //! [`Slider`], [`Badge`], [`SearchField`], [`Diagram`], [`Logo`],
-//! [`Indicator`], and [`Avatar`].
+//! [`Indicator`], [`Avatar`], and [`AppLogoView`].
 
 use crate::geom::{Constraints, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
@@ -516,6 +516,59 @@ impl Indicator {
             scale.to_physical_rect(pill),
             Radii::uniform(1.5).to_physical(scale),
             color,
+        );
+    }
+}
+
+/// An app's own logo ([`crate::appicon::AppLogo`]) centred in a `size`
+/// square, box-filtered to the physical size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppLogoView {
+    pub logo: crate::appicon::AppLogo,
+    pub size: f32,
+}
+
+impl AppLogoView {
+    pub fn new(logo: crate::appicon::AppLogo, size: f32) -> Self {
+        Self { logo, size }
+    }
+
+    pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
+        if (self.size - other.size).abs() > f32::EPSILON {
+            LeafDiff::Layout
+        } else if self != other {
+            LeafDiff::PaintOnly
+        } else {
+            LeafDiff::None
+        }
+    }
+
+    pub(crate) fn measure(&self, constraints: Constraints) -> Size {
+        constraints.constrain(Size::new(self.size, self.size))
+    }
+
+    pub(crate) fn paint(&self, canvas: &mut Canvas<'_>, rect: Rect, scale: Scale) {
+        let logo = &self.logo;
+        if logo.width == 0 || logo.height == 0 {
+            return;
+        }
+        // Fit the logo's aspect inside the square.
+        let fit = self.size / logo.width.max(logo.height) as f32;
+        let (width, height) = (logo.width as f32 * fit, logo.height as f32 * fit);
+        let target = scale.to_physical_rect(Rect::new(
+            rect.x + (rect.width - width) * 0.5,
+            rect.y + (rect.height - height) * 0.5,
+            width,
+            height,
+        ));
+        canvas.blit_resampled_argb(
+            target.x,
+            target.y,
+            target.width,
+            target.height,
+            logo.width,
+            logo.height,
+            &logo.pixels,
         );
     }
 }

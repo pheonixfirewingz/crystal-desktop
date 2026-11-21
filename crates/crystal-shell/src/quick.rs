@@ -18,7 +18,9 @@ use crystal_ui::widgets::{
 
 pub fn view(shell: &Shell) -> Node<Msg> {
     let quick = shell.quick();
-    let wifi_state = if !quick.wifi {
+    let wifi_on = shell.wifi_on();
+    let bluetooth_on = shell.bluetooth_on();
+    let wifi_state = if !wifi_on {
         "Off".to_owned()
     } else {
         shell
@@ -36,14 +38,14 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                     IconName::Wifi,
                     "Wi-Fi",
                     &wifi_state,
-                    quick.wifi,
+                    wifi_on,
                     Msg::Toggle(Toggle::Wifi),
                 ),
                 toggle_tile(
                     IconName::Bluetooth,
                     "Bluetooth",
-                    on_off(quick.bluetooth),
-                    quick.bluetooth,
+                    bluetooth_on.map_or("Unavailable", on_off),
+                    bluetooth_on == Some(true),
                     Msg::Toggle(Toggle::Bluetooth),
                 ),
                 toggle_tile(

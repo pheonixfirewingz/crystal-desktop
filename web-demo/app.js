@@ -126,7 +126,8 @@ function updateBudgetReadout() {
 
 // age: days since the item was last modified.
 const FS = {
-  Home: [{ n: 'Documents', d: 1, age: 3 }, { n: 'Downloads', d: 1, age: 0 }, { n: 'Pictures', d: 1, age: 12 }, { n: 'Projects', d: 1, age: 1 }, { n: 'notes.txt', age: 0 }, { n: 'plan.md', age: 4 }],
+  Home: [{ n: '.local', d: 1, age: 2 }, { n: 'Documents', d: 1, age: 3 }, { n: 'Downloads', d: 1, age: 0 }, { n: 'Pictures', d: 1, age: 12 }, { n: 'Projects', d: 1, age: 1 }, { n: 'notes.txt', age: 0 }, { n: 'plan.md', age: 4 }],
+  '.local': [{ n: 'share', d: 1, age: 2 }], share: [],
   Documents: [{ n: 'letters', d: 1, age: 40 }, { n: 'plan.md', age: 4 }, { n: 'budget.ods', age: 20 }],
   Downloads: [{ n: 'crystal-0.1.iso', age: 0 }, { n: 'geist-font.zip', age: 9 }],
   Pictures: [{ n: 'aurora.png', age: 12 }, { n: 'dusk.png', age: 12 }, { n: 'nebula.png', age: 70 }],
@@ -143,7 +144,7 @@ Super            Start
 Super+Q          Onyx terminal
 Super+E          Lattice files
 Super+C          Close window
-Super+V          Float or tile this window
+Super+V          Clipboard history
 Super+F          Fullscreen
 Super+J          Flip the split
 Super+1…9        Go to workspace
@@ -469,6 +470,9 @@ function layoutCompact() {
   }
 }
 
+/* Resize borders: four edges and four corners (the compositor's border
+   also reaches 8px outside the frame). */
+const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'];
 function applyRect(w) {
   const r = w.rect, el = w.el;
   el.classList.toggle('flat', !!(w.fs || (w.max && floats(w))));
@@ -504,7 +508,7 @@ function buildWin(w, opts) {
       <button class="min" type="button" aria-label="Minimize" title="Minimize">${line('min')}</button>
       <button class="max" type="button" aria-label="Maximize" title="Maximize">${line('max')}</button>
       <button class="close" type="button" aria-label="Close" title="Close (Super+C)">${line('x')}</button>
-    </div></div><div class="win-body"></div><div class="rs"></div>`;
+    </div></div><div class="win-body"></div>${RESIZE_EDGES.map(e => `<div class="rs" data-edge="${e}"></div>`).join('')}`;
   w.el = el; w.body = $('.win-body', el); w.titleEl = $('.title', el);
   APP_INIT[w.app](w, opts);
   layer(w.ws).append(el);
@@ -594,8 +598,9 @@ function onWinPointer(e, w) {
   const sup = e.altKey || e.metaKey;
   if (sup) superUsed = true;
   const onTitle = e.target.closest('.titlebar') && !e.target.closest('.wctl');
-  if (e.target.closest('.rs') && floats(w) && !w.max) return startResize(e, w);
-  if (sup && e.button === 2 && floats(w)) return startResize(e, w);
+  const rs = e.target.closest('.rs');
+  if (rs && floats(w) && !w.max) return startResize(e, w, rs.dataset.edge);
+  if (sup && e.button === 2 && floats(w)) return startResize(e, w, 'se');
   if (e.button === 0 && (onTitle || sup)) return floats(w) ? startMove(e, w) : startSwap(e, w);
 }
 function drag(e, onMove, onUp) {
@@ -632,11 +637,15 @@ function startMove(e, w) {
     if (moved) layoutWs(w.ws);
   });
 }
-function startResize(e, w) {
-  const p0 = local(e), g0 = { w: w.gw, h: w.gh };
+/* Resize: the edge opposite the dragged one stays put. */
+function startResize(e, w, edge) {
+  const p0 = local(e), g0 = { x: w.gx, y: w.gy, w: w.gw, h: w.gh };
   drag(e, p => {
-    w.gw = Math.max(320, Math.round(g0.w + p.x - p0.x));
-    w.gh = Math.max(200, Math.round(g0.h + p.y - p0.y));
+    const dx = p.x - p0.x, dy = p.y - p0.y;
+    if (edge.includes('e')) w.gw = Math.max(320, Math.round(g0.w + dx));
+    if (edge.includes('w')) { w.gw = Math.max(320, Math.round(g0.w - dx)); w.gx = g0.x + g0.w - w.gw; }
+    if (edge.includes('s')) w.gh = Math.max(200, Math.round(g0.h + dy));
+    if (edge.includes('n')) { w.gh = Math.max(200, Math.round(g0.h - dy)); w.gy = g0.y + g0.h - w.gh; }
     w.rect = { x: w.gx, y: w.gy, w: w.gw, h: w.gh };
     applyRect(w);
   }, () => layoutWs(w.ws));
@@ -1265,6 +1274,9 @@ const KIND = { txt: 'Text document', md: 'Markdown document', png: 'PNG image', 
 const kindOf = n => KIND[(n.split('.').pop() || '').toLowerCase()] || 'File';
 const fileIcon = n => /\.(png|jpe?g)$/i.test(n) ? 'image' : /\.(txt|md)$/i.test(n) ? 'note' : /\.zip$/i.test(n) ? 'zip' : 'file';
 const ageText = a => !a ? 'Today' : a === 1 ? 'Yesterday' : `${a} days ago`;
+/* XDG user directories in Home draw their glyph on the folder (Lattice
+   reads ~/.config/user-dirs.dirs and shows only those that exist). */
+const USER_DIR_EMBLEMS = { Desktop: 'monitor', Documents: 'file', Downloads: 'download', Pictures: 'image' };
 const PLACES = [['Home', 'home'], ['Desktop', 'monitor'], ['Documents', 'file'], ['Downloads', 'download'], ['Pictures', 'image'], ['Trash', 'trash']];
 function uniqName(list, name) {
   if (!list.some(f => f.n === name)) return name;
@@ -1375,7 +1387,9 @@ function folderMenu(folder, h) {
     items: [
       { label: 'View', icon: 'view', sub: [
         { label: 'Grid', icon: 'view', checked: h.view === 'grid', run: () => h.setView('grid') },
-        { label: 'List', icon: 'list', checked: h.view === 'list', run: () => h.setView('list') }] },
+        { label: 'List', icon: 'list', checked: h.view === 'list', run: () => h.setView('list') },
+        '-',
+        { label: 'Show hidden files', icon: 'eye', k: 'Ctrl+H', checked: h.showHidden, run: h.toggleHidden }] },
       { label: 'Sort by', icon: 'sort', sub: [
         { label: 'Name', checked: h.sort === 'name', run: () => h.setSort('name') },
         { label: 'Date modified', checked: h.sort === 'date', run: () => h.setSort('date') }] },
@@ -1396,6 +1410,7 @@ function folderMenu(folder, h) {
 const propsEl = Object.assign(document.createElement('div'), { className: 'pop props glass' });
 propsEl.setAttribute('role', 'dialog'); propsEl.setAttribute('aria-label', 'Properties');
 desk.append(propsEl);
+function toggleHiddenFiles() { S.cfg.showHidden = !S.cfg.showHidden; save(); filesChanged(); }
 function showProps(folder, f) {
   const items = f.d ? (FS[f.n] || []) : null;
   const size = f.d ? `${items.filter(x => !x.d).length} files, ${items.filter(x => x.d).length} folders`
@@ -1403,14 +1418,20 @@ function showProps(folder, f) {
   const rows = [['Type', f.d ? 'File folder' : kindOf(f.n)], ['Location', FILES.path(folder, null)], [f.d ? 'Contains' : 'Size', size], ['Modified', ageText(f.age || 0)]];
   if (folder === 'Trash') rows.push(['Original location', FILES.path(f.from || 'Home', null)]);
   propsEl.innerHTML = `<div class="props-head"><span class="tile lg" style="--c:${f.d ? 'var(--accent)' : 'var(--text-2)'}">${svg(f.d ? 'folder' : fileIcon(f.n))}</span><div><b>${esc(f.n)}</b><small>${esc(rows[0][1])}</small></div></div>
-    <div class="panel">${rows.map(([k, v]) => `<div class="prow"><div class="meta"><span class="lbl">${k}</span></div><span class="val">${esc(v)}</span></div>`).join('')}</div>
+    <div class="panel">${rows.map(([k, v]) => `<div class="prow"><div class="meta"><span class="lbl">${k}</span></div><span class="val">${esc(v)}</span></div>`).join('')}
+      <div class="prow"><div class="meta"><span class="lbl">Show hidden files</span></div><button class="sw" type="button" role="switch" aria-checked="${!!S.cfg.showHidden}" aria-label="Show hidden files" data-props-hidden></button></div>
+    </div>
     <div class="props-foot"><button class="chip-btn" type="button" data-props-close>Close</button></div>`;
   propsEl.classList.add('open');
   dmg(propsEl);
   $('[data-props-close]', propsEl).focus({ preventScroll: true });
 }
 function hideProps() { if (propsEl.classList.contains('open')) { dmg(propsEl); propsEl.classList.remove('open'); } }
-propsEl.addEventListener('click', e => { if (e.target.closest('[data-props-close]')) hideProps(); });
+propsEl.addEventListener('click', e => {
+  if (e.target.closest('[data-props-close]')) hideProps();
+  const sw = e.target.closest('[data-props-hidden]');
+  if (sw) { toggleHiddenFiles(); sw.setAttribute('aria-checked', String(!!S.cfg.showHidden)); dmg(propsEl); }
+});
 
 function deskMenu(e) {
   const setDesk = (k, v) => { S[k] = v; renderDeskIcons(); dmgFull(); };
@@ -1424,7 +1445,8 @@ function deskMenu(e) {
         { label: 'Small icons', checked: S.deskSize === 'sm', run: () => setDesk('deskSize', 'sm') },
         '-',
         { label: 'Show desktop icons', checked: S.deskShow, run: () => setDesk('deskShow', !S.deskShow) },
-        { label: 'Snap to grid', checked: S.cfg.deskSnap, run: () => { S.cfg.deskSnap = !S.cfg.deskSnap; save(); } }] },
+        { label: 'Snap to grid', checked: S.cfg.deskSnap, run: () => { S.cfg.deskSnap = !S.cfg.deskSnap; save(); } },
+        { label: 'Show hidden files', icon: 'eye', k: 'Ctrl+H', checked: !!S.cfg.showHidden, run: toggleHiddenFiles }] },
       { label: 'Sort by', icon: 'sort', sub: [
         { label: 'Name', checked: S.deskSort === 'name', run: () => setDesk('deskSort', 'name') },
         { label: 'Date modified', checked: S.deskSort === 'date', run: () => setDesk('deskSort', 'date') }] },
@@ -1448,7 +1470,7 @@ function deskMenu(e) {
 }
 function winMenu(e, w) {
   const items = [];
-  if (S.layout === 'tiling' && !compact()) items.push({ label: w.float ? 'Tile window' : 'Float window', icon: w.float ? 'tiling' : 'floating', k: 'Super+V', run: () => toggleFloat(w) });
+  if (S.layout === 'tiling' && !compact()) items.push({ label: w.float ? 'Tile window' : 'Float window', icon: w.float ? 'tiling' : 'floating', run: () => toggleFloat(w) });
   if (floats(w) && !compact()) items.push({ label: w.max ? 'Restore' : 'Maximize', icon: 'max', run: () => toggleMax(w) });
   items.push({ label: w.fs ? 'Leave fullscreen' : 'Fullscreen', icon: 'full', k: 'Super+F', run: () => toggleFs(w) });
   items.push('-');
@@ -1549,7 +1571,8 @@ APP_INIT.lattice = (w, opts) => {
   const render = () => {
     if (!FS[here()]) w.path = ['Home'];
     w.tabs[w.activeTab] = w.path;
-    const items = FS[here()] || [];
+    const all = FS[here()] || [];
+    const items = (S.cfg.showHidden || here() === 'Trash') ? all : all.filter(f => !f.n.startsWith('.'));
     setTitle(w, `Lattice — ${here()}`);
     const places = [...PLACES, ...S.places.filter(n => FS[n]).map(n => [n, 'star'])];
     w.body.innerHTML = `${w.tabs.length > 1 ? `<nav class="lat-tabs" aria-label="Tabs">
@@ -1570,10 +1593,11 @@ APP_INIT.lattice = (w, opts) => {
           ${items.length ? `<section class="fgroup">${kindGroups(items).map(([label, g]) => {
             const open = !w.collapsed.has(label);
             return `<div class="sub"><button class="sub-head" type="button" data-sub="${esc(label)}" aria-expanded="${open}">${svg('chev')}<b>${esc(label)}</b><span>(${g.length})</span><em class="rule"></em></button>
-              ${open ? `<div class="fgrid">${g.map(f => { const i = items.indexOf(f), cut = S.clip && S.clip.op === 'cut' && S.clip.f === f;
-                return `<button class="fitem ${w.sel === i ? 'sel' : ''} ${cut ? 'is-cut' : ''}" type="button" data-fi="${i}"><span class="big ${f.d ? 'folder' : ''}">${svg(f.d ? 'folder' : fileIcon(f.n))}</span><span class="fname">${esc(f.n)}</span><span class="fmeta">${ageText(f.age || 0)}</span><span class="fmeta">${f.d ? 'File folder' : kindOf(f.n)}</span></button>`; }).join('')}</div>` : ''}</div>`;
+              ${open ? `<div class="fgrid">${g.map(f => { const i = all.indexOf(f), cut = S.clip && S.clip.op === 'cut' && S.clip.f === f;
+                const emb = f.d && here() === 'Home' && USER_DIR_EMBLEMS[f.n];
+                return `<button class="fitem ${w.sel === i ? 'sel' : ''} ${cut ? 'is-cut' : ''}" type="button" data-fi="${i}"><span class="big ${f.d ? 'folder' : ''}">${svg(f.d ? 'folder' : fileIcon(f.n))}${emb ? `<span class="emb">${svg(emb)}</span>` : ''}</span><span class="fname">${esc(f.n)}</span><span class="fmeta">${ageText(f.age || 0)}</span><span class="fmeta">${f.d ? 'File folder' : kindOf(f.n)}</span></button>`; }).join('')}</div>` : ''}</div>`;
           }).join('')}</section>`
-            : `<div class="empty-note">${here() === 'Trash' ? 'Trash is empty.' : 'This folder is empty.'}</div>`}
+            : `<div class="nc-empty lat-empty">${here() === 'Trash' ? svg('trash') + '<div>Trash is empty</div>' : svg('folder') + '<div>This folder is empty</div>'}</div>`}
         </div>
       </div></div>`;
     dmg(w.body);
@@ -1593,7 +1617,9 @@ APP_INIT.lattice = (w, opts) => {
   });
   const newAndRename = kind => { const f = kind === 'folder' ? FILES.newFolder(here()) : FILES.newFile(here()); w.sel = FILES.list(here()).indexOf(f); rename(f); };
   const bgHandlers = () => ({
-    view: w.view, sort: w.sort, setView: v => { w.view = v; render(); }, setSort: v => { w.sort = v; render(); },
+    view: w.view, sort: w.sort, showHidden: !!S.cfg.showHidden,
+    setView: v => { w.view = v; render(); }, setSort: v => { w.sort = v; render(); },
+    toggleHidden: toggleHiddenFiles,
     newFolder: () => newAndRename('folder'), newFile: () => newAndRename('file'),
   });
   w.body.addEventListener('click', e => {
@@ -1644,6 +1670,7 @@ APP_INIT.lattice = (w, opts) => {
     let done = true;
     if (ctrl && k === 't') newTab();
     else if (ctrl && k === 'w' && w.tabs.length > 1) closeTab(w.activeTab);
+    else if (ctrl && k === 'h') toggleHiddenFiles();
     else if (e.key === 'F2' && f) rename(f);
     else if (e.key === 'Delete' && f) FILES.trash(here(), f);
     else if (e.key === 'Enter' && e.altKey) showProps(f ? here() : null, f || { n: here(), d: 1 });
@@ -1787,7 +1814,7 @@ S.cfg = {
   location: false, camera: { beryl: false, onyx: false }, mic: { onyx: false }, lockAfter: '5', pwSleep: true, firewall: true, diag: false,
   autoTime: true, tz: 'Europe/London', h24: true, weekStart: 'mon',
   lang: 'en-GB', region: 'GB', spell: true,
-  deskSnap: false, defTerm: 'onyx', defFiles: 'lattice', defText: 'beryl',
+  deskSnap: false, showHidden: false, defTerm: 'onyx', defFiles: 'lattice', defText: 'beryl',
   autoUpd: true, updMetered: false,
 };
 const cfgSw = (id, key, label) => sw(`c${id}-${key}`, 'cfg:' + key, S.cfg[key], label);
@@ -2116,7 +2143,7 @@ function openSettings(page) {
 
 /* ───────────── Desktop surface (Lattice desktop mode) ───────────── */
 const deskPositions = new WeakMap();
-const SHORTCUTS = [['Home', 'home', ['Home']], ['Projects', 'folder', ['Home', 'Projects']], ['Trash', 'trash', ['Home', 'Trash']]];
+const SHORTCUTS = [['Trash', 'trash', ['Home', 'Trash']]];
 function renderDeskIcons() {
   const el = $('#desk-icons');
   el.className = `desk-icons size-${S.deskSize}`;
@@ -2126,7 +2153,7 @@ function renderDeskIcons() {
     ? (a, b) => (a.age || 0) - (b.age || 0) || a.n.localeCompare(b.n)
     : (a, b) => (b.d || 0) - (a.d || 0) || a.n.localeCompare(b.n);
   el.innerHTML = SHORTCUTS.map(([n, ic], i) => `<button class="desk-icon" type="button" data-short="${i}"><span class="tile lg">${svg(ic)}</span><span class="fname">${n}</span></button>`).join('')
-    + [...list].sort(cmp).map(f => {
+    + list.filter(f => S.cfg.showHidden || !f.n.startsWith('.')).sort(cmp).map(f => {
       const cut = S.clip && S.clip.op === 'cut' && S.clip.f === f;
       const at = deskPositions.get(f);
       return `<button class="desk-icon ${cut ? 'is-cut' : ''}" type="button" data-df="${list.indexOf(f)}" ${at ? `style="translate:${at.x}px ${at.y}px"` : ''}><span class="tile lg">${svg(f.d ? 'folder' : fileIcon(f.n))}</span><span class="fname">${esc(f.n)}</span></button>`;
@@ -2360,7 +2387,7 @@ $('#send-notif').addEventListener('click', sendDemoNotif);
 document.addEventListener('change', e => { if (e.target.matches('[data-layout-radio]')) setLayout(e.target.value); });
 
 const KEYS = [
-  ['Windows', [['Super+Q', 'Open Onyx (terminal)'], ['Super+E', 'Open Lattice (files)'], ['Super+C', 'Close window'], ['Super+V', 'Float or tile the window'], ['Super+F', 'Fullscreen'], ['Super+J', 'Flip the split direction'], ['Super+Arrows', 'Move focus'], ['Super+Shift+Arrows', 'Swap window (tiling) or snap (floating)'], ['Super+Drag', 'Move window, or swap tiles'], ['Super+Right-drag', 'Resize a floating window']]],
+  ['Windows', [['Super+Q', 'Open Onyx (terminal)'], ['Super+E', 'Open Lattice (files)'], ['Super+C', 'Close window'], ['Super+V', 'Clipboard history'], ['Super+F', 'Fullscreen'], ['Super+J', 'Flip the split direction'], ['Super+Arrows', 'Move focus'], ['Super+Shift+Arrows', 'Swap window (tiling) or snap (floating)'], ['Super+Drag', 'Move window, or swap tiles'], ['Super+Right-drag', 'Resize a floating window']]],
   ['Workspaces', [['Super+1…9', 'Go to workspace'], ['Super+Shift+1…9', 'Send window to workspace'], ['Super+Scroll', 'Next or previous workspace']]],
   ['Phone', [['Swipe up on the home bar', 'Go home'], ['Swipe up further, or tap the bar', 'App switcher'], ['Swipe sideways on the bar', 'Previous or next app'], ['Swipe a card up', 'Close that app'], ['Super+Tab', 'App switcher']]],
   ['Shell', [['Super', 'Start (tap)'], ['Super+R', 'Search'], ['Super+A', 'Quick settings'], ['Super+N', 'Notification centre'], ['Super+Shift+Space', 'Switch tiling ↔ floating'], ['Esc', 'Close the open panel']]],

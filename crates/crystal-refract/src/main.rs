@@ -2,6 +2,7 @@
 use crystal_config::{ConfigStore, MAX_BLUR, WallpaperPreset, config_path};
 mod gui;
 mod hardware;
+mod live;
 mod pages;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
