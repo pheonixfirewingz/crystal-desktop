@@ -85,3 +85,15 @@ do not show it.
   formatted CPU or memory text changes. Per-process `/proc` scans run only
   when the usage panel opens, every 2 seconds while it stays open, and on the
   minute boundary. On phones (which hide the usage applet), the timer is off.
+
+## Block sleep
+
+A one-click eye toggle sits in the system tray between the usage applet and
+the status button. When active, its button highlights and the eye turns
+`accent`, and toggling it shows an OSD pill ("Sleep blocked" / "Sleep
+allowed").
+
+- **Behaviour:** holds a `systemd-logind` `idle:sleep` block inhibitor file
+  descriptor (zero wakeups, released automatically on toggle-off or exit) and
+  disables the compositor's idle screen-blank timer until turned off.
+- **State:** `block_sleep` in `config.json`, also searchable from Start.

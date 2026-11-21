@@ -1,7 +1,14 @@
 use crate::system::{
-    CpuTimes, Memory, ProcessUsage, parse_cpu_times, parse_memory, parse_process_stat,
+    CpuTimes, DetailedMemory, DiskStat, GpuStat, Memory, NetStat, PowerStat, ProcessInfo,
+    ProcessUsage, SystemSummary, lookup_pci_name, parse_cpu_times, parse_cpuinfo,
+    parse_detailed_memory, parse_disk_stats, parse_drm_uevent, parse_loadavg, parse_memory,
+    parse_net_stats, parse_per_cpu_times, parse_process_stat, parse_process_stat_full,
+    parse_stat_counters, parse_uptime,
 };
-use std::io;
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 /// `  1234 kB` as kibibytes.
 fn kib(value: &str) -> Option<u64> {
@@ -12,12 +19,38 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("unreadable {what}"))
 }
 
+/// Reads a small procfs/sysfs text file into a reusable `String` buffer without
+/// reallocating on every call.
+fn read_into_string(path: &Path, buf: &mut String) -> io::Result<()> {
+    buf.clear();
+    std::fs::File::open(path)?.read_to_string(buf)?;
+    Ok(())
+}
+
+/// Reads at most `limit` bytes from a file into a reusable `Vec<u8>`.
+fn read_into_bytes(path: &Path, buf: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+    buf.clear();
+    std::fs::File::open(path)?
+        .take(limit as u64)
+        .read_to_end(buf)?;
+    Ok(())
+}
+
 pub fn cpu_times() -> io::Result<CpuTimes> {
     parse_cpu_times(&std::fs::read_to_string("/proc/stat")?).ok_or_else(|| invalid("/proc/stat"))
 }
 
+pub fn per_cpu_times() -> io::Result<Vec<CpuTimes>> {
+    Ok(parse_per_cpu_times(&std::fs::read_to_string("/proc/stat")?))
+}
+
 pub fn memory() -> io::Result<Memory> {
     parse_memory(&std::fs::read_to_string("/proc/meminfo")?).ok_or_else(|| invalid("/proc/meminfo"))
+}
+
+pub fn detailed_memory() -> io::Result<DetailedMemory> {
+    parse_detailed_memory(&std::fs::read_to_string("/proc/meminfo")?)
+        .ok_or_else(|| invalid("/proc/meminfo"))
 }
 
 /// The calling user's processes. Bounded: a sample never reads more than
@@ -26,6 +59,10 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
     const MAX_PROCESSES: usize = 4096;
     let uid = super::process::user_id().to_string();
     let mut list = Vec::new();
+    let mut buf = String::with_capacity(2048);
+    let mut stat_buf = String::with_capacity(512);
+    let mut rollup_buf = String::with_capacity(512);
+
     for entry in std::fs::read_dir("/proc")?
         .flatten()
         .take(MAX_PROCESSES * 2)
@@ -37,10 +74,11 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         else {
             continue;
         };
-        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+        let path = entry.path();
+        if read_into_string(&path.join("status"), &mut buf).is_err() {
             continue;
-        };
-        let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+        }
+        let field = |key: &str| buf.lines().find_map(|line| line.strip_prefix(key));
         // Real UID first.
         if field("Uid:").and_then(|uids| uids.split_whitespace().next()) != Some(uid.as_str()) {
             continue;
@@ -51,20 +89,19 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         };
         // Pss splits shared pages among their users; VmRSS counts them in
         // full for every process, which overstates multi-process apps.
-        let memory_kib = std::fs::read_to_string(entry.path().join("smaps_rollup"))
-            .ok()
-            .and_then(|rollup| {
-                rollup
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Pss:"))
-                    .and_then(kib)
-            })
-            .unwrap_or(resident_kib);
-        let Some((name, cpu_ticks)) = std::fs::read_to_string(entry.path().join("stat"))
-            .ok()
-            .as_deref()
-            .and_then(parse_process_stat)
-        else {
+        let memory_kib = if read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok() {
+            rollup_buf
+                .lines()
+                .find_map(|line| line.strip_prefix("Pss:"))
+                .and_then(kib)
+                .unwrap_or(resident_kib)
+        } else {
+            resident_kib
+        };
+        if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
+            continue;
+        }
+        let Some((name, cpu_ticks)) = parse_process_stat(&stat_buf) else {
             continue;
         };
         list.push(ProcessUsage {
@@ -78,4 +115,368 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         }
     }
     Ok(list)
+}
+
+/// Detailed process table for Quartz (Task Manager). Reuses scratch buffers
+/// across `/proc` entries and only opens `/proc/<pid>/io` for the current
+/// user's processes (avoiding hundreds of guaranteed `EACCES` syscalls).
+pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
+    const MAX_PROCESSES: usize = 4096;
+    let my_uid = super::process::user_id();
+    let mut list = Vec::with_capacity(256);
+    let mut status_buf = String::with_capacity(2048);
+    let mut stat_buf = String::with_capacity(512);
+    let mut io_buf = String::with_capacity(256);
+    let mut cmd_bytes = Vec::with_capacity(256);
+
+    for entry in std::fs::read_dir("/proc")?
+        .flatten()
+        .take(MAX_PROCESSES * 2)
+    {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let path = entry.path();
+        if read_into_string(&path.join("status"), &mut status_buf).is_err() {
+            continue;
+        }
+        let field = |key: &str| status_buf.lines().find_map(|line| line.strip_prefix(key));
+        // Skip kernel threads (no VmRSS).
+        let Some(memory_kib) = field("VmRSS:").and_then(kib) else {
+            continue;
+        };
+        let uid = field("Uid:")
+            .and_then(|uids| uids.split_whitespace().next())
+            .and_then(|u| u.parse::<u32>().ok())
+            .unwrap_or(0);
+        if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
+            continue;
+        }
+        let Some((name, state, ppid, cpu_ticks, threads)) = parse_process_stat_full(&stat_buf)
+        else {
+            continue;
+        };
+
+        let cmdline = if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok()
+            && !cmd_bytes.is_empty()
+        {
+            let mut text = String::with_capacity(cmd_bytes.len().min(240));
+            for part in cmd_bytes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&String::from_utf8_lossy(part));
+                if text.len() >= 240 {
+                    text.truncate(240);
+                    break;
+                }
+            }
+            text
+        } else {
+            String::new()
+        };
+
+        let (read_bytes, write_bytes) =
+            if uid == my_uid && read_into_string(&path.join("io"), &mut io_buf).is_ok() {
+                let mut r = 0;
+                let mut w = 0;
+                for line in io_buf.lines() {
+                    if let Some(rest) = line.strip_prefix("read_bytes:") {
+                        r = rest.trim().parse().unwrap_or(0);
+                    } else if let Some(rest) = line.strip_prefix("write_bytes:") {
+                        w = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                (r, w)
+            } else {
+                (0, 0)
+            };
+
+        list.push(ProcessInfo {
+            pid,
+            ppid,
+            uid,
+            name,
+            cmdline,
+            state,
+            cpu_ticks,
+            memory_kib,
+            threads,
+            read_bytes,
+            write_bytes,
+        });
+        if list.len() == MAX_PROCESSES {
+            break;
+        }
+    }
+    Ok(list)
+}
+
+pub fn disk_stats() -> io::Result<Vec<DiskStat>> {
+    Ok(parse_disk_stats(&std::fs::read_to_string(
+        "/proc/diskstats",
+    )?))
+}
+
+pub fn net_stats() -> io::Result<Vec<NetStat>> {
+    Ok(parse_net_stats(&std::fs::read_to_string("/proc/net/dev")?))
+}
+
+fn read_u64_file(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_i32_file(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Resolves and caches PCI GPU names so the ~1.5 MB `pci.ids` database is
+/// scanned at most once per `(vendor, device)` pair across the app's lifetime.
+fn resolve_gpu_name(driver: &str, pci_id: Option<&(String, String)>) -> String {
+    static PCI_CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    if let Some(key) = pci_id {
+        let cache = PCI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(cached) = guard.get(key)
+        {
+            return cached.clone();
+        }
+        let (ven, dev) = key;
+        let mut resolved = None;
+        for path in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"] {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Some(name) = lookup_pci_name(&text, ven, dev)
+            {
+                resolved = Some(name);
+                break;
+            }
+        }
+        let name = resolved.unwrap_or_else(|| {
+            let vendor_label = match ven.as_str() {
+                "8086" => "Intel Graphics",
+                "1002" => "AMD Radeon Graphics",
+                "10de" => "NVIDIA Graphics",
+                "1af4" => "Virtio GPU",
+                _ => "GPU",
+            };
+            format!("{vendor_label} ({ven}:{dev})")
+        });
+        if let Ok(mut guard) = cache.lock()
+            && guard.len() < 32
+        {
+            guard.insert(key.clone(), name.clone());
+        }
+        return name;
+    }
+    if driver.is_empty() {
+        "GPU".into()
+    } else {
+        format!("GPU ({driver})")
+    }
+}
+
+/// Discovers DRM GPUs under `/sys/class/drm/card[0-9]*` and reads driver
+/// telemetry (Intel `i915`/`xe` RC6 residency & clocks, AMD `amdgpu` busy %,
+/// VRAM, and hwmon temperature).
+pub fn gpu_stats() -> io::Result<Vec<GpuStat>> {
+    let mut cards: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir("/sys/class/drm")?.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix("card")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            cards.push((name, entry.path()));
+        }
+    }
+    cards.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (card, path) in cards.into_iter().take(8) {
+        let dev = path.join("device");
+        let uevent = std::fs::read_to_string(dev.join("uevent")).unwrap_or_default();
+        let (driver, pci_id, pci_slot) = parse_drm_uevent(&uevent);
+        let name = resolve_gpu_name(&driver, pci_id.as_ref());
+
+        // AMD amdgpu exposes gpu_busy_percent directly.
+        let busy_percent = read_u64_file(&dev.join("gpu_busy_percent")).map(|v| v.min(100) as u8);
+
+        // Intel i915 exposes cumulative RC6 idle residency in ms.
+        let idle_residency_ms = read_u64_file(&path.join("gt/gt0/rc6_residency_ms"))
+            .or_else(|| read_u64_file(&path.join("power/rc6_residency_ms")));
+
+        // Clock frequency in MHz (Intel i915 / xe).
+        let freq_mhz = read_u64_file(&path.join("gt_act_freq_mhz"))
+            .or_else(|| read_u64_file(&path.join("gt_cur_freq_mhz")))
+            .or_else(|| read_u64_file(&path.join("gt/gt0/rps_act_freq_mhz")))
+            .map(|v| v as u32);
+        let max_freq_mhz = read_u64_file(&path.join("gt_max_freq_mhz"))
+            .or_else(|| read_u64_file(&path.join("gt_RP0_freq_mhz")))
+            .or_else(|| read_u64_file(&path.join("gt/gt0/rps_max_freq_mhz")))
+            .map(|v| v as u32);
+
+        // Dedicated VRAM (AMD amdgpu).
+        let vram_used_bytes = read_u64_file(&dev.join("mem_info_vram_used"));
+        let vram_total_bytes = read_u64_file(&dev.join("mem_info_vram_total"));
+
+        // Temperature from device/hwmon/hwmon*/temp1_input (millidegrees C).
+        let mut temp_c = None;
+        if let Ok(hwmons) = std::fs::read_dir(dev.join("hwmon")) {
+            for hw in hwmons.flatten().take(4) {
+                if let Some(mc) = read_i32_file(&hw.path().join("temp1_input")) {
+                    temp_c = Some(mc / 1000);
+                    break;
+                }
+            }
+        }
+
+        out.push(GpuStat {
+            card,
+            name,
+            driver,
+            pci_slot,
+            busy_percent,
+            idle_residency_ms,
+            freq_mhz,
+            max_freq_mhz,
+            vram_used_bytes,
+            vram_total_bytes,
+            temp_c,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads system power draw, battery energy, AC state, and optional RAPL package
+/// energy counter from `/sys/class/power_supply` and `/sys/class/powercap`.
+pub fn power_stats() -> io::Result<PowerStat> {
+    let mut stat = PowerStat::default();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten().take(16) {
+            let path = entry.path();
+            let kind = std::fs::read_to_string(path.join("type"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if kind == "Mains" {
+                if read_u64_file(&path.join("online")) == Some(1) {
+                    stat.ac_online = true;
+                }
+                continue;
+            }
+            if kind != "Battery" || stat.battery_percent.is_some() {
+                continue;
+            }
+            stat.battery_percent = read_u64_file(&path.join("capacity")).map(|c| c.min(100) as u8);
+            stat.status = std::fs::read_to_string(path.join("status"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if stat.status == "Charging" || stat.status == "Full" {
+                stat.ac_online = true;
+            }
+            let voltage_uv = read_u64_file(&path.join("voltage_now"));
+            stat.voltage_mv = voltage_uv.map(|uv| (uv / 1000) as u32);
+
+            // power_now is in microwatts; fall back to current_now (µA) * voltage_now (µV).
+            let power_uw = read_u64_file(&path.join("power_now")).or_else(|| {
+                let ua = read_u64_file(&path.join("current_now"))?;
+                let uv = voltage_uv?;
+                Some(ua.saturating_mul(uv) / 1_000_000)
+            });
+            stat.power_mw = power_uw.map(|uw| (uw / 1000) as u32);
+
+            // energy_* is in µWh; fall back to charge_* (µAh) * voltage_now (µV).
+            let energy_from = |energy_file: &str, charge_file: &str| {
+                read_u64_file(&path.join(energy_file))
+                    .or_else(|| {
+                        let uah = read_u64_file(&path.join(charge_file))?;
+                        let uv = voltage_uv?;
+                        Some(uah.saturating_mul(uv) / 1_000_000)
+                    })
+                    .map(|uwh| (uwh / 1000) as u32)
+            };
+            stat.energy_now_mwh = energy_from("energy_now", "charge_now");
+            stat.energy_full_mwh = energy_from("energy_full", "charge_full");
+            stat.energy_design_mwh = energy_from("energy_full_design", "charge_full_design");
+        }
+    }
+
+    if stat.status.is_empty() {
+        stat.status = if stat.ac_online {
+            "AC Power".into()
+        } else {
+            "Unknown".into()
+        };
+    }
+
+    // Optional Intel/AMD RAPL package energy counter (µJ).
+    stat.rapl_package_uj = read_u64_file(Path::new("/sys/class/powercap/intel-rapl:0/energy_uj"));
+
+    Ok(stat)
+}
+
+struct StaticHostInfo {
+    cpu_model: String,
+    cpu_cores: u32,
+    kernel_version: String,
+}
+
+fn static_host_info() -> &'static StaticHostInfo {
+    static INFO: OnceLock<StaticHostInfo> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let (cpu_model, cpu_cores, _) = parse_cpuinfo(&cpuinfo);
+        let kernel_version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        StaticHostInfo {
+            cpu_model: if cpu_model.is_empty() {
+                "Unknown processor".into()
+            } else {
+                cpu_model
+            },
+            cpu_cores,
+            kernel_version,
+        }
+    })
+}
+
+pub fn system_summary() -> io::Result<SystemSummary> {
+    let host = static_host_info();
+    // Prefer the tiny sysfs frequency file over re-parsing all of /proc/cpuinfo.
+    let cpu_freq_mhz = read_u64_file(Path::new(
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+    ))
+    .map(|khz| (khz / 1000) as u32)
+    .or_else(|| {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        parse_cpuinfo(&cpuinfo).2
+    });
+    let uptime_secs = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .map_or(0, |s| parse_uptime(&s));
+    let load_avg = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map_or([0.0; 3], |s| parse_loadavg(&s));
+    let (context_switches, processes_created) = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .map_or((0, 0), |s| parse_stat_counters(&s));
+    Ok(SystemSummary {
+        cpu_model: host.cpu_model.clone(),
+        cpu_cores: host.cpu_cores,
+        cpu_freq_mhz,
+        uptime_secs,
+        load_avg,
+        context_switches,
+        processes_created,
+        kernel_version: host.kernel_version.clone(),
+    })
 }

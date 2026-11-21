@@ -11,6 +11,7 @@ members = [
     "crates/crystal-refract",
     "crates/crystal-onyx",
     "crates/crystal-lattice",
+    "crates/crystal-quartz",
     "crates/crystal-comp",
     "crates/crystal-acceptance",
 ]

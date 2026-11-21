@@ -89,6 +89,16 @@ name = "crystal-protocol-gen"
 version = "0.1.0"
 
 [[package]]
+name = "crystal-quartz"
+version = "0.1.0"
+dependencies = [
+ "crystal-config",
+ "crystal-renderer",
+ "crystal-sys",
+ "crystal-ui",
+]
+
+[[package]]
 name = "crystal-refract"
 version = "0.1.0"
 dependencies = [

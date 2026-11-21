@@ -231,6 +231,7 @@ pub enum Toggle {
     Bluetooth,
     DoNotDisturb,
     PowerSaver,
+    BlockSleep,
 }
 
 /// Power menu entries.
@@ -400,6 +401,8 @@ pub struct Shell {
     pub status: Status,
     /// NetworkManager, BlueZ, and logind on the system bus.
     radios: Option<radios::Radios>,
+    /// Active systemd-logind `idle:sleep` inhibitor while Block sleep is on.
+    sleep_inhibitor: Option<OwnedFd>,
     route_status: Option<crystal_sys::route::Monitor>,
     uevents: Option<crystal_sys::uevent::UeventSocket>,
     /// Whether uevents wake the shell. After one batch the socket leaves the
@@ -446,6 +449,10 @@ pub struct Shell {
     pending_open: Option<String>,
     pending_desktop_menu: bool,
     auto_saver_armed: bool,
+    auto_saver_off_armed: bool,
+    low_battery_armed: bool,
+    critical_shutdown_at: Option<Instant>,
+    critical_shutdown_triggered: bool,
 }
 
 /// The next instant the wall clock crosses a minute.
@@ -571,8 +578,20 @@ impl Shell {
             self.run_program(id);
             return;
         }
+        if let Some(app_id) = taskbar::flatpak_id(id) {
+            let mut command = std::process::Command::new("flatpak");
+            command.arg("run").arg(app_id).args(extra);
+            self.track(command.spawn(), id);
+            return;
+        }
         if let Some(app) = self.apps.iter().find(|app| app.id == id).cloned() {
             self.spawn(&app, extra);
+            return;
+        }
+        if taskbar::command_in_path(id) {
+            let mut command = std::process::Command::new(id);
+            command.args(extra);
+            self.track(command.spawn(), id);
         }
     }
 
@@ -589,7 +608,30 @@ impl Shell {
                 eprintln!("crystal-shell: cannot save the configuration: {error}");
             }
             self.apply_wifi_from_config();
+            self.sync_sleep_inhibitor();
             self.applied_quick = self.config.current().quick;
+        }
+    }
+
+    fn sync_sleep_inhibitor(&mut self) {
+        if self.deterministic {
+            self.sleep_inhibitor = None;
+            return;
+        }
+        if self.quick().block_sleep {
+            if self.sleep_inhibitor.is_none() {
+                match crystal_ui::dbus::system::inhibit_sleep(
+                    "Crystal",
+                    "Sleep blocked from the system tray",
+                ) {
+                    Ok(fd) => self.sleep_inhibitor = Some(fd),
+                    Err(error) => {
+                        eprintln!("crystal-shell: cannot inhibit sleep: {error}");
+                    }
+                }
+            }
+        } else {
+            self.sleep_inhibitor = None;
         }
     }
 
@@ -660,6 +702,7 @@ impl Shell {
         {
             self.set_brightness(quick.brightness);
         }
+        self.sync_sleep_inhibitor();
         self.applied_quick = quick;
     }
 
@@ -2060,6 +2103,19 @@ impl Shell {
                     self.save_quick(|quick| quick.power_saver = !quick.power_saver);
                     cx.set_motion_policy(self.motion_policy());
                 }
+                start::Action::BlockSleep => {
+                    self.save_quick(|quick| quick.block_sleep = !quick.block_sleep);
+                    self.show_osd(
+                        osd::Osd::new(
+                            osd::Kind::BlockSleep,
+                            0,
+                            !self.quick().block_sleep,
+                            Instant::now(),
+                        ),
+                        cx,
+                    );
+                    self.invalidate_chrome(cx);
+                }
             },
         }
     }
@@ -2084,24 +2140,128 @@ impl Shell {
         self.open_menu(menu::power(), anchor, cx);
     }
 
-    /// Enable Power saver once per discharge at the configured threshold.
-    fn check_auto_saver(&mut self) {
-        let threshold = self.config.current().preference("auto_saver", "15%");
-        let threshold = match threshold {
-            "10%" => 10,
-            "20%" => 20,
-            "Never" => return,
-            _ => 15,
+    /// Enable Power saver and show a low-battery warning popup once per
+    /// discharge when battery drops to 30% (or the configured threshold).
+    fn check_auto_saver(&mut self, cx: &mut UpdateCx) {
+        const LOW_BATTERY_PERCENT: u8 = 30;
+        let pref = self.config.current().preference("auto_saver", "30%");
+        let auto_saver_threshold = match pref {
+            "10%" => Some(10),
+            "15%" => Some(15),
+            "20%" => Some(20),
+            "Never" => None,
+            _ => Some(30),
         };
         match self.status.battery {
-            Some(battery) if !battery.charging && battery.percent <= threshold => {
-                if self.auto_saver_armed && !self.quick().power_saver {
-                    self.save_quick(|quick| quick.power_saver = true);
+            Some(battery) if !battery.charging && battery.percent <= LOW_BATTERY_PERCENT => {
+                if self.low_battery_armed {
+                    self.low_battery_armed = false;
+                    let enabled_saver =
+                        if auto_saver_threshold.is_some() && !self.quick().power_saver {
+                            self.save_quick(|quick| quick.power_saver = true);
+                            self.auto_saver_armed = false;
+                            true
+                        } else {
+                            false
+                        };
+                    let body = if enabled_saver || self.quick().power_saver {
+                        "Power saver has been turned on. Plug in your charger soon."
+                    } else {
+                        "Plug in your charger soon."
+                    };
+                    self.notifications.remove(notify::LOW_BATTERY);
+                    let centre = self.panel() == Some(Panel::Centre);
+                    self.notifications.push(
+                        Notification {
+                            id: notify::LOW_BATTERY,
+                            app: "battery".into(),
+                            app_name: "Battery".into(),
+                            summary: format!("Low battery ({}%)", battery.percent),
+                            body: body.into(),
+                            at: Instant::now(),
+                        },
+                        !centre,
+                    );
+                    self.after_list_change(cx);
+                    if !centre {
+                        self.show_banner(notify::LOW_BATTERY, cx);
+                    }
                 }
-                self.auto_saver_armed = false;
             }
-            Some(battery) if battery.charging || battery.percent > threshold.saturating_add(5) => {
-                self.auto_saver_armed = true;
+            Some(battery)
+                if battery.charging || battery.percent > LOW_BATTERY_PERCENT.saturating_add(5) =>
+            {
+                self.low_battery_armed = true;
+                if battery.charging && self.notifications.remove(notify::LOW_BATTERY).is_some() {
+                    self.after_list_change(cx);
+                }
+            }
+            _ => {}
+        }
+        if let Some(threshold) = auto_saver_threshold {
+            match self.status.battery {
+                Some(battery) if !battery.charging && battery.percent <= threshold => {
+                    if self.auto_saver_armed && !self.quick().power_saver {
+                        self.save_quick(|quick| quick.power_saver = true);
+                    }
+                    self.auto_saver_armed = false;
+                }
+                Some(battery)
+                    if battery.charging || battery.percent > threshold.saturating_add(5) =>
+                {
+                    self.auto_saver_armed = true;
+                }
+                _ => {}
+            }
+        }
+        // Turn Power saver off automatically once charging reaches 80%.
+        const AUTO_SAVER_OFF_PERCENT: u8 = 80;
+        match self.status.battery {
+            Some(battery) if battery.charging && battery.percent >= AUTO_SAVER_OFF_PERCENT => {
+                if self.auto_saver_off_armed && self.quick().power_saver {
+                    self.save_quick(|quick| quick.power_saver = false);
+                }
+                self.auto_saver_off_armed = false;
+            }
+            Some(battery) if !battery.charging || battery.percent < AUTO_SAVER_OFF_PERCENT - 5 => {
+                self.auto_saver_off_armed = true;
+            }
+            _ => {}
+        }
+        // Safe shutdown at <= 10% while discharging, with a 30-second grace
+        // window cancelled immediately if the charger is plugged in.
+        const CRITICAL_BATTERY_PERCENT: u8 = 10;
+        const CRITICAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+        match self.status.battery {
+            Some(battery) if !battery.charging && battery.percent <= CRITICAL_BATTERY_PERCENT => {
+                if !self.critical_shutdown_triggered && self.critical_shutdown_at.is_none() {
+                    self.critical_shutdown_at = Some(Instant::now() + CRITICAL_SHUTDOWN_GRACE);
+                    self.notifications.remove(notify::LOW_BATTERY);
+                    let centre = self.panel() == Some(Panel::Centre);
+                    self.notifications.push(
+                        Notification {
+                            id: notify::LOW_BATTERY,
+                            app: "battery".into(),
+                            app_name: "Battery".into(),
+                            summary: format!("Critical battery ({}%)", battery.percent),
+                            body: "Shutting down safely in 30 seconds — plug in your charger to cancel."
+                                .into(),
+                            at: Instant::now(),
+                        },
+                        !centre,
+                    );
+                    self.after_list_change(cx);
+                    if !centre {
+                        self.show_banner(notify::LOW_BATTERY, cx);
+                    }
+                }
+            }
+            Some(battery) if battery.charging || battery.percent > CRITICAL_BATTERY_PERCENT => {
+                self.critical_shutdown_at = None;
+                if battery.charging || battery.percent > CRITICAL_BATTERY_PERCENT.saturating_add(5)
+                {
+                    self.critical_shutdown_triggered = false;
+                }
             }
             _ => {}
         }
@@ -2131,11 +2291,11 @@ impl Shell {
         (power, backlight)
     }
 
-    fn refresh_device_status(&mut self, power: bool, backlight: bool) -> bool {
+    fn refresh_device_status(&mut self, power: bool, backlight: bool, cx: &mut UpdateCx) -> bool {
         let mut changed = false;
         if power {
             changed |= self.status.refresh_power();
-            self.check_auto_saver();
+            self.check_auto_saver(cx);
         }
         if backlight && self.dragging_brightness.is_none() {
             changed |= self.status.refresh_backlight();
@@ -2419,7 +2579,19 @@ impl App for Shell {
                     Toggle::Bluetooth => quick.bluetooth = bluetooth,
                     Toggle::DoNotDisturb => quick.do_not_disturb = !quick.do_not_disturb,
                     Toggle::PowerSaver => quick.power_saver = !quick.power_saver,
+                    Toggle::BlockSleep => quick.block_sleep = !quick.block_sleep,
                 });
+                if toggle == Toggle::BlockSleep {
+                    self.show_osd(
+                        osd::Osd::new(
+                            osd::Kind::BlockSleep,
+                            0,
+                            !self.quick().block_sleep,
+                            Instant::now(),
+                        ),
+                        cx,
+                    );
+                }
                 cx.set_motion_policy(self.motion_policy());
                 self.invalidate_chrome(cx);
                 if self.panel() == Some(Panel::Centre) {
@@ -2746,7 +2918,7 @@ impl App for Shell {
                 if power || backlight {
                     self.uevents_armed = false;
                 }
-                if self.refresh_device_status(power, backlight) {
+                if self.refresh_device_status(power, backlight, cx) {
                     self.invalidate_chrome(cx);
                     if self.panel() == Some(Panel::Quick) {
                         cx.invalidate_surface(QUICK, Redraw::View);
@@ -2812,6 +2984,7 @@ impl App for Shell {
             [
                 self.next_frame,
                 self.next_usage,
+                self.critical_shutdown_at,
                 banner,
                 osd,
                 self.menu
@@ -2836,6 +3009,18 @@ impl App for Shell {
         }
         if self.osd.is_some_and(|osd| osd.due(now)) {
             self.retire_osd(now, cx);
+        }
+        if self.critical_shutdown_at.is_some_and(|due| now >= due) {
+            self.critical_shutdown_at = None;
+            if self
+                .status
+                .battery
+                .is_some_and(|battery| !battery.charging && battery.percent <= 10)
+            {
+                self.critical_shutdown_triggered = true;
+                self.power(Power::ShutDown, cx);
+                return Redraw::None;
+            }
         }
         if self.next_frame.is_some_and(|frame| now >= frame) {
             self.animate(now, cx);
@@ -2867,7 +3052,7 @@ impl App for Shell {
             // Catch up on what arrived while uevents were disarmed.
             let (power, backlight) = self.drain_uevents();
             let rearm = !self.uevents_armed;
-            changed |= self.refresh_device_status(power || rearm, backlight || rearm);
+            changed |= self.refresh_device_status(power || rearm, backlight || rearm, cx);
             self.uevents_armed = true;
         } else {
             changed |= self.status.refresh_power();
@@ -2884,7 +3069,7 @@ impl App for Shell {
         {
             changed = true;
         }
-        self.check_auto_saver();
+        self.check_auto_saver(cx);
         if !self.compact() && self.usage.sample(&self.apps, self.deterministic) {
             changed = true;
             if self.panel() == Some(Panel::Usage) {
@@ -2929,7 +3114,7 @@ fn main() -> Result<()> {
         )
     });
     let applied_quick = config.current().quick;
-    let shell = Shell {
+    let mut shell = Shell {
         config,
         config_watcher,
         config_error,
@@ -2952,6 +3137,7 @@ fn main() -> Result<()> {
         dock_y: None,
         output: (0, 0),
         radios: (!deterministic).then(radios::Radios::open),
+        sleep_inhibitor: None,
         route_status: (!deterministic)
             .then(|| crystal_sys::route::Monitor::open().ok())
             .flatten(),
@@ -2995,7 +3181,12 @@ fn main() -> Result<()> {
         pending_open: std::env::var("CRYSTAL_OPEN_PANEL").ok(),
         pending_desktop_menu: std::env::var_os("CRYSTAL_OPEN_DESKTOP_MENU").is_some(),
         auto_saver_armed: true,
+        auto_saver_off_armed: true,
+        low_battery_armed: true,
+        critical_shutdown_at: None,
+        critical_shutdown_triggered: false,
     };
+    shell.sync_sleep_inhibitor();
     let options = RunOptions {
         stream: Some(Arc::new(stream)),
         ..RunOptions::default()

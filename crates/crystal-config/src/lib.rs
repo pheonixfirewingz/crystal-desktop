@@ -173,6 +173,7 @@ pub struct QuickSettings {
     pub bluetooth: bool,
     pub do_not_disturb: bool,
     pub power_saver: bool,
+    pub block_sleep: bool,
     /// Output volume in percent (0–100), applied to the default sink.
     pub volume: u8,
     /// Backlight in percent (5–100), applied to the first backlight.
@@ -186,6 +187,7 @@ impl Default for QuickSettings {
             bluetooth: true,
             do_not_disturb: false,
             power_saver: false,
+            block_sleep: false,
             volume: 60,
             brightness: 80,
         }
@@ -377,6 +379,7 @@ impl Config {
             "bluetooth": self.quick.bluetooth,
             "do_not_disturb": self.quick.do_not_disturb,
             "power_saver": self.quick.power_saver,
+            "block_sleep": self.quick.block_sleep,
             "volume": self.quick.volume,
             "brightness": self.quick.brightness,
             "banner_seconds": self.notifications.banner_seconds,
@@ -407,7 +410,7 @@ fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings,
             None => Ok(default),
             Some(Value::Bool(value)) => Ok(*value),
             Some(_) => Err(ConfigError::Invalid(
-                "wifi, bluetooth, do_not_disturb, and power_saver must be true or false",
+                "wifi, bluetooth, do_not_disturb, power_saver, and block_sleep must be true or false",
             )),
         }
     };
@@ -428,6 +431,7 @@ fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings,
         bluetooth: flag("bluetooth", defaults.bluetooth)?,
         do_not_disturb: flag("do_not_disturb", defaults.do_not_disturb)?,
         power_saver: flag("power_saver", defaults.power_saver)?,
+        block_sleep: flag("block_sleep", defaults.block_sleep)?,
         volume: percent("volume", defaults.volume, 0)?,
         brightness: percent("brightness", defaults.brightness, MIN_BRIGHTNESS)?,
     })
@@ -927,6 +931,7 @@ mod tests {
     fn quick_settings_round_trip_and_validate() {
         let mut config = Config::default();
         config.quick.do_not_disturb = true;
+        config.quick.block_sleep = true;
         config.quick.volume = 0;
         config.quick.brightness = 42;
         let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();

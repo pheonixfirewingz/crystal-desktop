@@ -514,16 +514,21 @@ impl Refract {
             }
             None => {}
         }
+        let hero_icon = if hw.battery.is_some_and(|b| b.charging) {
+            IconName::Bolt
+        } else {
+            IconName::BatteryThreeQuarters
+        };
         vec![
-            hero(graphic(IconName::BatteryThreeQuarters), &charge, &detail),
+            hero(graphic(hero_icon), &charge, &detail),
             section(
                 vec![
                     toggle("Power saver", "power_saver", c.quick.power_saver),
                     self.choice(
                         "Turn on power saver at",
                         "auto_saver",
-                        c.preference("auto_saver", "15%"),
-                        &["10%", "15%", "20%", "Never"],
+                        c.preference("auto_saver", "30%"),
+                        &["10%", "15%", "20%", "30%", "Never"],
                     ),
                 ],
                 "Power saver turns off glass and motion and caps the frame rate at 30 Hz.",
@@ -655,7 +660,7 @@ impl Refract {
             section(
                 vec![
                     flag(c, "Two-finger scrolling", "two_finger_scroll", false),
-                    flag(c, "Tap to click", "tap_click", false),
+                    flag(c, "Tap to click", "tap_click", true),
                     flag(c, "Two-finger click for menus", "two_finger", false),
                 ],
                 "These apply at once when Crystal runs on its own VT; a nested session follows its host.",

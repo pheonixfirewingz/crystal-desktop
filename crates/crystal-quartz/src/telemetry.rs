@@ -1,0 +1,1221 @@
+//! System telemetry sampler, history ring buffers, process grouping, and
+//! autostart / systemd service discovery for Quartz (Crystal Task Manager).
+
+use crystal_sys::route::Link;
+use crystal_sys::system::{
+    CpuTimes, DetailedMemory, DiskStat, GpuStat, NetStat, PowerStat, ProcessInfo, ProcessState,
+    SystemSummary,
+};
+use crystal_ui::apps::AppEntry;
+use std::collections::HashMap;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// Number of samples retained in every live Performance graph (60 seconds at Normal speed).
+pub const HISTORY_LEN: usize = 60;
+
+/// Maximum distinct apps retained in session App History (bounds long-running RAM).
+const MAX_APP_HISTORY: usize = 512;
+
+/// Controls which subsystems a telemetry tick samples so inactive tabs don't
+/// waste CPU/energy scanning `/proc` unnecessarily.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleScope {
+    /// Full sample: processes + system resources (Processes, Details, AppHistory).
+    Full,
+    /// Performance graphs only: CPU, per-core, Memory, Disk, Net, GPU, Power (no `/proc/<pid>` scan).
+    PerformanceOnly,
+    /// Lightweight footer/header sample: aggregate CPU, Memory, Power (Startup, Services).
+    Lightweight,
+}
+
+/// Sampling cadence, matching Windows Task Manager's View -> Update speed menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateSpeed {
+    High,
+    #[default]
+    Normal,
+    Low,
+    Paused,
+}
+
+impl UpdateSpeed {
+    pub const fn interval(self) -> Option<Duration> {
+        match self {
+            Self::High => Some(Duration::from_millis(500)),
+            Self::Normal => Some(Duration::from_secs(1)),
+            Self::Low => Some(Duration::from_secs(2)),
+            Self::Paused => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::High => "High (0.5s)",
+            Self::Normal => "Normal (1s)",
+            Self::Low => "Low (2s)",
+            Self::Paused => "Paused",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Low,
+            Self::Low => Self::Paused,
+            Self::Paused => Self::High,
+            Self::High => Self::Normal,
+        }
+    }
+}
+
+/// Bounded contiguous sample ring storing normalized `0.0..=1.0` graph points.
+#[derive(Clone, Debug, Default)]
+pub struct SampleHistory {
+    values: Vec<f32>,
+}
+
+impl SampleHistory {
+    pub fn push(&mut self, value: f32) {
+        if self.values.len() >= HISTORY_LEN {
+            self.values.remove(0);
+        } else if self.values.capacity() == 0 {
+            self.values.reserve_exact(HISTORY_LEN);
+        }
+        self.values.push(value.clamp(0.0, 1.0));
+    }
+
+    pub fn as_vec(&self) -> Vec<f32> {
+        self.values.clone()
+    }
+}
+
+/// Computed per-process row with instantaneous CPU% and disk I/O rate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub name: String,
+    pub display_name: String,
+    pub app_key: String,
+    pub cmdline: String,
+    pub state: ProcessState,
+    pub cpu_percent: f32,
+    pub memory_kib: u64,
+    pub disk_bps: u64,
+    pub threads: u32,
+    pub is_app: bool,
+}
+
+/// Processes grouped by application name (Windows Task Manager Processes view).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessGroup {
+    pub name: String,
+    pub app_key: String,
+    pub is_app: bool,
+    pub primary_pid: u32,
+    pub state: ProcessState,
+    pub cpu_percent: f32,
+    pub memory_kib: u64,
+    pub disk_bps: u64,
+    pub threads: u32,
+    pub count: usize,
+    pub members: Vec<ProcessRow>,
+}
+
+/// Cumulative resource usage per application for the App history tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppHistoryRow {
+    pub name: String,
+    pub app_key: String,
+    pub cpu_ticks: u64,
+    pub peak_memory_kib: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+}
+
+/// Discovered XDG autostart or session startup application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupEntry {
+    pub name: String,
+    pub command: String,
+    pub enabled: bool,
+    pub impact: &'static str,
+    pub source: &'static str,
+}
+
+/// Discovered systemd service unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceEntry {
+    pub name: String,
+    pub active: String,
+    pub sub: String,
+    pub description: String,
+    pub scope: &'static str,
+}
+
+/// Per-disk live throughput and history.
+#[derive(Clone, Debug, Default)]
+pub struct DiskTelemetry {
+    pub name: String,
+    pub read_bps: u64,
+    pub write_bps: u64,
+    pub total_read: u64,
+    pub total_write: u64,
+    pub active_percent: f32,
+    pub read_history: SampleHistory,
+    pub write_history: SampleHistory,
+}
+
+/// Per-network-interface live throughput and history.
+#[derive(Clone, Debug, Default)]
+pub struct NetTelemetry {
+    pub name: String,
+    pub is_ethernet: bool,
+    pub up: bool,
+    pub addresses: Vec<String>,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub total_rx: u64,
+    pub total_tx: u64,
+    pub rx_history: SampleHistory,
+    pub tx_history: SampleHistory,
+}
+
+/// Per-GPU live utilization, clocks, temperature, and memory telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct GpuTelemetry {
+    pub card: String,
+    pub name: String,
+    pub driver: String,
+    pub pci_slot: String,
+    pub utilization_percent: f32,
+    pub freq_mhz: Option<u32>,
+    pub max_freq_mhz: Option<u32>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub shared_total_bytes: u64,
+    pub temp_c: Option<i32>,
+    pub util_history: SampleHistory,
+    pub vram_history: SampleHistory,
+}
+
+/// Live system power draw and battery energy telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct PowerTelemetry {
+    pub watts: Option<f32>,
+    pub rapl_watts: Option<f32>,
+    pub peak_watts: f32,
+    pub avg_watts: f32,
+    sample_count: u64,
+    watts_sum: f64,
+    pub battery_percent: Option<u8>,
+    pub status: String,
+    pub energy_now_mwh: Option<u32>,
+    pub energy_full_mwh: Option<u32>,
+    pub energy_design_mwh: Option<u32>,
+    pub voltage_mv: Option<u32>,
+    pub ac_online: bool,
+    pub history: SampleHistory,
+}
+
+impl PowerTelemetry {
+    /// Estimated minutes until empty (when discharging) or full (when charging).
+    pub fn est_minutes(&self) -> Option<u32> {
+        let watts = self.watts.filter(|&w| w > 0.5)?;
+        let mw = watts * 1000.0;
+        let now = self.energy_now_mwh?;
+        if self.status == "Discharging" {
+            Some(((now as f32 / mw) * 60.0).round() as u32)
+        } else if self.status == "Charging" {
+            let full = self.energy_full_mwh?;
+            let rem = full.saturating_sub(now);
+            Some(((rem as f32 / mw) * 60.0).round() as u32)
+        } else {
+            None
+        }
+    }
+
+    pub fn health_percent(&self) -> Option<u8> {
+        let full = self.energy_full_mwh?;
+        let design = self.energy_design_mwh.filter(|&d| d > 0)?;
+        Some(((u64::from(full) * 100) / u64::from(design)).min(100) as u8)
+    }
+}
+
+/// Windows Task Manager-style per-process power usage tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PowerImpact {
+    VeryLow,
+    Low,
+    Moderate,
+    High,
+    VeryHigh,
+}
+
+impl PowerImpact {
+    pub fn from_usage(cpu_percent: f32, disk_bps: u64) -> Self {
+        let disk_mb = disk_bps as f32 / (1024.0 * 1024.0);
+        let score = cpu_percent + disk_mb * 1.5;
+        if score >= 35.0 {
+            Self::VeryHigh
+        } else if score >= 15.0 {
+            Self::High
+        } else if score >= 5.0 {
+            Self::Moderate
+        } else if score >= 1.0 {
+            Self::Low
+        } else {
+            Self::VeryLow
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VeryLow => "Very low",
+            Self::Low => "Low",
+            Self::Moderate => "Moderate",
+            Self::High => "High",
+            Self::VeryHigh => "Very high",
+        }
+    }
+}
+
+/// Column sort key for Processes and Details tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortColumn {
+    Name,
+    Pid,
+    Status,
+    #[default]
+    Cpu,
+    Memory,
+    Disk,
+    Power,
+    Threads,
+}
+
+/// Complete live telemetry snapshot + history state.
+pub struct TelemetryState {
+    pub my_uid: u32,
+    pub summary: SystemSummary,
+    pub cpu_percent: f32,
+    pub cpu_history: SampleHistory,
+    pub core_percents: Vec<f32>,
+    pub core_histories: Vec<SampleHistory>,
+    pub memory: DetailedMemory,
+    pub memory_history: SampleHistory,
+    pub processes: Vec<ProcessRow>,
+    pub groups: Vec<ProcessGroup>,
+    pub total_threads: u32,
+    pub total_disk_bps: u64,
+    pub total_net_bps: u64,
+    pub total_gpu_percent: f32,
+    pub disks: Vec<DiskTelemetry>,
+    pub nets: Vec<NetTelemetry>,
+    pub gpus: Vec<GpuTelemetry>,
+    pub power: PowerTelemetry,
+    pub app_history: HashMap<String, AppHistoryRow>,
+    pub startup_apps: Vec<StartupEntry>,
+    pub services: Vec<ServiceEntry>,
+    pub services_loaded: bool,
+    last_sample_at: Option<Instant>,
+    last_cpu: Option<CpuTimes>,
+    last_cores: Vec<CpuTimes>,
+    last_proc_ticks: HashMap<u32, (u64, u64, u64)>,
+    last_disks: HashMap<String, DiskStat>,
+    last_nets: HashMap<String, NetStat>,
+    last_gpu_idle: HashMap<String, u64>,
+    last_rapl_uj: Option<u64>,
+}
+
+impl TelemetryState {
+    pub fn new() -> Self {
+        Self {
+            my_uid: crystal_sys::process::user_id(),
+            summary: crystal_sys::system::system_summary().unwrap_or_default(),
+            cpu_percent: 0.0,
+            cpu_history: SampleHistory::default(),
+            core_percents: Vec::new(),
+            core_histories: Vec::new(),
+            memory: DetailedMemory::default(),
+            memory_history: SampleHistory::default(),
+            processes: Vec::new(),
+            groups: Vec::new(),
+            total_threads: 0,
+            total_disk_bps: 0,
+            total_net_bps: 0,
+            total_gpu_percent: 0.0,
+            disks: Vec::new(),
+            nets: Vec::new(),
+            gpus: Vec::new(),
+            power: PowerTelemetry::default(),
+            app_history: HashMap::new(),
+            startup_apps: discover_startup_apps(),
+            services: Vec::new(),
+            services_loaded: false,
+            last_sample_at: None,
+            last_cpu: None,
+            last_cores: Vec::new(),
+            last_proc_ticks: HashMap::new(),
+            last_disks: HashMap::new(),
+            last_nets: HashMap::new(),
+            last_gpu_idle: HashMap::new(),
+            last_rapl_uj: None,
+        }
+    }
+
+    /// Takes one bounded telemetry sample for `scope` and advances relevant
+    /// rolling histories. Skipping `/proc/<pid>` when not on a process tab
+    /// cuts per-tick syscalls and CPU wakeups dramatically.
+    pub fn sample(&mut self, apps: &[AppEntry], now: Instant, scope: SampleScope) {
+        let elapsed_secs = self
+            .last_sample_at
+            .map_or(1.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f64()
+            })
+            .max(0.05);
+        self.last_sample_at = Some(now);
+
+        if scope != SampleScope::Lightweight
+            && let Ok(summary) = crystal_sys::system::system_summary()
+        {
+            self.summary = summary;
+        }
+
+        // Aggregate CPU
+        let cpu_now = crystal_sys::system::cpu_times().ok();
+        let total_cpu_ticks = cpu_now.zip(self.last_cpu).map_or(0, |(now_c, prev_c)| {
+            now_c.total.saturating_sub(prev_c.total)
+        });
+        if let Some(pct) = cpu_now
+            .zip(self.last_cpu)
+            .and_then(|(n, p)| n.percent_f32_since(p))
+        {
+            self.cpu_percent = pct;
+            self.cpu_history.push(pct / 100.0);
+        }
+        self.last_cpu = cpu_now;
+
+        // Per-core CPU (needed on Performance tab)
+        if scope == SampleScope::PerformanceOnly
+            && let Ok(cores_now) = crystal_sys::system::per_cpu_times()
+        {
+            if self.core_histories.len() != cores_now.len() {
+                self.core_histories = vec![SampleHistory::default(); cores_now.len()];
+                self.core_percents = vec![0.0; cores_now.len()];
+            }
+            for (i, core) in cores_now.iter().enumerate() {
+                if let Some(prev) = self.last_cores.get(i)
+                    && let Some(pct) = core.percent_f32_since(*prev)
+                {
+                    self.core_percents[i] = pct;
+                    self.core_histories[i].push(pct / 100.0);
+                }
+            }
+            self.last_cores = cores_now;
+        }
+
+        // Detailed Memory
+        if let Ok(mem) = crystal_sys::system::detailed_memory() {
+            self.memory = mem;
+            let frac = if mem.total_kib > 0 {
+                mem.used_kib as f32 / mem.total_kib as f32
+            } else {
+                0.0
+            };
+            self.memory_history.push(frac);
+        }
+
+        // Processes (only when viewing Processes, Details, or AppHistory)
+        if scope == SampleScope::Full
+            && let Ok(raw_procs) = crystal_sys::system::detailed_processes()
+        {
+            self.update_processes(&raw_procs, total_cpu_ticks, elapsed_secs, apps);
+        }
+
+        // Disks, Network, GPUs (skipped in Lightweight mode)
+        if scope != SampleScope::Lightweight {
+            if let Ok(raw_disks) = crystal_sys::system::disk_stats() {
+                self.update_disks(&raw_disks, elapsed_secs);
+            }
+            if let Ok(raw_nets) = crystal_sys::system::net_stats() {
+                let links = crystal_sys::route::links().unwrap_or_default();
+                self.update_nets(&raw_nets, &links, elapsed_secs);
+            }
+            if let Ok(raw_gpus) = crystal_sys::system::gpu_stats() {
+                self.update_gpus(&raw_gpus, elapsed_secs);
+            }
+        }
+
+        // Power & Energy (cheap single sysfs read)
+        if let Ok(raw_power) = crystal_sys::system::power_stats() {
+            self.update_power(&raw_power, elapsed_secs);
+        }
+    }
+
+    fn update_processes(
+        &mut self,
+        raw: &[ProcessInfo],
+        total_cpu_ticks: u64,
+        elapsed_secs: f64,
+        apps: &[AppEntry],
+    ) {
+        let mut rows = Vec::with_capacity(raw.len());
+        let mut next_prev = HashMap::with_capacity(raw.len());
+        let mut threads_sum = 0u32;
+
+        for p in raw {
+            threads_sum = threads_sum.saturating_add(p.threads);
+            let (prev_ticks, prev_r, prev_w) = self
+                .last_proc_ticks
+                .get(&p.pid)
+                .copied()
+                .unwrap_or((p.cpu_ticks, p.read_bytes, p.write_bytes));
+            let delta_ticks = p.cpu_ticks.saturating_sub(prev_ticks);
+            let delta_r = p.read_bytes.saturating_sub(prev_r);
+            let delta_w = p.write_bytes.saturating_sub(prev_w);
+            next_prev.insert(p.pid, (p.cpu_ticks, p.read_bytes, p.write_bytes));
+
+            let cpu_percent = if total_cpu_ticks > 0 {
+                ((delta_ticks as f64 * 100.0) / total_cpu_ticks as f64).min(100.0) as f32
+            } else {
+                0.0
+            };
+            let disk_bps = ((delta_r.saturating_add(delta_w)) as f64 / elapsed_secs) as u64;
+            let (display_name, app_key, is_app) = classify_process(p, apps, self.my_uid);
+
+            // Accumulate bounded App History
+            if self.app_history.contains_key(&display_name)
+                || self.app_history.len() < MAX_APP_HISTORY
+            {
+                let hist = self
+                    .app_history
+                    .entry(display_name.clone())
+                    .or_insert_with(|| AppHistoryRow {
+                        name: display_name.clone(),
+                        app_key: app_key.clone(),
+                        cpu_ticks: 0,
+                        peak_memory_kib: 0,
+                        disk_read_bytes: 0,
+                        disk_write_bytes: 0,
+                    });
+                hist.cpu_ticks = hist.cpu_ticks.saturating_add(delta_ticks);
+                hist.peak_memory_kib = hist.peak_memory_kib.max(p.memory_kib);
+                hist.disk_read_bytes = hist.disk_read_bytes.saturating_add(delta_r);
+                hist.disk_write_bytes = hist.disk_write_bytes.saturating_add(delta_w);
+            }
+
+            rows.push(ProcessRow {
+                pid: p.pid,
+                ppid: p.ppid,
+                uid: p.uid,
+                name: p.name.clone(),
+                display_name,
+                app_key,
+                cmdline: p.cmdline.clone(),
+                state: p.state,
+                cpu_percent,
+                memory_kib: p.memory_kib,
+                disk_bps,
+                threads: p.threads,
+                is_app,
+            });
+        }
+
+        self.last_proc_ticks = next_prev;
+        self.total_threads = threads_sum;
+        self.groups = group_processes(&rows);
+        self.processes = rows;
+    }
+
+    fn update_disks(&mut self, raw: &[DiskStat], elapsed_secs: f64) {
+        let mut total_bps = 0u64;
+        for stat in raw {
+            let prev = self.last_disks.get(&stat.name);
+            let (read_bps, write_bps, active_percent) = if let Some(prev) = prev {
+                let dr = stat.read_bytes.saturating_sub(prev.read_bytes);
+                let dw = stat.write_bytes.saturating_sub(prev.write_bytes);
+                let dio = stat.io_ms.saturating_sub(prev.io_ms);
+                (
+                    (dr as f64 / elapsed_secs) as u64,
+                    (dw as f64 / elapsed_secs) as u64,
+                    ((dio as f64 / (elapsed_secs * 1000.0)) * 100.0).clamp(0.0, 100.0) as f32,
+                )
+            } else {
+                (0, 0, 0.0)
+            };
+            total_bps = total_bps.saturating_add(read_bps).saturating_add(write_bps);
+
+            let entry = if let Some(existing) = self.disks.iter_mut().find(|d| d.name == stat.name)
+            {
+                existing
+            } else {
+                self.disks.push(DiskTelemetry {
+                    name: stat.name.clone(),
+                    ..DiskTelemetry::default()
+                });
+                self.disks.last_mut().unwrap()
+            };
+            entry.read_bps = read_bps;
+            entry.write_bps = write_bps;
+            entry.total_read = stat.read_bytes;
+            entry.total_write = stat.write_bytes;
+            entry.active_percent = active_percent;
+            // Normalize graph against 100 MB/s ceiling or active%
+            let scale_max = (100.0 * 1024.0 * 1024.0) as f32;
+            entry
+                .read_history
+                .push((read_bps as f32 / scale_max).clamp(0.0, 1.0));
+            entry
+                .write_history
+                .push((write_bps as f32 / scale_max).clamp(0.0, 1.0));
+        }
+        self.last_disks = raw.iter().map(|d| (d.name.clone(), d.clone())).collect();
+        self.total_disk_bps = total_bps;
+    }
+
+    fn update_nets(&mut self, raw: &[NetStat], links: &[Link], elapsed_secs: f64) {
+        let mut total_bps = 0u64;
+        for stat in raw {
+            let prev = self.last_nets.get(&stat.name);
+            let (rx_bps, tx_bps) = if let Some(prev) = prev {
+                let drx = stat.rx_bytes.saturating_sub(prev.rx_bytes);
+                let dtx = stat.tx_bytes.saturating_sub(prev.tx_bytes);
+                (
+                    (drx as f64 / elapsed_secs) as u64,
+                    (dtx as f64 / elapsed_secs) as u64,
+                )
+            } else {
+                (0, 0)
+            };
+            total_bps = total_bps.saturating_add(rx_bps).saturating_add(tx_bps);
+
+            let link = links.iter().find(|l| l.name == stat.name);
+            let entry = if let Some(existing) = self.nets.iter_mut().find(|n| n.name == stat.name) {
+                existing
+            } else {
+                self.nets.push(NetTelemetry {
+                    name: stat.name.clone(),
+                    ..NetTelemetry::default()
+                });
+                self.nets.last_mut().unwrap()
+            };
+            entry.is_ethernet = link.map_or(
+                stat.name.starts_with("en") || stat.name.starts_with("eth"),
+                |l| l.ethernet,
+            );
+            entry.up = link.is_none_or(|l| l.up);
+            entry.addresses = link
+                .map(|l| l.addresses.iter().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            entry.rx_bps = rx_bps;
+            entry.tx_bps = tx_bps;
+            entry.total_rx = stat.rx_bytes;
+            entry.total_tx = stat.tx_bytes;
+            // Normalize graph against 12.5 MB/s (100 Mbps) dynamic ceiling
+            let scale_max = (12.5 * 1024.0 * 1024.0) as f32;
+            entry
+                .rx_history
+                .push((rx_bps as f32 / scale_max).clamp(0.0, 1.0));
+            entry
+                .tx_history
+                .push((tx_bps as f32 / scale_max).clamp(0.0, 1.0));
+        }
+        self.last_nets = raw.iter().map(|n| (n.name.clone(), n.clone())).collect();
+        self.total_net_bps = total_bps;
+    }
+
+    fn update_gpus(&mut self, raw: &[GpuStat], elapsed_secs: f64) {
+        let elapsed_ms = (elapsed_secs * 1000.0).max(1.0);
+        let shared_total_bytes = self.memory.total_kib.saturating_mul(512);
+        let mut peak_util = 0.0f32;
+
+        for stat in raw {
+            let util = if let Some(busy) = stat.busy_percent {
+                f32::from(busy)
+            } else if let Some(idle_ms) = stat.idle_residency_ms {
+                if let Some(&prev_idle) = self.last_gpu_idle.get(&stat.card) {
+                    let delta_idle = idle_ms.saturating_sub(prev_idle) as f64;
+                    ((1.0 - (delta_idle / elapsed_ms).clamp(0.0, 1.0)) * 100.0) as f32
+                } else {
+                    0.0
+                }
+            } else if let (Some(cur), Some(max)) = (stat.freq_mhz, stat.max_freq_mhz)
+                && max > 0
+            {
+                (cur as f32 / max as f32 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+
+            if let Some(idle_ms) = stat.idle_residency_ms {
+                self.last_gpu_idle.insert(stat.card.clone(), idle_ms);
+            }
+            peak_util = peak_util.max(util);
+
+            let entry = if let Some(existing) = self.gpus.iter_mut().find(|g| g.card == stat.card) {
+                existing
+            } else {
+                self.gpus.push(GpuTelemetry {
+                    card: stat.card.clone(),
+                    ..GpuTelemetry::default()
+                });
+                self.gpus.last_mut().unwrap()
+            };
+            entry.name = stat.name.clone();
+            entry.driver = stat.driver.clone();
+            entry.pci_slot = stat.pci_slot.clone();
+            entry.utilization_percent = util;
+            entry.freq_mhz = stat.freq_mhz;
+            entry.max_freq_mhz = stat.max_freq_mhz;
+            entry.vram_used_bytes = stat.vram_used_bytes;
+            entry.vram_total_bytes = stat.vram_total_bytes;
+            entry.shared_total_bytes = shared_total_bytes;
+            entry.temp_c = stat.temp_c;
+            entry.util_history.push(util / 100.0);
+            if let (Some(used), Some(total)) = (stat.vram_used_bytes, stat.vram_total_bytes)
+                && total > 0
+            {
+                entry
+                    .vram_history
+                    .push((used as f32 / total as f32).clamp(0.0, 1.0));
+            }
+        }
+        self.total_gpu_percent = peak_util;
+    }
+
+    fn update_power(&mut self, stat: &PowerStat, elapsed_secs: f64) {
+        let rapl_watts = stat.rapl_package_uj.and_then(|uj| {
+            let prev = self.last_rapl_uj?;
+            let delta = uj.checked_sub(prev)?;
+            Some((delta as f64 / 1_000_000.0 / elapsed_secs) as f32)
+        });
+        if stat.rapl_package_uj.is_some() {
+            self.last_rapl_uj = stat.rapl_package_uj;
+        }
+        let watts = stat.power_mw.map(|mw| mw as f32 / 1000.0).or(rapl_watts);
+        if let Some(w) = watts {
+            self.power.peak_watts = self.power.peak_watts.max(w);
+            self.power.sample_count = self.power.sample_count.saturating_add(1);
+            self.power.watts_sum += f64::from(w);
+            self.power.avg_watts = (self.power.watts_sum / self.power.sample_count as f64) as f32;
+            let scale_w = self.power.peak_watts.max(45.0);
+            self.power.history.push((w / scale_w).clamp(0.0, 1.0));
+        } else {
+            self.power.history.push(0.0);
+        }
+        self.power.watts = watts;
+        self.power.rapl_watts = rapl_watts;
+        self.power.battery_percent = stat.battery_percent;
+        self.power.status = stat.status.clone();
+        self.power.energy_now_mwh = stat.energy_now_mwh;
+        self.power.energy_full_mwh = stat.energy_full_mwh;
+        self.power.energy_design_mwh = stat.energy_design_mwh;
+        self.power.voltage_mv = stat.voltage_mv;
+        self.power.ac_online = stat.ac_online;
+    }
+
+    pub fn clear_app_history(&mut self) {
+        self.app_history.clear();
+    }
+
+    /// Loads systemd services on demand (never polled on a timer).
+    pub fn refresh_services(&mut self) {
+        let mut entries = Vec::new();
+        for (scope, args) in [
+            (
+                "User",
+                &[
+                    "--user",
+                    "list-units",
+                    "--type=service",
+                    "--all",
+                    "--no-pager",
+                    "--no-legend",
+                    "--plain",
+                ][..],
+            ),
+            (
+                "System",
+                &[
+                    "list-units",
+                    "--type=service",
+                    "--all",
+                    "--no-pager",
+                    "--no-legend",
+                    "--plain",
+                ][..],
+            ),
+        ] {
+            if let Ok(output) = Command::new("systemctl").args(args).output()
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines().take(200) {
+                    if let Some(entry) = parse_systemctl_line(line, scope) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        self.services = entries;
+        self.services_loaded = true;
+    }
+}
+
+fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String, String, bool) {
+    if matches!(p.name.as_str(), "crystal-comp" | "crystal-shell") {
+        return ("Crystal Desktop".into(), "crystal".into(), true);
+    }
+    if p.name == "crystal-quartz" {
+        return ("Quartz".into(), "crystal.quartz".into(), true);
+    }
+    let matched = apps.iter().find(|app| {
+        app.command.first().is_some_and(|cmd| {
+            let base = cmd.rsplit('/').next().unwrap_or(cmd);
+            !base.is_empty() && base.get(..base.len().min(15)) == Some(p.name.as_str())
+        })
+    });
+    if let Some(app) = matched {
+        return (app.name.clone(), app.id.clone(), true);
+    }
+    let is_user_gui = p.uid == my_uid
+        && (p.cmdline.contains("firefox")
+            || p.cmdline.contains("chrom")
+            || p.cmdline.contains("code")
+            || p.cmdline.contains("alacritty")
+            || p.cmdline.contains("kitty")
+            || p.cmdline.contains("crystal-"));
+    (p.name.clone(), p.name.clone(), is_user_gui)
+}
+
+/// Groups individual processes by application name, summing CPU, memory, disk,
+/// and thread counts (just like Windows Task Manager's Processes tab).
+pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
+    let mut map: HashMap<String, ProcessGroup> = HashMap::new();
+    for row in rows {
+        let entry = map
+            .entry(row.display_name.clone())
+            .or_insert_with(|| ProcessGroup {
+                name: row.display_name.clone(),
+                app_key: row.app_key.clone(),
+                is_app: row.is_app,
+                primary_pid: row.pid,
+                state: row.state,
+                cpu_percent: 0.0,
+                memory_kib: 0,
+                disk_bps: 0,
+                threads: 0,
+                count: 0,
+                members: Vec::new(),
+            });
+        entry.is_app |= row.is_app;
+        if row.state == ProcessState::Running {
+            entry.state = ProcessState::Running;
+        }
+        entry.cpu_percent += row.cpu_percent;
+        entry.memory_kib = entry.memory_kib.saturating_add(row.memory_kib);
+        entry.disk_bps = entry.disk_bps.saturating_add(row.disk_bps);
+        entry.threads = entry.threads.saturating_add(row.threads);
+        entry.count += 1;
+        entry.members.push(row.clone());
+    }
+    map.into_values().collect()
+}
+
+pub fn sort_group_refs(groups: &mut [&ProcessGroup], column: SortColumn, ascending: bool) {
+    groups.sort_by(|a, b| {
+        let ord = match column {
+            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortColumn::Pid => a.primary_pid.cmp(&b.primary_pid),
+            SortColumn::Status => a.state.label().cmp(b.state.label()),
+            SortColumn::Cpu => a
+                .cpu_percent
+                .partial_cmp(&b.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+            SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
+            SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
+                .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
+                .then_with(|| {
+                    a.cpu_percent
+                        .partial_cmp(&b.cpu_percent)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+            SortColumn::Threads => a.threads.cmp(&b.threads),
+        };
+        let ord = if ascending { ord } else { ord.reverse() };
+        ord.then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+pub fn sort_process_refs(rows: &mut [&ProcessRow], column: SortColumn, ascending: bool) {
+    rows.sort_by(|a, b| {
+        let ord = match column {
+            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortColumn::Pid => a.pid.cmp(&b.pid),
+            SortColumn::Status => a.state.label().cmp(b.state.label()),
+            SortColumn::Cpu => a
+                .cpu_percent
+                .partial_cmp(&b.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+            SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
+            SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
+                .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
+                .then_with(|| {
+                    a.cpu_percent
+                        .partial_cmp(&b.cpu_percent)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+            SortColumn::Threads => a.threads.cmp(&b.threads),
+        };
+        let ord = if ascending { ord } else { ord.reverse() };
+        ord.then_with(|| a.pid.cmp(&b.pid))
+    });
+}
+
+#[cfg(test)]
+pub fn sort_groups(groups: &mut [ProcessGroup], column: SortColumn, ascending: bool) {
+    groups.sort_by(|a, b| {
+        let ord = match column {
+            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortColumn::Pid => a.primary_pid.cmp(&b.primary_pid),
+            SortColumn::Status => a.state.label().cmp(b.state.label()),
+            SortColumn::Cpu => a
+                .cpu_percent
+                .partial_cmp(&b.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+            SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
+            SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
+                .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
+                .then_with(|| {
+                    a.cpu_percent
+                        .partial_cmp(&b.cpu_percent)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+            SortColumn::Threads => a.threads.cmp(&b.threads),
+        };
+        let ord = if ascending { ord } else { ord.reverse() };
+        ord.then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn parse_systemctl_line(line: &str, scope: &'static str) -> Option<ServiceEntry> {
+    let mut parts = line.split_whitespace();
+    let name = parts.next()?.trim_end_matches(".service").to_owned();
+    let _load = parts.next()?;
+    let active = parts.next()?.to_owned();
+    let sub = parts.next()?.to_owned();
+    let description = parts.collect::<Vec<_>>().join(" ");
+    Some(ServiceEntry {
+        name,
+        active,
+        sub,
+        description,
+        scope,
+    })
+}
+
+fn discover_startup_apps() -> Vec<StartupEntry> {
+    let mut entries = vec![
+        StartupEntry {
+            name: "Crystal Compositor".into(),
+            command: "crystal-comp".into(),
+            enabled: true,
+            impact: "Low",
+            source: "Session",
+        },
+        StartupEntry {
+            name: "Crystal Shell".into(),
+            command: "crystal-shell".into(),
+            enabled: true,
+            impact: "Low",
+            source: "Session",
+        },
+    ];
+    let mut dirs = Vec::new();
+    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME") {
+        dirs.push((std::path::PathBuf::from(cfg).join("autostart"), "User"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs.push((
+            std::path::PathBuf::from(home).join(".config/autostart"),
+            "User",
+        ));
+    }
+    dirs.push((std::path::PathBuf::from("/etc/xdg/autostart"), "System"));
+
+    let mut seen = std::collections::HashSet::new();
+    for (dir, source) in dirs {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for item in read_dir.flatten().take(128) {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            if !seen.insert(fname.to_owned()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(entry) = parse_autostart_desktop(&text, source) {
+                entries.push(entry);
+            }
+        }
+    }
+    entries.sort_by_key(|a| a.name.to_lowercase());
+    entries
+}
+
+fn parse_autostart_desktop(contents: &str, source: &'static str) -> Option<StartupEntry> {
+    let mut in_entry = false;
+    let mut name = None;
+    let mut exec = None;
+    let mut enabled = true;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "Name" if name.is_none() => name = Some(v.to_owned()),
+            "Exec" => exec = Some(v.to_owned()),
+            "Hidden" if v.eq_ignore_ascii_case("true") => enabled = false,
+            "X-GNOME-Autostart-enabled" if v.eq_ignore_ascii_case("false") => enabled = false,
+            _ => {}
+        }
+    }
+    let command = exec?;
+    let name = name?;
+    let impact = if !enabled {
+        "None"
+    } else if command.contains("electron") || command.contains("java") || command.contains("python")
+    {
+        "High"
+    } else if command.contains("daemon") || command.contains("agent") || command.contains("helper")
+    {
+        "Low"
+    } else {
+        "Medium"
+    };
+    Some(StartupEntry {
+        name,
+        command,
+        enabled,
+        impact,
+        source,
+    })
+}
+
+/// Formats kibibytes as `12.4 MB` or `5.2 GB`.
+pub fn format_kib(kib: u64) -> String {
+    if kib >= 1_048_576 {
+        format!("{:.1} GB", kib as f64 / 1_048_576.0)
+    } else if kib >= 1024 {
+        format!("{:.1} MB", kib as f64 / 1024.0)
+    } else {
+        format!("{kib} KB")
+    }
+}
+
+/// Formats a `used / total` kibibyte pair compactly (`8.2 / 16.0 GB`) without
+/// repeating the unit so it never clips in narrow tiles or summary cards.
+pub fn format_kib_pair(used_kib: u64, total_kib: u64) -> String {
+    if total_kib >= 1_048_576 {
+        format!(
+            "{:.1} / {:.1} GB",
+            used_kib as f64 / 1_048_576.0,
+            total_kib as f64 / 1_048_576.0
+        )
+    } else if total_kib >= 1024 {
+        format!(
+            "{:.0} / {:.0} MB",
+            used_kib as f64 / 1024.0,
+            total_kib as f64 / 1024.0
+        )
+    } else {
+        format!("{used_kib} / {total_kib} KB")
+    }
+}
+
+/// Formats raw bytes as `1.2 GB`, `42.0 MB`, `128 KB`, or `512 B`.
+pub fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats byte/sec disk throughput as `0.0 MB/s` or `12.4 MB/s`.
+pub fn format_disk_rate(bps: u64) -> String {
+    if bps >= 1024 * 1024 {
+        format!("{:.1} MB/s", bps as f64 / (1024.0 * 1024.0))
+    } else if bps >= 1024 {
+        format!("{:.0} KB/s", bps as f64 / 1024.0)
+    } else if bps > 0 {
+        format!("{bps} B/s")
+    } else {
+        "0 MB/s".into()
+    }
+}
+
+/// Formats byte/sec network throughput in bits/sec (`14.2 Mbps` / `320 Kbps`).
+pub fn format_net_rate(bps: u64) -> String {
+    let bits = bps.saturating_mul(8) as f64;
+    if bits >= 1_000_000_000.0 {
+        format!("{:.2} Gbps", bits / 1_000_000_000.0)
+    } else if bits >= 1_000_000.0 {
+        format!("{:.1} Mbps", bits / 1_000_000.0)
+    } else if bits >= 1_000.0 {
+        format!("{:.0} Kbps", bits / 1_000.0)
+    } else {
+        "0 Kbps".into()
+    }
+}
+
+/// Formats uptime seconds as Windows Task Manager's `D:HH:MM:SS`.
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{days}:{hours:02}:{mins:02}:{s:02}")
+}
+
+/// Formats cumulative CPU ticks (assuming 100 Hz user HZ) as `H:MM:SS`.
+pub fn format_cpu_ticks(ticks: u64) -> String {
+    let secs = ticks / 100;
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{hours}:{mins:02}:{s:02}")
+}
+
+pub fn format_watts(w: f32) -> String {
+    format!("{w:.1} W")
+}
+
+pub fn format_wh(mwh: u32) -> String {
+    format!("{:.1} Wh", f64::from(mwh) / 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_and_sorts_processes() {
+        let rows = vec![
+            ProcessRow {
+                pid: 10,
+                ppid: 1,
+                uid: 1000,
+                name: "firefox".into(),
+                display_name: "Firefox".into(),
+                app_key: "firefox".into(),
+                cmdline: "firefox".into(),
+                state: ProcessState::Running,
+                cpu_percent: 4.5,
+                memory_kib: 200_000,
+                disk_bps: 1024,
+                threads: 12,
+                is_app: true,
+            },
+            ProcessRow {
+                pid: 11,
+                ppid: 10,
+                uid: 1000,
+                name: "Web Content".into(),
+                display_name: "Firefox".into(),
+                app_key: "firefox".into(),
+                cmdline: "firefox -contentproc".into(),
+                state: ProcessState::Sleeping,
+                cpu_percent: 2.5,
+                memory_kib: 300_000,
+                disk_bps: 2048,
+                threads: 8,
+                is_app: true,
+            },
+            ProcessRow {
+                pid: 20,
+                ppid: 1,
+                uid: 1000,
+                name: "crystal-onyx".into(),
+                display_name: "Onyx".into(),
+                app_key: "crystal.onyx".into(),
+                cmdline: "crystal-onyx".into(),
+                state: ProcessState::Sleeping,
+                cpu_percent: 0.5,
+                memory_kib: 15_000,
+                disk_bps: 0,
+                threads: 2,
+                is_app: true,
+            },
+        ];
+        let mut groups = group_processes(&rows);
+        sort_groups(&mut groups, SortColumn::Memory, false);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "Firefox");
+        assert_eq!(groups[0].count, 2);
+        assert_eq!(groups[0].memory_kib, 500_000);
+        assert_eq!(groups[0].threads, 20);
+        assert_eq!(groups[0].state, ProcessState::Running);
+    }
+
+    #[test]
+    fn formats_units_and_uptime() {
+        assert_eq!(format_kib(512), "512 KB");
+        assert_eq!(format_kib(1024 * 12), "12.0 MB");
+        assert_eq!(format_kib(1_048_576 * 2), "2.0 GB");
+        assert_eq!(format_uptime(90_061), "1:01:01:01");
+        assert_eq!(format_cpu_ticks(366_100), "1:01:01");
+        assert_eq!(format_net_rate(1_250_000), "10.0 Mbps");
+        assert_eq!(format_disk_rate(2 * 1024 * 1024), "2.0 MB/s");
+    }
+
+    #[test]
+    fn parses_systemctl_and_autostart() {
+        let svc = parse_systemctl_line(
+            "NetworkManager.service loaded active running Network Manager",
+            "System",
+        )
+        .unwrap();
+        assert_eq!(svc.name, "NetworkManager");
+        assert_eq!(svc.active, "active");
+        assert_eq!(svc.sub, "running");
+        assert_eq!(svc.description, "Network Manager");
+
+        let autostart = parse_autostart_desktop(
+            "[Desktop Entry]\nName=Sync Agent\nExec=/usr/bin/sync-agent\nHidden=false\n",
+            "User",
+        )
+        .unwrap();
+        assert_eq!(autostart.name, "Sync Agent");
+        assert!(autostart.enabled);
+        assert_eq!(autostart.impact, "Low");
+    }
+}

@@ -42,6 +42,8 @@ pub enum Kind {
     NoOutput,
     NoMicrophone,
     NoBacklight,
+    /// System tray block-sleep toggle (`muted = true` means sleep is allowed).
+    BlockSleep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +83,7 @@ impl Osd {
             Kind::Brightness | Kind::NoBacklight => IconName::Sun,
             Kind::NoOutput => IconName::VolumeOff,
             Kind::NoMicrophone => IconName::Microphone,
+            Kind::BlockSleep => IconName::Eye,
         }
     }
 
@@ -94,6 +97,8 @@ impl Osd {
             Kind::NoOutput => "No sound output".into(),
             Kind::NoMicrophone => "No microphone".into(),
             Kind::NoBacklight => "No adjustable backlight".into(),
+            Kind::BlockSleep if self.muted => "Sleep allowed".into(),
+            Kind::BlockSleep => "Sleep blocked".into(),
         }
     }
 

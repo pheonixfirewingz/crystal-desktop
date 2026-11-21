@@ -30,6 +30,7 @@ pub enum Action {
     ChangeWallpaper,
     DoNotDisturb,
     PowerSaver,
+    BlockSleep,
 }
 
 struct ActionInfo {
@@ -41,7 +42,7 @@ struct ActionInfo {
     desktop_only: bool,
 }
 
-const ACTIONS: [ActionInfo; 5] = [
+const ACTIONS: [ActionInfo; 6] = [
     ActionInfo {
         action: Action::UseTiling,
         label: "Use tiling layout",
@@ -80,6 +81,14 @@ const ACTIONS: [ActionInfo; 5] = [
         detail: "Power",
         icon: IconName::Leaf,
         keywords: "battery power saver energy",
+        desktop_only: false,
+    },
+    ActionInfo {
+        action: Action::BlockSleep,
+        label: "Block sleep",
+        detail: "Display & sleep",
+        icon: IconName::Eye,
+        keywords: "sleep awake caffeine inhibit screen blank stay",
         desktop_only: false,
     },
 ];

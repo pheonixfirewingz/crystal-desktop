@@ -4,7 +4,7 @@
 //! workspaces and the layout button; Start and the apps; status and clock.
 
 use crate::{
-    LAYOUT_TILING, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, Shell, TASKBAR_SURFACE_HEIGHT,
+    LAYOUT_TILING, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, Shell, TASKBAR_SURFACE_HEIGHT, Toggle,
 };
 use crystal_renderer::Theme;
 use crystal_ui::geom::{Insets, Point, Radii};
@@ -52,22 +52,51 @@ pub fn is_program(key: &str) -> bool {
     key.starts_with('/')
 }
 
+/// Flatpak application ID when `key` uses the `flatpak:<app-id>` form.
+pub fn flatpak_id(key: &str) -> Option<&str> {
+    key.strip_prefix("flatpak:").filter(|id| !id.is_empty())
+}
+
+/// Whether `name` resolves to an executable file on `$PATH`.
+pub fn command_in_path(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        crystal_sys::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && crystal_sys::fs::is_executable(&meta))
+    })
+}
+
 /// Whether `key` can start from the taskbar, and so can be pinned.
 pub fn launchable(shell: &Shell, key: &str) -> bool {
     if is_program(key) {
         crystal_sys::fs::metadata(key).is_ok_and(|metadata| metadata.is_file())
+    } else if flatpak_id(key).is_some() {
+        true
     } else {
-        shell.apps.iter().any(|app| app.id == key)
+        shell.apps.iter().any(|app| app.id == key) || command_in_path(key)
     }
 }
 
-/// The name shown for `key`: the app's name or the program's file name.
+/// The name shown for `key`: the app's name, Flatpak ID, or the program's file name.
 pub fn display_name<'a>(shell: &'a Shell, key: &'a str) -> &'a str {
     if is_program(key) {
         return std::path::Path::new(key)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(key);
+    }
+    if let Some(id) = flatpak_id(key) {
+        return shell
+            .apps
+            .iter()
+            .find(|app| app.id.eq_ignore_ascii_case(id))
+            .map_or(id, |app| &app.name);
     }
     shell
         .apps
@@ -76,9 +105,9 @@ pub fn display_name<'a>(shell: &'a Shell, key: &'a str) -> &'a str {
         .map_or(key, |app| &app.name)
 }
 
-/// The taskbar key of a window: its app's id, the pinned program whose file
-/// name starts with the window's app id ("obsidian" for
-/// `Obsidian-1.5.AppImage`), or the lower-cased app id.
+/// The taskbar key of a window: its app's id, a matching `flatpak:<id>` or
+/// pinned program whose file name starts with the window's app id ("obsidian"
+/// for `Obsidian-1.5.AppImage`), or the lower-cased app id.
 pub fn window_key(shell: &Shell, app_id: &str) -> String {
     if let Some(app) = crate::apps::app_for_window(&shell.apps, app_id) {
         return app.id.clone();
@@ -91,6 +120,13 @@ pub fn window_key(shell: &Shell, app_id: &str) -> String {
         .taskbar_pins
         .iter()
         .find(|pin| {
+            if let Some(fp) = flatpak_id(pin) {
+                return fp.eq_ignore_ascii_case(app_id)
+                    || fp
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(short));
+            }
             is_program(pin)
                 && !short.is_empty()
                 && std::path::Path::new(pin.as_str())
@@ -175,6 +211,111 @@ pub fn battery_icon(percent: u8) -> IconName {
     }
 }
 
+/// Icon and semantic color for a battery state (green bolt when charging,
+/// amber leaf when power saver is on, warning at <= 30%, error at <= 15%).
+pub fn battery_icon_for(
+    battery: crystal_sys::power::Battery,
+    power_saver: bool,
+) -> (IconName, ColorToken) {
+    if battery.charging {
+        (IconName::Bolt, ColorToken::Ok)
+    } else if battery.percent <= 15 {
+        let icon = if power_saver {
+            IconName::Leaf
+        } else {
+            battery_icon(battery.percent)
+        };
+        (icon, ColorToken::Error)
+    } else if power_saver {
+        (IconName::Leaf, ColorToken::Warn)
+    } else if battery.percent <= 30 {
+        (battery_icon(battery.percent), ColorToken::Warn)
+    } else {
+        (battery_icon(battery.percent), ColorToken::Text)
+    }
+}
+
+/// Battery icon with the percentage rendered inside the cell, plus state
+/// indicators for charging (green bolt), power saver (amber leaf), and low
+/// battery (amber/red tint).
+fn battery_indicator(battery: crystal_sys::power::Battery, power_saver: bool) -> Node<Msg> {
+    let (_, tone) = battery_icon_for(battery, power_saver);
+    let mut inside = Vec::new();
+    if battery.charging {
+        inside.push(Node::icon(
+            Icon::new(IconName::Bolt)
+                .with_size(9.0)
+                .with_box_size(9.0)
+                .with_color(ColorToken::Ok),
+        ));
+    }
+    if power_saver {
+        let leaf_color = if !battery.charging && battery.percent <= 15 {
+            ColorToken::Error
+        } else {
+            ColorToken::Warn
+        };
+        inside.push(Node::icon(
+            Icon::new(IconName::Leaf)
+                .with_size(9.0)
+                .with_box_size(9.0)
+                .with_color(leaf_color),
+        ));
+    }
+    inside.push(Node::label(
+        Label::new(battery.percent.to_string())
+            .with_style(
+                TextStyle::caption()
+                    .with_size(10.0)
+                    .with_weight(FontWeight::Semibold)
+                    .with_tabular(true)
+                    .with_line_height(1.0),
+            )
+            .with_color(tone),
+    ));
+    let body_width = match (battery.charging, power_saver) {
+        (true, true) => 44.0,
+        (true, false) | (false, true) => 34.0,
+        (false, false) => 26.0,
+    };
+    let body = Node::panel_box(
+        PanelBox::new(Node::row(
+            Row::new(inside)
+                .with_gap(1.0)
+                .with_align(Align::Center)
+                .with_justify(Justify::Center),
+        ))
+        .with_border(tone)
+        .with_radii(Radii::uniform(4.0)),
+    )
+    .width_px(body_width)
+    .height_px(16.0);
+    let nub = Node::panel_box(
+        PanelBox::new(Node::row(Row::new(Vec::new())))
+            .with_background(tone)
+            .with_radii(Radii::new(0.0, 1.5, 1.5, 0.0)),
+    )
+    .width_px(2.0)
+    .height_px(7.0);
+    Node::row(
+        Row::new(vec![body, nub])
+            .with_gap(1.0)
+            .with_align(Align::Center),
+    )
+}
+
+/// One-click system tray toggle that blocks idle screen-blanking and sleep.
+fn block_sleep_button(shell: &Shell) -> Node<Msg> {
+    let blocked = shell.quick().block_sleep;
+    let color = if blocked {
+        ColorToken::Accent
+    } else {
+        ColorToken::Text2
+    };
+    taskbar_button(small_icon(IconName::Eye, color, !blocked), 10.0, blocked)
+        .on_click(Msg::Toggle(Toggle::BlockSleep))
+}
+
 fn status_button(shell: &Shell) -> Node<Msg> {
     let quick = shell.quick();
     let mut icons = Vec::new();
@@ -193,15 +334,7 @@ fn status_button(shell: &Shell) -> Node<Msg> {
     };
     icons.push(small_icon(volume, ColorToken::Text, false));
     if let Some(battery) = shell.status.battery {
-        icons.push(small_icon(
-            battery_icon(battery.percent),
-            ColorToken::Text,
-            false,
-        ));
-        icons.push(Node::label(
-            Label::new(format!("{}%", battery.percent))
-                .with_style(TextStyle::caption().with_size(12.0).with_tabular(true)),
-        ));
+        icons.push(battery_indicator(battery, quick.power_saver));
     }
     taskbar_button(
         Node::row(Row::new(icons).with_gap(8.0).with_align(Align::Center)),
@@ -378,10 +511,11 @@ pub fn view(shell: &Shell) -> Node<Msg> {
 
     let centre = Node::row(Row::new(centre).with_gap(GAP).with_align(Align::Center));
 
-    // Right: usage, status, and clock.
+    // Right: usage, block sleep, status, and clock.
     let right = Node::row(
         Row::new(vec![
             usage_button(shell),
+            block_sleep_button(shell),
             status_button(shell),
             clock_button(shell),
         ])
@@ -433,6 +567,9 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
 
     let quick = shell.quick();
     let mut right_icons = Vec::new();
+    if quick.block_sleep {
+        right_icons.push(small_icon(IconName::Eye, ColorToken::Accent, false));
+    }
     if quick.do_not_disturb {
         right_icons.push(small_icon(IconName::Moon, ColorToken::Text2, false));
     }
@@ -442,11 +579,7 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
         !shell.wifi_on() || shell.status.network.is_none(),
     ));
     if let Some(battery) = shell.status.battery {
-        right_icons.push(small_icon(
-            battery_icon(battery.percent),
-            ColorToken::Text,
-            false,
-        ));
+        right_icons.push(battery_indicator(battery, quick.power_saver));
     }
     let right = status_strip_button(Node::row(
         Row::new(right_icons)

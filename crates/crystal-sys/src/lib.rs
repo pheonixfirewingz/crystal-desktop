@@ -242,6 +242,24 @@ pub mod process {
     pub fn return_large_allocations() -> io::Result<()> {
         crate::platform::process::return_large_allocations()
     }
+
+    /// Control signals sent to another process by task managers (`crystal-quartz`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProcessSignal {
+        /// Request graceful shutdown (`SIGTERM`).
+        Terminate,
+        /// Force immediate termination (`SIGKILL`).
+        Kill,
+        /// Pause execution (`SIGSTOP`).
+        Stop,
+        /// Resume paused execution (`SIGCONT`).
+        Continue,
+    }
+
+    /// Delivers `signal` to process `pid` (must be positive).
+    pub fn signal_process(pid: u32, signal: ProcessSignal) -> io::Result<()> {
+        crate::platform::process::signal_process(pid, signal)
+    }
 }
 
 /// Process signals delivered as a readable descriptor.
@@ -398,16 +416,27 @@ pub mod input {
     pub use crate::platform::input::{InputDevice, InputSession};
 
     /// High-level pointer and touchpad preferences applied to seat devices.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct InputConfig {
         /// Two-finger scrolling moves content with the fingers.
         pub natural_scroll: bool,
         /// Two-finger touchpad scrolling gesture (off by default).
         pub two_finger_scroll: bool,
-        /// Tap-to-click gesture (off by default).
+        /// Tap-to-click (on by default).
         pub tap_to_click: bool,
         /// Multi-finger clickfinger instead of clickpad button areas (off by default).
         pub clickfinger: bool,
+    }
+
+    impl Default for InputConfig {
+        fn default() -> Self {
+            Self {
+                natural_scroll: false,
+                two_finger_scroll: false,
+                tap_to_click: true,
+                clickfinger: false,
+            }
+        }
     }
 
     /// One translated event from an [`InputSession`].
@@ -658,10 +687,14 @@ pub mod rfkill {
     }
 }
 
-/// Whole-system and per-process CPU and memory use, for the taskbar's usage
-/// applet. Every read is a one-shot sample; callers decide how often.
+/// Whole-system and per-process CPU, memory, disk, and network telemetry, for
+/// the taskbar's usage applet and Quartz (Task Manager). Every read is a
+/// one-shot sample; callers decide how often.
 pub mod system {
-    pub use crate::platform::system::{cpu_times, memory, processes};
+    pub use crate::platform::system::{
+        cpu_times, detailed_memory, detailed_processes, disk_stats, gpu_stats, memory, net_stats,
+        per_cpu_times, power_stats, processes, system_summary,
+    };
 
     /// CPU time spent since boot, summed over every CPU, in clock ticks.
     /// Usage over an interval is `Δbusy / Δtotal`.
@@ -678,6 +711,13 @@ pub mod system {
             let busy = self.busy.checked_sub(earlier.busy)?;
             (total > 0).then(|| (busy.min(total) * 100 / total) as u8)
         }
+
+        /// Fractional CPU usage (0.0–100.0) between `earlier` and `self`.
+        pub fn percent_f32_since(self, earlier: Self) -> Option<f32> {
+            let total = self.total.checked_sub(earlier.total)?;
+            let busy = self.busy.checked_sub(earlier.busy)?;
+            (total > 0).then(|| (busy.min(total) as f64 * 100.0 / total as f64) as f32)
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -693,6 +733,20 @@ pub mod system {
         }
     }
 
+    /// Detailed memory breakdown for Quartz's Performance › Memory view.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct DetailedMemory {
+        pub total_kib: u64,
+        pub available_kib: u64,
+        pub used_kib: u64,
+        pub cached_kib: u64,
+        pub buffers_kib: u64,
+        pub swap_total_kib: u64,
+        pub swap_used_kib: u64,
+        pub committed_kib: u64,
+        pub commit_limit_kib: u64,
+    }
+
     /// One of the current user's processes.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ProcessUsage {
@@ -706,9 +760,208 @@ pub mod system {
         pub memory_kib: u64,
     }
 
-    /// Parses the aggregate `cpu` line of a `/proc/stat`-style text.
-    pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
-        let line = stat.lines().find(|line| line.starts_with("cpu "))?;
+    /// Execution state of a process.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum ProcessState {
+        Running,
+        #[default]
+        Sleeping,
+        DiskSleep,
+        Stopped,
+        Zombie,
+        Other,
+    }
+
+    impl ProcessState {
+        pub const fn label(self) -> &'static str {
+            match self {
+                Self::Running => "Running",
+                Self::Sleeping => "Sleeping",
+                Self::DiskSleep => "Disk I/O",
+                Self::Stopped => "Suspended",
+                Self::Zombie => "Zombie",
+                Self::Other => "Other",
+            }
+        }
+
+        pub fn from_proc_char(c: char) -> Self {
+            match c {
+                'R' => Self::Running,
+                'S' | 'I' => Self::Sleeping,
+                'D' => Self::DiskSleep,
+                'T' | 't' => Self::Stopped,
+                'Z' => Self::Zombie,
+                _ => Self::Other,
+            }
+        }
+    }
+
+    /// Detailed per-process record for Quartz (Task Manager).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProcessInfo {
+        pub pid: u32,
+        pub ppid: u32,
+        pub uid: u32,
+        pub name: String,
+        pub cmdline: String,
+        pub state: ProcessState,
+        pub cpu_ticks: u64,
+        pub memory_kib: u64,
+        pub threads: u32,
+        pub read_bytes: u64,
+        pub write_bytes: u64,
+    }
+
+    /// Cumulative block-device counters from `/proc/diskstats`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DiskStat {
+        pub name: String,
+        pub read_bytes: u64,
+        pub write_bytes: u64,
+        pub io_ms: u64,
+    }
+
+    /// Cumulative network-interface byte counters from `/proc/net/dev`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct NetStat {
+        pub name: String,
+        pub rx_bytes: u64,
+        pub tx_bytes: u64,
+    }
+
+    /// Snapshot of one DRM GPU device from `/sys/class/drm/card*`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct GpuStat {
+        /// DRM card name (e.g. `card1`).
+        pub card: String,
+        /// Human-readable GPU name (from `pci.ids` or vendor/device fallback).
+        pub name: String,
+        /// Kernel driver name (e.g. `i915`, `amdgpu`, `xe`, `nvidia`).
+        pub driver: String,
+        /// PCI bus slot (e.g. `0000:00:02.0`).
+        pub pci_slot: String,
+        /// Direct busy percentage (`0..=100`) when reported by the driver (e.g. `amdgpu`).
+        pub busy_percent: Option<u8>,
+        /// Cumulative idle residency in milliseconds (e.g. Intel `rc6_residency_ms`),
+        /// used to compute `100% - Δidle / Δwall`.
+        pub idle_residency_ms: Option<u64>,
+        /// Current GPU engine frequency in MHz, if available.
+        pub freq_mhz: Option<u32>,
+        /// Maximum GPU engine frequency in MHz, if available.
+        pub max_freq_mhz: Option<u32>,
+        /// Dedicated VRAM used in bytes, if reported.
+        pub vram_used_bytes: Option<u64>,
+        /// Dedicated VRAM total in bytes, if reported.
+        pub vram_total_bytes: Option<u64>,
+        /// Temperature in degrees Celsius, if reported by hwmon.
+        pub temp_c: Option<i32>,
+    }
+
+    /// Snapshot of system power draw, battery energy, and optional CPU RAPL counter.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct PowerStat {
+        /// Instantaneous battery/system power rate in milliwatts (always non-negative).
+        pub power_mw: Option<u32>,
+        /// Battery state of charge (`0..=100`), if a battery is present.
+        pub battery_percent: Option<u8>,
+        /// Status string (`Discharging`, `Charging`, `Full`, `Not charging`, `AC`).
+        pub status: String,
+        /// Current stored battery energy in milliwatt-hours.
+        pub energy_now_mwh: Option<u32>,
+        /// Full-charge battery capacity in milliwatt-hours.
+        pub energy_full_mwh: Option<u32>,
+        /// Original design capacity in milliwatt-hours.
+        pub energy_design_mwh: Option<u32>,
+        /// Battery voltage in millivolts.
+        pub voltage_mv: Option<u32>,
+        /// Whether mains/AC power is online.
+        pub ac_online: bool,
+        /// Cumulative Intel/AMD RAPL package energy in microjoules, if readable.
+        pub rapl_package_uj: Option<u64>,
+    }
+
+    /// Parses `(driver, vendor_hex, device_hex, pci_slot)` from `/sys/class/drm/cardN/device/uevent`.
+    pub fn parse_drm_uevent(uevent: &str) -> (String, Option<(String, String)>, String) {
+        let mut driver = String::new();
+        let mut pci_id = None;
+        let mut pci_slot = String::new();
+        for line in uevent.lines() {
+            if let Some(v) = line.strip_prefix("DRIVER=") {
+                driver = v.trim().to_owned();
+            } else if let Some(v) = line.strip_prefix("PCI_ID=")
+                && let Some((ven, dev)) = v.trim().split_once(':')
+            {
+                pci_id = Some((ven.to_ascii_lowercase(), dev.to_ascii_lowercase()));
+            } else if let Some(v) = line.strip_prefix("PCI_SLOT_NAME=") {
+                pci_slot = v.trim().to_owned();
+            }
+        }
+        (driver, pci_id, pci_slot)
+    }
+
+    /// Looks up a human-readable PCI vendor + device name in `pci.ids` text.
+    pub fn lookup_pci_name(pci_ids: &str, vendor: &str, device: &str) -> Option<String> {
+        let mut in_vendor = false;
+        let mut vendor_name = String::new();
+        for line in pci_ids.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with('\t') {
+                if in_vendor {
+                    break;
+                }
+                if let Some((id, name)) = line.split_once("  ")
+                    && id.trim().eq_ignore_ascii_case(vendor)
+                {
+                    in_vendor = true;
+                    vendor_name = name.trim().to_owned();
+                }
+            } else if in_vendor && !line.starts_with("\t\t") {
+                let trimmed = line.trim_start_matches('\t');
+                if let Some((id, name)) = trimmed.split_once("  ")
+                    && id.trim().eq_ignore_ascii_case(device)
+                {
+                    let dev_name = name.trim();
+                    return Some(
+                        if dev_name.to_lowercase().contains("intel")
+                            || dev_name.to_lowercase().contains("amd")
+                            || dev_name.to_lowercase().contains("nvidia")
+                        {
+                            dev_name.to_owned()
+                        } else if vendor_name.contains("Intel") {
+                            format!("Intel {dev_name}")
+                        } else if vendor_name.contains("Advanced Micro Devices") {
+                            format!("AMD {dev_name}")
+                        } else if vendor_name.contains("NVIDIA") {
+                            format!("NVIDIA {dev_name}")
+                        } else if vendor_name.is_empty() {
+                            dev_name.to_owned()
+                        } else {
+                            format!("{vendor_name} {dev_name}")
+                        },
+                    );
+                }
+            }
+        }
+        (!vendor_name.is_empty()).then_some(vendor_name)
+    }
+
+    /// Host CPU, kernel, uptime, and scheduling summary.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct SystemSummary {
+        pub cpu_model: String,
+        pub cpu_cores: u32,
+        pub cpu_freq_mhz: Option<u32>,
+        pub uptime_secs: u64,
+        pub load_avg: [f32; 3],
+        pub context_switches: u64,
+        pub processes_created: u64,
+        pub kernel_version: String,
+    }
+
+    /// Parses one `cpu...` line of `/proc/stat`.
+    fn parse_cpu_line(line: &str) -> Option<CpuTimes> {
         let values: Vec<u64> = line
             .split_whitespace()
             .skip(1)
@@ -724,6 +977,38 @@ pub mod system {
         })
     }
 
+    /// Parses the aggregate `cpu` line of a `/proc/stat`-style text.
+    pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
+        let line = stat.lines().find(|line| line.starts_with("cpu "))?;
+        parse_cpu_line(line)
+    }
+
+    /// Parses every per-core `cpu0`, `cpu1`, ... line of `/proc/stat`.
+    pub fn parse_per_cpu_times(stat: &str) -> Vec<CpuTimes> {
+        stat.lines()
+            .filter(|line| {
+                line.strip_prefix("cpu")
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|ch| ch.is_ascii_digit())
+            })
+            .filter_map(parse_cpu_line)
+            .collect()
+    }
+
+    /// Parses `ctxt` and `processes` counters from `/proc/stat`.
+    pub fn parse_stat_counters(stat: &str) -> (u64, u64) {
+        let mut ctxt = 0;
+        let mut procs = 0;
+        for line in stat.lines() {
+            if let Some(rest) = line.strip_prefix("ctxt ") {
+                ctxt = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("processes ") {
+                procs = rest.trim().parse().unwrap_or(0);
+            }
+        }
+        (ctxt, procs)
+    }
+
     /// Parses memory totals from a `/proc/meminfo`-style text.
     ///
     /// When `MemFree`, `Buffers`, and `Cached` are present, computes used
@@ -731,6 +1016,15 @@ pub mod system {
     /// (Cached + SReclaimable - Shmem)`) so Crystal matches `htop`. Falls back
     /// to `MemAvailable` when only minimal fields are present.
     pub fn parse_memory(meminfo: &str) -> Option<Memory> {
+        let detailed = parse_detailed_memory(meminfo)?;
+        Some(Memory {
+            total_kib: detailed.total_kib,
+            available_kib: detailed.total_kib.saturating_sub(detailed.used_kib),
+        })
+    }
+
+    /// Parses full memory metrics from `/proc/meminfo`.
+    pub fn parse_detailed_memory(meminfo: &str) -> Option<DetailedMemory> {
         let field = |key: &str| {
             meminfo
                 .lines()
@@ -741,37 +1035,179 @@ pub mod system {
                 .ok()
         };
         let total_kib = field("MemTotal:")?;
-        let available_kib = if let (Some(free), Some(buffers), Some(cached)) =
+        let buffers_kib = field("Buffers:").unwrap_or(0);
+        let cached_raw = field("Cached:").unwrap_or(0);
+        let reclaimable = field("SReclaimable:").unwrap_or(0);
+        let shmem = field("Shmem:").unwrap_or(0);
+        let cached_kib = cached_raw.saturating_add(reclaimable).saturating_sub(shmem);
+        let used_kib = if let (Some(free), Some(_), Some(_)) =
             (field("MemFree:"), field("Buffers:"), field("Cached:"))
         {
-            let reclaimable = field("SReclaimable:").unwrap_or(0);
-            let shmem = field("Shmem:").unwrap_or(0);
-            let cache = cached.saturating_add(reclaimable).saturating_sub(shmem);
-            let used = total_kib
+            total_kib
                 .saturating_sub(free)
-                .saturating_sub(buffers)
-                .saturating_sub(cache);
-            total_kib.saturating_sub(used)
+                .saturating_sub(buffers_kib)
+                .saturating_sub(cached_kib)
         } else {
-            field("MemAvailable:")?
+            total_kib.saturating_sub(field("MemAvailable:")?)
         };
-        Some(Memory {
+        let available_kib =
+            field("MemAvailable:").unwrap_or_else(|| total_kib.saturating_sub(used_kib));
+        let swap_total_kib = field("SwapTotal:").unwrap_or(0);
+        let swap_free_kib = field("SwapFree:").unwrap_or(swap_total_kib);
+        let swap_used_kib = swap_total_kib.saturating_sub(swap_free_kib);
+        let committed_kib = field("Committed_AS:").unwrap_or(0);
+        let commit_limit_kib = field("CommitLimit:").unwrap_or(total_kib + swap_total_kib);
+        Some(DetailedMemory {
             total_kib,
             available_kib,
+            used_kib,
+            cached_kib,
+            buffers_kib,
+            swap_total_kib,
+            swap_used_kib,
+            committed_kib,
+            commit_limit_kib,
         })
     }
 
     /// Parses the name and user plus system ticks from a `/proc/PID/stat`
     /// line. The name is in parentheses and may itself contain spaces or `)`.
     pub fn parse_process_stat(stat: &str) -> Option<(String, u64)> {
+        let (name, _state, _ppid, ticks, _threads) = parse_process_stat_full(stat)?;
+        Some((name, ticks))
+    }
+
+    /// Parses `(name, state, ppid, cpu_ticks, num_threads)` from `/proc/PID/stat`.
+    pub fn parse_process_stat_full(stat: &str) -> Option<(String, ProcessState, u32, u64, u32)> {
         let open = stat.find('(')?;
         let close = stat.rfind(')')?;
         let name = stat.get(open + 1..close)?.to_owned();
         let mut fields = stat.get(close + 1..)?.split_whitespace();
-        // After the name: state is field 3; utime and stime are 14 and 15.
-        let utime: u64 = fields.nth(11)?.parse().ok()?;
+        // Field 3: state; field 4: ppid; fields 14 & 15: utime & stime; field 20: num_threads.
+        let state_ch = fields.next()?.chars().next().unwrap_or('?');
+        let ppid: u32 = fields.next()?.parse().ok()?;
+        let utime: u64 = fields.nth(9)?.parse().ok()?;
         let stime: u64 = fields.next()?.parse().ok()?;
-        Some((name, utime + stime))
+        let threads: u32 = fields.nth(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+        Some((
+            name,
+            ProcessState::from_proc_char(state_ch),
+            ppid,
+            utime + stime,
+            threads.max(1),
+        ))
+    }
+
+    /// Parses physical block device counters from `/proc/diskstats`.
+    pub fn parse_disk_stats(text: &str) -> Vec<DiskStat> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 14 {
+                continue;
+            }
+            let name = cols[2];
+            if !is_physical_disk(name) {
+                continue;
+            }
+            let read_sectors: u64 = cols[5].parse().unwrap_or(0);
+            let write_sectors: u64 = cols[9].parse().unwrap_or(0);
+            let io_ms: u64 = cols[12].parse().unwrap_or(0);
+            out.push(DiskStat {
+                name: name.to_owned(),
+                read_bytes: read_sectors.saturating_mul(512),
+                write_bytes: write_sectors.saturating_mul(512),
+                io_ms,
+            });
+        }
+        out
+    }
+
+    fn is_physical_disk(name: &str) -> bool {
+        if let Some(rest) = name.strip_prefix("nvme") {
+            return rest.contains('n') && !rest.contains('p');
+        }
+        if let Some(rest) = name.strip_prefix("mmcblk") {
+            return !rest.contains('p');
+        }
+        if let Some(rest) = name
+            .strip_prefix("sd")
+            .or_else(|| name.strip_prefix("vd"))
+            .or_else(|| name.strip_prefix("hd"))
+        {
+            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
+        }
+        false
+    }
+
+    /// Parses non-loopback interface counters from `/proc/net/dev`.
+    pub fn parse_net_stats(text: &str) -> Vec<NetStat> {
+        let mut out = Vec::new();
+        for line in text.lines().skip(2) {
+            let Some((iface, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let name = iface.trim();
+            if name.is_empty() || name == "lo" {
+                continue;
+            }
+            let cols: Vec<&str> = rest.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            let rx_bytes: u64 = cols[0].parse().unwrap_or(0);
+            let tx_bytes: u64 = cols[8].parse().unwrap_or(0);
+            out.push(NetStat {
+                name: name.to_owned(),
+                rx_bytes,
+                tx_bytes,
+            });
+        }
+        out
+    }
+
+    /// Parses uptime in whole seconds from `/proc/uptime`.
+    pub fn parse_uptime(text: &str) -> u64 {
+        text.split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .map_or(0, |secs| secs.max(0.0) as u64)
+    }
+
+    /// Parses 1-, 5-, and 15-minute load averages from `/proc/loadavg`.
+    pub fn parse_loadavg(text: &str) -> [f32; 3] {
+        let mut it = text.split_whitespace();
+        let next = |it: &mut std::str::SplitWhitespace<'_>| {
+            it.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0)
+        };
+        [next(&mut it), next(&mut it), next(&mut it)]
+    }
+
+    /// Parses `(model_name, logical_cores, current_mhz)` from `/proc/cpuinfo`.
+    pub fn parse_cpuinfo(text: &str) -> (String, u32, Option<u32>) {
+        let mut model = String::new();
+        let mut cores = 0u32;
+        let mut mhz_sum = 0.0f64;
+        let mut mhz_count = 0u32;
+        for line in text.lines() {
+            let Some((key, val)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            if key == "processor" {
+                cores = cores.saturating_add(1);
+            } else if key == "model name" && model.is_empty() {
+                model = val.to_owned();
+            } else if key == "cpu MHz"
+                && let Ok(mhz) = val.parse::<f64>()
+            {
+                mhz_sum += mhz;
+                mhz_count += 1;
+            }
+        }
+        let avg_mhz = (mhz_count > 0).then(|| (mhz_sum / f64::from(mhz_count)).round() as u32);
+        (model, cores.max(1), avg_mhz)
     }
 
     #[cfg(test)]
@@ -780,7 +1216,7 @@ pub mod system {
 
         #[test]
         fn parses_proc_samples() {
-            let stat = "cpu  100 5 50 800 40 3 2 0 0 0\ncpu0 1 2 3 4 5 6 7 8\n";
+            let stat = "cpu  100 5 50 800 40 3 2 0 0 0\ncpu0 1 2 3 4 5 6 7 8\ncpu1 10 0 10 80 0 0 0 0\nctxt 98765\nprocesses 1234\n";
             assert_eq!(
                 parse_cpu_times(stat),
                 Some(CpuTimes {
@@ -788,6 +1224,16 @@ pub mod system {
                     total: 1000
                 })
             );
+            let cores = parse_per_cpu_times(stat);
+            assert_eq!(cores.len(), 2);
+            assert_eq!(
+                cores[1],
+                CpuTimes {
+                    busy: 20,
+                    total: 100
+                }
+            );
+            assert_eq!(parse_stat_counters(stat), (98765, 1234));
             let later = CpuTimes {
                 busy: 260,
                 total: 1400,
@@ -808,15 +1254,46 @@ Buffers:          100000 kB
 Cached:         11500000 kB
 Shmem:            400000 kB
 SReclaimable:     300000 kB
+SwapTotal:       4000000 kB
+SwapFree:        3500000 kB
+Committed_AS:    5000000 kB
+CommitLimit:    12000000 kB
 ";
-            let full_memory = parse_memory(full_meminfo).unwrap();
+            let full_memory = parse_detailed_memory(full_meminfo).unwrap();
             // used = 16M - 2M - 0.1M - (11.5M + 0.3M - 0.4M) = 2.5M
-            assert_eq!(full_memory.used_kib(), 2_500_000);
+            assert_eq!(full_memory.used_kib, 2_500_000);
+            assert_eq!(full_memory.swap_used_kib, 500_000);
+            assert_eq!(full_memory.committed_kib, 5_000_000);
             assert_eq!(
                 parse_process_stat(
-                    "42 (Web Content) S 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 1"
+                    "42 (Web Content) S 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7"
                 ),
                 Some(("Web Content".into(), 42))
+            );
+            assert_eq!(
+                parse_process_stat_full(
+                    "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7"
+                ),
+                Some(("Web Content".into(), ProcessState::Running, 1, 42, 7))
+            );
+            let disks = parse_disk_stats(
+                " 259 0 nvme0n1 10 0 200 5 20 0 400 8 0 13 13\n 259 1 nvme0n1p1 1 0 2 0 0 0 0 0 0 0 0\n 7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n",
+            );
+            assert_eq!(disks.len(), 1);
+            assert_eq!(disks[0].name, "nvme0n1");
+            assert_eq!(disks[0].read_bytes, 200 * 512);
+            assert_eq!(disks[0].write_bytes, 400 * 512);
+            let nets = parse_net_stats(
+                "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n    lo: 100 1 0 0 0 0 0 0 100 1\n  wlan0: 5000 10 0 0 0 0 0 0 2000 5\n",
+            );
+            assert_eq!(nets.len(), 1);
+            assert_eq!(nets[0].name, "wlan0");
+            assert_eq!(nets[0].rx_bytes, 5000);
+            assert_eq!(nets[0].tx_bytes, 2000);
+            assert_eq!(parse_uptime("3661.42 7000.00\n"), 3661);
+            assert_eq!(
+                parse_loadavg("0.50 1.25 2.00 1/400 1234\n"),
+                [0.5, 1.25, 2.0]
             );
         }
     }
@@ -958,8 +1435,16 @@ mod parity {
             let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
             let _: fn() -> Option<crate::power::Battery> = b::power::battery;
             let _: fn() -> io::Result<crate::system::CpuTimes> = b::system::cpu_times;
+            let _: fn() -> io::Result<Vec<crate::system::CpuTimes>> = b::system::per_cpu_times;
             let _: fn() -> io::Result<crate::system::Memory> = b::system::memory;
+            let _: fn() -> io::Result<crate::system::DetailedMemory> = b::system::detailed_memory;
             let _: fn() -> io::Result<Vec<crate::system::ProcessUsage>> = b::system::processes;
+            let _: fn() -> io::Result<Vec<crate::system::ProcessInfo>> = b::system::detailed_processes;
+            let _: fn() -> io::Result<Vec<crate::system::DiskStat>> = b::system::disk_stats;
+            let _: fn() -> io::Result<Vec<crate::system::NetStat>> = b::system::net_stats;
+            let _: fn() -> io::Result<Vec<crate::system::GpuStat>> = b::system::gpu_stats;
+            let _: fn() -> io::Result<crate::system::PowerStat> = b::system::power_stats;
+            let _: fn() -> io::Result<crate::system::SystemSummary> = b::system::system_summary;
             let _: fn() -> Option<u8> = b::power::brightness;
             let _: fn(u8) -> io::Result<()> = b::power::set_brightness;
             let _: fn() -> Option<crate::power::Backlight> = b::power::backlight;
@@ -987,6 +1472,8 @@ mod parity {
             let _: fn(&b::poll::Waker) -> bool = b::poll::Waker::drain;
             let _: fn(&Child) -> io::Result<OwnedFd> = b::process::exit_notifier;
             let _: fn() -> io::Result<()> = b::process::return_large_allocations;
+            let _: fn(u32, crate::process::ProcessSignal) -> io::Result<()> =
+                b::process::signal_process;
             let _: fn(&[crate::signal::Signal]) -> io::Result<b::signal::SignalStream> =
                 b::signal::SignalStream::new;
             let _: fn(&mut b::signal::SignalStream) -> io::Result<Option<crate::signal::Signal>> =

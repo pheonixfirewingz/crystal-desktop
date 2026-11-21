@@ -153,6 +153,10 @@ pub mod process {
     pub fn return_large_allocations() -> io::Result<()> {
         luna_gap!("a libc malloc tunable that unmaps freed large blocks (M_MMAP_THRESHOLD)")
     }
+
+    pub fn signal_process(pid: u32, signal: crate::process::ProcessSignal) -> io::Result<()> {
+        luna_gap!("SIGNAL_CONTROL delivery to a target task by pid")
+    }
 }
 
 pub mod pty {
@@ -582,16 +586,45 @@ pub mod vt {
 }
 
 pub mod system {
-    use crate::system::{CpuTimes, Memory, ProcessUsage};
+    use crate::system::{
+        CpuTimes, DetailedMemory, DiskStat, GpuStat, Memory, NetStat, PowerStat, ProcessInfo,
+        ProcessUsage, SystemSummary,
+    };
     use std::io;
     pub fn cpu_times() -> io::Result<CpuTimes> {
         luna_gap!("system-wide CPU busy and idle time (SYSTEM_QUERY)")
     }
+    pub fn per_cpu_times() -> io::Result<Vec<CpuTimes>> {
+        luna_gap!("per-processor CPU busy and idle times (SYSTEM_QUERY)")
+    }
     pub fn memory() -> io::Result<Memory> {
         luna_gap!("total and available physical memory (SYSTEM_QUERY)")
     }
+    pub fn detailed_memory() -> io::Result<DetailedMemory> {
+        luna_gap!("detailed physical, cache, swap, and commit memory statistics (SYSTEM_QUERY)")
+    }
     pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         luna_gap!("enumerating the user's tasks with CPU time and resident size")
+    }
+    pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
+        luna_gap!(
+            "enumerating tasks with state, parent pid, threads, command line, and I/O counters"
+        )
+    }
+    pub fn disk_stats() -> io::Result<Vec<DiskStat>> {
+        luna_gap!("block-device read/write throughput counters")
+    }
+    pub fn net_stats() -> io::Result<Vec<NetStat>> {
+        luna_gap!("network-interface receive/transmit byte counters")
+    }
+    pub fn gpu_stats() -> io::Result<Vec<GpuStat>> {
+        luna_gap!("GPU utilization, frequency, temperature, and VRAM telemetry")
+    }
+    pub fn power_stats() -> io::Result<PowerStat> {
+        luna_gap!("system power draw, battery energy, and package energy counters")
+    }
+    pub fn system_summary() -> io::Result<SystemSummary> {
+        luna_gap!("CPU model/frequency, uptime, load average, and kernel version (SYSTEM_QUERY)")
     }
 }
 

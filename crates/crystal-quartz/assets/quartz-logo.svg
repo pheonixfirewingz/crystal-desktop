@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <clipPath id="quartz-upper">
+      <path d="M256 20 L444 136 L444 230 L349.2 230 L304.3 305.7 L216.3 89.7 L133.2 230 L68 230 L68 136 Z"/>
+    </clipPath>
+    <clipPath id="quartz-lower">
+      <path d="M68 282 L162.8 282 L207.7 206.3 L295.7 422.3 L378.8 282 L444 282 L444 376 L256 492 L68 376 Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#quartz-upper)">
+    <polygon points="256,20 68,136 256,192" fill="#a6eae5"/>
+    <polygon points="256,20 444,136 256,192" fill="#68d6ce"/>
+    <polygon points="68,136 256,192 256,376 68,376" fill="#3bc0b7"/>
+    <polygon points="444,136 256,192 256,376 444,376" fill="#22a8a0"/>
+  </g>
+  <g clip-path="url(#quartz-lower)">
+    <polygon points="68,136 256,192 256,376 68,376" fill="#3bc0b7"/>
+    <polygon points="444,136 256,192 256,376 444,376" fill="#22a8a0"/>
+    <polygon points="68,376 256,376 256,492" fill="#19857e"/>
+    <polygon points="444,376 256,376 256,492" fill="#12635e"/>
+  </g>
+</svg>

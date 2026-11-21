@@ -226,6 +226,25 @@ pub mod process {
             Err(io::Error::other("mallopt(M_MMAP_THRESHOLD) failed"))
         }
     }
+
+    pub fn signal_process(pid: u32, signal: crate::process::ProcessSignal) -> io::Result<()> {
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to signal pid 0",
+            ));
+        }
+        let pid = i32::try_from(pid)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))?;
+        let signo = match signal {
+            crate::process::ProcessSignal::Terminate => 15,
+            crate::process::ProcessSignal::Kill => 9,
+            crate::process::ProcessSignal::Stop => 19,
+            crate::process::ProcessSignal::Continue => 18,
+        };
+        // SAFETY: pid > 0 targets a single process with a standard POSIX signal number.
+        ffi::cvt(unsafe { ffi::kill(pid, signo) }).map(|_| ())
+    }
 }
 
 pub mod poll {

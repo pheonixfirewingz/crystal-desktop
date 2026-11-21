@@ -1,7 +1,8 @@
 //! Running program files. A runner decides how a file starts: configured
 //! runners (`config.json` `runners`, for example Wine for Windows `.exe`
-//! files) match by extension and are tried first, then the built-ins: an
-//! AppImage, and a native ELF executable whose execute bit is set.
+//! files) match by extension and are tried first, then `.desktop` launchers,
+//! `.flatpakref` references, AppImages, and any OS-executable file (ELF
+//! binaries, `#!` scripts, `binfmt_misc` executables) whose execute bit is set.
 //!
 //! Runners that ask first (AppImages, and configured runners unless they
 //! set `"confirm": false`) remember each confirmed file in
@@ -21,10 +22,14 @@ const MAX_TRUSTED: usize = 256;
 /// How a program file starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runner<'a> {
-    /// A native executable, run directly.
+    /// Any executable file the OS can run directly (ELF, `#!` script, binfmt).
     Native,
     /// A self-contained AppImage, run directly after its execute bit is set.
     AppImage,
+    /// An XDG `.desktop` application launcher.
+    Desktop,
+    /// A `.flatpakref` application reference, run through `flatpak run`.
+    Flatpak,
     /// A configured runner.
     Custom(&'a RunnerSpec),
 }
@@ -35,13 +40,15 @@ impl Runner<'_> {
         match self {
             Self::Native => "Native",
             Self::AppImage => "AppImage",
+            Self::Desktop => "Application",
+            Self::Flatpak => "Flatpak",
             Self::Custom(spec) => &spec.name,
         }
     }
 
     pub fn confirms(&self) -> bool {
         match self {
-            Self::Native => false,
+            Self::Native | Self::Desktop | Self::Flatpak => false,
             Self::AppImage => true,
             Self::Custom(spec) => spec.confirm,
         }
@@ -56,6 +63,28 @@ impl Runner<'_> {
                     fs::set_executable(path)?;
                 }
                 Command::new(path)
+            }
+            Self::Desktop => {
+                let text = fs::read_to_string(path)?;
+                let entry = crate::apps::parse_desktop_entry(&text).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid .desktop")
+                })?;
+                let (program, args) = entry
+                    .command
+                    .split_first()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty Exec"))?;
+                let mut command = Command::new(program);
+                command.args(args);
+                command
+            }
+            Self::Flatpak => {
+                let text = fs::read_to_string(path)?;
+                let app_id = parse_flatpakref_name(&text).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid .flatpakref")
+                })?;
+                let mut command = Command::new("flatpak");
+                command.arg("run").arg(app_id);
+                command
             }
             Self::Custom(spec) => {
                 let (program, arguments) = spec
@@ -85,6 +114,29 @@ impl Runner<'_> {
     }
 }
 
+fn parse_flatpakref_name(contents: &str) -> Option<&str> {
+    let mut in_ref = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_ref = line == "[Flatpak Ref]";
+            continue;
+        }
+        if !in_ref || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "Name"
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 /// The runner for `path`, or `None` when it is not a program. Only regular
 /// files are read, so a FIFO never blocks the caller.
 pub fn find<'a>(config: &'a Config, path: &Path) -> Option<Runner<'a>> {
@@ -101,21 +153,29 @@ pub fn find<'a>(config: &'a Config, path: &Path) -> Option<Runner<'a>> {
         {
             return Some(Runner::Custom(spec));
         }
-    }
-    let mut header = [0; 10];
-    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
-    if header[..4] != *b"\x7fELF" {
-        return None;
+        if ext == "desktop" {
+            let text = fs::read_to_string(path).ok()?;
+            return crate::apps::parse_desktop_entry(&text).map(|_| Runner::Desktop);
+        }
+        if ext == "flatpakref" {
+            let text = fs::read_to_string(path).ok()?;
+            return parse_flatpakref_name(&text).map(|_| Runner::Flatpak);
+        }
+        if ext == "appimage" {
+            return Some(Runner::AppImage);
+        }
     }
     // AppImage types 1 and 2 put "AI" and the type in the ELF padding.
-    let named = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"));
-    if named || header[8..10] == *b"AI" {
-        Some(Runner::AppImage)
-    } else {
-        fs::is_executable(&metadata).then_some(Runner::Native)
+    let mut header = [0; 10];
+    if let Ok(mut file) = fs::File::open(path)
+        && file.read_exact(&mut header).is_ok()
+        && header[..4] == *b"\x7fELF"
+        && header[8..10] == *b"AI"
+    {
+        return Some(Runner::AppImage);
     }
+    // Any executable file (ELF, `#!` script, wrapper, binfmt_misc) runs directly.
+    fs::is_executable(&metadata).then_some(Runner::Native)
 }
 
 /// What opening a program file needs.
@@ -278,6 +338,45 @@ mod tests {
         assert!(is_trusted(&store, &image), "chmod keeps the record");
         fs::write(&image, [ELF, b"changed"].concat()).unwrap();
         assert!(!is_trusted(&store, &image));
+
+        // Non-ELF executables (scripts, wrappers), .desktop launchers, and
+        // .flatpakref files are all recognized by the runner.
+        let script = root.join("launch.sh");
+        fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+        assert_eq!(kind(&config, &script), None, "script needs +x");
+        fs::set_executable(&script).unwrap();
+        assert_eq!(kind(&config, &script).as_deref(), Some("Native"));
+
+        let desktop = root.join("Spotify.desktop");
+        fs::write(
+            &desktop,
+            b"[Desktop Entry]\nType=Application\nName=Spotify\nExec=flatpak run com.spotify.Client %U\n",
+        )
+        .unwrap();
+        let desktop_runner = find(&config, &desktop).unwrap();
+        assert_eq!(desktop_runner.name(), "Application");
+        let cmd = desktop_runner.command(&desktop).unwrap();
+        assert_eq!(cmd.get_program(), "flatpak");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [os("run"), os("com.spotify.Client")]
+        );
+
+        let flatpakref = root.join("Firefox.flatpakref");
+        fs::write(
+            &flatpakref,
+            b"[Flatpak Ref]\nName=org.mozilla.firefox\nBranch=stable\n",
+        )
+        .unwrap();
+        let fp_runner = find(&config, &flatpakref).unwrap();
+        assert_eq!(fp_runner.name(), "Flatpak");
+        let cmd = fp_runner.command(&flatpakref).unwrap();
+        assert_eq!(cmd.get_program(), "flatpak");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [os("run"), os("org.mozilla.firefox")]
+        );
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

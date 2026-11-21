@@ -8,7 +8,7 @@
 #                                (writes /usr/share/wayland-sessions, sudo)
 set -eu
 cd "$(dirname "$0")/.."
-bins="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl"
+bins="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz"
 cargo build --release $(for b in $bins; do printf ' -p %s' "$b"; done)
 target="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release"
 

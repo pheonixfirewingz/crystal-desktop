@@ -2218,7 +2218,7 @@ impl Default for InputSettings {
             pointer_speed: 1.0,
             natural_scroll: false,
             two_finger_scroll: false,
-            tap_to_click: false,
+            tap_to_click: true,
             clickfinger: false,
         }
     }

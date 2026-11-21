@@ -100,15 +100,35 @@ pub fn discover_apps() -> Vec<AppEntry> {
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
         return apps;
     }
+    apps.push(AppEntry {
+        id: "crystal.quartz".into(),
+        name: "Quartz".into(),
+        kind: "Task Manager".into(),
+        command: vec!["crystal-quartz".into()],
+        icon: None,
+    });
     let mut directories = Vec::new();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
         directories.push(std::path::PathBuf::from(data_home).join("applications"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        directories.push(std::path::PathBuf::from(home).join(".local/share/applications"));
+    } else if let Some(home) = &home {
+        directories.push(home.join(".local/share/applications"));
+    }
+    if let Some(home) = &home {
+        directories.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
     let data_dirs =
         std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     directories.extend(std::env::split_paths(&data_dirs).map(|path| path.join("applications")));
+    for extra in [
+        "/var/lib/flatpak/exports/share/applications",
+        "/var/lib/snapd/desktop/applications",
+    ] {
+        let path = std::path::PathBuf::from(extra);
+        if !directories.contains(&path) {
+            directories.push(path);
+        }
+    }
 
     let mut seen = std::collections::HashSet::new();
     let builtin = apps.len();

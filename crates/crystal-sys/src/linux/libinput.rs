@@ -475,7 +475,7 @@ impl InputSession {
     fn configure_device(&self, dev: *mut c_void) {
         // SAFETY: `dev` is a valid `libinput_device`.
         unsafe {
-            // Tap-to-click (off by default).
+            // Tap-to-click (on by default).
             if (self.api.config_tap_get_finger_count)(dev) > 0 {
                 let state = if self.config.tap_to_click {
                     LIBINPUT_CONFIG_TAP_ENABLED

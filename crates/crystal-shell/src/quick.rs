@@ -121,23 +121,31 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         ]));
     }
     let battery = match (shell.status.battery, shell.status.battery_line()) {
-        (Some(battery), Some(line)) => Node::row(
-            Row::new(vec![
-                Node::icon(
-                    Icon::new(crate::taskbar::battery_icon(battery.percent))
-                        .with_size(14.0)
-                        .with_box_size(16.0)
-                        .with_color(ColorToken::Text2),
-                ),
-                Node::label(
-                    Label::new(line)
-                        .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
-                        .secondary(),
-                ),
-            ])
-            .with_gap(6.0)
-            .with_align(Align::Center),
-        ),
+        (Some(battery), Some(line)) => {
+            let (icon, tone) = crate::taskbar::battery_icon_for(battery, quick.power_saver);
+            let icon_color = if tone == ColorToken::Text {
+                ColorToken::Text2
+            } else {
+                tone
+            };
+            Node::row(
+                Row::new(vec![
+                    Node::icon(
+                        Icon::new(icon)
+                            .with_size(14.0)
+                            .with_box_size(16.0)
+                            .with_color(icon_color),
+                    ),
+                    Node::label(
+                        Label::new(line)
+                            .with_style(TextStyle::caption().with_size(12.0).with_tabular(true))
+                            .secondary(),
+                    ),
+                ])
+                .with_gap(6.0)
+                .with_align(Align::Center),
+            )
+        }
         _ => Node::row(Row::new(Vec::new())),
     };
     children.push(

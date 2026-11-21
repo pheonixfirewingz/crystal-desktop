@@ -35,6 +35,8 @@ pub const COMPACT_CENTRE_TOP: i32 = 40;
 pub const MAX_HISTORY: usize = 50;
 /// Id of the invalid-configuration notification.
 pub const CONFIG_ERROR: u32 = u32::MAX;
+/// Id of the low-battery warning notification.
+pub const LOW_BATTERY: u32 = u32::MAX - 1;
 /// Upward swipe that dismisses the banner.
 pub const SWIPE_DISMISS: f32 = 24.0;
 /// The banner drops from this far above while it enters and lifts this far

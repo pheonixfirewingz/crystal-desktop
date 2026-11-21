@@ -381,6 +381,10 @@ fn send_notification_closed(
 }
 
 fn authenticate(stream: &UnixStream) -> io::Result<()> {
+    authenticate_with_fds(stream, false).map(|_| ())
+}
+
+fn authenticate_with_fds(stream: &UnixStream, negotiate_fd: bool) -> io::Result<bool> {
     let mut stream = stream;
     let uid = crystal_sys::process::user_id().to_string();
     let encoded = uid
@@ -395,7 +399,14 @@ fn authenticate(stream: &UnixStream) -> io::Result<()> {
             format!("D-Bus authentication failed: {response}"),
         ));
     }
-    stream.write_all(b"BEGIN\r\n")
+    let unix_fds = if negotiate_fd {
+        stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+        read_auth_line(&mut stream)?.starts_with("AGREE_UNIX_FD")
+    } else {
+        false
+    };
+    stream.write_all(b"BEGIN\r\n")?;
+    Ok(unix_fds)
 }
 
 fn read_auth_line(stream: &mut impl Read) -> io::Result<String> {

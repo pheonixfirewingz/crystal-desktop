@@ -820,12 +820,17 @@ fn apply_input_config<B: Backend>(
         ),
         natural_scroll: flag("natural_scroll", "on"),
         two_finger_scroll: flag("two_finger_scroll", "off"),
-        tap_to_click: flag("tap_click", "off"),
+        tap_to_click: flag("tap_click", "on"),
         clickfinger: flag("two_finger", "off"),
     });
-    // The command line's --idle-blank holds until Refract sets a time.
-    if let Some(choice) = config.preferences.get("screen_off") {
+    // Block sleep disables idle blanking; otherwise Refract's screen_off or
+    // the command line's --idle-blank holds.
+    if config.quick.block_sleep {
+        backend.set_idle_blank(None);
+    } else if let Some(choice) = config.preferences.get("screen_off") {
         backend.set_idle_blank(crystal_config::screen_off(choice));
+    } else {
+        backend.set_idle_blank(options.drm.idle_blank);
     }
 }
 

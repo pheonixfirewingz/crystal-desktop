@@ -3,7 +3,7 @@
 //! socket is readable. One connection serves every client of a bus in a
 //! program, so the poll set holds one descriptor per bus.
 use super::value::{self, Value};
-use crystal_sys::fd::{AsFd, BorrowedFd};
+use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::net::UnixStream;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -38,6 +38,7 @@ pub struct Message {
     pub member: String,
     pub error_name: String,
     pub sender: String,
+    pub unix_fds: u32,
     pub args: Vec<Value>,
 }
 
@@ -62,6 +63,7 @@ pub enum BusKind {
 pub struct Bus {
     stream: UnixStream,
     received: Vec<u8>,
+    received_fds: VecDeque<OwnedFd>,
     serial: u32,
     queued: VecDeque<Message>,
 }
@@ -74,6 +76,16 @@ impl AsFd for Bus {
 
 impl Bus {
     pub fn open(kind: BusKind) -> io::Result<Self> {
+        Self::open_inner(kind, false)
+    }
+
+    /// Opens a bus connection with Unix file descriptor passing negotiated
+    /// (`NEGOTIATE_UNIX_FD`), needed for methods like `login1.Manager.Inhibit`.
+    pub fn open_with_fds(kind: BusKind) -> io::Result<Self> {
+        Self::open_inner(kind, true)
+    }
+
+    fn open_inner(kind: BusKind, with_fds: bool) -> io::Result<Self> {
         let path = match kind {
             BusKind::System => std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().map_or_else(
                 || Ok("/run/dbus/system_bus_socket".into()),
@@ -87,10 +99,17 @@ impl Bus {
         };
         let stream = UnixStream::connect(path)?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        super::authenticate(&stream)?;
+        let agreed = super::authenticate_with_fds(&stream, with_fds)?;
+        if with_fds && !agreed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the bus does not support Unix file descriptor passing",
+            ));
+        }
         let mut bus = Self {
             stream,
             received: Vec::new(),
+            received_fds: VecDeque::new(),
             serial: 1,
             queued: VecDeque::new(),
         };
@@ -103,6 +122,7 @@ impl Bus {
         Self {
             stream,
             received: Vec::new(),
+            received_fds: VecDeque::new(),
             serial: 1,
             queued: VecDeque::new(),
         }
@@ -338,6 +358,88 @@ impl Bus {
             }
         }
     }
+
+    /// Sends a call and blocks until its reply along with any attached Unix
+    /// file descriptors, for short-lived connections opened with
+    /// [`Self::open_with_fds`].
+    pub fn call_wait_with_fds(
+        &mut self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        args: &[Value],
+        timeout: Duration,
+    ) -> io::Result<(Message, Vec<OwnedFd>)> {
+        let serial = self.call_interactive(destination, path, interface, member, args)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !self.readable(remaining)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{member} timed out"),
+                ));
+            }
+            for (message, fds) in self.receive_with_fds()? {
+                if message.reply_serial == Some(serial) {
+                    return reply_result(message).map(|reply| (reply, fds));
+                }
+                if self.queued.len() < MAX_BATCH {
+                    self.queued.push_back(message);
+                }
+            }
+        }
+    }
+
+    fn receive_with_fds(&mut self) -> io::Result<Vec<(Message, Vec<OwnedFd>)>> {
+        let mut messages: Vec<(Message, Vec<OwnedFd>)> = self
+            .queued
+            .drain(..)
+            .map(|message| (message, Vec::new()))
+            .collect();
+        let mut chunk = [0u8; 16 * 1024];
+        let mut fds = Vec::new();
+        for _ in 0..64 {
+            if messages.len() >= MAX_BATCH || !self.readable(Duration::ZERO)? {
+                break;
+            }
+            fds.clear();
+            match crystal_sys::net::recv_with_fds(&self.stream, &mut chunk, &mut fds) {
+                Ok(received) if received.bytes == 0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the bus disconnected",
+                    ));
+                }
+                Ok(received) => {
+                    self.received.extend_from_slice(&chunk[..received.bytes]);
+                    self.received_fds.extend(fds.drain(..));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            let mut offset = 0;
+            while let Some(length) = message_length(&self.received[offset..])? {
+                if self.received.len() - offset < length {
+                    break;
+                }
+                let message = decode_message(&self.received[offset..offset + length])?;
+                let fd_count = message.unix_fds as usize;
+                if self.received_fds.len() < fd_count {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "D-Bus message declared more file descriptors than arrived",
+                    ));
+                }
+                let attached = self.received_fds.drain(..fd_count).collect();
+                messages.push((message, attached));
+                offset += length;
+            }
+            self.received.drain(..offset);
+        }
+        Ok(messages)
+    }
 }
 
 /// Turns an error reply into an `io::Error` named after the D-Bus error.
@@ -453,6 +555,7 @@ fn decode_message(bytes: &[u8]) -> io::Result<Message> {
             Some(5) => message.reply_serial = value.as_u32(),
             Some(7) => message.sender = text(),
             Some(8) => signature = text(),
+            Some(9) => message.unix_fds = value.as_u32().unwrap_or(0),
             _ => {}
         }
     }

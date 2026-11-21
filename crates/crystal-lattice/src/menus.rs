@@ -97,7 +97,9 @@ impl Lattice {
                         "Add to Places"
                     };
                     rows.push(row(label, I::Star, action(Pin(path.clone()))));
-                } else if crystal_ui::runner::find(self.config.current(), &path).is_some() {
+                } else if self.taskbar_pinned(&path)
+                    || crystal_ui::runner::find(self.config.current(), &path).is_some()
+                {
                     let label = if self.taskbar_pinned(&path) {
                         "Unpin from taskbar"
                     } else {

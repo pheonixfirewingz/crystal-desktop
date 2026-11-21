@@ -374,6 +374,38 @@ pub mod icon {
             canvas.line(p(2.5, 13.5), p(12.0, 13.5), stroke, color);
             canvas.line(p(12.0, 7.5), p(12.0, 13.5), stroke, color);
             canvas.line(p(7.0, 9.0), p(13.5, 2.5), stroke * 1.15, color);
+        } else if lower.contains("quartz") || lower.contains("task") {
+            // Quartz: hexagonal crystal split by a piezoelectric oscillator pulse in #22a8a0.
+            let color = 0xff22_a8a0;
+            let p = unit(x, y, size);
+            canvas.polygon(
+                &[
+                    p(8.0, 0.6),
+                    p(13.9, 4.25),
+                    p(13.9, 7.2),
+                    p(10.9, 7.2),
+                    p(9.5, 9.55),
+                    p(6.75, 2.8),
+                    p(4.15, 7.2),
+                    p(2.1, 7.2),
+                    p(2.1, 4.25),
+                ],
+                color,
+            );
+            canvas.polygon(
+                &[
+                    p(2.1, 8.8),
+                    p(5.1, 8.8),
+                    p(6.5, 6.45),
+                    p(9.25, 13.2),
+                    p(11.85, 8.8),
+                    p(13.9, 8.8),
+                    p(13.9, 11.75),
+                    p(8.0, 15.4),
+                    p(2.1, 11.75),
+                ],
+                color,
+            );
         } else {
             // Generic application window glyph in text_2.
             let color = tokens.text_2;

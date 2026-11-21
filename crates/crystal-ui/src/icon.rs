@@ -55,6 +55,7 @@ define_icons!(
     (BatteryThreeQuarters, "battery-three-quarters"),
     (Bell, "bell"),
     (Bluetooth, "bluetooth-b"),
+    (Bolt, "bolt"),
     (Camera, "camera"),
     (Check, "check"),
     (ChevronLeft, "chevron-left"),
@@ -103,6 +104,7 @@ define_icons!(
     (PenToSquare, "pen-to-square"),
     (Plus, "plus"),
     (PowerOff, "power-off"),
+    (Quartz, "quartz"),
     (RightFromBracket, "right-from-bracket"),
     (RotateLeft, "rotate-left"),
     (Scissors, "scissors"),
@@ -141,6 +143,8 @@ pub fn app_glyph(app_id: &str) -> (IconName, crate::theme::ColorToken) {
         (IconName::Gear, ColorToken::Text2)
     } else if id.contains("beryl") || id.contains("notes") {
         (IconName::PenToSquare, ColorToken::IconData(0xf0a01c))
+    } else if id.contains("quartz") || id.contains("task") {
+        (IconName::Quartz, ColorToken::IconData(0x22a8a0))
     } else if id == "system" || id == "crystal" {
         (IconName::Bell, ColorToken::Accent)
     } else if id == "power" || id == "battery" {

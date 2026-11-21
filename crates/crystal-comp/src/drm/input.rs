@@ -293,7 +293,7 @@ impl Touchpad {
             click_jitter_mm: 0.0,
             natural_scroll: false,
             two_finger_scroll: false,
-            tap_to_click: false,
+            tap_to_click: true,
             clickfinger: false,
         }
     }
@@ -755,7 +755,7 @@ mod tests {
             click_jitter_mm: 0.0,
             natural_scroll: false,
             two_finger_scroll: false,
-            tap_to_click: false,
+            tap_to_click: true,
             clickfinger: false,
         }
     }
@@ -785,8 +785,9 @@ mod tests {
     #[test]
     fn gestures_are_ignored_by_default() {
         let start = Instant::now();
-        // Tap does nothing.
+        // Tap does nothing when turned off.
         let mut touchpad = pad();
+        touchpad.tap_to_click = false;
         let mut frame = Frame::default();
         touchpad.frame(&down(BTN_TOOL_FINGER), &mut frame, false, start);
         touchpad.frame(

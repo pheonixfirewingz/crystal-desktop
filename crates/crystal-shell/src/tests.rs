@@ -87,6 +87,7 @@ fn test_shell(name: &str) -> Shell {
         output: (1920, 1080),
         status,
         radios: None,
+        sleep_inhibitor: None,
         route_status: None,
         uevents: None,
         uevents_armed: true,
@@ -123,6 +124,10 @@ fn test_shell(name: &str) -> Shell {
         pending_open: None,
         pending_desktop_menu: false,
         auto_saver_armed: true,
+        auto_saver_off_armed: true,
+        low_battery_armed: true,
+        critical_shutdown_at: None,
+        critical_shutdown_triggered: false,
     }
 }
 
@@ -246,6 +251,17 @@ fn taskbar_pins_follow_the_config_and_match_program_windows() {
         labels(menu::taskbar_app(&shell, "crystal.onyx")),
         ["New window", "Pin to taskbar", "Close window"]
     );
+
+    // Flatpak pins (`flatpak:<id>`) and `$PATH` executables are also launchable
+    // and pinnable, and running Flatpak windows match their pin.
+    let fp_pin = "flatpak:org.mozilla.firefox";
+    assert!(taskbar::launchable(&shell, fp_pin));
+    assert_eq!(taskbar::display_name(&shell, fp_pin), "org.mozilla.firefox");
+    assert!(taskbar::launchable(&shell, "sh"));
+    let mut config = shell.config.current().clone();
+    config.taskbar_pins.push(fp_pin.into());
+    shell.config.save(config).unwrap();
+    assert_eq!(taskbar::window_key(&shell, "org.mozilla.firefox"), fp_pin);
 }
 
 #[test]
@@ -1415,4 +1431,176 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
     let mut cx = UpdateCx::detached(TASKBAR);
     shell.on_deadline(due, &mut cx);
     assert!(shell.next_usage.is_none());
+}
+
+#[test]
+fn low_battery_at_30_warns_enables_power_saver_and_clears_when_charging() {
+    let mut shell = test_shell("low-battery-30");
+    let mut cx = UpdateCx::detached(TASKBAR);
+
+    // Charging shows the green bolt icon state.
+    let charging = crystal_sys::power::Battery {
+        percent: 28,
+        charging: true,
+        minutes_left: None,
+        health_percent: Some(95),
+    };
+    assert_eq!(
+        crate::taskbar::battery_icon_for(charging, false),
+        (
+            crystal_ui::icon::IconName::Bolt,
+            crystal_ui::theme::ColorToken::Ok,
+        )
+    );
+
+    // Dropping to 30% while discharging shows the warning banner and turns on
+    // power saver automatically (indicated by the amber leaf icon state).
+    let low = crystal_sys::power::Battery {
+        percent: 30,
+        charging: false,
+        minutes_left: Some(45),
+        health_percent: Some(95),
+    };
+    shell.status.battery = Some(low);
+    assert!(!shell.quick().power_saver);
+    shell.check_auto_saver(&mut cx);
+    assert!(shell.quick().power_saver);
+    assert_eq!(
+        crate::taskbar::battery_icon_for(low, true),
+        (
+            crystal_ui::icon::IconName::Leaf,
+            crystal_ui::theme::ColorToken::Warn,
+        )
+    );
+    let warning = shell
+        .notifications
+        .get(notify::LOW_BATTERY)
+        .expect("low battery warning notification must be posted");
+    assert_eq!(warning.summary, "Low battery (30%)");
+    assert_eq!(
+        shell.notifications.banner.map(|b| b.id),
+        Some(notify::LOW_BATTERY)
+    );
+
+    // Plugging in clears the low-battery warning and keeps power saver on
+    // until charge reaches 80%.
+    shell.status.battery = Some(charging);
+    shell.check_auto_saver(&mut cx);
+    assert!(shell.notifications.get(notify::LOW_BATTERY).is_none());
+    assert!(shell.low_battery_armed);
+    assert!(shell.quick().power_saver);
+
+    // Reaching 80% while charging turns power saver off automatically.
+    shell.status.battery = Some(crystal_sys::power::Battery {
+        percent: 80,
+        charging: true,
+        minutes_left: None,
+        health_percent: Some(95),
+    });
+    shell.check_auto_saver(&mut cx);
+    assert!(!shell.quick().power_saver);
+}
+
+#[test]
+fn critical_battery_at_10_schedules_safe_shutdown_and_cancels_on_charge() {
+    let mut shell = test_shell("critical-battery-10");
+    let mut cx = UpdateCx::detached(TASKBAR);
+
+    // Dropping to 10% while discharging posts a critical warning and schedules
+    // a safe shutdown deadline.
+    shell.status.battery = Some(crystal_sys::power::Battery {
+        percent: 10,
+        charging: false,
+        minutes_left: Some(12),
+        health_percent: Some(95),
+    });
+    shell.check_auto_saver(&mut cx);
+    let due = shell
+        .critical_shutdown_at
+        .expect("10% battery must schedule safe shutdown");
+    assert_eq!(
+        shell
+            .notifications
+            .get(notify::LOW_BATTERY)
+            .map(|n| n.summary.as_str()),
+        Some("Critical battery (10%)")
+    );
+    assert!(shell.next_deadline().is_some_and(|d| d <= due));
+
+    // Plugging in cancels the pending shutdown.
+    shell.status.battery = Some(crystal_sys::power::Battery {
+        percent: 10,
+        charging: true,
+        minutes_left: None,
+        health_percent: Some(95),
+    });
+    shell.check_auto_saver(&mut cx);
+    assert!(shell.critical_shutdown_at.is_none());
+    assert!(!shell.critical_shutdown_triggered);
+
+    // Unplugging again at 10% re-schedules and fires safe shutdown at the
+    // deadline (in non-system test session this sends logout safely).
+    shell.status.battery = Some(crystal_sys::power::Battery {
+        percent: 10,
+        charging: false,
+        minutes_left: Some(12),
+        health_percent: Some(95),
+    });
+    shell.check_auto_saver(&mut cx);
+    let due = shell.critical_shutdown_at.unwrap();
+    shell.on_deadline(due, &mut cx);
+    assert!(shell.critical_shutdown_at.is_none());
+    assert!(shell.critical_shutdown_triggered);
+}
+
+#[test]
+fn block_sleep_tray_button_toggles_config_and_shows_osd() {
+    let mut shell = test_shell("block-sleep");
+    assert!(!shell.quick().block_sleep);
+
+    let Some(mut bar) = surface((1920, TASKBAR_SURFACE_HEIGHT), Tokens::default()) else {
+        return;
+    };
+    bar.render_node(taskbar::view(&shell));
+    let mut eye_rect = None;
+    bar.surface.tree.visit_preorder(|node| {
+        if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::Icon(icon)) =
+            &node.kind
+            && icon.name == crystal_ui::icon::IconName::Eye
+        {
+            eye_rect = Some(node.cached_rect);
+        }
+    });
+    let eye = eye_rect.expect("system tray must show the block-sleep eye icon");
+    let msgs = click(
+        &mut bar,
+        eye.x + eye.width * 0.5,
+        eye.y + eye.height * 0.5,
+        PointerButton::Left,
+    );
+    assert!(matches!(msgs[..], [Msg::Toggle(Toggle::BlockSleep)]));
+
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::Toggle(Toggle::BlockSleep), &mut cx);
+    assert!(shell.quick().block_sleep);
+    assert_eq!(
+        shell.osd.map(|osd| osd.text()),
+        Some("Sleep blocked".into())
+    );
+
+    shell.update(Msg::Toggle(Toggle::BlockSleep), &mut cx);
+    assert!(!shell.quick().block_sleep);
+    assert_eq!(
+        shell.osd.map(|osd| osd.text()),
+        Some("Sleep allowed".into())
+    );
+
+    let state = start::StartState {
+        query: "sleep".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        state.items(&shell.apps, false),
+        [start::Item::Action(start::Action::BlockSleep)]
+    );
 }
