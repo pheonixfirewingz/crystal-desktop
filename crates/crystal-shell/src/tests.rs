@@ -87,10 +87,11 @@ fn test_shell(name: &str) -> Shell {
         output: (1920, 1080),
         status,
         radios: None,
+        tray: None,
         sleep_inhibitor: None,
         route_status: None,
         uevents: None,
-        uevents_armed: true,
+        uevents_rearm_at: None,
         pulse: None,
         dragging_brightness: None,
         dragging_volume: None,
@@ -1603,4 +1604,91 @@ fn block_sleep_tray_button_toggles_config_and_shows_osd() {
         state.items(&shell.apps, false),
         [start::Item::Action(start::Action::BlockSleep)]
     );
+}
+
+#[test]
+fn system_tray_app_renders_and_dispatches_clicks() {
+    let mut shell = test_shell("sni-tray");
+    let mut tray = tray::Tray::disconnected();
+    let logo = crystal_ui::appicon::from_argb_be(2, 2, &[0xff; 16]).unwrap();
+    let key = ":1.99/org/ayatana/NotificationItem/t3code".to_string();
+    tray.push_test_item(tray::TrayItem {
+        key: key.clone(),
+        bus_name: ":1.99".into(),
+        owner: ":1.99".into(),
+        path: "/org/ayatana/NotificationItem/t3code".into(),
+        id: "t3code".into(),
+        title: "T3 Code".into(),
+        status: tray::ItemStatus::Active,
+        icon_name: String::new(),
+        icon_theme_path: String::new(),
+        attention_icon_name: String::new(),
+        item_is_menu: false,
+        menu_path: Some("/com/canonical/menu".into()),
+        logo: Some(logo),
+    });
+    tray.push_test_item(tray::TrayItem {
+        key: ":1.100/StatusNotifierItem".into(),
+        bus_name: ":1.100".into(),
+        owner: ":1.100".into(),
+        path: "/StatusNotifierItem".into(),
+        id: "hidden".into(),
+        title: "Hidden".into(),
+        status: tray::ItemStatus::Passive,
+        icon_name: String::new(),
+        icon_theme_path: String::new(),
+        attention_icon_name: String::new(),
+        item_is_menu: false,
+        menu_path: None,
+        logo: None,
+    });
+    shell.tray = Some(tray);
+
+    let Some(mut bar) = surface((1920, TASKBAR_SURFACE_HEIGHT), Tokens::default()) else {
+        return;
+    };
+    bar.render_node(taskbar::view(&shell));
+    let mut logo_rects = Vec::new();
+    bar.surface.tree.visit_preorder(|node| {
+        if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::AppLogo(_)) =
+            &node.kind
+        {
+            logo_rects.push(node.cached_rect);
+        }
+    });
+    // The active tray app renders on the right half of the taskbar; the passive one is hidden.
+    let tray_rect = logo_rects
+        .into_iter()
+        .find(|rect| rect.x > 960.0)
+        .expect("active tray item must appear on the right side of the taskbar");
+
+    let left = click(
+        &mut bar,
+        tray_rect.x + tray_rect.width * 0.5,
+        tray_rect.y + tray_rect.height * 0.5,
+        PointerButton::Left,
+    );
+    assert!(matches!(&left[..], [Msg::TrayActivate(k)] if k == &key));
+
+    let right = click(
+        &mut bar,
+        tray_rect.x + tray_rect.width * 0.5,
+        tray_rect.y + tray_rect.height * 0.5,
+        PointerButton::Right,
+    );
+    assert!(matches!(&right[..], [Msg::TrayMenu(k)] if k == &key));
+}
+
+#[test]
+fn uevent_cooldown_rearms_within_seconds_instead_of_waiting_a_minute() {
+    let mut shell = test_shell("uevent-cooldown");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    let now = Instant::now();
+    shell.next_minute = now + Duration::from_secs(60);
+    let rearm = now + UEVENT_COOLDOWN;
+    shell.uevents_rearm_at = Some(rearm);
+
+    assert_eq!(shell.next_deadline(), Some(rearm));
+    shell.on_deadline(rearm, &mut cx);
+    assert!(shell.uevents_rearm_at.is_none());
 }

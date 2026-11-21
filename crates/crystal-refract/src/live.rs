@@ -655,7 +655,7 @@ impl Refract {
                 self.slider("Pointer speed", "pointer_speed", speed, |v| {
                     percent("pointer_speed", v)
                 }),
-                flag(c, "Natural scrolling", "natural_scroll", true),
+                flag(c, "Natural scrolling", "natural_scroll", false),
             ]),
             section(
                 vec![

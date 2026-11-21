@@ -316,6 +316,27 @@ fn block_sleep_button(shell: &Shell) -> Node<Msg> {
         .on_click(Msg::Toggle(Toggle::BlockSleep))
 }
 
+/// One third-party StatusNotifierItem icon in the system tray.
+fn tray_item_button(item: &crate::tray::TrayItem) -> Node<Msg> {
+    let icon = match &item.logo {
+        Some(logo) => AppIcon::Logo(logo.clone()),
+        None => {
+            let key = if !item.id.is_empty() {
+                item.id.as_str()
+            } else {
+                item.display_title()
+            };
+            let (glyph, color) = app_glyph(key);
+            AppIcon::Glyph(glyph, color)
+        }
+    };
+    taskbar_button(icon.view(15.0, 18.0, 20.0), 0.0, false)
+        .width_px(32.0)
+        .on_click(Msg::TrayActivate(item.key.clone()))
+        .on_middle(Msg::TraySecondary(item.key.clone()))
+        .on_secondary(Msg::TrayMenu(item.key.clone()))
+}
+
 fn status_button(shell: &Shell) -> Node<Msg> {
     let quick = shell.quick();
     let mut icons = Vec::new();
@@ -511,17 +532,24 @@ pub fn view(shell: &Shell) -> Node<Msg> {
 
     let centre = Node::row(Row::new(centre).with_gap(GAP).with_align(Align::Center));
 
-    // Right: usage, block sleep, status, and clock.
+    // Right: tray apps, usage, block sleep, status, and clock.
+    let mut right_items = Vec::new();
+    if let Some(tray) = &shell.tray {
+        for item in tray.visible_items() {
+            right_items.push(tray_item_button(item));
+        }
+    }
+    right_items.extend([
+        usage_button(shell),
+        block_sleep_button(shell),
+        status_button(shell),
+        clock_button(shell),
+    ]);
     let right = Node::row(
-        Row::new(vec![
-            usage_button(shell),
-            block_sleep_button(shell),
-            status_button(shell),
-            clock_button(shell),
-        ])
-        .with_gap(GAP)
-        .with_align(Align::Center)
-        .with_justify(Justify::End),
+        Row::new(right_items)
+            .with_gap(GAP)
+            .with_align(Align::Center)
+            .with_justify(Justify::End),
     )
     .width_px(side);
 
@@ -604,6 +632,25 @@ pub fn app_menu_anchor(shell: &Shell, key: &str) -> Point {
         Theme::TASKBAR_MARGIN as f32 + PADDING + side + BUTTON + GAP + index as f32 * (CELL + GAP)
     };
     let centre = cell_x + CELL * 0.5;
+    Point::new(
+        centre,
+        shell.output.1.saturating_sub(Theme::TASKBAR_RESERVE) as f32,
+    )
+}
+
+/// Where a system tray app's menu goes: above its icon in the right tray group.
+pub fn tray_menu_anchor(shell: &Shell, key: &str) -> Point {
+    let items: Vec<&str> = shell
+        .tray
+        .as_ref()
+        .map(|tray| tray.visible_items().map(|item| item.key.as_str()).collect())
+        .unwrap_or_default();
+    let count = items.len().max(1);
+    let index = items.iter().position(|&item| item == key).unwrap_or(0);
+    let right_edge = shell.output.0 as f32 - Theme::TASKBAR_MARGIN as f32 - PADDING;
+    let built_in_tray_width = 340.0;
+    let offset_from_right = built_in_tray_width + (count - 1 - index) as f32 * (32.0 + GAP) + 16.0;
+    let centre = (right_edge - offset_from_right).max(Theme::TASKBAR_MARGIN as f32 + 16.0);
     Point::new(
         centre,
         shell.output.1.saturating_sub(Theme::TASKBAR_RESERVE) as f32,

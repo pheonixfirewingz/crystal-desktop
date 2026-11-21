@@ -74,6 +74,7 @@ pub struct Device {
     rel: (i32, i32),
     /// When the mouse last reported motion, for its acceleration.
     last_rel_at: Option<Instant>,
+    natural_scroll: bool,
     touchpad: Option<Touchpad>,
     dropped: bool,
 }
@@ -107,13 +108,15 @@ impl Device {
             pending: Vec::new(),
             rel: (0, 0),
             last_rel_at: None,
+            natural_scroll: false,
             touchpad,
             dropped: false,
         })
     }
 
-    /// Applies the touchpad preferences (Refract › Mouse & Touchpad).
+    /// Applies the pointer and touchpad preferences (Refract › Mouse & Touchpad).
     pub fn configure(&mut self, settings: &crate::desktop::InputSettings) {
+        self.natural_scroll = settings.natural_scroll;
         if let Some(touchpad) = &mut self.touchpad {
             touchpad.natural_scroll = settings.natural_scroll;
             touchpad.two_finger_scroll = settings.two_finger_scroll;
@@ -191,11 +194,11 @@ impl Device {
                 (EV_REL, REL_Y) => self.rel.1 += event.value,
                 (EV_REL, REL_WHEEL) => frame.events.push(InputEvent::PointerAxis {
                     axis: 0,
-                    value: -f64::from(event.value) * WHEEL_STEP,
+                    value: wheel_scroll_value(event.value, 0, self.natural_scroll),
                 }),
                 (EV_REL, REL_HWHEEL) => frame.events.push(InputEvent::PointerAxis {
                     axis: 1,
-                    value: f64::from(event.value) * WHEEL_STEP,
+                    value: wheel_scroll_value(event.value, 1, self.natural_scroll),
                 }),
                 _ => {}
             }
@@ -208,6 +211,21 @@ impl Device {
             frame.motion.1 += f64::from(dy) * gain;
         }
     }
+}
+
+/// Wayland axis value for one evdev wheel step.
+///
+/// Traditional (`natural_scroll = false`): wheel down (`REL_WHEEL = -1`) maps
+/// to positive vertical scroll, wheel right (`REL_HWHEEL = +1`) to positive
+/// horizontal scroll. Natural scrolling reverses both axes.
+fn wheel_scroll_value(delta: i32, axis: u32, natural_scroll: bool) -> f64 {
+    let base = if axis == 0 {
+        -f64::from(delta)
+    } else {
+        f64::from(delta)
+    };
+    let direction = if natural_scroll { -1.0 } else { 1.0 };
+    base * WHEEL_STEP * direction
 }
 
 /// Mouse acceleration: slow movement maps a count to a pixel, fast
@@ -988,6 +1006,18 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn wheel_scroll_respects_natural_scroll() {
+        // Traditional (default): wheel down (-1) scrolls down (+), right (+1) scrolls right (+).
+        assert_eq!(wheel_scroll_value(-1, 0, false), WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 0, false), -WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 1, false), WHEEL_STEP);
+        // Natural scrolling reverses both axes.
+        assert_eq!(wheel_scroll_value(-1, 0, true), -WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 0, true), WHEEL_STEP);
+        assert_eq!(wheel_scroll_value(1, 1, true), -WHEEL_STEP);
     }
 
     #[test]

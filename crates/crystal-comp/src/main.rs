@@ -818,7 +818,7 @@ fn apply_input_config<B: Backend>(
                 .parse()
                 .unwrap_or(50),
         ),
-        natural_scroll: flag("natural_scroll", "on"),
+        natural_scroll: flag("natural_scroll", "off"),
         two_finger_scroll: flag("two_finger_scroll", "off"),
         tap_to_click: flag("tap_click", "on"),
         clickfinger: flag("two_finger", "off"),

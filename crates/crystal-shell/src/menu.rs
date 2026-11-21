@@ -19,6 +19,11 @@ pub enum Action {
         request: u16,
         value: Option<u32>,
     },
+    TrayMenuItem {
+        bus_name: String,
+        menu_path: String,
+        id: i32,
+    },
     Unavailable,
 }
 

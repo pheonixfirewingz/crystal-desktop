@@ -1,40 +1,89 @@
 use crate::power::Battery;
+use std::path::{Path, PathBuf};
 
-pub fn battery() -> Option<Battery> {
-    std::fs::read_dir("/sys/class/power_supply")
+fn sorted_entries(dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
-        .find_map(|entry| {
-            let read = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok();
-            let number = |name: &str| read(name)?.trim().parse::<u64>().ok();
-            if read("type")?.trim() != "Battery" {
-                return None;
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    Some(paths)
+}
+
+fn read_trimmed(path: &Path, name: &str) -> Option<String> {
+    Some(
+        std::fs::read_to_string(path.join(name))
+            .ok()?
+            .trim()
+            .to_owned(),
+    )
+}
+
+fn is_system_battery(path: &Path) -> bool {
+    read_trimmed(path, "type").as_deref() == Some("Battery")
+        && read_trimmed(path, "scope").as_deref() != Some("Device")
+}
+
+/// Whether any external (non-battery) power supply reports `online == 1`.
+/// Returns `None` when no external supply exposes an `online` attribute.
+fn external_power_online(entries: &[PathBuf]) -> Option<bool> {
+    let mut saw_external = false;
+    for path in entries {
+        if read_trimmed(path, "type").as_deref() == Some("Battery") {
+            continue;
+        }
+        if let Some(online) = read_trimmed(path, "online").and_then(|v| v.parse::<u8>().ok()) {
+            saw_external = true;
+            if online != 0 {
+                return Some(true);
             }
-            let percent = read("capacity")?.trim().parse::<u8>().ok()?.min(100);
-            let charging = read("status").is_some_and(|status| {
-                matches!(status.trim(), "Charging" | "Full" | "Not charging")
-            });
-            // Energy (µWh / µW) or charge (µAh / µA) over the present rate.
-            let minutes_left = (!charging)
-                .then(|| {
-                    let (amount, rate) = number("energy_now")
-                        .zip(number("power_now"))
-                        .or_else(|| number("charge_now").zip(number("current_now")))?;
-                    (rate > 0).then(|| (amount.saturating_mul(60) / rate) as u32)
-                })
-                .flatten();
-            let health_percent = number("energy_full")
-                .zip(number("energy_full_design"))
-                .or_else(|| number("charge_full").zip(number("charge_full_design")))
-                .and_then(|(full, design)| full.saturating_mul(100).checked_div(design))
-                .map(|percent| percent.min(100) as u8);
-            Some(Battery {
-                percent,
-                charging,
-                minutes_left,
-                health_percent,
+        }
+    }
+    saw_external.then_some(false)
+}
+
+fn battery_from_dir(dir: &Path) -> Option<Battery> {
+    let entries = sorted_entries(dir)?;
+    let external_online = external_power_online(&entries);
+    entries.iter().find_map(|path| {
+        if !is_system_battery(path) {
+            return None;
+        }
+        let number = |name: &str| read_trimmed(path, name)?.parse::<u64>().ok();
+        let percent = read_trimmed(path, "capacity")?.parse::<u8>().ok()?.min(100);
+        let status = read_trimmed(path, "status");
+        let charging = match status.as_deref() {
+            Some("Charging") => true,
+            Some("Full") => external_online != Some(false),
+            Some("Not charging") => external_online == Some(true),
+            _ => false,
+        };
+        // Energy (µWh / µW) or charge (µAh / µA) over the present rate.
+        let minutes_left = (!charging)
+            .then(|| {
+                let (amount, rate) = number("energy_now")
+                    .zip(number("power_now"))
+                    .or_else(|| number("charge_now").zip(number("current_now")))?;
+                (rate > 0).then(|| (amount.saturating_mul(60) / rate) as u32)
             })
+            .flatten();
+        let health_percent = number("energy_full")
+            .zip(number("energy_full_design"))
+            .or_else(|| number("charge_full").zip(number("charge_full_design")))
+            .and_then(|(full, design)| full.saturating_mul(100).checked_div(design))
+            .map(|percent| percent.min(100) as u8);
+        Some(Battery {
+            percent,
+            charging,
+            minutes_left,
+            health_percent,
         })
+    })
+}
+
+pub fn battery() -> Option<Battery> {
+    battery_from_dir(Path::new("/sys/class/power_supply"))
 }
 
 /// The first `/sys/class/backlight` device: `(directory, brightness, max)`.
@@ -85,16 +134,11 @@ pub fn set_brightness(percent: u8) -> std::io::Result<()> {
     std::fs::write(path.join("brightness"), value.to_string())
 }
 
-/// The first battery's directory.
-fn battery_directory() -> Option<std::path::PathBuf> {
-    std::fs::read_dir("/sys/class/power_supply")
-        .ok()?
-        .filter_map(Result::ok)
-        .find(|entry| {
-            std::fs::read_to_string(entry.path().join("type"))
-                .is_ok_and(|kind| kind.trim() == "Battery")
-        })
-        .map(|entry| entry.path())
+/// The first system battery's directory.
+fn battery_directory() -> Option<PathBuf> {
+    sorted_entries(Path::new("/sys/class/power_supply"))?
+        .into_iter()
+        .find(|path| is_system_battery(path))
 }
 
 fn writable(path: &std::path::Path) -> bool {
@@ -137,4 +181,91 @@ pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
         directory.join("charge_control_end_threshold"),
         if enabled { "80" } else { "100" },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_power_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crystal-power-test-{}-{id}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_supply(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, value) in files {
+            std::fs::write(dir.join(file), value).unwrap();
+        }
+    }
+
+    #[test]
+    fn not_charging_and_full_depend_on_external_power() {
+        let dir = temp_power_dir("external-power");
+        write_supply(&dir, "ADP0", &[("type", "Mains\n"), ("online", "0\n")]);
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery\n"),
+                ("capacity", "80\n"),
+                ("status", "Not charging\n"),
+            ],
+        );
+        assert!(!battery_from_dir(&dir).unwrap().charging);
+
+        std::fs::write(dir.join("BAT0/status"), "Full\n").unwrap();
+        assert!(!battery_from_dir(&dir).unwrap().charging);
+
+        std::fs::write(dir.join("ADP0/online"), "1\n").unwrap();
+        assert!(battery_from_dir(&dir).unwrap().charging);
+
+        std::fs::write(dir.join("BAT0/status"), "Not charging\n").unwrap();
+        assert!(battery_from_dir(&dir).unwrap().charging);
+
+        std::fs::write(dir.join("BAT0/status"), "Discharging\n").unwrap();
+        assert!(!battery_from_dir(&dir).unwrap().charging);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_scoped_peripheral_battery_is_ignored() {
+        let dir = temp_power_dir("device-scope");
+        write_supply(
+            &dir,
+            "AAA_mouse",
+            &[
+                ("type", "Battery\n"),
+                ("scope", "Device\n"),
+                ("capacity", "100\n"),
+                ("status", "Charging\n"),
+            ],
+        );
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery\n"),
+                ("scope", "System\n"),
+                ("capacity", "62\n"),
+                ("status", "Discharging\n"),
+            ],
+        );
+        let battery = battery_from_dir(&dir).unwrap();
+        assert_eq!(battery.percent, 62);
+        assert!(!battery.charging);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

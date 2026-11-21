@@ -526,11 +526,21 @@ impl Indicator {
 pub struct AppLogoView {
     pub logo: crate::appicon::AppLogo,
     pub size: f32,
+    pub opacity: f32,
 }
 
 impl AppLogoView {
     pub fn new(logo: crate::appicon::AppLogo, size: f32) -> Self {
-        Self { logo, size }
+        Self {
+            logo,
+            size,
+            opacity: 1.0,
+        }
+    }
+
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
     }
 
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
@@ -549,7 +559,7 @@ impl AppLogoView {
 
     pub(crate) fn paint(&self, canvas: &mut Canvas<'_>, rect: Rect, scale: Scale) {
         let logo = &self.logo;
-        if logo.width == 0 || logo.height == 0 {
+        if logo.width == 0 || logo.height == 0 || self.opacity <= 0.0 {
             return;
         }
         // Fit the logo's aspect inside the square.
@@ -561,15 +571,39 @@ impl AppLogoView {
             width,
             height,
         ));
-        canvas.blit_resampled_argb(
-            target.x,
-            target.y,
-            target.width,
-            target.height,
-            logo.width,
-            logo.height,
-            &logo.pixels,
-        );
+        if self.opacity < 1.0 {
+            let factor = (self.opacity * 255.0).round() as u32;
+            let dimmed: Vec<u32> = logo
+                .pixels
+                .iter()
+                .map(|&pixel| {
+                    let a = ((pixel >> 24) * factor + 127) / 255;
+                    let r = (((pixel >> 16) & 0xff) * factor + 127) / 255;
+                    let g = (((pixel >> 8) & 0xff) * factor + 127) / 255;
+                    let b = ((pixel & 0xff) * factor + 127) / 255;
+                    (a << 24) | (r << 16) | (g << 8) | b
+                })
+                .collect();
+            canvas.blit_resampled_argb(
+                target.x,
+                target.y,
+                target.width,
+                target.height,
+                logo.width,
+                logo.height,
+                &dimmed,
+            );
+        } else {
+            canvas.blit_resampled_argb(
+                target.x,
+                target.y,
+                target.width,
+                target.height,
+                logo.width,
+                logo.height,
+                &logo.pixels,
+            );
+        }
     }
 }
 

@@ -9,6 +9,7 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub directory: bool,
+    pub size: u64,
     pub modified: SystemTime,
 }
 
@@ -153,6 +154,7 @@ pub fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
                 name,
                 path: entry.path(),
                 directory: metadata.is_dir(),
+                size: metadata.len(),
                 modified: metadata.modified().unwrap_or(UNIX_EPOCH),
             })
         })

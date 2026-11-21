@@ -20,6 +20,7 @@ mod recent;
 mod start;
 mod status;
 mod taskbar;
+mod tray;
 mod usage;
 use crystal_ui::runner::{self, Launch};
 use crystal_ui::wallpaper;
@@ -190,6 +191,10 @@ const POPOVER_RISE: f32 = 8.0;
 const USAGE_WIDTH: u32 = 320;
 /// Live refresh interval while the usage panel is open.
 const USAGE_REFRESH: Duration = Duration::from_secs(2);
+/// Cooldown before re-arming kernel uevents after a power or backlight event:
+/// coalesces bursts (including AC-before-battery EC lag) without stalling for
+/// a full minute.
+const UEVENT_COOLDOWN: Duration = Duration::from_secs(2);
 
 const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
@@ -197,6 +202,7 @@ const SOURCE_PULSE: u32 = 3;
 const SOURCE_NOTIFY: u32 = 4;
 const SOURCE_RADIOS: u32 = 5;
 const SOURCE_ROUTE: u32 = 6;
+const SOURCE_TRAY: u32 = 7;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -254,6 +260,9 @@ pub enum Msg {
     TaskbarApp(String),
     TaskbarNew(String),
     TaskbarMenu(String),
+    TrayActivate(String),
+    TraySecondary(String),
+    TrayMenu(String),
     StatusButton,
     UsageButton,
     ClockButton,
@@ -401,14 +410,15 @@ pub struct Shell {
     pub status: Status,
     /// NetworkManager, BlueZ, and logind on the system bus.
     radios: Option<radios::Radios>,
+    /// Third-party system tray apps (`org.kde.StatusNotifierWatcher`) on the session bus.
+    pub tray: Option<tray::Tray>,
     /// Active systemd-logind `idle:sleep` inhibitor while Block sleep is on.
     sleep_inhibitor: Option<OwnedFd>,
     route_status: Option<crystal_sys::route::Monitor>,
     uevents: Option<crystal_sys::uevent::UeventSocket>,
-    /// Whether uevents wake the shell. After one batch the socket leaves the
-    /// poll set until the next minute, so a chatty battery driver (some
-    /// report every half second) costs at most one wakeup a minute.
-    uevents_armed: bool,
+    /// When `Some`, uevents are temporarily disarmed until this deadline to
+    /// coalesce bursts (such as AC-before-battery EC lag) and re-read sysfs.
+    uevents_rearm_at: Option<Instant>,
     pulse: Option<crystal_ui::pulse::Subscription>,
     /// Slider values while dragged (shown instead of the hardware value).
     pub dragging_brightness: Option<u8>,
@@ -1585,6 +1595,15 @@ impl Shell {
                 args.extend(value.map(WireArg::Uint));
                 self.request(cx, request, args);
             }
+            menu::Action::TrayMenuItem {
+                bus_name,
+                menu_path,
+                id,
+            } => {
+                if let Some(tray) = &mut self.tray {
+                    tray.menu_click(&bus_name, &menu_path, id);
+                }
+            }
             menu::Action::Unavailable => {}
         }
     }
@@ -2530,6 +2549,27 @@ impl App for Shell {
                     cx,
                 );
             }
+            Msg::TrayActivate(key) => {
+                let anchor = taskbar::tray_menu_anchor(self, &key);
+                self.close_all(cx);
+                if let Some(tray) = &mut self.tray {
+                    tray.activate(&key, anchor);
+                }
+            }
+            Msg::TraySecondary(key) => {
+                let anchor = taskbar::tray_menu_anchor(self, &key);
+                self.close_all(cx);
+                if let Some(tray) = &mut self.tray {
+                    tray.secondary_activate(&key, anchor);
+                }
+            }
+            Msg::TrayMenu(key) => {
+                let anchor = taskbar::tray_menu_anchor(self, &key);
+                self.close_all(cx);
+                if let Some(tray) = &mut self.tray {
+                    tray.open_menu(&key, anchor);
+                }
+            }
             Msg::StartAppMenu(key) => {
                 let base = self.popover_fit(Panel::Start, 0.0);
                 let width = self.popover_surface_width(Panel::Start) as f32;
@@ -2858,10 +2898,17 @@ impl App for Shell {
         if let Some(fd) = self.radios.as_ref().and_then(radios::Radios::fd) {
             sources.push(Source::new(SOURCE_RADIOS, fd));
         }
+        if let Some(fd) = self.tray.as_ref().and_then(tray::Tray::fd) {
+            sources.push(Source::new(SOURCE_TRAY, fd));
+        }
         if let Some(route) = &self.route_status {
             sources.push(Source::new(SOURCE_ROUTE, route.as_fd()));
         }
-        if let Some(uevents) = self.uevents.as_ref().filter(|_| self.uevents_armed) {
+        if let Some(uevents) = self
+            .uevents
+            .as_ref()
+            .filter(|_| self.uevents_rearm_at.is_none())
+        {
             sources.push(Source::new(SOURCE_UEVENT, uevents.as_fd()));
         }
         if let Some(pulse) = &self.pulse {
@@ -2913,10 +2960,24 @@ impl App for Shell {
                 }
                 Redraw::None
             }
+            SOURCE_TRAY => {
+                let update = self
+                    .tray
+                    .as_mut()
+                    .map(tray::Tray::ready)
+                    .unwrap_or_default();
+                if update.changed {
+                    self.invalidate_chrome(cx);
+                }
+                if let Some((spec, anchor)) = update.open_menu {
+                    self.open_menu(spec, MenuAnchor::Above(anchor), cx);
+                }
+                Redraw::None
+            }
             SOURCE_UEVENT => {
                 let (power, backlight) = self.drain_uevents();
                 if power || backlight {
-                    self.uevents_armed = false;
+                    self.uevents_rearm_at = Some(Instant::now() + UEVENT_COOLDOWN);
                 }
                 if self.refresh_device_status(power, backlight, cx) {
                     self.invalidate_chrome(cx);
@@ -2984,6 +3045,7 @@ impl App for Shell {
             [
                 self.next_frame,
                 self.next_usage,
+                self.uevents_rearm_at,
                 self.critical_shutdown_at,
                 banner,
                 osd,
@@ -3040,6 +3102,16 @@ impl App for Shell {
                 }
             }
         }
+        if self.uevents_rearm_at.is_some_and(|due| now >= due) {
+            self.uevents_rearm_at = None;
+            let _ = self.drain_uevents();
+            if self.refresh_device_status(true, true, cx) {
+                self.invalidate_chrome(cx);
+                if self.panel() == Some(Panel::Quick) {
+                    cx.invalidate_surface(QUICK, Redraw::View);
+                }
+            }
+        }
         if now < self.next_minute {
             return Redraw::None;
         }
@@ -3049,15 +3121,10 @@ impl App for Shell {
             .status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
         if self.uevents.is_some() {
-            // Catch up on what arrived while uevents were disarmed.
-            let (power, backlight) = self.drain_uevents();
-            let rearm = !self.uevents_armed;
-            changed |= self.refresh_device_status(power || rearm, backlight || rearm, cx);
-            self.uevents_armed = true;
-        } else {
-            changed |= self.status.refresh_power();
-            changed |= self.status.refresh_backlight();
+            let _ = self.drain_uevents();
+            self.uevents_rearm_at = None;
         }
+        changed |= self.refresh_device_status(true, true, cx);
         if self.pulse.is_none() && !self.deterministic {
             self.pulse = crystal_ui::pulse::Subscription::connect().ok();
             changed |= self.status.refresh_sink();
@@ -3066,6 +3133,13 @@ impl App for Shell {
             .radios
             .as_mut()
             .is_some_and(radios::Radios::reconnect_if_lost)
+        {
+            changed = true;
+        }
+        if self
+            .tray
+            .as_mut()
+            .is_some_and(tray::Tray::reconnect_if_lost)
         {
             changed = true;
         }
@@ -3137,6 +3211,7 @@ fn main() -> Result<()> {
         dock_y: None,
         output: (0, 0),
         radios: (!deterministic).then(radios::Radios::open),
+        tray: (!deterministic).then(tray::Tray::open),
         sleep_inhibitor: None,
         route_status: (!deterministic)
             .then(|| crystal_sys::route::Monitor::open().ok())
@@ -3145,7 +3220,7 @@ fn main() -> Result<()> {
         uevents: (!deterministic)
             .then(|| crystal_sys::uevent::UeventSocket::open().ok())
             .flatten(),
-        uevents_armed: true,
+        uevents_rearm_at: None,
         pulse: (!deterministic)
             .then(|| crystal_ui::pulse::Subscription::connect().ok())
             .flatten(),

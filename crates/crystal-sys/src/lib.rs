@@ -418,7 +418,7 @@ pub mod input {
     /// High-level pointer and touchpad preferences applied to seat devices.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct InputConfig {
-        /// Two-finger scrolling moves content with the fingers.
+        /// Wheel and two-finger scrolling move content with the fingers.
         pub natural_scroll: bool,
         /// Two-finger touchpad scrolling gesture (off by default).
         pub two_finger_scroll: bool,

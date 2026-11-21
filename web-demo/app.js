@@ -1845,7 +1845,7 @@ S.cfg = {
   textSize: '100', contrast: false, bold: false, pointer: 'normal', sticky: false,
   chargeLimit: true, autoSaver: '15',
   layout: 'us', repeat: 60, delay: 40, capsAs: 'caps', rightAltSuper: true,
-  pointerSpeed: 50, natural: true, tapClick: true, twoFinger: true, swipeWs: true,
+  pointerSpeed: 50, natural: false, tapClick: true, twoFinger: true, swipeWs: true,
   autoLogin: false, guest: false,
   location: false, camera: { beryl: false, onyx: false }, mic: { onyx: false }, lockAfter: '5', pwSleep: true, firewall: true, diag: false,
   autoTime: true, tz: 'Europe/London', h24: true, weekStart: 'mon',

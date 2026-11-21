@@ -2200,7 +2200,7 @@ pub struct InputSettings {
     pub caps_lock: CapsLockKey,
     /// Pointer motion multiplier (1.0 is the built-in speed).
     pub pointer_speed: f64,
-    /// Two-finger touchpad scrolling moves content with the fingers.
+    /// Wheel and two-finger scrolling move content with the fingers.
     pub natural_scroll: bool,
     /// Two-finger touchpad scrolling gesture.
     pub two_finger_scroll: bool,

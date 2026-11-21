@@ -9,7 +9,7 @@ use crate::telemetry::{
     AppHistoryRow, DiskTelemetry, GpuTelemetry, HISTORY_LEN, NetTelemetry, PowerImpact,
     PowerTelemetry, ProcessGroup, ProcessRow, SortColumn, format_bytes, format_cpu_ticks,
     format_disk_rate, format_kib, format_kib_pair, format_net_rate, format_uptime, format_watts,
-    format_wh,
+    format_wh, subprocess_label,
 };
 use crate::{Msg, Page, PerfTarget, Quartz};
 use crystal_sys::process::ProcessSignal;
@@ -480,10 +480,43 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         groups.into_iter().partition(|g| g.is_app);
 
     let mut rows: Vec<Node<Msg>> = Vec::new();
+    let push_group = |rows: &mut Vec<Node<Msg>>, g: &ProcessGroup| {
+        let expanded = g.count > 1 && app.expanded_groups.contains(&g.name);
+        rows.push(
+            process_group_row(g, app.selected_pid, expanded, content_width)
+                .key(format!("grp:{}", g.name)),
+        );
+        if expanded {
+            let mut members: Vec<&ProcessRow> = g.members.iter().collect();
+            crate::telemetry::sort_process_refs(&mut members, app.sort_column, app.sort_ascending);
+            for member in members.into_iter().take(64) {
+                rows.push(
+                    subprocess_row(member, &g.name, app.selected_pid, content_width)
+                        .key(format!("sub:{}:{}", g.name, member.pid)),
+                );
+            }
+        }
+    };
     if !apps_list.is_empty() {
-        rows.push(section_banner(&format!("Apps ({})", apps_list.len())));
+        let apps_header = if !app.expanded_groups.is_empty() {
+            Node::row(
+                Row::new(vec![
+                    section_banner(&format!("Apps ({})", apps_list.len())).grow(1.0),
+                    Node::button(
+                        Button::new("Collapse all")
+                            .ghost()
+                            .on_click(Msg::CollapseAllGroups),
+                    ),
+                ])
+                .with_align(Align::Center),
+            )
+            .fill_width()
+        } else {
+            section_banner(&format!("Apps ({})", apps_list.len()))
+        };
+        rows.push(apps_header);
         for g in apps_list.into_iter().take(120) {
-            rows.push(process_group_row(g, app.selected_pid, content_width));
+            push_group(&mut rows, g);
         }
     }
     if !bg_list.is_empty() {
@@ -492,7 +525,7 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             bg_list.len()
         )));
         for g in bg_list.into_iter().take(150) {
-            rows.push(process_group_row(g, app.selected_pid, content_width));
+            push_group(&mut rows, g);
         }
     }
     if rows.is_empty() {
@@ -649,14 +682,22 @@ fn table_header(
         .fill_width()
 }
 
-fn process_group_row(g: &ProcessGroup, selected_pid: Option<u32>, content_width: f32) -> Node<Msg> {
+fn process_group_row(
+    g: &ProcessGroup,
+    selected_pid: Option<u32>,
+    expanded: bool,
+    content_width: f32,
+) -> Node<Msg> {
     let show_status = content_width >= 540.0;
     let show_disk = content_width >= 680.0;
     let show_power = content_width >= 760.0;
     let show_threads = content_width >= 620.0;
 
-    let selected = selected_pid == Some(g.primary_pid)
-        || g.members.iter().any(|m| Some(m.pid) == selected_pid);
+    let selected = if expanded {
+        selected_pid == Some(g.primary_pid)
+    } else {
+        selected_pid == Some(g.primary_pid) || g.members.iter().any(|m| Some(m.pid) == selected_pid)
+    };
     let fg = if selected {
         ColorToken::OnAccent
     } else {
@@ -666,6 +707,30 @@ fn process_group_row(g: &ProcessGroup, selected_pid: Option<u32>, content_width:
         ColorToken::OnAccent
     } else {
         ColorToken::Text2
+    };
+
+    let chevron = if g.count > 1 {
+        Node::panel_box(
+            PanelBox::new(
+                Node::label(
+                    Label::new(if expanded { "▾" } else { "▸" })
+                        .with_color(fg2)
+                        .with_style(
+                            TextStyle::body()
+                                .with_size(13.0)
+                                .with_align(TextAlign::Center),
+                        ),
+                )
+                .fill_width(),
+            )
+            .pressable(PressStyle::Hover)
+            .with_radii(Radii::uniform(6.0)),
+        )
+        .width_px(24.0)
+        .height_px(26.0)
+        .on_click(Msg::ToggleGroup(g.name.clone()))
+    } else {
+        Node::row(Row::new(vec![])).width_px(24.0)
     };
 
     let leading = if g.app_key == "crystal" {
@@ -704,6 +769,7 @@ fn process_group_row(g: &ProcessGroup, selected_pid: Option<u32>, content_width:
     };
 
     let mut cells = vec![
+        chevron,
         leading,
         Node::label(
             Label::new(title)
@@ -748,7 +814,7 @@ fn process_group_row(g: &ProcessGroup, selected_pid: Option<u32>, content_width:
         cells.push(tabular_cell(g.threads.to_string(), fg2, 64.0));
     }
 
-    Node::panel_box(
+    let mut row = Node::panel_box(
         PanelBox::new(Node::row(
             Row::new(cells).with_gap(6.0).with_align(Align::Center),
         ))
@@ -762,7 +828,99 @@ fn process_group_row(g: &ProcessGroup, selected_pid: Option<u32>, content_width:
     )
     .height_px(32.0)
     .fill_width()
-    .on_click(Msg::SelectPid(g.primary_pid))
+    .on_click(Msg::SelectPid(g.primary_pid));
+    if g.count > 1 {
+        row = row.on_double_click(Msg::ToggleGroup(g.name.clone()));
+    }
+    row
+}
+
+fn subprocess_row(
+    p: &ProcessRow,
+    group_name: &str,
+    selected_pid: Option<u32>,
+    content_width: f32,
+) -> Node<Msg> {
+    let show_status = content_width >= 540.0;
+    let show_disk = content_width >= 680.0;
+    let show_power = content_width >= 760.0;
+    let show_threads = content_width >= 620.0;
+
+    let selected = selected_pid == Some(p.pid);
+    let fg = if selected {
+        ColorToken::OnAccent
+    } else {
+        ColorToken::Text
+    };
+    let fg2 = if selected {
+        ColorToken::OnAccent
+    } else {
+        ColorToken::Text2
+    };
+
+    let title = subprocess_label(p, group_name);
+    let mut cells = vec![
+        Node::row(Row::new(vec![])).width_px(26.0),
+        Node::label(
+            Label::new("└")
+                .with_color(fg2)
+                .with_style(TextStyle::caption().with_size(11.5)),
+        )
+        .width_px(12.0),
+        Node::label(
+            Label::new(title)
+                .with_color(fg)
+                .with_style(TextStyle::caption().with_size(12.0).with_ellipsis(true)),
+        )
+        .grow(1.0),
+    ];
+
+    if show_status {
+        cells.push(
+            Node::label(
+                Label::new(p.state.label())
+                    .with_color(status_color(p.state, selected))
+                    .with_style(TextStyle::caption().with_size(11.5)),
+            )
+            .width_px(86.0),
+        );
+    }
+
+    cells.push(tabular_cell(format!("{:.1}%", p.cpu_percent), fg, 68.0));
+    cells.push(tabular_cell(format_kib(p.memory_kib), fg, 94.0));
+    if show_disk {
+        cells.push(tabular_cell(format_disk_rate(p.disk_bps), fg2, 86.0));
+    }
+    if show_power {
+        let impact = PowerImpact::from_usage(p.cpu_percent, p.disk_bps);
+        cells.push(
+            Node::label(
+                Label::new(impact.label())
+                    .with_color(power_impact_color(impact, selected))
+                    .with_style(TextStyle::caption().with_size(11.5)),
+            )
+            .width_px(78.0),
+        );
+    }
+    if show_threads {
+        cells.push(tabular_cell(p.threads.to_string(), fg2, 64.0));
+    }
+
+    Node::panel_box(
+        PanelBox::new(Node::row(
+            Row::new(cells).with_gap(6.0).with_align(Align::Center),
+        ))
+        .pressable(if selected {
+            PressStyle::Accent
+        } else {
+            PressStyle::Hover
+        })
+        .with_padding(Insets::xy(8.0, 3.0))
+        .with_radii(Radii::uniform(6.0)),
+    )
+    .height_px(26.0)
+    .fill_width()
+    .on_click(Msg::SelectPid(p.pid))
 }
 
 fn selected_process_bar(app: &Quartz, content_width: f32) -> Node<Msg> {

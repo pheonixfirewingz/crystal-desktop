@@ -6,19 +6,29 @@ use crystal_sys::{
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
     WireArg,
+    appicon::{self, AppLogo},
     geom::{Insets, Point, Radii},
-    icon::IconName as I,
+    icon::{self, IconName as I},
     layout::{Align, Column, PanelBox, PressStyle, Stack},
+    runner,
     theme::ColorToken,
     tree::Node,
-    widgets::{Icon, Label, MenuAnchor, MenuState, folder_icon},
+    widgets::{AppLogoView, Icon, Label, MenuAnchor, MenuState, folder_icon},
 };
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::SystemTime};
 
 const ROLE_DESKTOP: u32 = 1;
 const SET_LAYOUT_MODE: u16 = 13;
 const PHONE_APP: u32 = 1;
 const MAX_PLACEMENTS: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct ProgramInfo {
+    size: u64,
+    modified: SystemTime,
+    is_program: bool,
+    logo: Option<AppLogo>,
+}
 
 pub(super) struct Desktop {
     size: u32,
@@ -29,6 +39,8 @@ pub(super) struct Desktop {
     positions: HashMap<PathBuf, Point>,
     selection: Vec<PathBuf>,
     gesture: Option<(Point, Point, Option<PathBuf>)>,
+    programs: HashMap<PathBuf, ProgramInfo>,
+    deterministic: bool,
 }
 
 impl Default for Desktop {
@@ -42,6 +54,8 @@ impl Default for Desktop {
             positions: HashMap::new(),
             selection: Vec::new(),
             gesture: None,
+            programs: HashMap::new(),
+            deterministic: std::env::var_os("CRYSTAL_DETERMINISTIC").is_some(),
         }
     }
 }
@@ -152,8 +166,8 @@ impl Lattice {
                 let item = self
                     .desktop_items()
                     .into_iter()
-                    .find(|(_, _, _, _, at, size)| inside(point, *at, *size))
-                    .and_then(|(path, _, _, shortcut, _, _)| (!shortcut).then_some(path));
+                    .find(|item| inside(point, item.at, item.size))
+                    .and_then(|item| (!item.shortcut).then_some(item.path));
                 // Finishing an edit on the same icon requires a click elsewhere.
                 let desk = self.desktop.as_mut().unwrap();
                 if item
@@ -183,13 +197,13 @@ impl Lattice {
         if item.is_none() && (moved || done) {
             desk.selection = items
                 .iter()
-                .filter_map(|(path, _, _, shortcut, at, size)| {
-                    let x = at.x + size * 0.5;
-                    let y = at.y + size * 0.5;
-                    (!shortcut
+                .filter_map(|item| {
+                    let x = item.at.x + item.size * 0.5;
+                    let y = item.at.y + item.size * 0.5;
+                    (!item.shortcut
                         && (origin.x.min(point.x)..=origin.x.max(point.x)).contains(&x)
                         && (origin.y.min(point.y)..=origin.y.max(point.y)).contains(&y))
-                    .then(|| path.clone())
+                    .then(|| item.path.clone())
                 })
                 .collect();
             self.selected = desk.selection.first().cloned();
@@ -198,9 +212,10 @@ impl Lattice {
             if moved
                 && let Some(path) = item.as_ref()
                 && (desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(path))
-                && let Some((_, _, _, _, at, size)) = items.iter().find(|item| &item.0 == path)
+                && let Some(found) = items.iter().find(|item| &item.path == path)
             {
-                let size = *size;
+                let size = found.size;
+                let at = found.at;
                 let snap = |v: f32| {
                     if self.config.current().desktop_snap_to_grid {
                         (v / size).round() * size
@@ -218,6 +233,48 @@ impl Lattice {
             }
             desk.gesture = None;
         }
+    }
+
+    pub(super) fn refresh_desktop_programs(&mut self, force: bool) {
+        let Some(desk) = self.desktop.as_mut() else {
+            return;
+        };
+        if force {
+            desk.programs.clear();
+        }
+        let config = self.config.current();
+        let deterministic = desk.deterministic;
+        let mut next = HashMap::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            if entry.directory {
+                continue;
+            }
+            if let Some(cached) = desk.programs.get(&entry.path)
+                && cached.size == entry.size
+                && cached.modified == entry.modified
+            {
+                next.insert(entry.path.clone(), cached.clone());
+                continue;
+            }
+            let info = match runner::find(config, &entry.path) {
+                Some(found) => ProgramInfo {
+                    size: entry.size,
+                    modified: entry.modified,
+                    is_program: true,
+                    logo: (!deterministic)
+                        .then(|| appicon::for_program(found, &entry.path))
+                        .flatten(),
+                },
+                None => ProgramInfo {
+                    size: entry.size,
+                    modified: entry.modified,
+                    is_program: false,
+                    logo: None,
+                },
+            };
+            next.insert(entry.path.clone(), info);
+        }
+        desk.programs = next;
     }
 
     pub(super) fn desktop_items(&self) -> Vec<DesktopItem> {
@@ -243,7 +300,14 @@ impl Lattice {
         }
         let mut layers = vec![background];
         if desk.shown {
-            for (path, name, glyph, shortcut, at, size) in self.desktop_items() {
+            for item in self.desktop_items() {
+                let path = item.path;
+                let name = item.name;
+                let glyph = item.glyph;
+                let logo = item.logo;
+                let shortcut = item.shortcut;
+                let at = item.at;
+                let size = item.size;
                 let menu = Msg::Context(
                     if shortcut {
                         Target::Shortcut(path.clone())
@@ -256,6 +320,7 @@ impl Lattice {
                     .clipboard
                     .as_ref()
                     .is_some_and(|(item, cut)| *cut && item == &path);
+                let opacity = if cut { 0.5 } else { 1.0 };
                 let label = self
                     .rename
                     .as_ref()
@@ -264,28 +329,29 @@ impl Lattice {
                         || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
                         |(_, edit)| edit.view().on_click(Msg::Inside),
                     );
+                let icon_size = (size * 0.42).round();
+                let visual = if let Some(logo) = logo {
+                    Node::app_logo(AppLogoView::new(logo, icon_size).with_opacity(opacity))
+                } else if glyph == I::Folder {
+                    folder_icon(
+                        self.emblem(&path),
+                        icon_size,
+                        ColorToken::Text,
+                        ColorToken::Window,
+                        opacity,
+                    )
+                } else {
+                    Node::icon(
+                        Icon::new(glyph)
+                            .with_size(size * 0.42)
+                            .with_opacity(opacity),
+                    )
+                };
                 let node = Node::panel_box(
                     PanelBox::new(Node::column(
-                        Column::new(vec![
-                            if glyph == I::Folder {
-                                folder_icon(
-                                    self.emblem(&path),
-                                    (size * 0.42).round(),
-                                    ColorToken::Text,
-                                    ColorToken::Window,
-                                    if cut { 0.5 } else { 1.0 },
-                                )
-                            } else {
-                                Node::icon(
-                                    Icon::new(glyph)
-                                        .with_size(size * 0.42)
-                                        .with_opacity(if cut { 0.5 } else { 1.0 }),
-                                )
-                            },
-                            label,
-                        ])
-                        .with_align(Align::Center)
-                        .with_gap(4.0),
+                        Column::new(vec![visual, label])
+                            .with_align(Align::Center)
+                            .with_gap(4.0),
                     ))
                     .with_padding(Insets::all(6.0))
                     .with_radii(Radii::uniform(12.0))
@@ -359,7 +425,27 @@ impl Lattice {
     }
 }
 
-type DesktopItem = (PathBuf, String, I, bool, Point, f32);
+pub(super) struct DesktopItem {
+    path: PathBuf,
+    name: String,
+    glyph: I,
+    logo: Option<AppLogo>,
+    shortcut: bool,
+    at: Point,
+    size: f32,
+}
+
+/// For programs on the desktop, hides everything from the final `.` onward
+/// (unless the only `.` is a leading dot on a hidden file).
+fn display_name(name: &str, is_program: bool) -> String {
+    if is_program
+        && let Some((stem, _)) = name.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        return stem.to_owned();
+    }
+    name.to_owned()
+}
 
 fn items(desk: &Desktop, files: &[super::Entry], trash: &std::path::Path) -> Vec<DesktopItem> {
     let size = [76.0, 96.0, 120.0][desk.size as usize];
@@ -368,25 +454,37 @@ fn items(desk: &Desktop, files: &[super::Entry], trash: &std::path::Path) -> Vec
         .floor()
         .max(1.0) as usize;
     let cols = ((desk.output.0 as f32 - 16.0) / size).floor().max(1.0) as usize;
-    std::iter::once((trash.to_path_buf(), "Trash".into(), I::TrashCan, true))
+    std::iter::once((trash.to_path_buf(), "Trash".into(), I::TrashCan, None, true))
         .chain(files.iter().take(rows * cols).map(|e| {
-            (
-                e.path.clone(),
-                e.name.clone(),
-                view::glyph(&e.path, e.directory),
-                false,
-            )
+            let program = (!e.directory).then(|| desk.programs.get(&e.path)).flatten();
+            let is_program = program.is_some_and(|info| info.is_program);
+            let name = display_name(&e.name, is_program);
+            let logo = program.and_then(|info| info.logo.clone());
+            let glyph = if is_program {
+                icon::app_glyph(&name).0
+            } else {
+                view::glyph(&e.path, e.directory)
+            };
+            (e.path.clone(), name, glyph, logo, false)
         }))
         .take(rows * cols)
         .enumerate()
-        .map(|(i, (path, name, glyph, shortcut))| {
+        .map(|(i, (path, name, glyph, logo, shortcut))| {
             let point = desk.positions.get(&path).copied().unwrap_or_else(|| {
                 Point::new(
                     8.0 + (i / rows) as f32 * size,
                     top + (i % rows) as f32 * size,
                 )
             });
-            (path, name, glyph, shortcut, point, size)
+            DesktopItem {
+                path,
+                name,
+                glyph,
+                logo,
+                shortcut,
+                at: point,
+                size,
+            }
         })
         .collect()
 }
@@ -419,29 +517,93 @@ mod tests {
         let trash = PathBuf::from("/home/user/.local/share/Trash/files");
         let empty = items(&desk, &[], &trash);
         assert_eq!(empty.len(), 1);
-        assert_eq!(empty[0].0, trash);
-        assert_eq!(empty[0].1, "Trash");
-        assert!(empty[0].3);
+        assert_eq!(empty[0].path, trash);
+        assert_eq!(empty[0].name, "Trash");
+        assert!(empty[0].shortcut);
 
         let entries = vec![
             super::super::Entry {
                 name: "Screenshots".into(),
                 path: PathBuf::from("/home/user/Desktop/Screenshots"),
                 directory: true,
+                size: 0,
                 modified: UNIX_EPOCH,
             },
             super::super::Entry {
                 name: "todo.txt".into(),
                 path: PathBuf::from("/home/user/Desktop/todo.txt"),
                 directory: false,
+                size: 12,
                 modified: UNIX_EPOCH,
             },
         ];
         let listed = items(&desk, &entries, &trash);
-        let names: Vec<_> = listed.iter().map(|item| item.1.as_str()).collect();
+        let names: Vec<_> = listed.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, ["Trash", "Screenshots", "todo.txt"]);
-        assert!(listed[0].3);
-        assert!(!listed[1].3);
-        assert!(!listed[2].3);
+        assert!(listed[0].shortcut);
+        assert!(!listed[1].shortcut);
+        assert!(!listed[2].shortcut);
+    }
+
+    #[test]
+    fn desktop_hides_program_extension_and_attaches_logo() {
+        let mut desk = Desktop {
+            output: (1280, 720),
+            ..Desktop::default()
+        };
+        let trash = PathBuf::from("/home/user/.local/share/Trash/files");
+        let app_path = PathBuf::from("/home/user/Desktop/Obsidian.v1.AppImage");
+        let note_path = PathBuf::from("/home/user/Desktop/notes.txt");
+        let logo = AppLogo {
+            width: 2,
+            height: 2,
+            pixels: vec![0xff10_2030; 4].into(),
+        };
+        desk.programs.insert(
+            app_path.clone(),
+            ProgramInfo {
+                size: 100,
+                modified: UNIX_EPOCH,
+                is_program: true,
+                logo: Some(logo.clone()),
+            },
+        );
+        desk.programs.insert(
+            note_path.clone(),
+            ProgramInfo {
+                size: 20,
+                modified: UNIX_EPOCH,
+                is_program: false,
+                logo: None,
+            },
+        );
+        let entries = vec![
+            super::super::Entry {
+                name: "Obsidian.v1.AppImage".into(),
+                path: app_path,
+                directory: false,
+                size: 100,
+                modified: UNIX_EPOCH,
+            },
+            super::super::Entry {
+                name: "notes.txt".into(),
+                path: note_path,
+                directory: false,
+                size: 20,
+                modified: UNIX_EPOCH,
+            },
+        ];
+        let listed = items(&desk, &entries, &trash);
+        assert_eq!(listed[1].name, "Obsidian.v1");
+        assert_eq!(listed[1].logo, Some(logo));
+        assert_eq!(listed[2].name, "notes.txt");
+        assert_eq!(listed[2].logo, None);
+
+        assert_eq!(display_name("Spotify.desktop", true), "Spotify");
+        assert_eq!(display_name("Setup.EXE", true), "Setup");
+        assert_eq!(display_name("tool", true), "tool");
+        assert_eq!(display_name(".hidden", true), ".hidden");
+        assert_eq!(display_name(".hidden.sh", true), ".hidden");
+        assert_eq!(display_name("notes.txt", false), "notes.txt");
     }
 }

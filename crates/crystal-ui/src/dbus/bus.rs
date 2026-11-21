@@ -263,6 +263,34 @@ impl Bus {
         )
     }
 
+    /// Requests a well-known bus name (`org.freedesktop.DBus.RequestName`).
+    pub fn request_name(&mut self, name: &str, flags: u32) -> io::Result<u32> {
+        self.call(
+            DBUS,
+            "/org/freedesktop/DBus",
+            DBUS,
+            "RequestName",
+            &[Value::str(name), Value::U32(flags)],
+        )
+    }
+
+    /// Emits a D-Bus signal on `path`, `interface`, and `member`.
+    pub fn signal(
+        &mut self,
+        path: &str,
+        interface: &str,
+        member: &str,
+        args: &[Value],
+    ) -> io::Result<()> {
+        let fields = vec![
+            (1, Value::path(path)),
+            (2, Value::str(interface)),
+            (3, Value::str(member)),
+        ];
+        self.send(Kind::Signal, NO_REPLY_EXPECTED, fields, args)
+            .map(|_| ())
+    }
+
     pub fn reply(&mut self, call: &Message, args: &[Value]) -> io::Result<()> {
         let fields = vec![
             (5, Value::U32(call.serial)),

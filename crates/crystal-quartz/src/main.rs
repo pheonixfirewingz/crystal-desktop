@@ -22,6 +22,7 @@ use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{EditorPointer, TextField};
 use crystal_ui::{App, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options};
+use std::collections::HashSet;
 use std::io;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -99,6 +100,8 @@ pub enum Msg {
     ToggleLogicalProcessors,
     SortBy(SortColumn),
     SelectPid(u32),
+    ToggleGroup(String),
+    CollapseAllGroups,
     GoToDetails(u32),
     SignalSelected(ProcessSignal),
     CopySelectedCmd,
@@ -119,6 +122,7 @@ pub struct Quartz {
     pub sort_column: SortColumn,
     pub sort_ascending: bool,
     pub selected_pid: Option<u32>,
+    pub expanded_groups: HashSet<String>,
     pub speed: UpdateSpeed,
     pub telemetry: TelemetryState,
     pub search: TextField,
@@ -153,6 +157,7 @@ impl Quartz {
             sort_column: SortColumn::Cpu,
             sort_ascending: false,
             selected_pid: None,
+            expanded_groups: HashSet::new(),
             speed,
             telemetry,
             search: TextField::new(String::new()),
@@ -280,6 +285,16 @@ impl App for Quartz {
             }
             Msg::SelectPid(pid) => {
                 self.selected_pid = Some(pid);
+                Redraw::View
+            }
+            Msg::ToggleGroup(name) => {
+                if !self.expanded_groups.remove(&name) {
+                    self.expanded_groups.insert(name);
+                }
+                Redraw::View
+            }
+            Msg::CollapseAllGroups => {
+                self.expanded_groups.clear();
                 Redraw::View
             }
             Msg::GoToDetails(pid) => {
@@ -593,6 +608,10 @@ mod tests {
         assert!(!app.sort_ascending);
         app.update(Msg::SortBy(SortColumn::Memory), &mut cx);
         assert!(app.sort_ascending);
+        app.update(Msg::ToggleGroup("Firefox".into()), &mut cx);
+        assert!(app.expanded_groups.contains("Firefox"));
+        app.update(Msg::ToggleGroup("Firefox".into()), &mut cx);
+        assert!(!app.expanded_groups.contains("Firefox"));
     }
 
     #[test]

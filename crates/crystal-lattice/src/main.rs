@@ -153,6 +153,7 @@ impl Lattice {
         {
             self.selected = None;
         }
+        self.refresh_desktop_programs(false);
         Ok(())
     }
 
@@ -621,6 +622,7 @@ impl App for Lattice {
                         let _ = self.reload();
                     }
                 }
+                self.refresh_desktop_programs(true);
                 return Redraw::View;
             }
             return Redraw::None;

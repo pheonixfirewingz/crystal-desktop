@@ -107,7 +107,7 @@ pub struct ProcessRow {
     pub is_app: bool,
 }
 
-/// Processes grouped by application name (Windows Task Manager Processes view).
+/// Processes grouped by application / process-tree root (Windows Task Manager Processes view).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessGroup {
     pub name: String,
@@ -121,6 +121,46 @@ pub struct ProcessGroup {
     pub threads: u32,
     pub count: usize,
     pub members: Vec<ProcessRow>,
+}
+
+/// Returns a clean, Windows Task Manager-style label for a subprocess inside an
+/// expanded group (e.g. `GPU Process`, `Renderer`, `Network Service`, or its name).
+pub fn subprocess_label(p: &ProcessRow, group_name: &str) -> String {
+    let cmd = &p.cmdline;
+    if let Some(kind) = cmd
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("--type="))
+    {
+        let role = match kind {
+            "gpu-process" => "GPU Process",
+            "renderer" => "Renderer",
+            "zygote" => "Zygote",
+            "utility" => {
+                if cmd.contains("NetworkService") {
+                    "Network Service"
+                } else if cmd.contains("AudioService") {
+                    "Audio Service"
+                } else if cmd.contains("StorageService") {
+                    "Storage Service"
+                } else {
+                    "Utility Process"
+                }
+            }
+            other => other,
+        };
+        return format!("{role} (PID {})", p.pid);
+    }
+    if cmd.contains("acp-mcp-bridge") {
+        return format!("MCP Bridge (PID {})", p.pid);
+    }
+    if cmd.contains("dist/bin.mjs") || cmd.contains("server/dist") {
+        return format!("Server (PID {})", p.pid);
+    }
+    if p.name.eq_ignore_ascii_case(group_name) {
+        format!("Main Process (PID {})", p.pid)
+    } else {
+        format!("{} (PID {})", p.name, p.pid)
+    }
 }
 
 /// Cumulative resource usage per application for the App history tab.
@@ -772,6 +812,15 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
     if p.name == "crystal-quartz" {
         return ("Quartz".into(), "crystal.quartz".into(), true);
     }
+    let lower_name = p.name.to_lowercase();
+    let lower_cmd = p.cmdline.to_lowercase();
+    if lower_name.starts_with("t3code")
+        || lower_name.starts_with("t3-code")
+        || lower_cmd.contains("t3-code")
+        || lower_cmd.contains("/t3code")
+    {
+        return ("T3 Code".into(), "t3code".into(), true);
+    }
     let matched = apps.iter().find(|app| {
         app.command.first().is_some_and(|cmd| {
             let base = cmd.rsplit('/').next().unwrap_or(cmd);
@@ -782,28 +831,85 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
         return (app.name.clone(), app.id.clone(), true);
     }
     let is_user_gui = p.uid == my_uid
-        && (p.cmdline.contains("firefox")
-            || p.cmdline.contains("chrom")
-            || p.cmdline.contains("code")
-            || p.cmdline.contains("alacritty")
-            || p.cmdline.contains("kitty")
-            || p.cmdline.contains("crystal-"));
+        && (lower_cmd.contains("firefox")
+            || lower_cmd.contains("chrom")
+            || lower_cmd.contains("electron")
+            || lower_cmd.contains("ozone-platform")
+            || lower_cmd.contains(".appimage")
+            || lower_cmd.contains("code")
+            || lower_cmd.contains("alacritty")
+            || lower_cmd.contains("kitty")
+            || lower_cmd.contains("crystal-"));
     (p.name.clone(), p.name.clone(), is_user_gui)
 }
 
-/// Groups individual processes by application name, summing CPU, memory, disk,
-/// and thread counts (just like Windows Task Manager's Processes tab).
+/// Session/init boundaries that launch user applications and should NOT absorb
+/// those applications as subprocesses in the Processes tree.
+fn is_session_boundary(p: &ProcessRow) -> bool {
+    p.pid <= 1
+        || matches!(
+            p.name.as_str(),
+            "systemd"
+                | "init"
+                | "crystal-comp"
+                | "crystal-shell"
+                | "crystal-lattice"
+                | "dbus-daemon"
+                | "dbus-broker"
+                | "sshd"
+                | "login"
+                | "gdm-wayland-ses"
+                | "sddm-helper"
+                | "greetd"
+        )
+}
+
+/// Groups processes into compacted application/process trees by walking `ppid`
+/// up to the nearest non-session root ancestor, then merging same-named groups
+/// (e.g. T3 Code + its Electron renderer/GPU/utility/antigravity/resource-monitor
+/// children all compact under one `T3 Code (N)` dropdown).
 pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
+    let by_pid: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
+
+    // For each row, walk `ppid` up to find its highest non-boundary ancestor.
+    // Don't absorb standalone Crystal apps (like Quartz/Onyx/Lattice) under another app.
+    let resolve_root = |start_idx: usize| -> usize {
+        let start = &rows[start_idx];
+        if start.app_key.starts_with("crystal.") || is_session_boundary(start) {
+            return start_idx;
+        }
+        let mut cur = start_idx;
+        let mut best_root = start_idx;
+        for _ in 0..16 {
+            let ppid = rows[cur].ppid;
+            if ppid <= 1 || ppid == rows[cur].pid {
+                break;
+            }
+            let Some(&parent_idx) = by_pid.get(&ppid) else {
+                break;
+            };
+            let parent = &rows[parent_idx];
+            if is_session_boundary(parent) {
+                break;
+            }
+            cur = parent_idx;
+            best_root = parent_idx;
+        }
+        best_root
+    };
+
     let mut map: HashMap<String, ProcessGroup> = HashMap::new();
-    for row in rows {
+    for (idx, row) in rows.iter().enumerate() {
+        let root = &rows[resolve_root(idx)];
+        let group_name = root.display_name.clone();
         let entry = map
-            .entry(row.display_name.clone())
+            .entry(group_name.clone())
             .or_insert_with(|| ProcessGroup {
-                name: row.display_name.clone(),
-                app_key: row.app_key.clone(),
-                is_app: row.is_app,
-                primary_pid: row.pid,
-                state: row.state,
+                name: group_name,
+                app_key: root.app_key.clone(),
+                is_app: root.is_app,
+                primary_pid: root.pid,
+                state: root.state,
                 cpu_percent: 0.0,
                 memory_kib: 0,
                 disk_bps: 0,
@@ -812,6 +918,9 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
                 members: Vec::new(),
             });
         entry.is_app |= row.is_app;
+        if row.pid == root.pid {
+            entry.primary_pid = root.pid;
+        }
         if row.state == ProcessState::Running {
             entry.state = ProcessState::Running;
         }
@@ -1184,6 +1293,96 @@ mod tests {
         assert_eq!(groups[0].memory_kib, 500_000);
         assert_eq!(groups[0].threads, 20);
         assert_eq!(groups[0].state, ProcessState::Running);
+    }
+
+    #[test]
+    fn compacts_t3code_subprocess_tree_by_ppid() {
+        let rows = vec![
+            ProcessRow {
+                pid: 100,
+                ppid: 1,
+                uid: 1000,
+                name: "crystal-lattice".into(),
+                display_name: "Lattice".into(),
+                app_key: "crystal.lattice".into(),
+                cmdline: "crystal-lattice --desktop".into(),
+                state: ProcessState::Sleeping,
+                cpu_percent: 0.1,
+                memory_kib: 10_000,
+                disk_bps: 0,
+                threads: 1,
+                is_app: true,
+            },
+            ProcessRow {
+                pid: 200,
+                ppid: 100,
+                uid: 1000,
+                name: "t3code".into(),
+                display_name: "T3 Code".into(),
+                app_key: "t3code".into(),
+                cmdline: "/tmp/.mount_T3-Code/t3code".into(),
+                state: ProcessState::Sleeping,
+                cpu_percent: 1.0,
+                memory_kib: 150_000,
+                disk_bps: 0,
+                threads: 10,
+                is_app: true,
+            },
+            ProcessRow {
+                pid: 201,
+                ppid: 200,
+                uid: 1000,
+                name: "t3code".into(),
+                display_name: "T3 Code".into(),
+                app_key: "t3code".into(),
+                cmdline: "/tmp/.mount_T3-Code/t3code --type=gpu-process".into(),
+                state: ProcessState::Running,
+                cpu_percent: 3.0,
+                memory_kib: 80_000,
+                disk_bps: 0,
+                threads: 6,
+                is_app: true,
+            },
+            ProcessRow {
+                pid: 202,
+                ppid: 200,
+                uid: 1000,
+                name: "antigravity".into(),
+                display_name: "antigravity".into(),
+                app_key: "antigravity".into(),
+                cmdline: "antigravity acp".into(),
+                state: ProcessState::Sleeping,
+                cpu_percent: 2.0,
+                memory_kib: 120_000,
+                disk_bps: 0,
+                threads: 8,
+                is_app: false,
+            },
+            ProcessRow {
+                pid: 203,
+                ppid: 202,
+                uid: 1000,
+                name: "t3-resource-mon".into(),
+                display_name: "t3-resource-mon".into(),
+                app_key: "t3-resource-mon".into(),
+                cmdline: "/tmp/.mount_T3-Code/resources/t3-resource-monitor".into(),
+                state: ProcessState::Sleeping,
+                cpu_percent: 0.2,
+                memory_kib: 5_000,
+                disk_bps: 0,
+                threads: 2,
+                is_app: false,
+            },
+        ];
+        let groups = group_processes(&rows);
+        let t3 = groups.iter().find(|g| g.name == "T3 Code").unwrap();
+        assert!(t3.is_app);
+        assert_eq!(t3.count, 4);
+        assert_eq!(t3.memory_kib, 355_000);
+        assert_eq!(
+            subprocess_label(&rows[2], "T3 Code"),
+            "GPU Process (PID 201)"
+        );
     }
 
     #[test]
