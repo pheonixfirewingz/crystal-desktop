@@ -260,7 +260,13 @@ Network exposes live Airplane mode (rfkill), Ethernet link state, primary
 connection, host name, and IP address (netlink). Sound uses the PulseAudio /
 PipeWire-Pulse mixer live for output volume, output mute, output device
 selection, input device selection, input volume, and microphone mute, reacting
-to server subscription events. Displays reads the native DRM panel mode, sets
+to server subscription events. The volume sliders apply while dragged. Alert
+sound and volume feedback are stored as the `alert_sound` and
+`volume_feedback` preferences and played by the shell: the sounds are
+synthesized, uploaded once to the server's sample cache, and played by name,
+so no audio files ship and no client keeps them resident. Choosing an alert
+previews it. Mono audio has no native provider yet and is left out of the
+native page. Displays reads the native DRM panel mode, sets
 backlight brightness directly in sysfs or via `systemd-logind`'s `SetBrightness`
 when sysfs is root-owned, and applies the idle screen-off timeout live in the
 compositor. Battery updates on power-supply uevents for charge, time left,

@@ -12,7 +12,7 @@ use crate::geom::{Constraints, Insets, Radii, Rect, Scale, Size};
 use crate::icon::{IconCache, IconName};
 use crate::layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack};
 use crate::text::{TextEngine, TextStyle};
-use crate::theme::{ColorToken, Theme};
+use crate::theme::{ColorToken, Theme, WidgetGlass};
 use crate::tree::{Node, WidgetState};
 use crate::widgets::menu::header;
 use crate::widgets::overlays::{placed, scrim};
@@ -568,7 +568,8 @@ impl FileChooser {
         };
         let picture = Node::panel_box(
             PanelBox::new(picture.fill_width().fill_height())
-                .with_background(ColorToken::Window2)
+                .with_background(ColorToken::WindowPanel)
+                .with_border(ColorToken::Edge)
                 .with_radii(Radii::uniform(10.0)),
         )
         .width_px(PREVIEW_WIDTH)
@@ -706,8 +707,7 @@ impl FileChooser {
         let radius = if compact { 0.0 } else { 18.0 };
         let card = Node::panel_box(
             PanelBox::new(Node::column(Column::new(children).with_gap(gap)))
-                .with_background(ColorToken::Window)
-                .with_border(ColorToken::Edge)
+                .with_glass(WidgetGlass::Glass { floating: !compact })
                 .with_radii(Radii::uniform(radius))
                 .with_padding(Insets::all(padding)),
         )

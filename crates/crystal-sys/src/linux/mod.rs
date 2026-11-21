@@ -51,6 +51,18 @@ pub mod fs {
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
         std::os::unix::fs::FileTypeExt::is_socket(kind)
     }
+
+    pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
+        std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
+    }
+
+    pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        let mode = permissions.mode();
+        permissions.set_mode(mode | (mode & 0o444) >> 2);
+        std::fs::set_permissions(path, permissions)
+    }
 }
 
 pub mod shm {

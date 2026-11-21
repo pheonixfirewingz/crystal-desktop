@@ -218,6 +218,7 @@ fn result_row(shell: &Shell, item: Item, selected: bool) -> Node<Msg> {
                 selected,
                 msg,
             )
+            .on_secondary(Msg::StartAppMenu(app.id.clone()))
         }
         Item::Action(action) => {
             let info = action_info(action);
@@ -259,13 +260,16 @@ fn idle_body(shell: &Shell, compact: bool) -> Node<Msg> {
             };
             let app = &shell.apps[index];
             let (glyph, color) = app_glyph(&app.id);
-            Some(app_tile(
-                glyph,
-                color,
-                &app.name,
-                shell.start.selection == Some(position),
-                Msg::Run(*item),
-            ))
+            Some(
+                app_tile(
+                    glyph,
+                    color,
+                    &app.name,
+                    shell.start.selection == Some(position),
+                    Msg::Run(*item),
+                )
+                .on_secondary(Msg::StartAppMenu(app.id.clone())),
+            )
         })
         .collect::<Vec<_>>();
     let count = tiles.len();

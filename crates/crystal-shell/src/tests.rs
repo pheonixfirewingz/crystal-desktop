@@ -105,6 +105,11 @@ fn test_shell(name: &str) -> Shell {
         notifications: Notifications::default(),
         banner_mapped: false,
         banner_fade: Fade::settled(0.0),
+        osd: None,
+        osd_mapped: false,
+        osd_fade: Fade::settled(0.0),
+        unsaved_volume: None,
+        unsaved_brightness: None,
         notification_rx: None,
         notification_waker: Arc::new(crystal_sys::poll::Waker::new().unwrap()),
         notification_filter: Arc::new(crystal_ui::dbus::NotificationFilter::default()),
@@ -112,6 +117,7 @@ fn test_shell(name: &str) -> Shell {
         children: Vec::new(),
         next_minute: next_minute_boundary(),
         next_frame: None,
+        next_usage: None,
         wallpaper_applied: None,
         sent_panel: None,
         pending_open: None,
@@ -167,6 +173,79 @@ fn taskbar_shows_app_logos_and_falls_back_to_glyphs() {
     assert!(matches!(icon("no-logo"), AppIcon::Glyph(..)));
     // Crystal's own apps keep their glyphs.
     assert!(matches!(icon("crystal.onyx"), AppIcon::Glyph(..)));
+}
+
+#[test]
+fn taskbar_pins_follow_the_config_and_match_program_windows() {
+    let mut shell = test_shell("taskbar-pins");
+    let keys = |shell: &Shell| -> Vec<String> {
+        taskbar::items(shell)
+            .into_iter()
+            .map(|item| item.key)
+            .collect()
+    };
+    // Beryl is pinned by default but not installed in the test shell.
+    assert_eq!(
+        keys(&shell),
+        ["crystal.onyx", "crystal.lattice", "crystal.refract"]
+    );
+    let directory = shell.config.path().parent().unwrap().to_path_buf();
+    let program = directory.join("Obsidian-1.5.AppImage");
+    std::fs::write(&program, b"\x7fELF").unwrap();
+    let program = program.to_str().unwrap().to_owned();
+    let missing = directory.join("Gone.AppImage");
+    let mut config = shell.config.current().clone();
+    config.taskbar_pins = vec![
+        "crystal.lattice".into(),
+        program.clone(),
+        missing.to_str().unwrap().into(),
+        "not-installed".into(),
+    ];
+    shell.config.save(config).unwrap();
+    // Missing files and unknown apps are skipped; Onyx's open window keeps
+    // it on the bar after the pins.
+    assert_eq!(
+        keys(&shell),
+        ["crystal.lattice", program.as_str(), "crystal.onyx"]
+    );
+    assert_eq!(
+        taskbar::display_name(&shell, &program),
+        "Obsidian-1.5.AppImage"
+    );
+    shell.windows.push(Window {
+        client: 8,
+        surface: 4,
+        workspace: 0,
+        minimized: false,
+        title: "Vault".into(),
+        app_id: "md.obsidian.Obsidian".into(),
+        floating: false,
+        maximized: false,
+        fullscreen: false,
+    });
+    // The program's window joins its pin rather than adding an item.
+    assert_eq!(
+        keys(&shell),
+        ["crystal.lattice", program.as_str(), "crystal.onyx"]
+    );
+    assert_eq!(shell.taskbar_windows(&program).len(), 1);
+    let labels = |spec: crystal_ui::widgets::MenuSpec<menu::Action>| -> Vec<String> {
+        spec.items
+            .iter()
+            .filter_map(|item| match item {
+                crystal_ui::widgets::MenuItem::Action(action) => Some(action.label.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        labels(menu::taskbar_app(&shell, &program)),
+        ["New window", "Unpin from taskbar", "Close window"]
+    );
+    assert_eq!(
+        labels(menu::taskbar_app(&shell, "crystal.onyx")),
+        ["New window", "Pin to taskbar", "Close window"]
+    );
 }
 
 #[test]
@@ -1171,4 +1250,169 @@ fn clipboard_history_panel_renders_navigates_and_sends_paste_pin_delete_clear() 
         &mut key_cx,
     );
     assert_eq!(shell.panel(), None);
+}
+
+fn media_key(shell: &mut Shell, key: u32, cx: &mut UpdateCx) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&key.to_ne_bytes());
+    shell.on_protocol(protocol::SHELL_EVT_MEDIA_KEY, &body, cx);
+}
+
+#[test]
+fn media_keys_step_volume_and_brightness_and_show_the_osd() {
+    let mut shell = test_shell("media-keys");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    assert_eq!(shell.volume(), 60);
+
+    media_key(&mut shell, crate::osd::KEY_VOLUME_UP, &mut cx);
+    assert_eq!(shell.volume(), 65);
+    let osd = shell.osd.unwrap();
+    assert_eq!(
+        (osd.kind, osd.level, osd.muted),
+        (crate::osd::Kind::Volume, 65, false)
+    );
+    assert_eq!(cx.opened(), [OSD]);
+
+    // Further presses update the showing OSD and push its deadline back.
+    let first = osd.deadline.unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let mut cx = UpdateCx::detached(TASKBAR);
+    media_key(&mut shell, crate::osd::KEY_MUTE, &mut cx);
+    assert!(cx.opened().is_empty());
+    assert!(shell.status.muted());
+    assert_eq!(shell.osd.unwrap().text(), "Muted");
+    assert!(shell.osd.unwrap().deadline.unwrap() > first);
+    media_key(&mut shell, crate::osd::KEY_VOLUME_DOWN, &mut cx);
+    assert_eq!((shell.volume(), shell.status.muted()), (60, true));
+    media_key(&mut shell, crate::osd::KEY_VOLUME_UP, &mut cx);
+    assert_eq!((shell.volume(), shell.status.muted()), (65, false));
+
+    media_key(&mut shell, crate::osd::KEY_BRIGHTNESS_DOWN, &mut cx);
+    assert_eq!(shell.brightness(), 75);
+    assert_eq!(shell.osd.unwrap().kind, crate::osd::Kind::Brightness);
+
+    if let Some(mut s) = surface(
+        (crate::osd::WIDTH + SHADOW_SIDE as u32 * 2, 120),
+        Tokens::default(),
+    ) {
+        let frame = s.render_node(crate::osd::view(shell.osd.as_ref()));
+        assert!(!frame.damage.is_empty());
+    }
+
+    // The deadline fades it out (instantly with motion off), closes the
+    // surface, and only then saves the levels.
+    assert_eq!(shell.quick().volume, 60);
+    let deadline = shell.osd.unwrap().deadline.unwrap();
+    assert_eq!(shell.next_deadline(), Some(deadline.min(shell.next_minute)));
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(deadline, &mut cx);
+    assert_eq!(cx.closed(), [OSD]);
+    assert!(shell.osd.is_none());
+    assert_eq!((shell.quick().volume, shell.quick().brightness), (65, 75));
+}
+
+#[test]
+fn media_keys_without_an_audio_server_say_so() {
+    let mut shell = test_shell("media-keys-none");
+    shell.status.sink = None;
+    shell.status.brightness = None;
+    let mut cx = UpdateCx::detached(TASKBAR);
+    media_key(&mut shell, crate::osd::KEY_VOLUME_UP, &mut cx);
+    assert_eq!(shell.osd.unwrap().text(), "No sound output");
+    media_key(&mut shell, crate::osd::KEY_BRIGHTNESS_UP, &mut cx);
+    assert_eq!(shell.osd.unwrap().text(), "No adjustable backlight");
+    // Unknown codes are ignored.
+    media_key(&mut shell, 30, &mut cx);
+    assert_eq!(shell.osd.unwrap().kind, crate::osd::Kind::NoBacklight);
+}
+
+#[test]
+fn taskbar_click_minimizes_and_restores_in_tiling_and_start_right_click_opens_menu() {
+    let mut shell = test_shell("taskbar-minimize-restore");
+    shell.output = (1920, 1080);
+    shell.layout = LAYOUT_TILING;
+    shell.workspace = 0;
+    shell.focus = (7, 1);
+    shell.windows.clear();
+    shell.windows.push(Window {
+        client: 7,
+        surface: 1,
+        workspace: 0,
+        minimized: false,
+        title: "Onyx".into(),
+        app_id: "crystal.onyx".into(),
+        floating: false,
+        maximized: false,
+        fullscreen: false,
+    });
+
+    // Clicking an open focused app in tiling layout minimizes it.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.taskbar_click("crystal.onyx", &mut cx);
+    assert_eq!(
+        cx.shell_requests()
+            .iter()
+            .map(|(op, _)| *op)
+            .collect::<Vec<_>>(),
+        [protocol::SHELL_REQ_MINIMIZE]
+    );
+
+    // Once minimized, clicking its icon restores (activates) it.
+    shell.windows[0].minimized = true;
+    shell.focus = (0, 0);
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.taskbar_click("crystal.onyx", &mut cx);
+    assert_eq!(
+        cx.shell_requests()
+            .iter()
+            .map(|(op, _)| *op)
+            .collect::<Vec<_>>(),
+        [protocol::SHELL_REQ_ACTIVATE]
+    );
+
+    // Right-clicking an app in Start opens its app menu (pin/unpin + close).
+    let mut cx = UpdateCx::detached(START);
+    shell.update(Msg::StartAppMenu("crystal.onyx".into()), &mut cx);
+    assert!(shell.menu.is_some());
+    assert_eq!(cx.opened(), [MENU]);
+}
+
+#[test]
+fn usage_panel_and_tray_auto_update_on_desktop() {
+    let mut shell = test_shell("usage-live");
+    shell.deterministic = false;
+    shell.output = (1920, 1080);
+
+    // Opening the usage panel arms a 2-second refresh deadline.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::UsageButton, &mut cx);
+    let first = shell
+        .next_usage
+        .expect("opening usage panel must arm live refresh");
+    assert_eq!(shell.next_deadline(), Some(first.min(shell.next_minute)));
+
+    // Firing the deadline while open reschedules the next sample.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(first, &mut cx);
+    let second = shell
+        .next_usage
+        .expect("open usage panel must reschedule refresh");
+    assert_eq!(second, first + USAGE_REFRESH);
+
+    // Closing the panel keeps the 2-second tray refresh running on desktop.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::UsageButton, &mut cx);
+    let closed_due = shell
+        .next_usage
+        .expect("desktop tray must keep refreshing when panel closes");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(closed_due, &mut cx);
+    assert_eq!(shell.next_usage, Some(closed_due + USAGE_REFRESH));
+
+    // Compact (phone) layouts have no usage applet and clear the timer.
+    shell.output = (390, 844);
+    let due = shell.next_usage.unwrap();
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(due, &mut cx);
+    assert!(shell.next_usage.is_none());
 }

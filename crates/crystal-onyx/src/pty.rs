@@ -129,9 +129,21 @@ pub fn key_bytes(code: u32, modifiers: Modifiers) -> Option<Vec<u8>> {
     key_bytes_mapped(code, modifiers, None)
 }
 
+#[cfg(test)]
 /// Encodes an evdev physical key code, XKB modifiers, and optional keymap-resolved
-/// character into terminal bytes.
+/// character into terminal bytes (normal cursor mode).
 pub fn key_bytes_mapped(code: u32, modifiers: Modifiers, mapped: Option<char>) -> Option<Vec<u8>> {
+    key_bytes_for_mode(code, modifiers, mapped, false)
+}
+
+/// Encodes an evdev physical key code, XKB modifiers, optional keymap-resolved
+/// character, and DECCKM application-cursor mode into terminal bytes.
+pub fn key_bytes_for_mode(
+    code: u32,
+    modifiers: Modifiers,
+    mapped: Option<char>,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
     let shifted = modifiers.shift;
     let mut out = match code {
         1 => return Some(vec![0x1b]),
@@ -144,13 +156,25 @@ pub fn key_bytes_mapped(code: u32, modifiers: Modifiers, mapped: Option<char>) -
             });
         }
         28 => return Some(vec![b'\r']),
-        102 => return Some(b"\x1b[H".to_vec()),
-        103 => return Some(b"\x1b[A".to_vec()),
+        59 => return Some(b"\x1bOP".to_vec()),
+        60 => return Some(b"\x1bOQ".to_vec()),
+        61 => return Some(b"\x1bOR".to_vec()),
+        62 => return Some(b"\x1bOS".to_vec()),
+        63 => return Some(b"\x1b[15~".to_vec()),
+        64 => return Some(b"\x1b[17~".to_vec()),
+        65 => return Some(b"\x1b[18~".to_vec()),
+        66 => return Some(b"\x1b[19~".to_vec()),
+        67 => return Some(b"\x1b[20~".to_vec()),
+        68 => return Some(b"\x1b[21~".to_vec()),
+        87 => return Some(b"\x1b[23~".to_vec()),
+        88 => return Some(b"\x1b[24~".to_vec()),
+        102 => return Some(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }.to_vec()),
+        103 => return Some(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }.to_vec()),
         104 => return Some(b"\x1b[5~".to_vec()),
-        105 => return Some(b"\x1b[D".to_vec()),
-        106 => return Some(b"\x1b[C".to_vec()),
-        107 => return Some(b"\x1b[F".to_vec()),
-        108 => return Some(b"\x1b[B".to_vec()),
+        105 => return Some(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }.to_vec()),
+        106 => return Some(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }.to_vec()),
+        107 => return Some(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }.to_vec()),
+        108 => return Some(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }.to_vec()),
         109 => return Some(b"\x1b[6~".to_vec()),
         110 => return Some(b"\x1b[2~".to_vec()),
         111 => return Some(b"\x1b[3~".to_vec()),
@@ -238,6 +262,23 @@ mod tests {
         assert_eq!(key_bytes_mapped(43, none, Some('#')), Some(vec![b'#']));
         assert_eq!(key_bytes_mapped(86, none, Some('\\')), Some(vec![b'\\']));
         assert_eq!(key_bytes_mapped(86, ctrl, Some('\\')), Some(vec![0x1c]));
+        // DECCKM application cursor keys and F1–F12 (used by htop/ncurses).
+        assert_eq!(
+            key_bytes_for_mode(103, none, None, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            key_bytes_for_mode(108, none, None, true),
+            Some(b"\x1bOB".to_vec())
+        );
+        assert_eq!(
+            key_bytes_for_mode(59, none, None, true),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            key_bytes_for_mode(68, none, None, true),
+            Some(b"\x1b[21~".to_vec())
+        );
     }
 
     #[test]

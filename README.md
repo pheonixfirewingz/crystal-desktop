@@ -347,6 +347,16 @@ retained widget tree per surface. Its surfaces:
   are shared with Refract (`crystal-refract --do-not-disturb on`, `--volume
   40`, …). Power saver turns blur and motion off, and turns on by itself at
   15% battery.
+- **Level OSD** (volume, mute, microphone-mute, and brightness keys): the
+  compositor opens every device that has these keys (laptops often put them
+  on separate "Consumer Control" or "Video Bus" devices) and forwards them to
+  the shell over `media_key`, never to windows. The shell steps the default
+  PulseAudio sink or the backlight by 5% and shows a 260px glass pill with a
+  level bar above the taskbar for 1.5s on one deadline timer. Its surface
+  exists only while it shows, and the new levels are saved once it goes. New
+  banners play the alert sound and volume changes play a feedback tick
+  (Refract › Sound); both are synthesized and kept in the audio server's
+  sample cache.
 
 While a panel is open the compositor sends pointer input only to shell
 popovers and closes the panel on any other click (`set_active_panel`).
@@ -402,7 +412,21 @@ until the banner has mapped.
 Shared schema-version-1 configuration lives at
 `$XDG_CONFIG_HOME/crystal/config.json`. It covers theme, accent, wallpaper,
 blur, animations, `us`/`gb` keyboard layout, the Quick Settings state, the
-banner time (`banner_seconds`), and muted apps (`muted_apps`). Writes use a same-directory
+banner time (`banner_seconds`), muted apps (`muted_apps`), taskbar pins
+(`taskbar_pins`: app ids or absolute program paths), and extra program
+runners (`runners`). Lattice and the taskbar run program files through
+`crystal_ui::runner`: configured runners match by extension and come
+first, then AppImages, then native executables with the execute bit. A
+runner for Windows programs looks like this:
+
+```json
+"runners": [
+  { "name": "Wine", "extensions": ["exe", "msi"], "command": ["wine", "%f"] }
+]
+```
+
+`%f` is the file's path (appended when absent). Runners ask before a
+file's first run unless they set `"confirm": false`. Writes use a same-directory
 temporary file, fsync, atomic rename, and parent-directory fsync. The shell
 watches atomic replacements through inotify, applies theme changes live, keeps
 the last valid configuration after malformed edits, and displays a visible

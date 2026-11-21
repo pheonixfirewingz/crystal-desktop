@@ -9,8 +9,8 @@ use crate::desktop::InputEvent;
 use crystal_sys::input::{
     ABS_X, ABS_Y, AbsRange, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_TOOL_DOUBLETAP, BTN_TOOL_FINGER,
     BTN_TOOL_QUADTAP, BTN_TOOL_TRIPLETAP, BTN_TOUCH, EV_ABS, EV_KEY, EV_REL, EV_SYN,
-    INPUT_PROP_BUTTONPAD, INPUT_PROP_DIRECT, InputDevice, KEY_A, REL_HWHEEL, REL_WHEEL, REL_X,
-    REL_Y, RawInputEvent, SYN_DROPPED, SYN_REPORT,
+    INPUT_PROP_BUTTONPAD, INPUT_PROP_DIRECT, InputDevice, KEY_A, MEDIA_KEYS, REL_HWHEEL, REL_WHEEL,
+    REL_X, REL_Y, RawInputEvent, SYN_DROPPED, SYN_REPORT,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -74,7 +74,11 @@ impl Device {
             Kind::Touchpad
         } else if device.supports(EV_REL, REL_X) && device.supports(EV_KEY, BTN_LEFT) {
             Kind::Mouse
-        } else if device.supports(EV_KEY, KEY_A) {
+        } else if device.supports(EV_KEY, KEY_A)
+            || MEDIA_KEYS.iter().any(|&key| device.supports(EV_KEY, key))
+        {
+            // Volume and backlight keys often sit on their own device
+            // ("Consumer Control", "Video Bus", vendor hotkeys).
             Kind::Keyboard
         } else {
             return None;
@@ -155,8 +159,11 @@ impl Device {
                         pressed: event.value != 0,
                     });
                 }
-                // Clients implement key repeat from wl_keyboard.repeat_info.
-                (EV_KEY, code) if code < 0x100 && event.value != 2 => {
+                // Clients implement key repeat from wl_keyboard.repeat_info;
+                // the shell's media keys use the kernel's.
+                (EV_KEY, code)
+                    if code < 0x100 && (event.value != 2 || MEDIA_KEYS.contains(&code)) =>
+                {
                     keys.push((code, event.value != 0));
                 }
                 (EV_REL, REL_X) => self.rel.0 += event.value,

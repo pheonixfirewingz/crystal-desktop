@@ -14,11 +14,12 @@ use crystal_ui::geom::{Insets, Point, Radii, Scale, Size};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Axis, Column, Grid, Justify, PanelBox, Row, Scroll, Stack};
 use crystal_ui::text::{TextEngine, TextStyle};
-use crystal_ui::theme::{ColorToken, WidgetGlass};
+use crystal_ui::theme::{ColorToken, GlassKind, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::{
-    Button, ButtonVariant, Chip, Divider, Icon, IconButton, IconButtonVariant, Label, MenuAction,
-    MenuAnchor, MenuEvent, MenuItem, MenuResult, MenuSpec, MenuState,
+    Button, ButtonVariant, Chip, Divider, FileChooser, FileChooserMsg, FileFilter, Icon,
+    IconButton, IconButtonVariant, Label, MenuAction, MenuAnchor, MenuEvent, MenuItem, MenuResult,
+    MenuSpec, MenuState, Prompt,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -309,6 +310,71 @@ fn compact_menu_opens_on_deadline_and_clicks_cancel() {
     assert_eq!(menu.update(event, now, policy), MenuResult::Dismiss);
     let event = click(&mut surface, 10.0, 20.0);
     assert_eq!(menu.update(event, now, policy), MenuResult::Dismiss);
+}
+
+#[test]
+fn prompt_and_file_chooser_respect_glass_effect() {
+    let make_font = || SoftwareFont::from_bytes(synthetic_ui_ttf()).unwrap();
+    let viewport = Size::new(800.0, 600.0);
+
+    let mut prompt_surface: HeadlessSurface<()> =
+        HeadlessSurface::new(800, 600, Scale::ONE, make_font());
+    let prompt_node = || {
+        Prompt {
+            title: "Run “demo.exe”?".into(),
+            message: Some("Run it only if you trust where it came from.".into()),
+            icon: Some(IconName::ShieldHalved),
+            field: None,
+            confirm: Some(("Run".into(), ())),
+            cancel: ("Cancel".into(), ()),
+            inside: (),
+        }
+        .view(viewport, Breakpoint::Desktop)
+    };
+    prompt_surface.set_tokens(Tokens::derive(0.15, None, None, true));
+    prompt_surface.render_node(prompt_node());
+    let prompt_regions = prompt_surface.surface.glass_regions();
+    assert_eq!(prompt_regions.len(), 1);
+    assert_eq!(prompt_regions[0].kind, GlassKind::Panel);
+    let glass_on_pixels = prompt_surface.pixels().to_vec();
+
+    prompt_surface.set_tokens(Tokens::derive(0.15, None, None, false));
+    prompt_surface.render_node(prompt_node());
+    assert_ne!(
+        prompt_surface.pixels(),
+        glass_on_pixels.as_slice(),
+        "Prompt card should change appearance when glass is toggled"
+    );
+
+    let chooser = FileChooser::new("Choose wallpaper", "Choose", FileFilter::PNG, None);
+    for (width, height, bp) in [
+        (960, 640, Breakpoint::Desktop),
+        (390, 640, Breakpoint::Compact),
+    ] {
+        let vp = Size::new(width as f32, height as f32);
+        let mut chooser_surface: HeadlessSurface<FileChooserMsg> =
+            HeadlessSurface::new(width, height, Scale::ONE, make_font());
+        chooser_surface.set_tokens(Tokens::derive(0.15, None, None, true));
+        chooser_surface.render_node(chooser.view(vp, bp));
+        let regions = chooser_surface.surface.glass_regions();
+        assert!(!regions.is_empty());
+        assert_eq!(regions[0].kind, GlassKind::Panel);
+        let expected_w = if bp == Breakpoint::Compact {
+            width
+        } else {
+            (width - 32).min(860)
+        };
+        assert_eq!(regions[0].rect.width, expected_w);
+        let on_pixels = chooser_surface.pixels().to_vec();
+
+        chooser_surface.set_tokens(Tokens::derive(0.15, None, None, false));
+        chooser_surface.render_node(chooser.view(vp, bp));
+        assert_ne!(
+            chooser_surface.pixels(),
+            on_pixels.as_slice(),
+            "FileChooser card should change appearance when glass is toggled ({bp:?})"
+        );
+    }
 }
 
 fn wrap_card(child: Node<()>) -> Node<()> {

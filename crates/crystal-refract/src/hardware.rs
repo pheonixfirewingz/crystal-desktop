@@ -168,8 +168,20 @@ impl Hardware {
                 if let Some(sink) = self.mixer.as_ref().and_then(pulse::Mixer::sink) {
                     let state = sink_state(sink);
                     pulse::set_volume(&state, u32::from(config.quick.volume))?;
+                    let muted = state.muted;
                     self.read_mixer();
+                    if !muted && config.preference("volume_feedback", "on") == "on" {
+                        crystal_ui::sound::play_feedback()?;
+                    }
                 }
+            }
+            // Choosing an alert or turning feedback on plays it.
+            "alert_sound" => {
+                crystal_ui::sound::Alert::from_preference(config.preference("alert_sound", ""))
+                    .play()?;
+            }
+            "volume_feedback" if config.preference("volume_feedback", "on") == "on" => {
+                crystal_ui::sound::play_feedback()?;
             }
             "mute" => {
                 if let Some(sink) = self.mixer.as_ref().and_then(pulse::Mixer::sink) {
@@ -206,6 +218,31 @@ impl Hardware {
             "charge_limit" => {
                 power::set_charge_limit(config.preference("charge_limit", "off") == "on")?;
                 self.charge_limit = power::charge_limit();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Applies a volume slider while it is dragged; the configuration is
+    /// written when it is released.
+    pub fn preview_level(&mut self, key: &str, percent: u8) -> io::Result<()> {
+        if deterministic() {
+            return Ok(());
+        }
+        let Some(mixer) = &self.mixer else {
+            return Ok(());
+        };
+        match key {
+            "volume" => {
+                if let Some(sink) = mixer.sink() {
+                    pulse::set_volume(&sink_state(sink), u32::from(percent))?;
+                }
+            }
+            "input_volume" => {
+                if let Some(source) = mixer.source() {
+                    pulse::set_source_volume(source, u32::from(percent))?;
+                }
             }
             _ => {}
         }

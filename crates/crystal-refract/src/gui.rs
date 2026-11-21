@@ -1001,7 +1001,14 @@ impl App for Refract {
                 self.open_dialog(Dialog::HiddenNetwork, Some(TextField::new(String::new())));
             }
             Msg::Slide(key, value) => {
+                if self.slider == Some((key, value)) {
+                    return Redraw::None;
+                }
                 self.slider = Some((key, value));
+                // Volume follows the slider like Quick Settings does.
+                if let Err(error) = self.hardware.preview_level(key, value) {
+                    self.status = Some(error.to_string());
+                }
                 return Redraw::View;
             }
             Msg::CommitSlider => {

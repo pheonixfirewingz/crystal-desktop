@@ -14,6 +14,7 @@ use crystal_ui::{
     anim::MotionPolicy,
     event::{Key, KeyEvent},
     geom::Point,
+    runner::{self, Launch},
     tree::Node,
     userdirs::{self, UserDir},
     widgets::{Dialog, Drawer, InlineRename, MenuAnchor, MenuEvent, MenuResult, MenuState},
@@ -34,6 +35,8 @@ const MAX_CHILDREN: usize = 16;
 enum Msg {
     Go(PathBuf),
     Open(PathBuf),
+    /// Confirms the first run of the program in `confirm_run`.
+    Run,
     Select(Option<PathBuf>),
     NewTab(Option<PathBuf>),
     Tab(usize),
@@ -76,6 +79,7 @@ enum Action {
     Zip(PathBuf),
     CopyPath(PathBuf),
     Pin(PathBuf),
+    PinTaskbar(PathBuf),
     Properties(PathBuf),
 }
 
@@ -101,6 +105,8 @@ struct Lattice {
     scroll: f32,
     menu: Option<MenuState<Msg>>,
     dialog: Option<Dialog>,
+    /// A program waiting for its first-run confirmation, and its runner.
+    confirm_run: Option<(PathBuf, String)>,
     drawer: Drawer,
     breakpoint: Breakpoint,
     motion: MotionPolicy,
@@ -239,14 +245,56 @@ impl Lattice {
     }
 
     fn open(&mut self, path: PathBuf) -> io::Result<()> {
-        if fs::metadata(&path)?.is_dir() {
+        let metadata = fs::metadata(&path)?;
+        if metadata.is_dir() {
             if self.desktop.is_some() {
                 return self.spawn("crystal-lattice", &path);
             }
             return self.navigate(path, false);
         }
+        match runner::prepare(self.config.current(), &path)? {
+            Some(Launch::Ready(command)) => return self.launch(command),
+            Some(Launch::Confirm(runner)) => {
+                self.menu = None;
+                self.confirm_run = Some((path, runner));
+                return Ok(());
+            }
+            None => {}
+        }
         let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
         self.spawn(&opener, &path)
+    }
+
+    fn confirm_run(&mut self) -> io::Result<()> {
+        let Some((path, _)) = self.confirm_run.take() else {
+            return Ok(());
+        };
+        let command = runner::confirm(self.config.current(), &path)?;
+        self.launch(command)
+    }
+
+    /// Adds `path` to the taskbar, or removes it when it is pinned.
+    fn toggle_taskbar_pin(&mut self, path: &Path) -> io::Result<()> {
+        let path = fs::canonicalize(path)?;
+        let pin = path.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        let _ = self.config.reload();
+        let mut config = self.config.current().clone();
+        if let Some(index) = config.taskbar_pins.iter().position(|p| p == pin) {
+            config.taskbar_pins.remove(index);
+        } else if config.taskbar_pins.len() < crystal_config::MAX_TASKBAR_PINS {
+            config.taskbar_pins.push(pin.to_owned());
+        } else {
+            return Err(io::Error::other("The taskbar is full"));
+        }
+        self.config.save(config).map_err(io::Error::other)
+    }
+
+    /// Whether `path` is pinned to the taskbar.
+    fn taskbar_pinned(&self, path: &Path) -> bool {
+        fs::canonicalize(path).is_ok_and(|path| {
+            path.to_str()
+                .is_some_and(|pin| self.config.current().taskbar_pins.iter().any(|p| p == pin))
+        })
     }
 
     fn begin_rename(&mut self, path: PathBuf) -> io::Result<()> {
@@ -343,6 +391,7 @@ impl Lattice {
                 }
                 Ok(())
             }
+            Action::PinTaskbar(path) => self.toggle_taskbar_pin(&path),
             Action::Properties(path) => {
                 self.dialog = Some(view::properties(&path, path.parent() == Some(&self.trash))?);
                 Ok(())
@@ -368,6 +417,7 @@ impl Lattice {
         match msg {
             Msg::Go(path) => self.navigate(path, false)?,
             Msg::Open(path) => self.open(path)?,
+            Msg::Run => self.confirm_run()?,
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
             Msg::Tab(index) => {
@@ -461,6 +511,7 @@ impl Lattice {
             Msg::Dismiss => {
                 self.menu = None;
                 self.dialog = None;
+                self.confirm_run = None;
                 self.drawer.set_open(false, self.now, self.motion);
             }
             _ => return Ok(Redraw::None),
@@ -647,6 +698,14 @@ impl App for Lattice {
             let result = self.menu_result(event, cx);
             return Some(self.report(result));
         }
+        if self.confirm_run.is_some() {
+            let msg = match key.key {
+                Key::Enter => Msg::Run,
+                Key::Escape => Msg::Dismiss,
+                _ => return Some(Redraw::None),
+            };
+            return Some(self.update(msg, cx));
+        }
         if let Some((_, edit)) = &mut self.rename {
             let result = match key.key {
                 Key::Escape => {
@@ -767,9 +826,16 @@ fn main() -> io::Result<()> {
     let mut initial = None;
     let mut open_menu = false;
     let mut desktop = false;
+    let mut run = None;
+    let mut args = std::env::args_os().skip(1);
     let mut no_animations = std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some();
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--open-context-menu" {
+    while let Some(arg) = args.next() {
+        if arg == "--run" {
+            // Opens the program's folder and runs it, asking first if needed.
+            let path = fs::canonicalize(args.next().ok_or(io::ErrorKind::InvalidInput)?)?;
+            initial = path.parent().map(Path::to_path_buf);
+            run = Some(path);
+        } else if arg == "--open-context-menu" {
             open_menu = true;
         } else if arg == "--no-animations" {
             no_animations = true;
@@ -821,6 +887,7 @@ fn main() -> io::Result<()> {
         scroll: 0.0,
         menu: None,
         dialog: None,
+        confirm_run: None,
         drawer: Drawer::default(),
         breakpoint: Breakpoint::Desktop,
         motion: MotionPolicy::default(),
@@ -842,6 +909,11 @@ fn main() -> io::Result<()> {
         return desktop::run(app);
     }
     app.enter_tab()?;
+    if let Some(path) = run {
+        app.selected = Some(path.clone());
+        app.reveal = Some(path.clone());
+        app.open(path)?;
+    }
     crystal_ui::run(
         SurfaceSpec::toplevel("Lattice", "crystal.lattice", (900, 560)),
         app,

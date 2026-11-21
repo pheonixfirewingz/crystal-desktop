@@ -11,6 +11,8 @@ pub enum Action {
     Settings(&'static str),
     NewWindow(String),
     CloseWindows(String),
+    /// Pins the taskbar key, or unpins it.
+    TaskbarPin(String),
     Layout(u32),
     Window {
         id: (u64, u32),
@@ -53,11 +55,25 @@ pub fn power() -> MenuSpec<Action> {
 }
 
 pub fn taskbar_app(shell: &Shell, key: &str) -> MenuSpec<Action> {
-    let app = shell.apps.iter().find(|app| app.id == key);
+    let launchable = crate::taskbar::launchable(shell, key);
     let windows = shell.taskbar_windows(key).len();
     let mut entries = Vec::new();
-    if app.is_some() {
+    if launchable {
         entries.push(item(IconName::Plus, "New window", Action::NewWindow(key.into())).into());
+    }
+    let pinned = shell
+        .config
+        .current()
+        .taskbar_pins
+        .iter()
+        .any(|pin| pin == key);
+    if pinned || launchable {
+        let label = if pinned {
+            "Unpin from taskbar"
+        } else {
+            "Pin to taskbar"
+        };
+        entries.push(item(IconName::Star, label, Action::TaskbarPin(key.into())).into());
     }
     if windows > 0 {
         let label = if windows == 1 {
@@ -71,7 +87,7 @@ pub fn taskbar_app(shell: &Shell, key: &str) -> MenuSpec<Action> {
                 .into(),
         );
     }
-    MenuSpec::new(entries).with_header(app.map_or(key, |app| &app.name), app_glyph(key).0)
+    MenuSpec::new(entries).with_header(crate::taskbar::display_name(shell, key), app_glyph(key).0)
 }
 
 pub fn desktop(shell: &Shell) -> MenuSpec<Action> {

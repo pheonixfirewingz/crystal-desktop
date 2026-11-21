@@ -25,10 +25,11 @@ const BUTTON: f32 = 40.0;
 const GAP: f32 = 2.0;
 const PADDING: f32 = 6.0;
 
-/// One app in the centre group: pinned Crystal apps first, then running
-/// apps that are not pinned.
+/// One app in the centre group: the pins from `config.json`
+/// (`taskbar_pins`) first, then running apps that are not pinned.
 pub struct Item {
-    /// The pinned app's id, or the lower-cased window app id.
+    /// The app's id, a pinned program's absolute path, or the lower-cased
+    /// window app id.
     pub key: String,
     /// The app's logo, or its glyph when it has none.
     pub icon: AppIcon,
@@ -45,21 +46,79 @@ pub fn app_icon(shell: &Shell, key: &str) -> AppIcon {
     }
 }
 
-pub fn items(shell: &Shell) -> Vec<Item> {
-    let mut items: Vec<Item> = shell
+/// Whether taskbar `key` is a program file (started through
+/// `crystal_ui::runner`) rather than an installed app.
+pub fn is_program(key: &str) -> bool {
+    key.starts_with('/')
+}
+
+/// Whether `key` can start from the taskbar, and so can be pinned.
+pub fn launchable(shell: &Shell, key: &str) -> bool {
+    if is_program(key) {
+        crystal_sys::fs::metadata(key).is_ok_and(|metadata| metadata.is_file())
+    } else {
+        shell.apps.iter().any(|app| app.id == key)
+    }
+}
+
+/// The name shown for `key`: the app's name or the program's file name.
+pub fn display_name<'a>(shell: &'a Shell, key: &'a str) -> &'a str {
+    if is_program(key) {
+        return std::path::Path::new(key)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(key);
+    }
+    shell
         .apps
         .iter()
-        .filter(|app| app.id.starts_with("crystal."))
-        .map(|app| Item {
-            key: app.id.clone(),
-            icon: app_icon(shell, &app.id),
+        .find(|app| app.id == key)
+        .map_or(key, |app| &app.name)
+}
+
+/// The taskbar key of a window: its app's id, the pinned program whose file
+/// name starts with the window's app id ("obsidian" for
+/// `Obsidian-1.5.AppImage`), or the lower-cased app id.
+pub fn window_key(shell: &Shell, app_id: &str) -> String {
+    if let Some(app) = crate::apps::app_for_window(&shell.apps, app_id) {
+        return app.id.clone();
+    }
+    let id = app_id.to_lowercase();
+    let short = id.rsplit('.').next().unwrap_or(&id);
+    shell
+        .config
+        .current()
+        .taskbar_pins
+        .iter()
+        .find(|pin| {
+            is_program(pin)
+                && !short.is_empty()
+                && std::path::Path::new(pin.as_str())
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| {
+                        let stem = stem.to_lowercase();
+                        stem == short || stem.split(['-', '_', ' ', '.']).next() == Some(short)
+                    })
+        })
+        .cloned()
+        .unwrap_or(id)
+}
+
+pub fn items(shell: &Shell) -> Vec<Item> {
+    let mut items: Vec<Item> = shell
+        .config
+        .current()
+        .taskbar_pins
+        .iter()
+        .filter(|pin| launchable(shell, pin))
+        .map(|pin| Item {
+            key: pin.clone(),
+            icon: app_icon(shell, pin),
         })
         .collect();
     for window in &shell.windows {
-        let key = match crate::apps::app_for_window(&shell.apps, &window.app_id) {
-            Some(app) => app.id.clone(),
-            None => window.app_id.to_lowercase(),
-        };
+        let key = window_key(shell, &window.app_id);
         if !items.iter().any(|item| item.key == key) {
             let mut icon = app_icon(shell, &key);
             // An app without a logo shows the icon its window set.
@@ -220,14 +279,11 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         .windows
         .iter()
         .find(|window| {
-            window.id() == shell.focus && (compact || window.workspace == shell.workspace)
+            window.id() == shell.focus
+                && !window.minimized
+                && (compact || window.workspace == shell.workspace)
         })
-        .map(
-            |window| match crate::apps::app_for_window(&shell.apps, &window.app_id) {
-                Some(app) => app.id.clone(),
-                None => window.app_id.to_lowercase(),
-            },
-        );
+        .map(|window| window_key(shell, &window.app_id));
     let mut centre = vec![
         taskbar_button(
             Node::logo(Logo::new(22.0)),

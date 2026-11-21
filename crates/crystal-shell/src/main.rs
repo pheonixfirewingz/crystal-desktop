@@ -13,6 +13,7 @@ use crystal_ui::apps;
 mod clipboard;
 mod menu;
 mod notify;
+mod osd;
 mod quick;
 mod radios;
 mod recent;
@@ -20,6 +21,7 @@ mod start;
 mod status;
 mod taskbar;
 mod usage;
+use crystal_ui::runner::{self, Launch};
 use crystal_ui::wallpaper;
 
 use apps::AppEntry;
@@ -77,6 +79,7 @@ pub mod protocol {
     pub const SHELL_EVT_CLIPBOARD_CLEAR: u16 = 5;
     pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
     pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
+    pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -108,6 +111,7 @@ pub mod protocol {
         (SHELL_EVT_CLIPBOARD_CLEAR, "clipboard_clear"),
         (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
         (SHELL_EVT_WINDOW_ICON, "window_icon"),
+        (SHELL_EVT_MEDIA_KEY, "media_key"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -164,6 +168,8 @@ pub const CENTRE: SurfaceId = SurfaceId(6);
 pub const STATUS_STRIP: SurfaceId = SurfaceId(7);
 pub const USAGE: SurfaceId = SurfaceId(8);
 pub const CLIPBOARD: SurfaceId = SurfaceId(9);
+/// The level OSD for volume, microphone, and brightness keys.
+pub const OSD: SurfaceId = SurfaceId(10);
 
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
@@ -182,6 +188,8 @@ const DOCK_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_DOCK_MS);
 const POPOVER_RISE: f32 = 8.0;
 /// The usage panel's glass width (`plan/tray_widgets_design_spec.md`).
 const USAGE_WIDTH: u32 = 320;
+/// Live refresh interval while the usage panel is open.
+const USAGE_REFRESH: Duration = Duration::from_secs(2);
 
 const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
@@ -249,6 +257,7 @@ pub enum Msg {
     UsageButton,
     ClockButton,
     Run(start::Item),
+    StartAppMenu(String),
     StartPower,
     Toggle(Toggle),
     Brightness(f32),
@@ -414,6 +423,14 @@ pub struct Shell {
     /// The banner surface and its enter/exit motion (opacity 0–1).
     banner_mapped: bool,
     banner_fade: Fade,
+    /// The level OSD while it shows, and its fade (opacity 0–1).
+    pub osd: Option<osd::Osd>,
+    osd_mapped: bool,
+    osd_fade: Fade,
+    /// Levels changed by keys, saved to the configuration once the OSD
+    /// goes so a held key does not rewrite it on every step.
+    unsaved_volume: Option<u8>,
+    unsaved_brightness: Option<u8>,
     notification_rx: Option<Receiver<crystal_ui::dbus::NotificationEvent>>,
     notification_waker: Arc<crystal_sys::poll::Waker>,
     notification_filter: Arc<crystal_ui::dbus::NotificationFilter>,
@@ -422,6 +439,8 @@ pub struct Shell {
     next_minute: Instant,
     /// Next popover animation frame, while one runs.
     next_frame: Option<Instant>,
+    /// Next live sample for the taskbar usage tray and open usage panel.
+    next_usage: Option<Instant>,
     wallpaper_applied: Option<(String, (u32, u32))>,
     sent_panel: Option<(u32, bool)>,
     pending_open: Option<String>,
@@ -509,7 +528,12 @@ impl Shell {
     }
 
     fn spawn(&mut self, app: &AppEntry, extra: &[&std::ffi::OsStr]) {
-        match apps::launch(app, extra) {
+        self.track(apps::launch(app, extra), &app.name);
+    }
+
+    /// Keeps a started child so it is reaped.
+    fn track(&mut self, child: std::io::Result<std::process::Child>, name: &str) {
+        match child {
             Ok(child) => {
                 let watched = self
                     .children
@@ -521,11 +545,32 @@ impl Shell {
                     .flatten();
                 self.children.push((child, notifier));
             }
-            Err(error) => eprintln!("crystal-shell: failed to launch {}: {error}", app.name),
+            Err(error) => eprintln!("crystal-shell: failed to launch {name}: {error}"),
+        }
+    }
+
+    /// Starts a pinned program file through its runner. One that must be
+    /// confirmed first opens in Lattice, which asks.
+    fn run_program(&mut self, path: &str) {
+        let path = std::path::Path::new(path);
+        match runner::prepare(self.config.current(), path) {
+            Ok(Some(Launch::Ready(mut command))) => {
+                self.track(command.spawn(), &path.display().to_string());
+            }
+            Ok(Some(Launch::Confirm(_))) => self.launch_id(
+                "crystal.lattice",
+                &[std::ffi::OsStr::new("--run"), path.as_os_str()],
+            ),
+            Ok(None) => eprintln!("crystal-shell: {} is not a program", path.display()),
+            Err(error) => eprintln!("crystal-shell: cannot run {}: {error}", path.display()),
         }
     }
 
     fn launch_id(&mut self, id: &str, extra: &[&std::ffi::OsStr]) {
+        if taskbar::is_program(id) {
+            self.run_program(id);
+            return;
+        }
         if let Some(app) = self.apps.iter().find(|app| app.id == id).cloned() {
             self.spawn(&app, extra);
         }
@@ -844,6 +889,9 @@ impl Shell {
                     self.notifications.hovered = None;
                 }
             }
+            if which == Panel::Usage && !self.deterministic && !self.compact() {
+                self.next_usage = Some(now + USAGE_REFRESH);
+            }
         }
         if panel.is_some() && self.menu.take().is_some() {
             cx.close_surface(MENU);
@@ -877,9 +925,10 @@ impl Shell {
     fn animate(&mut self, now: Instant, cx: &mut UpdateCx) {
         let popovers = self.animate_popovers(now, cx);
         let banner = self.animate_banner(now, cx);
+        let osd = self.animate_osd(now, cx);
         let dock = self.animate_dock(now, cx);
-        self.next_frame =
-            (popovers || banner || dock).then(|| now + self.motion_policy().frame_interval());
+        self.next_frame = (popovers || banner || osd || dock)
+            .then(|| now + self.motion_policy().frame_interval());
     }
 
     /// Slides the phone dock in and out between the home screen and apps.
@@ -961,7 +1010,19 @@ impl Shell {
         self.banner_fade
             .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
         cx.invalidate_surface(BANNER, Redraw::View);
+        self.play_alert();
         self.animate(now, cx);
+    }
+
+    /// The alert chosen in Refract › Sound, played as a banner appears.
+    fn play_alert(&self) {
+        if self.deterministic {
+            return;
+        }
+        let alert = self.config.current().preference("alert_sound", "crystal");
+        if let Err(error) = crystal_ui::sound::Alert::from_preference(alert).play() {
+            eprintln!("crystal-shell: cannot play the alert sound: {error}");
+        }
     }
 
     /// Sends the banner to the centre: it lifts away (220ms) and unmaps.
@@ -1035,6 +1096,200 @@ impl Shell {
         let value = self.banner_fade.value(now);
         cx.set_surface_opacity(BANNER, value);
         cx.fit_surface(BANNER, self.banner_fit(value, banner.leaving));
+        running
+    }
+
+    // ── Media keys and the level OSD ────────────────────────────────────
+
+    /// A volume, microphone, or brightness key the compositor forwarded.
+    fn on_media_key(&mut self, key: u32, cx: &mut UpdateCx) {
+        let (kind, level, muted) = match key {
+            osd::KEY_MUTE | osd::KEY_VOLUME_DOWN | osd::KEY_VOLUME_UP => self.volume_key(key),
+            osd::KEY_MIC_MUTE => self.microphone_key(),
+            osd::KEY_BRIGHTNESS_DOWN | osd::KEY_BRIGHTNESS_UP => {
+                self.brightness_key(key == osd::KEY_BRIGHTNESS_UP)
+            }
+            _ => return,
+        };
+        self.show_osd(osd::Osd::new(kind, level, muted, Instant::now()), cx);
+        self.invalidate_chrome(cx);
+        cx.invalidate_surface(QUICK, Redraw::View);
+    }
+
+    fn volume_key(&mut self, key: u32) -> (osd::Kind, u8, bool) {
+        if self.pulse.is_none() && !self.deterministic {
+            self.status.refresh_sink();
+        }
+        let Some(mut sink) = self.status.sink.clone() else {
+            return (osd::Kind::NoOutput, 0, true);
+        };
+        let current = sink.percent().min(150) as u8;
+        let (level, muted) = match key {
+            osd::KEY_MUTE => (current, !sink.muted),
+            // Raising the volume unmutes; lowering it keeps the mute.
+            osd::KEY_VOLUME_UP => (osd::step(current, true, 0), false),
+            _ => (osd::step(current, false, 0), sink.muted),
+        };
+        if !self.deterministic {
+            if level != current
+                && let Err(error) = crystal_ui::pulse::set_volume(&sink, u32::from(level))
+            {
+                eprintln!("crystal-shell: failed to change volume: {error}");
+            }
+            if muted != sink.muted
+                && let Err(error) = crystal_ui::pulse::set_muted(&sink, muted)
+            {
+                eprintln!("crystal-shell: failed to change mute: {error}");
+            }
+            if !muted && key != osd::KEY_MUTE {
+                self.play_volume_feedback();
+            }
+        }
+        // Shown at once; the subscription event confirms it.
+        let volume = crystal_ui::pulse::percent_volume(u32::from(level));
+        sink.volumes
+            .iter_mut()
+            .for_each(|channel| *channel = volume);
+        sink.muted = muted;
+        self.status.sink = Some(sink);
+        if level <= 100 {
+            self.unsaved_volume = Some(level);
+        }
+        (osd::Kind::Volume, level.min(100), muted)
+    }
+
+    fn microphone_key(&mut self) -> (osd::Kind, u8, bool) {
+        if self.deterministic {
+            return (osd::Kind::Microphone, 0, true);
+        }
+        let mixer = crystal_ui::pulse::Mixer::read().ok();
+        let Some(source) = mixer.as_ref().and_then(crystal_ui::pulse::Mixer::source) else {
+            return (osd::Kind::NoMicrophone, 0, true);
+        };
+        let muted = !source.muted;
+        match crystal_ui::pulse::set_source_muted(source, muted) {
+            Ok(()) => (osd::Kind::Microphone, 0, muted),
+            Err(error) => {
+                eprintln!("crystal-shell: failed to change microphone mute: {error}");
+                (osd::Kind::Microphone, 0, source.muted)
+            }
+        }
+    }
+
+    fn brightness_key(&mut self, up: bool) -> (osd::Kind, u8, bool) {
+        let Some(current) = self.status.brightness else {
+            return (osd::Kind::NoBacklight, 0, false);
+        };
+        let level = osd::step(current, up, crystal_config::MIN_BRIGHTNESS);
+        if level != current && !self.deterministic {
+            self.set_brightness(level);
+        }
+        self.status.brightness = Some(level);
+        self.unsaved_brightness = Some(level);
+        (osd::Kind::Brightness, level, false)
+    }
+
+    /// The tick after a volume change, when Refract › Sound enables it.
+    fn play_volume_feedback(&self) {
+        if !self.deterministic
+            && self.config.current().preference("volume_feedback", "on") == "on"
+            && let Err(error) = crystal_ui::sound::play_feedback()
+        {
+            eprintln!("crystal-shell: cannot play volume feedback: {error}");
+        }
+    }
+
+    /// Shows `next`, replacing what the OSD showed. A showing or leaving
+    /// OSD updates in place instead of fading in again.
+    fn show_osd(&mut self, next: osd::Osd, cx: &mut UpdateCx) {
+        let now = Instant::now();
+        let showing = self.osd.is_some_and(|osd| !osd.leaving());
+        self.osd = Some(next);
+        if !showing {
+            self.osd_fade
+                .retarget(1.0, now, self.motion_duration(BANNER_IN_DURATION));
+        }
+        cx.invalidate_surface(OSD, Redraw::View);
+        self.animate(now, cx);
+    }
+
+    /// Fades the OSD out and saves the levels keys changed.
+    fn retire_osd(&mut self, now: Instant, cx: &mut UpdateCx) {
+        let Some(osd) = self.osd.as_mut() else {
+            return;
+        };
+        osd.deadline = None;
+        self.osd_fade
+            .retarget(0.0, now, self.motion_duration(BANNER_OUT_DURATION));
+        let volume = self.unsaved_volume.take();
+        let brightness = self.unsaved_brightness.take();
+        if volume.is_some() || brightness.is_some() {
+            self.save_quick(|quick| {
+                if let Some(volume) = volume {
+                    quick.volume = volume;
+                }
+                if let Some(brightness) = brightness {
+                    quick.brightness = brightness;
+                }
+            });
+        }
+        self.animate(now, cx);
+    }
+
+    /// Centred above the taskbar, or below the phone status bar; it rises
+    /// into place as it fades in.
+    fn osd_fit(&self, value: f32) -> Fit {
+        let x = (self.output.0 as i32 - osd::WIDTH as i32) / 2 - SHADOW_SIDE;
+        let rise = ((1.0 - value) * POPOVER_RISE).round() as i32;
+        if self.compact() {
+            Fit {
+                x,
+                y: Theme::PHONE_STATUS_HEIGHT as i32 + osd::GAP - SHADOW_TOP - rise,
+                from_bottom: false,
+            }
+        } else {
+            Fit {
+                x,
+                y: self.output.1 as i32 - Theme::TASKBAR_RESERVE as i32 + SHADOW_BOTTOM + rise,
+                from_bottom: true,
+            }
+        }
+    }
+
+    /// Maps, fades, and unmaps the OSD surface. Returns whether it still
+    /// moves.
+    fn animate_osd(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
+        let Some(osd) = self.osd else {
+            if self.osd_mapped {
+                self.osd_mapped = false;
+                cx.close_surface(OSD);
+            }
+            return false;
+        };
+        if self.output.0 == 0 {
+            return false;
+        }
+        let running = self.osd_fade.running(now);
+        if osd.leaving() && !running {
+            self.osd = None;
+            self.osd_mapped = false;
+            cx.close_surface(OSD);
+            return false;
+        }
+        if !self.osd_mapped {
+            self.osd_mapped = true;
+            cx.open_surface(
+                OSD,
+                Self::shell_spec(
+                    protocol::ROLE_NOTIFICATION,
+                    (osd::WIDTH + SHADOW_SIDE as u32 * 2, 1),
+                    (0, 0),
+                ),
+            );
+        }
+        let value = self.osd_fade.value(now);
+        cx.set_surface_opacity(OSD, value);
+        cx.fit_surface(OSD, self.osd_fit(value));
         running
     }
 
@@ -1280,6 +1535,7 @@ impl Shell {
             ),
             menu::Action::NewWindow(key) => self.launch_id(&key, &[]),
             menu::Action::CloseWindows(key) => self.close_app_windows(&key, cx),
+            menu::Action::TaskbarPin(key) => self.toggle_taskbar_pin(&key, cx),
             menu::Action::Layout(mode) => self.set_layout(mode, cx),
             menu::Action::Window { id, request, value } => {
                 let mut args = window_args(id.0, id.1);
@@ -1625,15 +1881,27 @@ impl Shell {
     // ── Taskbar actions ─────────────────────────────────────────────────
 
     pub fn taskbar_windows(&self, key: &str) -> Vec<&Window> {
-        let app = self.apps.iter().find(|app| app.id == key);
         self.windows
             .iter()
-            .filter(|window| match app {
-                Some(app) => apps::app_for_window(&self.apps, &window.app_id)
-                    .is_some_and(|found| found.id == app.id),
-                None => window.app_id.to_lowercase() == key,
-            })
+            .filter(|window| taskbar::window_key(self, &window.app_id) == key)
             .collect()
+    }
+
+    /// Pins `key` to the taskbar, or unpins it.
+    fn toggle_taskbar_pin(&mut self, key: &str, cx: &mut UpdateCx) {
+        let _ = self.config.reload();
+        let mut config = self.config.current().clone();
+        if let Some(index) = config.taskbar_pins.iter().position(|pin| pin == key) {
+            config.taskbar_pins.remove(index);
+        } else if config.taskbar_pins.len() < crystal_config::MAX_TASKBAR_PINS {
+            config.taskbar_pins.push(key.to_owned());
+        } else {
+            return;
+        }
+        if let Err(error) = self.config.save(config) {
+            eprintln!("crystal-shell: cannot save taskbar pins: {error}");
+        }
+        self.invalidate_chrome(cx);
     }
 
     fn taskbar_click(&mut self, key: &str, cx: &mut UpdateCx) {
@@ -1679,10 +1947,7 @@ impl Shell {
             Some(index) if here.len() > 1 => {
                 (protocol::SHELL_REQ_ACTIVATE, here[(index + 1) % here.len()])
             }
-            Some(index) if self.layout == LAYOUT_FLOATING || here[index].floating => {
-                (protocol::SHELL_REQ_MINIMIZE, here[index])
-            }
-            Some(_) => return,
+            Some(index) => (protocol::SHELL_REQ_MINIMIZE, here[index]),
             None => (protocol::SHELL_REQ_ACTIVATE, here[here.len() - 1]),
         };
         self.request(cx, opcode, window_args(target.client, target.surface));
@@ -1999,6 +2264,7 @@ impl App for Shell {
                 },
             ),
             BANNER => notify::banner_view(self),
+            OSD => osd::view(self.osd.as_ref()),
             CENTRE => notify::centre_view(self),
             STATUS_STRIP => taskbar::status_strip_view(self),
             _ => taskbar::view(self),
@@ -2104,6 +2370,15 @@ impl App for Shell {
                     cx,
                 );
             }
+            Msg::StartAppMenu(key) => {
+                let base = self.popover_fit(Panel::Start, 0.0);
+                let width = self.popover_surface_width(Panel::Start) as f32;
+                let anchor = MenuAnchor::Point(Point::new(
+                    base.x as f32 + (width - CONTEXT_MENU_MIN_WIDTH) * 0.5,
+                    (base.y - 220) as f32,
+                ));
+                self.open_menu(menu::taskbar_app(self, &key), anchor, cx);
+            }
             Msg::StatusButton => {
                 let open = self.panel() == Some(Panel::Quick);
                 if !open {
@@ -2182,6 +2457,9 @@ impl App for Shell {
                         self.status.refresh_sink();
                     }
                     self.save_quick(|quick| quick.volume = percent);
+                    if !self.status.muted() {
+                        self.play_volume_feedback();
+                    }
                 }
             }
             Msg::Layout(mode) => self.set_layout(mode, cx),
@@ -2329,6 +2607,10 @@ impl App for Shell {
                 .map(|panel| self.on_open_panel(panel, cx))
                 .map_err(Into::into),
             protocol::SHELL_EVT_WINDOW_MENU => self.on_window_menu(body, cx),
+            protocol::SHELL_EVT_MEDIA_KEY => crystal_wayland::Reader::new(body)
+                .uint()
+                .map(|key| self.on_media_key(key, cx))
+                .map_err(Into::into),
             protocol::SHELL_EVT_CLIPBOARD_CLEAR => {
                 self.clipboard.items.clear();
                 self.clipboard.clamp_selection();
@@ -2525,10 +2807,13 @@ impl App for Shell {
 
     fn next_deadline(&self) -> Option<Instant> {
         let banner = self.notifications.banner.and_then(|banner| banner.deadline);
+        let osd = self.osd.and_then(|osd| osd.deadline);
         Some(
             [
                 self.next_frame,
+                self.next_usage,
                 banner,
+                osd,
                 self.menu
                     .as_ref()
                     .and_then(|menu| menu.next_deadline(self.motion_policy())),
@@ -2549,8 +2834,26 @@ impl App for Shell {
         if self.notifications.banner_due(now) {
             self.retire_banner(cx);
         }
+        if self.osd.is_some_and(|osd| osd.due(now)) {
+            self.retire_osd(now, cx);
+        }
         if self.next_frame.is_some_and(|frame| now >= frame) {
             self.animate(now, cx);
+        }
+        if self.next_usage.is_some_and(|due| now >= due) {
+            if self.deterministic || self.compact() {
+                self.next_usage = None;
+            } else {
+                self.next_usage = Some(now + USAGE_REFRESH);
+                if self.panel() == Some(Panel::Usage) {
+                    if self.usage.sample(&self.apps, self.deterministic) {
+                        self.invalidate_chrome(cx);
+                        cx.invalidate_surface(USAGE, Redraw::View);
+                    }
+                } else if self.usage.sample_tray(self.deterministic) {
+                    self.invalidate_chrome(cx);
+                }
+            }
         }
         if now < self.next_minute {
             return Redraw::None;
@@ -2674,6 +2977,11 @@ fn main() -> Result<()> {
         notifications: Notifications::default(),
         banner_mapped: false,
         banner_fade: Fade::settled(0.0),
+        osd: None,
+        osd_mapped: false,
+        osd_fade: Fade::settled(0.0),
+        unsaved_volume: None,
+        unsaved_brightness: None,
         notification_rx: Some(notification_rx),
         notification_waker,
         notification_filter,
@@ -2681,6 +2989,7 @@ fn main() -> Result<()> {
         children: Vec::new(),
         next_minute: next_minute_boundary(),
         next_frame: None,
+        next_usage: (!deterministic).then(|| Instant::now() + USAGE_REFRESH),
         wallpaper_applied: None,
         sent_panel: None,
         pending_open: std::env::var("CRYSTAL_OPEN_PANEL").ok(),

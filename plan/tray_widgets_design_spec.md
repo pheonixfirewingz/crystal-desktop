@@ -79,9 +79,9 @@ do not show it.
      shell are one "Crystal" row, a process whose name matches an app's
      command is that app, and anything else keeps its process name. Only
      the user's own processes are listed.
-  4. A footnote: "Updates every minute and when opened".
-- **Energy:** no timer of its own. The applet samples on the clock's minute
-  boundary and when the panel opens, so the taskbar shows the last
-  minute's average CPU load. A sample reads `/proc` once (through
-  `crystal_sys::system`), costing a few milliseconds a minute. The first
-  sample after login gives memory only; CPU shows `–` until the second.
+  4. A footnote: "Updates every 2 seconds".
+- **Energy:** on desktop layouts, the tray samples `/proc/stat` and
+  `/proc/meminfo` every 2 seconds and redraws the taskbar only when the
+  formatted CPU or memory text changes. Per-process `/proc` scans run only
+  when the usage panel opens, every 2 seconds while it stays open, and on the
+  minute boundary. On phones (which hide the usage applet), the timer is off.

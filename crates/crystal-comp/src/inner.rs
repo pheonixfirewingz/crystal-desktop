@@ -48,6 +48,8 @@ const GLOBAL_TOPLEVEL_DRAG: u32 = 17;
 const LINUX_DMABUF_VERSION: u32 = 4;
 /// Client dma-bufs are capped like SHM buffers.
 const MAX_DMABUF_EXTENT: i32 = 16384;
+/// Media key presses queued for the shell before older ones are dropped.
+const MAX_MEDIA_KEYS: usize = 32;
 /// Toplevel icons are kept at most this many pixels on a side (9 KiB).
 pub const TOPLEVEL_ICON_PIXELS: u32 = 48;
 /// The title bar draws toplevel icons at this size.
@@ -87,6 +89,7 @@ pub mod protocol {
     pub const SHELL_EVT_CLIPBOARD_CLEAR: u16 = 5;
     pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
     pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
+    pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -132,6 +135,7 @@ pub mod protocol {
         (SHELL_EVT_CLIPBOARD_CLEAR, "clipboard_clear"),
         (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
         (SHELL_EVT_WINDOW_ICON, "window_icon"),
+        (SHELL_EVT_MEDIA_KEY, "media_key"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -362,6 +366,8 @@ struct InputHub {
     files_requested: bool,
     active_panel: Option<u32>,
     panel_requests: VecDeque<u32>,
+    /// Volume, microphone, and backlight key presses for the shell.
+    media_keys: VecDeque<u32>,
     window_menu_requests: VecDeque<(u64, u32, i32, i32)>,
     reserved_bottom: u32,
     reserved_top: u32,
@@ -2026,6 +2032,15 @@ impl InnerServer {
             InputEvent::Key { key, pressed } => {
                 if matches!(key, 42 | 54) {
                     hub.shift_down = pressed;
+                }
+                if u16::try_from(key).is_ok_and(|key| crystal_sys::input::MEDIA_KEYS.contains(&key))
+                {
+                    // The shell owns volume and brightness; windows never
+                    // see these keys. Repeats arrive as further presses.
+                    if pressed && hub.media_keys.len() < MAX_MEDIA_KEYS {
+                        hub.media_keys.push_back(key);
+                    }
+                    return;
                 }
                 if matches!(key, 125 | 126) || (key == 100 && !hub.right_alt_plain) {
                     if pressed && !hub.super_down {
@@ -5857,10 +5872,17 @@ fn dispatch(
             match message.opcode {
                 protocol::SHELL_REQ_ACTIVATE => {
                     input.switcher = None;
+                    let was_minimized = surfaces[index].minimized;
                     surfaces[index].minimized = false;
+                    if let Some(w) = input.wm.window_mut(id) {
+                        w.minimized = false;
+                    }
                     let ws = surfaces[index].workspace;
-                    input.wm.set_workspace(ws, output, reserved, now);
+                    let switched = input.wm.set_workspace(ws, output, reserved, now);
                     input.active_workspace = input.wm.active_workspace();
+                    if was_minimized && !switched {
+                        input.wm.relayout_workspace(ws, output, reserved, now, true);
+                    }
                     input.wm.set_focused(Some(id));
                     let window = surfaces.remove(index);
                     surfaces.push(window);
@@ -7883,14 +7905,16 @@ fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let (panel_events, menu_events): (Vec<_>, Vec<_>) = if context.client_id == SHELL_CLIENT {
-        (
-            input.panel_requests.drain(..).collect(),
-            input.window_menu_requests.drain(..).collect(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (panel_events, menu_events, media_keys): (Vec<_>, Vec<_>, Vec<_>) =
+        if context.client_id == SHELL_CLIENT {
+            (
+                input.panel_requests.drain(..).collect(),
+                input.window_menu_requests.drain(..).collect(),
+                input.media_keys.drain(..).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
     drop(input);
     drop(raw_surfaces);
     let clipboard_snapshot = if context.client_id == SHELL_CLIENT {
@@ -7975,6 +7999,13 @@ fn send_shell_state(
                 *id,
                 protocol::SHELL_EVT_OPEN_PANEL,
                 Arguments::new().uint(panel),
+            )?;
+        }
+        for &key in &media_keys {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_MEDIA_KEY,
+                Arguments::new().uint(key),
             )?;
         }
         for &(client, surface, x, y) in &menu_events {
@@ -10612,6 +10643,31 @@ mod tests {
 
     fn memfd() -> io::Result<File> {
         crystal_sys::shm::memfd("crystal-inner-test")
+    }
+
+    #[test]
+    fn media_keys_go_to_the_shell_and_never_to_the_focused_window() {
+        let server = test_server(Vec::new());
+        server.input.lock().unwrap().keyboard_focus = Some((7, 1));
+        for (key, pressed) in [
+            (115, true),
+            (115, true),
+            (115, false),
+            (30, true),
+            (224, true),
+        ] {
+            server.forward_input(InputEvent::Key { key, pressed });
+        }
+        let hub = server.input.lock().unwrap();
+        assert_eq!(hub.media_keys, [115, 115, 224]);
+        let keys: Vec<u32> = hub.queues[&7]
+            .iter()
+            .filter_map(|event| match event {
+                RoutedInput::Key { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [30]);
     }
 
     fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {

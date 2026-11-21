@@ -1,10 +1,10 @@
 //! The usage applet (`plan/tray_widgets_design_spec.md`, "Usage"): CPU and
 //! memory in the taskbar, and a panel listing the apps using the most.
 //!
-//! Sampling follows the energy rules: one sample on the clock's minute
-//! deadline and one when the panel opens, never a timer of its own. CPU
-//! figures are averages since the previous sample, so the taskbar shows the
-//! last minute's load.
+//! Sampling refreshes CPU and memory for the taskbar every 2 seconds (reading
+//! only `/proc/stat` and `/proc/meminfo` while the panel is closed, and
+//! redrawing only when the shown text changes). While the panel is open, it
+//! also refreshes the per-app process list every 2 seconds.
 
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
 use crystal_sys::system::{CpuTimes, Memory, ProcessUsage};
@@ -40,7 +40,8 @@ pub struct Usage {
     pub memory: Option<Memory>,
     pub apps: Vec<AppUsage>,
     last_cpu: Option<CpuTimes>,
-    /// Per-process CPU ticks at the last sample.
+    last_proc_cpu: Option<CpuTimes>,
+    /// Per-process CPU ticks at the last full sample.
     last_ticks: HashMap<u32, u64>,
 }
 
@@ -57,21 +58,38 @@ impl Usage {
         before != (self.cpu_percent, self.memory, self.apps.clone())
     }
 
+    /// Lightweight sample for the taskbar tray text (CPU and memory only,
+    /// without scanning `/proc` processes). Returns whether the formatted
+    /// tray text changed.
+    pub fn sample_tray(&mut self, deterministic: bool) -> bool {
+        let before = (self.cpu_text(), self.memory_text());
+        if deterministic {
+            self.fixture();
+        } else {
+            let cpu = crystal_sys::system::cpu_times().ok();
+            self.cpu_percent = cpu
+                .zip(self.last_cpu)
+                .and_then(|(now, then)| now.percent_since(then));
+            self.memory = crystal_sys::system::memory().ok();
+            self.last_cpu = cpu;
+        }
+        before != (self.cpu_text(), self.memory_text())
+    }
+
     fn measure(&mut self, apps: &[AppEntry]) {
         let cpu = crystal_sys::system::cpu_times().ok();
-        let elapsed = cpu.zip(self.last_cpu).map(|(now, then)| {
-            (
-                now.percent_since(then),
-                now.total.saturating_sub(then.total),
-            )
-        });
-        self.cpu_percent = elapsed.and_then(|(percent, _)| percent);
+        self.cpu_percent = cpu
+            .zip(self.last_cpu)
+            .and_then(|(now, then)| now.percent_since(then));
         self.memory = crystal_sys::system::memory().ok();
         let processes = crystal_sys::system::processes().unwrap_or_default();
-        let total_ticks = elapsed.map_or(0, |(_, ticks)| ticks);
+        let total_ticks = cpu
+            .zip(self.last_proc_cpu)
+            .map_or(0, |(now, then)| now.total.saturating_sub(then.total));
         self.apps = group(&processes, &self.last_ticks, total_ticks, apps);
         self.last_ticks = processes.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
         self.last_cpu = cpu;
+        self.last_proc_cpu = cpu;
     }
 
     /// Fixed figures for goldens (`CRYSTAL_DETERMINISTIC`).
@@ -287,7 +305,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         section_header("Apps", Some("CPU · Memory")),
     ];
     children.extend(usage.apps.iter().map(app_row));
-    children.push(caption("Updates every minute and when opened".into()));
+    children.push(caption("Updates every 2 seconds".into()));
     let content = Node::column(Column::new(children).with_gap(12.0));
     Node::column(
         Column::new(vec![popover(content, 16.0).fill_width()]).with_padding(Insets::new(

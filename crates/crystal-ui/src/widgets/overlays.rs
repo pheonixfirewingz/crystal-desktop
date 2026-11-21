@@ -240,12 +240,10 @@ impl<M: Clone> Prompt<M> {
         children.push(
             Node::row(Row::new(buttons).with_gap(8.0).with_justify(Justify::End)).fill_width(),
         );
-        let card = Node::panel_box(
-            PanelBox::new(Node::column(Column::new(children).with_gap(12.0)))
-                .with_background(ColorToken::Window)
-                .with_border(ColorToken::Edge)
-                .with_radii(Radii::uniform(18.0))
-                .with_padding(Insets::all(16.0)),
+        let card = glass(
+            Node::column(Column::new(children).with_gap(12.0)),
+            18.0,
+            Insets::all(16.0),
         )
         .width_px(width)
         .on_click(self.inside);

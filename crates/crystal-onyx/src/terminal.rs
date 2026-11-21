@@ -180,6 +180,12 @@ pub struct Terminal {
     alt_saved: Option<SavedScreen>,
     pub cursor: (usize, usize),
     pub cursor_visible: bool,
+    /// DECCKM (`?1h`/`?1l`): application cursor keys send SS3 (`\x1bOA`) instead of CSI (`\x1b[A`).
+    pub application_cursor_keys: bool,
+    /// X10/normal/button/any-event mouse reporting (`?1000h`, `?1002h`, `?1003h`).
+    pub mouse_reporting: bool,
+    /// SGR extended mouse coordinates (`?1006h`).
+    pub mouse_sgr: bool,
     style: Cell,
     state: ParseState,
     scrollback: VecDeque<ScrollEntry>,
@@ -210,6 +216,9 @@ impl Terminal {
             alt_saved: None,
             cursor: (0, 0),
             cursor_visible: true,
+            application_cursor_keys: false,
+            mouse_reporting: false,
+            mouse_sgr: false,
             style: Cell::default(),
             state: ParseState::Ground,
             scrollback: VecDeque::new(),
@@ -219,6 +228,36 @@ impl Terminal {
             utf8: Vec::with_capacity(4),
             next_version,
             total_scrolled: 0,
+        }
+    }
+
+    pub fn on_alt_screen(&self) -> bool {
+        self.alt_saved.is_some()
+    }
+
+    /// Encodes a mouse press/release/wheel event at 0-based `(col, row)` when
+    /// mouse reporting is enabled. `button` uses xterm codes (`0` left,
+    /// `64` wheel up, `65` wheel down).
+    pub fn encode_mouse(
+        &self,
+        button: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+    ) -> Option<Vec<u8>> {
+        if !self.mouse_reporting {
+            return None;
+        }
+        let x = col.saturating_add(1);
+        let y = row.saturating_add(1);
+        if self.mouse_sgr {
+            let suffix = if pressed { 'M' } else { 'm' };
+            Some(format!("\x1b[<{button};{x};{y}{suffix}").into_bytes())
+        } else {
+            let cb = if pressed { button } else { 3 }.saturating_add(32);
+            let cx = (x.min(223) as u8).saturating_add(32);
+            let cy = (y.min(223) as u8).saturating_add(32);
+            Some(vec![0x1b, b'[', b'M', cb, cx, cy])
         }
     }
 
@@ -671,7 +710,10 @@ impl Terminal {
             b'h' if private => {
                 for &p in &parameters {
                     match p {
+                        1 => self.application_cursor_keys = true,
                         25 => self.cursor_visible = true,
+                        1000 | 1002 | 1003 => self.mouse_reporting = true,
+                        1006 => self.mouse_sgr = true,
                         1049 | 1047 | 47 if self.alt_saved.is_none() => {
                             let saved_lines = std::mem::replace(
                                 &mut self.lines,
@@ -699,7 +741,10 @@ impl Terminal {
             b'l' if private => {
                 for &p in &parameters {
                     match p {
+                        1 => self.application_cursor_keys = false,
                         25 => self.cursor_visible = false,
+                        1000 | 1002 | 1003 => self.mouse_reporting = false,
+                        1006 => self.mouse_sgr = false,
                         1049 | 1047 | 47 => {
                             if let Some(saved) = self.alt_saved.take() {
                                 self.lines = resize_rows(
@@ -1037,6 +1082,30 @@ mod tests {
         terminal.feed(b"\x1b[?1049l");
         assert_eq!(terminal.screen_cell(0, 0).character, 'r');
         assert_eq!(terminal.scrollback_len(), 1);
+
+        // DECCKM (?1h/l) and mouse reporting (?1000h/l, ?1006h/l).
+        assert!(!terminal.application_cursor_keys);
+        assert_eq!(terminal.encode_mouse(0, 4, 2, true), None);
+        terminal.feed(b"\x1b[?1h\x1b[?1000h\x1b[?1006h");
+        assert!(terminal.application_cursor_keys);
+        assert!(terminal.mouse_reporting);
+        assert!(terminal.mouse_sgr);
+        assert_eq!(
+            terminal.encode_mouse(0, 4, 2, true),
+            Some(b"\x1b[<0;5;3M".to_vec())
+        );
+        assert_eq!(
+            terminal.encode_mouse(0, 4, 2, false),
+            Some(b"\x1b[<0;5;3m".to_vec())
+        );
+        terminal.feed(b"\x1b[?1006l");
+        assert_eq!(
+            terminal.encode_mouse(0, 4, 2, true),
+            Some(vec![0x1b, b'[', b'M', 32, 37, 35])
+        );
+        terminal.feed(b"\x1b[?1l\x1b[?1000l");
+        assert!(!terminal.application_cursor_keys);
+        assert!(!terminal.mouse_reporting);
 
         terminal.feed(b"\x1b[2J");
         assert!(

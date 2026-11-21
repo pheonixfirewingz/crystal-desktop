@@ -1,7 +1,8 @@
 //! Minimal bounded PulseAudio-compatible native-protocol client, shared by
 //! the shell's Quick Settings and Refract's Sound page: read and set the
 //! default sink, and subscribe to its changes so volume updates arrive as
-//! descriptor readiness instead of polling.
+//! descriptor readiness instead of polling. Short event sounds go through
+//! the server's sample cache: uploaded once, then played by name.
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::net::UnixStream;
 use std::io::{self, Read, Write};
@@ -11,6 +12,9 @@ use std::time::Duration;
 const COMMAND_ERROR: u32 = 0;
 const COMMAND_REPLY: u32 = 2;
 const COMMAND_AUTH: u32 = 8;
+const COMMAND_CREATE_UPLOAD_STREAM: u32 = 15;
+const COMMAND_FINISH_UPLOAD_STREAM: u32 = 17;
+const COMMAND_PLAY_SAMPLE: u32 = 18;
 const COMMAND_SET_CLIENT_NAME: u32 = 9;
 const COMMAND_GET_SERVER_INFO: u32 = 20;
 const COMMAND_GET_SINK_INFO: u32 = 21;
@@ -32,6 +36,18 @@ const PROTOCOL_VERSION: u32 = 15;
 const INVALID_INDEX: u32 = u32::MAX;
 const NORMAL_VOLUME: u32 = 65_536;
 const MAX_PACKET: usize = 1024 * 1024;
+/// `PA_ERR_NOENTITY`: the named sample is not in the cache.
+const ERROR_NO_ENTITY: u32 = 5;
+/// `PA_SAMPLE_S16LE`.
+const FORMAT_S16LE: u8 = 3;
+/// `PA_CHANNEL_POSITION_MONO`.
+const POSITION_MONO: u8 = 0;
+/// Sample rate of uploaded event sounds.
+pub const SOUND_RATE: u32 = 48_000;
+/// Longest event sound (one second of mono S16).
+pub const MAX_SOUND_SAMPLES: usize = SOUND_RATE as usize;
+/// Memblock size used for uploads; the server's tile size is 64 KiB.
+const UPLOAD_CHUNK: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SinkState {
@@ -171,10 +187,15 @@ pub fn adjust_volume(state: &SinkState, delta_percent: i32) -> io::Result<()> {
     set_volume(state, (current + delta_percent).clamp(0, 150) as u32)
 }
 
+/// The raw channel volume for `percent` (0–150) of normal.
+pub fn percent_volume(percent: u32) -> u32 {
+    let target = u64::from(percent.min(150));
+    ((target * u64::from(NORMAL_VOLUME) + 50) / 100) as u32
+}
+
 /// Sets every channel of the sink to `percent` (0–150) of normal volume.
 pub fn set_volume(state: &SinkState, percent: u32) -> io::Result<()> {
-    let target = u64::from(percent.min(150));
-    let volume = ((target * u64::from(NORMAL_VOLUME) + 50) / 100) as u32;
+    let volume = percent_volume(percent);
     let channels = state.volumes.len().clamp(1, 32);
     let mut client = Client::connect()?;
     let mut request = Tags::command(COMMAND_SET_SINK_VOLUME, client.next_tag());
@@ -182,6 +203,28 @@ pub fn set_volume(state: &SinkState, percent: u32) -> io::Result<()> {
     request.null_string();
     request.cvolume(&vec![volume; channels]);
     client.request_ack(request)
+}
+
+/// Plays the cached sample `name` on the default sink, first uploading
+/// `samples` (mono S16 at [`SOUND_RATE`]) when the server does not have it.
+/// `samples` is only called on that first play. Names should carry a
+/// version so a changed sound is uploaded again.
+pub fn play_sound(name: &str, samples: impl FnOnce() -> Vec<i16>) -> io::Result<()> {
+    let mut client = Client::connect()?;
+    match client.play_sample(name) {
+        Err(error) if is_no_entity(&error) => {
+            let samples = samples();
+            client.upload_sample(name, &samples)?;
+            client.play_sample(name)
+        }
+        result => result,
+    }
+}
+
+fn is_no_entity(error: &io::Error) -> bool {
+    error
+        .to_string()
+        .ends_with(&format!("PulseAudio error {ERROR_NO_ENTITY}"))
 }
 
 /// A connection subscribed to sink and server (default-sink) changes.
@@ -343,6 +386,45 @@ impl Client {
         Ok(devices)
     }
 
+    fn play_sample(&mut self, name: &str) -> io::Result<()> {
+        let mut request = Tags::command(COMMAND_PLAY_SAMPLE, self.next_tag());
+        request.u32(INVALID_INDEX);
+        request.null_string();
+        request.u32(NORMAL_VOLUME);
+        request.string(name);
+        request.empty_proplist();
+        self.request_ack(request)
+    }
+
+    fn upload_sample(&mut self, name: &str, samples: &[i16]) -> io::Result<()> {
+        if samples.is_empty() || samples.len() > MAX_SOUND_SAMPLES {
+            return Err(invalid("event sound length out of range"));
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut request = Tags::command(COMMAND_CREATE_UPLOAD_STREAM, self.next_tag());
+        request.string(name);
+        request.sample_spec(FORMAT_S16LE, 1, SOUND_RATE);
+        request.channel_map(&[POSITION_MONO]);
+        request.u32(bytes.len() as u32);
+        // PipeWire names the cached sample after these properties.
+        request.proplist(&[
+            ("media.name", name),
+            ("event.id", name),
+            ("media.role", "event"),
+        ]);
+        let mut reply = self
+            .request(request)
+            .map_err(|error| contextual("create upload stream", error))?;
+        let channel = reply.u32()?;
+        for chunk in bytes.chunks(UPLOAD_CHUNK) {
+            write_memblock(&mut self.stream, channel, chunk)?;
+        }
+        let mut finish = Tags::command(COMMAND_FINISH_UPLOAD_STREAM, self.next_tag());
+        finish.u32(channel);
+        self.request_ack(finish)
+            .map_err(|error| contextual("finish upload", error))
+    }
+
     fn request_ack(&mut self, request: Tags) -> io::Result<()> {
         self.request(request).map(|_| ())
     }
@@ -360,10 +442,17 @@ impl Client {
     }
 
     fn read_reply(&mut self, expected_tag: u32) -> io::Result<TagReader> {
-        let bytes = read_packet(&mut self.stream)?;
-        let mut reply = TagReader::new(bytes);
-        let command = reply.u32()?;
-        let tag = reply.u32()?;
+        // Unsolicited commands (tag -1) may come first; a bounded number
+        // are skipped.
+        let (command, tag, mut reply) = (0..8)
+            .map(|_| -> io::Result<_> {
+                let mut reply = TagReader::new(read_packet(&mut self.stream)?);
+                let command = reply.u32()?;
+                let tag = reply.u32()?;
+                Ok((command, tag, reply))
+            })
+            .find(|packet| !matches!(packet, Ok((_, u32::MAX, _))))
+            .ok_or_else(|| invalid("PulseAudio sent no reply"))??;
         if tag != expected_tag {
             return Err(invalid("PulseAudio reply tag mismatch"));
         }
@@ -457,6 +546,15 @@ fn write_packet(stream: &mut UnixStream, payload: &[u8]) -> io::Result<()> {
     stream.write_all(payload)
 }
 
+/// Sends audio for an upload stream on `channel`.
+fn write_memblock(stream: &mut UnixStream, channel: u32, data: &[u8]) -> io::Result<()> {
+    let mut header = [0u8; 20];
+    header[0..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&channel.to_be_bytes());
+    stream.write_all(&header)?;
+    stream.write_all(data)
+}
+
 fn read_packet(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 20];
     stream.read_exact(&mut header)?;
@@ -514,13 +612,31 @@ impl Tags {
             .iter()
             .for_each(|value| self.bytes.extend_from_slice(&value.to_be_bytes()));
     }
-    fn proplist_string(&mut self, key: &str, value: &str) {
+    fn sample_spec(&mut self, format: u8, channels: u8, rate: u32) {
+        self.bytes.extend_from_slice(&[b'a', format, channels]);
+        self.bytes.extend_from_slice(&rate.to_be_bytes());
+    }
+    fn channel_map(&mut self, positions: &[u8]) {
+        self.bytes.push(b'm');
+        self.bytes.push(positions.len() as u8);
+        self.bytes.extend_from_slice(positions);
+    }
+    fn empty_proplist(&mut self) {
         self.bytes.push(b'P');
-        self.string(key);
-        self.u32((value.len() + 1) as u32);
-        let mut bytes = value.as_bytes().to_vec();
-        bytes.push(0);
-        self.arbitrary(&bytes);
+        self.null_string();
+    }
+    fn proplist_string(&mut self, key: &str, value: &str) {
+        self.proplist(&[(key, value)]);
+    }
+    fn proplist(&mut self, entries: &[(&str, &str)]) {
+        self.bytes.push(b'P');
+        for (key, value) in entries {
+            self.string(key);
+            self.u32((value.len() + 1) as u32);
+            let mut bytes = value.as_bytes().to_vec();
+            bytes.push(0);
+            self.arbitrary(&bytes);
+        }
         self.null_string();
     }
 }

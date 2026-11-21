@@ -44,6 +44,14 @@ pub mod fs {
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
         luna_gap!("object_kind::SOCKET reported through std::fs::FileType (BASIC_METADATA)")
     }
+
+    pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
+        luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
+    }
+
+    pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
+        luna_gap!("set POSIX execute permission bits on a file")
+    }
 }
 
 pub mod net {

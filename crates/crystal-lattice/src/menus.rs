@@ -97,6 +97,13 @@ impl Lattice {
                         "Add to Places"
                     };
                     rows.push(row(label, I::Star, action(Pin(path.clone()))));
+                } else if crystal_ui::runner::find(self.config.current(), &path).is_some() {
+                    let label = if self.taskbar_pinned(&path) {
+                        "Unpin from taskbar"
+                    } else {
+                        "Pin to taskbar"
+                    };
+                    rows.push(row(label, I::Star, action(PinTaskbar(path.clone()))));
                 }
                 rows.push(properties);
                 let mut spec = MenuSpec::new(rows).with_header(basename(&path), icon);

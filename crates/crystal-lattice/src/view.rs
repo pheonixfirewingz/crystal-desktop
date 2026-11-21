@@ -9,8 +9,8 @@ use crystal_ui::{
     theme::{ColorToken as C, WidgetGlass},
     tree::Node,
     widgets::{
-        Breadcrumb, Dialog, GridView, Icon, IconButton, Label, ListView, SubGroup, TabItem, Tabs,
-        empty_state, folder_icon,
+        Breadcrumb, Dialog, GridView, Icon, IconButton, Label, ListView, Prompt, SubGroup, TabItem,
+        Tabs, empty_state, folder_icon,
     },
 };
 use std::{io, path::Path, time::UNIX_EPOCH};
@@ -468,9 +468,36 @@ impl Lattice {
                 vec![("Show hidden files", self.show_hidden, Msg::ShowHidden)],
             ));
         }
+        layers.extend(self.run_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
+    }
+
+    /// The first-run question for a program.
+    pub fn run_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let (path, runner) = self.confirm_run.as_ref()?;
+        let name = basename(path);
+        let with = match runner.as_str() {
+            "AppImage" => "This app".to_owned(),
+            runner => format!("This app runs with {runner}. It"),
+        };
+        Some(
+            Prompt {
+                title: format!("Run \u{201c}{name}\u{201d}?"),
+                message: Some(format!(
+                    "{with} has not run before. It can use your files and the \
+                     network like any app you start. Run it only if you trust \
+                     where it came from."
+                )),
+                icon: Some(I::ShieldHalved),
+                field: None,
+                confirm: Some(("Run".into(), Msg::Run)),
+                cancel: ("Cancel".into(), Msg::Dismiss),
+                inside: Msg::Inside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
     }
 }
 

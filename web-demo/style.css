@@ -645,6 +645,17 @@ input[type="range"] { accent-color: var(--accent); height: 20px; margin: 0; }
 }
 .osd.on { opacity: 1; transform: translate(-50%, -50%); }
 .osd .i { font-size: 20px; width: 22px; height: 22px; }
+/* Level OSD: volume and brightness keys, 1.5s above the taskbar. */
+.level-osd {
+  position: absolute; left: 50%; bottom: 64px; width: 260px; transform: translate(-50%, 8px); z-index: 90;
+  padding: 14px; border-radius: 18px; display: flex; align-items: center; gap: 12px; font-weight: 600; font-size: 14px;
+  font-variant-numeric: tabular-nums; opacity: 0; pointer-events: none; transition: opacity var(--dur), transform var(--dur) var(--ease);
+}
+.level-osd.on { opacity: 1; transform: translate(-50%, 0); }
+.level-osd .i { font-size: 18px; width: 22px; height: 22px; }
+.level-osd .use-bar { flex: 1; }
+.level-osd span { width: 52px; text-align: right; }
+.compact .level-osd { bottom: auto; top: 56px; }
 
 /* Repaint visualiser */
 .damage-layer { position: absolute; inset: 0; pointer-events: none; z-index: 100; }

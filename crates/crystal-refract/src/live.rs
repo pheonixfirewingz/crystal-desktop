@@ -6,6 +6,7 @@ use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
 use crystal_ui::icon::IconName;
+use crystal_ui::sound::Alert;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::*;
@@ -340,20 +341,45 @@ impl Refract {
         ]
     }
 
+    /// Alert sound and volume feedback, kept in the configuration and
+    /// played by the shell.
+    fn sound_alerts(&self, c: &Config) -> Item {
+        let alert = Alert::from_preference(c.preference("alert_sound", "crystal"));
+        section(
+            vec![
+                self.choices(
+                    "Alert sound",
+                    "alert_sound",
+                    alert.label(),
+                    Alert::CHOICES.iter().copied(),
+                ),
+                toggle(
+                    "Play feedback when volume changes",
+                    "volume_feedback",
+                    c.preference("volume_feedback", "on") == "on",
+                ),
+            ],
+            "Notifications play the alert sound unless Do not disturb is on. The volume keys show the level above the taskbar.",
+        )
+    }
+
     pub(crate) fn sound_page(&self, c: &Config) -> Vec<Item> {
         let hw = &self.hardware;
         let Some(mixer) = &hw.mixer else {
-            return vec![section(
-                vec![
-                    self.slider("Output volume", "volume", c.quick.volume, |v| {
-                        percent("volume", v)
-                    }),
-                    shown("Output", "Unavailable"),
-                ],
-                hw.mixer_error
-                    .as_deref()
-                    .unwrap_or("The audio server is not running."),
-            )];
+            return vec![
+                section(
+                    vec![
+                        self.slider("Output volume", "volume", c.quick.volume, |v| {
+                            percent("volume", v)
+                        }),
+                        shown("Output", "Unavailable"),
+                    ],
+                    hw.mixer_error
+                        .as_deref()
+                        .unwrap_or("The audio server is not running."),
+                ),
+                self.sound_alerts(c),
+            ];
         };
         let sink = mixer.sink();
         let source = mixer.source();
@@ -408,6 +434,7 @@ impl Refract {
                 "The audio server keeps the device choice. Bluetooth headphones appear here once connected.",
             ),
             group(input),
+            self.sound_alerts(c),
         ]
     }
 

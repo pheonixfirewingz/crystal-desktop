@@ -49,6 +49,8 @@ const KEY_F12: u16 = 88;
 const KEY_ESC: u16 = 1;
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_CAPSLOCK: u16 = 58;
+/// Fastest a held media key repeats.
+const MEDIA_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Which renderer composes frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +166,8 @@ pub struct DrmBackend {
     pressed_keys: BTreeSet<u16>,
     pointer: (f64, f64),
     last_typing: Option<Instant>,
+    /// The last media-key repeat passed on, to pace the kernel's 30 Hz.
+    last_media_repeat: Option<Instant>,
     session_active: bool,
     blanked: bool,
     idle_blank: Option<Duration>,
@@ -261,6 +265,7 @@ impl DrmBackend {
             modifiers: keymap::Modifiers::default(),
             pressed_keys: BTreeSet::new(),
             last_typing: None,
+            last_media_repeat: None,
             session_active: true,
             blanked: false,
             idle_blank: options.idle_blank.filter(|timeout| !timeout.is_zero()),
@@ -496,6 +501,17 @@ impl DrmBackend {
         }
         if pressed {
             if !self.pressed_keys.insert(key) {
+                // A held volume or backlight key steps about 8 times a second.
+                let paced = self
+                    .last_media_repeat
+                    .is_none_or(|last| now.duration_since(last) >= MEDIA_REPEAT_INTERVAL);
+                if crystal_sys::input::MEDIA_KEYS.contains(&key) && paced {
+                    self.last_media_repeat = Some(now);
+                    self.events.push_back(InputEvent::Key {
+                        key: u32::from(key),
+                        pressed: true,
+                    });
+                }
                 return;
             }
         } else if !self.pressed_keys.remove(&key) {

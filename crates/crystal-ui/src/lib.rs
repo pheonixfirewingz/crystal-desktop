@@ -10,6 +10,7 @@
 //! - Font Awesome SVG [`icon`] rasterizer and 1 MB LRU cache
 //! - Deadline-driven [`anim`] engine (`cubic-bezier(0.2, 0.8, 0.2, 1)`)
 //! - PulseAudio default-sink control and change subscription ([`pulse`])
+//! - Synthesized event sounds: alerts and volume feedback ([`sound`])
 //! - Basic [`widgets`] (`Label`, `Icon`, `Button`, `IconButton`, `Chip`, `Divider`)
 
 pub mod anim;
@@ -23,6 +24,8 @@ pub mod gpu;
 pub mod icon;
 pub mod layout;
 pub mod pulse;
+pub mod runner;
+pub mod sound;
 pub mod text;
 pub mod theme;
 pub mod tree;

@@ -193,7 +193,7 @@ const DEMO_NOTIFS = [
 const S = {
   res: 'fhd', layout: 'tiling', glass: true, anim: true, damage: false,
   accent: '', wall: 'aurora', bannerMs: 5000, screens: 1,
-  wallShift: 0, side: null, clip: null, places: [], deskSize: 'md', deskSort: 'name', deskShow: true,
+  wallShift: 0, side: null, clip: null, places: [], pins: [...PINNED], deskSize: 'md', deskSort: 'name', deskShow: true,
   dnd: false, saver: false, wifi: true, bt: true, bright: 80, vol: 60,
   ws: 1, home: false, switcher: false, wins: [], focus: null, nextId: 1, z: 10, flip: {},
   open: null, notifs: [], unread: 0, nextN: 1, expanded: new Set(), repaints: 0, demoN: 0,
@@ -731,7 +731,8 @@ function renderTaskbar() {
   modePill.title = S.layout === 'tiling' ? 'Tiling: click for floating (Super+Shift+Space)' : 'Floating: click for tiling (Super+Shift+Space)';
 
   const f = focused();
-  const ids = [...PINNED, ...new Set(S.wins.map(w => w.app).filter(a => !PINNED.includes(a)))];
+  const ids = [...S.pins, ...new Set(S.wins.map(w => w.app).filter(a => !S.pins.includes(a)))];
+  for (const id of Object.keys(appBtns)) if (!ids.includes(id)) { appBtns[id].remove(); delete appBtns[id]; }
   for (const id of ids) {
     if (!appBtns[id]) {
       const b = document.createElement('button');
@@ -740,6 +741,7 @@ function renderTaskbar() {
       b.innerHTML = tile(id);
       appsEl.append(b); appBtns[id] = b;
     }
+    appsEl.append(appBtns[id]);
     appBtns[id].classList.toggle('running', S.wins.some(w => w.app === id));
     appBtns[id].classList.toggle('focused', !!f && f.app === id && f.ws === S.ws);
   }
@@ -1485,6 +1487,40 @@ function powerMenu(e) {
     '-', { label: 'Log out', run: demo('Log out') }, { label: 'Restart', run: demo('Restart') }, { label: 'Shut down', icon: 'power', danger: true, run: demo('Shut down') },
   ] });
 }
+/* Level OSD for the volume and brightness keys (plan/ui_design_spec.md,
+   "Level OSD"): 5% steps, raising unmutes, one 1.5s deadline. */
+const levelEl = $('#level-osd');
+let levelTimer = 0;
+function showLevel(icon, frac, text) {
+  levelEl.innerHTML = svg(icon) + (frac === null ? '' : `<div class="use-bar"><i style="width:${Math.round(frac * 100)}%"></i></div>`) + `<span>${esc(text)}</span>`;
+  levelEl.classList.add('on');
+  dmg(levelEl);
+  clearTimeout(levelTimer);
+  levelTimer = setTimeout(() => { dmg(levelEl); levelEl.classList.remove('on'); }, 1500);
+}
+function mediaKey(key) {
+  const step = (v, up, min) => up ? (v >= 100 ? v : Math.min(100, (Math.floor(v / 5) + 1) * 5)) : Math.max(min, Math.floor((Math.min(v, 100) - 1) / 5) * 5);
+  if (key === 'AudioVolumeMute') S.cfg.mute = !S.cfg.mute;
+  else if (key === 'AudioVolumeUp') { S.vol = step(+S.vol, true, 0); S.cfg.mute = false; }
+  else if (key === 'AudioVolumeDown') S.vol = step(+S.vol, false, 0);
+  else if (key === 'BrightnessUp' || key === 'BrightnessDown') {
+    S.bright = step(+S.bright, key === 'BrightnessUp', 5);
+    showLevel('sun', S.bright / 100, `${S.bright}%`);
+    syncControls();
+    return;
+  } else return;
+  const muted = S.cfg.mute;
+  showLevel(muted || +S.vol === 0 ? 'mute' : +S.vol < 34 ? 'volume2' : 'volume', muted ? 0 : S.vol / 100, muted ? 'Muted' : `${S.vol}%`);
+  renderTaskbar();
+  syncControls();
+}
+document.addEventListener('keydown', e => {
+  if (['AudioVolumeUp', 'AudioVolumeDown', 'AudioVolumeMute', 'BrightnessUp', 'BrightnessDown'].includes(e.key)) {
+    e.preventDefault();
+    mediaKey(e.key);
+  }
+});
+
 const osdEl = $('#osd');
 let osdTimer = 0;
 function showOSD(icon, text) {
@@ -2260,6 +2296,10 @@ appsEl.addEventListener('contextmenu', e => {
   const id = b.dataset.app, mine = S.wins.filter(w => w.app === id);
   showMenu(e, { title: APPS[id].name, sub: APPS[id].kind, icon: APPS[id].icon, items: [
     { label: 'New window', icon: 'plus', run: () => launch(id) },
+    { label: S.pins.includes(id) ? 'Unpin from taskbar' : 'Pin to taskbar', icon: 'star', run: () => {
+      S.pins = S.pins.includes(id) ? S.pins.filter(p => p !== id) : [...S.pins, id];
+      renderTaskbar();
+    } },
     ...(mine.length ? ['-', { label: mine.length > 1 ? `Close ${mine.length} windows` : 'Close window', icon: 'x', danger: true, run: () => mine.forEach(closeWin) }] : []),
   ] });
 });

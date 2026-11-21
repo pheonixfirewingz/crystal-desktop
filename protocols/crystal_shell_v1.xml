@@ -154,5 +154,14 @@
       <arg name="size" type="uint"/>
       <arg name="pixels" type="array"/>
     </event>
+    <event name="media_key">
+      <description summary="a volume, microphone, or backlight key">
+        Sent for each press of mute (113), volume down (114), volume up
+        (115), brightness down (224), brightness up (225), and microphone
+        mute (248), as evdev codes, with repeats while the key is held.
+        Windows never receive these keys.
+      </description>
+      <arg name="key" type="uint"/>
+    </event>
   </interface>
 </protocol>

@@ -84,8 +84,38 @@ pub struct Config {
     pub quick: QuickSettings,
     /// Refract › Notifications: banner time and per-app Allow switches.
     pub notifications: NotificationSettings,
+    /// Taskbar pins in display order: desktop-entry app ids, or absolute
+    /// paths of program files (run through [`Config::runners`]).
+    pub taskbar_pins: Vec<String>,
+    /// Extra program runners, tried before the built-in native and AppImage
+    /// runners. Wine for Windows `.exe` files is one entry.
+    pub runners: Vec<RunnerSpec>,
     /// Additional settings whose consumers can be implemented independently.
     pub preferences: std::collections::BTreeMap<String, String>,
+}
+
+/// Most taskbar pins.
+pub const MAX_TASKBAR_PINS: usize = 32;
+/// Most configured runners.
+pub const MAX_RUNNERS: usize = 16;
+/// The pins of a fresh configuration: Crystal's own apps.
+pub const DEFAULT_TASKBAR_PINS: [&str; 4] = [
+    "crystal.onyx",
+    "crystal.lattice",
+    "crystal.refract",
+    "crystal.beryl",
+];
+
+/// A program runner: files with one of `extensions` start as `command`,
+/// where an argument `%f` is replaced by the file's path (appended when no
+/// argument is `%f`). `confirm` asks before a file's first run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunnerSpec {
+    pub name: String,
+    /// Lower-case file extensions without the dot.
+    pub extensions: Vec<String>,
+    pub command: Vec<String>,
+    pub confirm: bool,
 }
 
 /// Banner times Refract offers, in seconds.
@@ -211,6 +241,8 @@ impl Default for Config {
             keyboard_layout: "gb".into(),
             quick: QuickSettings::default(),
             notifications: NotificationSettings::default(),
+            taskbar_pins: DEFAULT_TASKBAR_PINS.map(str::to_owned).to_vec(),
+            runners: Vec::new(),
             preferences: Default::default(),
         }
     }
@@ -293,6 +325,8 @@ impl Config {
         }
         let quick = parse_quick(object)?;
         let notifications = parse_notifications(object)?;
+        let taskbar_pins = parse_taskbar_pins(object)?;
+        let runners = parse_runners(object)?;
         let preferences = match object.get("preferences") {
             None => Default::default(),
             Some(Value::Object(values)) if values.len() <= 128 => values
@@ -324,6 +358,8 @@ impl Config {
             keyboard_layout,
             quick,
             notifications,
+            taskbar_pins,
+            runners,
             preferences,
         })
     }
@@ -345,6 +381,13 @@ impl Config {
             "brightness": self.quick.brightness,
             "banner_seconds": self.notifications.banner_seconds,
             "muted_apps": self.notifications.muted_apps,
+            "taskbar_pins": self.taskbar_pins,
+            "runners": self.runners.iter().map(|runner| json!({
+                "name": runner.name,
+                "extensions": runner.extensions,
+                "command": runner.command,
+                "confirm": runner.confirm,
+            })).collect::<Vec<_>>(),
             "preferences": self.preferences,
         });
         let mut bytes = serde_json::to_vec_pretty(&value)?;
@@ -425,6 +468,92 @@ fn parse_notifications(
         banner_seconds,
         muted_apps,
     })
+}
+
+fn parse_taskbar_pins(object: &serde_json::Map<String, Value>) -> Result<Vec<String>, ConfigError> {
+    const INVALID: ConfigError = ConfigError::Invalid(
+        "taskbar_pins must be a list of at most 32 app ids or absolute paths of 1–4096 bytes",
+    );
+    let Some(value) = object.get("taskbar_pins") else {
+        return Ok(DEFAULT_TASKBAR_PINS.map(str::to_owned).to_vec());
+    };
+    let pins = value
+        .as_array()
+        .filter(|pins| pins.len() <= MAX_TASKBAR_PINS)
+        .ok_or(INVALID)?;
+    let mut out: Vec<String> = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let pin = pin
+            .as_str()
+            .filter(|pin| !pin.is_empty() && pin.len() <= 4096 && !pin.contains('\0'))
+            .ok_or(INVALID)?;
+        if !out.iter().any(|known| known == pin) {
+            out.push(pin.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_runners(object: &serde_json::Map<String, Value>) -> Result<Vec<RunnerSpec>, ConfigError> {
+    const INVALID: ConfigError = ConfigError::Invalid(
+        "runners must be at most 16 objects with a name, 1–16 alphanumeric extensions, \
+         a command of 1–32 arguments, and an optional confirm flag",
+    );
+    let Some(value) = object.get("runners") else {
+        return Ok(Vec::new());
+    };
+    let runners = value
+        .as_array()
+        .filter(|runners| runners.len() <= MAX_RUNNERS)
+        .ok_or(INVALID)?;
+    runners
+        .iter()
+        .map(|runner| {
+            let runner = runner.as_object().ok_or(INVALID)?;
+            let strings = |key: &str, max: usize, valid: &dyn Fn(&str) -> bool| {
+                runner
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .filter(|items| !items.is_empty() && items.len() <= max)
+                    .ok_or(INVALID)?
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .filter(|item| valid(item))
+                            .map(str::to_owned)
+                            .ok_or(INVALID)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let name = runner
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty() && name.len() <= 64)
+                .ok_or(INVALID)?
+                .to_owned();
+            let extensions = strings("extensions", 16, &|ext| {
+                !ext.is_empty()
+                    && ext.len() <= 16
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })?;
+            let command = strings("command", 32, &|arg| {
+                !arg.is_empty() && arg.len() <= 512 && !arg.contains('\0')
+            })?;
+            let confirm = match runner.get("confirm") {
+                None => true,
+                Some(Value::Bool(confirm)) => *confirm,
+                Some(_) => return Err(INVALID),
+            };
+            Ok(RunnerSpec {
+                name,
+                extensions,
+                command,
+                confirm,
+            })
+        })
+        .collect()
 }
 
 fn validate_accent(accent: &str) -> Result<(), ConfigError> {
@@ -834,6 +963,38 @@ mod tests {
         assert!(Config::parse(br#"{"schema_version":1,"banner_seconds":4}"#).is_err());
         assert!(Config::parse(br#"{"schema_version":1,"muted_apps":"onyx"}"#).is_err());
         assert!(Config::parse(br#"{"schema_version":1,"muted_apps":[""]}"#).is_err());
+    }
+
+    #[test]
+    fn taskbar_pins_and_runners_round_trip_and_validate() {
+        let defaults = Config::parse(br#"{"schema_version":1}"#).unwrap();
+        assert_eq!(defaults.taskbar_pins, DEFAULT_TASKBAR_PINS);
+        assert!(defaults.runners.is_empty());
+        let config = Config {
+            taskbar_pins: vec!["crystal.onyx".into(), "/opt/App.AppImage".into()],
+            runners: vec![RunnerSpec {
+                name: "Wine".into(),
+                extensions: vec!["exe".into(), "msi".into()],
+                command: vec!["wine".into(), "%f".into()],
+                confirm: true,
+            }],
+            ..Config::default()
+        };
+        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(parsed.taskbar_pins, config.taskbar_pins);
+        assert_eq!(parsed.runners, config.runners);
+        let duplicate = br#"{"schema_version":1,"taskbar_pins":["a","a"]}"#;
+        assert_eq!(Config::parse(duplicate).unwrap().taskbar_pins, ["a"]);
+        let confirm = br#"{"schema_version":1,"runners":[{"name":"W","extensions":["exe"],"command":["wine"]}]}"#;
+        assert!(Config::parse(confirm).unwrap().runners[0].confirm);
+        for invalid in [
+            &br#"{"schema_version":1,"taskbar_pins":[""]}"#[..],
+            br#"{"schema_version":1,"runners":[{"name":"W","extensions":["EXE"],"command":["wine"]}]}"#,
+            br#"{"schema_version":1,"runners":[{"name":"W","extensions":["exe"],"command":[]}]}"#,
+            br#"{"schema_version":1,"runners":[{"extensions":["exe"],"command":["wine"]}]}"#,
+        ] {
+            assert!(Config::parse(invalid).is_err());
+        }
     }
 
     #[test]

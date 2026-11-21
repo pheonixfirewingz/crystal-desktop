@@ -58,7 +58,7 @@ The desktop surface (Lattice desktop mode) uses the same menus.
 ### File and folder menu
 Strip (icons): Cut, Copy, Rename, Delete. These are not repeated as rows.
 Rows: Open · Open in new window (folders) · Open in new tab (folders in a Lattice window) · Open with ▸ (Beryl or Onyx for
-files, Lattice or Onyx for folders) · Compress to ZIP · Copy path · Add to Places / Remove from Places (folders) · Properties.
+files, Lattice or Onyx for folders) · Compress to ZIP · Copy path · Add to Places / Remove from Places (folders) · Pin to taskbar / Unpin from taskbar (programs) · Properties.
 In Trash: Restore · Delete forever · Properties.
 
 ### Background menu
@@ -75,6 +75,21 @@ here · Properties.
   cancels. New folders and files start in rename.
 - **Trash** remembers where each item came from, so Restore puts it back.
 - **Add to Places** pins a folder to the sidebar with a star glyph.
+- **Programs** open by running. `crystal_ui::runner` picks the runner, the
+  same one the taskbar uses: a configured runner by extension first
+  (`config.json` `runners`, for example Wine for `.exe`), then an AppImage
+  (ELF with an `.AppImage` name or the `AI` magic), then a native ELF whose
+  execute bit is set. An ELF without the bit opens like any other file.
+  AppImages, and configured runners unless they set `"confirm": false`,
+  ask first: a "Run “name”?" card with Cancel and Run (Enter runs, Escape
+  cancels). Confirmed files are kept in `$XDG_DATA_HOME/crystal/trusted-apps`
+  (at most 256). Replacing or editing the file asks again. An AppImage
+  without its execute bit gets one when it runs. Programs start in their
+  own folder.
+- **Pin to taskbar** adds a program's path to `taskbar_pins`.
+  `crystal-lattice --run <file>` opens the file's folder and runs it,
+  asking first if needed. The shell uses it for pinned programs that have
+  not been confirmed.
 - **List view** shows one row per item: icon, name, date modified, and
   kind.
 - **Show hidden files** is persisted in `config.json` (`preferences.show_hidden_files`) and can be toggled from `View ▸ Show hidden files`, `Ctrl+H`, or the **Properties** card.

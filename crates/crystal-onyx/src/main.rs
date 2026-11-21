@@ -26,7 +26,7 @@ use crystal_ui::{
     ViewCx,
 };
 use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
-use pty::{Session, key_bytes_mapped};
+use pty::{Session, key_bytes_for_mode};
 use std::io::Write;
 use std::sync::Arc;
 use terminal::SearchMatch;
@@ -737,7 +737,8 @@ impl App for OnyxApp {
             return Some(Redraw::None);
         }
 
-        if let Some(bytes) = key_bytes_mapped(key.code, key.modifiers, key.mapped) {
+        let app_cursor = self.sessions[self.active].terminal.application_cursor_keys;
+        if let Some(bytes) = key_bytes_for_mode(key.code, key.modifiers, key.mapped, app_cursor) {
             self.close_menu(cx);
             let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
             if let Some(pty) = self.sessions[self.active].pty.as_ref() {
@@ -883,7 +884,23 @@ impl App for OnyxApp {
             }
             Msg::ScrollUp => {
                 self.close_menu(cx);
-                if self.sessions[self.active].terminal.scroll_up(3) {
+                let session = &mut self.sessions[self.active];
+                if let Some(bytes) = session.terminal.encode_mouse(64, 0, 0, true) {
+                    if let Some(pty) = session.pty.as_ref() {
+                        let _ = pty.master().write_all(&bytes);
+                    }
+                    Redraw::None
+                } else if session.terminal.on_alt_screen() {
+                    let bytes: &[u8] = if session.terminal.application_cursor_keys {
+                        b"\x1bOA"
+                    } else {
+                        b"\x1b[A"
+                    };
+                    if let Some(pty) = session.pty.as_ref() {
+                        let _ = pty.master().write_all(bytes);
+                    }
+                    Redraw::None
+                } else if session.terminal.scroll_up(3) {
                     self.scroll_activity = self.scroll_activity.wrapping_add(1);
                     Redraw::View
                 } else {
@@ -892,7 +909,23 @@ impl App for OnyxApp {
             }
             Msg::ScrollDown => {
                 self.close_menu(cx);
-                if self.sessions[self.active].terminal.scroll_down(3) {
+                let session = &mut self.sessions[self.active];
+                if let Some(bytes) = session.terminal.encode_mouse(65, 0, 0, true) {
+                    if let Some(pty) = session.pty.as_ref() {
+                        let _ = pty.master().write_all(&bytes);
+                    }
+                    Redraw::None
+                } else if session.terminal.on_alt_screen() {
+                    let bytes: &[u8] = if session.terminal.application_cursor_keys {
+                        b"\x1bOB"
+                    } else {
+                        b"\x1b[B"
+                    };
+                    if let Some(pty) = session.pty.as_ref() {
+                        let _ = pty.master().write_all(bytes);
+                    }
+                    Redraw::None
+                } else if session.terminal.scroll_down(3) {
                     self.scroll_activity = self.scroll_activity.wrapping_add(1);
                     Redraw::View
                 } else {
@@ -912,10 +945,18 @@ impl App for OnyxApp {
             }
             Msg::PointerDown(local) => {
                 self.close_menu(cx);
-                let term = &self.sessions[self.active].terminal;
+                let session = &self.sessions[self.active];
+                let term = &session.terminal;
                 if let Some((col, row)) =
                     hit_test_cell(local, self.cell_size, term.columns, term.rows)
                 {
+                    if let Some(bytes) = term.encode_mouse(0, col, row, true) {
+                        if let Some(pty) = session.pty.as_ref() {
+                            let _ = pty.master().write_all(&bytes);
+                        }
+                        self.selecting = false;
+                        return Redraw::None;
+                    }
                     let abs_line = term.top_abs_line() + row as u64;
                     self.selection = Some(((abs_line, col), (abs_line, col)));
                     self.selecting = true;
@@ -945,8 +986,22 @@ impl App for OnyxApp {
                 }
                 Redraw::None
             }
-            Msg::PointerUp(_) => {
+            Msg::PointerUp(local) => {
+                let was_selecting = self.selecting;
                 self.selecting = false;
+                if !was_selecting {
+                    let session = &self.sessions[self.active];
+                    let term = &session.terminal;
+                    if let Some((col, row)) =
+                        hit_test_cell(local, self.cell_size, term.columns, term.rows)
+                        && let Some(bytes) = term.encode_mouse(0, col, row, false)
+                    {
+                        if let Some(pty) = session.pty.as_ref() {
+                            let _ = pty.master().write_all(&bytes);
+                        }
+                        return Redraw::None;
+                    }
+                }
                 if let Some((a, b)) = self.selection
                     && a == b
                 {

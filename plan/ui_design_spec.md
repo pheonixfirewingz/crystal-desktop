@@ -426,7 +426,14 @@ choices don't block it.
   - The layout button shows the current mode's icon (three tiles, or two
     overlapping windows). Clicking it toggles between tiling and floating.
 - **Center:** the Start button (the Crystal logo, 22px; see [Logo](#logo)),
-  then pinned apps, then running apps that are not pinned.
+  then pinned apps, then running apps that are not pinned. Pins are
+  `taskbar_pins` in `config.json`, in order: app ids (Onyx, Lattice,
+  Refract, Beryl by default) or absolute paths of program files, which
+  start through the same runners as Lattice (`crystal_ui::runner`). Pins
+  whose app or file is gone are hidden. A window joins a program pin when
+  the file name starts with the window's app id (`obsidian` for
+  `Obsidian-1.5.AppImage`). A program that must be confirmed first opens
+  in Lattice (`crystal-lattice --run`), which asks.
   Each item is a 44×40 cell around a 26px icon tile.
   - Running indicator: a 6×3 pill 3px above the bottom edge, in `text 3`.
     The focused app's indicator grows to 16×3 and turns `accent`.
@@ -435,7 +442,7 @@ choices don't block it.
     its windows. In floating mode, clicking an app with one focused window
     minimizes it.
   - Middle-click opens a new window. Right-click opens a menu with "New
-    window" and "Close window".
+    window", "Pin to taskbar" or "Unpin from taskbar", and "Close window".
 - **Right:** the usage applet (microchip icon and CPU percent, memory icon
   and memory in use, `7%` / `5.7 GB`) that opens the usage panel
   (`tray_widgets_design_spec.md`, "Usage panel"; not on phones). Then a
@@ -635,6 +642,36 @@ wait.
   change only the surface's opacity and position and redraw nothing, while
   a scale would repaint the banner every frame.
 - Opening the centre sends a showing banner into it at once.
+- A new banner plays the alert sound chosen in Refract › Sound (Crystal,
+  Chime, Pop, or None). With Do not disturb on, nothing plays.
+
+### Level OSD
+
+The volume, microphone-mute, and brightness keys work everywhere. The
+compositor takes them from every keyboard-like device (including the
+separate "Consumer Control", "Video Bus", and vendor hotkey devices) and
+hands them to the shell over `crystal_shell_v1.media_key`. Windows never
+see them.
+
+- Volume up and down step 5% (to the next multiple of 5, at most 100%).
+  Raising the volume unmutes. Mute toggles the output mute; microphone
+  mute toggles the default input. Brightness steps 5%, never below the
+  minimum backlight. A held key repeats about 8 times a second.
+- Each press shows the level OSD: a 260px glass pill, popover radius,
+  centred just above the taskbar (below the status bar on phones). It
+  holds the level glyph (muted speaker at 0% or muted, low speaker below
+  34%, sun for brightness, microphone), an accent level bar, and the
+  percentage, "Muted", or "Microphone on/off".
+- It stays for 1.5s after the last press, on **one deadline timer**.
+  Further presses update it in place and push the deadline back. Enter and
+  exit use the banner's fade and an 8px rise; with motion off both are
+  instant. The surface exists only while the OSD shows.
+- With "Play feedback when volume changes" on, a short tick plays at the
+  new level after each step.
+- Levels that keys change are written to `config.json` once, when the OSD
+  goes, so a held key does not rewrite the file on every step.
+- Without an audio server or backlight the OSD says "No sound output",
+  "No microphone", or "No adjustable backlight".
 
 ### Notification centre
 
@@ -786,14 +823,14 @@ Right opens a submenu, Left or Backspace returns, and Escape dismisses.
 
 | Where | Items |
 |---|---|
-| File or folder | strip: Cut, Copy, Rename, Delete · rows: Open · Open in new window (folders) · Open in new tab (folders in Lattice) · Open with ▸ · Compress to ZIP · Copy path · Add to Places (folders) · Properties |
+| File or folder | strip: Cut, Copy, Rename, Delete · rows: Open · Open in new window (folders) · Open in new tab (folders in Lattice) · Open with ▸ · Compress to ZIP · Copy path · Add to Places (folders) · Pin to taskbar / Unpin from taskbar (programs) · Properties |
 | Item in Trash | Restore · Delete forever · Properties |
 | Empty space in a folder | View ▸ (Grid, List, Show hidden files) · Sort by ▸ (Name, Date modified) · New ▸ (Folder, Text file) · Paste · Empty Trash (Trash only) · Open terminal here · Properties |
 | Places sidebar entry | Open · Open in new window · Remove from Places · Empty Trash (Trash) · Properties |
 | Empty desktop | View ▸ (Large, Medium, Small icons, Show desktop icons, Snap to grid, Show hidden files) · Sort by ▸ · New ▸ (Folder, Text file) · Paste · Open terminal · Open files · Switch to tiling/floating (desktop only) · Change wallpaper · Display settings · Personalize |
 | Desktop Trash | Open · Open in new window · Empty Trash · Properties |
 | Window title bar | Float/Tile · Maximize · Fullscreen · Move to workspace N · Close |
-| Taskbar app | New window · Close window(s) |
+| Taskbar app | New window · Pin to taskbar / Unpin from taskbar · Close window(s) |
 
 Lattice supplies these desktop actions on its desktop layer. If that
 process is unavailable, the shell menu leaves file actions disabled. The
@@ -841,6 +878,7 @@ The wallpaper sets the whole look, so the set covers both sides.
 |---|---|---|
 | Popovers (Start, Quick Settings, centre) | fade with an 8–10px rise or drop | 160ms |
 | Banner in / out | drop / lift with fade | 280 / 220ms |
+| Level OSD in / out | fade with an 8px rise | 280 / 220ms |
 | Window open / close | fade from 96% scale | 160ms |
 | Tiling relayout | rectangles glide to their new place | 200ms |
 | Workspace switch | horizontal slide | 240ms |
@@ -868,6 +906,7 @@ the shell implements this spec.
 | Idle, nothing changing | 0 wakeups/s in compositor and shell |
 | Clock | 1 wakeup per minute, on the minute |
 | Banner showing | 1 deadline timer, no per-frame work |
+| Level OSD showing | 1 deadline timer, redraws only on a key press |
 | Notification centre open | redraws only on change |
 | Pointer moving over the desktop | cursor damage only |
 | Window drag at 60 Hz, 1080p | damage limited to the old and new window rectangles |

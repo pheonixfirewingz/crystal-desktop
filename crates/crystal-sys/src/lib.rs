@@ -56,13 +56,23 @@ pub mod fs {
     /// Positioned `read_at`/`write_at` I/O on files.
     pub use crate::platform::fs::FileExt;
     pub use std::fs::{
-        File, OpenOptions, canonicalize, create_dir, create_dir_all, metadata, read, read_dir,
-        read_to_string, remove_dir_all, remove_file, rename, symlink_metadata, write,
+        File, Metadata, OpenOptions, canonicalize, create_dir, create_dir_all, metadata, read,
+        read_dir, read_to_string, remove_dir_all, remove_file, rename, symlink_metadata, write,
     };
 
     /// Reports whether a directory entry is a socket node.
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
         crate::platform::fs::is_socket(kind)
+    }
+
+    /// Reports whether any execute permission bit is set.
+    pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
+        crate::platform::fs::is_executable(metadata)
+    }
+
+    /// Grants execute permission to everyone who may read the file.
+    pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
+        crate::platform::fs::set_executable(path)
     }
 }
 
@@ -408,6 +418,23 @@ pub mod input {
     pub const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
     pub const BTN_TOOL_QUADTAP: u16 = 0x14f;
     pub const KEY_A: u16 = 30;
+    pub const KEY_MUTE: u16 = 113;
+    pub const KEY_VOLUMEDOWN: u16 = 114;
+    pub const KEY_VOLUMEUP: u16 = 115;
+    pub const KEY_BRIGHTNESSDOWN: u16 = 224;
+    pub const KEY_BRIGHTNESSUP: u16 = 225;
+    pub const KEY_MICMUTE: u16 = 248;
+    /// Volume, microphone, and backlight keys. The compositor hands them
+    /// to the shell instead of the focused window, and they repeat while
+    /// held.
+    pub const MEDIA_KEYS: [u16; 6] = [
+        KEY_MUTE,
+        KEY_VOLUMEDOWN,
+        KEY_VOLUMEUP,
+        KEY_BRIGHTNESSDOWN,
+        KEY_BRIGHTNESSUP,
+        KEY_MICMUTE,
+    ];
     pub const INPUT_PROP_POINTER: u16 = 0x00;
     pub const INPUT_PROP_DIRECT: u16 = 0x01;
     pub const INPUT_PROP_BUTTONPAD: u16 = 0x02;
@@ -658,7 +685,12 @@ pub mod system {
         })
     }
 
-    /// Parses `MemTotal` and `MemAvailable` from a `/proc/meminfo`-style text.
+    /// Parses memory totals from a `/proc/meminfo`-style text.
+    ///
+    /// When `MemFree`, `Buffers`, and `Cached` are present, computes used
+    /// memory using `htop`'s formula (`MemTotal - MemFree - Buffers -
+    /// (Cached + SReclaimable - Shmem)`) so Crystal matches `htop`. Falls back
+    /// to `MemAvailable` when only minimal fields are present.
     pub fn parse_memory(meminfo: &str) -> Option<Memory> {
         let field = |key: &str| {
             meminfo
@@ -669,9 +701,24 @@ pub mod system {
                 .parse::<u64>()
                 .ok()
         };
+        let total_kib = field("MemTotal:")?;
+        let available_kib = if let (Some(free), Some(buffers), Some(cached)) =
+            (field("MemFree:"), field("Buffers:"), field("Cached:"))
+        {
+            let reclaimable = field("SReclaimable:").unwrap_or(0);
+            let shmem = field("Shmem:").unwrap_or(0);
+            let cache = cached.saturating_add(reclaimable).saturating_sub(shmem);
+            let used = total_kib
+                .saturating_sub(free)
+                .saturating_sub(buffers)
+                .saturating_sub(cache);
+            total_kib.saturating_sub(used)
+        } else {
+            field("MemAvailable:")?
+        };
         Some(Memory {
-            total_kib: field("MemTotal:")?,
-            available_kib: field("MemAvailable:")?,
+            total_kib,
+            available_kib,
         })
     }
 
@@ -714,6 +761,18 @@ pub mod system {
                 "MemTotal:       16000000 kB\nMemFree: 1 kB\nMemAvailable:   12000000 kB\n";
             let memory = parse_memory(meminfo).unwrap();
             assert_eq!(memory.used_kib(), 4_000_000);
+            let full_meminfo = "\
+MemTotal:       16000000 kB
+MemFree:         2000000 kB
+MemAvailable:   13000000 kB
+Buffers:          100000 kB
+Cached:         11500000 kB
+Shmem:            400000 kB
+SReclaimable:     300000 kB
+";
+            let full_memory = parse_memory(full_meminfo).unwrap();
+            // used = 16M - 2M - 0.1M - (11.5M + 0.3M - 0.4M) = 2.5M
+            assert_eq!(full_memory.used_kib(), 2_500_000);
             assert_eq!(
                 parse_process_stat(
                     "42 (Web Content) S 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 1"
@@ -829,6 +888,8 @@ mod parity {
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::rename_noreplace;
             let _: fn(Vec<u8>) -> std::path::PathBuf = b::fs::path_from_bytes;
             let _: fn(&FileType) -> bool = b::fs::is_socket;
+            let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
+            let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
             let _: usize = b::net::MAX_RECV_FDS;
             let _: fn(&UnixStream, &[u8]) -> io::Result<usize> = b::net::send;
             let _: fn(&UnixStream, &[u8], BorrowedFd<'_>) -> io::Result<usize> =

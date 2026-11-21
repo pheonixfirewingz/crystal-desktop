@@ -342,6 +342,7 @@ impl Lattice {
                 vec![("Show hidden files", self.show_hidden, Msg::ShowHidden)],
             ));
         }
+        layers.extend(self.run_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
