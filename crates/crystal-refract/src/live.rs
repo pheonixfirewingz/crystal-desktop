@@ -654,8 +654,9 @@ impl Refract {
             ]),
             section(
                 vec![
-                    flag(c, "Tap to click", "tap_click", true),
-                    flag(c, "Two-finger click for menus", "two_finger", true),
+                    flag(c, "Two-finger scrolling", "two_finger_scroll", false),
+                    flag(c, "Tap to click", "tap_click", false),
+                    flag(c, "Two-finger click for menus", "two_finger", false),
                 ],
                 "These apply at once when Crystal runs on its own VT; a nested session follows its host.",
             ),

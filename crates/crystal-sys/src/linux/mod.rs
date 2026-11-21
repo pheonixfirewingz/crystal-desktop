@@ -4,6 +4,7 @@ pub mod drm;
 mod ffi;
 pub mod gpu;
 pub mod input;
+mod libinput;
 pub mod net;
 pub mod pty;
 mod vk;

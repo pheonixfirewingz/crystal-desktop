@@ -454,10 +454,51 @@ pub mod drm {
 }
 
 pub mod input {
-    use crate::input::{AbsRange, RawInputEvent};
+    use crate::input::{AbsRange, InputConfig, RawInputEvent, SeatEvent};
     use std::io;
     use std::os::fd::{AsFd, BorrowedFd};
     use std::path::Path;
+
+    pub struct InputSession {
+        _private: (),
+    }
+
+    impl InputSession {
+        pub fn open(_config: InputConfig) -> io::Result<Self> {
+            luna_gap!("a seat-wide input session service (libinput on Linux)")
+        }
+
+        pub fn device_count(&self) -> usize {
+            luna_gap!("input device count")
+        }
+
+        pub fn device_names(&self) -> Vec<String> {
+            luna_gap!("input device names")
+        }
+
+        pub fn configure(&mut self, _config: InputConfig) {
+            luna_gap!("input device configuration")
+        }
+
+        pub fn suspend(&mut self) {
+            luna_gap!("suspending input on session switch")
+        }
+
+        pub fn resume(&mut self) -> io::Result<()> {
+            luna_gap!("resuming input on session switch")
+        }
+
+        #[allow(clippy::ptr_arg)]
+        pub fn read(&mut self, _out: &mut Vec<SeatEvent>) -> io::Result<()> {
+            luna_gap!("nonblocking seat input reads")
+        }
+    }
+
+    impl AsFd for InputSession {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable input session")
+        }
+    }
 
     pub struct InputDevice {
         _private: (),

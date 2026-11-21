@@ -2202,9 +2202,11 @@ pub struct InputSettings {
     pub pointer_speed: f64,
     /// Two-finger touchpad scrolling moves content with the fingers.
     pub natural_scroll: bool,
+    /// Two-finger touchpad scrolling gesture.
+    pub two_finger_scroll: bool,
     pub tap_to_click: bool,
     /// Two- and three-finger clicks on a clickpad press the right and middle
-    /// buttons.
+    /// buttons instead of using the bottom button areas.
     pub clickfinger: bool,
 }
 
@@ -2215,8 +2217,9 @@ impl Default for InputSettings {
             caps_lock: CapsLockKey::CapsLock,
             pointer_speed: 1.0,
             natural_scroll: false,
-            tap_to_click: true,
-            clickfinger: true,
+            two_finger_scroll: false,
+            tap_to_click: false,
+            clickfinger: false,
         }
     }
 }

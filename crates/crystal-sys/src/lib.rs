@@ -393,9 +393,44 @@ pub mod gpu {
     }
 }
 
-/// Kernel evdev input devices.
+/// Input sessions (`libinput` on Linux) and raw kernel evdev devices.
 pub mod input {
-    pub use crate::platform::input::InputDevice;
+    pub use crate::platform::input::{InputDevice, InputSession};
+
+    /// High-level pointer and touchpad preferences applied to seat devices.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct InputConfig {
+        /// Two-finger scrolling moves content with the fingers.
+        pub natural_scroll: bool,
+        /// Two-finger touchpad scrolling gesture (off by default).
+        pub two_finger_scroll: bool,
+        /// Tap-to-click gesture (off by default).
+        pub tap_to_click: bool,
+        /// Multi-finger clickfinger instead of clickpad button areas (off by default).
+        pub clickfinger: bool,
+    }
+
+    /// One translated event from an [`InputSession`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum SeatEvent {
+        Key {
+            key: u16,
+            pressed: bool,
+        },
+        PointerMotion {
+            dx: f64,
+            dy: f64,
+        },
+        PointerButton {
+            button: u32,
+            pressed: bool,
+        },
+        /// Wayland axis (0 = vertical, 1 = horizontal) in logical scroll pixels.
+        PointerAxis {
+            axis: u32,
+            value: f64,
+        },
+    }
 
     pub const EV_SYN: u16 = 0x00;
     pub const EV_KEY: u16 = 0x01;
@@ -409,6 +444,10 @@ pub mod input {
     pub const REL_WHEEL: u16 = 0x08;
     pub const ABS_X: u16 = 0x00;
     pub const ABS_Y: u16 = 0x01;
+    pub const ABS_MT_SLOT: u16 = 0x2f;
+    pub const ABS_MT_POSITION_X: u16 = 0x35;
+    pub const ABS_MT_POSITION_Y: u16 = 0x36;
+    pub const ABS_MT_TRACKING_ID: u16 = 0x39;
     pub const BTN_LEFT: u16 = 0x110;
     pub const BTN_RIGHT: u16 = 0x111;
     pub const BTN_MIDDLE: u16 = 0x112;

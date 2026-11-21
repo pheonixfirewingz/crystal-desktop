@@ -1,6 +1,7 @@
 //! Kernel evdev devices (`/dev/input/event*`).
 
 use super::ffi::{self, IOC_READ, IOC_WRITE, ioc};
+pub use super::libinput::InputSession;
 use crate::input::{AbsRange, RawInputEvent};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};

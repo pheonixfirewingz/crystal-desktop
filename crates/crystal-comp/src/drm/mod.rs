@@ -31,6 +31,7 @@ use crystal_renderer::{Canvas, Rect};
 use crystal_sys::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::gpu::{Device as GpuDevice, Dmabuf, Format, MODIFIER_LINEAR};
+use crystal_sys::input::{InputConfig, InputSession, SeatEvent};
 use crystal_sys::signal::{Signal, SignalStream};
 use crystal_sys::vt::Console;
 use crystal_sys::watch::DirectoryWatcher;
@@ -113,6 +114,25 @@ struct DirectFb {
     fb: Option<Framebuffer>,
 }
 
+enum InputSource {
+    /// Seat-wide input session (`libinput` on Linux).
+    Session(InputSession),
+    /// Direct evdev fallback when `libinput` is unavailable.
+    Evdev {
+        watcher: Option<DirectoryWatcher>,
+        devices: Vec<Device>,
+    },
+}
+
+fn input_config(settings: &crate::desktop::InputSettings) -> InputConfig {
+    InputConfig {
+        natural_scroll: settings.natural_scroll,
+        two_finger_scroll: settings.two_finger_scroll,
+        tap_to_click: settings.tap_to_click,
+        clickfinger: settings.clickfinger,
+    }
+}
+
 pub struct DrmBackend {
     card: Card,
     output: Output,
@@ -158,8 +178,7 @@ pub struct DrmBackend {
     cursor_visible: bool,
     console: Console,
     signals: SignalStream,
-    input_watcher: Option<DirectoryWatcher>,
-    devices: Vec<Device>,
+    input: InputSource,
     events: VecDeque<InputEvent>,
     keymap: Option<Keymap>,
     modifiers: keymap::Modifiers,
@@ -225,6 +244,26 @@ impl DrmBackend {
             })
             .ok();
         console.enter_graphics()?;
+        let input_settings = crate::desktop::InputSettings::default();
+        let input = match InputSession::open(input_config(&input_settings)) {
+            Ok(session) => {
+                eprintln!(
+                    "crystal-drm: libinput session ({} devices)",
+                    session.device_count()
+                );
+                for name in session.device_names() {
+                    eprintln!("crystal-drm: libinput device ({name})");
+                }
+                InputSource::Session(session)
+            }
+            Err(error) => {
+                eprintln!("crystal-drm: libinput unavailable ({error}); using evdev directly");
+                InputSource::Evdev {
+                    watcher: DirectoryWatcher::new(Path::new(INPUT_DIRECTORY)).ok(),
+                    devices: Vec::new(),
+                }
+            }
+        };
         let mut backend = Self {
             pixels: if gpu.is_some() {
                 Vec::new()
@@ -258,8 +297,7 @@ impl DrmBackend {
             flip_pending: false,
             console,
             signals,
-            input_watcher: DirectoryWatcher::new(Path::new(INPUT_DIRECTORY)).ok(),
-            devices: Vec::new(),
+            input,
             events: VecDeque::new(),
             keymap: Some(builtin_keymap()?),
             modifiers: keymap::Modifiers::default(),
@@ -271,11 +309,15 @@ impl DrmBackend {
             idle_blank: options.idle_blank.filter(|timeout| !timeout.is_zero()),
             last_activity: Instant::now(),
             started: Instant::now(),
-            input_settings: crate::desktop::InputSettings::default(),
+            input_settings,
         };
         backend.show_front()?;
         backend.rescan_devices();
-        if backend.devices.is_empty() {
+        let no_devices = match &backend.input {
+            InputSource::Session(session) => session.device_count() == 0,
+            InputSource::Evdev { devices, .. } => devices.is_empty(),
+        };
+        if no_devices {
             eprintln!(
                 "crystal-drm: no readable keyboard or pointer under {INPUT_DIRECTORY}; \
                  add the user to the `input` group"
@@ -340,6 +382,9 @@ impl DrmBackend {
     }
 
     fn rescan_devices(&mut self) {
+        let InputSource::Evdev { devices, .. } = &mut self.input else {
+            return;
+        };
         let Ok(entries) = std::fs::read_dir(INPUT_DIRECTORY) else {
             return;
         };
@@ -354,7 +399,7 @@ impl DrmBackend {
             .collect::<Vec<_>>();
         paths.sort();
         for path in paths {
-            if self.devices.iter().any(|device| device.path == path) {
+            if devices.iter().any(|device| device.path == path) {
                 continue;
             }
             if let Some(mut device) = Device::open(&path) {
@@ -365,7 +410,7 @@ impl DrmBackend {
                     device.kind,
                     device.device.name()
                 );
-                self.devices.push(device);
+                devices.push(device);
             }
         }
     }
@@ -392,6 +437,9 @@ impl DrmBackend {
             // That frame is never shown; redraw everything on return.
             self.full_redraw = true;
         }
+        if let InputSource::Session(session) = &mut self.input {
+            session.suspend();
+        }
         let _ = self.card.set_master(false);
         self.console.acknowledge_release()
     }
@@ -404,10 +452,19 @@ impl DrmBackend {
         self.blanked = false;
         self.last_activity = Instant::now();
         // Discard input that arrived for the other session.
-        let mut discard = Vec::new();
-        let mut frame = Frame::default();
-        for device in &mut self.devices {
-            let _ = device.read(&mut discard, &mut frame, None, Instant::now());
+        match &mut self.input {
+            InputSource::Session(session) => {
+                if let Err(error) = session.resume() {
+                    eprintln!("crystal-drm: libinput resume failed: {error}");
+                }
+            }
+            InputSource::Evdev { devices, .. } => {
+                let mut discard = Vec::new();
+                let mut frame = Frame::default();
+                for device in devices {
+                    let _ = device.read(&mut discard, &mut frame, None, Instant::now());
+                }
+            }
         }
         self.show_front()
     }
@@ -437,17 +494,44 @@ impl DrmBackend {
         let now = Instant::now();
         let mut keys = Vec::new();
         let mut frame = Frame::default();
-        let mut index = 0;
-        while index < self.devices.len() {
-            let device = &mut self.devices[index];
-            if let Err(error) = device.read(&mut keys, &mut frame, self.last_typing, now) {
-                eprintln!(
-                    "crystal-drm: input device {} removed: {error}",
-                    device.path.display()
-                );
-                self.devices.remove(index);
-            } else {
-                index += 1;
+        match &mut self.input {
+            InputSource::Session(session) => {
+                let mut seat_events = Vec::new();
+                if let Err(error) = session.read(&mut seat_events) {
+                    eprintln!("crystal-drm: libinput read failed: {error}");
+                }
+                for event in seat_events {
+                    match event {
+                        SeatEvent::Key { key, pressed } => keys.push((key, pressed)),
+                        SeatEvent::PointerMotion { dx, dy } => {
+                            frame.motion.0 += dx;
+                            frame.motion.1 += dy;
+                        }
+                        SeatEvent::PointerButton { button, pressed } => {
+                            frame
+                                .events
+                                .push(InputEvent::PointerButton { button, pressed });
+                        }
+                        SeatEvent::PointerAxis { axis, value } => {
+                            frame.events.push(InputEvent::PointerAxis { axis, value });
+                        }
+                    }
+                }
+            }
+            InputSource::Evdev { devices, .. } => {
+                let mut index = 0;
+                while index < devices.len() {
+                    let device = &mut devices[index];
+                    if let Err(error) = device.read(&mut keys, &mut frame, self.last_typing, now) {
+                        eprintln!(
+                            "crystal-drm: input device {} removed: {error}",
+                            device.path.display()
+                        );
+                        devices.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
             }
         }
         if !self.session_active {
@@ -862,7 +946,10 @@ impl Backend for DrmBackend {
                 self.prune_direct_fbs();
             }
             self.flip_rendered_frame()?;
-            if let Some(watcher) = self.input_watcher.as_mut()
+            if let InputSource::Evdev {
+                watcher: Some(watcher),
+                ..
+            } = &mut self.input
                 && watcher.changed()?
             {
                 self.rescan_devices();
@@ -878,13 +965,22 @@ impl Backend for DrmBackend {
         if let Some(fence) = &self.render_fence {
             fds.push(fence.as_fd());
         }
-        if let Some(watcher) = &self.input_watcher {
-            fds.push(watcher.as_fd());
-        }
-        // Inactive sessions leave input queued in the kernel (it is discarded
-        // on reacquire) instead of waking for another session's typing.
-        if self.session_active {
-            fds.extend(self.devices.iter().map(|device| device.device.as_fd()));
+        // Inactive sessions leave input queued in the kernel (or suspended in
+        // libinput) instead of waking for another session's typing.
+        match &self.input {
+            InputSource::Session(session) => {
+                if self.session_active {
+                    fds.push(session.as_fd());
+                }
+            }
+            InputSource::Evdev { watcher, devices } => {
+                if let Some(watcher) = watcher {
+                    fds.push(watcher.as_fd());
+                }
+                if self.session_active {
+                    fds.extend(devices.iter().map(|device| device.device.as_fd()));
+                }
+            }
         }
         fds
     }
@@ -918,8 +1014,13 @@ impl Backend for DrmBackend {
                 Err(error) => eprintln!("crystal-drm: cannot build the keymap: {error}"),
             }
         }
-        for device in &mut self.devices {
-            device.configure(settings);
+        match &mut self.input {
+            InputSource::Session(session) => session.configure(input_config(settings)),
+            InputSource::Evdev { devices, .. } => {
+                for device in devices {
+                    device.configure(settings);
+                }
+            }
         }
         self.input_settings = settings.clone();
     }

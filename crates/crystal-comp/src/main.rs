@@ -804,7 +804,7 @@ fn apply_input_config<B: Backend>(
     if options.deterministic {
         return;
     }
-    let flag = |key: &str| config.preference(key, "on") == "on";
+    let flag = |key: &str, default: &str| config.preference(key, default) == "on";
     backend.configure_input(&crystal_comp::desktop::InputSettings {
         layout: config.keyboard_layout.clone(),
         caps_lock: match config.preference("caps_key", "Caps Lock") {
@@ -818,9 +818,10 @@ fn apply_input_config<B: Backend>(
                 .parse()
                 .unwrap_or(50),
         ),
-        natural_scroll: flag("natural_scroll"),
-        tap_to_click: flag("tap_click"),
-        clickfinger: flag("two_finger"),
+        natural_scroll: flag("natural_scroll", "on"),
+        two_finger_scroll: flag("two_finger_scroll", "off"),
+        tap_to_click: flag("tap_click", "off"),
+        clickfinger: flag("two_finger", "off"),
     });
     // The command line's --idle-blank holds until Refract sets a time.
     if let Some(choice) = config.preferences.get("screen_off") {
