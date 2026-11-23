@@ -721,6 +721,9 @@ impl ConfigStore {
     }
     pub fn save(&mut self, config: Config) -> Result<(), ConfigError> {
         config.validate()?;
+        if config == self.current {
+            return Ok(());
+        }
         atomic_write(&self.path, &config.to_pretty_json()?)?;
         self.current = config;
         Ok(())

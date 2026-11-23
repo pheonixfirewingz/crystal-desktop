@@ -189,8 +189,15 @@ fn action_info(action: Action) -> &'static ActionInfo {
         .unwrap_or(&ACTIONS[0])
 }
 
-/// The user's display name: the passwd full name, else the login name.
-fn user_name() -> String {
+/// The user's display name, read once: Start rebuilds its view on every
+/// keystroke, and the account name does not change under a running session.
+fn user_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(read_user_name)
+}
+
+/// The passwd full name, else the login name.
+fn read_user_name() -> String {
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
         return "Crystal user".into();
     }
@@ -353,9 +360,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             Row::new(vec![
                 Node::row(
                     Row::new(vec![
-                        Node::avatar(Avatar::new(&name, 30.0)),
+                        Node::avatar(Avatar::new(name, 30.0)),
                         Node::label(
-                            Label::new(&name)
+                            Label::new(name)
                                 .with_style(TextStyle::body().with_weight(FontWeight::Medium)),
                         ),
                     ])

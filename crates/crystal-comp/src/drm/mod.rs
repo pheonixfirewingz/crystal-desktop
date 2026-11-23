@@ -216,7 +216,10 @@ impl DrmBackend {
         let saved_crtc = card.save_crtc(&output).ok();
         let (gpu, framebuffers, scanout) = match options.renderer {
             RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?, Vec::new()),
-            choice => match open_gpu(&card, &output) {
+            // SAFETY: `open` runs before any other thread starts (above).
+            choice => match unsafe { GpuDevice::open_hardware(Some(card.device_number()?)) }
+                .and_then(|device| open_gpu_with(&card, device, &output))
+            {
                 Ok((gpu, framebuffers, scanout)) => {
                     eprintln!(
                         "crystal-drm: composing with Vulkan on {}",
@@ -733,10 +736,20 @@ fn dumb_framebuffers(card: &Card, output: &Output) -> io::Result<[Option<Framebu
 /// The GPU renderer, its two scan-out framebuffers, and their dma-bufs.
 type GpuOutput = (GpuPainter, [Option<Framebuffer>; 2], Vec<Dmabuf>);
 
-/// Opens the card's GPU with Vulkan and registers two scan-out images as
-/// framebuffers, trying layouts in [`SCANOUT_MODIFIERS`] order.
+/// Opens the card's GPU with Vulkan (tests, which run threaded and so
+/// cannot use `GpuDevice::open_hardware`).
+#[cfg(test)]
 fn open_gpu(card: &Card, output: &Output) -> io::Result<GpuOutput> {
-    let device = GpuDevice::open(Some(card.device_number()?), false)?;
+    open_gpu_with(
+        card,
+        GpuDevice::open(Some(card.device_number()?), false)?,
+        output,
+    )
+}
+
+/// Registers two scan-out images of `device` as framebuffers, trying
+/// layouts in [`SCANOUT_MODIFIERS`] order.
+fn open_gpu_with(card: &Card, device: GpuDevice, output: &Output) -> io::Result<GpuOutput> {
     let supported = device.scanout_modifiers(Format::Xrgb8888);
     let mut gpu = GpuPainter::new(device, output.width, output.height)?;
     let mut last_error = io::Error::new(

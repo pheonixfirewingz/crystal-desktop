@@ -15,6 +15,7 @@ pub const SOL_SOCKET: i32 = 1;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
 pub const MSG_CTRUNC: i32 = 8;
+pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 pub const TIOCSCTTY: usize = 0x540e;
 pub const TIOCSWINSZ: usize = 0x5414;
 pub const SIGHUP: i32 = 1;
@@ -37,6 +38,7 @@ pub const PROT_WRITE: i32 = 2;
 pub const MAP_SHARED: i32 = 1;
 pub const SYS_PIDFD_OPEN: i64 = 434;
 pub const SIG_BLOCK: i32 = 0;
+pub const SIG_SETMASK: i32 = 2;
 pub const SFD_NONBLOCK: i32 = 0o4_000;
 pub const SFD_CLOEXEC: i32 = 0o2_000_000;
 pub const AF_NETLINK: i32 = 16;
@@ -44,6 +46,7 @@ pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_NONBLOCK: i32 = 0o4_000;
 pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
+pub const PR_SET_TIMERSLACK: i32 = 29;
 
 #[repr(C)]
 pub struct Iovec {
@@ -104,6 +107,41 @@ pub struct PollFd {
 #[repr(C)]
 pub struct SigSet {
     pub bits: [u64; 16],
+}
+
+/// glibc `cpu_set_t`: 1024 CPU bits (`CPU_SETSIZE`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSet {
+    pub bits: [u64; 16],
+}
+
+impl CpuSet {
+    pub const fn empty() -> Self {
+        Self { bits: [0; 16] }
+    }
+
+    pub const fn max_cpus() -> usize {
+        16 * 64
+    }
+
+    pub fn set(&mut self, cpu: usize) {
+        if cpu < Self::max_cpus() {
+            self.bits[cpu / 64] |= 1u64 << (cpu % 64);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|&word| word == 0)
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        let mut out = Self::empty();
+        for i in 0..16 {
+            out.bits[i] = self.bits[i] & other.bits[i];
+        }
+        out
+    }
 }
 
 #[repr(C)]
@@ -188,6 +226,9 @@ unsafe extern "C" {
     pub fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
     pub fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
     pub fn bind(fd: i32, address: *const SockaddrNl, length: u32) -> i32;
+    pub fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
+    pub fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
+    pub fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
 }
 
 /// Converts the conventional negative syscall result into `io::Error`.

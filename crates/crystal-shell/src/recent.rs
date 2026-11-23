@@ -3,11 +3,20 @@
 
 use crystal_ui::icon::IconName;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Most entries Start lists (a 2-column list of two rows).
 pub const MAX_RECENT: usize = 4;
 /// Largest list file read.
 const MAX_FILE: u64 = 1 << 20;
+
+struct RecentCache {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    entries: Vec<RecentFile>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentFile {
@@ -90,6 +99,21 @@ pub fn recent_files() -> Vec<RecentFile> {
     else {
         return Vec::new();
     };
+    let Ok(meta) = std::fs::metadata(&list) else {
+        return Vec::new();
+    };
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    static CACHE: OnceLock<Mutex<Option<RecentCache>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == list
+        && cached.modified == modified
+        && cached.len == len
+    {
+        return cached.entries.clone();
+    }
     let Ok(file) = std::fs::File::open(&list) else {
         return Vec::new();
     };
@@ -99,14 +123,23 @@ pub fn recent_files() -> Vec<RecentFile> {
     {
         return Vec::new();
     }
-    parse_xbel(&contents)
+    let entries: Vec<RecentFile> = parse_xbel(&contents)
         .into_iter()
         .filter_map(|path| {
             let metadata = std::fs::metadata(&path).ok()?;
             Some(entry(path, metadata.is_dir()))
         })
         .take(MAX_RECENT)
-        .collect()
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(RecentCache {
+            path: list,
+            modified,
+            len,
+            entries: entries.clone(),
+        });
+    }
+    entries
 }
 
 /// Local paths in an XBEL bookmark list, newest `modified` first, deduplicated.

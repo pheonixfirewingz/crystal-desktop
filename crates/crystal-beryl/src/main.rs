@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const APP_ID: &str = "crystal.beryl";
 const NOTE_LIMIT: usize = 1024 * 1024;
 const AUTOSAVE: Duration = Duration::from_secs(1);
+/// Longer autosave debounce in Power saver to reduce SSD writes and fsyncs.
+const POWER_SAVER_AUTOSAVE: Duration = Duration::from_secs(5);
 static TEMP_ID: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone)]
@@ -83,10 +85,22 @@ impl Beryl {
         );
     }
 
+    fn autosave_delay(&self) -> Duration {
+        let power_saver = self
+            .config
+            .as_ref()
+            .is_some_and(|(store, _)| store.current().quick.power_saver);
+        if power_saver {
+            POWER_SAVER_AUTOSAVE
+        } else {
+            AUTOSAVE
+        }
+    }
+
     fn edited(&mut self, result: EditResult) -> Redraw {
         if result.changed && self.open.is_none() {
             self.dirty = true;
-            self.save_at = Some(Instant::now() + AUTOSAVE);
+            self.save_at = Some(Instant::now() + self.autosave_delay());
         }
         result.redraw()
     }
@@ -389,7 +403,6 @@ fn main() -> io::Result<()> {
         SurfaceSpec::toplevel(title(&app.path), APP_ID, (640, 450)),
         RunOptions {
             ui_font_only: true,
-            direct_shm: true,
             ..RunOptions::default()
         },
         app,

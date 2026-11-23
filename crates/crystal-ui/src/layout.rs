@@ -1319,20 +1319,15 @@ fn paint_node<Msg: Clone>(
     breakpoint: Breakpoint,
     now: Instant,
 ) {
-    let (rect, padding, bounds, surface, kind_clone, state, children) = {
-        let Some(node) = tree.node(idx) else {
-            return;
-        };
-        (
-            node.cached_rect,
-            node.layout.padding,
-            node.paint_bounds(),
-            node.surface,
-            node.kind.clone(),
-            node.state.clone(),
-            node.children.clone(),
-        )
+    let Some(node) = tree.node(idx) else {
+        return;
     };
+    let (rect, padding, bounds, surface) = (
+        node.cached_rect,
+        node.layout.padding,
+        node.paint_bounds(),
+        node.surface,
+    );
     if rect.is_empty() || bounds.is_empty() {
         return;
     }
@@ -1340,6 +1335,10 @@ fn paint_node<Msg: Clone>(
     if bounds_px.intersect(clip_px).is_none() {
         return;
     }
+    // Cloned only for nodes the damage reaches: most of a tree lies outside
+    // a small repaint, and a leaf may hold a whole document's text.
+    let (kind_clone, state, children) =
+        (node.kind.clone(), node.state.clone(), node.children.clone());
 
     canvas.set_clip(clip_px);
     let rect_px = scale.to_physical_rect(rect);

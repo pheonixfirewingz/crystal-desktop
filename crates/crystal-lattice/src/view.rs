@@ -1,16 +1,16 @@
-use super::{Entry, Lattice, Msg, Target, files};
+use super::{CompressDialog, Entry, Lattice, Msg, Target, files, zip};
 use crystal_sys::fs;
 use crystal_ui::{
     ViewCx,
     geom::{Insets, Point, Radii},
     icon::IconName as I,
     layout::{Align, Column, Justify, PanelBox, PressStyle, Row, Scroll, Stack},
-    text::TextStyle,
+    text::{FontWeight, TextStyle},
     theme::{ColorToken as C, WidgetGlass},
     tree::Node,
     widgets::{
-        Breadcrumb, Dialog, GridView, Icon, IconButton, Label, ListView, Prompt, SubGroup, TabItem,
-        Tabs, empty_state, folder_icon,
+        Breadcrumb, Button, Dialog, GridView, Icon, IconButton, Label, ListView, Prompt, SubGroup,
+        TabItem, Tabs, empty_state, folder_icon,
     },
 };
 use std::{io, path::Path, time::UNIX_EPOCH};
@@ -469,6 +469,7 @@ impl Lattice {
             ));
         }
         layers.extend(self.run_prompt(cx));
+        layers.extend(self.compress_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
@@ -497,6 +498,241 @@ impl Lattice {
                 inside: Msg::Inside,
             }
             .view(cx.viewport(), cx.breakpoint()),
+        )
+    }
+
+    /// Interactive ZIP compression dialog: archive name input, live progress
+    /// bar with cancellation, and completion or error summary.
+    pub fn compress_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let state = self.compress.as_ref()?;
+        let viewport = cx.viewport();
+        let width = (viewport.width - 16.0).max(0.0);
+        let (width, y) = if cx.is_compact() {
+            (width, 64.0_f32.min(viewport.height / 4.0))
+        } else {
+            (width.min(380.0), viewport.height * 0.2)
+        };
+        let inner_width = (width - 32.0).max(0.0);
+
+        let (title, title_color, mut body, buttons, scrim_msg) = match state {
+            CompressDialog::Setup {
+                source,
+                edit,
+                error,
+                ..
+            } => {
+                let mut body = vec![
+                    Node::label(
+                        Label::new(format!(
+                            "Archive name for \u{201c}{}\u{201d}",
+                            basename(source)
+                        ))
+                        .secondary()
+                        .with_style(TextStyle::body().with_size(13.0))
+                        .ellipsis(true),
+                    ),
+                    Node::panel_box(
+                        PanelBox::new(edit.view::<Msg>().on_click(Msg::Inside))
+                            .with_background(C::Window2)
+                            .with_padding(Insets::xy(10.0, 6.0))
+                            .with_border(C::Accent)
+                            .with_radii(Radii::uniform(8.0)),
+                    )
+                    .height_px(36.0)
+                    .fill_width(),
+                ];
+                if let Some(err) = error {
+                    body.push(Node::label(
+                        Label::new(err.as_str())
+                            .with_color(C::Error)
+                            .with_style(TextStyle::caption())
+                            .wrap(Some(3)),
+                    ));
+                }
+                let buttons = vec![
+                    Node::button(Button::new("Cancel").on_click(Msg::CompressCancel)),
+                    Node::button(
+                        Button::new("Compress")
+                            .primary()
+                            .on_click(Msg::CompressStart),
+                    ),
+                ];
+                ("Compress to ZIP", C::Accent, body, buttons, Msg::Dismiss)
+            }
+            CompressDialog::Running { job, snapshot } => {
+                let dest_name = basename(job.destination());
+                let fraction = snapshot.fraction();
+                let percent = (fraction * 100.0).round() as u32;
+                let detail = match snapshot.phase {
+                    zip::Phase::Scanning => "Scanning files\u{2026}".to_owned(),
+                    _ if !snapshot.current.is_empty() && snapshot.total_files > 1 => {
+                        format!(
+                            "Adding {} ({} of {})",
+                            snapshot.current,
+                            snapshot.done_files.min(snapshot.total_files),
+                            snapshot.total_files
+                        )
+                    }
+                    _ if !snapshot.current.is_empty() => format!("Adding {}", snapshot.current),
+                    _ => "Writing archive\u{2026}".to_owned(),
+                };
+                let metrics = if snapshot.phase == zip::Phase::Scanning {
+                    String::new()
+                } else if snapshot.total_bytes > 0 {
+                    format!(
+                        "{percent}% \u{00b7} {} / {}",
+                        files::format_size(snapshot.done_bytes),
+                        files::format_size(snapshot.total_bytes)
+                    )
+                } else {
+                    format!("{percent}%")
+                };
+                let fill_width = (inner_width * fraction).clamp(0.0, inner_width);
+                let progress_bar = Node::panel_box(
+                    PanelBox::new(
+                        Node::panel_box(
+                            PanelBox::new(Node::column(Column::new(vec![])))
+                                .with_background(C::Accent)
+                                .with_radii(Radii::uniform(3.0)),
+                        )
+                        .width_px(fill_width)
+                        .height_px(6.0),
+                    )
+                    .with_background(C::Press)
+                    .with_radii(Radii::uniform(3.0)),
+                )
+                .fill_width()
+                .height_px(6.0);
+                let mut body = vec![
+                    Node::label(
+                        Label::new(dest_name)
+                            .with_style(TextStyle::body().with_size(13.5))
+                            .ellipsis(true),
+                    ),
+                    Node::label(
+                        Label::new(detail)
+                            .secondary()
+                            .with_style(TextStyle::caption())
+                            .ellipsis(true),
+                    ),
+                    progress_bar,
+                ];
+                if !metrics.is_empty() {
+                    body.push(Node::label(
+                        Label::new(metrics)
+                            .secondary()
+                            .with_style(TextStyle::caption().with_tabular(true)),
+                    ));
+                }
+                let buttons = vec![Node::button(
+                    Button::new("Cancel").on_click(Msg::CompressCancel),
+                )];
+                ("Compressing\u{2026}", C::Accent, body, buttons, Msg::Inside)
+            }
+            CompressDialog::Finished {
+                destination,
+                size,
+                skipped,
+            } => {
+                let mut body = vec![Node::label(
+                    Label::new(format!(
+                        "Created \u{201c}{}\u{201d} ({})",
+                        basename(destination),
+                        files::format_size(*size)
+                    ))
+                    .secondary()
+                    .with_style(TextStyle::body().with_size(13.0))
+                    .wrap(Some(3)),
+                )];
+                if *skipped > 0 {
+                    let noun = if *skipped == 1 { "item" } else { "items" };
+                    body.push(Node::label(
+                        Label::new(format!(
+                            "Skipped {skipped} symbolic link or special {noun}."
+                        ))
+                        .secondary()
+                        .with_style(TextStyle::caption())
+                        .wrap(Some(2)),
+                    ));
+                }
+                let buttons = vec![Node::button(
+                    Button::new("Done").primary().on_click(Msg::Dismiss),
+                )];
+                ("Archive created", C::Accent, body, buttons, Msg::Dismiss)
+            }
+            CompressDialog::Failed { name, error } => {
+                let body = vec![
+                    Node::label(
+                        Label::new(format!("Could not create \u{201c}{name}\u{201d}"))
+                            .secondary()
+                            .with_style(TextStyle::body().with_size(13.0))
+                            .ellipsis(true),
+                    ),
+                    Node::label(
+                        Label::new(error.as_str())
+                            .with_color(C::Error)
+                            .with_style(TextStyle::caption())
+                            .wrap(Some(4)),
+                    ),
+                ];
+                let buttons = vec![Node::button(Button::new("Close").on_click(Msg::Dismiss))];
+                ("Compression failed", C::Error, body, buttons, Msg::Dismiss)
+            }
+        };
+
+        let header = Node::row(
+            Row::new(vec![
+                icon(I::FileZipper, 20.0, title_color),
+                Node::label(
+                    Label::new(title)
+                        .with_style(
+                            TextStyle::body()
+                                .with_size(15.0)
+                                .with_weight(FontWeight::Semibold),
+                        )
+                        .ellipsis(true),
+                )
+                .grow(1.0),
+            ])
+            .with_gap(10.0)
+            .with_align(Align::Center),
+        )
+        .height_px(32.0)
+        .fill_width();
+
+        let mut children = Vec::with_capacity(body.len() + 2);
+        children.push(header);
+        children.append(&mut body);
+        children.push(
+            Node::row(Row::new(buttons).with_gap(8.0).with_justify(Justify::End)).fill_width(),
+        );
+
+        let card = Node::panel_box(
+            PanelBox::new(Node::column(Column::new(children).with_gap(12.0)))
+                .with_glass(WidgetGlass::Glass { floating: true })
+                .with_radii(Radii::uniform(18.0))
+                .with_padding(Insets::all(16.0)),
+        )
+        .width_px(width)
+        .on_click(Msg::Inside);
+
+        let scrim = Node::panel_box(
+            PanelBox::new(Node::column(Column::new(vec![]))).with_background(C::Scrim(97)),
+        )
+        .fill_width()
+        .fill_height()
+        .on_click(scrim_msg);
+
+        Some(
+            Node::stack(
+                Stack::new(vec![
+                    scrim,
+                    card.stack_position(Point::new((viewport.width - width) * 0.5, y)),
+                ])
+                .with_align(Align::Stretch, Align::Stretch),
+            )
+            .fill_width()
+            .fill_height(),
         )
     }
 }

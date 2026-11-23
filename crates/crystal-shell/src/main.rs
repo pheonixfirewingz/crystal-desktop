@@ -195,6 +195,10 @@ const USAGE_REFRESH: Duration = Duration::from_secs(2);
 /// coalesces bursts (including AC-before-battery EC lag) without stalling for
 /// a full minute.
 const UEVENT_COOLDOWN: Duration = Duration::from_secs(2);
+/// A power uevent this soon after the previous one marks a chatty battery
+/// driver (some report every few seconds): uevents then stay disarmed until
+/// the minute, so it costs at most one extra wakeup a minute.
+const UEVENT_CHATTY: Duration = Duration::from_secs(90);
 
 const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
@@ -419,6 +423,8 @@ pub struct Shell {
     /// When `Some`, uevents are temporarily disarmed until this deadline to
     /// coalesce bursts (such as AC-before-battery EC lag) and re-read sysfs.
     uevents_rearm_at: Option<Instant>,
+    /// When the last power-supply uevent arrived (chatty-driver detection).
+    last_power_uevent: Option<Instant>,
     pulse: Option<crystal_ui::pulse::Subscription>,
     /// Slider values while dragged (shown instead of the hardware value).
     pub dragging_brightness: Option<u8>,
@@ -454,6 +460,8 @@ pub struct Shell {
     next_frame: Option<Instant>,
     /// Next live sample for the taskbar usage tray and open usage panel.
     next_usage: Option<Instant>,
+    /// Usage polling is paused while the display is off or another VT is active.
+    usage_asleep: bool,
     wallpaper_applied: Option<(String, (u32, u32))>,
     sent_panel: Option<(u32, bool)>,
     pending_open: Option<String>,
@@ -572,7 +580,10 @@ impl Shell {
         let path = std::path::Path::new(path);
         match runner::prepare(self.config.current(), path) {
             Ok(Some(Launch::Ready(mut command))) => {
-                self.track(command.spawn(), &path.display().to_string());
+                self.track(
+                    crystal_sys::process::spawn(&mut command),
+                    &path.display().to_string(),
+                );
             }
             Ok(Some(Launch::Confirm(_))) => self.launch_id(
                 "crystal.lattice",
@@ -591,7 +602,7 @@ impl Shell {
         if let Some(app_id) = taskbar::flatpak_id(id) {
             let mut command = std::process::Command::new("flatpak");
             command.arg("run").arg(app_id).args(extra);
-            self.track(command.spawn(), id);
+            self.track(crystal_sys::process::spawn(&mut command), id);
             return;
         }
         if let Some(app) = self.apps.iter().find(|app| app.id == id).cloned() {
@@ -601,7 +612,7 @@ impl Shell {
         if taskbar::command_in_path(id) {
             let mut command = std::process::Command::new(id);
             command.args(extra);
-            self.track(command.spawn(), id);
+            self.track(crystal_sys::process::spawn(&mut command), id);
         }
     }
 
@@ -2310,11 +2321,26 @@ impl Shell {
         (power, backlight)
     }
 
+    /// Whether the usage figures refresh every [`USAGE_REFRESH`]: while the
+    /// usage panel is open, and for the tray on mains power without Power
+    /// saver. On battery or in Power saver the tray waits for the minute, and
+    /// phones show no usage applet at all.
+    fn usage_live(&self) -> bool {
+        let on_battery = self.status.battery.is_some_and(|battery| !battery.charging);
+        !self.deterministic
+            && !self.compact()
+            && (self.panel() == Some(Panel::Usage) || (!on_battery && !self.quick().power_saver))
+    }
+
     fn refresh_device_status(&mut self, power: bool, backlight: bool, cx: &mut UpdateCx) -> bool {
         let mut changed = false;
         if power {
             changed |= self.status.refresh_power();
             self.check_auto_saver(cx);
+            // Plugging in resumes the live tray.
+            if self.next_usage.is_none() && self.usage_live() {
+                self.next_usage = Some(Instant::now() + USAGE_REFRESH);
+            }
         }
         if backlight && self.dragging_brightness.is_none() {
             changed |= self.status.refresh_backlight();
@@ -2977,7 +3003,19 @@ impl App for Shell {
             SOURCE_UEVENT => {
                 let (power, backlight) = self.drain_uevents();
                 if power || backlight {
-                    self.uevents_rearm_at = Some(Instant::now() + UEVENT_COOLDOWN);
+                    let now = Instant::now();
+                    let chatty = power
+                        && self
+                            .last_power_uevent
+                            .is_some_and(|last| now.duration_since(last) < UEVENT_CHATTY);
+                    if power {
+                        self.last_power_uevent = Some(now);
+                    }
+                    self.uevents_rearm_at = Some(if chatty {
+                        self.next_minute
+                    } else {
+                        now + UEVENT_COOLDOWN
+                    });
                 }
                 if self.refresh_device_status(power, backlight, cx) {
                     self.invalidate_chrome(cx);
@@ -3088,8 +3126,14 @@ impl App for Shell {
             self.animate(now, cx);
         }
         if self.next_usage.is_some_and(|due| now >= due) {
-            if self.deterministic || self.compact() {
+            if !self.usage_live() {
                 self.next_usage = None;
+                self.usage_asleep = false;
+            } else if cx.frame_unseen() {
+                // Display is blanked or another VT is active: stop waking
+                // every 2s until the compositor presents a frame again.
+                self.next_usage = None;
+                self.usage_asleep = true;
             } else {
                 self.next_usage = Some(now + USAGE_REFRESH);
                 if self.panel() == Some(Panel::Usage) {
@@ -3102,7 +3146,8 @@ impl App for Shell {
                 }
             }
         }
-        if self.uevents_rearm_at.is_some_and(|due| now >= due) {
+        // On the minute the catch-up below re-arms and re-reads instead.
+        if self.uevents_rearm_at.is_some_and(|due| now >= due) && now < self.next_minute {
             self.uevents_rearm_at = None;
             let _ = self.drain_uevents();
             if self.refresh_device_status(true, true, cx) {
@@ -3117,6 +3162,7 @@ impl App for Shell {
         }
         self.next_minute = next_minute_boundary();
         self.reap_children();
+        taskbar::forget_path_lookups();
         let mut changed = self
             .status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
@@ -3144,10 +3190,17 @@ impl App for Shell {
             changed = true;
         }
         self.check_auto_saver(cx);
-        if !self.compact() && self.usage.sample(&self.apps, self.deterministic) {
-            changed = true;
-            if self.panel() == Some(Panel::Usage) {
-                cx.invalidate_surface(USAGE, Redraw::View);
+        if !self.compact() {
+            let usage_changed = if self.panel() == Some(Panel::Usage) {
+                self.usage.sample(&self.apps, self.deterministic)
+            } else {
+                self.usage.sample_tray(self.deterministic)
+            };
+            if usage_changed {
+                changed = true;
+                if self.panel() == Some(Panel::Usage) {
+                    cx.invalidate_surface(USAGE, Redraw::View);
+                }
             }
         }
         if changed {
@@ -3161,14 +3214,26 @@ impl App for Shell {
         }
         Redraw::None
     }
+
+    fn on_frame_shown(&mut self, surface: SurfaceId, _: &mut UpdateCx) -> Redraw {
+        if surface != TASKBAR || !std::mem::take(&mut self.usage_asleep) {
+            return Redraw::None;
+        }
+        if self.usage_live() {
+            self.next_usage = Some(Instant::now() + USAGE_REFRESH);
+        }
+        Redraw::None
+    }
 }
 
 fn main() -> Result<()> {
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
     let fd: RawFd = std::env::var("CRYSTAL_SHELL_FD")?.parse()?;
-    // SAFETY: crystal-comp passes unique ownership of this inherited descriptor.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // SAFETY: crystal-comp passes unique ownership of its authenticated socket.
+    // Duplicate with close-on-exec, then close the inherited descriptor so apps
+    // launched by the shell never inherit its authenticated socket.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) }.try_clone()?;
     let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
     let apps = apps::discover_apps();
     // The first sample gives memory at once; CPU needs a second one.
@@ -3221,6 +3286,7 @@ fn main() -> Result<()> {
             .then(|| crystal_sys::uevent::UeventSocket::open().ok())
             .flatten(),
         uevents_rearm_at: None,
+        last_power_uevent: None,
         pulse: (!deterministic)
             .then(|| crystal_ui::pulse::Subscription::connect().ok())
             .flatten(),
@@ -3251,6 +3317,7 @@ fn main() -> Result<()> {
         next_minute: next_minute_boundary(),
         next_frame: None,
         next_usage: (!deterministic).then(|| Instant::now() + USAGE_REFRESH),
+        usage_asleep: false,
         wallpaper_applied: None,
         sent_panel: None,
         pending_open: std::env::var("CRYSTAL_OPEN_PANEL").ok(),

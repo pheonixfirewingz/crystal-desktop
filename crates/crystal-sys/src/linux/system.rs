@@ -53,6 +53,25 @@ pub fn detailed_memory() -> io::Result<DetailedMemory> {
         .ok_or_else(|| invalid("/proc/meminfo"))
 }
 
+/// Whether a `/proc/<pid>/cmdline` belongs to a Type 1/2 AppImage's background
+/// FUSE SquashFS mount daemon (`arg0` ends in `.appimage` and has not `exec`ed
+/// the payload inside `/tmp/.mount_...`).
+fn is_appimage_fuse_helper(cmd_bytes: &[u8]) -> bool {
+    let Some(arg0) = cmd_bytes
+        .split(|b| *b == 0)
+        .find(|part| !part.is_empty())
+        .and_then(|part| std::str::from_utf8(part).ok())
+    else {
+        return false;
+    };
+    !arg0.contains("/.mount_")
+        && arg0
+            .rsplit('/')
+            .next()
+            .and_then(|base| base.rsplit_once('.'))
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("appimage"))
+}
+
 /// The calling user's processes. Bounded: a sample never reads more than
 /// `MAX_PROCESSES` entries, and processes that exit mid-scan are skipped.
 pub fn processes() -> io::Result<Vec<ProcessUsage>> {
@@ -62,6 +81,7 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
     let mut buf = String::with_capacity(2048);
     let mut stat_buf = String::with_capacity(512);
     let mut rollup_buf = String::with_capacity(512);
+    let mut cmd_bytes = Vec::with_capacity(256);
 
     for entry in std::fs::read_dir("/proc")?
         .flatten()
@@ -87,6 +107,13 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         let Some(resident_kib) = field("VmRSS:").and_then(kib) else {
             continue;
         };
+        // Skip Type 2 AppImage FUSE mount helpers so the mount daemon is not
+        // listed as a standalone running app in the system tray usage panel.
+        if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok()
+            && is_appimage_fuse_helper(&cmd_bytes)
+        {
+            continue;
+        }
         // Pss splits shared pages among their users; VmRSS counts them in
         // full for every process, which overstates multi-process apps.
         let memory_kib = if read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok() {
@@ -479,4 +506,21 @@ pub fn system_summary() -> io::Result<SystemSummary> {
         processes_created,
         kernel_version: host.kernel_version.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_appimage_fuse_helper;
+
+    #[test]
+    fn detects_appimage_fuse_helpers_without_matching_payloads() {
+        assert!(is_appimage_fuse_helper(
+            b"/home/user/Desktop/T3-Code-x86_64.AppImage\0"
+        ));
+        assert!(is_appimage_fuse_helper(b"./Obsidian-1.5.appimage\0"));
+        assert!(!is_appimage_fuse_helper(
+            b"/tmp/.mount_T3-CodknlLDl/t3code\0--type=renderer\0"
+        ));
+        assert!(!is_appimage_fuse_helper(b"/usr/bin/firefox\0"));
+    }
 }

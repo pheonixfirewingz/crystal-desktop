@@ -73,7 +73,7 @@ impl SinkState {
 }
 
 pub fn read_default_sink() -> io::Result<SinkState> {
-    Client::connect()?.default_sink()
+    with_control(Client::default_sink)
 }
 
 /// A sink or a (non-monitor) source.
@@ -111,15 +111,16 @@ pub struct Mixer {
 
 impl Mixer {
     pub fn read() -> io::Result<Self> {
-        let mut client = Client::connect()?;
-        let (default_sink, default_source) = client.defaults()?;
-        let sinks = client.devices(COMMAND_GET_SINK_INFO_LIST)?;
-        let sources = client.devices(COMMAND_GET_SOURCE_INFO_LIST)?;
-        Ok(Self {
-            sinks,
-            sources,
-            default_sink,
-            default_source,
+        with_control(|client| {
+            let (default_sink, default_source) = client.defaults()?;
+            let sinks = client.devices(COMMAND_GET_SINK_INFO_LIST)?;
+            let sources = client.devices(COMMAND_GET_SOURCE_INFO_LIST)?;
+            Ok(Self {
+                sinks,
+                sources,
+                default_sink,
+                default_source,
+            })
         })
     }
 
@@ -145,10 +146,11 @@ pub fn set_default_source(name: &str) -> io::Result<()> {
 }
 
 fn set_default(command: u32, name: &str) -> io::Result<()> {
-    let mut client = Client::connect()?;
-    let mut request = Tags::command(command, client.next_tag());
-    request.string(name);
-    client.request_ack(request)
+    with_control(|client| {
+        let mut request = Tags::command(command, client.next_tag());
+        request.string(name);
+        client.request_ack(request)
+    })
 }
 
 /// Sets every channel of a source to `percent` (0–150) of normal volume.
@@ -156,30 +158,33 @@ pub fn set_source_volume(source: &AudioDevice, percent: u32) -> io::Result<()> {
     let target = u64::from(percent.min(150));
     let volume = ((target * u64::from(NORMAL_VOLUME) + 50) / 100) as u32;
     let channels = source.volumes.len().clamp(1, 32);
-    let mut client = Client::connect()?;
-    let mut request = Tags::command(COMMAND_SET_SOURCE_VOLUME, client.next_tag());
-    request.u32(source.index);
-    request.null_string();
-    request.cvolume(&vec![volume; channels]);
-    client.request_ack(request)
+    with_control(|client| {
+        let mut request = Tags::command(COMMAND_SET_SOURCE_VOLUME, client.next_tag());
+        request.u32(source.index);
+        request.null_string();
+        request.cvolume(&vec![volume; channels]);
+        client.request_ack(request)
+    })
 }
 
 pub fn set_source_muted(source: &AudioDevice, muted: bool) -> io::Result<()> {
-    let mut client = Client::connect()?;
-    let mut request = Tags::command(COMMAND_SET_SOURCE_MUTE, client.next_tag());
-    request.u32(source.index);
-    request.null_string();
-    request.boolean(muted);
-    client.request_ack(request)
+    with_control(|client| {
+        let mut request = Tags::command(COMMAND_SET_SOURCE_MUTE, client.next_tag());
+        request.u32(source.index);
+        request.null_string();
+        request.boolean(muted);
+        client.request_ack(request)
+    })
 }
 
 pub fn set_muted(state: &SinkState, muted: bool) -> io::Result<()> {
-    let mut client = Client::connect()?;
-    let mut request = Tags::command(COMMAND_SET_SINK_MUTE, client.next_tag());
-    request.u32(state.index);
-    request.null_string();
-    request.boolean(muted);
-    client.request_ack(request)
+    with_control(|client| {
+        let mut request = Tags::command(COMMAND_SET_SINK_MUTE, client.next_tag());
+        request.u32(state.index);
+        request.null_string();
+        request.boolean(muted);
+        client.request_ack(request)
+    })
 }
 
 pub fn adjust_volume(state: &SinkState, delta_percent: i32) -> io::Result<()> {
@@ -197,12 +202,13 @@ pub fn percent_volume(percent: u32) -> u32 {
 pub fn set_volume(state: &SinkState, percent: u32) -> io::Result<()> {
     let volume = percent_volume(percent);
     let channels = state.volumes.len().clamp(1, 32);
-    let mut client = Client::connect()?;
-    let mut request = Tags::command(COMMAND_SET_SINK_VOLUME, client.next_tag());
-    request.u32(state.index);
-    request.null_string();
-    request.cvolume(&vec![volume; channels]);
-    client.request_ack(request)
+    with_control(|client| {
+        let mut request = Tags::command(COMMAND_SET_SINK_VOLUME, client.next_tag());
+        request.u32(state.index);
+        request.null_string();
+        request.cvolume(&vec![volume; channels]);
+        client.request_ack(request)
+    })
 }
 
 /// Plays the cached sample `name` on the default sink, first uploading
@@ -219,6 +225,42 @@ pub fn play_sound(name: &str, samples: impl FnOnce() -> Vec<i16>) -> io::Result<
         }
         result => result,
     }
+}
+
+thread_local! {
+    /// The control connection, kept between requests: a volume drag sends
+    /// one request per step, and a fresh connection costs three round trips
+    /// (connect, authenticate, name) first. Nothing is subscribed on it, so
+    /// the server never writes unprompted and it needs no polling.
+    static CONTROL: std::cell::RefCell<Option<Client>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `request` on the control connection, connecting on first use. A
+/// kept connection that fails other than with a server error (the server
+/// restarted, or a reply went missing) is replaced and the request retried
+/// once; every request sent this way is idempotent.
+fn with_control<T>(mut request: impl FnMut(&mut Client) -> io::Result<T>) -> io::Result<T> {
+    CONTROL.with(|control| {
+        let mut control = control.borrow_mut();
+        if let Some(client) = control.as_mut() {
+            match request(client) {
+                Err(error) if !is_server_error(&error) => *control = None,
+                result => return result,
+            }
+        }
+        let mut client = Client::connect()?;
+        let result = request(&mut client);
+        if result.as_ref().is_ok() || result.as_ref().is_err_and(is_server_error) {
+            *control = Some(client);
+        }
+        result
+    })
+}
+
+/// Whether `error` is the server refusing a request (the connection is
+/// still in step) rather than a transport or protocol failure.
+fn is_server_error(error: &io::Error) -> bool {
+    error.to_string().contains("PulseAudio error ")
 }
 
 fn is_no_entity(error: &io::Error) -> bool {

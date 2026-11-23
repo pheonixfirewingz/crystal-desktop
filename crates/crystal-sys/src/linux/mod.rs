@@ -173,7 +173,195 @@ pub mod process {
     use std::io;
     use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
     use std::os::unix::process::CommandExt;
+    use std::path::Path;
     use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// Original pre-pinning CPU affinity mask saved before restricting Crystal
+    /// processes to efficiency cores, so child processes launched for the user
+    /// can restore full P+E core access in an async-signal-safe `pre_exec`.
+    static ORIGINAL_AFFINITY_SAVED: AtomicBool = AtomicBool::new(false);
+    static ORIGINAL_AFFINITY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+    /// Clears the calling thread's blocked signal mask in a freshly forked
+    /// child before `exec`, so children never inherit [`super::signal::SignalStream`]'s
+    /// blocked signals (`SIGTERM`, `SIGINT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`).
+    pub(super) unsafe fn reset_signal_mask() {
+        let mut empty = ffi::SigSet { bits: [0; 16] };
+        // SAFETY: empty is a valid sigset_t; SIG_SETMASK is async-signal-safe.
+        unsafe {
+            ffi::sigemptyset(&mut empty);
+            ffi::pthread_sigmask(ffi::SIG_SETMASK, &empty, std::ptr::null_mut());
+        }
+    }
+
+    /// Restores the process's pre-pinning CPU affinity mask in a freshly forked
+    /// child before `exec`, so user applications and terminal shells are never
+    /// trapped on efficiency cores. Async-signal-safe (atomic loads + syscall).
+    pub(super) unsafe fn reset_cpu_affinity() {
+        if !ORIGINAL_AFFINITY_SAVED.load(Ordering::Acquire) {
+            return;
+        }
+        let mut mask = ffi::CpuSet::empty();
+        for (dst, src) in mask.bits.iter_mut().zip(&ORIGINAL_AFFINITY) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        if !mask.is_empty() {
+            // SAFETY: `mask` is a valid `cpu_set_t` for pid 0 (the calling child).
+            unsafe {
+                let _ = ffi::sched_setaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mask);
+            }
+        }
+    }
+
+    /// Parses a Linux sysfs CPU list such as `"4-11"` or `"0,2,4-7"`.
+    pub(super) fn parse_cpu_list(text: &str) -> Vec<usize> {
+        let mut cpus = Vec::new();
+        for part in text.trim().split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((start, end)) = part.split_once('-') {
+                let Ok(start) = start.trim().parse::<usize>() else {
+                    continue;
+                };
+                let Ok(end) = end.trim().parse::<usize>() else {
+                    continue;
+                };
+                if start <= end && end < ffi::CpuSet::max_cpus() {
+                    cpus.extend(start..=end);
+                }
+            } else if let Ok(cpu) = part.parse::<usize>()
+                && cpu < ffi::CpuSet::max_cpus()
+            {
+                cpus.push(cpu);
+            }
+        }
+        cpus.sort_unstable();
+        cpus.dedup();
+        cpus
+    }
+
+    /// Picks efficiency CPUs from `(cpu_id, capacity)` pairs on heterogeneous
+    /// systems (e.g. ARM big.LITTLE) where capacity differs across cores.
+    pub(super) fn efficiency_cpus_from_capacities(pairs: &[(usize, u32)]) -> Vec<usize> {
+        let Some(max_cap) = pairs.iter().map(|&(_, cap)| cap).max() else {
+            return Vec::new();
+        };
+        let Some(min_cap) = pairs.iter().map(|&(_, cap)| cap).min() else {
+            return Vec::new();
+        };
+        if min_cap >= max_cap {
+            return Vec::new();
+        }
+        let mut cpus: Vec<usize> = pairs
+            .iter()
+            .filter_map(|&(cpu, cap)| {
+                (cap < max_cap && cpu < ffi::CpuSet::max_cpus()).then_some(cpu)
+            })
+            .collect();
+        cpus.sort_unstable();
+        cpus.dedup();
+        cpus
+    }
+
+    fn detect_efficiency_cores_in(sys_devices: &Path) -> Vec<usize> {
+        // Intel hybrid CPUs (12th Gen+ Alder/Raptor/Meteor/Arrow/Lunar Lake):
+        // `cpu_atom/cpus` lists E-cores and `cpu_core/cpus` lists P-cores.
+        let atom_path = sys_devices.join("cpu_atom/cpus");
+        let core_path = sys_devices.join("cpu_core/cpus");
+        if core_path.exists()
+            && let Ok(atom_text) = std::fs::read_to_string(&atom_path)
+        {
+            let cpus = parse_cpu_list(&atom_text);
+            if !cpus.is_empty() {
+                return cpus;
+            }
+        }
+        // Asymmetric / ARM big.LITTLE fallback via per-CPU capacity.
+        let cpu_dir = sys_devices.join("system/cpu");
+        let Ok(entries) = std::fs::read_dir(&cpu_dir) else {
+            return Vec::new();
+        };
+        let mut capacities = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
+                continue;
+            };
+            let Ok(cpu) = rest.parse::<usize>() else {
+                continue;
+            };
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("cpu_capacity"))
+                && let Ok(cap) = text.trim().parse::<u32>()
+            {
+                capacities.push((cpu, cap));
+            }
+        }
+        efficiency_cpus_from_capacities(&capacities)
+    }
+
+    pub fn efficiency_core_count() -> usize {
+        detect_efficiency_cores_in(Path::new("/sys/devices")).len()
+    }
+
+    pub fn prefer_efficiency_cores() -> io::Result<bool> {
+        if std::env::var_os("CRYSTAL_NO_ECORE_PIN").is_some_and(|v| !v.is_empty() && v != "0") {
+            return Ok(false);
+        }
+        let ecores = detect_efficiency_cores_in(Path::new("/sys/devices"));
+        if ecores.is_empty() {
+            return Ok(false);
+        }
+        let mut current = ffi::CpuSet::empty();
+        // SAFETY: `current` is a valid `cpu_set_t` for pid 0 (calling thread).
+        ffi::cvt(unsafe {
+            ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut current)
+        })?;
+        let mut desired = ffi::CpuSet::empty();
+        for cpu in ecores {
+            desired.set(cpu);
+        }
+        let target = current.intersect(&desired);
+        if target.is_empty() || target == current {
+            return Ok(false);
+        }
+        if !ORIGINAL_AFFINITY_SAVED.load(Ordering::Acquire) {
+            for (dst, &src) in ORIGINAL_AFFINITY.iter().zip(&current.bits) {
+                dst.store(src, Ordering::Relaxed);
+            }
+            ORIGINAL_AFFINITY_SAVED.store(true, Ordering::Release);
+        }
+        // SAFETY: `target` is a non-empty subset of the calling thread's allowed CPUs.
+        ffi::cvt(unsafe {
+            ffi::sched_setaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &target)
+        })?;
+        Ok(true)
+    }
+
+    pub fn set_timer_slack(slack: Duration) -> io::Result<()> {
+        let nanos = usize::try_from(slack.as_nanos())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        // SAFETY: PR_SET_TIMERSLACK takes one integer nanosecond argument.
+        ffi::cvt(unsafe { ffi::prctl(ffi::PR_SET_TIMERSLACK, nanos, 0, 0, 0) })?;
+        Ok(())
+    }
+
+    pub fn spawn(command: &mut Command) -> io::Result<Child> {
+        // SAFETY: reset_signal_mask and reset_cpu_affinity only call
+        // async-signal-safe functions and atomic loads.
+        unsafe {
+            command.pre_exec(|| {
+                reset_signal_mask();
+                reset_cpu_affinity();
+                Ok(())
+            });
+        }
+        command.spawn()
+    }
 
     pub fn spawn_with_fd(
         command: &mut Command,
@@ -181,10 +369,12 @@ pub mod process {
         target: RawFd,
     ) -> io::Result<Child> {
         let source = fd.as_raw_fd();
-        // SAFETY: the closure only calls the async-signal-safe dup2 on a
+        // SAFETY: the closure only calls async-signal-safe functions on a
         // descriptor that `fd` keeps open until `spawn` below returns.
         unsafe {
             command.pre_exec(move || {
+                reset_signal_mask();
+                reset_cpu_affinity();
                 // SAFETY: source is live and target is private to the
                 // not-yet-executed child process.
                 if ffi::dup2(source, target) == -1 {
@@ -680,11 +870,113 @@ mod tests {
     }
 
     #[test]
+    fn spawn_resets_blocked_signal_mask_in_child() {
+        let mut blocked = ffi::SigSet { bits: [0; 16] };
+        let mut previous = ffi::SigSet { bits: [0; 16] };
+        // SAFETY: block SIGTERM/SIGINT/SIGHUP on this test thread, then restore.
+        unsafe {
+            ffi::sigemptyset(&mut blocked);
+            ffi::sigaddset(&mut blocked, 1);
+            ffi::sigaddset(&mut blocked, 2);
+            ffi::sigaddset(&mut blocked, 15);
+            assert_eq!(
+                ffi::pthread_sigmask(ffi::SIG_BLOCK, &blocked, &mut previous),
+                0
+            );
+        }
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "grep '^SigBlk:' /proc/self/status"])
+            .stdout(std::process::Stdio::piped());
+        let mut child = process::spawn(&mut cmd).unwrap();
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child.wait().unwrap();
+        // SAFETY: restore the thread's original signal mask.
+        unsafe {
+            ffi::pthread_sigmask(ffi::SIG_SETMASK, &previous, std::ptr::null_mut());
+        }
+        assert_eq!(out.trim(), "SigBlk:\t0000000000000000");
+    }
+
+    #[test]
     fn monotonic_never_goes_back() {
         let first = time::monotonic();
         let second = time::monotonic();
         assert!(second >= first && first > std::time::Duration::ZERO);
         assert_eq!(time::MONOTONIC_CLOCK_ID, 1);
+    }
+
+    #[test]
+    fn prefer_efficiency_cores_and_spawn_restores_child_affinity() {
+        let mut original = ffi::CpuSet::empty();
+        // SAFETY: reading the test thread's current affinity mask.
+        assert_eq!(
+            unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut original) },
+            0
+        );
+        let pinned = process::prefer_efficiency_cores().unwrap();
+        let mut after = ffi::CpuSet::empty();
+        assert_eq!(
+            unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut after) },
+            0
+        );
+        if pinned {
+            assert_ne!(after, original);
+            assert!(!after.is_empty());
+            // A child spawned via `process::spawn` must get the full pre-pinning mask back.
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "grep '^Cpus_allowed:' /proc/self/status"])
+                .stdout(std::process::Stdio::piped());
+            let mut child = process::spawn(&mut cmd).unwrap();
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            child.wait().unwrap();
+            // Restore the test thread's affinity before asserting.
+            unsafe {
+                let _ = ffi::sched_setaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &original);
+            }
+            let expected_low = format!("{:x}", original.bits[0]);
+            let child_hex = out
+                .trim()
+                .strip_prefix("Cpus_allowed:")
+                .unwrap()
+                .trim()
+                .trim_start_matches('0');
+            assert!(
+                child_hex.ends_with(expected_low.trim_start_matches('0')),
+                "child affinity {child_hex} did not restore original {expected_low}"
+            );
+        } else {
+            assert_eq!(after, original);
+        }
+    }
+
+    #[test]
+    fn parse_cpu_list_and_capacities() {
+        assert_eq!(
+            process::parse_cpu_list("4-11\n"),
+            vec![4, 5, 6, 7, 8, 9, 10, 11]
+        );
+        assert_eq!(process::parse_cpu_list("0, 2, 4-6, 2"), vec![0, 2, 4, 5, 6]);
+        assert_eq!(process::parse_cpu_list(""), Vec::<usize>::new());
+        assert_eq!(
+            process::efficiency_cpus_from_capacities(&[(0, 1024), (1, 1024), (2, 446), (3, 446)]),
+            vec![2, 3]
+        );
+        assert_eq!(
+            process::efficiency_cpus_from_capacities(&[(0, 1024), (1, 1024)]),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

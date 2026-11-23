@@ -19,6 +19,8 @@ for b in $bins; do install -m 755 "$target/$b" "$lib.new/$b"; done
 rm -rf "$lib.old"; [ -d "$lib" ] && mv "$lib" "$lib.old"; mv "$lib.new" "$lib"; rm -rf "$lib.old"
 install -m 755 session/crystal-session "$HOME/.local/bin/crystal-session"
 install -m 755 session/crystal-vt-test "$HOME/.local/bin/crystal-vt-test"
+# Release installs run without session logging; use session/debug_install.sh to enable it.
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/crystal/debug"
 echo "installed to $lib and $HOME/.local/bin/crystal-session"
 
 if [ "${1:-}" = "--system" ]; then

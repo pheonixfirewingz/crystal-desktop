@@ -55,6 +55,9 @@ impl Pty {
     }
 }
 
+/// Most PTY output read per wakeup (see `Session::pump`).
+const PUMP_BUDGET: usize = 256 * 1024;
+
 /// One terminal tab's PTY and VT state.
 pub struct Session {
     pub id: u32,
@@ -88,15 +91,18 @@ impl Session {
         self.pty.as_ref().map(|p| p.master().as_fd())
     }
 
-    /// Drains all buffered PTY output into `self.terminal`. On EOF/EIO (child
-    /// exited), drops the PTY so the child is reaped and the master descriptor
-    /// is removed from `App::sources()`.
+    /// Feeds up to [`PUMP_BUDGET`] bytes of PTY output into `self.terminal`.
+    /// A flood (`yes`, a large `cat`) leaves the rest for the next wakeup
+    /// (the descriptor stays readable), so keys such as Ctrl+C and frames
+    /// still get their turn. On EOF/EIO (child exited), drops the PTY so the
+    /// child is reaped and the master descriptor is removed from
+    /// `App::sources()`.
     pub fn pump(&mut self) -> io::Result<bool> {
         let mut bytes = [0u8; 8192];
         let mut received = false;
         let mut exited = false;
         if let Some(pty) = self.pty.as_ref() {
-            loop {
+            for _ in 0..PUMP_BUDGET / bytes.len() {
                 match pty.master().read(&mut bytes) {
                     Ok(0) => {
                         exited = true;

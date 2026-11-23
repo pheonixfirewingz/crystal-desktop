@@ -131,7 +131,7 @@ pub fn recv_with_fds(
         flags: 0,
     };
     // SAFETY: message points to valid writable byte and ancillary buffers.
-    let read = unsafe { ffi::recvmsg(stream.as_raw_fd(), &mut message, 0) };
+    let read = unsafe { ffi::recvmsg(stream.as_raw_fd(), &mut message, ffi::MSG_CMSG_CLOEXEC) };
     if read < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -231,7 +231,15 @@ mod tests {
             }
         );
         assert_eq!(&buffer[..3], b"one");
-        let mut copy = std::fs::File::from(fds.pop().unwrap());
+        let received_fd = fds.pop().unwrap();
+        // SAFETY: F_GETFD (= 1) reads descriptor flags without side effects.
+        let fd_flags = unsafe { ffi::fcntl(received_fd.as_raw_fd(), 1) };
+        assert_ne!(
+            fd_flags & 1,
+            0,
+            "received SCM_RIGHTS fd must be close-on-exec"
+        );
+        let mut copy = std::fs::File::from(received_fd);
         copy.rewind().unwrap();
         let mut contents = String::new();
         copy.read_to_string(&mut contents).unwrap();

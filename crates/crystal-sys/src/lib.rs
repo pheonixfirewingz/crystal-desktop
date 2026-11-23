@@ -216,7 +216,14 @@ pub mod process {
     use std::io;
     use std::process::{Child, Command};
 
-    /// Spawns `command` with `fd` duplicated into the child at `target`.
+    /// Spawns `command` with an unblocked signal mask so children never inherit
+    /// [`crate::signal::SignalStream`]'s blocked signals.
+    pub fn spawn(command: &mut Command) -> io::Result<Child> {
+        crate::platform::process::spawn(command)
+    }
+
+    /// Spawns `command` with an unblocked signal mask and `fd` duplicated into
+    /// the child at `target`.
     pub fn spawn_with_fd(
         command: &mut Command,
         fd: BorrowedFd<'_>,
@@ -260,6 +267,27 @@ pub mod process {
     pub fn signal_process(pid: u32, signal: ProcessSignal) -> io::Result<()> {
         crate::platform::process::signal_process(pid, signal)
     }
+
+    /// Number of efficiency cores reported on a hybrid CPU (0 on homogeneous CPUs).
+    pub fn efficiency_core_count() -> usize {
+        crate::platform::process::efficiency_core_count()
+    }
+
+    /// Pins the calling thread/process to efficiency cores when the host has a
+    /// hybrid CPU topology (Intel E-cores or ARM big.LITTLE), saving the
+    /// original affinity mask so children spawned via [`spawn`],
+    /// [`spawn_with_fd`], or [`crate::pty::Pty::spawn`] restore full P+E core
+    /// access. Returns `Ok(true)` when affinity was narrowed, `Ok(false)` on
+    /// homogeneous CPUs or when `CRYSTAL_NO_ECORE_PIN` is set.
+    pub fn prefer_efficiency_cores() -> io::Result<bool> {
+        crate::platform::process::prefer_efficiency_cores()
+    }
+
+    /// Sets the calling thread's timer slack so the kernel can coalesce idle
+    /// timer wakeups with nearby interrupts.
+    pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
+        crate::platform::process::set_timer_slack(slack)
+    }
 }
 
 /// Process signals delivered as a readable descriptor.
@@ -278,8 +306,9 @@ pub mod signal {
 
     /// Blocks the listed signals for the calling thread and receives them
     /// from a nonblocking descriptor instead. Create it before spawning
-    /// threads so every thread inherits the blocked mask; spawned child
-    /// processes get a reset mask from `std::process`.
+    /// threads so every thread inherits the blocked mask; spawn child
+    /// processes through [`crate::process::spawn`] or
+    /// [`crate::process::spawn_with_fd`] so they start with an unblocked mask.
     pub use crate::platform::signal::SignalStream;
 }
 
@@ -556,8 +585,17 @@ pub mod route {
 
 pub mod power {
     pub use crate::platform::power::{
-        backlight, battery, brightness, charge_limit, set_brightness, set_charge_limit,
+        backlight, battery, brightness, charge_limit, platform_profile, set_brightness,
+        set_charge_limit, set_platform_profile,
     };
+
+    /// Firmware/ACPI platform power profile (`low-power`, `balanced`, `performance`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PlatformProfile {
+        pub active: String,
+        /// Whether this process may switch it directly.
+        pub writable: bool,
+    }
 
     /// A battery charge limit (`charge_types` Long_Life or an 80% end
     /// threshold), which keeps a laptop that is usually plugged in healthy.
@@ -1418,6 +1456,7 @@ mod parity {
             ) -> io::Result<crate::net::Received> = b::net::recv_with_fds;
             let _: fn(&str) -> io::Result<File> = b::shm::memfd;
             let _: fn() -> io::Result<(File, File)> = b::pipe::nonblocking_read_pipe;
+            let _: fn(&mut Command) -> io::Result<Child> = b::process::spawn;
             let _: fn(&mut Command, BorrowedFd<'_>, RawFd) -> io::Result<Child> =
                 b::process::spawn_with_fd;
             let _: fn() -> u32 = b::process::user_id;
@@ -1450,6 +1489,8 @@ mod parity {
             let _: fn() -> Option<crate::power::Backlight> = b::power::backlight;
             let _: fn() -> Option<crate::power::ChargeLimit> = b::power::charge_limit;
             let _: fn(bool) -> io::Result<()> = b::power::set_charge_limit;
+            let _: fn() -> Option<crate::power::PlatformProfile> = b::power::platform_profile;
+            let _: fn(bool) -> io::Result<()> = b::power::set_platform_profile;
             let _: fn() -> io::Result<b::rfkill::Rfkill> = b::rfkill::Rfkill::open;
             let _: fn(&mut b::rfkill::Rfkill) -> io::Result<bool> = b::rfkill::Rfkill::read;
             let _: fn(&b::rfkill::Rfkill) -> &[crate::rfkill::Radio] = b::rfkill::Rfkill::radios;
@@ -1474,6 +1515,9 @@ mod parity {
             let _: fn() -> io::Result<()> = b::process::return_large_allocations;
             let _: fn(u32, crate::process::ProcessSignal) -> io::Result<()> =
                 b::process::signal_process;
+            let _: fn() -> usize = b::process::efficiency_core_count;
+            let _: fn() -> io::Result<bool> = b::process::prefer_efficiency_cores;
+            let _: fn(std::time::Duration) -> io::Result<()> = b::process::set_timer_slack;
             let _: fn(&[crate::signal::Signal]) -> io::Result<b::signal::SignalStream> =
                 b::signal::SignalStream::new;
             let _: fn(&mut b::signal::SignalStream) -> io::Result<Option<crate::signal::Signal>> =
@@ -1509,6 +1553,8 @@ mod parity {
             let _: fn(&mut b::drm::Cursor) -> &mut [u8] = b::drm::Cursor::bytes_mut;
             let _: usize = b::gpu::PUSH_BYTES;
             let _: fn(Option<u64>, bool) -> io::Result<b::gpu::Device> = b::gpu::Device::open;
+            let _: unsafe fn(Option<u64>) -> io::Result<b::gpu::Device> =
+                b::gpu::Device::open_hardware;
             let _: fn(&b::gpu::Device) -> &str = b::gpu::Device::name;
             let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::primary_node;
             let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::render_node;

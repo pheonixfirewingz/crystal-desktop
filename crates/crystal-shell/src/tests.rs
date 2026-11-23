@@ -92,6 +92,7 @@ fn test_shell(name: &str) -> Shell {
         route_status: None,
         uevents: None,
         uevents_rearm_at: None,
+        last_power_uevent: None,
         pulse: None,
         dragging_brightness: None,
         dragging_volume: None,
@@ -120,6 +121,7 @@ fn test_shell(name: &str) -> Shell {
         next_minute: next_minute_boundary(),
         next_frame: None,
         next_usage: None,
+        usage_asleep: false,
         wallpaper_applied: None,
         sent_panel: None,
         pending_open: None,
@@ -1399,6 +1401,10 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
     let mut shell = test_shell("usage-live");
     shell.deterministic = false;
     shell.output = (1920, 1080);
+    // On mains power.
+    if let Some(battery) = &mut shell.status.battery {
+        battery.charging = true;
+    }
 
     // Opening the usage panel arms a 2-second refresh deadline.
     let mut cx = UpdateCx::detached(TASKBAR);
@@ -1425,6 +1431,22 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
     let mut cx = UpdateCx::detached(TASKBAR);
     shell.on_deadline(closed_due, &mut cx);
     assert_eq!(shell.next_usage, Some(closed_due + USAGE_REFRESH));
+
+    // On battery the closed tray waits for the minute instead.
+    if let Some(battery) = &mut shell.status.battery {
+        battery.charging = false;
+    }
+    let due = shell.next_usage.unwrap();
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(due, &mut cx);
+    assert!(shell.next_usage.is_none());
+    // The open panel stays live on battery.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::UsageButton, &mut cx);
+    let open_due = shell.next_usage.expect("open panel refreshes on battery");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.on_deadline(open_due, &mut cx);
+    assert_eq!(shell.next_usage, Some(open_due + USAGE_REFRESH));
 
     // Compact (phone) layouts have no usage applet and clear the timer.
     shell.output = (390, 844);

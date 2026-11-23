@@ -183,6 +183,43 @@ pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
     )
 }
 
+fn platform_profile_from_dir(dir: &Path) -> Option<crate::power::PlatformProfile> {
+    let profile = dir.join("platform_profile");
+    let active = std::fs::read_to_string(&profile).ok()?.trim().to_owned();
+    if active.is_empty() {
+        return None;
+    }
+    Some(crate::power::PlatformProfile {
+        active,
+        writable: writable(&profile),
+    })
+}
+
+fn set_platform_profile_in_dir(dir: &Path, low_power: bool) -> std::io::Result<()> {
+    let choices = std::fs::read_to_string(dir.join("platform_profile_choices"))?;
+    let desired = if low_power { "low-power" } else { "balanced" };
+    if !choices.split_whitespace().any(|choice| choice == desired) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("platform profile {desired} is not supported"),
+        ));
+    }
+    std::fs::write(dir.join("platform_profile"), desired)
+}
+
+/// The active ACPI platform power profile (`/sys/firmware/acpi/platform_profile`),
+/// when the laptop firmware exposes one.
+pub fn platform_profile() -> Option<crate::power::PlatformProfile> {
+    platform_profile_from_dir(Path::new("/sys/firmware/acpi"))
+}
+
+/// Switches the ACPI platform power profile between `low-power` and `balanced`.
+/// Writing needs permission on `/sys/firmware/acpi/platform_profile` (for
+/// example a udev rule); failures are returned.
+pub fn set_platform_profile(low_power: bool) -> std::io::Result<()> {
+    set_platform_profile_in_dir(Path::new("/sys/firmware/acpi"), low_power)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +302,28 @@ mod tests {
         let battery = battery_from_dir(&dir).unwrap();
         assert_eq!(battery.percent, 62);
         assert!(!battery.charging);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn platform_profile_reads_and_switches() {
+        let dir = temp_power_dir("platform-profile");
+        std::fs::write(dir.join("platform_profile"), "balanced\n").unwrap();
+        std::fs::write(
+            dir.join("platform_profile_choices"),
+            "low-power balanced performance\n",
+        )
+        .unwrap();
+        let current = platform_profile_from_dir(&dir).unwrap();
+        assert_eq!(current.active, "balanced");
+        assert!(current.writable);
+
+        set_platform_profile_in_dir(&dir, true).unwrap();
+        assert_eq!(platform_profile_from_dir(&dir).unwrap().active, "low-power");
+
+        set_platform_profile_in_dir(&dir, false).unwrap();
+        assert_eq!(platform_profile_from_dir(&dir).unwrap().active, "balanced");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

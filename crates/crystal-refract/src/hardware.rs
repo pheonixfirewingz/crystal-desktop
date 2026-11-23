@@ -35,6 +35,8 @@ pub struct Hardware {
     power_events: Option<uevent::UeventSocket>,
     pub battery: Option<power::Battery>,
     pub charge_limit: Option<power::ChargeLimit>,
+    pub platform_profile: Option<power::PlatformProfile>,
+    pub efficiency_cores: usize,
     pub brightness: Option<u8>,
     pulse_events: Option<pulse::Subscription>,
     pub mixer: Option<pulse::Mixer>,
@@ -487,6 +489,8 @@ impl Hardware {
         if self.page == "battery" {
             self.battery = power::battery();
             self.charge_limit = power::charge_limit();
+            self.platform_profile = power::platform_profile();
+            self.efficiency_cores = crystal_sys::process::efficiency_core_count();
         }
         if self.page == "display" {
             self.brightness = power::brightness();

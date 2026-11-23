@@ -870,7 +870,7 @@ impl DesktopState {
     /// Hands the pointer to the backend's cursor plane once, then keeps the
     /// plane on the pointer. Plane moves need no frame, so they happen even
     /// while a page flip is pending.
-    fn sync_cursor_plane<B: Backend>(&mut self, backend: &mut B) {
+    pub fn sync_cursor_plane<B: Backend>(&mut self, backend: &mut B) {
         if self.hardware_cursor.is_none() {
             let plane = upload_cursor_image(backend, self.cursor_shape);
             self.hardware_cursor = Some(plane);

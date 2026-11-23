@@ -6,15 +6,99 @@ set -u
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Crystal
 export XDG_SESSION_DESKTOP=crystal
+export NO_AT_BRIDGE=1
+export GTK_USE_PORTAL=0
 unset WAYLAND_DISPLAY DISPLAY
 : "${DBUS_SESSION_BUS_ADDRESS:=unix:path=${XDG_RUNTIME_DIR:?}/bus}"
 export DBUS_SESSION_BUS_ADDRESS
 
+# Keep only D-Bus and PipeWire/PulseAudio active in systemd --user during a
+# Crystal session; prevent GTK/portal/gvfs/keyring/a11y helpers from waking via
+# D-Bus or socket activation while XDG_CURRENT_DESKTOP=Crystal.
+CRYSTAL_STOP_UNITS="
+at-spi-dbus-bus.service
+blueman-applet.service
+blueman-manager.service
+dconf.service
+flatpak-oci-authenticator.service
+flatpak-portal.service
+flatpak-session-helper.service
+glib-pacrunner.service
+gnome-keyring-daemon.service
+gvfs-daemon.service
+gvfs-metadata.service
+gvfs-udisks2-volume-monitor.service
+libinput-gestures.service
+mako.service
+p11-kit-server.service
+thunar.service
+tinysparql-xdg-portal-3.service
+xdg-desktop-portal-gtk.service
+xdg-desktop-portal-hyprland.service
+xdg-desktop-portal.service
+xdg-document-portal.service
+xdg-permission-store.service
+xfconfd.service
+"
+CRYSTAL_STOP_SOCKETS="
+gnome-keyring-daemon.socket
+p11-kit-server.socket
+"
+
+if command -v systemctl >/dev/null 2>&1; then
+    user_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    for unit in $CRYSTAL_STOP_UNITS; do
+        dropin="$user_dir/$unit.d"
+        if [ ! -f "$dropin/not-in-crystal.conf" ]; then
+            mkdir -p "$dropin"
+            printf '[Unit]\nConditionEnvironment=!XDG_CURRENT_DESKTOP=Crystal\n' \
+                >"$dropin/not-in-crystal.conf"
+        fi
+    done
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user set-environment \
+        XDG_CURRENT_DESKTOP=Crystal \
+        XDG_SESSION_DESKTOP=crystal \
+        NO_AT_BRIDGE=1 \
+        GTK_USE_PORTAL=0 >/dev/null 2>&1 || true
+    # Stop active non-Crystal user services, sockets, and any transient a11y bus units.
+    a11y_units="$(systemctl --user list-units --plain --no-legend 'dbus-*org.a11y*' 2>/dev/null | awk '{print $1}')"
+    # shellcheck disable=SC2086
+    systemctl --user stop $CRYSTAL_STOP_SOCKETS $CRYSTAL_STOP_UNITS $a11y_units >/dev/null 2>&1 || true
+fi
+
 bin="${CRYSTAL_HOME:-$HOME/.local/lib/crystal}"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/crystal"
-mkdir -p "$state"
-# Keep the previous session's log for crash reports.
-[ -f "$state/session.log" ] && mv -f "$state/session.log" "$state/session.log.old"
+# Do not log unless debug mode is enabled (CRYSTAL_DEBUG=1 or ~/.local/state/crystal/debug).
+# In debug mode, live output goes to RAM (tmpfs in XDG_RUNTIME_DIR) and is
+# persisted once to ~/.local/state/crystal/session.log on exit.
+debug="${CRYSTAL_DEBUG:-}"
+[ -z "$debug" ] && [ -f "$state/debug" ] && debug=1
+runtime_log="${XDG_RUNTIME_DIR}/crystal-session.log"
+
+persist_session_log() {
+    if [ -n "$debug" ] && [ "$debug" != "0" ] && [ -s "$runtime_log" ]; then
+        mkdir -p "$state"
+        [ -f "$state/session.log" ] && mv -f "$state/session.log" "$state/session.log.old"
+        cp -f "$runtime_log" "$state/session.log" 2>/dev/null || true
+    fi
+    rm -f "$runtime_log" 2>/dev/null || true
+}
+
+cleanup_session() {
+    persist_session_log
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user unset-environment \
+            XDG_CURRENT_DESKTOP \
+            XDG_SESSION_DESKTOP \
+            NO_AT_BRIDGE \
+            GTK_USE_PORTAL >/dev/null 2>&1 || true
+        # Restore sockets for non-Crystal sessions (e.g. Hyprland).
+        # shellcheck disable=SC2086
+        systemctl --user start $CRYSTAL_STOP_SOCKETS >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup_session EXIT INT TERM HUP
 
 # Renderer: Vulkan when the GPU supports it, else software. Override with
 # CRYSTAL_RENDERER=software|vulkan|auto, or from a text console:
@@ -24,4 +108,8 @@ renderer="${CRYSTAL_RENDERER:-}"
 
 # Leaving the session (Start › Power › Log out, or a crash) returns to the
 # greeter. Ctrl+Alt+F1..F12 switches VTs at any time.
-exec "$bin/crystal-comp" --backend drm --renderer "${renderer:-auto}" "$@" >"$state/session.log" 2>&1
+if [ -n "$debug" ] && [ "$debug" != "0" ]; then
+    "$bin/crystal-comp" --backend drm --renderer "${renderer:-auto}" "$@" >"$runtime_log" 2>&1
+else
+    "$bin/crystal-comp" --backend drm --renderer "${renderer:-auto}" "$@" >/dev/null 2>&1
+fi

@@ -236,6 +236,7 @@ pub struct UpdateCx {
     text_scale: Option<f32>,
     bold_text: Option<bool>,
     reduce_transparency: Option<bool>,
+    frame_unseen: bool,
 }
 
 impl UpdateCx {
@@ -251,7 +252,23 @@ impl UpdateCx {
             text_scale: None,
             bold_text: None,
             reduce_transparency: None,
+            frame_unseen: false,
         }
+    }
+
+    /// Whether the surface's last committed frame has not reached the
+    /// screen yet. Crystal completes frames only for shown surfaces, so a
+    /// frame still pending at a later deadline means the window is
+    /// minimized, on another workspace, or the display is blanked: work
+    /// that only feeds the view can sleep until [`App::on_frame_shown`].
+    pub fn frame_unseen(&self) -> bool {
+        self.frame_unseen
+    }
+
+    /// Sets [`Self::frame_unseen`] (tests).
+    pub fn with_frame_unseen(mut self, unseen: bool) -> Self {
+        self.frame_unseen = unseen;
+        self
     }
 
     pub fn surface(&self) -> SurfaceId {
@@ -534,6 +551,11 @@ pub trait App {
     }
 
     fn on_keyboard_focus(&mut self, _focused: bool, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// A committed frame of `surface` reached the screen.
+    fn on_frame_shown(&mut self, _surface: SurfaceId, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
 
@@ -1008,8 +1030,6 @@ pub struct RunOptions {
     pub font_override: Option<Arc<[u8]>>,
     /// Skip the companion monospace face in an app that uses only UI text.
     pub ui_font_only: bool,
-    /// Paint the primary surface directly into released Wayland buffers.
-    pub direct_shm: bool,
     pub stats: Option<Arc<RunStats>>,
     /// An already-connected compositor socket (the trusted shell's inherited
     /// descriptor) used instead of `WAYLAND_DISPLAY`.
@@ -1025,10 +1045,13 @@ pub fn run<A: App>(primary: SurfaceSpec, app: A) -> io::Result<()> {
 /// tests, extra initial surfaces, or [`RunStats`] telemetry).
 pub fn run_with_options<A: App>(
     primary: SurfaceSpec,
-    options: RunOptions,
+    mut options: RunOptions,
     mut app: A,
 ) -> io::Result<()> {
-    let mut runtime = match (&options.stream, &options.wayland_socket) {
+    if options.stats.is_none() {
+        let _ = crystal_sys::process::prefer_efficiency_cores();
+    }
+    let mut runtime = match (options.stream.take(), &options.wayland_socket) {
         (Some(stream), _) => WaylandRuntime::connect_stream(stream.try_clone()?)?,
         (None, Some(path)) => WaylandRuntime::connect_to_path(path)?,
         (None, None) => WaylandRuntime::connect_default()?,
@@ -1062,14 +1085,10 @@ pub fn run_with_options<A: App>(
             .scale
             .to_physical_u32(spec.initial_size.1 as f32)
             .max(1);
-        let mut st = SurfaceState::new_surface(
-            id,
-            phys_w,
-            phys_h,
-            options.scale,
-            spec.argb,
-            id == SurfaceId::PRIMARY && options.direct_shm,
-        );
+        // Every runtime surface paints straight into its released SHM buffer:
+        // no retained heap copy, and one buffer where the compositor copies
+        // on commit (see `WaylandRuntime::paint_shm`).
+        let mut st = SurfaceState::new_surface(id, phys_w, phys_h, options.scale, spec.argb, true);
         st.apply_tokens(initial_tokens);
         st.set_output_breakpoint(initial_breakpoint);
         if matches!(
@@ -1187,6 +1206,12 @@ pub fn run_with_options<A: App>(
                     if let Some(st) = surfaces.get_mut(&surface) {
                         st.frame_pending = false;
                     }
+                    let mut cx = UpdateCx::new(surface);
+                    let redraw = app.on_frame_shown(surface, &mut cx);
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        mark_one(st, redraw);
+                    }
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::PointerEnter { surface, x, y }
                 | RuntimeEvent::PointerMotion { surface, x, y }
@@ -1434,6 +1459,9 @@ pub fn run_with_options<A: App>(
             && now >= deadline
         {
             let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+            cx.frame_unseen = surfaces
+                .get(&SurfaceId::PRIMARY)
+                .is_some_and(|st| st.frame_pending);
             let redraw = app.on_deadline(now, &mut cx);
             app_redraw = app_redraw.max(redraw);
             apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
@@ -1724,7 +1752,7 @@ fn process_surface_actions<Msg>(
                     runtime.create_surface(id, &spec)?;
                     let pw = scale.to_physical_u32(spec.initial_size.0 as f32).max(1);
                     let ph = scale.to_physical_u32(spec.initial_size.1 as f32).max(1);
-                    let mut st = SurfaceState::new(id, pw, ph, scale, spec.argb);
+                    let mut st = SurfaceState::new_surface(id, pw, ph, scale, spec.argb, true);
                     st.apply_tokens(tokens);
                     st.set_output_breakpoint(output_breakpoint);
                     if matches!(

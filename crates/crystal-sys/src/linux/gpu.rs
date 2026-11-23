@@ -386,6 +386,29 @@ impl Device {
         Self::create(library, instance_fns, instance, candidate)
     }
 
+    /// [`Self::open`] without software rasterizers, keeping their drivers
+    /// out of the process: the Vulkan loader otherwise maps every installed
+    /// driver for the instance's lifetime, and llvmpipe brings all of LLVM
+    /// (about 18 MiB resident) into a compositor that never uses it.
+    ///
+    /// # Safety
+    /// Sets `VK_LOADER_DRIVERS_DISABLE` in the process environment while the
+    /// instance is created, so no other thread may run (one that read the
+    /// environment meanwhile would race the change). A value the user set
+    /// is respected and left alone.
+    pub unsafe fn open_hardware(node: Option<u64>) -> io::Result<Self> {
+        const DISABLE: &str = "VK_LOADER_DRIVERS_DISABLE";
+        if std::env::var_os(DISABLE).is_some() {
+            return Self::open(node, false);
+        }
+        // SAFETY: the caller guarantees no other thread runs.
+        unsafe { std::env::set_var(DISABLE, "*lvp*,*swiftshader*") };
+        let device = Self::open(node, false);
+        // SAFETY: as above; children must not inherit the setting.
+        unsafe { std::env::remove_var(DISABLE) };
+        device
+    }
+
     fn pick(
         fns: &vk::InstanceFns,
         instance: vk::Instance,

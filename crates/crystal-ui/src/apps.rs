@@ -70,10 +70,9 @@ pub fn launch(app: &AppEntry, extra: &[&std::ffi::OsStr]) -> std::io::Result<std
         .then(|| sibling(program))
         .flatten()
         .unwrap_or_else(|| std::path::PathBuf::from(program));
-    std::process::Command::new(path)
-        .args(arguments)
-        .args(extra)
-        .spawn()
+    let mut command = std::process::Command::new(path);
+    command.args(arguments).args(extra);
+    crystal_sys::process::spawn(&mut command)
 }
 
 /// Indices of the apps whose name or kind contains `query`

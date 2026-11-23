@@ -1054,7 +1054,6 @@ struct RuntimeSurface {
     /// The toplevel's `zxdg_toplevel_decoration_v1` (Crystal's frame).
     decoration: Option<u32>,
     slots: [Option<ShmSlot>; 2],
-    next_slot: usize,
 }
 
 /// Multi-surface Wayland client runtime driving all surfaces of an application
@@ -1622,7 +1621,6 @@ impl WaylandRuntime {
                 configured,
                 decoration,
                 slots: [None, None],
-                next_slot: 0,
             },
         );
         Ok(())
@@ -1745,15 +1743,23 @@ impl WaylandRuntime {
                 }
             }
 
-            let preferred = surf.next_slot % 2;
-            let other = 1 - preferred;
-            let slot_idx = if surf.slots[preferred].as_ref().is_none_or(|s| !s.busy) {
-                Some(preferred)
-            } else if surf.slots[other].as_ref().is_none_or(|s| !s.busy) {
-                Some(other)
-            } else {
-                None
-            };
+            // Reuse a released buffer of the right size before touching the
+            // other slot: Crystal copies SHM on commit and releases at once,
+            // so one buffer per surface is the norm and the second slot is
+            // only allocated while a compositor holds the first.
+            let slot_idx = surf
+                .slots
+                .iter()
+                .position(|slot| {
+                    slot.as_ref().is_some_and(|s| {
+                        !s.busy && (s.width, s.height, s.argb) == (width, height, argb)
+                    })
+                })
+                .or_else(|| {
+                    surf.slots
+                        .iter()
+                        .position(|slot| slot.as_ref().is_none_or(|s| !s.busy))
+                });
             (surf.wl_surface, slot_idx)
         };
 
@@ -1763,7 +1769,6 @@ impl WaylandRuntime {
             let slot = surf.slots[slot_idx].as_mut().unwrap();
             slot.sync_damage(pixels, opacity);
             slot.busy = true;
-            surf.next_slot = 1 - slot_idx;
             slot.buffer_id
         } else {
             // Rare fallback if compositor holds both buffers simultaneously.

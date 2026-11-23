@@ -17,6 +17,8 @@ const KEY_F12: u32 = 88;
 const SHELL_BACKOFF_START: Duration = Duration::from_millis(100);
 /// Pace of frame callbacks released without a rendered frame.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// 30 Hz frame pacing when Power saver is enabled.
+const POWER_SAVER_FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
 const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 
 const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen] [--size WIDTHxHEIGHT] \
@@ -191,6 +193,10 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
 fn main() -> std::process::ExitCode {
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
+    // Run the compositor (and its worker threads) on efficiency cores when
+    // available so P-cores can stay in deep sleep; user apps launched through
+    // `crystal_sys::process::spawn` restore the full CPU mask.
+    let _ = crystal_sys::process::prefer_efficiency_cores();
     match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -365,7 +371,9 @@ fn spawn_debug_apps(inner: &InnerServer, options: &Options) -> std::io::Result<V
         if options.no_animations {
             command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
         }
-        children.push(SessionChild::new(command.spawn()?)?);
+        children.push(SessionChild::new(crystal_sys::process::spawn(
+            &mut command,
+        )?)?);
     }
     Ok(children)
 }
@@ -893,6 +901,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     };
     apply_config(&mut desktop, &inner, config.current());
     apply_input_config(&mut backend, config.current(), options);
+    let mut power_saver = config.current().quick.power_saver && !options.deterministic;
+    if options.backend == "drm" && !options.deterministic {
+        let _ = crystal_sys::power::set_platform_profile(power_saver);
+    }
     let mut shell = ShellSupervisor::start(&inner, options)?;
     let mut desktop_client = if options.deterministic {
         None
@@ -959,6 +971,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options);
+            let next_power_saver = config.current().quick.power_saver && !options.deterministic;
+            if next_power_saver != power_saver {
+                power_saver = next_power_saver;
+                if options.backend == "drm" && !options.deterministic {
+                    let _ = crystal_sys::power::set_platform_profile(power_saver);
+                }
+            }
         }
         shell.supervise(&inner, options);
         if desktop_client
@@ -975,10 +994,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             break;
         }
         if inner.take_terminal_request() {
-            match Command::new(sibling_executable("crystal-onyx"))
-                .envs(client_env(&inner))
-                .spawn()
-            {
+            let mut command = Command::new(sibling_executable("crystal-onyx"));
+            command.envs(client_env(&inner));
+            match crystal_sys::process::spawn(&mut command) {
                 Ok(child) => launched.push(child),
                 Err(error) => eprintln!("failed to launch Onyx for Super+Q: {error}"),
             }
@@ -989,7 +1007,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             if options.no_animations {
                 command.arg("--no-animations");
             }
-            match command.spawn() {
+            match crystal_sys::process::spawn(&mut command) {
                 Ok(child) => launched.push(child),
                 Err(error) => eprintln!("failed to launch Lattice for Super+E: {error}"),
             }
@@ -1131,7 +1149,31 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             // it replaced are no longer being read or scanned out.
             inner.release_buffers(presented_generation);
         }
-        if desktop.render(&mut backend)? {
+        let frame_interval = if power_saver {
+            POWER_SAVER_FRAME_INTERVAL
+        } else {
+            FRAME_INTERVAL
+        };
+        // Keep the hardware cursor instantaneous even when Power saver caps
+        // full frame composition to 30 Hz.
+        desktop.sync_cursor_plane(&mut backend);
+        let mut render_pace_at = None;
+        let render_paced = if power_saver
+            && !backend.frame_pending()
+            && backend.output_active()
+            && desktop.has_pending_damage()
+        {
+            let next_at = last_presented + POWER_SAVER_FRAME_INTERVAL;
+            if Instant::now() < next_at {
+                render_pace_at = Some(next_at);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !render_paced && desktop.render(&mut backend)? {
             presented_generation = layers_generation;
             if !backend.frame_pending() {
                 inner.release_buffers(presented_generation);
@@ -1147,7 +1189,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 // a deterministic screenshot. Any new damage moves this deadline.
                 capture_quiet_until = Some(Instant::now() + CAPTURE_SETTLE);
             }
-        } else if !backend.frame_pending() && !desktop.has_pending_damage() {
+        } else if !render_paced && !backend.frame_pending() && !desktop.has_pending_damage() {
             // A hidden or unchanged surface replaced its buffer without
             // producing a frame: release it once no flip is in flight.
             presented_generation = layers_generation;
@@ -1167,7 +1209,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         let mut frame_tick_at = None;
         if frame_tick_wanted && !backend.frame_pending() && backend.output_active() {
-            let at = last_presented + FRAME_INTERVAL;
+            let at = last_presented + frame_interval;
             if Instant::now() >= at {
                 inner.presented();
                 last_presented = Instant::now();
@@ -1211,6 +1253,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .filter(|remaining| !remaining.is_zero()),
             exit_at.map(|at| at.saturating_duration_since(Instant::now())),
             script.timeout(),
+            render_pace_at.map(|at| at.saturating_duration_since(Instant::now())),
             frame_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
         ]
         .into_iter()

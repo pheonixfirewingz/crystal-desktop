@@ -11,4 +11,4 @@
 # is ~/.local/state/crystal/session.log.
 renderer="${1:-vulkan}"
 [ $# -gt 0 ] && shift
-CRYSTAL_RENDERER="$renderer" exec "$HOME/.local/bin/crystal-session" "$@"
+CRYSTAL_DEBUG="${CRYSTAL_DEBUG:-1}" CRYSTAL_RENDERER="$renderer" exec "$HOME/.local/bin/crystal-session" "$@"

@@ -87,6 +87,8 @@ unsafe fn exec_child(
 ) -> ! {
     // SAFETY: the caller guarantees a forked child; all pointers are valid.
     unsafe {
+        super::process::reset_signal_mask();
+        super::process::reset_cpu_affinity();
         if ffi::setsid() < 0 {
             ffi::_exit(126);
         }

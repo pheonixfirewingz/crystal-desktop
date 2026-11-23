@@ -80,10 +80,12 @@ do not show it.
      command is that app, and anything else keeps its process name. Only
      the user's own processes are listed.
   4. A footnote: "Updates every 2 seconds".
-- **Energy:** on desktop layouts, the tray samples `/proc/stat` and
-  `/proc/meminfo` every 2 seconds and redraws the taskbar only when the
-  formatted CPU or memory text changes. Per-process `/proc` scans run only
-  when the usage panel opens, every 2 seconds while it stays open, and on the
+- **Energy:** on desktop layouts on mains power, the tray samples
+  `/proc/stat` and `/proc/meminfo` every 2 seconds and redraws the taskbar
+  only when the formatted CPU or memory text changes. On battery the closed
+  tray updates on the minute boundary instead, and plugging in resumes the
+  2-second samples. Per-process `/proc` scans run only when the usage panel
+  opens, every 2 seconds while it stays open (on battery too), and on the
   minute boundary. On phones (which hide the usage applet), the timer is off.
 
 ## Block sleep

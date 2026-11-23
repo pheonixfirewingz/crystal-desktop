@@ -409,6 +409,7 @@ impl Lattice {
             ));
         }
         layers.extend(self.run_prompt(cx));
+        layers.extend(self.compress_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()

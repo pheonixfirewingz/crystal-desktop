@@ -134,6 +134,10 @@ pub mod process {
     use std::io;
     use std::process::{Child, Command};
 
+    pub fn spawn(command: &mut Command) -> io::Result<Child> {
+        luna_gap!("TASK_CREATE(SPAWN_PROCESS) with default signal mask")
+    }
+
     pub fn spawn_with_fd(
         command: &mut Command,
         fd: BorrowedFd<'_>,
@@ -156,6 +160,18 @@ pub mod process {
 
     pub fn signal_process(pid: u32, signal: crate::process::ProcessSignal) -> io::Result<()> {
         luna_gap!("SIGNAL_CONTROL delivery to a target task by pid")
+    }
+
+    pub fn efficiency_core_count() -> usize {
+        luna_gap!("hybrid CPU topology query reporting efficiency cores")
+    }
+
+    pub fn prefer_efficiency_cores() -> io::Result<bool> {
+        luna_gap!("setting task CPU affinity to efficiency cores")
+    }
+
+    pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
+        luna_gap!("per-task timer slack for wakeup coalescing")
     }
 }
 
@@ -648,6 +664,12 @@ pub mod power {
     pub fn set_charge_limit(_enabled: bool) -> io::Result<()> {
         luna_gap!("setting the battery charge limit")
     }
+    pub fn platform_profile() -> Option<crate::power::PlatformProfile> {
+        luna_gap!("reading the ACPI platform power profile")
+    }
+    pub fn set_platform_profile(_low_power: bool) -> io::Result<()> {
+        luna_gap!("setting the ACPI platform power profile")
+    }
 }
 
 pub mod rfkill {
@@ -732,6 +754,14 @@ pub mod gpu {
 
     impl Device {
         pub fn open(node: Option<u64>, allow_software: bool) -> io::Result<Self> {
+            luna_gap!(
+                "a GPU driver with a Vulkan 1.3 ICD (dma-buf import/export, DRM format modifiers, sync_file)"
+            )
+        }
+
+        /// # Safety
+        /// No other thread may run (see the Linux backend).
+        pub unsafe fn open_hardware(node: Option<u64>) -> io::Result<Self> {
             luna_gap!(
                 "a GPU driver with a Vulkan 1.3 ICD (dma-buf import/export, DRM format modifiers, sync_file)"
             )

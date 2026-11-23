@@ -57,19 +57,45 @@ pub fn flatpak_id(key: &str) -> Option<&str> {
     key.strip_prefix("flatpak:").filter(|id| !id.is_empty())
 }
 
+/// Most `$PATH` lookups remembered between minute boundaries.
+const PATH_CACHE_LIMIT: usize = 64;
+
+thread_local! {
+    /// `$PATH` lookups for pinned commands: the taskbar view asks on every
+    /// rebuild, and each miss would stat every `$PATH` directory.
+    static PATH_LOOKUPS: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::default();
+}
+
+/// Forgets cached `$PATH` lookups (on the minute), so
+/// a command installed or removed since shows up within a minute.
+pub fn forget_path_lookups() {
+    PATH_LOOKUPS.with(|cache| cache.borrow_mut().clear());
+}
+
 /// Whether `name` resolves to an executable file on `$PATH`.
 pub fn command_in_path(name: &str) -> bool {
     if name.is_empty() || name.contains('/') {
         return false;
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| {
-        let candidate = dir.join(name);
-        crystal_sys::fs::metadata(&candidate)
-            .is_ok_and(|meta| meta.is_file() && crystal_sys::fs::is_executable(&meta))
-    })
+    if let Some(found) = PATH_LOOKUPS.with(|cache| cache.borrow().get(name).copied()) {
+        return found;
+    }
+    let found = std::env::var_os("PATH").is_some_and(|path_var| {
+        std::env::split_paths(&path_var).any(|dir| {
+            let candidate = dir.join(name);
+            crystal_sys::fs::metadata(&candidate)
+                .is_ok_and(|meta| meta.is_file() && crystal_sys::fs::is_executable(&meta))
+        })
+    });
+    PATH_LOOKUPS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= PATH_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(name.to_owned(), found);
+    });
+    found
 }
 
 /// Whether `key` can start from the taskbar, and so can be pinned.

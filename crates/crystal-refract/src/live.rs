@@ -519,6 +519,19 @@ impl Refract {
         } else {
             IconName::BatteryThreeQuarters
         };
+        let mut efficiency = vec![
+            shown("Wakeups when idle", "0 per second target"),
+            shown("Clock", "Once a minute"),
+        ];
+        if hw.efficiency_cores > 0 {
+            efficiency.push(shown(
+                "Efficiency cores",
+                format!("Desktop pinned ({} cores)", hw.efficiency_cores),
+            ));
+        }
+        if let Some(profile) = &hw.platform_profile {
+            efficiency.push(shown("Platform profile", profile.active.as_str()));
+        }
         vec![
             hero(graphic(hero_icon), &charge, &detail),
             section(
@@ -538,10 +551,7 @@ impl Refract {
             } else {
                 section(health, health_note)
             },
-            group(vec![
-                shown("Wakeups when idle", "0 per second target"),
-                shown("Clock", "Once a minute"),
-            ]),
+            group(efficiency),
         ]
     }
 

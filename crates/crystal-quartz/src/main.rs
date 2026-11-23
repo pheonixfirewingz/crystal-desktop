@@ -134,6 +134,9 @@ pub struct Quartz {
     next_sample: Option<Instant>,
     children: Vec<Child>,
     window_focused: bool,
+    /// Sampling stopped because the window was not on screen; the next
+    /// shown frame wakes it (see `on_frame_shown`).
+    asleep: bool,
     no_animations: bool,
     config: Option<(ConfigStore, ConfigWatcher)>,
 }
@@ -169,6 +172,7 @@ impl Quartz {
             next_sample: speed.interval().map(|d| now + d),
             children: Vec::new(),
             window_focused: false,
+            asleep: false,
             no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
             config,
         }
@@ -205,8 +209,16 @@ impl Quartz {
 
     fn effective_interval(&self) -> Option<Duration> {
         let base = self.speed.interval()?;
+        let power_saver = self
+            .config
+            .as_ref()
+            .is_some_and(|(store, _)| store.current().quick.power_saver);
         if self.window_focused {
-            Some(base)
+            if power_saver {
+                Some(base.saturating_mul(2).max(Duration::from_secs(2)))
+            } else {
+                Some(base)
+            }
         } else {
             // Save energy when Quartz is in the background: 4x slower, at least 4s.
             Some(base.saturating_mul(4).max(Duration::from_secs(4)))
@@ -228,7 +240,9 @@ impl Quartz {
             return Err("Enter a command to run.".into());
         };
         let args: Vec<&str> = parts.collect();
-        match Command::new(program).args(&args).spawn() {
+        let mut command = Command::new(program);
+        command.args(&args);
+        match crystal_sys::process::spawn(&mut command) {
             Ok(child) => {
                 let pid = child.id();
                 self.children.push(child);
@@ -538,7 +552,7 @@ impl App for Quartz {
             .min()
     }
 
-    fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
+    fn on_deadline(&mut self, now: Instant, cx: &mut UpdateCx) -> Redraw {
         let mut redraw = Redraw::None;
         if let Some(field) = &self.run_dialog {
             redraw = redraw.max(field.tick(now));
@@ -552,22 +566,44 @@ impl App for Quartz {
         }
         if self.next_sample.is_some_and(|due| due <= now) {
             self.reap_children();
-            self.telemetry.sample(&self.apps, now, self.sample_scope());
-            self.schedule_next_sample(now);
-            redraw = Redraw::View;
+            if cx.frame_unseen() {
+                // The last sample never reached the screen: nobody is
+                // looking, so stop reading /proc until a frame is shown.
+                self.next_sample = None;
+                self.asleep = true;
+            } else {
+                self.telemetry.sample(&self.apps, now, self.sample_scope());
+                self.schedule_next_sample(now);
+                redraw = Redraw::View;
+            }
         }
         redraw
+    }
+
+    fn on_frame_shown(&mut self, surface: SurfaceId, _: &mut UpdateCx) -> Redraw {
+        if surface != SurfaceId::PRIMARY || !std::mem::take(&mut self.asleep) {
+            return Redraw::None;
+        }
+        // Shown again: catch up at once, then resume the cadence.
+        let now = Instant::now();
+        if self.speed.interval().is_some() {
+            self.telemetry.sample(&self.apps, now, self.sample_scope());
+        }
+        self.schedule_next_sample(now);
+        Redraw::View
     }
 }
 
 fn main() -> io::Result<()> {
     let _ = crystal_sys::process::return_large_allocations();
+    // Telemetry samples run on 0.5s–4s cadences; allow the kernel to coalesce
+    // timer wakeups with nearby interrupts to save laptop battery.
+    let _ = crystal_sys::process::set_timer_slack(Duration::from_millis(25));
     let app = Quartz::new();
     run_with_options(
         SurfaceSpec::toplevel("Quartz — Task Manager", APP_ID, (1040, 680)),
         RunOptions {
             ui_font_only: true,
-            direct_shm: true,
             ..RunOptions::default()
         },
         app,
@@ -593,6 +629,30 @@ mod tests {
         app.update(Msg::CycleSpeed, &mut cx);
         assert_eq!(app.speed, UpdateSpeed::Paused);
         assert_eq!(app.next_sample, None);
+    }
+
+    #[test]
+    fn sampling_sleeps_while_unseen_and_resumes_when_shown() {
+        let mut app = Quartz::new();
+        let due = app.next_sample.expect("sampling armed");
+        // The previous frame never reached the screen: stop sampling.
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY).with_frame_unseen(true);
+        assert_eq!(app.on_deadline(due, &mut cx), Redraw::None);
+        assert_eq!(app.next_sample, None);
+        assert!(app.asleep);
+        // A shown frame wakes it with an immediate sample and a new deadline.
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(
+            app.on_frame_shown(SurfaceId::PRIMARY, &mut cx),
+            Redraw::View
+        );
+        assert!(!app.asleep);
+        assert!(app.next_sample.is_some());
+        // Later frames while awake change nothing.
+        assert_eq!(
+            app.on_frame_shown(SurfaceId::PRIMARY, &mut cx),
+            Redraw::None
+        );
     }
 
     #[test]

@@ -156,6 +156,9 @@ pub fn subprocess_label(p: &ProcessRow, group_name: &str) -> String {
     if cmd.contains("dist/bin.mjs") || cmd.contains("server/dist") {
         return format!("Server (PID {})", p.pid);
     }
+    if is_appimage_mount(&cmd.to_lowercase()) {
+        return format!("AppImage Mount (PID {})", p.pid);
+    }
     if p.name.eq_ignore_ascii_case(group_name) {
         format!("Main Process (PID {})", p.pid)
     } else {
@@ -805,6 +808,16 @@ impl TelemetryState {
     }
 }
 
+/// Whether a lower-cased command line is an AppImage's background FUSE mount
+/// daemon (`arg0` ends in `.appimage` and has not `exec`ed into `/.mount_`).
+fn is_appimage_mount(lower_cmd: &str) -> bool {
+    !lower_cmd.contains("/.mount_")
+        && lower_cmd
+            .split_whitespace()
+            .next()
+            .is_some_and(|arg0| arg0.ends_with(".appimage"))
+}
+
 fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String, String, bool) {
     if matches!(p.name.as_str(), "crystal-comp" | "crystal-shell") {
         return ("Crystal Desktop".into(), "crystal".into(), true);
@@ -814,12 +827,13 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
     }
     let lower_name = p.name.to_lowercase();
     let lower_cmd = p.cmdline.to_lowercase();
+    let appimage_mount = is_appimage_mount(&lower_cmd);
     if lower_name.starts_with("t3code")
         || lower_name.starts_with("t3-code")
         || lower_cmd.contains("t3-code")
         || lower_cmd.contains("/t3code")
     {
-        return ("T3 Code".into(), "t3code".into(), true);
+        return ("T3 Code".into(), "t3code".into(), !appimage_mount);
     }
     let matched = apps.iter().find(|app| {
         app.command.first().is_some_and(|cmd| {
@@ -828,14 +842,15 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
         })
     });
     if let Some(app) = matched {
-        return (app.name.clone(), app.id.clone(), true);
+        return (app.name.clone(), app.id.clone(), !appimage_mount);
     }
     let is_user_gui = p.uid == my_uid
+        && !appimage_mount
         && (lower_cmd.contains("firefox")
             || lower_cmd.contains("chrom")
             || lower_cmd.contains("electron")
             || lower_cmd.contains("ozone-platform")
-            || lower_cmd.contains(".appimage")
+            || lower_cmd.contains("/.mount_")
             || lower_cmd.contains("code")
             || lower_cmd.contains("alacritty")
             || lower_cmd.contains("kitty")
@@ -1383,6 +1398,48 @@ mod tests {
             subprocess_label(&rows[2], "T3 Code"),
             "GPU Process (PID 201)"
         );
+
+        // An orphaned AppImage FUSE mount daemon without a running payload is a
+        // background helper, not an active GUI app.
+        let fuse_info = ProcessInfo {
+            pid: 90,
+            ppid: 1,
+            uid: 1000,
+            name: "T3-Code-x86_64.".into(),
+            cmdline: "/home/user/Desktop/T3-Code-x86_64.AppImage".into(),
+            state: ProcessState::Sleeping,
+            cpu_ticks: 10,
+            memory_kib: 18_500,
+            threads: 1,
+            read_bytes: 0,
+            write_bytes: 0,
+        };
+        let (name, key, is_app) = classify_process(&fuse_info, &[], 1000);
+        assert_eq!(
+            (name.as_str(), key.as_str(), is_app),
+            ("T3 Code", "t3code", false)
+        );
+        let fuse_row = ProcessRow {
+            pid: 90,
+            ppid: 1,
+            uid: 1000,
+            name: fuse_info.name,
+            display_name: name,
+            app_key: key,
+            cmdline: fuse_info.cmdline,
+            state: ProcessState::Sleeping,
+            cpu_percent: 0.0,
+            memory_kib: 18_500,
+            disk_bps: 0,
+            threads: 1,
+            is_app,
+        };
+        assert_eq!(
+            subprocess_label(&fuse_row, "T3 Code"),
+            "AppImage Mount (PID 90)"
+        );
+        let orphan_groups = group_processes(&[fuse_row]);
+        assert!(!orphan_groups[0].is_app);
     }
 
     #[test]

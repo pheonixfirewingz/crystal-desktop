@@ -171,6 +171,9 @@ fn app_name(process: &str, apps: &[AppEntry]) -> (String, String) {
     if matches!(process, "crystal-comp" | "crystal-shell") {
         return ("Crystal".into(), "crystal".into());
     }
+    if process.eq_ignore_ascii_case("t3code") {
+        return ("T3 Code".into(), "t3code".into());
+    }
     let matches = |app: &&AppEntry| {
         app.command.first().is_some_and(|command| {
             let base = command.rsplit('/').next().unwrap_or(command);
@@ -352,6 +355,10 @@ mod tests {
         assert_eq!(list[1].cpu_percent, 2);
         assert_eq!(list[2].name, "Onyx");
         assert_eq!(list[2].key, "crystal.onyx");
+        assert_eq!(
+            app_name("t3code", &apps),
+            ("T3 Code".into(), "t3code".into())
+        );
         assert_eq!(gigabytes(5_452_595), "5.2 GB");
         assert_eq!(gigabytes(16 * 1_048_576), "16 GB");
         assert_eq!(size_text(12_000), "12 MB");

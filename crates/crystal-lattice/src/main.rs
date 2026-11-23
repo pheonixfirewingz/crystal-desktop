@@ -30,6 +30,29 @@ use std::{
 const MAX_TABS: usize = 32;
 const MAX_PINS: usize = 32;
 const MAX_CHILDREN: usize = 16;
+const COMPRESS_SOURCE: u32 = u32::MAX - 1;
+
+enum CompressDialog {
+    Setup {
+        source: PathBuf,
+        parent: PathBuf,
+        edit: InlineRename,
+        error: Option<String>,
+    },
+    Running {
+        job: zip::Job,
+        snapshot: zip::Snapshot,
+    },
+    Finished {
+        destination: PathBuf,
+        size: u64,
+        skipped: usize,
+    },
+    Failed {
+        name: String,
+        error: String,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
@@ -37,6 +60,8 @@ enum Msg {
     Open(PathBuf),
     /// Confirms the first run of the program in `confirm_run`.
     Run,
+    CompressStart,
+    CompressCancel,
     Select(Option<PathBuf>),
     NewTab(Option<PathBuf>),
     Tab(usize),
@@ -107,6 +132,8 @@ struct Lattice {
     dialog: Option<Dialog>,
     /// A program waiting for its first-run confirmation, and its runner.
     confirm_run: Option<(PathBuf, String)>,
+    /// Interactive ZIP compression dialog and background job.
+    compress: Option<CompressDialog>,
     drawer: Drawer,
     breakpoint: Breakpoint,
     motion: MotionPolicy,
@@ -232,7 +259,7 @@ impl Lattice {
         if self.children.len() == MAX_CHILDREN {
             return Err(io::Error::other("Too many pending launches"));
         }
-        let mut child = command.spawn()?;
+        let mut child = crystal_sys::process::spawn(&mut command)?;
         let fd = match crystal_sys::process::exit_notifier(&child) {
             Ok(fd) => fd,
             Err(error) => {
@@ -376,10 +403,7 @@ impl Lattice {
                 }
                 self.reload()
             }
-            Action::Zip(path) => {
-                zip::compress(&path)?;
-                self.reload()
-            }
+            Action::Zip(path) => self.begin_compress(path),
             Action::CopyPath(path) => {
                 cx.set_clipboard(path.to_string_lossy());
                 Ok(())
@@ -397,6 +421,76 @@ impl Lattice {
                 self.dialog = Some(view::properties(&path, path.parent() == Some(&self.trash))?);
                 Ok(())
             }
+        }
+    }
+
+    fn begin_compress(&mut self, path: PathBuf) -> io::Result<()> {
+        if matches!(self.compress, Some(CompressDialog::Running { .. })) {
+            return Ok(());
+        }
+        let parent = path
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_path_buf();
+        let name = zip::default_archive_name(&path)?;
+        let stem = name.strip_suffix(".zip").map_or(name.len(), str::len);
+        self.menu = None;
+        self.dialog = None;
+        self.confirm_run = None;
+        self.rename = None;
+        self.compress = Some(CompressDialog::Setup {
+            source: path,
+            parent,
+            edit: InlineRename::new(name, stem),
+            error: None,
+        });
+        Ok(())
+    }
+
+    fn start_compress(&mut self) -> io::Result<()> {
+        let Some(CompressDialog::Setup {
+            source,
+            parent,
+            edit,
+            error,
+        }) = &mut self.compress
+        else {
+            return Ok(());
+        };
+        if let Err(err) = files::validate_filename(&edit.text) {
+            *error = Some(err.to_string());
+            return Ok(());
+        }
+        let mut filename = edit.text.clone();
+        if !filename.to_ascii_lowercase().ends_with(".zip") {
+            filename.push_str(".zip");
+        }
+        if filename.len() > 255 {
+            *error = Some("Archive name is too long".into());
+            return Ok(());
+        }
+        let destination = parent.join(&filename);
+        if fs::symlink_metadata(&destination).is_ok() {
+            *error = Some("An item with that name already exists".into());
+            return Ok(());
+        }
+        match zip::start(source.clone(), destination) {
+            Ok(job) => {
+                let snapshot = job.snapshot();
+                self.compress = Some(CompressDialog::Running { job, snapshot });
+            }
+            Err(err) => {
+                *error = Some(err.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_compress(&mut self) {
+        if let Some(CompressDialog::Running { job, .. }) = &self.compress {
+            job.cancel();
+        } else {
+            self.compress = None;
         }
     }
 
@@ -419,6 +513,8 @@ impl Lattice {
             Msg::Go(path) => self.navigate(path, false)?,
             Msg::Open(path) => self.open(path)?,
             Msg::Run => self.confirm_run()?,
+            Msg::CompressStart => self.start_compress()?,
+            Msg::CompressCancel => self.cancel_compress(),
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
             Msg::Tab(index) => {
@@ -513,6 +609,9 @@ impl Lattice {
                 self.menu = None;
                 self.dialog = None;
                 self.confirm_run = None;
+                if !matches!(self.compress, Some(CompressDialog::Running { .. })) {
+                    self.compress = None;
+                }
                 self.drawer.set_open(false, self.now, self.motion);
             }
             _ => return Ok(Redraw::None),
@@ -601,6 +700,9 @@ impl App for Lattice {
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
         sources.push(Source::new(u32::MAX, self.config_watch.as_fd()));
+        if let Some(CompressDialog::Running { job, .. }) = &self.compress {
+            sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
+        }
         if let Some(watch) = &self.watch {
             sources.push(Source::new(0, watch.as_fd()));
         }
@@ -611,6 +713,44 @@ impl App for Lattice {
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+        if id == COMPRESS_SOURCE {
+            if let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress {
+                job.drain();
+                let next = job.snapshot();
+                match next.phase {
+                    zip::Phase::Scanning | zip::Phase::Writing => {
+                        *snapshot = next;
+                        return Redraw::View;
+                    }
+                    zip::Phase::Done { size, skipped } => {
+                        let destination = job.destination().to_path_buf();
+                        self.compress = Some(CompressDialog::Finished {
+                            destination: destination.clone(),
+                            size,
+                            skipped,
+                        });
+                        if self.desktop.is_none() || files::is_directory(self.path()) {
+                            let _ = self.reload();
+                        }
+                        if destination.parent() == Some(self.path()) {
+                            self.selected = Some(destination.clone());
+                            self.reveal = Some(destination);
+                        }
+                        return Redraw::View;
+                    }
+                    zip::Phase::Cancelled => {
+                        self.compress = None;
+                        return Redraw::View;
+                    }
+                    zip::Phase::Error(error) => {
+                        let name = view::basename(job.destination());
+                        self.compress = Some(CompressDialog::Failed { name, error });
+                        return Redraw::View;
+                    }
+                }
+            }
+            return Redraw::None;
+        }
         if id == u32::MAX {
             if self.config_watch.changed().unwrap_or(false) && self.config.reload().unwrap_or(false)
             {
@@ -699,6 +839,58 @@ impl App for Lattice {
             let event = menu.key(key, self.now, self.motion);
             let result = self.menu_result(event, cx);
             return Some(self.report(result));
+        }
+        if let Some(compress) = &mut self.compress {
+            match compress {
+                CompressDialog::Setup { edit, error, .. } => {
+                    match key.key {
+                        Key::Escape => {
+                            self.compress = None;
+                            return Some(Redraw::View);
+                        }
+                        Key::Enter => return Some(self.update(Msg::CompressStart, cx)),
+                        Key::Delete => {
+                            edit.delete();
+                            *error = None;
+                        }
+                        Key::Left | Key::Right | Key::Home | Key::End => {
+                            edit.move_caret(
+                                matches!(key.key, Key::Right | Key::End),
+                                matches!(key.key, Key::Home | Key::End),
+                            );
+                        }
+                        Key::Backspace => {
+                            edit.backspace();
+                            *error = None;
+                        }
+                        _ => {
+                            if let Some(ch) = key.text {
+                                if edit.text.len() - edit.selection.len() + ch.len_utf8() <= 255 {
+                                    edit.insert(ch);
+                                    *error = None;
+                                }
+                            } else {
+                                return Some(Redraw::None);
+                            }
+                        }
+                    }
+                    return Some(Redraw::View);
+                }
+                CompressDialog::Running { job, .. } => {
+                    if key.key == Key::Escape {
+                        job.cancel();
+                        return Some(Redraw::View);
+                    }
+                    return Some(Redraw::None);
+                }
+                CompressDialog::Finished { .. } | CompressDialog::Failed { .. } => {
+                    if matches!(key.key, Key::Enter | Key::Escape) {
+                        self.compress = None;
+                        return Some(Redraw::View);
+                    }
+                    return Some(Redraw::None);
+                }
+            }
         }
         if self.confirm_run.is_some() {
             let msg = match key.key {
@@ -890,6 +1082,7 @@ fn main() -> io::Result<()> {
         menu: None,
         dialog: None,
         confirm_run: None,
+        compress: None,
         drawer: Drawer::default(),
         breakpoint: Breakpoint::Desktop,
         motion: MotionPolicy::default(),
