@@ -1820,8 +1820,9 @@ impl Shell {
         match logo {
             Some(logo) if self.window_icons.len() < 512 => {
                 self.window_icons.insert((client, surface), logo.clone());
-                // If this window belongs to a pinned app with no theme/program
-                // logo, keep its window icon so it survives closing the app.
+                // If this window belongs to a pinned app or a program file
+                // (e.g. an AppImage on the desktop) with no theme/program logo,
+                // keep its window icon so it survives closing the app.
                 if let Some(key) = self
                     .windows
                     .iter()
@@ -1829,18 +1830,22 @@ impl Shell {
                     .map(|w| taskbar::window_key_for(self, w))
                     && !key.is_empty()
                     && !key.starts_with("crystal.")
-                    && self
+                    && !matches!(self.logos.get(&key), Some(Some(_)))
+                {
+                    let is_pinned = self
                         .config
                         .current()
                         .taskbar_pins
                         .iter()
-                        .any(|pin| pin == &key)
-                    && !matches!(self.logos.get(&key), Some(Some(_)))
-                {
-                    if !self.deterministic {
-                        crystal_ui::appicon::save_cached_pin_logo(&key, &logo);
+                        .any(|pin| pin == &key);
+                    if is_pinned || taskbar::is_program(&key) {
+                        if !self.deterministic {
+                            crystal_ui::appicon::save_cached_pin_logo(&key, &logo);
+                        }
+                        if is_pinned {
+                            self.logos.insert(key, Some(logo));
+                        }
                     }
-                    self.logos.insert(key, Some(logo));
                 }
             }
             _ => {
@@ -1902,15 +1907,15 @@ impl Shell {
                 .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
         };
         if let Some(ref found) = logo
-            && self
-                .config
-                .current()
-                .taskbar_pins
-                .iter()
-                .any(|pin| pin == key)
             && (taskbar::is_program(key)
-                || taskbar::flatpak_id(key).is_some()
-                || !self.apps.iter().any(|app| app.id == key))
+                || (self
+                    .config
+                    .current()
+                    .taskbar_pins
+                    .iter()
+                    .any(|pin| pin == key)
+                    && (taskbar::flatpak_id(key).is_some()
+                        || !self.apps.iter().any(|app| app.id == key))))
         {
             crystal_ui::appicon::save_cached_pin_logo(key, found);
         }
@@ -2100,7 +2105,9 @@ impl Shell {
             } else {
                 self.load_logo_for_key(key, None, None);
             }
-        } else if !self.deterministic {
+        } else if !self.deterministic
+            && (!taskbar::is_program(key) || !std::path::Path::new(key).exists())
+        {
             crystal_ui::appicon::remove_cached_pin_logo(key);
         }
         self.invalidate_chrome(cx);

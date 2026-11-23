@@ -123,6 +123,7 @@ pub fn load_with_theme_path(icon: &str, theme_path: Option<&str>) -> Option<AppL
 /// Extracts or looks up the logo for a program file recognized by [`Runner`].
 /// Never executes `path`.
 pub fn for_program(runner: Runner<'_>, path: &Path) -> Option<AppLogo> {
+    let cached = || path.to_str().and_then(load_cached_pin_logo);
     match runner {
         Runner::Desktop => {
             let text = read_bounded_string(path, MAX_TEXT_FILE)?;
@@ -131,6 +132,14 @@ pub fn for_program(runner: Runner<'_>, path: &Path) -> Option<AppLogo> {
                 .icon
                 .as_deref()
                 .and_then(|icon| load_icon_value(icon, path.parent()))
+                .or_else(|| {
+                    entry
+                        .command
+                        .first()
+                        .filter(|cmd| cmd.starts_with('/'))
+                        .and_then(|cmd| load_cached_pin_logo(cmd))
+                })
+                .or_else(cached)
                 .or_else(|| load_by_stem(path))
         }
         Runner::Flatpak => {
@@ -138,11 +147,19 @@ pub fn for_program(runner: Runner<'_>, path: &Path) -> Option<AppLogo> {
             let (name, icon) = parse_flatpakref_icon(&text);
             icon.and_then(|icon| load_icon_value(icon, path.parent()))
                 .or_else(|| name.and_then(load))
+                .or_else(|| name.and_then(|n| load_cached_pin_logo(&format!("flatpak:{n}"))))
+                .or_else(cached)
                 .or_else(|| load_by_stem(path))
         }
-        Runner::AppImage => from_appimage(path).or_else(|| load_by_stem(path)),
-        Runner::Custom(_) => from_pe_file(path).or_else(|| load_by_stem(path)),
-        Runner::Native => from_pe_file(path).or_else(|| load_by_stem(path)),
+        Runner::AppImage => from_appimage(path)
+            .or_else(cached)
+            .or_else(|| load_by_stem(path)),
+        Runner::Custom(_) => from_pe_file(path)
+            .or_else(cached)
+            .or_else(|| load_by_stem(path)),
+        Runner::Native => from_pe_file(path)
+            .or_else(cached)
+            .or_else(|| load_by_stem(path)),
     }
 }
 
@@ -791,24 +808,40 @@ pub fn from_appdir(appdir: &Path) -> Option<AppLogo> {
     None
 }
 
-/// Stable cache file path for a pinned taskbar app's logo
-/// (`$XDG_DATA_HOME/crystal/pin-logos/<hash>.png`).
-pub fn pin_logo_cache_path(key: &str) -> Option<PathBuf> {
-    if key.is_empty() {
-        return None;
-    }
+/// Directory holding persisted logos for pinned taskbar items and desktop
+/// programs (`$XDG_DATA_HOME/crystal/pin-logos`).
+pub fn pin_logo_cache_dir() -> Option<PathBuf> {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
         })?;
+    Some(data_home.join("crystal/pin-logos"))
+}
+
+/// Stable cache file path for a pinned taskbar app's or desktop program's logo
+/// (`$XDG_DATA_HOME/crystal/pin-logos/<hash>.png`). Absolute paths are
+/// canonicalized when possible so symlinks on the desktop share the same logo.
+pub fn pin_logo_cache_path(key: &str) -> Option<PathBuf> {
+    if key.is_empty() {
+        return None;
+    }
+    let dir = pin_logo_cache_dir()?;
+    let canonical = key
+        .starts_with('/')
+        .then(|| std::fs::canonicalize(key).ok())
+        .flatten();
+    let effective = canonical
+        .as_deref()
+        .and_then(|path| path.to_str())
+        .unwrap_or(key);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key.as_bytes() {
+    for byte in effective.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    Some(data_home.join(format!("crystal/pin-logos/{hash:016x}.png")))
+    Some(dir.join(format!("{hash:016x}.png")))
 }
 
 /// Loads a previously persisted logo for pinned taskbar `key`.
@@ -1093,6 +1126,14 @@ mod tests {
         let decoded = from_bytes(&encoded).expect("round-tripped PNG");
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.pixels[0], 0xff10_80f0);
+
+        // 7. for_program falls back to the shared logo cache for AppImages
+        //    (e.g. desktop icons when unsquashfs is unavailable).
+        let ai_key = ai_path.to_str().unwrap();
+        save_cached_pin_logo(ai_key, &appdir_logo);
+        let cached_logo = for_program(Runner::AppImage, &ai_path).expect("cached AppImage logo");
+        assert_eq!(cached_logo.pixels[0], 0xff10_80f0);
+        remove_cached_pin_logo(ai_key);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

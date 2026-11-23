@@ -2,6 +2,7 @@ use super::{Lattice, Msg, Target, view};
 use crystal_sys::{
     fd::{FromRawFd, RawFd},
     net::UnixStream,
+    watch::DirectoryWatcher,
 };
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
@@ -40,11 +41,20 @@ pub(super) struct Desktop {
     selection: Vec<PathBuf>,
     gesture: Option<(Point, Point, Option<PathBuf>)>,
     programs: HashMap<PathBuf, ProgramInfo>,
+    pub(super) logo_watch: Option<DirectoryWatcher>,
     deterministic: bool,
 }
 
 impl Default for Desktop {
     fn default() -> Self {
+        let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
+        let logo_watch = (!deterministic)
+            .then(appicon::pin_logo_cache_dir)
+            .flatten()
+            .and_then(|dir| {
+                let _ = std::fs::create_dir_all(&dir);
+                DirectoryWatcher::new(&dir).ok()
+            });
         Self {
             size: 1,
             shown: true,
@@ -55,7 +65,8 @@ impl Default for Desktop {
             selection: Vec::new(),
             gesture: None,
             programs: HashMap::new(),
-            deterministic: std::env::var_os("CRYSTAL_DETERMINISTIC").is_some(),
+            logo_watch,
+            deterministic,
         }
     }
 }
@@ -413,6 +424,14 @@ impl Lattice {
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
             .fill_height()
+    }
+
+    pub(super) fn desktop_program_logo(&self, path: &std::path::Path) -> Option<AppLogo> {
+        self.desktop
+            .as_ref()?
+            .programs
+            .get(path)
+            .and_then(|info| info.logo.clone())
     }
 
     pub(super) fn desktop_layout(&self) -> (u32, u32, bool, bool) {

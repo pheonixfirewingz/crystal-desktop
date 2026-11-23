@@ -31,6 +31,7 @@ const MAX_TABS: usize = 32;
 const MAX_PINS: usize = 32;
 const MAX_CHILDREN: usize = 16;
 const COMPRESS_SOURCE: u32 = u32::MAX - 1;
+const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
 
 enum CompressDialog {
     Setup {
@@ -303,18 +304,28 @@ impl Lattice {
 
     /// Adds `path` to the taskbar, or removes it when it is pinned.
     fn toggle_taskbar_pin(&mut self, path: &Path) -> io::Result<()> {
-        let path = fs::canonicalize(path)?;
-        let pin = path.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        let canonical = fs::canonicalize(path)?;
+        let pin = canonical.to_str().ok_or(io::ErrorKind::InvalidData)?;
         let _ = self.config.reload();
         let mut config = self.config.current().clone();
+        let mut pinned = false;
         if let Some(index) = config.taskbar_pins.iter().position(|p| p == pin) {
             config.taskbar_pins.remove(index);
         } else if config.taskbar_pins.len() < crystal_config::MAX_TASKBAR_PINS {
             config.taskbar_pins.push(pin.to_owned());
+            pinned = true;
         } else {
             return Err(io::Error::other("The taskbar is full"));
         }
-        self.config.save(config).map_err(io::Error::other)
+        self.config.save(config).map_err(io::Error::other)?;
+        if pinned
+            && let Some(logo) = self
+                .desktop_program_logo(path)
+                .or_else(|| self.desktop_program_logo(&canonical))
+        {
+            crystal_ui::appicon::save_cached_pin_logo(pin, &logo);
+        }
+        Ok(())
     }
 
     /// Whether `path` is pinned to the taskbar.
@@ -703,6 +714,9 @@ impl App for Lattice {
         if let Some(CompressDialog::Running { job, .. }) = &self.compress {
             sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
         }
+        if let Some(watch) = self.desktop.as_ref().and_then(|d| d.logo_watch.as_ref()) {
+            sources.push(Source::new(LOGO_CACHE_SOURCE, watch.as_fd()));
+        }
         if let Some(watch) = &self.watch {
             sources.push(Source::new(0, watch.as_fd()));
         }
@@ -748,6 +762,15 @@ impl App for Lattice {
                         return Redraw::View;
                     }
                 }
+            }
+            return Redraw::None;
+        }
+        if id == LOGO_CACHE_SOURCE {
+            if let Some(watch) = self.desktop.as_mut().and_then(|d| d.logo_watch.as_mut())
+                && watch.changed().unwrap_or(false)
+            {
+                self.refresh_desktop_programs(true);
+                return Redraw::View;
             }
             return Redraw::None;
         }
