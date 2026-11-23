@@ -458,6 +458,60 @@ pub mod process {
         // SAFETY: pid > 0 targets a single process with a standard POSIX signal number.
         ffi::cvt(unsafe { ffi::kill(pid, signo) }).map(|_| ())
     }
+
+    pub fn launch_origin(pid: u32) -> crate::process::ProcessOrigin {
+        use std::io::Read;
+        let mut origin = crate::process::ProcessOrigin::default();
+        if pid == 0 {
+            return origin;
+        }
+        const MAX_ENVIRON: u64 = 128 * 1024;
+        if let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) {
+            let mut bytes = Vec::new();
+            if file.take(MAX_ENVIRON).read_to_end(&mut bytes).is_ok() {
+                for entry in bytes.split(|&b| b == 0) {
+                    let Ok(text) = std::str::from_utf8(entry) else {
+                        continue;
+                    };
+                    let Some((key, value)) = text.split_once('=') else {
+                        continue;
+                    };
+                    let value = value.trim();
+                    if value.is_empty() || value.contains('\0') {
+                        continue;
+                    }
+                    match key {
+                        "APPIMAGE"
+                            if value.starts_with('/')
+                                && std::fs::metadata(value).is_ok_and(|m| m.is_file()) =>
+                        {
+                            origin.appimage = Some(value.to_owned());
+                        }
+                        "APPDIR"
+                            if value.starts_with('/')
+                                && std::fs::metadata(value).is_ok_and(|m| m.is_dir()) =>
+                        {
+                            origin.appdir = Some(value.to_owned());
+                        }
+                        "FLATPAK_ID" if !value.contains('/') => {
+                            origin.flatpak_id = Some(value.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Ok(target) = std::fs::read_link(format!("/proc/{pid}/exe"))
+            && let Some(exe) = target.to_str()
+            && exe.starts_with('/')
+            && !exe.ends_with(" (deleted)")
+            && !exe.contains("/.mount_")
+            && std::fs::metadata(exe).is_ok_and(|m| m.is_file())
+        {
+            origin.executable = Some(exe.to_owned());
+        }
+        origin
+    }
 }
 
 pub mod poll {

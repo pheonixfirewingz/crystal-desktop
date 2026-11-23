@@ -72,9 +72,11 @@ fn test_shell(name: &str) -> Shell {
             floating: false,
             maximized: false,
             fullscreen: false,
+            pid: 0,
         }],
         logos: std::collections::HashMap::new(),
         window_icons: std::collections::HashMap::new(),
+        process_origins: std::collections::HashMap::new(),
         focus: (7, 3),
         workspace: 0,
         occupancy: 0b10_0001,
@@ -163,6 +165,7 @@ fn taskbar_shows_app_logos_and_falls_back_to_glyphs() {
             floating: false,
             maximized: false,
             fullscreen: false,
+            pid: 0,
         });
     }
     let logo = crystal_ui::appicon::AppLogo {
@@ -229,6 +232,7 @@ fn taskbar_pins_follow_the_config_and_match_program_windows() {
         floating: false,
         maximized: false,
         fullscreen: false,
+        pid: 0,
     });
     // The program's window joins its pin rather than adding an item.
     assert_eq!(
@@ -281,6 +285,7 @@ fn window_icons_fill_in_for_apps_without_logos_and_leave_with_the_window() {
             floating: false,
             maximized: false,
             fullscreen: false,
+            pid: 0,
         });
     }
     let logo = crystal_ui::appicon::AppLogo {
@@ -361,6 +366,82 @@ fn start_results_show_logos_and_closing_start_frees_theirs() {
     // Start is closed and Paint has no window: trimming frees its logo.
     shell.trim_logos();
     assert!(shell.logos.is_empty());
+}
+
+#[test]
+fn running_appimage_can_be_pinned_from_taskbar_and_keeps_its_logo() {
+    use crystal_ui::widgets::AppIcon;
+    let mut shell = test_shell("appimage-pin-logo");
+    let directory = shell.config.path().parent().unwrap().to_path_buf();
+    let appimage = directory.join("CoolTool-2.0.AppImage");
+    std::fs::write(&appimage, b"\x7fELF").unwrap();
+    let appimage_key = appimage.to_str().unwrap().to_owned();
+
+    shell.process_origins.insert(
+        4242,
+        crystal_sys::process::ProcessOrigin {
+            appimage: Some(appimage_key.clone()),
+            appdir: None,
+            flatpak_id: None,
+            executable: None,
+        },
+    );
+    shell.windows.push(Window {
+        client: 9,
+        surface: 11,
+        workspace: 0,
+        minimized: false,
+        title: "CoolTool".into(),
+        app_id: "cooltool".into(),
+        floating: false,
+        maximized: false,
+        fullscreen: false,
+        pid: 4242,
+    });
+
+    let logo = crystal_ui::appicon::AppLogo {
+        width: 2,
+        height: 2,
+        pixels: vec![0xffaa_bbcc; 4].into(),
+    };
+    shell.window_icons.insert((9, 11), logo.clone());
+
+    // Running AppImage resolves to its AppImage path, is launchable, and offers "Pin to taskbar".
+    assert_eq!(
+        taskbar::window_key_for(&shell, shell.windows.last().unwrap()),
+        appimage_key
+    );
+    assert!(taskbar::launchable(&shell, &appimage_key));
+    let labels: Vec<String> = menu::taskbar_app(&shell, &appimage_key)
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            crystal_ui::widgets::MenuItem::Action(action) => Some(action.label),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["New window", "Pin to taskbar", "Close window"]);
+
+    // Pinning captures the running window's logo and persists the pin.
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.toggle_taskbar_pin(&appimage_key, &mut cx);
+    assert!(shell.config.current().taskbar_pins.contains(&appimage_key));
+
+    let pinned_icon = |shell: &Shell| {
+        taskbar::items(shell)
+            .into_iter()
+            .find(|item| item.key == appimage_key)
+            .unwrap()
+            .icon
+    };
+    assert_eq!(pinned_icon(&shell), AppIcon::Logo(logo.clone()));
+
+    // Closing the window and trimming logos keeps the pinned AppImage's logo.
+    shell.windows.retain(|w| w.pid != 4242);
+    shell.window_icons.clear();
+    shell.process_origins.clear();
+    shell.trim_logos();
+    assert_eq!(pinned_icon(&shell), AppIcon::Logo(logo));
 }
 
 #[test]
@@ -946,6 +1027,7 @@ fn phone_status_strip_dock_and_panel_fits() {
         floating: false,
         maximized: false,
         fullscreen: false,
+        pid: 0,
     });
     let mut cx = UpdateCx::detached(TASKBAR);
     shell
@@ -1362,6 +1444,7 @@ fn taskbar_click_minimizes_and_restores_in_tiling_and_start_right_click_opens_me
         floating: false,
         maximized: false,
         fullscreen: false,
+        pid: 0,
     });
 
     // Clicking an open focused app in tiling layout minimizes it.

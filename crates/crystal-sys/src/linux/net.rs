@@ -22,6 +22,27 @@ pub fn send(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
     unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0) }
 }
 
+pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = ffi::Ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<ffi::Ucred>() as u32;
+    // SAFETY: cred is writable and len holds its byte size.
+    let status = unsafe {
+        ffi::getsockopt(
+            stream.as_raw_fd(),
+            ffi::SOL_SOCKET,
+            ffi::SO_PEERCRED,
+            (&mut cred as *mut ffi::Ucred).cast(),
+            &mut len,
+        )
+    };
+    (status == 0 && len as usize == size_of::<ffi::Ucred>() && cred.pid > 0)
+        .then_some(cred.pid as u32)
+}
+
 pub fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<usize> {
     let header_len = size_of::<Cmsghdr>();
     let data_offset = cmsg_align(header_len);
@@ -244,6 +265,12 @@ mod tests {
         let mut contents = String::new();
         copy.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "shared");
+    }
+
+    #[test]
+    fn peer_pid_reports_local_process() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(std::process::id()));
     }
 
     #[test]

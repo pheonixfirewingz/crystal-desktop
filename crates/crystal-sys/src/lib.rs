@@ -146,6 +146,12 @@ pub mod net {
     ) -> io::Result<Received> {
         crate::platform::net::recv_with_fds(stream, buffer, fds)
     }
+
+    /// The peer process ID of a connected Unix stream socket (`SO_PEERCRED` on
+    /// Linux), or `None` when unavailable.
+    pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
+        crate::platform::net::peer_pid(stream)
+    }
 }
 
 /// Anonymous shared memory suitable for `wl_shm` pools.
@@ -310,6 +316,26 @@ pub mod process {
     /// timer wakeups with nearby interrupts.
     pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
         crate::platform::process::set_timer_slack(slack)
+    }
+
+    /// How a running process was launched, discovered from process metadata
+    /// (such as `/proc/<pid>/environ` and `/proc/<pid>/exe` on Linux).
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProcessOrigin {
+        /// Path to the `.AppImage` file (`APPIMAGE` environment variable).
+        pub appimage: Option<String>,
+        /// Mounted AppDir path (`APPDIR` environment variable) while running.
+        pub appdir: Option<String>,
+        /// Flatpak application ID (`FLATPAK_ID` environment variable).
+        pub flatpak_id: Option<String>,
+        /// Resolved executable path when not inside a temporary mount.
+        pub executable: Option<String>,
+    }
+
+    /// Inspects `pid` to discover its launch origin (AppImage, Flatpak, or
+    /// executable path). Returns an empty [`ProcessOrigin`] when unavailable.
+    pub fn launch_origin(pid: u32) -> ProcessOrigin {
+        crate::platform::process::launch_origin(pid)
     }
 }
 
@@ -1502,6 +1528,8 @@ mod parity {
                 &mut [u8],
                 &mut Vec<OwnedFd>,
             ) -> io::Result<crate::net::Received> = b::net::recv_with_fds;
+            let _: fn(&UnixStream) -> Option<u32> = b::net::peer_pid;
+            let _: fn(u32) -> crate::process::ProcessOrigin = b::process::launch_origin;
             let _: fn(&str) -> io::Result<File> = b::shm::memfd;
             let _: fn() -> io::Result<(File, File)> = b::pipe::nonblocking_read_pipe;
             let _: fn(&mut Command) -> io::Result<Child> = b::process::spawn;

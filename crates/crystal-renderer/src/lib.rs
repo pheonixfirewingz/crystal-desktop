@@ -16,8 +16,8 @@ pub use glass::{
     MAX_GLASS_REGIONS,
 };
 pub use image::{
-    ArgbImage, decode_png, downscale_argb_box, open_png, scale_argb_contain, scale_argb_cover,
-    scale_pixels,
+    ArgbImage, decode_png, downscale_argb_box, encode_png, open_png, scale_argb_contain,
+    scale_argb_cover, scale_pixels,
 };
 pub use path::{
     AlphaMask, CornerRadii, FLATTEN_TOLERANCE, InnerStroke, Path, PathFiller, Transform2D,

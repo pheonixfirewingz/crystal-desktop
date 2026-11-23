@@ -94,6 +94,10 @@ pub mod net {
     ) -> io::Result<Received> {
         luna_gap!("SOCKET receive returning transferred handles installed as descriptors")
     }
+
+    pub fn peer_pid(_stream: &UnixStream) -> Option<u32> {
+        None
+    }
 }
 
 pub mod shm {
@@ -176,6 +180,10 @@ pub mod process {
 
     pub fn set_timer_slack(slack: std::time::Duration) -> io::Result<()> {
         luna_gap!("per-task timer slack for wakeup coalescing")
+    }
+
+    pub fn launch_origin(_pid: u32) -> crate::process::ProcessOrigin {
+        crate::process::ProcessOrigin::default()
     }
 }
 

@@ -94,6 +94,48 @@ pub fn open_png(path: &std::path::Path) -> io::Result<ArgbImage> {
     decode_png(std::io::BufReader::new(std::fs::File::open(path)?))
 }
 
+/// Encodes premultiplied ARGB pixels (`0xAARRGGBB`) as a straight-alpha RGBA8 PNG.
+pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> io::Result<Vec<u8>> {
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG dimensions overflow"))?;
+    if width == 0 || height == 0 || pixels.len() != count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PNG pixel buffer does not match dimensions",
+        ));
+    }
+    let mut rgba = Vec::with_capacity(count * 4);
+    for &pixel in pixels {
+        let a = (pixel >> 24) & 0xff;
+        let (r, g, b) = if a == 0 {
+            (0, 0, 0)
+        } else if a == 255 {
+            ((pixel >> 16) & 0xff, (pixel >> 8) & 0xff, pixel & 0xff)
+        } else {
+            let unpremul = |c: u32| ((c * 255 + a / 2) / a).min(255);
+            (
+                unpremul((pixel >> 16) & 0xff),
+                unpremul((pixel >> 8) & 0xff),
+                unpremul(pixel & 0xff),
+            )
+        };
+        rgba.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    writer
+        .write_image_data(&rgba)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    drop(writer);
+    Ok(out)
+}
+
 pub fn scale_argb_cover(image: &ArgbImage, target_width: u32, target_height: u32) -> Vec<u32> {
     if target_width == 0 || target_height == 0 || image.width == 0 || image.height == 0 {
         return Vec::new();

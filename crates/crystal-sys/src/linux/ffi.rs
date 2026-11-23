@@ -12,6 +12,7 @@ pub const F_GETFL: i32 = 3;
 pub const F_SETFL: i32 = 4;
 pub const MFD_CLOEXEC: u32 = 1;
 pub const SOL_SOCKET: i32 = 1;
+pub const SO_PEERCRED: i32 = 17;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
 pub const MSG_CTRUNC: i32 = 8;
@@ -212,6 +213,13 @@ unsafe extern "C" {
     ) -> i32;
     pub fn sendmsg(fd: i32, message: *const Msghdr, flags: i32) -> isize;
     pub fn recvmsg(fd: i32, message: *mut Msghdr, flags: i32) -> isize;
+    pub fn getsockopt(
+        fd: i32,
+        level: i32,
+        optname: i32,
+        optval: *mut std::ffi::c_void,
+        optlen: *mut u32,
+    ) -> i32;
     pub fn memfd_create(name: *const c_char, flags: u32) -> i32;
     pub fn pipe2(descriptors: *mut i32, flags: i32) -> i32;
     pub fn fcntl(fd: i32, command: i32, ...) -> i32;

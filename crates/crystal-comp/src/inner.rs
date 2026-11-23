@@ -343,6 +343,7 @@ struct MoveDrag {
 #[derive(Default)]
 struct InputHub {
     queues: HashMap<u64, VecDeque<RoutedInput>>,
+    client_pids: HashMap<u64, u32>,
     pointer_focus: Option<(u64, u32)>,
     keyboard_focus: Option<(u64, u32)>,
     dragging: Option<MoveDrag>,
@@ -679,6 +680,7 @@ pub struct WindowInfo {
     pub maximized: bool,
     pub fullscreen: bool,
     pub floating: bool,
+    pub pid: u32,
     /// The toplevel's own icon, shown in the taskbar.
     pub icon: Option<Arc<WindowIcon>>,
 }
@@ -1013,6 +1015,11 @@ impl InnerServer {
                     maximized: window.maximized,
                     fullscreen: window.fullscreen,
                     floating,
+                    pid: input
+                        .client_pids
+                        .get(&window.client_id)
+                        .copied()
+                        .unwrap_or(0),
                     icon: window.icon.clone(),
                 }
             })
@@ -3452,6 +3459,14 @@ fn serve_client(
         theme,
         gpu,
     } = shared_state;
+    let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
+    if client_pid > 0 {
+        input
+            .lock()
+            .unwrap()
+            .client_pids
+            .insert(client_id, client_pid);
+    }
     stream.set_nonblocking(true)?;
     let mut connection = Connection::from_stream(stream)?;
     connection.mark_inner(client_id);
@@ -3576,6 +3591,7 @@ fn serve_client(
             set_keyboard_focus(&mut hub, next);
         }
         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+        hub.client_pids.remove(&client_id);
         if client_id == SHELL_CLIENT {
             hub.shell_ready = false;
         }
@@ -7901,6 +7917,11 @@ fn send_shell_state(
                 maximized: window.maximized,
                 fullscreen: window.fullscreen,
                 floating,
+                pid: input
+                    .client_pids
+                    .get(&window.client_id)
+                    .copied()
+                    .unwrap_or(0),
                 icon: window.icon.clone(),
             }
         })
@@ -7973,7 +7994,8 @@ fn send_shell_state(
                         .string(&window.app_id)
                         .uint(u32::from(window.maximized))
                         .uint(u32::from(window.fullscreen))
-                        .uint(u32::from(window.floating)),
+                        .uint(u32::from(window.floating))
+                        .uint(window.pid),
                 )?;
                 // Icons go out only when they change (or on the first state).
                 let previous = last_state.as_ref().and_then(|last| {

@@ -681,15 +681,28 @@ fn appimage_squashfs_offset(path: &Path) -> Option<u64> {
 }
 
 /// Extracts `.DirIcon` from a Type 2 AppImage via read-only `unsquashfs`
-/// without ever executing the AppImage.
+/// without ever executing the AppImage. Follows `.DirIcon` symlinks inside the
+/// SquashFS image when `unsquashfs -cat .DirIcon` yields no image bytes.
 fn from_appimage(path: &Path) -> Option<AppLogo> {
     let offset = appimage_squashfs_offset(path)?;
+    if let Some(logo) = unsquashfs_cat_logo(path, offset, ".DirIcon") {
+        return Some(logo);
+    }
+    if let Some(target) = unsquashfs_symlink_target(path, offset, ".DirIcon")
+        && let Some(logo) = unsquashfs_cat_logo(path, offset, &target)
+    {
+        return Some(logo);
+    }
+    None
+}
+
+fn unsquashfs_cat_logo(path: &Path, offset: u64, member: &str) -> Option<AppLogo> {
     let mut child = Command::new("unsquashfs")
         .arg("-o")
         .arg(offset.to_string())
         .arg("-cat")
         .arg(path)
-        .arg(".DirIcon")
+        .arg(member)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -706,6 +719,129 @@ fn from_appimage(path: &Path) -> Option<AppLogo> {
         return None;
     }
     from_bytes(&bytes)
+}
+
+fn unsquashfs_symlink_target(path: &Path, offset: u64, member: &str) -> Option<String> {
+    let output = Command::new("unsquashfs")
+        .arg("-o")
+        .arg(offset.to_string())
+        .arg("-ll")
+        .arg(path)
+        .arg(member)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    for line in text.lines() {
+        if let Some((_, target)) = line.split_once(" -> ") {
+            let target = target
+                .trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/');
+            if !target.is_empty() && !target.contains("..") {
+                return Some(target.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Reads an AppImage's icon from its mounted `APPDIR` directory (while running),
+/// without needing `unsquashfs`. Checks `.DirIcon` (following symlinks), then
+/// top-level `*.png`, then `usr/share/icons/hicolor/*/apps/*.png`.
+pub fn from_appdir(appdir: &Path) -> Option<AppLogo> {
+    if let Some(logo) = from_file(&appdir.join(".DirIcon")) {
+        return Some(logo);
+    }
+    if let Ok(entries) = std::fs::read_dir(appdir) {
+        for entry in entries.flatten().take(128) {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                && let Some(logo) = from_file(&path)
+            {
+                return Some(logo);
+            }
+        }
+    }
+    let hicolor = appdir.join("usr/share/icons/hicolor");
+    for size in SIZES {
+        let dir = hicolor.join(size).join("apps");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(32) {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                && let Some(logo) = from_file(&path)
+            {
+                return Some(logo);
+            }
+        }
+    }
+    None
+}
+
+/// Stable cache file path for a pinned taskbar app's logo
+/// (`$XDG_DATA_HOME/crystal/pin-logos/<hash>.png`).
+pub fn pin_logo_cache_path(key: &str) -> Option<PathBuf> {
+    if key.is_empty() {
+        return None;
+    }
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+        })?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(data_home.join(format!("crystal/pin-logos/{hash:016x}.png")))
+}
+
+/// Loads a previously persisted logo for pinned taskbar `key`.
+pub fn load_cached_pin_logo(key: &str) -> Option<AppLogo> {
+    from_file(&pin_logo_cache_path(key)?)
+}
+
+/// Persists `logo` as a PNG for pinned taskbar `key` so apps without `.desktop`
+/// icons keep their logo after closing or across restarts.
+pub fn save_cached_pin_logo(key: &str, logo: &AppLogo) {
+    let Some(path) = pin_logo_cache_path(key) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(bytes) = crystal_renderer::encode_png(logo.width, logo.height, &logo.pixels) else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = path.with_extension("png.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Removes any cached logo for an unpinned taskbar `key`.
+pub fn remove_cached_pin_logo(key: &str) {
+    if let Some(path) = pin_logo_cache_path(key) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn read_exact_at(file: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -939,6 +1075,24 @@ mod tests {
         let ai_path = root.join("Demo.AppImage");
         std::fs::write(&ai_path, &appimage).unwrap();
         assert_eq!(appimage_squashfs_offset(&ai_path), Some(80));
+
+        // 5. Mounted AppDir icon extraction (including .DirIcon fallback)
+        let appdir = root.join("mount_appdir");
+        std::fs::create_dir_all(&appdir).unwrap();
+        std::fs::write(appdir.join(".DirIcon"), &png_bytes).unwrap();
+        let appdir_logo = from_appdir(&appdir).expect("AppDir .DirIcon");
+        assert_eq!(appdir_logo.pixels[0], 0xff10_80f0);
+
+        // 6. encode_png round-trips premultiplied AppLogo pixels
+        let encoded = crystal_renderer::encode_png(
+            appdir_logo.width,
+            appdir_logo.height,
+            &appdir_logo.pixels,
+        )
+        .unwrap();
+        let decoded = from_bytes(&encoded).expect("round-tripped PNG");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.pixels[0], 0xff10_80f0);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

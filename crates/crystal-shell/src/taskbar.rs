@@ -167,6 +167,65 @@ pub fn window_key(shell: &Shell, app_id: &str) -> String {
         .unwrap_or(id)
 }
 
+/// Whether `path` points to a generic script/runtime interpreter rather than a
+/// standalone application binary.
+fn is_generic_interpreter(path: &str) -> bool {
+    let Some(name) = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "java"
+            | "javaw"
+            | "electron"
+            | "wine"
+            | "wine64"
+            | "wine-preloader"
+            | "wine64-preloader"
+            | "flatpak"
+            | "bwrap"
+            | "xdg-dbus-proxy"
+    ) || lower.starts_with("python3.")
+}
+
+/// The taskbar key for a live `window`, resolving AppImages (`APPIMAGE`),
+/// installed desktop entries, Flatpaks (`FLATPAK_ID`), matching pins, and
+/// standalone executables so non-desktop apps can be pinned from the taskbar.
+pub fn window_key_for(shell: &Shell, window: &crate::Window) -> String {
+    let origin = shell.process_origins.get(&window.pid);
+    if let Some(appimage) = origin.and_then(|o| o.appimage.as_deref()) {
+        return appimage.to_owned();
+    }
+    if let Some(app) = crate::apps::app_for_window(&shell.apps, &window.app_id) {
+        return app.id.clone();
+    }
+    if let Some(fp_id) = origin.and_then(|o| o.flatpak_id.as_deref()) {
+        return format!("flatpak:{fp_id}");
+    }
+    let key = window_key(shell, &window.app_id);
+    if !launchable(shell, &key)
+        && let Some(exe) = origin.and_then(|o| o.executable.as_deref())
+        && !is_generic_interpreter(exe)
+    {
+        return exe.to_owned();
+    }
+    key
+}
+
 pub fn items(shell: &Shell) -> Vec<Item> {
     let mut items: Vec<Item> = shell
         .config
@@ -174,13 +233,25 @@ pub fn items(shell: &Shell) -> Vec<Item> {
         .taskbar_pins
         .iter()
         .filter(|pin| launchable(shell, pin))
-        .map(|pin| Item {
-            key: pin.clone(),
-            icon: app_icon(shell, pin),
+        .map(|pin| {
+            let mut icon = app_icon(shell, pin);
+            if matches!(icon, AppIcon::Glyph(..))
+                && let Some(logo) = shell
+                    .windows
+                    .iter()
+                    .find(|window| window_key_for(shell, window) == *pin)
+                    .and_then(|window| shell.window_icons.get(&window.id()))
+            {
+                icon = AppIcon::Logo(logo.clone());
+            }
+            Item {
+                key: pin.clone(),
+                icon,
+            }
         })
         .collect();
     for window in &shell.windows {
-        let key = window_key(shell, &window.app_id);
+        let key = window_key_for(shell, window);
         if !items.iter().any(|item| item.key == key) {
             let mut icon = app_icon(shell, &key);
             // An app without a logo shows the icon its window set.
@@ -463,7 +534,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 && !window.minimized
                 && (compact || window.workspace == shell.workspace)
         })
-        .map(|window| window_key(shell, &window.app_id));
+        .map(|window| window_key_for(shell, window));
     let mut centre = vec![
         taskbar_button(
             Node::logo(Logo::new(22.0)),

@@ -106,6 +106,7 @@
       <arg name="maximized" type="uint"/>
       <arg name="fullscreen" type="uint"/>
       <arg name="floating" type="uint"/>
+      <arg name="pid" type="uint"/>
     </event>
     <event name="state">
       <arg name="workspace" type="uint"/>

@@ -228,6 +228,7 @@ pub struct Window {
     pub floating: bool,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub pid: u32,
 }
 
 impl Window {
@@ -403,6 +404,9 @@ pub struct Shell {
     /// Icons windows set for themselves (`xdg_toplevel_icon_v1`), shown
     /// for apps without a logo. Only open windows keep one.
     pub window_icons: HashMap<(u64, u32), crystal_ui::appicon::AppLogo>,
+    /// Launch origin (AppImage, AppDir, Flatpak ID, executable) cached per
+    /// client PID so running non-desktop apps can be pinned and keep logos.
+    pub process_origins: HashMap<u32, crystal_sys::process::ProcessOrigin>,
     pub focus: (u64, u32),
     pub workspace: u32,
     pub occupancy: u16,
@@ -726,6 +730,7 @@ impl Shell {
                         .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
                     self.status.refresh_sink();
                     self.status.refresh_backlight();
+                    self.load_pin_logos();
                     self.invalidate_chrome(cx);
                 }
             }
@@ -1635,9 +1640,17 @@ impl Shell {
         let layout = reader.uint()?;
         let occupancy = reader.uint()? as u16;
         let phone = reader.uint()?;
-        // The window list is complete: drop icons of closed windows.
+        // The window list is complete: drop icons and origins of closed windows.
         let open: std::collections::HashSet<_> = self.windows.iter().map(Window::id).collect();
         self.window_icons.retain(|id, _| open.contains(id));
+        let open_pids: std::collections::HashSet<u32> = self
+            .windows
+            .iter()
+            .map(|w| w.pid)
+            .filter(|&pid| pid > 0)
+            .collect();
+        self.process_origins
+            .retain(|pid, _| open_pids.contains(pid));
         let prev_phone = self.phone;
         let output_changed = output != self.output;
         self.workspace = workspace;
@@ -1747,20 +1760,34 @@ impl Shell {
         let maximized = reader.uint()? != 0;
         let fullscreen = reader.uint()? != 0;
         let floating = reader.uint()? != 0;
-        self.load_logo(&app_id);
-        if self.windows.len() < 512 {
-            self.windows.push(Window {
-                client,
-                surface,
-                workspace,
-                minimized,
-                title,
-                app_id,
-                floating,
-                maximized,
-                fullscreen,
-            });
+        let pid = reader.uint()?;
+        if !self.deterministic && pid > 0 {
+            self.process_origins
+                .entry(pid)
+                .or_insert_with(|| crystal_sys::process::launch_origin(pid));
         }
+        let window = Window {
+            client,
+            surface,
+            workspace,
+            minimized,
+            title,
+            app_id,
+            floating,
+            maximized,
+            fullscreen,
+            pid,
+        };
+        let key = taskbar::window_key_for(self, &window);
+        let appdir = self
+            .process_origins
+            .get(&pid)
+            .and_then(|origin| origin.appdir.clone());
+        let app_id_hint = window.app_id.clone();
+        if self.windows.len() < 512 {
+            self.windows.push(window);
+        }
+        self.load_logo_for_key(&key, Some(&app_id_hint), appdir.as_deref());
         Ok(())
     }
 
@@ -1792,7 +1819,29 @@ impl Shell {
         };
         match logo {
             Some(logo) if self.window_icons.len() < 512 => {
-                self.window_icons.insert((client, surface), logo);
+                self.window_icons.insert((client, surface), logo.clone());
+                // If this window belongs to a pinned app with no theme/program
+                // logo, keep its window icon so it survives closing the app.
+                if let Some(key) = self
+                    .windows
+                    .iter()
+                    .find(|w| w.id() == (client, surface))
+                    .map(|w| taskbar::window_key_for(self, w))
+                    && !key.is_empty()
+                    && !key.starts_with("crystal.")
+                    && self
+                        .config
+                        .current()
+                        .taskbar_pins
+                        .iter()
+                        .any(|pin| pin == &key)
+                    && !matches!(self.logos.get(&key), Some(Some(_)))
+                {
+                    if !self.deterministic {
+                        crystal_ui::appicon::save_cached_pin_logo(&key, &logo);
+                    }
+                    self.logos.insert(key, Some(logo));
+                }
             }
             _ => {
                 self.window_icons.remove(&(client, surface));
@@ -1801,15 +1850,79 @@ impl Shell {
         Ok(())
     }
 
-    /// Loads the logo of the app behind a window with `app_id`, once. The
-    /// desktop entry's `Icon=` comes first, then the app id itself (many
-    /// apps name their icon after it).
-    fn load_logo(&mut self, app_id: &str) {
-        let app = apps::app_for_window(&self.apps, app_id).cloned();
-        let key = app
-            .as_ref()
-            .map_or_else(|| app_id.to_lowercase(), |app| app.id.clone());
-        self.ensure_logo(key, app.as_ref(), Some(app_id));
+    /// Loads `key`'s logo (desktop entry, program file / AppImage / mounted
+    /// AppDir, Flatpak, theme icon, or persisted pin logo) unless cached or a
+    /// Crystal app.
+    fn load_logo_for_key(
+        &mut self,
+        key: &str,
+        app_id_hint: Option<&str>,
+        appdir_hint: Option<&str>,
+    ) {
+        // Deterministic runs (goldens) must not depend on the host's icons.
+        if self.deterministic || key.is_empty() || key.starts_with("crystal.") {
+            return;
+        }
+        if matches!(self.logos.get(key), Some(Some(_))) {
+            return;
+        }
+        if self.logos.contains_key(key) && appdir_hint.is_none() {
+            return;
+        }
+        if self.logos.len() >= MAX_LOGOS {
+            self.trim_logos();
+        }
+        let logo = if taskbar::is_program(key) {
+            let path = std::path::Path::new(key);
+            appdir_hint
+                .and_then(|dir| crystal_ui::appicon::from_appdir(std::path::Path::new(dir)))
+                .or_else(|| {
+                    runner::find(self.config.current(), path)
+                        .and_then(|found| crystal_ui::appicon::for_program(found, path))
+                })
+                .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
+                .or_else(|| app_id_hint.and_then(crystal_ui::appicon::load))
+        } else if let Some(fp_id) = taskbar::flatpak_id(key) {
+            self.apps
+                .iter()
+                .find(|app| app.id.eq_ignore_ascii_case(fp_id))
+                .and_then(|app| app.icon.as_deref())
+                .and_then(crystal_ui::appicon::load)
+                .or_else(|| crystal_ui::appicon::load(fp_id))
+                .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
+                .or_else(|| app_id_hint.and_then(crystal_ui::appicon::load))
+        } else {
+            self.apps
+                .iter()
+                .find(|app| app.id == key)
+                .and_then(|app| app.icon.as_deref())
+                .and_then(crystal_ui::appicon::load)
+                .or_else(|| crystal_ui::appicon::load(key))
+                .or_else(|| app_id_hint.and_then(crystal_ui::appicon::load))
+                .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
+        };
+        if let Some(ref found) = logo
+            && self
+                .config
+                .current()
+                .taskbar_pins
+                .iter()
+                .any(|pin| pin == key)
+            && (taskbar::is_program(key)
+                || taskbar::flatpak_id(key).is_some()
+                || !self.apps.iter().any(|app| app.id == key))
+        {
+            crystal_ui::appicon::save_cached_pin_logo(key, found);
+        }
+        self.logos.insert(key.to_owned(), logo);
+    }
+
+    /// Loads logos for all currently pinned taskbar items.
+    fn load_pin_logos(&mut self) {
+        let pins = self.config.current().taskbar_pins.clone();
+        for pin in pins {
+            self.load_logo_for_key(&pin, None, None);
+        }
     }
 
     /// Loads `key`'s logo unless it is cached, or a Crystal app.
@@ -1836,17 +1949,15 @@ impl Shell {
     fn window_app_keys(&self) -> Vec<String> {
         self.windows
             .iter()
-            .map(|w| {
-                apps::app_for_window(&self.apps, &w.app_id)
-                    .map_or_else(|| w.app_id.to_lowercase(), |app| app.id.clone())
-            })
+            .map(|w| taskbar::window_key_for(self, w))
             .collect()
     }
 
-    /// Drops every logo but those of open windows and of the results Start
-    /// shows now.
+    /// Drops every logo but those of pinned apps, open windows, and the
+    /// results Start shows now.
     fn trim_logos(&mut self) {
         let mut keep = self.window_app_keys();
+        keep.extend(self.config.current().taskbar_pins.iter().cloned());
         if self.panel() == Some(Panel::Start) {
             keep.extend(
                 self.start_result_apps()
@@ -1947,7 +2058,7 @@ impl Shell {
     pub fn taskbar_windows(&self, key: &str) -> Vec<&Window> {
         self.windows
             .iter()
-            .filter(|window| taskbar::window_key(self, &window.app_id) == key)
+            .filter(|window| taskbar::window_key_for(self, window) == key)
             .collect()
     }
 
@@ -1955,15 +2066,42 @@ impl Shell {
     fn toggle_taskbar_pin(&mut self, key: &str, cx: &mut UpdateCx) {
         let _ = self.config.reload();
         let mut config = self.config.current().clone();
-        if let Some(index) = config.taskbar_pins.iter().position(|pin| pin == key) {
+        let pinned = if let Some(index) = config.taskbar_pins.iter().position(|pin| pin == key) {
             config.taskbar_pins.remove(index);
+            false
         } else if config.taskbar_pins.len() < crystal_config::MAX_TASKBAR_PINS {
             config.taskbar_pins.push(key.to_owned());
+            true
         } else {
             return;
-        }
+        };
         if let Err(error) = self.config.save(config) {
             eprintln!("crystal-shell: cannot save taskbar pins: {error}");
+        }
+        if pinned {
+            // Capture any logo already known for this app (including a running
+            // window's xdg_toplevel_icon_v1) and persist it for non-desktop pins.
+            let existing = self
+                .logos
+                .get(key)
+                .and_then(|logo| logo.as_ref())
+                .cloned()
+                .or_else(|| {
+                    self.windows
+                        .iter()
+                        .find(|w| taskbar::window_key_for(self, w) == key)
+                        .and_then(|w| self.window_icons.get(&w.id()).cloned())
+                });
+            if let Some(logo) = existing {
+                if !self.deterministic {
+                    crystal_ui::appicon::save_cached_pin_logo(key, &logo);
+                }
+                self.logos.insert(key.to_owned(), Some(logo));
+            } else {
+                self.load_logo_for_key(key, None, None);
+            }
+        } else if !self.deterministic {
+            crystal_ui::appicon::remove_cached_pin_logo(key);
         }
         self.invalidate_chrome(cx);
     }
@@ -2500,6 +2638,7 @@ impl App for Shell {
         cx.set_motion_policy(self.motion_policy());
         cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
+        self.load_pin_logos();
         // Notifications passed by `crystal-comp --notification` (goldens).
         let startup = notify::startup_notifications();
         if self.pending_open.as_deref() == Some("centre") {
@@ -3274,6 +3413,7 @@ fn main() -> Result<()> {
         windows: Vec::new(),
         logos: HashMap::new(),
         window_icons: HashMap::new(),
+        process_origins: HashMap::new(),
         focus: (0, 0),
         workspace: 0,
         occupancy: 0,
