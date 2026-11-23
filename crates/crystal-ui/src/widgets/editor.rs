@@ -110,6 +110,8 @@ struct State {
     text: String,
     limit: usize,
     multiline: bool,
+    /// Draws a logical line-number gutter on the left (multiline only).
+    line_numbers: bool,
     /// Shows every character as a bullet and refuses to copy (passwords).
     masked: bool,
     selection: Selection,
@@ -143,6 +145,7 @@ impl State {
             text,
             limit,
             multiline,
+            line_numbers: false,
             masked: false,
             selection: Selection::default(),
             row_hint: None,
@@ -648,6 +651,69 @@ impl TextArea {
         }
     }
 
+    pub fn set_line_numbers(&self, enabled: bool) {
+        let mut state = self.0.lock().unwrap();
+        if state.line_numbers != enabled {
+            state.line_numbers = enabled;
+            state.metrics = None;
+            state.highlight_version = state.highlight_version.wrapping_add(1);
+        }
+    }
+
+    pub fn line_numbers(&self) -> bool {
+        self.0.lock().unwrap().line_numbers
+    }
+
+    /// Moves the caret to the start of the given 1-based logical line and
+    /// reveals it in the viewport.
+    pub fn goto_line(&self, line_1_based: usize) -> Redraw {
+        let mut state = self.0.lock().unwrap();
+        let target = line_1_based.saturating_sub(1);
+        let mut offset = 0;
+        let mut current = 0;
+        for (idx, b) in state.text.bytes().enumerate() {
+            if current == target {
+                break;
+            }
+            if b == b'\n' {
+                current += 1;
+                offset = idx + 1;
+            }
+        }
+        state.select(offset, false, None);
+        state.finish(false).redraw()
+    }
+
+    /// Duplicates the current selection, or the current logical line below
+    /// itself when nothing is selected (Notepad++ `Ctrl+D`).
+    pub fn duplicate_line_or_selection(&self) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        if !state.multiline || state.masked {
+            return EditResult::default();
+        }
+        let range = state.selection.range();
+        if !range.is_empty() {
+            let copy = state.text[range.clone()].to_owned();
+            if state.replace(range.end..range.end, &copy) {
+                return state.finish(true);
+            }
+            return EditResult::default();
+        }
+        let caret = state.selection.caret.min(state.text.len());
+        let line_start = state.text[..caret].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = state.text[line_start..]
+            .find('\n')
+            .map_or(state.text.len(), |i| line_start + i);
+        let mut inserted = String::with_capacity(line_end - line_start + 1);
+        inserted.push('\n');
+        inserted.push_str(&state.text[line_start..line_end]);
+        if state.replace(line_end..line_end, &inserted) {
+            state.finish(true)
+        } else {
+            EditResult::default()
+        }
+    }
+
     /// Toggles a Markdown task checkbox (`- [ ] ` / `- [x] `) on the current
     /// logical line as an undoable edit.
     pub fn toggle_checkbox_on_current_line(&self) -> EditResult {
@@ -1091,19 +1157,35 @@ impl CustomWidget for EditorPaint {
         let full = scale.to_physical_rect(rect);
         let size = scale.to_physical_u32(13.5 * theme.text_scale()).max(1) as u16;
         let line_height = scale.to_physical_i32(21.6 * theme.text_scale()).max(1);
-        let inset = if state.multiline {
-            (20.0, 16.0)
+        let gutter = if state.multiline && state.line_numbers {
+            scale.to_physical_i32(46.0 * theme.text_scale().clamp(0.85, 1.4))
         } else {
-            (8.0, 6.0)
+            0
         };
-        let inset = (
-            scale.to_physical_i32(inset.0),
-            scale.to_physical_i32(inset.1),
-        );
-        let width = (full.width as i32 - 2 * inset.0).max(1);
-        let height = (full.height as i32 - 2 * inset.1).max(1);
+        let (left_inset, right_inset, top_inset) = if state.multiline {
+            if gutter > 0 {
+                (
+                    gutter + scale.to_physical_i32(14.0),
+                    scale.to_physical_i32(20.0),
+                    scale.to_physical_i32(16.0),
+                )
+            } else {
+                let h = scale.to_physical_i32(20.0);
+                (h, h, scale.to_physical_i32(16.0))
+            }
+        } else {
+            let h = scale.to_physical_i32(8.0);
+            (h, h, scale.to_physical_i32(6.0))
+        };
+        let inset = (left_inset, top_inset);
+        let width = (full.width as i32 - left_inset - right_inset).max(1);
+        let height = (full.height as i32 - 2 * top_inset).max(1);
         if state.metrics.as_ref().is_none_or(|m| {
-            m.width != width || m.height != height || m.size != size || m.scale != scale
+            m.width != width
+                || m.height != height
+                || m.size != size
+                || m.scale != scale
+                || m.inset != inset
         }) {
             state.metrics = Some(Metrics {
                 font: text.font().ui_measure(),
@@ -1125,10 +1207,31 @@ impl CustomWidget for EditorPaint {
             height: height as u32,
         };
         let clip = canvas.clip();
-        let Some(clipped) = clip.intersect(area) else {
+        let paint_bounds = if gutter > 0 {
+            crystal_renderer::Rect {
+                x: full.x,
+                y: full.y,
+                width: full.width,
+                height: full.height,
+            }
+        } else {
+            area
+        };
+        let Some(visible_bounds) = clip.intersect(paint_bounds) else {
             return;
         };
-        canvas.set_clip(clipped);
+        if gutter > 0 {
+            canvas.set_clip(visible_bounds);
+            canvas.blend(
+                crystal_renderer::Rect {
+                    x: full.x + gutter,
+                    y: full.y,
+                    width: 1,
+                    height: full.height,
+                },
+                theme.tokens().edge,
+            );
+        }
         let caret = state.selection.caret;
         let selection = state.selection.range();
         let (caret_row, caret_line) = state.caret_line();
@@ -1151,76 +1254,139 @@ impl CustomWidget for EditorPaint {
                 logical(r.height as i32),
             )
         });
-        let first = top + ((clipped.y - area.y) / line_height) as usize;
+        let first_y = visible_bounds.y.max(area.y);
+        let first = top + ((first_y - area.y) / line_height) as usize;
         let (mut row, mut line) = state.row(first);
+        let mut logical_line = if gutter > 0 {
+            state.text[..line.start]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1
+        } else {
+            1
+        };
+        let caret_logical_line = if gutter > 0 {
+            state.text[..caret.min(state.text.len())]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1
+        } else {
+            0
+        };
+        let num_size = scale.to_physical_u32(11.5 * theme.text_scale()).max(1) as u16;
+        let gutter_pad = scale.to_physical_i32(8.0);
+        let text_clip = clip.intersect(area);
+        let gutter_clip = (gutter > 0)
+            .then(|| {
+                clip.intersect(crystal_renderer::Rect {
+                    x: full.x,
+                    y: area.y,
+                    width: gutter as u32,
+                    height: area.height,
+                })
+            })
+            .flatten();
         loop {
             let y = area.y + (row - top) as i32 * line_height;
-            if y >= clipped.y + clipped.height as i32 {
+            if y >= visible_bounds.y + visible_bounds.height as i32 {
                 break;
             }
-            if !state.highlights.is_empty() {
-                let first_hl = state.highlights.partition_point(|r| r.end <= line.start);
-                for (offset_idx, hl) in state.highlights[first_hl..].iter().enumerate() {
-                    if hl.start >= line.next {
-                        break;
-                    }
-                    let start = state.x(line, hl.start.max(line.start));
-                    let end = state.x(line, hl.end.min(line.end));
-                    if end > start {
-                        let is_active = state.active_highlight == Some(first_hl + offset_idx);
-                        let alpha = if is_active { 0.55 } else { 0.25 };
-                        canvas.blend(
-                            crystal_renderer::Rect {
-                                x: x + start,
-                                y,
-                                width: (end - start) as u32,
-                                height: line_height as u32,
-                            },
-                            with_alpha_factor(theme.tokens().warn, alpha),
-                        );
-                    }
-                }
-            }
-            if selection.start < line.next && selection.end > line.start {
-                let start = state.x(line, selection.start.max(line.start));
-                let mut end = state.x(line, selection.end);
-                if line.next > line.end && selection.end > line.end {
-                    end += 4;
-                }
-                canvas.blend(
-                    crystal_renderer::Rect {
-                        x: x + start,
-                        y,
-                        width: (end - start).max(0) as u32,
-                        height: line_height as u32,
-                    },
-                    with_alpha_factor(theme.tokens().accent, 0.30),
+            let is_logical_start =
+                line.start == 0 || state.text.as_bytes()[line.start - 1] == b'\n';
+            if is_logical_start && let Some(gclip) = gutter_clip {
+                canvas.set_clip(gclip);
+                let num_str = logical_line.to_string();
+                let run = text
+                    .font()
+                    .layout_with_options(&num_str, FontFace::Ui, num_size, true);
+                let num_x = (full.x + gutter - gutter_pad - run.width).max(full.x + 2);
+                let color = if logical_line == caret_logical_line {
+                    theme.tokens().text
+                } else {
+                    theme.tokens().text_3
+                };
+                text.font_mut().draw_run(
+                    canvas,
+                    num_x,
+                    y + ((line_height - run.line_height) / 2).max(0),
+                    &run,
+                    color,
                 );
             }
-            let line_text = state.shown(line.start..line.end);
-            let line_text = if line_text.contains('\t') {
-                std::borrow::Cow::Owned(line_text.replace('\t', "    "))
-            } else {
-                line_text
-            };
-            let run = text
-                .font()
-                .layout_with_options(&line_text, FontFace::Ui, size, false);
-            text.font_mut().draw_run(
-                canvas,
-                x,
-                y + ((line_height - run.line_height) / 2).max(0),
-                &run,
-                theme.tokens().text,
-            );
+            if let Some(tclip) = text_clip {
+                canvas.set_clip(tclip);
+                if !state.highlights.is_empty() {
+                    let first_hl = state.highlights.partition_point(|r| r.end <= line.start);
+                    for (offset_idx, hl) in state.highlights[first_hl..].iter().enumerate() {
+                        if hl.start >= line.next {
+                            break;
+                        }
+                        let start = state.x(line, hl.start.max(line.start));
+                        let end = state.x(line, hl.end.min(line.end));
+                        if end > start {
+                            let is_active = state.active_highlight == Some(first_hl + offset_idx);
+                            let alpha = if is_active { 0.55 } else { 0.25 };
+                            canvas.blend(
+                                crystal_renderer::Rect {
+                                    x: x + start,
+                                    y,
+                                    width: (end - start) as u32,
+                                    height: line_height as u32,
+                                },
+                                with_alpha_factor(theme.tokens().warn, alpha),
+                            );
+                        }
+                    }
+                }
+                if selection.start < line.next && selection.end > line.start {
+                    let start = state.x(line, selection.start.max(line.start));
+                    let mut end = state.x(line, selection.end);
+                    if line.next > line.end && selection.end > line.end {
+                        end += 4;
+                    }
+                    canvas.blend(
+                        crystal_renderer::Rect {
+                            x: x + start,
+                            y,
+                            width: (end - start).max(0) as u32,
+                            height: line_height as u32,
+                        },
+                        with_alpha_factor(theme.tokens().accent, 0.30),
+                    );
+                }
+                let line_text = state.shown(line.start..line.end);
+                let line_text = if line_text.contains('\t') {
+                    std::borrow::Cow::Owned(line_text.replace('\t', "    "))
+                } else {
+                    line_text
+                };
+                let run = text
+                    .font()
+                    .layout_with_options(&line_text, FontFace::Ui, size, false);
+                text.font_mut().draw_run(
+                    canvas,
+                    x,
+                    y + ((line_height - run.line_height) / 2).max(0),
+                    &run,
+                    theme.tokens().text,
+                );
+            }
             if line.is_last(state.text.len()) {
                 break;
+            }
+            if gutter > 0 && line.next > line.end {
+                logical_line += 1;
             }
             row += 1;
             state.visit_next(row, line);
             line = state.line(line.next);
         }
-        if state.visible {
+        if state.visible
+            && let Some(tclip) = text_clip
+        {
+            canvas.set_clip(tclip);
             canvas.blend(caret_px, theme.tokens().accent);
         }
         canvas.set_clip(clip);
@@ -1489,5 +1655,14 @@ mod tests {
         assert!(editor.with_text(|t| t.ends_with("- [ ] item")));
         assert!(editor.toggle_checkbox_on_current_line().changed);
         assert!(editor.with_text(|t| t.ends_with("- [x] item")));
+
+        // Go to line 2 and duplicate it.
+        editor.goto_line(2);
+        assert_eq!(editor.cursor_line_col(), (2, 1));
+        assert!(editor.duplicate_line_or_selection().changed);
+        assert_eq!(
+            editor.with_text(str::to_owned),
+            "Hello world\nhello CAFÉ\nhello CAFÉ\n- [x] item"
+        );
     }
 }

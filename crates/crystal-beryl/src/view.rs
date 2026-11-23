@@ -1,10 +1,11 @@
-//! View tree for Beryl notes: toolbar, collapsible notes sidebar, inline
-//! find & replace bar, editor, status bar, and modal overlays.
+//! Notepad++-style view tree for Beryl: toolbar, multi-document tab bar,
+//! collapsible notes sidebar, inline find & replace bar, line-numbered editor,
+//! status bar, and modal overlays.
 
 use crate::library::{
     NoteEntry, filename, format_bytes, format_date, format_relative_time, now_unix_secs, short_dir,
 };
-use crate::{Beryl, FindState, FocusTarget, Message, Overlay};
+use crate::{Beryl, FindState, FocusTarget, Message, Overlay, Tab};
 use crystal_ui::ViewCx;
 use crystal_ui::geom::{Insets, Point, Radii};
 use crystal_ui::icon::IconName;
@@ -13,8 +14,8 @@ use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Button, Chip, Dialog, Divider, EditorPointer, Icon, IconButton, Label, Prompt, TextArea,
-    empty_state,
+    Button, Chip, Dialog, Divider, EditorPointer, Icon, IconButton, Label, Prompt, TabItem, Tabs,
+    TextArea, empty_state,
 };
 
 const SIDEBAR_WIDTH: f32 = 228.0;
@@ -104,12 +105,14 @@ fn toolbar_icon(
     label: &str,
     size: f32,
     active: bool,
+    disabled: bool,
     msg: Message,
 ) -> Node<Message> {
     Node::icon_button(
         IconButton::new(icon, label)
             .with_size(size)
             .active(active)
+            .disabled(disabled)
             .on_click(msg),
     )
 }
@@ -120,7 +123,9 @@ impl Beryl {
         let viewport = cx.viewport();
         let compact = breakpoint.is_compact();
         self.compact.set(compact);
+
         let toolbar = self.toolbar(compact);
+        let tab_bar = self.tab_bar(breakpoint);
 
         let body = if compact && self.sidebar_open {
             self.sidebar(true).fill_width().grow(1.0)
@@ -136,22 +141,26 @@ impl Beryl {
                 .grow(1.0)
         };
 
-        let main_layout = Node::column(Column::new(vec![
-            toolbar,
-            Node::divider(Divider::horizontal()).fill_width(),
-            body,
-        ]))
-        .fill_width()
-        .fill_height();
+        let mut top_stack = vec![toolbar, Node::divider(Divider::horizontal()).fill_width()];
+        if let Some(tabs) = tab_bar {
+            top_stack.push(tabs);
+            top_stack.push(Node::divider(Divider::horizontal()).fill_width());
+        }
+        top_stack.push(body);
+
+        let main_layout = Node::column(Column::new(top_stack))
+            .fill_width()
+            .fill_height();
 
         let Some(overlay) = &self.overlay else {
             return main_layout;
         };
+        let tab = self.current_tab();
         let overlay_node = match overlay {
             Overlay::Open(chooser) => chooser.view(viewport, breakpoint),
             Overlay::Rename(field) => Prompt {
-                title: "Rename note".into(),
-                message: Some("Enter a new file name for this note.".into()),
+                title: "Rename file".into(),
+                message: Some("Enter a new file name for this document.".into()),
                 icon: Some(IconName::PenToSquare),
                 field: Some(editor_node(field, FocusTarget::PromptField)),
                 confirm: Some(("Rename".into(), Message::ConfirmOverlay)),
@@ -160,8 +169,8 @@ impl Beryl {
             }
             .view(viewport, breakpoint),
             Overlay::SaveAs(field) => Prompt {
-                title: "Save note as".into(),
-                message: Some("Enter a file name or path to save a copy.".into()),
+                title: "Save file as".into(),
+                message: Some("Enter a file name or path to save this document.".into()),
                 icon: Some(IconName::FileCirclePlus),
                 field: Some(editor_node(field, FocusTarget::PromptField)),
                 confirm: Some(("Save".into(), Message::ConfirmOverlay)),
@@ -169,11 +178,24 @@ impl Beryl {
                 inside: Message::FocusPrompt,
             }
             .view(viewport, breakpoint),
+            Overlay::GoToLine(field) => Prompt {
+                title: "Go to line".into(),
+                message: Some(format!(
+                    "Enter a line number (1 – {}).",
+                    tab.cached_stats.1.lines.max(1)
+                )),
+                icon: Some(IconName::List),
+                field: Some(editor_node(field, FocusTarget::PromptField)),
+                confirm: Some(("Go".into(), Message::ConfirmOverlay)),
+                cancel: ("Cancel".into(), Message::DismissOverlay),
+                inside: Message::FocusPrompt,
+            }
+            .view(viewport, breakpoint),
             Overlay::DeleteConfirm => Prompt {
-                title: "Delete note".into(),
+                title: "Delete file".into(),
                 message: Some(format!(
                     "Delete \"{}\"? This removes the file from disk.",
-                    filename(&self.path)
+                    tab.display_name()
                 )),
                 icon: Some(IconName::TrashCan),
                 field: None,
@@ -197,15 +219,46 @@ impl Beryl {
         .fill_height()
     }
 
+    fn tab_bar(&self, breakpoint: crystal_ui::Breakpoint) -> Option<Node<Message>> {
+        let items: Vec<TabItem<Message>> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let mut label = tab.display_name();
+                if tab.dirty || (tab.path.is_none() && !tab.editor.with_text(str::is_empty)) {
+                    label.push_str(" •");
+                }
+                let icon = if tab.path.is_some() {
+                    IconName::FileLines
+                } else {
+                    IconName::PenToSquare
+                };
+                TabItem::new(20_000u64 + tab.id, label, Message::SelectTab(idx))
+                    .with_icon(icon)
+                    .on_close(Message::CloseTab(idx))
+                    .on_hover(Message::HoverTab(Some(idx)), Message::HoverTab(None))
+            })
+            .collect();
+
+        let tabs = Tabs::attached(items, self.active_tab)
+            .hovered(self.hovered_tab)
+            .hide_single(false)
+            .on_new(Message::NewTab)
+            .build(breakpoint)?;
+
+        Some(Node::panel_box(PanelBox::new(tabs).with_glass(WidgetGlass::Panel)).fill_width())
+    }
+
     fn toolbar(&self, compact: bool) -> Node<Message> {
         let btn_size = if compact { 36.0 } else { 28.0 };
         let bar_height = if compact { 44.0 } else { 38.0 };
+        let tab = self.current_tab();
+        let has_file = tab.path.is_some();
         let pinned = self.is_current_pinned();
-        let name = if self.dirty {
-            format!("{} •", filename(&self.path))
-        } else {
-            filename(&self.path)
-        };
+        let can_undo = tab.editor.can_undo();
+        let can_redo = tab.editor.can_redo();
+        let needs_save = tab.dirty || tab.path.is_none();
 
         let mut items = vec![
             toolbar_icon(
@@ -213,87 +266,133 @@ impl Beryl {
                 "Toggle notes sidebar",
                 btn_size,
                 self.sidebar_open,
+                false,
                 Message::ToggleSidebar,
             ),
             toolbar_icon(
                 IconName::Plus,
-                "New note",
+                "New tab",
                 btn_size,
                 false,
-                Message::NewNote,
+                false,
+                Message::NewTab,
             ),
             toolbar_icon(
                 IconName::Folder,
                 "Open file",
                 btn_size,
                 false,
-                Message::OpenChooser,
-            ),
-            Node::label(
-                Label::new(name)
-                    .with_style(TextStyle::label().with_weight(FontWeight::Medium))
-                    .ellipsis(true),
-            )
-            .padding(Insets::xy(6.0, 0.0))
-            .grow(1.0),
-            toolbar_icon(
-                IconName::Star,
-                if pinned { "Unpin note" } else { "Pin note" },
-                btn_size,
-                pinned,
-                Message::TogglePin,
-            ),
-            toolbar_icon(
-                IconName::Check,
-                "Toggle checklist item",
-                btn_size,
                 false,
-                Message::ToggleCheckbox,
-            ),
-            toolbar_icon(
-                IconName::MagnifyingGlass,
-                "Find in note",
-                btn_size,
-                self.find.is_some(),
-                Message::ToggleFind(false),
+                Message::OpenChooser,
             ),
         ];
 
         if !compact {
             items.push(toolbar_icon(
-                IconName::PenToSquare,
-                "Rename note",
+                IconName::RotateLeft,
+                "Undo",
                 btn_size,
                 false,
-                Message::StartRename,
+                !can_undo,
+                Message::Undo,
             ));
             items.push(toolbar_icon(
-                IconName::CircleInfo,
-                "Note properties",
+                IconName::ArrowsRotate,
+                "Redo",
                 btn_size,
                 false,
-                Message::ShowInfo,
+                !can_redo,
+                Message::Redo,
             ));
+        }
+
+        // Spacer pushing right-side tools to the trailing edge.
+        items.push(Node::row(Row::new(Vec::new())).grow(1.0));
+
+        items.push(toolbar_icon(
+            IconName::MagnifyingGlass,
+            "Find & Replace",
+            btn_size,
+            self.find.is_some(),
+            false,
+            Message::ToggleFind(false),
+        ));
+        items.push(toolbar_icon(
+            IconName::List,
+            "Toggle line numbers",
+            btn_size,
+            self.line_numbers,
+            false,
+            Message::ToggleLineNumbers,
+        ));
+        items.push(toolbar_icon(
+            IconName::Check,
+            "Toggle checklist item",
+            btn_size,
+            false,
+            false,
+            Message::ToggleCheckbox,
+        ));
+
+        if has_file {
+            items.push(toolbar_icon(
+                IconName::Star,
+                if pinned { "Unpin file" } else { "Pin file" },
+                btn_size,
+                pinned,
+                false,
+                Message::TogglePin,
+            ));
+            if !compact {
+                items.push(toolbar_icon(
+                    IconName::PenToSquare,
+                    "Rename file",
+                    btn_size,
+                    false,
+                    false,
+                    Message::StartRename,
+                ));
+                items.push(toolbar_icon(
+                    IconName::CircleInfo,
+                    "Document info",
+                    btn_size,
+                    false,
+                    false,
+                    Message::ShowInfo,
+                ));
+            }
             items.push(toolbar_icon(
                 IconName::TrashCan,
-                "Delete note",
+                "Delete file",
                 btn_size,
                 false,
+                false,
                 Message::StartDelete,
+            ));
+        } else if !compact {
+            items.push(toolbar_icon(
+                IconName::CircleInfo,
+                "Document info",
+                btn_size,
+                false,
+                false,
+                Message::ShowInfo,
             ));
         }
 
         items.push(if compact {
             toolbar_icon(
                 IconName::Download,
-                "Save note",
+                if has_file { "Save" } else { "Save as" },
                 btn_size,
-                self.dirty,
+                needs_save,
+                false,
                 Message::SaveExplicit,
             )
         } else {
-            let mut save_btn = Button::new("Save").on_click(Message::SaveExplicit);
-            if self.dirty {
+            let label = if has_file { "Save" } else { "Save as" };
+            let mut save_btn = Button::new(label).on_click(Message::SaveExplicit);
+            if needs_save {
                 save_btn = save_btn.primary();
             } else {
                 save_btn = save_btn.ghost();
@@ -345,6 +444,7 @@ impl Beryl {
                 "Clear filter",
                 28.0,
                 false,
+                false,
                 Message::ClearFilter,
             ));
         }
@@ -352,15 +452,16 @@ impl Beryl {
         let header = Node::row(
             Row::new(vec![
                 Node::label(
-                    Label::new(format!("Notes ({})", filtered.len()))
+                    Label::new(format!("Files ({})", filtered.len()))
                         .secondary()
                         .with_style(TextStyle::caption().with_weight(FontWeight::Medium)),
                 )
                 .grow(1.0),
                 toolbar_icon(
                     IconName::ArrowsRotate,
-                    "Refresh notes",
+                    "Refresh files",
                     24.0,
+                    false,
                     false,
                     Message::RefreshNotes,
                 ),
@@ -375,9 +476,9 @@ impl Beryl {
             empty_state(
                 IconName::FileLines,
                 if has_query {
-                    "No matching notes"
+                    "No matching files"
                 } else {
-                    "No notes yet"
+                    "No saved notes yet"
                 },
             )
             .padding(Insets::xy(12.0, 24.0))
@@ -415,7 +516,9 @@ impl Beryl {
     }
 
     fn note_row(&self, entry: &NoteEntry, index: usize, now: u64, compact: bool) -> Node<Message> {
-        let selected = entry.path == self.destination || entry.path == self.path;
+        let tab = self.current_tab();
+        let selected = tab.destination.as_ref().is_some_and(|d| entry.path == *d)
+            || tab.path.as_ref().is_some_and(|p| entry.path == *p);
         let title_color = if selected {
             ColorToken::OnAccent
         } else {
@@ -459,7 +562,7 @@ impl Beryl {
         }
 
         let preview = if entry.preview.is_empty() {
-            "Empty note"
+            "Empty file"
         } else {
             entry.preview.as_str()
         };
@@ -488,10 +591,11 @@ impl Beryl {
         )
         .key(10_000u64 + index as u64)
         .fill_width()
-        .on_click(Message::SelectNote(entry.path.clone()))
+        .on_click(Message::OpenNoteInTab(entry.path.clone()))
     }
 
     fn editor_pane(&self, compact: bool) -> Node<Message> {
+        let tab = self.current_tab();
         let mut children = Vec::new();
         if let Some(error) = &self.error {
             children.push(error_banner(error));
@@ -501,12 +605,12 @@ impl Beryl {
             children.push(Node::divider(Divider::horizontal()).fill_width());
         }
         children.push(
-            editor_node(&self.editor, FocusTarget::Editor)
+            editor_node(&tab.editor, FocusTarget::Editor)
                 .key(1u64)
                 .grow(1.0),
         );
         children.push(Node::divider(Divider::horizontal()).fill_width());
-        children.push(self.status_bar(compact));
+        children.push(self.status_bar(tab, compact));
 
         Node::column(Column::new(children))
             .fill_width()
@@ -529,7 +633,7 @@ impl Beryl {
                     &find.query,
                     FocusTarget::FindQuery,
                     self.focus == FocusTarget::FindQuery,
-                    "Find in note…",
+                    "Find…",
                 )
                 .grow(1.0),
                 Node::label(
@@ -549,12 +653,14 @@ impl Beryl {
                     "Previous match",
                     28.0,
                     false,
+                    false,
                     Message::FindPrev,
                 ),
                 toolbar_icon(
                     IconName::ChevronRight,
                     "Next match",
                     28.0,
+                    false,
                     false,
                     Message::FindNext,
                 ),
@@ -563,12 +669,14 @@ impl Beryl {
                     "Toggle replace",
                     28.0,
                     find.show_replace,
+                    false,
                     Message::ToggleReplaceRow,
                 ),
                 toolbar_icon(
                     IconName::Xmark,
                     "Close find",
                     28.0,
+                    false,
                     false,
                     Message::CloseFind,
                 ),
@@ -616,27 +724,39 @@ impl Beryl {
         .fill_width()
     }
 
-    fn status_bar(&self, compact: bool) -> Node<Message> {
-        let stats = self.cached_stats.1;
-        let (line, col) = self.editor.cursor_line_col();
-        let save_label = if self.dirty {
-            "Unsaved"
-        } else if self.is_power_saver() {
-            "Saved · Power saver"
-        } else {
-            "Saved"
-        };
-        let left_text = if compact {
-            save_label.to_owned()
-        } else {
-            format!("{save_label} · {}", short_dir(&self.path))
+    fn status_bar(&self, tab: &Tab, compact: bool) -> Node<Message> {
+        let stats = tab.cached_stats.1;
+        let (line, col) = tab.editor.cursor_line_col();
+        let left_text = match &tab.path {
+            Some(path) => {
+                let save_label = if tab.dirty {
+                    "Unsaved"
+                } else if self.is_power_saver() {
+                    "Saved · Power saver"
+                } else {
+                    "Saved"
+                };
+                if compact {
+                    save_label.to_owned()
+                } else {
+                    format!("{save_label} · {}", short_dir(path))
+                }
+            }
+            None => {
+                if compact {
+                    "Unsaved buffer".into()
+                } else {
+                    "Scratchpad (no file — Ctrl+S to save)".into()
+                }
+            }
         };
         let right_text = if compact {
-            format!("Ln {line}:{col} · {} w", stats.words)
+            format!("Ln {line}:{col} · {} ln", stats.lines)
         } else {
             format!(
-                "Ln {line}, Col {col} · {} words · {}",
-                stats.words,
+                "Ln {line}, Col {col} · {} lines · {} chars · {} · UTF-8",
+                stats.lines,
+                stats.chars,
                 format_bytes(stats.bytes as u64)
             )
         };
@@ -672,24 +792,42 @@ impl Beryl {
     }
 
     fn info_dialog(&self) -> Dialog {
-        let stats = self.cached_stats.1;
-        let modified = crystal_sys::fs::metadata(&self.destination)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(|| "Not saved yet".into(), |d| format_date(d.as_secs()));
-        Dialog {
-            title: filename(&self.path),
-            subtitle: Some(short_dir(&self.path)),
-            icon: Some(IconName::FileLines),
-            fields: vec![
-                ("Location".into(), self.destination.display().to_string()),
-                ("Size".into(), format_bytes(stats.bytes as u64)),
-                ("Lines".into(), stats.lines.to_string()),
-                ("Words".into(), stats.words.to_string()),
-                ("Characters".into(), stats.chars.to_string()),
-                ("Modified".into(), modified),
-            ],
+        let tab = self.current_tab();
+        let stats = tab.cached_stats.1;
+        match &tab.destination {
+            Some(dest) => {
+                let modified = crystal_sys::fs::metadata(dest)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or_else(|| "Not saved yet".into(), |d| format_date(d.as_secs()));
+                Dialog {
+                    title: filename(tab.path.as_deref().unwrap_or(dest)),
+                    subtitle: Some(short_dir(dest)),
+                    icon: Some(IconName::FileLines),
+                    fields: vec![
+                        ("Location".into(), dest.display().to_string()),
+                        ("Size".into(), format_bytes(stats.bytes as u64)),
+                        ("Lines".into(), stats.lines.to_string()),
+                        ("Words".into(), stats.words.to_string()),
+                        ("Characters".into(), stats.chars.to_string()),
+                        ("Modified".into(), modified),
+                    ],
+                }
+            }
+            None => Dialog {
+                title: tab.display_name(),
+                subtitle: Some("Unsaved scratchpad buffer".into()),
+                icon: Some(IconName::PenToSquare),
+                fields: vec![
+                    ("File".into(), "None (session backup only)".into()),
+                    ("Size".into(), format_bytes(stats.bytes as u64)),
+                    ("Lines".into(), stats.lines.to_string()),
+                    ("Words".into(), stats.words.to_string()),
+                    ("Characters".into(), stats.chars.to_string()),
+                    ("Encoding".into(), "UTF-8".into()),
+                ],
+            },
         }
     }
 }
@@ -709,6 +847,7 @@ fn error_banner(error: &str) -> Node<Message> {
                         IconName::Xmark,
                         "Dismiss error",
                         24.0,
+                        false,
                         false,
                         Message::DismissError,
                     ),

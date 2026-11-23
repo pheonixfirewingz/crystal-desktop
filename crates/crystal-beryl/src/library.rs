@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const NOTE_LIMIT: usize = 1024 * 1024;
+pub const MAX_TABS: usize = 16;
 const MAX_NOTES: usize = 512;
 const PREVIEW_BYTES: usize = 256;
 const MAX_PREVIEW_CHARS: usize = 72;
@@ -138,14 +139,148 @@ pub fn default_note_path() -> PathBuf {
 }
 
 pub fn state_file_path() -> PathBuf {
+    config_dir().join("beryl.json")
+}
+
+pub fn session_dir_path() -> PathBuf {
+    config_dir().join("beryl-session")
+}
+
+fn config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("crystal").join("beryl.json")
+        PathBuf::from(xdg).join("crystal")
     } else {
-        home_dir()
-            .join(".config")
-            .join("crystal")
-            .join("beryl.json")
+        home_dir().join(".config").join("crystal")
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionTab {
+    File(PathBuf),
+    Scratch { id: u64, title: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionData {
+    pub tabs: Vec<SessionTab>,
+    pub active: usize,
+    pub next_scratch_id: u64,
+}
+
+pub fn scratch_backup_path(session_dir: &Path, id: u64) -> PathBuf {
+    session_dir.join(format!("scratch-{id}.txt"))
+}
+
+pub fn save_scratch(session_dir: &Path, id: u64, text: &str) -> io::Result<()> {
+    save_note(&scratch_backup_path(session_dir, id), text)
+}
+
+pub fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
+    let path = scratch_backup_path(session_dir, id);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > NOTE_LIMIT as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(NOTE_LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= NOTE_LIMIT).then_some(text)
+}
+
+pub fn remove_scratch(session_dir: &Path, id: u64) {
+    let _ = delete_note(&scratch_backup_path(session_dir, id));
+}
+
+pub fn load_session(session_dir: &Path) -> Option<SessionData> {
+    let text = fs::read_to_string(session_dir.join("session.json")).ok()?;
+    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(&text).ok()?
+    else {
+        return None;
+    };
+    let active = map.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let next_scratch_id = map
+        .get("next_scratch_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .max(1);
+    let mut tabs = Vec::new();
+    if let Some(arr) = map.get("tabs").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(MAX_TABS) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            match obj.get("kind").and_then(|v| v.as_str()) {
+                Some("file") => {
+                    if let Some(p) = obj.get("path").and_then(|v| v.as_str())
+                        && !p.is_empty()
+                    {
+                        tabs.push(SessionTab::File(PathBuf::from(p)));
+                    }
+                }
+                Some("scratch") => {
+                    if let (Some(id), Some(title)) = (
+                        obj.get("id").and_then(|v| v.as_u64()),
+                        obj.get("title").and_then(|v| v.as_str()),
+                    ) && !title.is_empty()
+                    {
+                        tabs.push(SessionTab::Scratch {
+                            id,
+                            title: title.to_owned(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if tabs.is_empty() {
+        return None;
+    }
+    Some(SessionData {
+        active: active.min(tabs.len() - 1),
+        tabs,
+        next_scratch_id,
+    })
+}
+
+pub fn save_session(session_dir: &Path, data: &SessionData) -> io::Result<()> {
+    fs::create_dir_all(session_dir)?;
+    let tabs: Vec<serde_json::Value> = data
+        .tabs
+        .iter()
+        .take(MAX_TABS)
+        .filter_map(|tab| {
+            let mut obj = serde_json::Map::new();
+            match tab {
+                SessionTab::File(path) => {
+                    obj.insert("kind".into(), serde_json::Value::String("file".into()));
+                    obj.insert(
+                        "path".into(),
+                        serde_json::Value::String(path.to_str()?.to_owned()),
+                    );
+                }
+                SessionTab::Scratch { id, title } => {
+                    obj.insert("kind".into(), serde_json::Value::String("scratch".into()));
+                    obj.insert("id".into(), serde_json::Value::from(*id));
+                    obj.insert("title".into(), serde_json::Value::String(title.clone()));
+                }
+            }
+            Some(serde_json::Value::Object(obj))
+        })
+        .collect();
+    let mut map = serde_json::Map::new();
+    map.insert("active".into(), serde_json::Value::from(data.active as u64));
+    map.insert(
+        "next_scratch_id".into(),
+        serde_json::Value::from(data.next_scratch_id),
+    );
+    map.insert("tabs".into(), serde_json::Value::Array(tabs));
+    let payload =
+        serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(io::Error::other)?;
+    save_note(&session_dir.join("session.json"), &payload)
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -259,13 +394,12 @@ fn entry_from_path(path: PathBuf, pinned: bool, active_preview: Option<&str>) ->
     })
 }
 
-/// Scans `notes_dir`, `default_note`, pinned/recent paths, and `active_path`
-/// without reading full files into memory.
+/// Scans `notes_dir`, `default_note`, pinned/recent paths, and the optional
+/// active note without reading full files into memory.
 pub fn scan_notes(
     notes_dir: &Path,
     default_note: &Path,
-    active_path: &Path,
-    active_text: &str,
+    active: Option<(&Path, &str)>,
     state: &BerylState,
 ) -> Vec<NoteEntry> {
     let mut seen = HashSet::new();
@@ -273,7 +407,7 @@ pub fn scan_notes(
 
     let canonical_or_self =
         |p: &Path| -> PathBuf { fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) };
-    let active_key = canonical_or_self(active_path);
+    let active_key = active.map(|(p, _)| canonical_or_self(p));
 
     let mut push_path = |path: PathBuf, allow_missing: bool| {
         if entries.len() >= MAX_NOTES {
@@ -286,16 +420,22 @@ pub fn scan_notes(
         if !allow_missing && fs::metadata(&key).is_err() {
             return;
         }
-        let is_active = key == active_key;
+        let is_active = active_key.as_ref().is_some_and(|ak| ak == &key);
         let pinned = state.is_pinned(&key) || state.is_pinned(&path);
-        let preview = is_active.then_some(active_text);
+        let preview = if is_active {
+            active.map(|(_, text)| text)
+        } else {
+            None
+        };
         if let Some(entry) = entry_from_path(key, pinned, preview) {
             entries.push(entry);
         }
     };
 
-    // Always include the currently open note first.
-    push_path(active_path.to_path_buf(), true);
+    // Always include the currently open note first if there is one.
+    if let Some((active_path, _)) = active {
+        push_path(active_path.to_path_buf(), true);
+    }
 
     // Include ~/notes.txt if it exists.
     if fs::metadata(default_note).is_ok() {
@@ -324,20 +464,6 @@ pub fn scan_notes(
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
     entries
-}
-
-pub fn next_untitled_path(notes_dir: &Path) -> PathBuf {
-    let first = notes_dir.join("Untitled.md");
-    if fs::symlink_metadata(&first).is_err() {
-        return first;
-    }
-    for n in 2..=9999 {
-        let candidate = notes_dir.join(format!("Untitled {n}.md"));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
-        }
-    }
-    notes_dir.join(format!("Untitled-{}.md", now_unix_secs()))
 }
 
 pub fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {

@@ -269,29 +269,34 @@ With blur off, or in power saver, all three window layers become the solid
 
 ## Beryl notes
 
-Beryl uses the standard 30px title bar, titled `file — Beryl`, with a compact
-glass toolbar, a collapsible notes sidebar (228px on desktop, full-width toggle
-on phones), an inline find & replace bar, a reading-layer editor, and a 26px
-status bar showing save state, cursor line/column, word count, and file size.
-The editor uses Geist at 13.5px with 1.6 line height, 16px vertical padding,
-20px horizontal padding, soft wrapping, double-click word selection, and
-search match highlights. On phones the editor fills the app area without a
-title bar.
+Beryl is a Notepad++-style tabbed text and notes editor. It uses the standard
+30px title bar, titled `file — Beryl`, with a compact glass toolbar, an
+attached multi-document tab bar (`new 1`, `new 2`, and open files with `+` and
+close buttons), a collapsible files sidebar (228px on desktop, full-width
+toggle on phones), an inline find & replace bar, a reading-layer editor with
+optional logical line numbers, and a 26px status bar showing save/scratchpad
+state, cursor line/column, line/character counts, size, and UTF-8 encoding. The
+editor uses Geist at 13.5px with 1.6 line height, soft wrapping, double-click
+word selection, and search match highlights. On phones the editor fills the app
+area without a title bar.
 
-When launched without a file argument, Beryl opens `~/notes.txt` with the
-sidebar open, listing notes from `~/Notes`, `~/notes.txt`, and pinned/recent
-files sorted by pinned state and modification time, with live filtering and
-one-line previews. When launched with an explicit path (such as from Lattice's
-Open with menu), the sidebar starts collapsed. Shortcuts: Ctrl+N creates a new
-note in `~/Notes`, Ctrl+O opens the native file chooser, Ctrl+S saves and
-requests a “Note saved” notification, Ctrl+Shift+S saves as, Ctrl+F / Ctrl+H
-open Find and Find & Replace (with F3 / Shift+F3 navigation), Ctrl+B toggles
-the sidebar, Ctrl+L toggles a Markdown checklist item (`- [ ]` / `- [x]`) on
-the current line, Ctrl+Shift+D inserts today's date, and F2 renames the active
-note. Edits autosave silently a second after the last editing keystroke (5
-seconds in power saver). Closing or switching documents flushes any pending
-save. The web demo simulates files in memory and uses a browser prompt for
-opening a named note.
+When launched without a file argument, Beryl restores the previous session
+(open files and unsaved scratchpad buffers stored under
+`$XDG_CONFIG_HOME/crystal/beryl-session/`), or opens `~/notes.txt` if present,
+or starts with an unsaved `new 1` scratchpad tab ready to type with no file on
+disk. Closing or deleting the last tab opens a fresh `new 1` scratchpad tab.
+Shortcuts: Ctrl+N / Ctrl+T open a new scratch tab, Ctrl+O opens the native file
+chooser in a tab, Ctrl+W closes the find bar or active tab, Ctrl+Tab /
+Ctrl+Shift+Tab cycle tabs, Ctrl+S saves (or opens Save As for a scratch tab)
+and requests a “Note saved” notification, Ctrl+Shift+S saves as, Ctrl+F /
+Ctrl+H open Find and Find & Replace (F3 / Shift+F3 navigate matches), Ctrl+G
+opens Go to Line, Ctrl+D duplicates the current line or selection, Ctrl+B
+toggles the files sidebar, Ctrl+L toggles a Markdown checklist item (`- [ ]` /
+`- [x]`), Ctrl+Shift+D inserts today's date, and F2 renames the active file.
+Edits autosave silently a second after the last editing keystroke (5 seconds in
+power saver). Closing the window flushes dirty files and snapshots unsaved
+scratch tabs. The web demo simulates files in memory and uses a browser prompt
+for opening a named note.
 
 Notes are limited to 1 MiB. Undo and redo share up to 100 edit deltas and
 2 MiB of payload, so repeated whole-document replacements cannot exhaust
