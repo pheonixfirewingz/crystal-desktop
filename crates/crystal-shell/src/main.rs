@@ -71,6 +71,7 @@ pub mod protocol {
     pub const SHELL_REQ_CLIPBOARD_PIN: u16 = 16;
     pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
     pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
+    pub const SHELL_REQ_LOCK: u16 = 19;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -102,6 +103,7 @@ pub mod protocol {
         (SHELL_REQ_CLIPBOARD_PIN, "clipboard_pin"),
         (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
         (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
+        (SHELL_REQ_LOCK, "lock"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -416,8 +418,6 @@ pub struct Shell {
     radios: Option<radios::Radios>,
     /// Third-party system tray apps (`org.kde.StatusNotifierWatcher`) on the session bus.
     pub tray: Option<tray::Tray>,
-    /// Active systemd-logind `idle:sleep` inhibitor while Block sleep is on.
-    sleep_inhibitor: Option<OwnedFd>,
     route_status: Option<crystal_sys::route::Monitor>,
     uevents: Option<crystal_sys::uevent::UeventSocket>,
     /// When `Some`, uevents are temporarily disarmed until this deadline to
@@ -629,30 +629,7 @@ impl Shell {
                 eprintln!("crystal-shell: cannot save the configuration: {error}");
             }
             self.apply_wifi_from_config();
-            self.sync_sleep_inhibitor();
             self.applied_quick = self.config.current().quick;
-        }
-    }
-
-    fn sync_sleep_inhibitor(&mut self) {
-        if self.deterministic {
-            self.sleep_inhibitor = None;
-            return;
-        }
-        if self.quick().block_sleep {
-            if self.sleep_inhibitor.is_none() {
-                match crystal_ui::dbus::system::inhibit_sleep(
-                    "Crystal",
-                    "Sleep blocked from the system tray",
-                ) {
-                    Ok(fd) => self.sleep_inhibitor = Some(fd),
-                    Err(error) => {
-                        eprintln!("crystal-shell: cannot inhibit sleep: {error}");
-                    }
-                }
-            }
-        } else {
-            self.sleep_inhibitor = None;
         }
     }
 
@@ -723,7 +700,6 @@ impl Shell {
         {
             self.set_brightness(quick.brightness);
         }
-        self.sync_sleep_inhibitor();
         self.applied_quick = quick;
     }
 
@@ -828,7 +804,11 @@ impl Shell {
         if self.output.0 == 0 {
             return;
         }
-        let wanted = (self.config.current().wallpaper.clone(), self.output);
+        let now = (!self.deterministic)
+            .then(crystal_sys::time::local_time)
+            .flatten();
+        let effective = self.config.current().effective_wallpaper(now).to_owned();
+        let wanted = (effective, self.output);
         if self.wallpaper_applied.as_ref() == Some(&wanted) {
             return;
         }
@@ -2086,6 +2066,10 @@ impl Shell {
             self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
             return;
         }
+        if action == Power::Lock {
+            self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
+            return;
+        }
         if !self.system_session {
             // A nested or headless session never acts on the machine.
             match action {
@@ -2093,27 +2077,24 @@ impl Shell {
                     self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
                 }
                 Power::Lock | Power::Sleep | Power::LogOut => {
-                    eprintln!("crystal-shell: lock and sleep need a system session");
+                    eprintln!("crystal-shell: sleep needs a system session");
                 }
             }
             return;
         }
-        let command: &[&str] = match action {
-            Power::Lock => &["loginctl", "lock-session"],
-            Power::Sleep => &["systemctl", "suspend"],
-            Power::LogOut => return,
-            Power::Restart => &["systemctl", "reboot"],
-            Power::ShutDown => &["systemctl", "poweroff"],
+        let system_action = match action {
+            Power::Sleep => crystal_sys::power::SystemAction::Suspend,
+            Power::Restart => crystal_sys::power::SystemAction::Reboot,
+            Power::ShutDown => crystal_sys::power::SystemAction::PowerOff,
+            Power::Lock | Power::LogOut => return,
         };
-        match std::process::Command::new(command[0])
-            .args(&command[1..])
-            .spawn()
-        {
-            Ok(child) => {
+        match crystal_sys::power::perform(system_action) {
+            Ok(Some(child)) => {
                 let notifier = crystal_sys::process::exit_notifier(&child).ok();
                 self.children.push((child, notifier));
             }
-            Err(error) => eprintln!("crystal-shell: {}: {error}", command.join(" ")),
+            Ok(None) => {}
+            Err(error) => eprintln!("crystal-shell: power {system_action:?}: {error}"),
         }
     }
 
@@ -2348,6 +2329,7 @@ impl Shell {
         if power {
             changed |= self.status.refresh_power();
             self.check_auto_saver(cx);
+            self.sync_wallpaper(cx);
             // Plugging in resumes the live tray.
             if self.next_usage.is_none() && self.usage_live() {
                 self.next_usage = Some(Instant::now() + USAGE_REFRESH);
@@ -3216,6 +3198,7 @@ impl App for Shell {
             changed = true;
         }
         self.check_auto_saver(cx);
+        self.sync_wallpaper(cx);
         if !self.compact() {
             let usage_changed = if self.panel() == Some(Panel::Usage) {
                 self.usage.sample(&self.apps, self.deterministic)
@@ -3279,7 +3262,7 @@ fn main() -> Result<()> {
         )
     });
     let applied_quick = config.current().quick;
-    let mut shell = Shell {
+    let shell = Shell {
         config,
         config_watcher,
         config_error,
@@ -3303,7 +3286,6 @@ fn main() -> Result<()> {
         output: (0, 0),
         radios: (!deterministic).then(radios::Radios::open),
         tray: (!deterministic).then(tray::Tray::open),
-        sleep_inhibitor: None,
         route_status: (!deterministic)
             .then(|| crystal_sys::route::Monitor::open().ok())
             .flatten(),
@@ -3354,7 +3336,6 @@ fn main() -> Result<()> {
         critical_shutdown_at: None,
         critical_shutdown_triggered: false,
     };
-    shell.sync_sleep_inhibitor();
     let options = RunOptions {
         stream: Some(Arc::new(stream)),
         ..RunOptions::default()

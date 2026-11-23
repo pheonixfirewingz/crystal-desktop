@@ -878,8 +878,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                         config: &crystal_config::Config| {
         desktop.set_blur_radius(config.effective_blur_radius());
         desktop.set_accent(config.accent_rgb());
+        let now = (!options.deterministic)
+            .then(crystal_sys::time::local_time)
+            .flatten();
         desktop.set_provisional_luma(
-            crystal_config::WallpaperPreset::parse(&config.wallpaper)
+            crystal_config::WallpaperPreset::parse(config.effective_wallpaper(now))
                 .map(crystal_config::WallpaperPreset::nominal_luma),
         );
         inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
@@ -951,6 +954,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         Some(path) => InputScript::load(path)?,
         None => InputScript::default(),
     };
+    let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
     loop {
         if exit_at.is_some_and(|at| Instant::now() >= at) {
             break;
@@ -993,6 +997,15 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if inner.take_logout_request() {
             break;
         }
+        if inner.take_lock_request() && !options.deterministic {
+            lock_screen.lock();
+            desktop.set_lock_screen(lock_screen.view());
+            surfaces_changed = true;
+        }
+        if lock_screen.poll_auth() {
+            desktop.set_lock_screen(lock_screen.view());
+            surfaces_changed = true;
+        }
         if inner.take_terminal_request() {
             let mut command = Command::new(sibling_executable("crystal-onyx"));
             command.envs(client_env(&inner));
@@ -1017,6 +1030,16 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             surfaces_changed = true;
             if options.deterministic {
                 running &= event != InputEvent::Close;
+                continue;
+            }
+            if lock_screen.is_active() {
+                match event {
+                    InputEvent::Close => running = false,
+                    InputEvent::Key { key, pressed } if lock_screen.handle_key(key, pressed) => {
+                        desktop.set_lock_screen(lock_screen.view());
+                    }
+                    _ => {}
+                }
                 continue;
             }
             match event {
@@ -1240,9 +1263,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         {
             continue;
         }
+        if lock_screen.is_active() {
+            desktop.set_lock_screen(lock_screen.view());
+        }
         let timeout = [
             backend.wake_timeout(),
             inner.wake_timeout(Instant::now()),
+            lock_screen.wake_timeout(),
             shell
                 .restart_at
                 .map(|at| at.saturating_duration_since(Instant::now())),
@@ -1265,6 +1292,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             .map(PollFd::readable)
             .collect::<Vec<_>>();
         fds.push(PollFd::readable(inner.wakeup_fd()));
+        fds.push(PollFd::readable(lock_screen.wakeup_fd()));
         fds.push(PollFd::readable(config_watcher.as_fd()));
         for process in [shell.process.as_ref(), desktop_client.as_ref()]
             .into_iter()

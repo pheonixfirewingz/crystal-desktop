@@ -1,0 +1,5 @@
+# Grant members of the `video` group direct sysfs access to display backlights
+# and system suspend (/sys/power/state) so Crystal Desktop does not need
+# systemd-logind or D-Bus for brightness or sleep.
+ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
+ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rtc0", RUN+="/bin/chgrp video /sys/power/state", RUN+="/bin/chmod g+w /sys/power/state"

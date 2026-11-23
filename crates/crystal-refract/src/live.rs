@@ -1,7 +1,7 @@
 //! Pages backed by live services: Wi-Fi, Bluetooth, Network, Sound,
 //! Displays, Battery, Date & Time, Keyboard, and Mouse & Touchpad.
 use crate::gui::{Msg, Refract};
-use crate::pages::{Item, action, graphic, percent, section, shown, toggle};
+use crate::pages::{Item, action, graphic, percent, section, shown};
 use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
@@ -73,14 +73,6 @@ fn small(label: &str, msg: Msg) -> Item {
     Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
 }
 
-fn flag(c: &Config, label: &str, key: &'static str, default: bool) -> Item {
-    toggle(
-        label,
-        key,
-        c.preference(key, if default { "on" } else { "off" }) == "on",
-    )
-}
-
 fn device_icon(kind: &str) -> IconName {
     match kind {
         "Headphones" | "Speaker" => IconName::Headphones,
@@ -93,6 +85,14 @@ fn device_icon(kind: &str) -> IconName {
 }
 
 impl Refract {
+    fn flag(&self, c: &Config, label: &str, key: &'static str, default: bool) -> Item {
+        self.toggle_row(
+            label,
+            key,
+            c.preference(key, if default { "on" } else { "off" }) == "on",
+        )
+    }
+
     fn errors(&self, rows: &mut Vec<Item>, error: Option<&String>) {
         for error in error.into_iter().chain(&self.hardware.bus_error) {
             rows.push(footnote(error));
@@ -112,7 +112,7 @@ impl Refract {
             return vec![section(vec![shown("Wi-Fi", state)], &note)];
         };
         let on = nm.enabled();
-        let mut first = vec![toggle("Wi-Fi", "wifi", on)];
+        let mut first = vec![self.toggle_row("Wi-Fi", "wifi", on)];
         let networks = nm.networks();
         if on {
             if let Some(current) = networks.iter().find(|network| network.active) {
@@ -246,7 +246,10 @@ impl Refract {
         } else {
             "Bluetooth is off.".into()
         };
-        let mut content = vec![section(vec![toggle("Bluetooth", "bluetooth", on)], &note)];
+        let mut content = vec![section(
+            vec![self.toggle_row("Bluetooth", "bluetooth", on)],
+            &note,
+        )];
         if !on {
             if let Some(error) = &bluetooth.error {
                 content.push(footnote(error));
@@ -328,7 +331,7 @@ impl Refract {
         vec![
             section(
                 vec![
-                    toggle("Airplane mode", "airplane", airplane),
+                    self.toggle_row("Airplane mode", "airplane", airplane),
                     shown("Ethernet", hw.ethernet()),
                     shown("Connection", hw.primary()),
                 ],
@@ -353,7 +356,7 @@ impl Refract {
                     alert.label(),
                     Alert::CHOICES.iter().copied(),
                 ),
-                toggle(
+                self.toggle_row(
                     "Play feedback when volume changes",
                     "volume_feedback",
                     c.preference("volume_feedback", "on") == "on",
@@ -390,7 +393,7 @@ impl Refract {
                 sink.map_or(c.quick.volume, |sink| sink.percent().min(100) as u8),
                 |v| percent("volume", v),
             ),
-            toggle("Mute", "mute", sink.is_some_and(|sink| sink.muted)),
+            self.toggle_row("Mute", "mute", sink.is_some_and(|sink| sink.muted)),
         ];
         output.push(
             self.choices(
@@ -425,7 +428,7 @@ impl Refract {
                     source.percent().min(100) as u8,
                     |v| percent("input_volume", v),
                 ));
-                input.push(toggle("Mute microphone", "input_mute", source.muted));
+                input.push(self.toggle_row("Mute microphone", "input_mute", source.muted));
             }
         }
         vec![
@@ -503,7 +506,7 @@ impl Refract {
         let mut health_note = "";
         match hw.charge_limit {
             Some(limit) if limit.writable => {
-                health.push(toggle("Limit charging", "charge_limit", limit.enabled));
+                health.push(self.toggle_row("Limit charging", "charge_limit", limit.enabled));
             }
             Some(limit) => {
                 health.push(shown(
@@ -536,7 +539,7 @@ impl Refract {
             hero(graphic(hero_icon), &charge, &detail),
             section(
                 vec![
-                    toggle("Power saver", "power_saver", c.quick.power_saver),
+                    self.toggle_row("Power saver", "power_saver", c.quick.power_saver),
                     self.choice(
                         "Turn on power saver at",
                         "auto_saver",
@@ -602,11 +605,12 @@ impl Refract {
                 .saturating_add(b.pictures_bytes)
                 .saturating_add(b.downloads_bytes);
             let sys = used.saturating_sub(user_sum);
+            let scale = self.storage_bar_progress();
             let frac = |bytes: u64| {
                 if total == 0 {
                     0.0
                 } else {
-                    (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
+                    ((bytes as f64 / total as f64).clamp(0.0, 1.0) as f32) * scale
                 }
             };
             (
@@ -808,8 +812,8 @@ impl Refract {
         const INSTALLED_PER_PAGE: usize = 20;
 
         let prefs = group(vec![
-            flag(c, "Automatic updates", "automatic_updates", true),
-            flag(
+            self.flag(c, "Automatic updates", "automatic_updates", true),
+            self.flag(
                 c,
                 "Download on metered connections",
                 "metered_updates",
@@ -1028,13 +1032,18 @@ impl Refract {
 
         // Installed packages browser
         if !snap.installed.is_empty() {
+            let (sys_count, aur_count, fp_count) = snap.installed_source_counts();
             let mut filter_options: Vec<(&'static str, bool, Msg)> = vec![(
                 "All",
                 self.installed_filter == "All",
                 Msg::InstalledFilter("All"),
             )];
-            for source in ["System", "AUR", "Flatpak"] {
-                if snap.count_installed_source(source) > 0 {
+            for (source, count) in [
+                ("System", sys_count),
+                ("AUR", aur_count),
+                ("Flatpak", fp_count),
+            ] {
+                if count > 0 {
                     filter_options.push((
                         source,
                         self.installed_filter == source,
@@ -1043,20 +1052,23 @@ impl Refract {
                 }
             }
 
-            let filtered: Vec<_> = snap
-                .installed
-                .iter()
-                .filter(|pkg| self.installed_filter == "All" || pkg.source == self.installed_filter)
-                .collect();
-            let pages = filtered.len().div_ceil(INSTALLED_PER_PAGE).max(1);
+            let filtered_len = match self.installed_filter {
+                "System" => sys_count,
+                "AUR" => aur_count,
+                "Flatpak" => fp_count,
+                _ => snap.installed.len(),
+            };
+            let pages = filtered_len.div_ceil(INSTALLED_PER_PAGE).max(1);
             let page = self.installed_page.min(pages.saturating_sub(1));
 
             let mut rows = Vec::new();
             if filter_options.len() > 2 {
                 rows.push(stacked_row("Installed packages", segmented(filter_options)));
             }
-            for pkg in filtered
+            for pkg in snap
+                .installed
                 .iter()
+                .filter(|pkg| self.installed_filter == "All" || pkg.source == self.installed_filter)
                 .skip(page * INSTALLED_PER_PAGE)
                 .take(INSTALLED_PER_PAGE)
             {
@@ -1075,7 +1087,7 @@ impl Refract {
                     Node::button(Button::new("Uninstall").ghost().disabled(busy).on_click(
                         Msg::UninstallPackage {
                             name: pkg.name.clone(),
-                            id: pkg.id.clone(),
+                            id: pkg.package_id().to_owned(),
                             source: pkg.source,
                         },
                     ))
@@ -1096,11 +1108,7 @@ impl Refract {
                     .disabled(page + 1 >= pages)
                     .on_click(Msg::InstalledPage(page + 1));
                 rows.push(row(
-                    &format!(
-                        "Installed · {} of {pages} ({} shown)",
-                        page + 1,
-                        filtered.len()
-                    ),
+                    &format!("Installed · {} of {pages} ({filtered_len} shown)", page + 1,),
                     Node::row(Row::new(vec![Node::button(back), Node::button(next)]).with_gap(6.0)),
                 ));
             }
@@ -1123,7 +1131,7 @@ impl Refract {
         let timedate = hw.timedate.as_ref().filter(|t| t.present);
         match timedate {
             Some(timedate) if timedate.can_ntp => {
-                rows.push(toggle("Set time automatically", "auto_time", timedate.ntp))
+                rows.push(self.toggle_row("Set time automatically", "auto_time", timedate.ntp))
             }
             Some(_) => rows.push(shown("Set time automatically", "No time service")),
             None => rows.push(shown("Set time automatically", "Unavailable")),
@@ -1143,7 +1151,7 @@ impl Refract {
         } else {
             rows.push(shown("Time zone", current));
         }
-        rows.push(flag(c, "24-hour time", "clock_24h", true));
+        rows.push(self.flag(c, "24-hour time", "clock_24h", true));
         rows.push(shown(
             "Time",
             hw.clock(c.preference("clock_24h", "on") == "on"),
@@ -1202,7 +1210,7 @@ impl Refract {
                         c.preference("caps_key", "Caps Lock"),
                         &["Caps Lock", "Escape", "Control"],
                     ),
-                    flag(c, "Right Alt acts as Super", "right_alt_super", true),
+                    self.flag(c, "Right Alt acts as Super", "right_alt_super", true),
                 ],
                 "Repeat applies to every app at once. The layout and key changes apply when Crystal runs on its own VT; a nested session follows its host.",
             ),
@@ -1227,13 +1235,13 @@ impl Refract {
                 self.slider("Pointer speed", "pointer_speed", speed, |v| {
                     percent("pointer_speed", v)
                 }),
-                flag(c, "Natural scrolling", "natural_scroll", false),
+                self.flag(c, "Natural scrolling", "natural_scroll", false),
             ]),
             section(
                 vec![
-                    flag(c, "Two-finger scrolling", "two_finger_scroll", false),
-                    flag(c, "Tap to click", "tap_click", true),
-                    flag(c, "Two-finger click for menus", "two_finger", false),
+                    self.flag(c, "Two-finger scrolling", "two_finger_scroll", false),
+                    self.flag(c, "Tap to click", "tap_click", true),
+                    self.flag(c, "Two-finger click for menus", "two_finger", false),
                 ],
                 "These apply at once when Crystal runs on its own VT; a nested session follows its host.",
             ),

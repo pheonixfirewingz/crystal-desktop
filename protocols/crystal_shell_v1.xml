@@ -93,6 +93,7 @@
       <arg name="id_hi" type="uint"/>
     </request>
     <request name="clipboard_clear"/>
+    <request name="lock"/>
     <event name="windows_clear"/>
     <event name="window">
       <arg name="client_lo" type="uint"/>

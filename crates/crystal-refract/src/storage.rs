@@ -339,7 +339,7 @@ pub fn parse_mounts(contents: &str) -> Vec<(String, String, String)> {
         "tmpfs",
         "tracefs",
     ];
-    let mut seen_devices = HashSet::new();
+    let mut seen_devices: HashSet<&str> = HashSet::new();
     let mut seen_mounts = HashSet::new();
     let mut mounts = Vec::new();
     for line in contents.lines() {
@@ -359,7 +359,7 @@ pub fn parse_mounts(contents: &str) -> Vec<(String, String, String)> {
         if mount.starts_with("/snap/") || mount.starts_with("/var/lib/docker/") {
             continue;
         }
-        if !seen_devices.insert(device.to_owned()) || !seen_mounts.insert(mount.clone()) {
+        if !seen_devices.insert(device) || !seen_mounts.insert(mount.clone()) {
             continue;
         }
         mounts.push((device.to_owned(), mount, fs_type.to_owned()));
@@ -622,6 +622,26 @@ pub fn dir_size(
                 truncated = true;
                 return (total, truncated);
             }
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if depth < max_depth {
+                        stack.push((entry.path(), depth + 1));
+                    } else {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                if ft.is_file() {
+                    if let Ok(meta) = entry.metadata() {
+                        total = total.saturating_add(meta.len());
+                    }
+                    continue;
+                }
+                continue;
+            }
             let entry_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
@@ -716,14 +736,19 @@ fn in_use_paths_under(prefix: &Path) -> HashSet<PathBuf> {
             continue;
         }
         let proc_dir = entry.path();
-        if let Ok(maps) = fs::read_to_string(proc_dir.join("maps")) {
-            for line in maps.lines() {
-                if let Some(pos) = line.find('/') {
-                    let path = line[pos..].trim_end_matches(" (deleted)");
+        if let Ok(file) = fs::File::open(proc_dir.join("maps")) {
+            use std::io::BufRead;
+            let mut reader = io::BufReader::new(file);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim_end_matches(['\n', '\r']);
+                if let Some(pos) = trimmed.find('/') {
+                    let path = trimmed[pos..].trim_end_matches(" (deleted)");
                     if path.starts_with(prefix_str) {
                         in_use.insert(PathBuf::from(path));
                     }
                 }
+                line.clear();
             }
         }
         if let Ok(fds) = fs::read_dir(proc_dir.join("fd")) {
@@ -796,6 +821,22 @@ pub fn scan_cleanable_temp(cache_root: &Path, cancel: &AtomicBool, now: SystemTi
             if visited > MAX_WALK_ENTRIES {
                 truncated = true;
                 return (total, truncated);
+            }
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if depth < MAX_WALK_DEPTH {
+                        stack.push((entry.path(), depth + 1));
+                    } else {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
             }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {

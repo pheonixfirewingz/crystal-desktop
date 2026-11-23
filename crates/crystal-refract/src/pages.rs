@@ -5,7 +5,9 @@ use crystal_ui::layout::{Column, Grid, Row};
 use crystal_ui::theme::Side;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::*;
-use crystal_ui::widgets::{Avatar, Button, DiagramKind, Icon, Logo, Slider, radio_cards};
+use crystal_ui::widgets::{
+    Avatar, Button, DiagramKind, Icon, IconButton, Logo, Slider, radio_cards,
+};
 
 pub(crate) type Item = Node<Msg>;
 const APPS_PER_PAGE: usize = 24;
@@ -15,9 +17,6 @@ pub(crate) fn shown(label: &str, text: impl Into<String>) -> Item {
 }
 pub(crate) fn change(key: &'static str, on: bool) -> Msg {
     Msg::Set(key, if on { "on" } else { "off" }.into())
-}
-pub(crate) fn toggle(label: &str, key: &'static str, on: bool) -> Item {
-    row(label, switch(on, change(key, !on)))
 }
 pub(crate) fn action(label: &str, title: &str, msg: Msg) -> Item {
     row(label, Node::button(Button::new(title).on_click(msg)))
@@ -42,6 +41,16 @@ pub(crate) fn percent(key: &'static str, fraction: f32) -> Msg {
 fn wall_name(preset: crystal_config::WallpaperPreset) -> String {
     let name = preset.as_str();
     format!("{}{}", name[..1].to_uppercase(), &name[1..])
+}
+
+fn wallpaper_short_label(configured: &str) -> String {
+    if let Some(preset) = crystal_config::WallpaperPreset::parse(configured) {
+        return wall_name(preset);
+    }
+    std::path::Path::new(configured)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map_or_else(|| configured.to_owned(), str::to_owned)
 }
 
 impl Refract {
@@ -94,8 +103,7 @@ impl Refract {
             .collect();
         Node::column(Column::new(vec![
             field,
-            Node::column(Column::new(buttons).with_gap(4.0))
-                .padding(crystal_ui::geom::Insets::xy(14.0, 6.0)),
+            Node::column(Column::new(buttons).with_gap(4.0)).padding(self.dropdown_insets()),
         ]))
         .fill_width()
     }
@@ -126,7 +134,7 @@ impl Refract {
         let c = self.store.current();
         let p = |key, default| c.preference(key, default);
         let flag = |label, key, default| {
-            toggle(
+            self.toggle_row(
                 label,
                 key,
                 p(key, if default { "on" } else { "off" }) == "on",
@@ -150,11 +158,12 @@ impl Refract {
                     .map(|app| {
                         let on = c.notifications.allowed(&app.id);
                         let (icon, color) = crystal_ui::icon::app_glyph(&app.id);
+                        let switch_key = format!("allow:{}", app.id);
                         icon_row(
                             &app.name,
                             icon,
                             color,
-                            switch(on, Msg::Allow(app.id.clone(), !on)),
+                            self.switch(&switch_key, on, Msg::Allow(app.id.clone(), !on)),
                         )
                     })
                     .collect();
@@ -163,7 +172,7 @@ impl Refract {
                     "System",
                     IconName::Bell,
                     crystal_ui::theme::ColorToken::Accent,
-                    switch(on, Msg::Allow("system".into(), !on)),
+                    self.switch("allow:system", on, Msg::Allow("system".into(), !on)),
                 ));
                 let pages = self.hardware.apps.len().div_ceil(APPS_PER_PAGE);
                 if pages > 1 {
@@ -183,7 +192,7 @@ impl Refract {
                 vec![
                     section(
                         vec![
-                            toggle("Do not disturb", "dnd", c.quick.do_not_disturb),
+                            self.toggle_row("Do not disturb", "dnd", c.quick.do_not_disturb),
                             flag("Turn on automatically", "dnd_schedule", false),
                             choice(
                                 "Schedule",
@@ -248,8 +257,8 @@ impl Refract {
                     ),
                     section(
                         vec![
-                            toggle("Frosted glass", "glass", c.blur != 0),
-                            toggle("Motion", "motion", c.animations),
+                            self.toggle_row("Frosted glass", "glass", c.blur != 0),
+                            self.toggle_row("Motion", "motion", c.animations),
                         ],
                         "Power saver turns off glass and motion to save energy.",
                     ),
@@ -289,7 +298,7 @@ impl Refract {
                         shown("Workspaces", "1–9"),
                         shown("Gaps between tiled windows", "10 px"),
                         shown("Snap to screen edges", "Floating only"),
-                        toggle(
+                        self.toggle_row(
                             "Snap desktop icons to grid",
                             "desktop_snap",
                             c.desktop_snap_to_grid,
@@ -298,6 +307,9 @@ impl Refract {
                 ]
             }
             "wallpaper" => {
+                let now = self.hardware.time();
+                let active_rule = c.active_wallpaper_rule(now);
+                let active_wallpaper = c.effective_wallpaper(now);
                 let tiles = crystal_config::WALLPAPER_PRESETS
                     .into_iter()
                     .map(|preset| {
@@ -309,22 +321,160 @@ impl Refract {
                         )
                     })
                     .collect();
-                let name = c
-                    .wallpaper_preset()
-                    .map_or_else(|| "Custom wallpaper".into(), wall_name);
+                let name = if let Some((_, rule)) = active_rule {
+                    format!("{} · Scheduled", rule.name)
+                } else {
+                    c.wallpaper_preset()
+                        .map_or_else(|| "Custom wallpaper".into(), wall_name)
+                };
                 let look = if cx.tokens().side == Side::Bright {
                     "Clear glass · dark text"
                 } else {
                     "Smoked glass · light text"
                 };
+
+                let mut schedule_rows = vec![self.toggle_row(
+                    "Scheduled wallpapers",
+                    "wallpaper_schedule",
+                    c.wallpaper_schedule.enabled,
+                )];
+                let active_index = active_rule.map(|(index, _)| index);
+                for (index, rule) in c.wallpaper_schedule.rules.iter().enumerate() {
+                    let is_active = active_index == Some(index);
+                    let icon = match rule.when {
+                        crystal_config::WallpaperWindow::Season(_) => IconName::Leaf,
+                        crystal_config::WallpaperWindow::Holiday { .. } => IconName::Star,
+                        crystal_config::WallpaperWindow::DateRange { .. } => IconName::Sun,
+                        crystal_config::WallpaperWindow::TimeRange { .. } => IconName::Clock,
+                    };
+                    let wallpaper_label = wallpaper_short_label(&rule.wallpaper);
+                    let subtitle = if is_active {
+                        format!("{} · {wallpaper_label} · Active", rule.when.summary())
+                    } else {
+                        format!("{} · {wallpaper_label}", rule.when.summary())
+                    };
+                    let mut trailing = Vec::new();
+                    if let crystal_config::WallpaperWindow::Holiday { span, .. } = rule.when {
+                        trailing.push(select(span.label(), Msg::SelectRuleSpan(index)));
+                    }
+                    let rule_key = format!("rule:{index}");
+                    trailing.extend([
+                        Node::button(Button::new("Browse…").on_click(Msg::RuleWallpaper(index))),
+                        self.switch(&rule_key, rule.enabled, Msg::ToggleRule(index)),
+                        Node::icon_button(
+                            IconButton::new(IconName::TrashCan, "Remove")
+                                .with_size(28.0)
+                                .on_click(Msg::RemoveRule(index)),
+                        ),
+                    ]);
+                    let rule_row = detail_row(
+                        device_glyph(icon, is_active),
+                        &rule.name,
+                        &subtitle,
+                        trailing,
+                        None,
+                    );
+                    if let crystal_config::WallpaperWindow::Holiday { holiday, .. } = rule.when
+                        && self.selected_rule_span == Some(index)
+                    {
+                        let span_buttons = crystal_config::HOLIDAY_SPANS
+                            .into_iter()
+                            .map(|option| {
+                                Node::button(
+                                    Button::new(format!(
+                                        "{} ({})",
+                                        option.label(),
+                                        holiday.summary_for_span(option)
+                                    ))
+                                    .on_click(Msg::SetRuleSpan(index, option)),
+                                )
+                                .fill_width()
+                            })
+                            .collect();
+                        schedule_rows.push(
+                            Node::column(Column::new(vec![
+                                rule_row,
+                                Node::column(Column::new(span_buttons).with_gap(4.0))
+                                    .padding(self.dropdown_insets()),
+                            ]))
+                            .fill_width(),
+                        );
+                    } else {
+                        schedule_rows.push(rule_row);
+                    }
+                }
+                if c.wallpaper_schedule.rules.len() < crystal_config::MAX_WALLPAPER_RULES {
+                    let add_preset_row = row(
+                        "Add holiday or season",
+                        select("Choose…", Msg::Select("add_schedule_preset")),
+                    );
+                    if self.selected == Some("add_schedule_preset") {
+                        let mut preset_buttons = Vec::new();
+                        for holiday in crystal_config::HOLIDAYS {
+                            preset_buttons.push(
+                                Node::button(
+                                    Button::new(format!(
+                                        "{} ({})",
+                                        holiday.label(),
+                                        holiday.summary()
+                                    ))
+                                    .on_click(
+                                        Msg::AddSchedulePreset(
+                                            crystal_config::WallpaperWindow::Holiday {
+                                                holiday,
+                                                span: crystal_config::HolidaySpan::default(),
+                                            },
+                                        ),
+                                    ),
+                                )
+                                .fill_width(),
+                            );
+                        }
+                        for season in crystal_config::SEASONS {
+                            preset_buttons.push(
+                                Node::button(
+                                    Button::new(format!(
+                                        "{} ({})",
+                                        season.label(),
+                                        season.summary()
+                                    ))
+                                    .on_click(
+                                        Msg::AddSchedulePreset(
+                                            crystal_config::WallpaperWindow::Season(season),
+                                        ),
+                                    ),
+                                )
+                                .fill_width(),
+                            );
+                        }
+                        schedule_rows.push(
+                            Node::column(Column::new(vec![
+                                add_preset_row,
+                                Node::column(Column::new(preset_buttons).with_gap(4.0))
+                                    .padding(self.dropdown_insets()),
+                            ]))
+                            .fill_width(),
+                        );
+                    } else {
+                        schedule_rows.push(add_preset_row);
+                    }
+                    schedule_rows.push(action("Custom date range", "Add…", Msg::AddDateRule));
+                    schedule_rows.push(action("Custom time of day", "Add…", Msg::AddTimeRule));
+                }
+                schedule_rows.push(action(
+                    "Match Pictures folder",
+                    "Auto-fill",
+                    Msg::AutoMatchWallpapers,
+                ));
+
                 vec![
                     hero(
                         match &self.custom_preview {
-                            Some((_, thumbnail)) => thumbnail
+                            Some((path, thumbnail)) if path == active_wallpaper => thumbnail
                                 .node(10.0)
                                 .width_px(crate::gui::WALLPAPER_PREVIEW.0)
                                 .height_px(crate::gui::WALLPAPER_PREVIEW.1),
-                            None => wallpaper_preview(&c.wallpaper),
+                            _ => wallpaper_preview(active_wallpaper),
                         },
                         &name,
                         look,
@@ -332,7 +482,7 @@ impl Refract {
                     section(
                         vec![
                             stacked_row(
-                                "Wallpapers",
+                                "Default wallpaper",
                                 Node::grid(
                                     Grid::fixed(if cx.is_compact() { 2 } else { 3 }, tiles)
                                         .with_gap(8.0),
@@ -341,6 +491,10 @@ impl Refract {
                             action("Wallpaper file", "Browse…", Msg::WallpaperFile),
                         ],
                         "Gradient wallpapers are drawn at the screen resolution.",
+                    ),
+                    section(
+                        schedule_rows,
+                        "Holidays and custom dates override seasons; time-of-day rules take priority over dates. Checked on the shell’s minute clock with no extra wakeups.",
                     ),
                 ]
             }
@@ -355,11 +509,15 @@ impl Refract {
                     vec![
                         row(
                             "Reduce transparency",
-                            switch(c.blur == 0, change("glass", c.blur == 0)),
+                            self.switch("reduce_glass", c.blur == 0, change("glass", c.blur == 0)),
                         ),
                         row(
                             "Reduce motion",
-                            switch(!c.animations, change("motion", !c.animations)),
+                            self.switch(
+                                "reduce_motion",
+                                !c.animations,
+                                change("motion", !c.animations),
+                            ),
                         ),
                     ],
                     "Both also save energy.",

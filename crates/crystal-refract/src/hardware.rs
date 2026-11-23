@@ -3,6 +3,7 @@
 //! closed page holds no connection and wakes nothing.
 use crystal_config::Config;
 use crystal_sys::fd::AsFd;
+use crystal_sys::poll::Waker;
 use crystal_sys::rfkill::{RadioKind, Rfkill};
 use crystal_sys::{power, route, time, uevent};
 use crystal_ui::dbus::bluez::Bluetooth;
@@ -11,6 +12,9 @@ use crystal_ui::dbus::system::TimeDate;
 use crystal_ui::dbus::{Bus, BusKind};
 use crystal_ui::{Redraw, Source, SourceSet, pulse};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const BUS: u32 = 1;
 const ROUTE: u32 = 3;
@@ -19,6 +23,56 @@ const PULSE: u32 = 5;
 const RFKILL: u32 = 6;
 const STORAGE: u32 = 7;
 const UPDATES: u32 = 8;
+const APPS: u32 = 9;
+
+const SLIDER_PREVIEW_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Background `.desktop` app scanner so opening Notifications or Default Apps
+/// renders immediately without blocking on filesystem I/O.
+struct AppsLoader {
+    waker: Arc<Waker>,
+    cancel: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Vec<crystal_ui::apps::AppEntry>>>>,
+}
+
+impl AppsLoader {
+    fn start() -> Option<Self> {
+        let waker = Arc::new(Waker::new().ok()?);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let waker_bg = Arc::clone(&waker);
+        let cancel_bg = Arc::clone(&cancel);
+        let result_bg = Arc::clone(&result);
+        std::thread::Builder::new()
+            .name("refract-apps".into())
+            .spawn(move || {
+                let apps = crystal_ui::apps::discover_apps();
+                if !cancel_bg.load(Ordering::Relaxed) {
+                    if let Ok(mut slot) = result_bg.lock() {
+                        *slot = Some(apps);
+                    }
+                    waker_bg.wake();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            waker,
+            cancel,
+            result,
+        })
+    }
+
+    fn take(&self) -> Option<Vec<crystal_ui::apps::AppEntry>> {
+        let _ = self.waker.drain();
+        self.result.lock().ok()?.take()
+    }
+}
+
+impl Drop for AppsLoader {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Default)]
 pub struct Hardware {
@@ -34,6 +88,7 @@ pub struct Hardware {
     links: Vec<route::Link>,
     pub hostname: String,
     pub apps: Vec<crystal_ui::apps::AppEntry>,
+    apps_loader: Option<AppsLoader>,
     power_events: Option<uevent::UeventSocket>,
     pub battery: Option<power::Battery>,
     pub charge_limit: Option<power::ChargeLimit>,
@@ -43,6 +98,7 @@ pub struct Hardware {
     pulse_events: Option<pulse::Subscription>,
     pub mixer: Option<pulse::Mixer>,
     pub mixer_error: Option<String>,
+    last_preview: Option<Instant>,
     local_time: Option<time::LocalTime>,
     pub native_mode: Option<String>,
     pub viewport: (u32, u32),
@@ -67,7 +123,11 @@ impl Hardware {
         fresh.viewport = self.viewport;
         *self = fresh;
         if matches!(page, "notifications" | "defaults") {
-            self.apps = crystal_ui::apps::discover_apps();
+            if deterministic() {
+                self.apps = crystal_ui::apps::discover_apps();
+            } else {
+                self.apps_loader = AppsLoader::start();
+            }
         }
         if deterministic() {
             return;
@@ -235,14 +295,23 @@ impl Hardware {
     }
 
     /// Applies a volume slider while it is dragged; the configuration is
-    /// written when it is released.
+    /// written when it is released. Throttled to avoid flooding PulseAudio IPC
+    /// on high-rate pointer motion.
     pub fn preview_level(&mut self, key: &str, percent: u8) -> io::Result<()> {
         if deterministic() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self
+            .last_preview
+            .is_some_and(|prev| now.saturating_duration_since(prev) < SLIDER_PREVIEW_INTERVAL)
+        {
             return Ok(());
         }
         let Some(mixer) = &self.mixer else {
             return Ok(());
         };
+        self.last_preview = Some(now);
         match key {
             "volume" => {
                 if let Some(sink) = mixer.sink() {
@@ -495,10 +564,12 @@ impl Hardware {
 
     fn read_power(&mut self) {
         if self.page == "battery" {
+            static EFFICIENCY_CORES: OnceLock<usize> = OnceLock::new();
             self.battery = power::battery();
             self.charge_limit = power::charge_limit();
             self.platform_profile = power::platform_profile();
-            self.efficiency_cores = crystal_sys::process::efficiency_core_count();
+            self.efficiency_cores =
+                *EFFICIENCY_CORES.get_or_init(crystal_sys::process::efficiency_core_count);
         }
         if self.page == "display" {
             self.brightness = power::brightness();
@@ -526,6 +597,9 @@ impl Hardware {
         }
         if let Some(updates) = &self.updates {
             sources.push(Source::new(UPDATES, updates.as_fd()));
+        }
+        if let Some(loader) = &self.apps_loader {
+            sources.push(Source::new(APPS, loader.waker.as_fd()));
         }
     }
 
@@ -589,8 +663,10 @@ impl Hardware {
                 }
                 if changed || self.pulse_events.is_none() {
                     self.read_mixer();
+                    true
+                } else {
+                    false
                 }
-                true
             }
             STORAGE => match self
                 .storage
@@ -618,6 +694,15 @@ impl Hardware {
                 }
                 None => false,
             },
+            APPS => {
+                if let Some(apps) = self.apps_loader.as_ref().and_then(AppsLoader::take) {
+                    self.apps = apps;
+                    self.apps_loader = None;
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if changed { Redraw::View } else { Redraw::None }

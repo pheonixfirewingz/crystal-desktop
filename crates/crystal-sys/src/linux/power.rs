@@ -220,6 +220,49 @@ pub fn set_platform_profile(low_power: bool) -> std::io::Result<()> {
     set_platform_profile_in_dir(Path::new("/sys/firmware/acpi"), low_power)
 }
 
+/// Triggers a machine power transition without requiring systemd.
+///
+/// For `Suspend`, writes `"mem\n"` directly to `/sys/power/state` when
+/// writable (returning `Ok(None)`), falling back to `zzz` or `systemctl
+/// suspend` if permission is denied. For `Reboot` and `PowerOff`, spawns
+/// the standard `reboot` / `poweroff` command (returning `Ok(Some(child))`
+/// so the caller can reap it).
+pub fn perform(action: crate::power::SystemAction) -> std::io::Result<Option<std::process::Child>> {
+    use crate::power::SystemAction;
+    match action {
+        SystemAction::Suspend => match std::fs::write("/sys/power/state", b"mem\n") {
+            Ok(()) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                spawn_first(&[&["zzz"], &["systemctl", "suspend"]]).map(Some)
+            }
+            Err(error) => Err(error),
+        },
+        SystemAction::Reboot => spawn_first(&[&["reboot"], &["systemctl", "reboot"]]).map(Some),
+        SystemAction::PowerOff => {
+            spawn_first(&[&["poweroff"], &["systemctl", "poweroff"]]).map(Some)
+        }
+    }
+}
+
+fn spawn_first(candidates: &[&[&str]]) -> std::io::Result<std::process::Child> {
+    let mut last_error = None;
+    for command in candidates {
+        let Some((program, args)) = command.split_first() else {
+            continue;
+        };
+        match std::process::Command::new(program).args(args).spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no system power command available",
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

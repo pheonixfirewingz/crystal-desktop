@@ -87,38 +87,110 @@ pub fn hero<M>(graphic: Node<M>, title: &str, subtitle: &str) -> Node<M> {
     .fill_width()
 }
 
-pub fn switch<M>(on: bool, msg: M) -> Node<M> {
-    let knob = Node::panel_box(
-        PanelBox::new(Node::column(Column::new(vec![])))
-            .with_background(if on {
-                ColorToken::OnAccent
-            } else {
-                ColorToken::Text2
-            })
-            .with_radii(Radii::uniform(8.0)),
-    )
-    .width_px(16.0)
-    .height_px(16.0);
-    Node::panel_box(
-        PanelBox::new(
-            Node::stack(
-                Stack::new(vec![knob])
-                    .with_align(if on { Align::End } else { Align::Start }, Align::Center),
-            )
-            .fill_width()
-            .fill_height(),
-        )
-        .with_background(if on {
-            ColorToken::Accent
-        } else {
-            ColorToken::Press
-        })
-        .with_radii(Radii::uniform(12.0))
-        .with_padding(Insets::all(3.0)),
-    )
+fn lerp_premul(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let ch = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 255) as f32;
+        let cb = ((b >> shift) & 255) as f32;
+        ((ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32) << shift
+    };
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SwitchTrack {
+    progress: f32,
+}
+
+impl crate::widgets::CustomWidget for SwitchTrack {
+    fn tag(&self) -> u64 {
+        0x5357
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn diff(
+        &self,
+        next: &dyn crate::widgets::CustomWidget,
+        _: crate::geom::Rect,
+    ) -> crate::widgets::CustomDiff {
+        use crate::widgets::CustomDiff;
+        match next.as_any().downcast_ref::<Self>() {
+            Some(other) if (other.progress - self.progress).abs() <= f32::EPSILON => {
+                CustomDiff::None
+            }
+            _ => CustomDiff::PaintAll,
+        }
+    }
+    fn measure(
+        &self,
+        c: crate::geom::Constraints,
+        _: crate::geom::Scale,
+        _: crate::event::Breakpoint,
+        _: &crate::text::TextEngine,
+        _: &crate::theme::Theme,
+    ) -> crate::geom::Size {
+        c.constrain(crate::geom::Size::new(38.0, 22.0))
+    }
+    fn paint(
+        &self,
+        canvas: &mut crystal_renderer::Canvas<'_>,
+        rect: crate::geom::Rect,
+        scale: crate::geom::Scale,
+        _: crate::event::Breakpoint,
+        _: &crate::tree::WidgetState,
+        theme: &crate::theme::Theme,
+        _: &mut crate::text::TextEngine,
+        _: &mut crate::icon::IconCache,
+    ) {
+        let p = self.progress.clamp(0.0, 1.0);
+        let track_color = lerp_premul(
+            theme.color(ColorToken::Press),
+            theme.color(ColorToken::Accent),
+            p,
+        );
+        let knob_color = lerp_premul(
+            theme.color(ColorToken::Text2),
+            theme.color(ColorToken::OnAccent),
+            p,
+        );
+        canvas.rounded_fill_corners(
+            scale.to_physical_rect(rect),
+            Radii::uniform(12.0).to_physical(scale),
+            track_color,
+        );
+        let travel = (rect.width - 6.0 - 16.0).max(0.0);
+        let knob = crate::geom::Rect::new(
+            rect.x + 3.0 + travel * p,
+            rect.y + (rect.height - 16.0) * 0.5,
+            16.0,
+            16.0,
+        );
+        canvas.rounded_fill_corners(
+            scale.to_physical_rect(knob),
+            Radii::uniform(8.0).to_physical(scale),
+            knob_color,
+        );
+    }
+}
+
+pub fn switch_animated<M>(progress: f32, msg: M) -> Node<M> {
+    Node::custom(std::sync::Arc::new(SwitchTrack {
+        progress: progress.clamp(0.0, 1.0),
+    }))
     .width_px(38.0)
     .height_px(22.0)
     .on_click(msg)
+}
+
+pub fn switch<M>(on: bool, msg: M) -> Node<M> {
+    switch_animated(if on { 1.0 } else { 0.0 }, msg)
 }
 
 pub fn select<M>(current: &str, open: M) -> Node<M> {

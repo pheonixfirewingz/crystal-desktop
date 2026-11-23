@@ -175,9 +175,15 @@ decodes raw filesystem path bytes for freedesktop Trash metadata without a
 UTF-8 conversion. `DirectoryWatcher` also subscribes to deletes, moves out,
 attribute changes, and moves or deletions of the watched directory.
 
-`power::{battery, brightness, set_brightness}` reads the Linux
-`power_supply` and `backlight` classes and writes the first backlight's
-brightness. LunaOS needs battery telemetry and a display backlight service.
+`power::{battery, brightness, set_brightness, perform}` reads the Linux
+`power_supply` and `backlight` classes, writes the first backlight's
+brightness, and performs suspend (`/sys/power/state`) / reboot / power-off
+transitions. LunaOS needs battery telemetry, a display backlight service, and
+power-transition syscalls.
+
+`auth::{current_username, verify_password}` resolves the active user via
+`getpwuid_r` and verifies passwords through runtime-loaded `libpam.so.0` for
+the compositor's built-in lock screen. LunaOS needs a user credential check.
 
 `route::{Monitor, links, hostname}` provides a pollable Linux rtnetlink
 subscription for link and IPv4/IPv6 address changes, a bounded interface

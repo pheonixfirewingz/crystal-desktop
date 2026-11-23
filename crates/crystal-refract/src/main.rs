@@ -1,5 +1,8 @@
 //! Refract settings application and atomic command-line configuration editor.
-use crystal_config::{ConfigStore, MAX_BLUR, WallpaperPreset, config_path};
+use crystal_config::{
+    ConfigStore, MAX_BLUR, WallpaperPreset, WallpaperRule, WallpaperWindow, config_path,
+    discover_wallpapers_in_dir,
+};
 mod gui;
 mod hardware;
 mod live;
@@ -56,6 +59,80 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--clear-wallpaper" => {
                 config.wallpaper = WallpaperPreset::Aurora.as_str().into();
+                changed = true;
+            }
+            "--wallpaper-schedule" => {
+                config.wallpaper_schedule.enabled = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err("--wallpaper-schedule requires on or off".into()),
+                };
+                changed = true;
+            }
+            "--add-wallpaper-rule" => {
+                let spec = args.next().ok_or(
+                    "--add-wallpaper-rule requires SPEC (e.g. season:autumn, holiday:christmas, date:12-01..12-26, time:20:00..06:00) and WALLPAPER",
+                )?;
+                let wallpaper = args
+                    .next()
+                    .ok_or("--add-wallpaper-rule requires a preset name or PNG path")?;
+                let (custom_name, window_spec) = match spec.split_once('@') {
+                    Some((name, rest)) if !name.trim().is_empty() => {
+                        (Some(name.trim().to_owned()), rest)
+                    }
+                    _ => (None, spec.as_str()),
+                };
+                let when = WallpaperWindow::parse_spec(window_spec)?;
+                let name = custom_name.unwrap_or_else(|| when.default_name());
+                if !config.wallpaper_schedule.upsert_rule(WallpaperRule {
+                    name,
+                    when,
+                    wallpaper,
+                    enabled: true,
+                }) {
+                    return Err("maximum number of scheduled wallpaper rules reached (32)".into());
+                }
+                config.wallpaper_schedule.enabled = true;
+                changed = true;
+            }
+            "--remove-wallpaper-rule" => {
+                let target = args
+                    .next()
+                    .ok_or("--remove-wallpaper-rule requires a rule name or 0-based index")?;
+                if let Ok(index) = target.parse::<usize>()
+                    && index < config.wallpaper_schedule.rules.len()
+                {
+                    config.wallpaper_schedule.rules.remove(index);
+                } else {
+                    config
+                        .wallpaper_schedule
+                        .rules
+                        .retain(|rule| !rule.name.eq_ignore_ascii_case(&target));
+                }
+                changed = true;
+            }
+            "--clear-wallpaper-rules" => {
+                config.wallpaper_schedule.rules.clear();
+                config.wallpaper_schedule.enabled = false;
+                changed = true;
+            }
+            "--import-wallpapers" => {
+                let dir = args
+                    .next()
+                    .ok_or("--import-wallpapers requires a directory path")?;
+                let path = crystal_ui::wallpaper::expand_home(&dir);
+                let discovered = discover_wallpapers_in_dir(&path);
+                if discovered.is_empty() {
+                    return Err(format!(
+                        "no holiday or season PNG wallpapers found in {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                for rule in discovered {
+                    let _ = config.wallpaper_schedule.upsert_rule(rule);
+                }
+                config.wallpaper_schedule.enabled = true;
                 changed = true;
             }
             "--animations" => {
@@ -122,7 +199,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
+                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
                 );
                 return Ok(());
             }

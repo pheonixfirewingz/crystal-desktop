@@ -1011,7 +1011,17 @@ impl TextField {
 
     /// Takes the text out, leaving the field empty.
     pub fn take_text(&self) -> String {
-        let mut state = self.0.0.lock().unwrap();
+        let mut guard = self.0.0.lock().unwrap();
+        let state = &mut *guard;
+        if state.masked {
+            for change in state.undo.iter_mut().chain(state.redo.iter_mut()) {
+                for text in [&mut change.removed, &mut change.inserted] {
+                    let mut bytes = std::mem::take(text).into_bytes();
+                    bytes.iter_mut().for_each(|byte| *byte = 0);
+                    std::hint::black_box(&bytes);
+                }
+            }
+        }
         state.undo.clear();
         state.redo.clear();
         state.history_bytes = 0;

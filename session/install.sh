@@ -27,4 +27,11 @@ if [ "${1:-}" = "--system" ]; then
     sed "s|@SESSION@|$HOME/.local/bin/crystal-session|" session/crystal.desktop |
         sudo install -m 644 /dev/stdin /usr/share/wayland-sessions/crystal.desktop
     echo "registered /usr/share/wayland-sessions/crystal.desktop"
+    sudo install -m 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
+    sudo udevadm control --reload-rules >/dev/null 2>&1 || true
+    sudo udevadm trigger --subsystem-match=backlight >/dev/null 2>&1 || true
+    if [ -e /sys/power/state ]; then
+        sudo chgrp video /sys/power/state && sudo chmod g+w /sys/power/state
+    fi
+    echo "installed /etc/udev/rules.d/90-crystal-power.rules (video group)"
 fi

@@ -80,6 +80,7 @@ pub mod protocol {
     pub const SHELL_REQ_CLIPBOARD_PIN: u16 = 16;
     pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
     pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
+    pub const SHELL_REQ_LOCK: u16 = 19;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -125,6 +126,7 @@ pub mod protocol {
         (SHELL_REQ_CLIPBOARD_PIN, "clipboard_pin"),
         (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
         (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
+        (SHELL_REQ_LOCK, "lock"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -376,6 +378,7 @@ struct InputHub {
     /// toggles the start menu.
     super_tap: bool,
     logout_requested: bool,
+    lock_requested: bool,
     restore_positions: HashMap<(u64, u32), (i32, i32)>,
     wm: WindowManager,
     /// The phone app switcher while it is open.
@@ -1399,6 +1402,10 @@ impl InnerServer {
     pub fn take_logout_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().logout_requested)
     }
+
+    pub fn take_lock_request(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().lock_requested)
+    }
     pub fn take_terminal_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().terminal_requested)
     }
@@ -2088,6 +2095,11 @@ impl InnerServer {
                     if key == 18 {
                         close_panel(&mut hub);
                         hub.files_requested = true;
+                        return;
+                    }
+                    if key == 38 {
+                        close_panel(&mut hub);
+                        hub.lock_requested = true;
                         return;
                     }
                     if key == 46 {
@@ -5683,6 +5695,10 @@ fn dispatch(
             }
             if message.opcode == protocol::SHELL_REQ_LOGOUT {
                 context.input.lock().unwrap().logout_requested = true;
+                return Ok(());
+            }
+            if message.opcode == protocol::SHELL_REQ_LOCK {
+                context.input.lock().unwrap().lock_requested = true;
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_READY {

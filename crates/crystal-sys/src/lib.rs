@@ -618,11 +618,23 @@ pub mod route {
     }
 }
 
+pub mod auth {
+    pub use crate::platform::auth::{current_username, verify_password};
+}
+
 pub mod power {
     pub use crate::platform::power::{
-        backlight, battery, brightness, charge_limit, platform_profile, set_brightness,
+        backlight, battery, brightness, charge_limit, perform, platform_profile, set_brightness,
         set_charge_limit, set_platform_profile,
     };
+
+    /// Machine-wide power transition requested from the shell.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SystemAction {
+        Suspend,
+        Reboot,
+        PowerOff,
+    }
 
     /// Firmware/ACPI platform power profile (`low-power`, `balanced`, `performance`).
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1508,7 +1520,10 @@ mod parity {
             let _: fn() -> io::Result<String> = b::route::hostname;
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;
             let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
+            let _: fn() -> io::Result<String> = b::auth::current_username;
+            let _: fn(&str, &str) -> io::Result<bool> = b::auth::verify_password;
             let _: fn() -> Option<crate::power::Battery> = b::power::battery;
+            let _: fn(crate::power::SystemAction) -> io::Result<Option<Child>> = b::power::perform;
             let _: fn() -> io::Result<crate::system::CpuTimes> = b::system::cpu_times;
             let _: fn() -> io::Result<Vec<crate::system::CpuTimes>> = b::system::per_cpu_times;
             let _: fn() -> io::Result<crate::system::Memory> = b::system::memory;

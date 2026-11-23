@@ -1,53 +1,13 @@
-//! Small system-bus services: the backlight and sleep inhibitors through
-//! logind, and the time zone and network time through timedated.
+//! Small system-bus services: backlight fallback through logind when sysfs
+//! is not writable, and the time zone and network time through timedated.
 use super::bus::{Bus, Kind, Message, PROPERTIES, error_of};
 use super::value::Value;
-use crystal_sys::fd::OwnedFd;
 use std::io;
 
 const LOGIN: &str = "org.freedesktop.login1";
-const LOGIN_PATH: &str = "/org/freedesktop/login1";
-const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const TIMEDATE: &str = "org.freedesktop.timedate1";
 const TIMEDATE_PATH: &str = "/org/freedesktop/timedate1";
-
-/// Acquires a systemd-logind block inhibitor for idle and system sleep.
-/// Keeping the returned descriptor open holds the lock with zero wakeups;
-/// dropping it releases the lock immediately.
-pub fn inhibit_sleep(who: &str, why: &str) -> io::Result<OwnedFd> {
-    let mut bus = Bus::open_with_fds(super::BusKind::System)?;
-    let args = [
-        Value::str("idle:sleep"),
-        Value::str(who),
-        Value::str(why),
-        Value::str("block"),
-    ];
-    let (reply, mut fds) = bus.call_wait_with_fds(
-        LOGIN,
-        LOGIN_PATH,
-        MANAGER,
-        "Inhibit",
-        &args,
-        std::time::Duration::from_secs(2),
-    )?;
-    let index = match reply.args.first() {
-        Some(Value::Fd(index)) => *index as usize,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "logind Inhibit did not return a file descriptor",
-            ));
-        }
-    };
-    if index >= fds.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "logind Inhibit descriptor index out of range",
-        ));
-    }
-    Ok(fds.swap_remove(index))
-}
 
 /// Sets the backlight to `percent`. The sysfs node is written directly when
 /// this user may; otherwise logind sets it for the active session (no

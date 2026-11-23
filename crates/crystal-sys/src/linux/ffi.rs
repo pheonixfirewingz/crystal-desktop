@@ -185,9 +185,31 @@ pub struct Statvfs {
     pub spare: [i32; 6],
 }
 
+/// glibc `struct passwd`.
+#[repr(C)]
+pub struct Passwd {
+    pub pw_name: *mut c_char,
+    pub pw_passwd: *mut c_char,
+    pub pw_uid: u32,
+    pub pw_gid: u32,
+    pub pw_gecos: *mut c_char,
+    pub pw_dir: *mut c_char,
+    pub pw_shell: *mut c_char,
+}
+
 unsafe extern "C" {
     pub fn dlopen(filename: *const c_char, flags: i32) -> *mut std::ffi::c_void;
     pub fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void;
+    pub fn dlclose(handle: *mut std::ffi::c_void) -> i32;
+    pub fn calloc(nmemb: usize, size: usize) -> *mut std::ffi::c_void;
+    pub fn free(ptr: *mut std::ffi::c_void);
+    pub fn getpwuid_r(
+        uid: u32,
+        pwd: *mut Passwd,
+        buf: *mut c_char,
+        buflen: usize,
+        result: *mut *mut Passwd,
+    ) -> i32;
     pub fn sendmsg(fd: i32, message: *const Msghdr, flags: i32) -> isize;
     pub fn recvmsg(fd: i32, message: *mut Msghdr, flags: i32) -> isize;
     pub fn memfd_create(name: *const c_char, flags: u32) -> i32;

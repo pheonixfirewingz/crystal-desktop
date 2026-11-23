@@ -204,6 +204,13 @@ pub struct Prompt<M> {
 
 impl<M: Clone> Prompt<M> {
     pub fn view(self, viewport: Size, breakpoint: Breakpoint) -> Node<M> {
+        self.view_animated(viewport, breakpoint, 1.0)
+    }
+
+    /// Renders the modal prompt at entrance progress `0.0..=1.0` (ramping scrim
+    /// opacity and gliding the card 14px into place).
+    pub fn view_animated(self, viewport: Size, breakpoint: Breakpoint, progress: f32) -> Node<M> {
+        let progress = progress.clamp(0.0, 1.0);
         let width = (viewport.width - 16.0).max(0.0);
         let (width, y) = if breakpoint == Breakpoint::Compact {
             (width, 64.0_f32.min(viewport.height / 4.0))
@@ -249,8 +256,12 @@ impl<M: Clone> Prompt<M> {
         .on_click(self.inside);
         Node::stack(
             Stack::new(vec![
-                scrim(0.38, self.cancel.1),
-                placed(card, (viewport.width - width) * 0.5, y),
+                scrim(0.38 * progress, self.cancel.1),
+                placed(
+                    card,
+                    (viewport.width - width) * 0.5,
+                    y + (1.0 - progress) * 14.0,
+                ),
             ])
             .with_align(Align::Stretch, Align::Stretch),
         )

@@ -1,4 +1,7 @@
 //! Crystal's validated schema-v1 configuration and atomic persistence.
+mod schedule;
+pub use schedule::*;
+
 use serde_json::{Value, json};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -76,6 +79,8 @@ pub struct Config {
     pub schema_version: u64,
     pub accent: String,
     pub wallpaper: String,
+    /// Optional time/date/holiday/season wallpaper overrides.
+    pub wallpaper_schedule: WallpaperSchedule,
     pub blur: u8,
     pub animations: bool,
     pub desktop_snap_to_grid: bool,
@@ -237,6 +242,7 @@ impl Default for Config {
             schema_version: SCHEMA_VERSION,
             accent: "system".into(),
             wallpaper: WallpaperPreset::Aurora.as_str().into(),
+            wallpaper_schedule: WallpaperSchedule::default(),
             blur: DEFAULT_BLUR,
             animations: true,
             desktop_snap_to_grid: false,
@@ -329,6 +335,7 @@ impl Config {
         let notifications = parse_notifications(object)?;
         let taskbar_pins = parse_taskbar_pins(object)?;
         let runners = parse_runners(object)?;
+        let wallpaper_schedule = schedule::parse_wallpaper_schedule(object)?;
         let preferences = match object.get("preferences") {
             None => Default::default(),
             Some(Value::Object(values)) if values.len() <= 128 => values
@@ -354,6 +361,7 @@ impl Config {
             schema_version,
             accent,
             wallpaper,
+            wallpaper_schedule,
             blur: blur as u8,
             animations,
             desktop_snap_to_grid,
@@ -371,6 +379,7 @@ impl Config {
             "schema_version": self.schema_version,
             "accent": self.accent,
             "wallpaper": self.wallpaper,
+            "wallpaper_schedule": schedule::serialize_wallpaper_schedule(&self.wallpaper_schedule),
             "blur": self.blur,
             "animations": self.animations,
             "desktop_snap_to_grid": self.desktop_snap_to_grid,
@@ -636,6 +645,23 @@ impl Config {
     /// Returns the matching built-in wallpaper preset, or `None` for a custom PNG path.
     pub fn wallpaper_preset(&self) -> Option<WallpaperPreset> {
         WallpaperPreset::parse(&self.wallpaper)
+    }
+
+    /// Returns the active scheduled wallpaper rule for `now`, if scheduling is
+    /// enabled and a rule matches.
+    pub fn active_wallpaper_rule(
+        &self,
+        now: Option<crystal_sys::time::LocalTime>,
+    ) -> Option<(usize, &WallpaperRule)> {
+        now.and_then(|time| self.wallpaper_schedule.active_rule(time))
+    }
+
+    /// Returns the wallpaper that should currently be displayed for `now`:
+    /// the highest-priority matching scheduled rule when enabled, otherwise
+    /// the default [`Config::wallpaper`].
+    pub fn effective_wallpaper(&self, now: Option<crystal_sys::time::LocalTime>) -> &str {
+        self.active_wallpaper_rule(now)
+            .map_or(self.wallpaper.as_str(), |(_, rule)| rule.wallpaper.as_str())
     }
 }
 

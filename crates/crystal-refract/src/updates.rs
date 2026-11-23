@@ -71,12 +71,23 @@ pub struct PendingUpdate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledPackage {
     pub name: String,
-    /// Package identifier passed to the package manager (same as `name` for
-    /// pacman/APT/DNF; the Flatpak application ID for Flatpak apps).
+    /// Package identifier passed to the package manager when different from
+    /// `name` (e.g. Flatpak application ID); empty for native packages where
+    /// the identifier equals `name` to avoid duplicating up to 5,000 strings.
     pub id: String,
     pub version: String,
     /// `"System"`, `"AUR"`, or `"Flatpak"`.
     pub source: &'static str,
+}
+
+impl InstalledPackage {
+    pub fn package_id(&self) -> &str {
+        if self.id.is_empty() {
+            &self.name
+        } else {
+            &self.id
+        }
+    }
 }
 
 /// Snapshot of detected package managers, pending updates, and installed apps.
@@ -105,8 +116,17 @@ impl UpdateSnapshot {
         self.pending.iter().any(|u| u.source == "Flatpak")
     }
 
-    pub fn count_installed_source(&self, source: &str) -> usize {
-        self.installed.iter().filter(|p| p.source == source).count()
+    pub fn installed_source_counts(&self) -> (usize, usize, usize) {
+        let (mut system, mut aur, mut flatpak) = (0, 0, 0);
+        for pkg in &self.installed {
+            match pkg.source {
+                "System" => system += 1,
+                "AUR" => aur += 1,
+                "Flatpak" => flatpak += 1,
+                _ => {}
+            }
+        }
+        (system, aur, flatpak)
     }
 }
 
@@ -119,9 +139,55 @@ pub enum Activity {
     Uninstalling,
 }
 
+/// A password buffer that overwrites its memory with zeroes when dropped and
+/// never formats its contents in `Debug`.
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString([redacted])")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.iter_mut().for_each(|byte| *byte = 0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+/// Returned when an operation needs an administrator password (either because
+/// the entered password was rejected or a system Flatpak needed elevation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthRetry {
+    Update {
+        count: usize,
+        error: Option<String>,
+    },
+    Uninstall {
+        name: String,
+        id: String,
+        source: &'static str,
+        error: Option<String>,
+    },
+}
+
 struct WorkerOutput {
-    snapshot: UpdateSnapshot,
+    snapshot: Option<UpdateSnapshot>,
+    installed_only: Option<(Vec<InstalledPackage>, usize)>,
     status: Option<String>,
+    auth_retry: Option<AuthRetry>,
 }
 
 /// Live software-update state held only while the Software Update page is open.
@@ -130,6 +196,7 @@ pub struct Updates {
     pub activity: Activity,
     /// Latest progress line from a running update (e.g. `"upgrading linux…"`).
     pub current_progress: Option<String>,
+    auth_retry: Option<AuthRetry>,
     waker: Arc<Waker>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<String>>>,
@@ -143,6 +210,7 @@ impl Updates {
             snapshot: UpdateSnapshot::default(),
             activity: Activity::Idle,
             current_progress: None,
+            auth_retry: None,
             waker,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(None)),
@@ -152,8 +220,16 @@ impl Updates {
         if let Some(cached) = updates_cache_path().and_then(|p| load_updates_cache(&p))
             && cached.checked_at.is_some_and(|t| is_cache_fresh(t, now))
         {
-            updates.snapshot = cached.clone();
-            updates.start_job(Job::LoadInstalledOnly(cached), Activity::Idle);
+            let manager = cached.manager;
+            let has_flatpak = cached.has_flatpak;
+            updates.snapshot = cached;
+            updates.start_job(
+                Job::LoadInstalledOnly {
+                    manager,
+                    has_flatpak,
+                },
+                Activity::Idle,
+            );
             return Some(updates);
         }
         updates.check();
@@ -165,9 +241,10 @@ impl Updates {
         self.start_job(Job::Check, Activity::Checking);
     }
 
-    /// Runs system/Flatpak updates via `pkexec` (falling back to Onyx terminal
-    /// when no graphical polkit agent is available or AUR updates are present).
-    pub fn run_updates(&mut self) {
+    /// Runs system/Flatpak updates using `sudo` when an administrator password
+    /// is provided (falling back to `pkexec --disable-internal-agent` or Onyx
+    /// terminal when `sudo` is unavailable or AUR updates are present).
+    pub fn run_updates(&mut self, password: Option<SecretString>) {
         self.start_job(
             Job::Install {
                 manager: self.snapshot.manager,
@@ -175,6 +252,8 @@ impl Updates {
                 has_system: self.snapshot.has_system_updates(),
                 has_aur: self.snapshot.has_aur_updates(),
                 has_flatpak: self.snapshot.has_flatpak_updates(),
+                count: self.snapshot.pending.len(),
+                password,
             },
             Activity::Updating,
         );
@@ -193,25 +272,37 @@ impl Updates {
         );
     }
 
-    /// Uninstalls one installed package or Flatpak app via `pkexec` / `flatpak`
-    /// (falling back to Onyx terminal when no graphical polkit agent answers)
+    /// Uninstalls one installed package or Flatpak app using `sudo` when an
+    /// administrator password is provided (or `flatpak` directly for user apps),
     /// and rescans once finished.
-    pub fn uninstall_package(&mut self, name: String, id: String, source: &'static str) {
+    pub fn uninstall_package(
+        &mut self,
+        name: String,
+        id: String,
+        source: &'static str,
+        password: Option<SecretString>,
+    ) {
         self.start_job(
             Job::Uninstall {
                 manager: self.snapshot.manager,
                 name,
                 id,
                 source,
+                password,
             },
             Activity::Uninstalling,
         );
+    }
+
+    pub fn take_auth_retry(&mut self) -> Option<AuthRetry> {
+        self.auth_retry.take()
     }
 
     fn start_job(&mut self, job: Job, activity: Activity) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.current_progress = None;
+        self.auth_retry = None;
         if let Ok(mut slot) = self.progress.lock() {
             *slot = None;
         }
@@ -235,15 +326,23 @@ impl Updates {
                             let _ = save_updates_cache(&path, &snapshot);
                         }
                         WorkerOutput {
-                            snapshot,
+                            snapshot: Some(snapshot),
+                            installed_only: None,
                             status: None,
+                            auth_retry: None,
                         }
                     }
-                    Job::LoadInstalledOnly(mut cached) => {
-                        collect_installed(&cancel, &mut cached);
+                    Job::LoadInstalledOnly {
+                        manager,
+                        has_flatpak,
+                    } => {
+                        let (installed, total_installed) =
+                            collect_installed(&cancel, manager, has_flatpak);
                         WorkerOutput {
-                            snapshot: cached,
+                            snapshot: None,
+                            installed_only: Some((installed, total_installed)),
                             status: None,
+                            auth_retry: None,
                         }
                     }
                     Job::Install {
@@ -252,25 +351,41 @@ impl Updates {
                         has_system,
                         has_aur,
                         has_flatpak,
+                        count,
+                        password,
                     } => {
-                        let status = execute_updates(
+                        let outcome = execute_updates(
                             manager,
                             aur_helper.as_deref(),
                             has_system,
                             has_aur,
                             has_flatpak,
+                            count,
+                            password,
                             &progress,
                             &waker,
                         );
-                        let snapshot = collect_snapshot(&cancel);
-                        if !cancel.load(Ordering::Relaxed)
-                            && let Some(path) = updates_cache_path()
-                        {
-                            let _ = save_updates_cache(&path, &snapshot);
-                        }
-                        WorkerOutput {
-                            snapshot,
-                            status: Some(status),
+                        match outcome {
+                            ExecOutcome::Done(status) => {
+                                let snapshot = collect_snapshot(&cancel);
+                                if !cancel.load(Ordering::Relaxed)
+                                    && let Some(path) = updates_cache_path()
+                                {
+                                    let _ = save_updates_cache(&path, &snapshot);
+                                }
+                                WorkerOutput {
+                                    snapshot: Some(snapshot),
+                                    installed_only: None,
+                                    status: Some(status),
+                                    auth_retry: None,
+                                }
+                            }
+                            ExecOutcome::NeedsAuth(retry) => WorkerOutput {
+                                snapshot: None,
+                                installed_only: None,
+                                status: None,
+                                auth_retry: Some(retry),
+                            },
                         }
                     }
                     Job::InstallInTerminal {
@@ -287,8 +402,10 @@ impl Updates {
                             let _ = save_updates_cache(&path, &snapshot);
                         }
                         WorkerOutput {
-                            snapshot,
+                            snapshot: Some(snapshot),
+                            installed_only: None,
                             status: Some(status),
+                            auth_retry: None,
                         }
                     }
                     Job::Uninstall {
@@ -296,18 +413,32 @@ impl Updates {
                         name,
                         id,
                         source,
+                        password,
                     } => {
-                        let status =
-                            execute_uninstall(manager, &name, &id, source, &progress, &waker);
-                        let snapshot = collect_snapshot(&cancel);
-                        if !cancel.load(Ordering::Relaxed)
-                            && let Some(path) = updates_cache_path()
-                        {
-                            let _ = save_updates_cache(&path, &snapshot);
-                        }
-                        WorkerOutput {
-                            snapshot,
-                            status: Some(status),
+                        let outcome = execute_uninstall(
+                            manager, &name, &id, source, password, &progress, &waker,
+                        );
+                        match outcome {
+                            ExecOutcome::Done(status) => {
+                                let snapshot = collect_snapshot(&cancel);
+                                if !cancel.load(Ordering::Relaxed)
+                                    && let Some(path) = updates_cache_path()
+                                {
+                                    let _ = save_updates_cache(&path, &snapshot);
+                                }
+                                WorkerOutput {
+                                    snapshot: Some(snapshot),
+                                    installed_only: None,
+                                    status: Some(status),
+                                    auth_retry: None,
+                                }
+                            }
+                            ExecOutcome::NeedsAuth(retry) => WorkerOutput {
+                                snapshot: None,
+                                installed_only: None,
+                                status: None,
+                                auth_retry: Some(retry),
+                            },
                         }
                     }
                 };
@@ -340,7 +471,14 @@ impl Updates {
         }
         let next = self.result.lock().ok().and_then(|mut slot| slot.take());
         if let Some(output) = next {
-            self.snapshot = output.snapshot;
+            if let Some(snapshot) = output.snapshot {
+                self.snapshot = snapshot;
+            }
+            if let Some((installed, total_installed)) = output.installed_only {
+                self.snapshot.installed = installed;
+                self.snapshot.total_installed = total_installed;
+            }
+            self.auth_retry = output.auth_retry;
             self.activity = Activity::Idle;
             self.current_progress = None;
             (true, output.status)
@@ -367,13 +505,18 @@ impl Drop for Updates {
 
 enum Job {
     Check,
-    LoadInstalledOnly(UpdateSnapshot),
+    LoadInstalledOnly {
+        manager: Option<PackageManager>,
+        has_flatpak: bool,
+    },
     Install {
         manager: Option<PackageManager>,
         aur_helper: Option<String>,
         has_system: bool,
         has_aur: bool,
         has_flatpak: bool,
+        count: usize,
+        password: Option<SecretString>,
     },
     InstallInTerminal {
         manager: Option<PackageManager>,
@@ -385,7 +528,65 @@ enum Job {
         name: String,
         id: String,
         source: &'static str,
+        password: Option<SecretString>,
     },
+}
+
+enum ExecOutcome {
+    Done(String),
+    NeedsAuth(AuthRetry),
+}
+
+const TRUSTED_BIN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Resolves a privileged executable strictly from root-owned, non-writable
+/// system binary directories so a user-controlled `$PATH` cannot hijack `sudo`,
+/// `pkexec`, or package managers.
+fn resolve_trusted_binary(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    for dir in TRUSTED_BIN_DIRS {
+        let candidate = PathBuf::from(dir).join(name);
+        if is_trusted_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_trusted_executable(path: &std::path::Path) -> bool {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    if !meta.is_file() || !crystal_sys::fs::is_executable(&meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return false;
+        }
+        let Some(parent) = canonical.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = std::fs::metadata(parent) else {
+            return false;
+        };
+        if parent_meta.uid() != 0 || (parent_meta.mode() & 0o022) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when a trusted, root-owned `sudo` binary is available.
+pub fn has_sudo() -> bool {
+    resolve_trusted_binary("sudo").is_some()
 }
 
 fn now_unix_secs() -> u64 {
@@ -640,55 +841,61 @@ pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Populates only the fast local installed-packages list onto `snapshot`
-/// without making any network calls.
-fn collect_installed(cancel: &AtomicBool, snapshot: &mut UpdateSnapshot) {
-    snapshot.installed.clear();
-    snapshot.total_installed = 0;
+/// Populates only the fast local installed-packages list without making any
+/// network calls.
+fn collect_installed(
+    cancel: &AtomicBool,
+    manager: Option<PackageManager>,
+    has_flatpak: bool,
+) -> (Vec<InstalledPackage>, usize) {
+    let mut installed = Vec::new();
+    let mut total_installed = 0;
     if cancel.load(Ordering::Relaxed) {
-        return;
+        return (installed, total_installed);
     }
-    match snapshot.manager {
+    match manager {
         Some(PackageManager::Pacman) => {
-            let foreign: HashSet<String> = run_capture("pacman", &["-Qqm"])
-                .map(|(_, out, _)| out.lines().map(str::to_owned).collect())
+            let foreign_out = run_capture("pacman", &["-Qqm"])
+                .map(|(_, out, _)| out)
                 .unwrap_or_default();
+            let foreign: HashSet<&str> = foreign_out.lines().collect();
             if let Ok((0, out, _)) = run_capture("pacman", &["-Qe"]) {
-                snapshot
-                    .installed
-                    .extend(parse_pacman_installed(&out, &foreign));
+                installed.extend(parse_pacman_installed(&out, &foreign));
             }
             if let Ok((0, out, _)) = run_capture("pacman", &["-Qq"]) {
-                snapshot.total_installed = out.lines().filter(|l| !l.is_empty()).count();
+                total_installed = out.lines().filter(|l| !l.is_empty()).count();
             }
         }
         Some(PackageManager::Apt) => {
             if let Ok((0, out, _)) =
                 run_capture("dpkg-query", &["-W", "-f=${Package}\t${Version}\n"])
             {
-                let mut all = parse_tab_installed(&out, "System");
-                snapshot.total_installed = all.len();
-                if let Ok((0, manual_out, _)) = run_capture("apt-mark", &["showmanual"]) {
-                    let manual: HashSet<&str> = manual_out.lines().collect();
-                    all.retain(|p| manual.contains(p.name.as_str()));
-                }
-                all.truncate(MAX_OUTPUT_PACKAGES);
-                snapshot.installed.extend(all);
+                let manual_out = run_capture("apt-mark", &["showmanual"])
+                    .ok()
+                    .filter(|(code, _, _)| *code == 0)
+                    .map(|(_, out, _)| out);
+                let manual: Option<HashSet<&str>> =
+                    manual_out.as_deref().map(|s| s.lines().collect());
+                total_installed = out.lines().filter(|l| !l.trim().is_empty()).count();
+                installed.extend(
+                    parse_tab_installed_filtered(&out, "System", manual.as_ref())
+                        .take(MAX_OUTPUT_PACKAGES),
+                );
             }
         }
         Some(PackageManager::Dnf) => {
             if let Ok((0, out, _)) =
                 run_capture("rpm", &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
             {
-                let mut all = parse_tab_installed(&out, "System");
-                snapshot.total_installed = all.len();
-                all.truncate(MAX_OUTPUT_PACKAGES);
-                snapshot.installed.extend(all);
+                total_installed = out.lines().filter(|l| !l.trim().is_empty()).count();
+                installed.extend(
+                    parse_tab_installed_filtered(&out, "System", None).take(MAX_OUTPUT_PACKAGES),
+                );
             }
         }
         None => {}
     }
-    if snapshot.has_flatpak
+    if has_flatpak
         && !cancel.load(Ordering::Relaxed)
         && let Ok((0, out, _)) = run_capture(
             "flatpak",
@@ -696,11 +903,17 @@ fn collect_installed(cancel: &AtomicBool, snapshot: &mut UpdateSnapshot) {
         )
     {
         let flatpaks = parse_flatpak_installed(&out);
-        snapshot.total_installed = snapshot.total_installed.saturating_add(flatpaks.len());
-        snapshot.installed.extend(flatpaks);
+        total_installed = total_installed.saturating_add(flatpaks.len());
+        installed.extend(flatpaks);
     }
-    snapshot.installed.sort_by_key(|a| a.name.to_lowercase());
-    snapshot.installed.truncate(MAX_OUTPUT_PACKAGES);
+    installed.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    installed.truncate(MAX_OUTPUT_PACKAGES);
+    installed.shrink_to_fit();
+    (installed, total_installed)
 }
 
 fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
@@ -722,20 +935,13 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
         return snapshot;
     }
 
-    match manager {
-        Some(PackageManager::Pacman) => {
-            let foreign: HashSet<String> = run_capture("pacman", &["-Qqm"])
-                .map(|(_, out, _)| out.lines().map(str::to_owned).collect())
-                .unwrap_or_default();
-            if let Ok((0, out, _)) = run_capture("pacman", &["-Qe"]) {
-                snapshot
-                    .installed
-                    .extend(parse_pacman_installed(&out, &foreign));
-            }
-            if let Ok((0, out, _)) = run_capture("pacman", &["-Qq"]) {
-                snapshot.total_installed = out.lines().filter(|l| !l.is_empty()).count();
-            }
-            if !cancel.load(Ordering::Relaxed) {
+    let (installed, total_installed) = collect_installed(cancel, manager, has_flatpak);
+    snapshot.installed = installed;
+    snapshot.total_installed = total_installed;
+
+    if !cancel.load(Ordering::Relaxed) {
+        match manager {
+            Some(PackageManager::Pacman) => {
                 let updates_res = if command_exists("checkupdates") {
                     run_capture("checkupdates", &[])
                 } else {
@@ -757,90 +963,73 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
                     }
                     Err(e) => snapshot.error = Some(e.to_string()),
                 }
-            }
-            if let Some(helper) = &aur_helper
-                && !cancel.load(Ordering::Relaxed)
-                && let Ok((0, out, _)) = run_capture(helper, &["-Qua"])
-            {
-                snapshot.pending.extend(parse_pacman_updates(&out, "AUR"));
-            }
-        }
-        Some(PackageManager::Apt) => {
-            if let Ok((0, out, _)) =
-                run_capture("dpkg-query", &["-W", "-f=${Package}\t${Version}\n"])
-            {
-                let mut all = parse_tab_installed(&out, "System");
-                snapshot.total_installed = all.len();
-                if let Ok((0, manual_out, _)) = run_capture("apt-mark", &["showmanual"]) {
-                    let manual: HashSet<&str> = manual_out.lines().collect();
-                    all.retain(|p| manual.contains(p.name.as_str()));
+                if let Some(helper) = &aur_helper
+                    && !cancel.load(Ordering::Relaxed)
+                    && let Ok((0, out, _)) = run_capture(helper, &["-Qua"])
+                {
+                    snapshot.pending.extend(parse_pacman_updates(&out, "AUR"));
                 }
-                all.truncate(MAX_OUTPUT_PACKAGES);
-                snapshot.installed.extend(all);
             }
-            if !cancel.load(Ordering::Relaxed)
-                && let Ok((0, out, _)) = run_capture("apt", &["list", "--upgradable"])
-            {
-                snapshot.pending.extend(parse_apt_updates(&out));
+            Some(PackageManager::Apt) => {
+                if let Ok((0, out, _)) = run_capture("apt", &["list", "--upgradable"]) {
+                    snapshot.pending.extend(parse_apt_updates(&out));
+                }
             }
+            Some(PackageManager::Dnf) => {
+                if let Ok((100, out, _)) = run_capture("dnf", &["check-update", "-q"]) {
+                    snapshot.pending.extend(parse_dnf_updates(&out));
+                }
+            }
+            None => {}
         }
-        Some(PackageManager::Dnf) => {
-            if let Ok((0, out, _)) =
-                run_capture("rpm", &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
-            {
-                let mut all = parse_tab_installed(&out, "System");
-                snapshot.total_installed = all.len();
-                all.truncate(MAX_OUTPUT_PACKAGES);
-                snapshot.installed.extend(all);
-            }
-            if !cancel.load(Ordering::Relaxed)
-                && let Ok((100, out, _)) = run_capture("dnf", &["check-update", "-q"])
-            {
-                snapshot.pending.extend(parse_dnf_updates(&out));
-            }
-        }
-        None => {}
     }
 
-    if has_flatpak && !cancel.load(Ordering::Relaxed) {
-        if let Ok((0, out, _)) = run_capture(
-            "flatpak",
-            &["list", "--app", "--columns=name,version,application"],
-        ) {
-            let flatpaks = parse_flatpak_installed(&out);
-            snapshot.total_installed = snapshot.total_installed.saturating_add(flatpaks.len());
-            snapshot.installed.extend(flatpaks);
-        }
-        if let Ok((0, out, _)) = run_capture(
+    if has_flatpak
+        && !cancel.load(Ordering::Relaxed)
+        && let Ok((0, out, _)) = run_capture(
             "flatpak",
             &["remote-ls", "--updates", "--columns=name,version"],
-        ) {
-            snapshot.pending.extend(parse_flatpak_updates(&out));
-        }
+        )
+    {
+        snapshot.pending.extend(parse_flatpak_updates(&out));
     }
 
-    snapshot.installed.sort_by_key(|a| a.name.to_lowercase());
-    snapshot.installed.truncate(MAX_OUTPUT_PACKAGES);
-    snapshot.pending.sort_by_key(|a| a.name.to_lowercase());
+    snapshot.pending.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    snapshot.pending.shrink_to_fit();
     snapshot.checked_at = Some(now_unix_secs());
     snapshot
 }
 
-/// Runs a command via `crystal_sys::process::spawn`, streams stdout lines into
-/// `progress` (throttled to avoid repaint storms), captures stderr, and reaps
-/// the child process.
-fn run_streaming(
-    program: &str,
-    args: &[&str],
+/// Runs a prepared `Command` via `crystal_sys::process::spawn`, optionally
+/// writing one line to stdin (e.g. a `sudo -S` password) before closing it,
+/// streams stdout lines into `progress` (throttled to avoid repaint storms),
+/// captures stderr, and reaps the child process.
+fn run_command_streaming(
+    cmd: &mut Command,
+    stdin_line: Option<&str>,
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
 ) -> io::Result<(i32, String)> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = crystal_sys::process::spawn(&mut cmd)?;
+    cmd.stdin(if stdin_line.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = crystal_sys::process::spawn(cmd)?;
+    if let Some(line) = stdin_line
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        use std::io::Write;
+        let _ = stdin.write_all(line.as_bytes());
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
     let stderr_handle = child.stderr.take().map(|mut stderr| {
         std::thread::spawn(move || {
             let mut buf = String::new();
@@ -872,56 +1061,179 @@ fn run_streaming(
     Ok((status.code().unwrap_or(-1), stderr))
 }
 
+fn run_streaming(
+    program: &str,
+    args: &[&str],
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> io::Result<(i32, String)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    run_command_streaming(&mut cmd, None, progress, waker)
+}
+
+fn is_sudo_auth_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    !lower.contains("sudoers")
+        && (lower.contains("incorrect password")
+            || lower.contains("sorry, try again")
+            || lower.contains("a password is required")
+            || lower.contains("no password was provided")
+            || lower.contains("authentication failure"))
+}
+
+fn is_polkit_auth_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("not authorized")
+        || lower.contains("polkit")
+        || lower.contains("authorization failed")
+        || lower.contains("permission denied")
+}
+
+/// Runs a trusted root-owned command through the trusted system `sudo` binary
+/// with `-S -k -p ''`, sanitized environment, and password piped over stdin.
+fn run_sudo_streaming(
+    program: &str,
+    args: &[&str],
+    password: &SecretString,
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> io::Result<(i32, String)> {
+    let pw = password.as_str();
+    if pw.contains(['\n', '\r']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "password contains a newline",
+        ));
+    }
+    let sudo = resolve_trusted_binary("sudo")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "trusted sudo binary not found"))?;
+    let target = resolve_trusted_binary(program).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("trusted {program} binary not found"),
+        )
+    })?;
+    let mut cmd = Command::new(sudo);
+    cmd.args(["-S", "-k", "-p", "", "--"])
+        .arg(target)
+        .args(args)
+        .env_remove("SUDO_ASKPASS")
+        .env_remove("SUDO_EDITOR")
+        .env("LC_MESSAGES", "C");
+    run_command_streaming(&mut cmd, Some(pw), progress, waker)
+}
+
+fn run_pkexec_streaming(
+    program: &str,
+    args: &[&str],
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> io::Result<(i32, String)> {
+    let pkexec = resolve_trusted_binary("pkexec").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "trusted pkexec binary not found")
+    })?;
+    let target = resolve_trusted_binary(program).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("trusted {program} binary not found"),
+        )
+    })?;
+    let mut cmd = Command::new(pkexec);
+    cmd.arg("--disable-internal-agent")
+        .arg(target)
+        .args(args)
+        .env("LC_MESSAGES", "C");
+    run_command_streaming(&mut cmd, None, progress, waker)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_updates(
     manager: Option<PackageManager>,
     aur_helper: Option<&str>,
     has_system: bool,
     has_aur: bool,
     has_flatpak: bool,
+    count: usize,
+    password: Option<SecretString>,
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
-) -> String {
-    // AUR helpers (paru/yay) cannot run under pkexec/root; use Onyx directly.
+) -> ExecOutcome {
+    // AUR helpers (paru/yay) cannot run under sudo/root; use Onyx directly.
     if has_aur {
-        return launch_terminal_update(manager, aur_helper, has_flatpak);
+        drop(password);
+        return ExecOutcome::Done(launch_terminal_update(manager, aur_helper, has_flatpak));
     }
 
     let mut messages = Vec::new();
     if has_system {
-        let args: Option<Vec<&str>> = match manager {
-            Some(PackageManager::Pacman) => Some(vec!["pacman", "-Syu", "--noconfirm"]),
-            Some(PackageManager::Apt) => Some(vec!["apt-get", "upgrade", "-y"]),
-            Some(PackageManager::Dnf) => Some(vec!["dnf", "upgrade", "-y"]),
+        let cmd: Option<(&str, &[&str])> = match manager {
+            Some(PackageManager::Pacman) => Some(("pacman", &["-Syu", "--noconfirm"])),
+            Some(PackageManager::Apt) => Some(("apt-get", &["upgrade", "-y"])),
+            Some(PackageManager::Dnf) => Some(("dnf", &["upgrade", "-y"])),
             None => None,
         };
-        if let Some(args) = args {
-            if command_exists("pkexec") {
+        if let Some((prog, args)) = cmd {
+            if let Some(pw) = password.as_ref()
+                && has_sudo()
+            {
+                if let Ok(mut slot) = progress.lock() {
+                    *slot = Some("Installing system updates…".into());
+                }
+                waker.wake();
+                match run_sudo_streaming(prog, args, pw, progress, waker) {
+                    Ok((0, _)) => messages.push("System packages updated.".into()),
+                    Ok((_, stderr)) if is_sudo_auth_error(&stderr) => {
+                        return ExecOutcome::NeedsAuth(AuthRetry::Update {
+                            count,
+                            error: Some("Incorrect password. Please try again.".into()),
+                        });
+                    }
+                    Ok((code, stderr)) => {
+                        let detail = stderr.lines().last().unwrap_or("").trim();
+                        return ExecOutcome::Done(if detail.is_empty() {
+                            format!("System update failed (exit {code}).")
+                        } else {
+                            format!("System update failed: {detail}")
+                        });
+                    }
+                    Err(error) => {
+                        return ExecOutcome::Done(format!("Could not start sudo: {error}"));
+                    }
+                }
+            } else if resolve_trusted_binary("pkexec").is_some() {
                 if let Ok(mut slot) = progress.lock() {
                     *slot = Some("Waiting for administrator authorization…".into());
                 }
                 waker.wake();
-                match run_streaming("pkexec", &args, progress, waker) {
+                match run_pkexec_streaming(prog, args, progress, waker) {
                     Ok((0, _)) => messages.push("System packages updated.".into()),
                     Ok((126 | 127, stderr)) => {
                         let lower = stderr.to_lowercase();
                         if lower.contains("dismissed") || lower.contains("cancelled") {
-                            return "Update cancelled.".into();
+                            return ExecOutcome::Done("Update cancelled.".into());
                         }
                         // No graphical polkit agent answered — hand off to Onyx.
-                        return launch_terminal_update(manager, aur_helper, has_flatpak);
+                        return ExecOutcome::Done(launch_terminal_update(
+                            manager,
+                            aur_helper,
+                            has_flatpak,
+                        ));
                     }
                     Ok((code, stderr)) => {
                         let detail = stderr.lines().last().unwrap_or("").trim();
-                        return if detail.is_empty() {
+                        return ExecOutcome::Done(if detail.is_empty() {
                             format!("System update failed (exit {code}).")
                         } else {
                             format!("System update failed: {detail}")
-                        };
+                        });
                     }
-                    Err(error) => return format!("Could not start pkexec: {error}"),
+                    Err(error) => {
+                        return ExecOutcome::Done(format!("Could not start pkexec: {error}"));
+                    }
                 }
             } else {
-                return launch_terminal_update(manager, aur_helper, has_flatpak);
+                return ExecOutcome::Done(launch_terminal_update(manager, aur_helper, has_flatpak));
             }
         }
     }
@@ -931,13 +1243,41 @@ fn execute_updates(
             *slot = Some("Updating Flatpak apps…".into());
         }
         waker.wake();
-        match run_streaming(
-            "flatpak",
-            &["update", "-y", "--noninteractive"],
-            progress,
-            waker,
-        ) {
+        let flatpak_args = ["update", "-y", "--noninteractive"];
+        let res = if !has_system
+            && let Some(pw) = password.as_ref()
+            && has_sudo()
+        {
+            run_sudo_streaming("flatpak", &flatpak_args, pw, progress, waker)
+        } else {
+            run_streaming("flatpak", &flatpak_args, progress, waker)
+        };
+        match res {
             Ok((0, _)) => messages.push("Flatpak apps updated.".into()),
+            Ok((_, stderr)) if password.is_some() && is_sudo_auth_error(&stderr) => {
+                return ExecOutcome::NeedsAuth(AuthRetry::Update {
+                    count,
+                    error: Some("Incorrect password. Please try again.".into()),
+                });
+            }
+            Ok((_, stderr)) if is_polkit_auth_error(&stderr) && has_sudo() => {
+                if let Some(pw) = password.as_ref() {
+                    match run_sudo_streaming("flatpak", &flatpak_args, pw, progress, waker) {
+                        Ok((0, _)) => messages.push("Flatpak apps updated.".into()),
+                        Ok((code, err)) => {
+                            let detail = err.lines().last().unwrap_or("").trim();
+                            messages.push(if detail.is_empty() {
+                                format!("Flatpak update failed (exit {code}).")
+                            } else {
+                                format!("Flatpak update failed: {detail}")
+                            });
+                        }
+                        Err(error) => messages.push(format!("Flatpak update failed: {error}")),
+                    }
+                } else {
+                    return ExecOutcome::NeedsAuth(AuthRetry::Update { count, error: None });
+                }
+            }
             Ok((code, stderr)) => {
                 let detail = stderr.lines().last().unwrap_or("").trim();
                 messages.push(if detail.is_empty() {
@@ -950,11 +1290,11 @@ fn execute_updates(
         }
     }
 
-    if messages.is_empty() {
+    ExecOutcome::Done(if messages.is_empty() {
         "Nothing to update.".into()
     } else {
         messages.join(" ")
-    }
+    })
 }
 
 fn launch_terminal_update(
@@ -1017,9 +1357,10 @@ pub fn terminal_update_command(
 pub fn is_valid_package_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
-        && !id.starts_with('-')
+        && !id.starts_with(['-', '.'])
+        && !id.contains("..")
         && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@' | b'/')
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@')
         })
 }
 
@@ -1074,12 +1415,13 @@ fn execute_uninstall(
     manager: Option<PackageManager>,
     name: &str,
     id: &str,
-    source: &str,
+    source: &'static str,
+    password: Option<SecretString>,
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
-) -> String {
+) -> ExecOutcome {
     if !is_valid_package_id(id) {
-        return format!("Invalid package identifier: {id}");
+        return ExecOutcome::Done(format!("Invalid package identifier: {id}"));
     }
 
     if source == "Flatpak" {
@@ -1087,70 +1429,118 @@ fn execute_uninstall(
             *slot = Some(format!("Uninstalling {name}…"));
         }
         waker.wake();
-        return match run_streaming(
-            "flatpak",
-            &["uninstall", "-y", "--noninteractive", "--", id],
-            progress,
-            waker,
-        ) {
-            Ok((0, _)) => format!("Uninstalled {name}."),
+        let flatpak_args = ["uninstall", "-y", "--noninteractive", "--", id];
+        let res = if let Some(pw) = password.as_ref()
+            && has_sudo()
+        {
+            run_sudo_streaming("flatpak", &flatpak_args, pw, progress, waker)
+        } else {
+            run_streaming("flatpak", &flatpak_args, progress, waker)
+        };
+        return match res {
+            Ok((0, _)) => ExecOutcome::Done(format!("Uninstalled {name}.")),
+            Ok((_, stderr)) if password.is_some() && is_sudo_auth_error(&stderr) => {
+                ExecOutcome::NeedsAuth(AuthRetry::Uninstall {
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                    source,
+                    error: Some("Incorrect password. Please try again.".into()),
+                })
+            }
+            Ok((_, stderr))
+                if password.is_none() && is_polkit_auth_error(&stderr) && has_sudo() =>
+            {
+                ExecOutcome::NeedsAuth(AuthRetry::Uninstall {
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                    source,
+                    error: None,
+                })
+            }
             Ok((code, stderr)) => {
                 let lower = stderr.to_lowercase();
                 if lower.contains("dismissed") || lower.contains("cancelled") {
-                    return "Uninstall cancelled.".into();
+                    return ExecOutcome::Done("Uninstall cancelled.".into());
                 }
                 let detail = stderr.lines().last().unwrap_or("").trim();
-                if detail.is_empty() {
+                ExecOutcome::Done(if detail.is_empty() {
                     format!("Failed to uninstall {name} (exit {code}).")
                 } else {
                     format!("Failed to uninstall {name}: {detail}")
-                }
+                })
             }
-            Err(error) => format!("Failed to uninstall {name}: {error}"),
+            Err(error) => ExecOutcome::Done(format!("Failed to uninstall {name}: {error}")),
         };
     }
 
-    let args: Option<Vec<&str>> = match manager {
-        Some(PackageManager::Pacman) => Some(vec!["pacman", "-Rs", "--noconfirm", "--", id]),
-        Some(PackageManager::Apt) => Some(vec!["apt-get", "remove", "-y", "--", id]),
-        Some(PackageManager::Dnf) => Some(vec!["dnf", "remove", "-y", "--", id]),
+    let cmd: Option<(&str, Vec<&str>)> = match manager {
+        Some(PackageManager::Pacman) => Some(("pacman", vec!["-Rs", "--noconfirm", "--", id])),
+        Some(PackageManager::Apt) => Some(("apt-get", vec!["remove", "-y", "--", id])),
+        Some(PackageManager::Dnf) => Some(("dnf", vec!["remove", "-y", "--", id])),
         None => None,
     };
-    let Some(args) = args else {
-        return "No supported package manager found.".into();
+    let Some((prog, args)) = cmd else {
+        return ExecOutcome::Done("No supported package manager found.".into());
     };
 
-    if command_exists("pkexec") {
+    if let Some(pw) = password.as_ref()
+        && has_sudo()
+    {
+        if let Ok(mut slot) = progress.lock() {
+            *slot = Some(format!("Uninstalling {name}…"));
+        }
+        waker.wake();
+        match run_sudo_streaming(prog, &args, pw, progress, waker) {
+            Ok((0, _)) => ExecOutcome::Done(format!("Uninstalled {name}.")),
+            Ok((_, stderr)) if is_sudo_auth_error(&stderr) => {
+                ExecOutcome::NeedsAuth(AuthRetry::Uninstall {
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                    source,
+                    error: Some("Incorrect password. Please try again.".into()),
+                })
+            }
+            Ok((code, stderr)) => {
+                let detail = stderr.lines().last().unwrap_or("").trim();
+                ExecOutcome::Done(if detail.is_empty() {
+                    format!("Failed to uninstall {name} (exit {code}).")
+                } else {
+                    format!("Failed to uninstall {name}: {detail}")
+                })
+            }
+            Err(error) => ExecOutcome::Done(format!("Could not start sudo: {error}")),
+        }
+    } else if resolve_trusted_binary("pkexec").is_some() {
         if let Ok(mut slot) = progress.lock() {
             *slot = Some("Waiting for administrator authorization…".into());
         }
         waker.wake();
-        match run_streaming("pkexec", &args, progress, waker) {
-            Ok((0, _)) => format!("Uninstalled {name}."),
+        match run_pkexec_streaming(prog, &args, progress, waker) {
+            Ok((0, _)) => ExecOutcome::Done(format!("Uninstalled {name}.")),
             Ok((126 | 127, stderr)) => {
                 let lower = stderr.to_lowercase();
                 if lower.contains("dismissed") || lower.contains("cancelled") {
-                    return "Uninstall cancelled.".into();
+                    return ExecOutcome::Done("Uninstall cancelled.".into());
                 }
-                launch_terminal_uninstall(manager, name, id, source)
+                ExecOutcome::Done(launch_terminal_uninstall(manager, name, id, source))
             }
             Ok((code, stderr)) => {
                 let detail = stderr.lines().last().unwrap_or("").trim();
-                if detail.is_empty() {
+                ExecOutcome::Done(if detail.is_empty() {
                     format!("Failed to uninstall {name} (exit {code}).")
                 } else {
                     format!("Failed to uninstall {name}: {detail}")
-                }
+                })
             }
-            Err(error) => format!("Could not start pkexec: {error}"),
+            Err(error) => ExecOutcome::Done(format!("Could not start pkexec: {error}")),
         }
     } else {
-        launch_terminal_uninstall(manager, name, id, source)
+        ExecOutcome::Done(launch_terminal_uninstall(manager, name, id, source))
     }
 }
 
 /// Parses `pacman -Qe` lines (`name version`), tagging foreign packages as AUR.
-pub fn parse_pacman_installed(output: &str, foreign: &HashSet<String>) -> Vec<InstalledPackage> {
+pub fn parse_pacman_installed(output: &str, foreign: &HashSet<&str>) -> Vec<InstalledPackage> {
     output
         .lines()
         .filter_map(|line| {
@@ -1162,7 +1552,7 @@ pub fn parse_pacman_installed(output: &str, foreign: &HashSet<String>) -> Vec<In
             }
             Some(InstalledPackage {
                 name: name.to_owned(),
-                id: name.to_owned(),
+                id: String::new(),
                 version: version.to_owned(),
                 source: if foreign.contains(name) {
                     "AUR"
@@ -1198,25 +1588,27 @@ pub fn parse_pacman_updates(output: &str, source: &'static str) -> Vec<PendingUp
         .collect()
 }
 
-/// Parses `name\tversion` output from `dpkg-query` or `rpm`.
-pub fn parse_tab_installed(output: &str, source: &'static str) -> Vec<InstalledPackage> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(2, '\t');
-            let name = parts.next()?.trim();
-            let version = parts.next().unwrap_or("").trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some(InstalledPackage {
-                name: name.to_owned(),
-                id: name.to_owned(),
-                version: version.to_owned(),
-                source,
-            })
+/// Parses `name\tversion` output from `dpkg-query` or `rpm`, optionally
+/// filtering to a set of package names before allocating.
+fn parse_tab_installed_filtered<'a>(
+    output: &'a str,
+    source: &'static str,
+    allow: Option<&'a HashSet<&'a str>>,
+) -> impl Iterator<Item = InstalledPackage> + 'a {
+    output.lines().filter_map(move |line| {
+        let mut parts = line.splitn(2, '\t');
+        let name = parts.next()?.trim();
+        let version = parts.next().unwrap_or("").trim();
+        if name.is_empty() || allow.is_some_and(|set| !set.contains(name)) {
+            return None;
+        }
+        Some(InstalledPackage {
+            name: name.to_owned(),
+            id: String::new(),
+            version: version.to_owned(),
+            source,
         })
-        .collect()
+    })
 }
 
 /// Parses `flatpak list --app --columns=name,version,application` lines.
@@ -1231,10 +1623,14 @@ pub fn parse_flatpak_installed(output: &str) -> Vec<InstalledPackage> {
             if name.is_empty() {
                 return None;
             }
-            let id = if app_id.is_empty() { name } else { app_id };
+            let id = if app_id.is_empty() || app_id == name {
+                String::new()
+            } else {
+                app_id.to_owned()
+            };
             Some(InstalledPackage {
                 name: name.to_owned(),
-                id: id.to_owned(),
+                id,
                 version: version.to_owned(),
                 source: "Flatpak",
             })
@@ -1318,7 +1714,7 @@ mod tests {
 
     #[test]
     fn parses_pacman_installed_and_updates() {
-        let foreign = HashSet::from(["paru-bin".into()]);
+        let foreign = HashSet::from(["paru-bin"]);
         let installed = parse_pacman_installed("firefox 132.0-1\nparu-bin 2.0.4-1\n", &foreign);
         assert_eq!(installed.len(), 2);
         assert_eq!(installed[0].source, "System");
@@ -1416,6 +1812,46 @@ mod tests {
             terminal_uninstall_command(Some(PackageManager::Pacman), "foo; rm -rf /", "System"),
             None
         );
+    }
+
+    #[test]
+    fn classifies_sudo_and_polkit_auth_errors() {
+        assert!(is_sudo_auth_error(
+            "Sorry, try again.\nsudo: 1 incorrect password attempt\n"
+        ));
+        assert!(is_sudo_auth_error("sudo: a password is required\n"));
+        assert!(!is_sudo_auth_error("user is not in the sudoers file.\n"));
+        assert!(!is_sudo_auth_error(
+            "error: failed to prepare transaction (could not satisfy dependencies)\n"
+        ));
+        assert!(is_polkit_auth_error(
+            "Error: Not authorized to perform this action\n"
+        ));
+        assert!(!is_polkit_auth_error("error: No installed refs found\n"));
+    }
+
+    #[test]
+    fn validates_package_ids_and_redacts_secrets() {
+        assert!(is_valid_package_id("firefox"));
+        assert!(is_valid_package_id("org.mozilla.firefox"));
+        assert!(is_valid_package_id("libc6:amd64"));
+        assert!(is_valid_package_id("g++"));
+        assert!(!is_valid_package_id(""));
+        assert!(!is_valid_package_id("-rf"));
+        assert!(!is_valid_package_id(".hidden"));
+        assert!(!is_valid_package_id("a..b"));
+        assert!(!is_valid_package_id("foo/bar"));
+        assert!(!is_valid_package_id("foo bar"));
+
+        let secret = SecretString::new("hunter2".into());
+        assert_eq!(format!("{secret:?}"), "SecretString([redacted])");
+
+        // Temp files owned by the current non-root user must never pass as trusted binaries.
+        let tmp =
+            std::env::temp_dir().join(format!("crystal-refract-fake-sudo-{}", std::process::id()));
+        let _ = std::fs::write(&tmp, "#!/bin/sh\n");
+        assert!(!is_trusted_executable(&tmp));
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

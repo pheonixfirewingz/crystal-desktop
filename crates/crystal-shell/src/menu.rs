@@ -194,17 +194,25 @@ pub fn desktop(shell: &Shell) -> MenuSpec<Action> {
         .into(),
     ]);
     let mut spec = MenuSpec::new(entries).with_header("Desktop", IconName::Display);
-    let wallpaper = &shell.config.current().wallpaper;
-    let title = match wallpaper.as_str() {
-        "aurora" => "Aurora",
-        "midnight" => "Midnight",
-        "dusk" => "Dusk",
-        "ember" => "Ember",
-        "snow" => "Snow",
-        "nebula" => "Nebula",
-        _ => "Custom",
+    let now = (!shell.deterministic)
+        .then(crystal_sys::time::local_time)
+        .flatten();
+    let config = shell.config.current();
+    let subtitle = if let Some((_, rule)) = config.active_wallpaper_rule(now) {
+        format!("{} wallpaper", rule.name)
+    } else {
+        let title = match config.wallpaper.as_str() {
+            "aurora" => "Aurora",
+            "midnight" => "Midnight",
+            "dusk" => "Dusk",
+            "ember" => "Ember",
+            "snow" => "Snow",
+            "nebula" => "Nebula",
+            _ => "Custom",
+        };
+        format!("{title} wallpaper")
     };
-    spec.subtitle = Some(format!("{title} wallpaper"));
+    spec.subtitle = Some(subtitle);
     spec
 }
 

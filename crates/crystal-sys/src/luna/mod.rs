@@ -656,8 +656,19 @@ pub mod system {
     }
 }
 
+pub mod auth {
+    use std::io;
+    pub fn current_username() -> io::Result<String> {
+        luna_gap!("current login username")
+    }
+    pub fn verify_password(_username: &str, _password: &str) -> io::Result<bool> {
+        luna_gap!("user password verification for screen lock")
+    }
+}
+
 pub mod power {
     use std::io;
+    use std::process::Child;
     pub fn battery() -> Option<crate::power::Battery> {
         luna_gap!("battery state and discharge rate")
     }
@@ -681,6 +692,9 @@ pub mod power {
     }
     pub fn set_platform_profile(_low_power: bool) -> io::Result<()> {
         luna_gap!("setting the ACPI platform power profile")
+    }
+    pub fn perform(_action: crate::power::SystemAction) -> io::Result<Option<Child>> {
+        luna_gap!("machine suspend, reboot, and power-off transitions")
     }
 }
 

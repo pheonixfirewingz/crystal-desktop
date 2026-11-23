@@ -1041,6 +1041,7 @@ mod directory_watcher_tests {
     }
 }
 
+pub mod auth;
 pub mod power;
 pub mod rfkill;
 pub mod route;

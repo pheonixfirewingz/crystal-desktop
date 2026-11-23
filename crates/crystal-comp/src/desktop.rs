@@ -1,3 +1,4 @@
+use crate::lock::LockView;
 use crate::paint::{Mask, Painter, hash};
 use crate::phone::{self, SwitcherScene};
 use crate::wm::OsdKind;
@@ -221,6 +222,8 @@ pub struct DesktopState {
     home_bar: bool,
     /// The phone app switcher, drawn over everything instead of the layers.
     switcher: Option<SwitcherScene>,
+    /// The built-in lock screen, drawn over everything while locked.
+    lock_screen: Option<LockView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -278,6 +281,7 @@ impl DesktopState {
             snap_preview: None,
             home_bar: false,
             switcher: None,
+            lock_screen: None,
             osd_pill: None,
             scrim: false,
         }
@@ -617,6 +621,24 @@ impl DesktopState {
             self.invalidate_full();
         }
     }
+    /// Shows, updates, or hides the built-in lock screen.
+    pub fn set_lock_screen(&mut self, lock: Option<LockView>) {
+        if self.lock_screen != lock {
+            let toggled = self.lock_screen.is_some() != lock.is_some();
+            self.lock_screen = lock;
+            if toggled {
+                self.invalidate_full();
+            } else {
+                let card = self.lock_card_rect();
+                self.pending_damage.push(Rect {
+                    x: card.x - 40,
+                    y: card.y - 40,
+                    width: card.width + 80,
+                    height: card.height + 96,
+                });
+            }
+        }
+    }
     /// Shows or hides the scrim drawn under shell popovers and overlays.
     pub fn set_scrim(&mut self, scrim: bool) {
         if self.scrim != scrim {
@@ -735,6 +757,7 @@ impl DesktopState {
         let buffer_age = backend.buffer_age();
         let labels = self.decoration_labels();
         let switcher_labels = self.switcher_labels();
+        let lock_labels = self.lock_screen_labels();
         let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
             let pill = self.osd_pill_rect(text);
             (pill.x + 50, pill.y + 17, text.clone(), self.tokens.text)
@@ -781,6 +804,10 @@ impl DesktopState {
                     painter.text(font, *rect, x, y, text, color, 14);
                 }
                 for (x, y, text, color, size) in &switcher_labels {
+                    let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
+                    painter.text(font, *rect, x, *y, text, *color, *size);
+                }
+                for (x, y, text, color, size) in &lock_labels {
                     let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
                     painter.text(font, *rect, x, *y, text, *color, *size);
                 }
@@ -897,6 +924,7 @@ impl DesktopState {
     /// straight to it without composing.
     fn direct_scanout_candidate(&self, w: u32, h: u32) -> Option<Arc<ClientBuffer>> {
         if self.hardware_cursor != Some(true)
+            || self.lock_screen.is_some()
             || self.switcher.is_some()
             || self.osd_pill.is_some()
             || self.snap_preview.is_some()
@@ -1133,7 +1161,7 @@ impl DesktopState {
     }
 
     fn decoration_labels(&self) -> Vec<(i32, i32, String, u32)> {
-        if self.switcher.is_some() {
+        if self.switcher.is_some() || self.lock_screen.is_some() {
             return Vec::new();
         }
         self.layers
@@ -1208,6 +1236,10 @@ impl DesktopState {
         }
         let clip = painter.clip();
         let blur = self.blur_enabled && self.blur_radius > 0;
+        if self.lock_screen.is_some() {
+            self.compose_lock_screen(painter, blur);
+            return;
+        }
         if self.switcher.is_some() {
             self.compose_switcher(painter, blur);
             self.draw_cursor(painter);
@@ -1575,6 +1607,86 @@ impl DesktopState {
             3,
             crystal_renderer::rgba(tokens.text & 0xff_ffff, alpha),
         );
+    }
+
+    fn lock_card_rect(&self) -> Rect {
+        let (w, h) = self.output_size;
+        let width = 360u32.min(w.saturating_sub(32));
+        let height = 240u32.min(h.saturating_sub(32));
+        Rect {
+            x: (w.saturating_sub(width) / 2) as i32,
+            y: (h.saturating_sub(height) / 2) as i32,
+            width,
+            height,
+        }
+    }
+
+    fn lock_screen_labels(&self) -> Vec<(Option<i32>, i32, String, u32, u16)> {
+        let Some(lock) = self.lock_screen.as_ref() else {
+            return Vec::new();
+        };
+        let card = self.lock_card_rect();
+        let tokens = self.tokens;
+        let mut labels = Vec::with_capacity(4);
+        labels.push((None, card.y + 26, lock.time.clone(), tokens.text, 44));
+        labels.push((None, card.y + 84, lock.username.clone(), tokens.text_2, 15));
+        let field_text = if lock.dots == 0 {
+            ("Password".to_owned(), tokens.text_3)
+        } else {
+            ("•".repeat(lock.dots.min(28)), tokens.text)
+        };
+        labels.push((None, card.y + 136, field_text.0, field_text.1, 15));
+        let (status, color) = if lock.checking {
+            ("Checking…".to_owned(), tokens.text_2)
+        } else if let Some(ref error) = lock.error {
+            (error.clone(), tokens.accent)
+        } else {
+            ("Press Enter to unlock".to_owned(), tokens.text_3)
+        };
+        labels.push((None, card.y + 194, status, color, 13));
+        labels
+    }
+
+    /// Built-in lock screen: blurred wallpaper backdrop and a centered glass
+    /// password card. Application windows and panels are never drawn while locked.
+    fn compose_lock_screen(&mut self, painter: &mut Painter<'_>, blur: bool) {
+        let tokens = self.tokens;
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: self.output_size.0,
+            height: self.output_size.1,
+        };
+        let square = CornerRadii::uniform(0.0);
+        if blur && self.glass_cache.is_valid() {
+            painter.glass_from_cache(screen, Mask::Corners(square), &mut self.glass_cache);
+            painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
+        } else {
+            painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
+        }
+        painter.blend(painter.clip(), tokens.scrim);
+        let card = self.lock_card_rect();
+        let radius = 20;
+        painter.shadow(card, radius, 32, (0, 12), tokens.shadow);
+        painter.glass_tint(
+            card,
+            CornerRadii::uniform(radius as f32),
+            tokens.glass_colors(true),
+        );
+        painter.rounded_border(card, radius, 1, tokens.edge);
+        let field = Rect {
+            x: card.x + 28,
+            y: card.y + 124,
+            width: card.width.saturating_sub(56),
+            height: 42,
+        };
+        painter.rounded_fill(field, 12, tokens.window_2);
+        let border = if self.lock_screen.as_ref().is_some_and(|l| l.dots > 0) {
+            tokens.accent
+        } else {
+            tokens.edge
+        };
+        painter.rounded_border(field, 12, 1, border);
     }
 
     /// The app switcher: a blurred backdrop, then one card per app with its

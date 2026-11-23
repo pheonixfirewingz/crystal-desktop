@@ -127,8 +127,14 @@ and where it matters, how the setting saves energy.
 - **Desktop icon snapping** switch.
 
 ### Wallpaper
-- Hero with the current wallpaper and its resulting look, then six
-  thumbnails (Aurora, Midnight, Dusk, Ember, Snow, Nebula).
+- Hero with the currently active wallpaper (scheduled or default) and its resulting look, then six
+  thumbnails (Aurora, Midnight, Dusk, Ember, Snow, Nebula) and a Browse… file picker for the default wallpaper.
+- **Scheduled wallpapers:** master switch, list of time-based rules (seasons, holidays, custom date ranges,
+  and time-of-day windows) each with its own wallpaper picker, enable switch, and remove button — plus a
+  duration selector on holiday rules (Day only, That week, That month, or Month until day after) — and
+  actions to add a holiday/season, custom date range, custom time of day, or auto-match PNGs from the
+  Pictures folder. Footnote: holidays and custom dates override seasons, time-of-day rules take priority
+  over dates, and evaluation runs on the shell's existing minute clock with no extra wakeups.
 
 ### Displays
 - **Brightness** slider (shared with Quick Settings), **Night light** with

@@ -88,7 +88,6 @@ fn test_shell(name: &str) -> Shell {
         status,
         radios: None,
         tray: None,
-        sleep_inhibitor: None,
         route_status: None,
         uevents: None,
         uevents_rearm_at: None,
