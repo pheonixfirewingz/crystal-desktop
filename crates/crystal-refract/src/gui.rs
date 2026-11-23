@@ -223,6 +223,9 @@ pub enum Msg {
     FieldFocus,
     Noop,
     TestNotification,
+    EmptyTrash,
+    CleanTemp,
+    RefreshStorage,
 }
 
 impl From<FileChooserMsg> for Msg {
@@ -251,6 +254,10 @@ enum Dialog {
     Forget(String),
     /// Confirm removing a paired device.
     RemoveDevice(String),
+    /// Confirm permanently emptying the Trash.
+    EmptyTrash { items: usize, bytes: u64 },
+    /// Confirm clearing cached temporary files.
+    CleanTemp { bytes: u64 },
 }
 
 pub struct Refract {
@@ -530,6 +537,31 @@ impl Refract {
                     .err()
                     .map(|e| e.to_string());
             }
+            Dialog::EmptyTrash { .. } => match crate::storage::empty_trash() {
+                Ok((items, bytes)) => {
+                    self.status = Some(format!(
+                        "Emptied Trash ({items} {}, {} freed).",
+                        if items == 1 { "item" } else { "items" },
+                        crate::storage::format_bytes(bytes)
+                    ));
+                    if let Some(storage) = &mut self.hardware.storage {
+                        storage.refresh();
+                    }
+                }
+                Err(error) => self.status = Some(error.to_string()),
+            },
+            Dialog::CleanTemp { .. } => match crate::storage::clean_temp() {
+                Ok((_, bytes)) => {
+                    self.status = Some(format!(
+                        "Cleaned temporary files ({} freed).",
+                        crate::storage::format_bytes(bytes)
+                    ));
+                    if let Some(storage) = &mut self.hardware.storage {
+                        storage.refresh();
+                    }
+                }
+                Err(error) => self.status = Some(error.to_string()),
+            },
         }
         let _ = cx;
     }
@@ -629,6 +661,25 @@ impl Refract {
                         ),
                     }
                 }
+                Dialog::EmptyTrash { items, bytes } => (
+                    "Empty the Trash?".into(),
+                    Some(format!(
+                        "Permanently delete {items} {} ({})? This cannot be undone.",
+                        if *items == 1 { "item" } else { "items" },
+                        crate::storage::format_bytes(*bytes)
+                    )),
+                    IconName::TrashCan,
+                    Some("Empty"),
+                ),
+                Dialog::CleanTemp { bytes } => (
+                    "Clean temporary files?".into(),
+                    Some(format!(
+                        "Remove {} of cached files from your user cache? Apps will rebuild caches they need.",
+                        crate::storage::format_bytes(*bytes)
+                    )),
+                    IconName::HardDrive,
+                    Some("Clean"),
+                ),
             };
         Some(
             Prompt {
@@ -1075,6 +1126,41 @@ impl App for Refract {
                 self.status = crystal_ui::dbus::send_test_notification()
                     .err()
                     .map(|e| e.to_string());
+            }
+            Msg::EmptyTrash => {
+                if let Some(trash) = self
+                    .hardware
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.breakdown.as_ref())
+                    .map(|b| b.trash)
+                    .filter(|t| t.items > 0)
+                {
+                    self.open_dialog(
+                        Dialog::EmptyTrash {
+                            items: trash.items,
+                            bytes: trash.bytes,
+                        },
+                        None,
+                    );
+                }
+            }
+            Msg::CleanTemp => {
+                if let Some(bytes) = self
+                    .hardware
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.breakdown.as_ref())
+                    .map(|b| b.temp_bytes)
+                    .filter(|&bytes| bytes > 0)
+                {
+                    self.open_dialog(Dialog::CleanTemp { bytes }, None);
+                }
+            }
+            Msg::RefreshStorage => {
+                if let Some(storage) = &mut self.hardware.storage {
+                    storage.refresh();
+                }
             }
         }
         self.sync_page(self.compact);

@@ -168,6 +168,23 @@ pub struct Timespec {
     pub nanoseconds: i64,
 }
 
+/// glibc x86_64 `struct statvfs` (112 bytes).
+#[repr(C)]
+pub struct Statvfs {
+    pub bsize: u64,
+    pub frsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub favail: u64,
+    pub fsid: u64,
+    pub flag: u64,
+    pub namemax: u64,
+    pub spare: [i32; 6],
+}
+
 unsafe extern "C" {
     pub fn dlopen(filename: *const c_char, flags: i32) -> *mut std::ffi::c_void;
     pub fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void;
@@ -229,6 +246,7 @@ unsafe extern "C" {
     pub fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
     pub fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
     pub fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    pub fn statvfs(path: *const c_char, buf: *mut Statvfs) -> i32;
 }
 
 /// Converts the conventional negative syscall result into `io::Error`.

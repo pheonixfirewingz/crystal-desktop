@@ -17,6 +17,7 @@ const ROUTE: u32 = 3;
 const POWER: u32 = 4;
 const PULSE: u32 = 5;
 const RFKILL: u32 = 6;
+const STORAGE: u32 = 7;
 
 #[derive(Default)]
 pub struct Hardware {
@@ -44,6 +45,7 @@ pub struct Hardware {
     local_time: Option<time::LocalTime>,
     pub native_mode: Option<String>,
     pub viewport: (u32, u32),
+    pub storage: Option<crate::storage::Storage>,
 }
 
 fn deterministic() -> bool {
@@ -124,6 +126,7 @@ impl Hardware {
                 });
             }
             "language" => self.read_clock(),
+            "storage" => self.storage = crate::storage::Storage::open(),
             _ => {}
         }
     }
@@ -513,6 +516,9 @@ impl Hardware {
         if let Some(events) = &self.pulse_events {
             sources.push(Source::new(PULSE, events.as_fd()));
         }
+        if let Some(storage) = &self.storage {
+            sources.push(Source::new(STORAGE, storage.as_fd()));
+        }
     }
 
     pub fn ready(&mut self, id: u32) -> Redraw {
@@ -578,6 +584,10 @@ impl Hardware {
                 }
                 true
             }
+            STORAGE => self
+                .storage
+                .as_mut()
+                .is_some_and(crate::storage::Storage::poll_ready),
             _ => false,
         };
         if changed { Redraw::View } else { Redraw::None }

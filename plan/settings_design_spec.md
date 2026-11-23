@@ -241,8 +241,8 @@ Settings, and the window layout with the taskbar button.
 
 The web demo uses representative data to show each layout. In a native session,
 Refract displays live data from available services and marks missing values as
-unavailable. Telemetry such as app battery use, per-category storage, permission
-history, and update progress has no native provider yet.
+unavailable. Telemetry such as app battery use, permission history, and update
+progress has no native provider yet.
 
 Wi-Fi talks to NetworkManager over the system bus: it switches the radio
 (lifting a soft rfkill block first), requests a scan when the page opens, lists
@@ -295,6 +295,12 @@ hero shows a thumbnail of a custom wallpaper, held only while that page is
 shown.
 
 Preferences with no native consumer (Night light, refresh rate switching,
-multi-screen, per-app battery usage, storage breakdown and cleanup, account
-administration, firewall/encryption/permission records, system locale, and
-software updates) are either saved for later use or shown as unavailable.
+multi-screen, per-app battery usage, account administration,
+firewall/encryption/permission records, system locale, and software updates) are
+either saved for later use or shown as unavailable. Storage queries filesystem
+capacity (`statvfs`) and mounted volumes (`/proc/mounts`) immediately when the
+page opens, runs a single bounded background scan for user categories (Apps,
+Documents, Pictures & Media, Downloads, with remaining used space grouped under
+System & Other), Trash, and user cache (`~/.cache`), wakes the UI once through a
+`Waker`, and offers confirmed Trash emptying, cache cleanup, and on-demand
+recalculation with zero idle wakeups.

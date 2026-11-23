@@ -326,6 +326,9 @@ impl crate::widgets::CustomWidget for Meter {
                 let mut start: f32 = 0.0;
                 for &(fraction, color) in segments {
                     let fraction = fraction.clamp(0.0, 1.0 - start);
+                    if fraction <= 0.0 {
+                        continue;
+                    }
                     fill(rect.width * start, 2.0, rect.width * fraction, 8.0, color);
                     start += fraction;
                 }
@@ -617,6 +620,51 @@ pub fn icon_row<M>(label: &str, icon: IconName, color: ColorToken, control: Node
     )
     .padding(Insets::xy(14.0, 0.0))
     .height_px(44.0)
+    .fill_width()
+}
+
+/// A settings row preceded by a 10px colour dot (e.g. Storage categories).
+pub fn color_dot_row<M>(label: &str, color: ColorToken, control: Node<M>) -> Node<M> {
+    let dot = Node::panel_box(
+        PanelBox::new(Node::column(Column::new(vec![])))
+            .with_background(color)
+            .with_radii(Radii::uniform(5.0)),
+    )
+    .width_px(10.0)
+    .height_px(10.0);
+    Node::row(
+        Row::new(vec![
+            dot,
+            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true)))
+                .grow(1.0),
+            control,
+        ])
+        .with_align(Align::Center)
+        .with_gap(10.0),
+    )
+    .padding(Insets::xy(14.0, 0.0))
+    .height_px(44.0)
+    .fill_width()
+}
+
+/// Hero block for the Storage page: bold used total, secondary capacity line,
+/// and a segmented usage bar across the full column width.
+pub fn storage_hero<M>(used: &str, detail: &str, segments: &[(f32, ColorToken)]) -> Node<M> {
+    Node::column(
+        Column::new(vec![
+            Node::label(
+                Label::new(used).with_style(
+                    TextStyle::body()
+                        .with_size(24.0)
+                        .with_weight(FontWeight::Bold),
+                ),
+            ),
+            value(detail),
+            segmented_bar(segments),
+        ])
+        .with_gap(6.0),
+    )
+    .padding(Insets::xy(4.0, 2.0))
     .fill_width()
 }
 

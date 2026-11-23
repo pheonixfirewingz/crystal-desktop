@@ -64,6 +64,29 @@ pub mod fs {
         permissions.set_mode(mode | (mode & 0o444) >> 2);
         std::fs::set_permissions(path, permissions)
     }
+
+    pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
+        use super::ffi;
+        use std::ffi::CString;
+        let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let mut raw = std::mem::MaybeUninit::<ffi::Statvfs>::zeroed();
+        // SAFETY: `c_path` is a valid NUL-terminated string and `raw` points to
+        // writable storage sized for glibc x86_64 `struct statvfs`.
+        ffi::cvt(unsafe { ffi::statvfs(c_path.as_ptr(), raw.as_mut_ptr()) })?;
+        // SAFETY: `statvfs` returned 0, initializing `raw`.
+        let raw = unsafe { raw.assume_init() };
+        let unit = if raw.frsize != 0 {
+            raw.frsize
+        } else {
+            raw.bsize
+        };
+        Ok(crate::fs::FsSpace {
+            total_bytes: raw.blocks.saturating_mul(unit),
+            available_bytes: raw.bavail.saturating_mul(unit),
+            free_bytes: raw.bfree.saturating_mul(unit),
+        })
+    }
 }
 
 pub mod shm {

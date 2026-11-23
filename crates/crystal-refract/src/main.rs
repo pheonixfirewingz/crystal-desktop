@@ -4,6 +4,7 @@ mod gui;
 mod hardware;
 mod live;
 mod pages;
+mod storage;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Surface buffers are large; give them back to the system when freed.

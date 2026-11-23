@@ -52,6 +52,10 @@ pub mod fs {
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
         luna_gap!("set POSIX execute permission bits on a file")
     }
+
+    pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
+        luna_gap!("filesystem capacity query (statvfs)")
+    }
 }
 
 pub mod net {

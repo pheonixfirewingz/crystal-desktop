@@ -555,6 +555,249 @@ impl Refract {
         ]
     }
 
+    pub(crate) fn storage_page(&self) -> Vec<Item> {
+        use crate::storage::format_bytes;
+        use crystal_ui::layout::{Align, Row};
+
+        const APPS_COLOR: ColorToken = ColorToken::IconData(0x3d8bf2);
+        const DOCS_COLOR: ColorToken = ColorToken::IconData(0xf0a01c);
+        const PICS_COLOR: ColorToken = ColorToken::IconData(0x17a2e6);
+        const DOWNLOADS_COLOR: ColorToken = ColorToken::IconData(0x22a85a);
+        const SYSTEM_COLOR: ColorToken = ColorToken::IconData(0x7e8596);
+
+        let Some(storage) = &self.hardware.storage else {
+            return vec![
+                hero(
+                    graphic(IconName::HardDrive),
+                    "Storage",
+                    "Storage statistics unavailable",
+                ),
+                group(vec![
+                    color_dot_row("Apps", APPS_COLOR, value("—")),
+                    color_dot_row("Documents", DOCS_COLOR, value("—")),
+                    color_dot_row("Pictures & Media", PICS_COLOR, value("—")),
+                    color_dot_row("Downloads", DOWNLOADS_COLOR, value("—")),
+                    color_dot_row("System & Other", SYSTEM_COLOR, value("—")),
+                ]),
+                group(vec![
+                    action("Trash", "Empty", Msg::Info("Storage is unavailable.")),
+                    action(
+                        "Temporary files",
+                        "Clean",
+                        Msg::Info("Storage is unavailable."),
+                    ),
+                ]),
+            ];
+        };
+
+        let primary = storage.primary;
+        let used = primary.map_or(0, crystal_sys::fs::FsSpace::used_bytes);
+        let total = primary.map_or(0, |s| s.total_bytes);
+        let available = primary.map_or(0, |s| s.available_bytes);
+
+        let (segments, system_bytes) = if let Some(b) = &storage.breakdown {
+            let user_sum = b
+                .apps_bytes
+                .saturating_add(b.documents_bytes)
+                .saturating_add(b.pictures_bytes)
+                .saturating_add(b.downloads_bytes);
+            let sys = used.saturating_sub(user_sum);
+            let frac = |bytes: u64| {
+                if total == 0 {
+                    0.0
+                } else {
+                    (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
+                }
+            };
+            (
+                vec![
+                    (frac(b.apps_bytes), APPS_COLOR),
+                    (frac(b.documents_bytes), DOCS_COLOR),
+                    (frac(b.pictures_bytes), PICS_COLOR),
+                    (frac(b.downloads_bytes), DOWNLOADS_COLOR),
+                    (frac(sys), SYSTEM_COLOR),
+                ],
+                Some(sys),
+            )
+        } else {
+            let used_frac = if total == 0 {
+                0.0
+            } else {
+                (used as f64 / total as f64).clamp(0.0, 1.0) as f32
+            };
+            (vec![(used_frac, SYSTEM_COLOR)], None)
+        };
+
+        let hero_block = if primary.is_some() {
+            let detail = if storage.primary_mount == "/" {
+                format!(
+                    "used of {} · {} free",
+                    format_bytes(total),
+                    format_bytes(available)
+                )
+            } else {
+                format!(
+                    "used of {} on {} · {} free",
+                    format_bytes(total),
+                    storage.primary_mount,
+                    format_bytes(available)
+                )
+            };
+            storage_hero(&format_bytes(used), &detail, &segments)
+        } else {
+            hero(
+                graphic(IconName::HardDrive),
+                "Storage",
+                "Capacity unavailable",
+            )
+        };
+
+        let cat_size = |bytes: Option<u64>| match bytes {
+            Some(bytes) => format_bytes(bytes),
+            None if storage.scanning => "Calculating…".into(),
+            None => "—".into(),
+        };
+
+        let categories = vec![
+            color_dot_row(
+                "Apps",
+                APPS_COLOR,
+                value(cat_size(storage.breakdown.as_ref().map(|b| b.apps_bytes))),
+            ),
+            color_dot_row(
+                "Documents",
+                DOCS_COLOR,
+                value(cat_size(
+                    storage.breakdown.as_ref().map(|b| b.documents_bytes),
+                )),
+            ),
+            color_dot_row(
+                "Pictures & Media",
+                PICS_COLOR,
+                value(cat_size(
+                    storage.breakdown.as_ref().map(|b| b.pictures_bytes),
+                )),
+            ),
+            color_dot_row(
+                "Downloads",
+                DOWNLOADS_COLOR,
+                value(cat_size(
+                    storage.breakdown.as_ref().map(|b| b.downloads_bytes),
+                )),
+            ),
+            color_dot_row(
+                "System & Other",
+                SYSTEM_COLOR,
+                value(cat_size(system_bytes)),
+            ),
+        ];
+        let cat_note = if storage.breakdown.as_ref().is_some_and(|b| b.truncated) {
+            "Categories measure your user folders; remaining used space is grouped under System & Other. Very large folders were capped to keep scanning quick."
+        } else {
+            "Categories measure your user folders; remaining used space is grouped under System & Other."
+        };
+
+        let (trash_text, trash_can_empty) = match &storage.breakdown {
+            Some(b) if b.trash.items == 0 => ("Empty".into(), false),
+            Some(b) => {
+                let noun = if b.trash.items == 1 { "item" } else { "items" };
+                (
+                    format!("{} {noun} · {}", b.trash.items, format_bytes(b.trash.bytes)),
+                    true,
+                )
+            }
+            None if storage.scanning => ("Calculating…".into(), false),
+            None => ("—".into(), false),
+        };
+        let (temp_text, temp_can_clean) = match &storage.breakdown {
+            Some(b) if b.temp_bytes == 0 => ("Empty".into(), false),
+            Some(b) => (format_bytes(b.temp_bytes), true),
+            None if storage.scanning => ("Calculating…".into(), false),
+            None => ("—".into(), false),
+        };
+
+        let cleanup_row = |label: &str, detail: String, button: &str, enabled: bool, msg: Msg| {
+            row(
+                label,
+                Node::row(
+                    Row::new(vec![
+                        value(detail),
+                        Node::button(Button::new(button).disabled(!enabled).on_click(msg)),
+                    ])
+                    .with_align(Align::Center)
+                    .with_gap(10.0),
+                ),
+            )
+        };
+
+        let cleanup = vec![
+            cleanup_row(
+                "Trash",
+                trash_text,
+                "Empty",
+                trash_can_empty,
+                Msg::EmptyTrash,
+            ),
+            cleanup_row(
+                "Temporary files",
+                temp_text,
+                "Clean",
+                temp_can_clean,
+                Msg::CleanTemp,
+            ),
+            row(
+                "Usage scan",
+                Node::button(
+                    Button::new(if storage.scanning {
+                        "Scanning…"
+                    } else {
+                        "Recalculate"
+                    })
+                    .disabled(storage.scanning)
+                    .on_click(Msg::RefreshStorage),
+                ),
+            ),
+        ];
+
+        let mut content = vec![
+            hero_block,
+            section(categories, cat_note),
+            section(
+                cleanup,
+                "Temporary files come from your user cache (~/.cache). Storage is scanned once when this page opens and never polled in the background.",
+            ),
+        ];
+
+        if !storage.volumes.is_empty() {
+            let volume_rows: Vec<Item> = storage
+                .volumes
+                .iter()
+                .map(|vol| {
+                    let used = vol.space.used_bytes();
+                    let subtitle = format!(
+                        "{} · {} used of {}",
+                        vol.fs_type,
+                        format_bytes(used),
+                        format_bytes(vol.space.total_bytes)
+                    );
+                    detail_row(
+                        icon(IconName::HardDrive, ColorToken::Text2),
+                        &vol.mount_point,
+                        &subtitle,
+                        vec![value(format!(
+                            "{} free",
+                            format_bytes(vol.space.available_bytes)
+                        ))],
+                        None,
+                    )
+                })
+                .collect();
+            content.push(group(volume_rows));
+        }
+
+        content
+    }
+
     pub(crate) fn datetime_page(&self, c: &Config) -> Vec<Item> {
         let hw = &self.hardware;
         let mut rows = Vec::new();

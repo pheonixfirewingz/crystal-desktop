@@ -74,6 +74,29 @@ pub mod fs {
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
         crate::platform::fs::set_executable(path)
     }
+
+    /// Filesystem capacity reported by [`statvfs`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct FsSpace {
+        /// Total filesystem capacity in bytes.
+        pub total_bytes: u64,
+        /// Free bytes available to unprivileged users.
+        pub available_bytes: u64,
+        /// Total free bytes (including blocks reserved for root).
+        pub free_bytes: u64,
+    }
+
+    impl FsSpace {
+        /// Bytes currently in use (`total - free`, saturated).
+        pub fn used_bytes(self) -> u64 {
+            self.total_bytes.saturating_sub(self.free_bytes)
+        }
+    }
+
+    /// Queries capacity statistics for the filesystem containing `path`.
+    pub fn statvfs(path: &std::path::Path) -> std::io::Result<FsSpace> {
+        crate::platform::fs::statvfs(path)
+    }
 }
 
 /// Unix-domain sockets and ancillary-data transfer.
@@ -1444,6 +1467,7 @@ mod parity {
             let _: fn(&FileType) -> bool = b::fs::is_socket;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
+            let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;
             let _: fn(&UnixStream, &[u8]) -> io::Result<usize> = b::net::send;
             let _: fn(&UnixStream, &[u8], BorrowedFd<'_>) -> io::Result<usize> =

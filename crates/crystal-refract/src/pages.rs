@@ -375,27 +375,7 @@ impl Refract {
                 ]),
             ],
             "battery" => self.battery_page(c),
-            "storage" => vec![
-                hero(
-                    graphic(IconName::HardDrive),
-                    "Storage",
-                    "Category usage unavailable",
-                ),
-                group(
-                    ["Apps", "Documents", "Pictures", "System"]
-                        .into_iter()
-                        .map(|label| shown(label, "—"))
-                        .collect(),
-                ),
-                group(vec![
-                    action("Trash", "Empty", Msg::Info("Empty the Trash from Lattice.")),
-                    action(
-                        "Temporary files",
-                        "Clean",
-                        Msg::Info("Automatic cleanup is unavailable."),
-                    ),
-                ]),
-            ],
+            "storage" => self.storage_page(),
             "keyboard" => self.keyboard_page(c),
             "mouse" => self.mouse_page(c),
             "users" => vec![
