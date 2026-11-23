@@ -2,9 +2,12 @@
 
 use super::ffi::{self, IOC_READ, IOC_WRITE, ioc};
 pub use super::libinput::InputSession;
-use crate::input::{AbsRange, RawInputEvent};
+use crate::input::{
+    AbsRange, EV_LED, EV_SYN, KeyboardLeds, LED_CAPSL, LED_NUML, LED_SCROLLL, RawInputEvent,
+    SYN_REPORT,
+};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -45,10 +48,18 @@ pub struct InputDevice {
 
 impl InputDevice {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK)
-            .open(path)?;
+        let open = |write| {
+            OpenOptions::new()
+                .read(true)
+                .write(write)
+                .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK)
+                .open(path)
+        };
+        let file = match open(true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => open(false)?,
+            Err(error) => return Err(error),
+        };
         Ok(Self { file })
     }
 
@@ -107,6 +118,16 @@ impl InputDevice {
         ffi::ioctl_int(self.file.as_raw_fd(), EVIOCGRAB, usize::from(exclusive))
     }
 
+    /// Updates keyboard indicator LEDs (Caps Lock, Num Lock, Scroll Lock) on
+    /// devices that support `EV_LED`.
+    pub fn set_leds(&mut self, leds: KeyboardLeds) -> io::Result<()> {
+        if !self.supports(EV_SYN, EV_LED) {
+            return Ok(());
+        }
+        let buffer = encode_led_events(leds);
+        self.file.write_all(&buffer)
+    }
+
     /// Appends every queued event to `out` without blocking. A removed
     /// device reports an error so the caller can drop it.
     pub fn read(&mut self, out: &mut Vec<RawInputEvent>) -> io::Result<()> {
@@ -140,6 +161,22 @@ impl AsFd for InputDevice {
     }
 }
 
+fn encode_led_events(leds: KeyboardLeds) -> [u8; EVENT_SIZE * 4] {
+    let mut buffer = [0u8; EVENT_SIZE * 4];
+    let events = [
+        (EV_LED, LED_NUML, i32::from(leds.num_lock)),
+        (EV_LED, LED_CAPSL, i32::from(leds.caps_lock)),
+        (EV_LED, LED_SCROLLL, i32::from(leds.scroll_lock)),
+        (EV_SYN, SYN_REPORT, 0),
+    ];
+    for (slot, (kind, code, value)) in buffer.chunks_exact_mut(EVENT_SIZE).zip(events) {
+        slot[16..18].copy_from_slice(&kind.to_ne_bytes());
+        slot[18..20].copy_from_slice(&code.to_ne_bytes());
+        slot[20..24].copy_from_slice(&value.to_ne_bytes());
+    }
+    buffer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +187,33 @@ mod tests {
         assert_eq!(eviocgabs(0), 0x8018_4540);
         assert_eq!(eviocgbit(1, 96), 0x8060_4521);
         assert_eq!(EVIOCGPROP, 0x8008_4509);
+    }
+
+    #[test]
+    fn encodes_evdev_led_events() {
+        let bytes = encode_led_events(KeyboardLeds {
+            num_lock: false,
+            caps_lock: true,
+            scroll_lock: false,
+        });
+        let decoded: Vec<(u16, u16, i32)> = bytes
+            .chunks_exact(EVENT_SIZE)
+            .map(|record| {
+                (
+                    u16::from_ne_bytes([record[16], record[17]]),
+                    u16::from_ne_bytes([record[18], record[19]]),
+                    i32::from_ne_bytes(record[20..24].try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                (EV_LED, LED_NUML, 0),
+                (EV_LED, LED_CAPSL, 1),
+                (EV_LED, LED_SCROLLL, 0),
+                (EV_SYN, SYN_REPORT, 0),
+            ]
+        );
     }
 }

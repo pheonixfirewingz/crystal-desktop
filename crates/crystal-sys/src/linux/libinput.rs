@@ -5,7 +5,7 @@
 //! workspace needs no C link dependencies.
 
 use super::ffi;
-use crate::input::{InputConfig, SeatEvent};
+use crate::input::{InputConfig, KeyboardLeds, SeatEvent};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -46,6 +46,28 @@ const LIBINPUT_CONFIG_SCROLL_EDGE: u32 = 1 << 1;
 
 // `enum libinput_config_dwt_state`
 const LIBINPUT_CONFIG_DWT_ENABLED: u32 = 1;
+
+// `enum libinput_device_capability`
+const LIBINPUT_DEVICE_CAP_KEYBOARD: u32 = 0;
+
+// `enum libinput_led`
+const LIBINPUT_LED_NUM_LOCK: u32 = 1 << 0;
+const LIBINPUT_LED_CAPS_LOCK: u32 = 1 << 1;
+const LIBINPUT_LED_SCROLL_LOCK: u32 = 1 << 2;
+
+fn led_mask(leds: KeyboardLeds) -> u32 {
+    let mut mask = 0;
+    if leds.num_lock {
+        mask |= LIBINPUT_LED_NUM_LOCK;
+    }
+    if leds.caps_lock {
+        mask |= LIBINPUT_LED_CAPS_LOCK;
+    }
+    if leds.scroll_lock {
+        mask |= LIBINPUT_LED_SCROLL_LOCK;
+    }
+    mask
+}
 
 #[repr(C)]
 struct LibinputInterface {
@@ -109,6 +131,8 @@ struct Api {
     device_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     device_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     device_get_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    device_has_capability: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
+    device_led_update: unsafe extern "C" fn(*mut c_void, u32),
     config_tap_get_finger_count: unsafe extern "C" fn(*mut c_void) -> c_int,
     config_tap_set_enabled: unsafe extern "C" fn(*mut c_void, u32) -> u32,
     config_click_get_methods: unsafe extern "C" fn(*mut c_void) -> u32,
@@ -191,6 +215,8 @@ fn load_api() -> io::Result<&'static Api> {
                 device_ref: load_sym(libinput, c"libinput_device_ref")?,
                 device_unref: load_sym(libinput, c"libinput_device_unref")?,
                 device_get_name: load_sym(libinput, c"libinput_device_get_name")?,
+                device_has_capability: load_sym(libinput, c"libinput_device_has_capability")?,
+                device_led_update: load_sym(libinput, c"libinput_device_led_update")?,
                 config_tap_get_finger_count: load_sym(
                     libinput,
                     c"libinput_device_config_tap_get_finger_count",
@@ -252,6 +278,7 @@ pub struct InputSession {
     ctx: *mut c_void,
     devices: Vec<*mut c_void>,
     config: InputConfig,
+    leds: Option<KeyboardLeds>,
 }
 
 impl InputSession {
@@ -287,6 +314,7 @@ impl InputSession {
             ctx,
             devices: Vec::new(),
             config,
+            leds: None,
         };
         // Drain initial DEVICE_ADDED events so every device is configured
         // before the first input arrives.
@@ -327,6 +355,16 @@ impl InputSession {
         }
     }
 
+    /// Updates keyboard indicator LEDs (Caps Lock, Num Lock, Scroll Lock) on
+    /// every attached keyboard device and remembers the state for hotplugged
+    /// keyboards and session resumes.
+    pub fn set_leds(&mut self, leds: KeyboardLeds) {
+        self.leds = Some(leds);
+        for &dev in &self.devices {
+            self.apply_leds_device(dev);
+        }
+    }
+
     /// Suspends the session (closes input device fds) while another VT is active.
     pub fn suspend(&mut self) {
         // SAFETY: `self.ctx` is a valid libinput context.
@@ -344,7 +382,11 @@ impl InputSession {
             return Err(io::Error::other("libinput_resume failed"));
         }
         let mut discard = Vec::new();
-        self.read(&mut discard)
+        self.read(&mut discard)?;
+        for &dev in &self.devices {
+            self.apply_leds_device(dev);
+        }
+        Ok(())
     }
 
     /// Dispatches pending kernel input and appends translated events to `out`.
@@ -385,6 +427,7 @@ impl InputSession {
                         self.devices.push(dev);
                     }
                     self.configure_device(dev);
+                    self.apply_leds_device(dev);
                 }
             }
             LIBINPUT_EVENT_DEVICE_REMOVED => {
@@ -472,6 +515,18 @@ impl InputSession {
         }
     }
 
+    fn apply_leds_device(&self, dev: *mut c_void) {
+        let Some(leds) = self.leds else {
+            return;
+        };
+        // SAFETY: `dev` is a valid `libinput_device`.
+        unsafe {
+            if (self.api.device_has_capability)(dev, LIBINPUT_DEVICE_CAP_KEYBOARD) != 0 {
+                (self.api.device_led_update)(dev, led_mask(leds));
+            }
+        }
+    }
+
     fn configure_device(&self, dev: *mut c_void) {
         // SAFETY: `dev` is a valid `libinput_device`.
         unsafe {
@@ -550,6 +605,35 @@ impl Drop for InputSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn led_mask_matches_libinput_enum() {
+        assert_eq!(led_mask(KeyboardLeds::default()), 0);
+        assert_eq!(
+            led_mask(KeyboardLeds {
+                num_lock: true,
+                caps_lock: false,
+                scroll_lock: false,
+            }),
+            LIBINPUT_LED_NUM_LOCK
+        );
+        assert_eq!(
+            led_mask(KeyboardLeds {
+                num_lock: false,
+                caps_lock: true,
+                scroll_lock: false,
+            }),
+            LIBINPUT_LED_CAPS_LOCK
+        );
+        assert_eq!(
+            led_mask(KeyboardLeds {
+                num_lock: true,
+                caps_lock: true,
+                scroll_lock: true,
+            }),
+            LIBINPUT_LED_NUM_LOCK | LIBINPUT_LED_CAPS_LOCK | LIBINPUT_LED_SCROLL_LOCK
+        );
+    }
 
     #[test]
     fn loads_libinput_and_opens_session() {

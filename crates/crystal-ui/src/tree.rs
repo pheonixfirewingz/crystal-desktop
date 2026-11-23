@@ -1199,6 +1199,11 @@ impl<Msg> Tree<Msg> {
             let next = (node.state.scroll_offset + delta).clamp(0.0, max_scroll);
             let moved = (next - node.state.scroll_offset).abs() > 0.01;
             node.state.scroll_offset = next;
+            if let NodeKind::Container(ContainerKind::Scroll(props)) = &mut node.kind
+                && props.offset.is_some()
+            {
+                props.offset = Some(next);
+            }
             if moved || node.state.scrollbar_opacity.value(now) < 0.99 {
                 let current_op = node.state.scrollbar_opacity.value(now);
                 node.state.scrollbar_opacity =

@@ -229,6 +229,11 @@ pub enum Msg {
     CheckUpdates,
     RunUpdates,
     RunUpdatesTerminal,
+    UninstallPackage {
+        name: String,
+        id: String,
+        source: &'static str,
+    },
     UpdatesPage(usize),
     InstalledPage(usize),
     InstalledFilter(&'static str),
@@ -266,6 +271,12 @@ enum Dialog {
     CleanTemp { bytes: u64 },
     /// Confirm installing available system/app updates.
     RunUpdates { count: usize },
+    /// Confirm uninstalling an installed package or Flatpak app.
+    UninstallPackage {
+        name: String,
+        id: String,
+        source: &'static str,
+    },
 }
 
 pub struct Refract {
@@ -572,6 +583,12 @@ impl Refract {
                     updates.run_updates();
                 }
             }
+            Dialog::UninstallPackage { name, id, source } => {
+                if let Some(updates) = &mut self.hardware.updates {
+                    self.status = None;
+                    updates.uninstall_package(name, id, source);
+                }
+            }
         }
         let _ = cx;
     }
@@ -701,6 +718,17 @@ impl Refract {
                     ),
                     IconName::ArrowsRotate,
                     Some("Update"),
+                ),
+                Dialog::UninstallPackage { name, source, .. } => (
+                    format!("Uninstall “{name}”?"),
+                    Some(if *source == "Flatpak" {
+                        "Remove this Flatpak app from your system?".into()
+                    } else {
+                        "Remove this package and its unused dependencies? If no graphical authentication agent answers, Onyx terminal will open so you can authorize interactively."
+                            .into()
+                    }),
+                    IconName::TrashCan,
+                    Some("Uninstall"),
                 ),
             };
         Some(
@@ -1210,6 +1238,11 @@ impl App for Refract {
                     updates.run_updates_in_terminal();
                 }
             }
+            Msg::UninstallPackage { name, id, source } => {
+                if self.hardware.updates.as_ref().is_some_and(|u| !u.busy()) {
+                    self.open_dialog(Dialog::UninstallPackage { name, id, source }, None);
+                }
+            }
             Msg::UpdatesPage(page) => self.updates_page = page,
             Msg::InstalledPage(page) => self.installed_page = page,
             Msg::InstalledFilter(filter) => {
@@ -1405,6 +1438,49 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn detail_panel_scrolls_and_resets_on_page_change() {
+        let path = std::env::temp_dir().join(format!(
+            "crystal-refract-scroll-test-{}",
+            std::process::id()
+        ));
+        let store = ConfigStore::open(path.join("config.json")).unwrap();
+        let watch = ConfigWatcher::new(store.path()).unwrap();
+        let mut app = Refract::new(store, watch, "appearance", false, None);
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            let _ = std::fs::remove_dir_all(path);
+            return;
+        };
+        // Short viewport so the detail panel overflows vertically.
+        let mut surface =
+            crystal_ui::HeadlessSurface::new(880, 320, crystal_ui::geom::Scale::ONE, font);
+        let before = surface.render_app(&app);
+        assert!(!before.damage.is_empty());
+        let initial_pixels = surface.pixels().to_vec();
+
+        // Move pointer into the detail pane (right of the 220px sidebar) and scroll down.
+        surface.pointer_move(500.0, 180.0);
+        assert!(surface.scroll(crystal_ui::layout::Axis::Vertical, 20.0));
+        let scrolled = surface.render_dirty();
+        assert!(!scrolled.damage.is_empty());
+        let scrolled_pixels = surface.pixels().to_vec();
+        assert_ne!(scrolled_pixels, initial_pixels);
+
+        // Scroll again and ensure the content keeps advancing rather than snapping back to 0.
+        assert!(surface.scroll(crystal_ui::layout::Axis::Vertical, 20.0));
+        let scrolled_more = surface.render_dirty();
+        assert!(!scrolled_more.damage.is_empty());
+        assert_ne!(surface.pixels(), scrolled_pixels.as_slice());
+
+        // Switching pages resets the offset back to the top.
+        app.go("windows");
+        assert_eq!(app.offset, 0.0);
+        let switched = surface.render_app(&app);
+        assert!(!switched.damage.is_empty());
+
         std::fs::remove_dir_all(path).unwrap();
     }
 

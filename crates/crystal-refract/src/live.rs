@@ -852,6 +852,13 @@ impl Refract {
                 "Updating in Onyx…".to_owned(),
                 "Finish the update in the terminal window to refresh".to_owned(),
             ),
+            Activity::Uninstalling => (
+                "Uninstalling…".to_owned(),
+                updates
+                    .current_progress
+                    .clone()
+                    .unwrap_or_else(|| "Removing package…".into()),
+            ),
             Activity::Idle => {
                 let manager_label = match (snap.manager, snap.has_flatpak) {
                     (Some(m), true) => format!("{} + Flatpak", m.label()),
@@ -923,7 +930,12 @@ impl Refract {
         ));
 
         if let Some(progress) = &updates.current_progress {
-            summary_rows.push(shown("Now updating", progress));
+            let label = if updates.activity == Activity::Uninstalling {
+                "Now removing"
+            } else {
+                "Now updating"
+            };
+            summary_rows.push(shown(label, progress));
         }
 
         let checked_text = if updates.activity == Activity::Checking {
@@ -1054,10 +1066,27 @@ impl Refract {
                     } else {
                         format!("{} · {}", pkg.version, pkg.source)
                     }
+                } else if pkg.version.is_empty() {
+                    pkg.source.to_owned()
                 } else {
                     pkg.version.clone()
                 };
-                rows.push(shown(&pkg.name, meta));
+                let uninstall =
+                    Node::button(Button::new("Uninstall").ghost().disabled(busy).on_click(
+                        Msg::UninstallPackage {
+                            name: pkg.name.clone(),
+                            id: pkg.id.clone(),
+                            source: pkg.source,
+                        },
+                    ))
+                    .height_px(28.0);
+                rows.push(detail_row(
+                    icon(IconName::TableCellsLarge, ColorToken::Text2),
+                    &pkg.name,
+                    &meta,
+                    vec![uninstall],
+                    None,
+                ));
             }
             if pages > 1 {
                 let back = Button::new("Back")

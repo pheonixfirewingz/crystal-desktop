@@ -513,12 +513,24 @@ pub mod input {
         },
     }
 
+    /// Keyboard indicator LEDs (Caps Lock, Num Lock, Scroll Lock).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct KeyboardLeds {
+        pub num_lock: bool,
+        pub caps_lock: bool,
+        pub scroll_lock: bool,
+    }
+
     pub const EV_SYN: u16 = 0x00;
     pub const EV_KEY: u16 = 0x01;
     pub const EV_REL: u16 = 0x02;
     pub const EV_ABS: u16 = 0x03;
+    pub const EV_LED: u16 = 0x11;
     pub const SYN_REPORT: u16 = 0;
     pub const SYN_DROPPED: u16 = 3;
+    pub const LED_NUML: u16 = 0x00;
+    pub const LED_CAPSL: u16 = 0x01;
+    pub const LED_SCROLLL: u16 = 0x02;
     pub const REL_X: u16 = 0x00;
     pub const REL_Y: u16 = 0x01;
     pub const REL_HWHEEL: u16 = 0x06;
@@ -1609,6 +1621,22 @@ mod parity {
             let _: fn(&mut b::gpu::Frame, OwnedFd) -> io::Result<()> = b::gpu::Frame::wait;
             let _: fn(BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> = b::gpu::read_fence;
             let _: fn(BorrowedFd<'_>, OwnedFd) -> io::Result<()> = b::gpu::write_fence;
+            let _: fn(crate::input::InputConfig) -> io::Result<b::input::InputSession> =
+                b::input::InputSession::open;
+            let _: fn(&b::input::InputSession) -> usize = b::input::InputSession::device_count;
+            let _: fn(&b::input::InputSession) -> Vec<String> =
+                b::input::InputSession::device_names;
+            let _: fn(&mut b::input::InputSession, crate::input::InputConfig) =
+                b::input::InputSession::configure;
+            let _: fn(&mut b::input::InputSession, crate::input::KeyboardLeds) =
+                b::input::InputSession::set_leds;
+            let _: fn(&mut b::input::InputSession) = b::input::InputSession::suspend;
+            let _: fn(&mut b::input::InputSession) -> io::Result<()> =
+                b::input::InputSession::resume;
+            let _: fn(
+                &mut b::input::InputSession,
+                &mut Vec<crate::input::SeatEvent>,
+            ) -> io::Result<()> = b::input::InputSession::read;
             let _: fn(&Path) -> io::Result<b::input::InputDevice> = b::input::InputDevice::open;
             let _: fn(&b::input::InputDevice) -> String = b::input::InputDevice::name;
             let _: fn(&b::input::InputDevice, u16, u16) -> bool =
@@ -1617,6 +1645,8 @@ mod parity {
             let _: fn(&b::input::InputDevice, u16) -> Option<crate::input::AbsRange> =
                 b::input::InputDevice::abs_range;
             let _: fn(&b::input::InputDevice, bool) -> io::Result<()> = b::input::InputDevice::grab;
+            let _: fn(&mut b::input::InputDevice, crate::input::KeyboardLeds) -> io::Result<()> =
+                b::input::InputDevice::set_leds;
             let _: fn(
                 &mut b::input::InputDevice,
                 &mut Vec<crate::input::RawInputEvent>,

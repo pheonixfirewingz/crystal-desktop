@@ -1486,6 +1486,17 @@ impl Shell {
         self.after_list_change(cx);
         self.close_all(cx);
         let key = notification.app;
+        let refract_page = (key == "crystal.refract"
+            && (notification.summary.contains("update")
+                || notification.body.contains("Software Update")))
+        .then_some("updates");
+        if let Some(page) = refract_page {
+            self.launch_id(
+                "crystal.refract",
+                [std::ffi::OsStr::new("--page"), std::ffi::OsStr::new(page)].as_slice(),
+            );
+            return;
+        }
         let windows: Vec<Window> = self.taskbar_windows(&key).into_iter().cloned().collect();
         let target = if self.compact() {
             windows.last()

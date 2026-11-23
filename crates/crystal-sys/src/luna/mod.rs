@@ -478,7 +478,7 @@ pub mod drm {
 }
 
 pub mod input {
-    use crate::input::{AbsRange, InputConfig, RawInputEvent, SeatEvent};
+    use crate::input::{AbsRange, InputConfig, KeyboardLeds, RawInputEvent, SeatEvent};
     use std::io;
     use std::os::fd::{AsFd, BorrowedFd};
     use std::path::Path;
@@ -502,6 +502,10 @@ pub mod input {
 
         pub fn configure(&mut self, _config: InputConfig) {
             luna_gap!("input device configuration")
+        }
+
+        pub fn set_leds(&mut self, _leds: KeyboardLeds) {
+            luna_gap!("keyboard indicator LED updates")
         }
 
         pub fn suspend(&mut self) {
@@ -551,6 +555,10 @@ pub mod input {
 
         pub fn grab(&self, exclusive: bool) -> io::Result<()> {
             luna_gap!("exclusive input delivery")
+        }
+
+        pub fn set_leds(&mut self, _leds: KeyboardLeds) -> io::Result<()> {
+            luna_gap!("keyboard indicator LED updates")
         }
 
         // The stub never pushes, but the signature must match the Linux backend.

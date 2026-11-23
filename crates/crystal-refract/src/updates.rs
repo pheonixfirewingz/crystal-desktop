@@ -18,6 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_OUTPUT_PACKAGES: usize = 5_000;
 
+/// How long a cached pending-updates check (from the login runner or Refract)
+/// is reused before automatically checking again (2 hours).
+pub const UPDATES_CACHE_TTL_SECS: u64 = 2 * 60 * 60;
+
 /// Supported native system package managers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageManager {
@@ -32,6 +36,23 @@ impl PackageManager {
             Self::Pacman => "pacman",
             Self::Apt => "APT",
             Self::Dnf => "DNF",
+        }
+    }
+
+    const fn as_id(self) -> &'static str {
+        match self {
+            Self::Pacman => "pacman",
+            Self::Apt => "apt",
+            Self::Dnf => "dnf",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "pacman" => Some(Self::Pacman),
+            "apt" => Some(Self::Apt),
+            "dnf" => Some(Self::Dnf),
+            _ => None,
         }
     }
 }
@@ -50,6 +71,9 @@ pub struct PendingUpdate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledPackage {
     pub name: String,
+    /// Package identifier passed to the package manager (same as `name` for
+    /// pacman/APT/DNF; the Flatpak application ID for Flatpak apps).
+    pub id: String,
     pub version: String,
     /// `"System"`, `"AUR"`, or `"Flatpak"`.
     pub source: &'static str,
@@ -92,6 +116,7 @@ pub enum Activity {
     Checking,
     Updating,
     UpdatingInTerminal,
+    Uninstalling,
 }
 
 struct WorkerOutput {
@@ -123,6 +148,14 @@ impl Updates {
             progress: Arc::new(Mutex::new(None)),
             result: Arc::new(Mutex::new(None)),
         };
+        let now = now_unix_secs();
+        if let Some(cached) = updates_cache_path().and_then(|p| load_updates_cache(&p))
+            && cached.checked_at.is_some_and(|t| is_cache_fresh(t, now))
+        {
+            updates.snapshot = cached.clone();
+            updates.start_job(Job::LoadInstalledOnly(cached), Activity::Idle);
+            return Some(updates);
+        }
         updates.check();
         Some(updates)
     }
@@ -160,6 +193,21 @@ impl Updates {
         );
     }
 
+    /// Uninstalls one installed package or Flatpak app via `pkexec` / `flatpak`
+    /// (falling back to Onyx terminal when no graphical polkit agent answers)
+    /// and rescans once finished.
+    pub fn uninstall_package(&mut self, name: String, id: String, source: &'static str) {
+        self.start_job(
+            Job::Uninstall {
+                manager: self.snapshot.manager,
+                name,
+                id,
+                source,
+            },
+            Activity::Uninstalling,
+        );
+    }
+
     fn start_job(&mut self, job: Job, activity: Activity) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -179,10 +227,25 @@ impl Updates {
             .name("refract-updates".into())
             .spawn(move || {
                 let output = match job {
-                    Job::Check => WorkerOutput {
-                        snapshot: collect_snapshot(&cancel),
-                        status: None,
-                    },
+                    Job::Check => {
+                        let snapshot = collect_snapshot(&cancel);
+                        if !cancel.load(Ordering::Relaxed)
+                            && let Some(path) = updates_cache_path()
+                        {
+                            let _ = save_updates_cache(&path, &snapshot);
+                        }
+                        WorkerOutput {
+                            snapshot,
+                            status: None,
+                        }
+                    }
+                    Job::LoadInstalledOnly(mut cached) => {
+                        collect_installed(&cancel, &mut cached);
+                        WorkerOutput {
+                            snapshot: cached,
+                            status: None,
+                        }
+                    }
                     Job::Install {
                         manager,
                         aur_helper,
@@ -199,8 +262,14 @@ impl Updates {
                             &progress,
                             &waker,
                         );
+                        let snapshot = collect_snapshot(&cancel);
+                        if !cancel.load(Ordering::Relaxed)
+                            && let Some(path) = updates_cache_path()
+                        {
+                            let _ = save_updates_cache(&path, &snapshot);
+                        }
                         WorkerOutput {
-                            snapshot: collect_snapshot(&cancel),
+                            snapshot,
                             status: Some(status),
                         }
                     }
@@ -211,8 +280,33 @@ impl Updates {
                     } => {
                         let status =
                             launch_terminal_update(manager, aur_helper.as_deref(), has_flatpak);
+                        let snapshot = collect_snapshot(&cancel);
+                        if !cancel.load(Ordering::Relaxed)
+                            && let Some(path) = updates_cache_path()
+                        {
+                            let _ = save_updates_cache(&path, &snapshot);
+                        }
                         WorkerOutput {
-                            snapshot: collect_snapshot(&cancel),
+                            snapshot,
+                            status: Some(status),
+                        }
+                    }
+                    Job::Uninstall {
+                        manager,
+                        name,
+                        id,
+                        source,
+                    } => {
+                        let status =
+                            execute_uninstall(manager, &name, &id, source, &progress, &waker);
+                        let snapshot = collect_snapshot(&cancel);
+                        if !cancel.load(Ordering::Relaxed)
+                            && let Some(path) = updates_cache_path()
+                        {
+                            let _ = save_updates_cache(&path, &snapshot);
+                        }
+                        WorkerOutput {
+                            snapshot,
                             status: Some(status),
                         }
                     }
@@ -273,6 +367,7 @@ impl Drop for Updates {
 
 enum Job {
     Check,
+    LoadInstalledOnly(UpdateSnapshot),
     Install {
         manager: Option<PackageManager>,
         aur_helper: Option<String>,
@@ -284,6 +379,12 @@ enum Job {
         manager: Option<PackageManager>,
         aur_helper: Option<String>,
         has_flatpak: bool,
+    },
+    Uninstall {
+        manager: Option<PackageManager>,
+        name: String,
+        id: String,
+        source: &'static str,
     },
 }
 
@@ -343,9 +444,94 @@ fn run_capture(program: &str, args: &[&str]) -> io::Result<(i32, String, String)
     Ok((code, stdout, stderr))
 }
 
+fn updates_cache_path() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(state.join("crystal/updates-check.cache"))
+}
+
+pub fn is_cache_fresh(checked_at: u64, now: u64) -> bool {
+    checked_at > 0
+        && checked_at <= now.saturating_add(60)
+        && now.saturating_sub(checked_at) < UPDATES_CACHE_TTL_SECS
+}
+
+fn sanitize_field(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+pub fn save_updates_cache(path: &std::path::Path, snapshot: &UpdateSnapshot) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        crystal_sys::fs::create_dir_all(parent)?;
+    }
+    let mut body = format!(
+        "v=1\nchecked_at={}\nmanager={}\naur_helper={}\nhas_flatpak={}\n",
+        snapshot.checked_at.unwrap_or_else(now_unix_secs),
+        snapshot.manager.map_or("none", PackageManager::as_id),
+        snapshot.aur_helper.as_deref().unwrap_or(""),
+        u8::from(snapshot.has_flatpak),
+    );
+    for item in &snapshot.pending {
+        body.push_str(&format!(
+            "u={}\t{}\t{}\t{}\n",
+            item.source,
+            sanitize_field(&item.name),
+            sanitize_field(&item.current),
+            sanitize_field(&item.available),
+        ));
+    }
+    let tmp = path.with_extension("cache.tmp");
+    crystal_sys::fs::write(&tmp, body)?;
+    crystal_sys::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn load_updates_cache(path: &std::path::Path) -> Option<UpdateSnapshot> {
+    let text = crystal_sys::fs::read_to_string(path).ok()?;
+    let mut snap = UpdateSnapshot::default();
+    let mut version_ok = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("u=") {
+            let mut parts = rest.splitn(4, '\t');
+            let (Some(src), Some(name), Some(current), Some(available)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let source = match src {
+                "System" => "System",
+                "AUR" => "AUR",
+                "Flatpak" => "Flatpak",
+                _ => continue,
+            };
+            snap.pending.push(PendingUpdate {
+                name: name.to_owned(),
+                current: current.to_owned(),
+                available: available.to_owned(),
+                source,
+            });
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "v" => version_ok = v == "1",
+            "checked_at" => snap.checked_at = v.parse().ok(),
+            "manager" => snap.manager = PackageManager::from_id(v),
+            "aur_helper" => snap.aur_helper = (!v.is_empty()).then(|| v.to_owned()),
+            "has_flatpak" => snap.has_flatpak = v == "1",
+            _ => {}
+        }
+    }
+    (version_ok && snap.checked_at.is_some_and(|t| t > 0)).then_some(snap)
+}
+
 /// Lightweight one-shot check for pending updates only (skips enumerating
 /// installed packages). Used by `--check-updates-notify` on login.
-pub fn check_pending_only() -> Vec<PendingUpdate> {
+pub fn check_pending_snapshot() -> UpdateSnapshot {
     let manager = detect_manager();
     let aur_helper = if manager == Some(PackageManager::Pacman) {
         detect_aur_helper()
@@ -391,7 +577,16 @@ pub fn check_pending_only() -> Vec<PendingUpdate> {
         pending.extend(parse_flatpak_updates(&out));
     }
     pending.sort_by_key(|a| a.name.to_lowercase());
-    pending
+    UpdateSnapshot {
+        manager,
+        aur_helper,
+        has_flatpak,
+        pending,
+        installed: Vec::new(),
+        total_installed: 0,
+        checked_at: Some(now_unix_secs()),
+        error: None,
+    }
 }
 
 /// Formats a notification `(summary, body)` for pending updates, or `None`
@@ -417,8 +612,8 @@ pub fn format_update_notification(pending: &[PendingUpdate]) -> Option<(String, 
 
 /// One-shot login runner: runs at most once per login session (guarded by
 /// `$XDG_RUNTIME_DIR/crystal-update-check-done`), checks for pending updates,
-/// sends a desktop notification if any exist, and returns immediately so the
-/// process exits and frees all memory.
+/// caches the results for Refract, sends a desktop notification if any exist,
+/// and returns immediately so the process exits and frees all memory.
 pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
     if !automatic_updates {
         return Ok(());
@@ -435,11 +630,77 @@ pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
             Err(_) => {}
         }
     }
-    let pending = check_pending_only();
-    if let Some((summary, body)) = format_update_notification(&pending) {
+    let snapshot = check_pending_snapshot();
+    if let Some(path) = updates_cache_path() {
+        let _ = save_updates_cache(&path, &snapshot);
+    }
+    if let Some((summary, body)) = format_update_notification(&snapshot.pending) {
         let _ = crystal_ui::dbus::send_notification("crystal.refract", &summary, &body);
     }
     Ok(())
+}
+
+/// Populates only the fast local installed-packages list onto `snapshot`
+/// without making any network calls.
+fn collect_installed(cancel: &AtomicBool, snapshot: &mut UpdateSnapshot) {
+    snapshot.installed.clear();
+    snapshot.total_installed = 0;
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    match snapshot.manager {
+        Some(PackageManager::Pacman) => {
+            let foreign: HashSet<String> = run_capture("pacman", &["-Qqm"])
+                .map(|(_, out, _)| out.lines().map(str::to_owned).collect())
+                .unwrap_or_default();
+            if let Ok((0, out, _)) = run_capture("pacman", &["-Qe"]) {
+                snapshot
+                    .installed
+                    .extend(parse_pacman_installed(&out, &foreign));
+            }
+            if let Ok((0, out, _)) = run_capture("pacman", &["-Qq"]) {
+                snapshot.total_installed = out.lines().filter(|l| !l.is_empty()).count();
+            }
+        }
+        Some(PackageManager::Apt) => {
+            if let Ok((0, out, _)) =
+                run_capture("dpkg-query", &["-W", "-f=${Package}\t${Version}\n"])
+            {
+                let mut all = parse_tab_installed(&out, "System");
+                snapshot.total_installed = all.len();
+                if let Ok((0, manual_out, _)) = run_capture("apt-mark", &["showmanual"]) {
+                    let manual: HashSet<&str> = manual_out.lines().collect();
+                    all.retain(|p| manual.contains(p.name.as_str()));
+                }
+                all.truncate(MAX_OUTPUT_PACKAGES);
+                snapshot.installed.extend(all);
+            }
+        }
+        Some(PackageManager::Dnf) => {
+            if let Ok((0, out, _)) =
+                run_capture("rpm", &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"])
+            {
+                let mut all = parse_tab_installed(&out, "System");
+                snapshot.total_installed = all.len();
+                all.truncate(MAX_OUTPUT_PACKAGES);
+                snapshot.installed.extend(all);
+            }
+        }
+        None => {}
+    }
+    if snapshot.has_flatpak
+        && !cancel.load(Ordering::Relaxed)
+        && let Ok((0, out, _)) = run_capture(
+            "flatpak",
+            &["list", "--app", "--columns=name,version,application"],
+        )
+    {
+        let flatpaks = parse_flatpak_installed(&out);
+        snapshot.total_installed = snapshot.total_installed.saturating_add(flatpaks.len());
+        snapshot.installed.extend(flatpaks);
+    }
+    snapshot.installed.sort_by_key(|a| a.name.to_lowercase());
+    snapshot.installed.truncate(MAX_OUTPUT_PACKAGES);
 }
 
 fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
@@ -542,10 +803,11 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
     }
 
     if has_flatpak && !cancel.load(Ordering::Relaxed) {
-        if let Ok((0, out, _)) =
-            run_capture("flatpak", &["list", "--app", "--columns=name,version"])
-        {
-            let flatpaks = parse_tab_installed(&out, "Flatpak");
+        if let Ok((0, out, _)) = run_capture(
+            "flatpak",
+            &["list", "--app", "--columns=name,version,application"],
+        ) {
+            let flatpaks = parse_flatpak_installed(&out);
             snapshot.total_installed = snapshot.total_installed.saturating_add(flatpaks.len());
             snapshot.installed.extend(flatpaks);
         }
@@ -751,6 +1013,142 @@ pub fn terminal_update_command(
     (!parts.is_empty()).then(|| parts.join(" && "))
 }
 
+/// Returns `true` when `id` is a safe package name or Flatpak application ID.
+pub fn is_valid_package_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with('-')
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@' | b'/')
+        })
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Builds the interactive shell command for uninstalling one package in Onyx.
+pub fn terminal_uninstall_command(
+    manager: Option<PackageManager>,
+    id: &str,
+    source: &str,
+) -> Option<String> {
+    if !is_valid_package_id(id) {
+        return None;
+    }
+    let quoted = shell_quote(id);
+    if source == "Flatpak" {
+        return Some(format!("flatpak uninstall {quoted}"));
+    }
+    match manager {
+        Some(PackageManager::Pacman) => Some(format!("sudo pacman -Rs {quoted}")),
+        Some(PackageManager::Apt) => Some(format!("sudo apt remove {quoted}")),
+        Some(PackageManager::Dnf) => Some(format!("sudo dnf remove {quoted}")),
+        None => None,
+    }
+}
+
+fn launch_terminal_uninstall(
+    manager: Option<PackageManager>,
+    name: &str,
+    id: &str,
+    source: &str,
+) -> String {
+    let Some(script) = terminal_uninstall_command(manager, id, source) else {
+        return "No supported package manager found.".into();
+    };
+    let full = format!("{script}; echo; printf 'Done. Press Enter to close… '; read _");
+    let onyx = sibling_or_path("crystal-onyx");
+    let mut cmd = Command::new(onyx);
+    cmd.args(["--command", &full]);
+    match crystal_sys::process::spawn(&mut cmd) {
+        Ok(mut child) => {
+            let _ = child.wait();
+            format!("Uninstall terminal closed for {name}. Refreshed package status.")
+        }
+        Err(error) => format!("Could not open Onyx terminal: {error}"),
+    }
+}
+
+fn execute_uninstall(
+    manager: Option<PackageManager>,
+    name: &str,
+    id: &str,
+    source: &str,
+    progress: &Arc<Mutex<Option<String>>>,
+    waker: &Arc<Waker>,
+) -> String {
+    if !is_valid_package_id(id) {
+        return format!("Invalid package identifier: {id}");
+    }
+
+    if source == "Flatpak" {
+        if let Ok(mut slot) = progress.lock() {
+            *slot = Some(format!("Uninstalling {name}…"));
+        }
+        waker.wake();
+        return match run_streaming(
+            "flatpak",
+            &["uninstall", "-y", "--noninteractive", "--", id],
+            progress,
+            waker,
+        ) {
+            Ok((0, _)) => format!("Uninstalled {name}."),
+            Ok((code, stderr)) => {
+                let lower = stderr.to_lowercase();
+                if lower.contains("dismissed") || lower.contains("cancelled") {
+                    return "Uninstall cancelled.".into();
+                }
+                let detail = stderr.lines().last().unwrap_or("").trim();
+                if detail.is_empty() {
+                    format!("Failed to uninstall {name} (exit {code}).")
+                } else {
+                    format!("Failed to uninstall {name}: {detail}")
+                }
+            }
+            Err(error) => format!("Failed to uninstall {name}: {error}"),
+        };
+    }
+
+    let args: Option<Vec<&str>> = match manager {
+        Some(PackageManager::Pacman) => Some(vec!["pacman", "-Rs", "--noconfirm", "--", id]),
+        Some(PackageManager::Apt) => Some(vec!["apt-get", "remove", "-y", "--", id]),
+        Some(PackageManager::Dnf) => Some(vec!["dnf", "remove", "-y", "--", id]),
+        None => None,
+    };
+    let Some(args) = args else {
+        return "No supported package manager found.".into();
+    };
+
+    if command_exists("pkexec") {
+        if let Ok(mut slot) = progress.lock() {
+            *slot = Some("Waiting for administrator authorization…".into());
+        }
+        waker.wake();
+        match run_streaming("pkexec", &args, progress, waker) {
+            Ok((0, _)) => format!("Uninstalled {name}."),
+            Ok((126 | 127, stderr)) => {
+                let lower = stderr.to_lowercase();
+                if lower.contains("dismissed") || lower.contains("cancelled") {
+                    return "Uninstall cancelled.".into();
+                }
+                launch_terminal_uninstall(manager, name, id, source)
+            }
+            Ok((code, stderr)) => {
+                let detail = stderr.lines().last().unwrap_or("").trim();
+                if detail.is_empty() {
+                    format!("Failed to uninstall {name} (exit {code}).")
+                } else {
+                    format!("Failed to uninstall {name}: {detail}")
+                }
+            }
+            Err(error) => format!("Could not start pkexec: {error}"),
+        }
+    } else {
+        launch_terminal_uninstall(manager, name, id, source)
+    }
+}
+
 /// Parses `pacman -Qe` lines (`name version`), tagging foreign packages as AUR.
 pub fn parse_pacman_installed(output: &str, foreign: &HashSet<String>) -> Vec<InstalledPackage> {
     output
@@ -764,6 +1162,7 @@ pub fn parse_pacman_installed(output: &str, foreign: &HashSet<String>) -> Vec<In
             }
             Some(InstalledPackage {
                 name: name.to_owned(),
+                id: name.to_owned(),
                 version: version.to_owned(),
                 source: if foreign.contains(name) {
                     "AUR"
@@ -799,7 +1198,7 @@ pub fn parse_pacman_updates(output: &str, source: &'static str) -> Vec<PendingUp
         .collect()
 }
 
-/// Parses `name\tversion` output from `dpkg-query`, `rpm`, or `flatpak list`.
+/// Parses `name\tversion` output from `dpkg-query` or `rpm`.
 pub fn parse_tab_installed(output: &str, source: &'static str) -> Vec<InstalledPackage> {
     output
         .lines()
@@ -812,8 +1211,32 @@ pub fn parse_tab_installed(output: &str, source: &'static str) -> Vec<InstalledP
             }
             Some(InstalledPackage {
                 name: name.to_owned(),
+                id: name.to_owned(),
                 version: version.to_owned(),
                 source,
+            })
+        })
+        .collect()
+}
+
+/// Parses `flatpak list --app --columns=name,version,application` lines.
+pub fn parse_flatpak_installed(output: &str) -> Vec<InstalledPackage> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let name = parts.next()?.trim();
+            let version = parts.next().unwrap_or("").trim();
+            let app_id = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                return None;
+            }
+            let id = if app_id.is_empty() { name } else { app_id };
+            Some(InstalledPackage {
+                name: name.to_owned(),
+                id: id.to_owned(),
+                version: version.to_owned(),
+                source: "Flatpak",
             })
         })
         .collect()
@@ -952,6 +1375,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_flatpak_installed_and_builds_uninstall_commands() {
+        let fp = parse_flatpak_installed("Firefox\t160.0.2\torg.mozilla.firefox\n");
+        assert_eq!(
+            fp,
+            vec![InstalledPackage {
+                name: "Firefox".into(),
+                id: "org.mozilla.firefox".into(),
+                version: "160.0.2".into(),
+                source: "Flatpak",
+            }]
+        );
+
+        assert_eq!(
+            terminal_uninstall_command(Some(PackageManager::Pacman), "firefox", "System")
+                .as_deref(),
+            Some("sudo pacman -Rs 'firefox'")
+        );
+        assert_eq!(
+            terminal_uninstall_command(Some(PackageManager::Pacman), "paru-bin", "AUR").as_deref(),
+            Some("sudo pacman -Rs 'paru-bin'")
+        );
+        assert_eq!(
+            terminal_uninstall_command(Some(PackageManager::Apt), "curl", "System").as_deref(),
+            Some("sudo apt remove 'curl'")
+        );
+        assert_eq!(
+            terminal_uninstall_command(Some(PackageManager::Dnf), "htop", "System").as_deref(),
+            Some("sudo dnf remove 'htop'")
+        );
+        assert_eq!(
+            terminal_uninstall_command(None, "org.mozilla.firefox", "Flatpak").as_deref(),
+            Some("flatpak uninstall 'org.mozilla.firefox'")
+        );
+        assert_eq!(
+            terminal_uninstall_command(Some(PackageManager::Pacman), "--bad", "System"),
+            None
+        );
+        assert_eq!(
+            terminal_uninstall_command(Some(PackageManager::Pacman), "foo; rm -rf /", "System"),
+            None
+        );
+    }
+
+    #[test]
     fn formats_login_update_notification() {
         assert_eq!(format_update_notification(&[]), None);
         let one = vec![PendingUpdate {
@@ -976,5 +1443,44 @@ mod tests {
         let (summary, body) = format_update_notification(&many).unwrap();
         assert_eq!(summary, "5 updates available");
         assert!(body.starts_with("a, b, c and 2 more."));
+    }
+
+    #[test]
+    fn updates_cache_round_trips_and_checks_freshness() {
+        let root = std::env::temp_dir().join(format!(
+            "crystal-refract-updates-cache-{}",
+            std::process::id()
+        ));
+        let _ = crystal_sys::fs::remove_dir_all(&root);
+        let path = root.join("updates-check.cache");
+        let sample = UpdateSnapshot {
+            manager: Some(PackageManager::Pacman),
+            aur_helper: Some("paru".into()),
+            has_flatpak: true,
+            pending: vec![
+                PendingUpdate {
+                    name: "linux".into(),
+                    current: "6.11.5-1".into(),
+                    available: "6.11.6-1".into(),
+                    source: "System",
+                },
+                PendingUpdate {
+                    name: "Firefox".into(),
+                    current: "installed".into(),
+                    available: "160.0.2".into(),
+                    source: "Flatpak",
+                },
+            ],
+            installed: Vec::new(),
+            total_installed: 0,
+            checked_at: Some(1_700_000_000),
+            error: None,
+        };
+        save_updates_cache(&path, &sample).unwrap();
+        assert_eq!(load_updates_cache(&path), Some(sample));
+        assert!(is_cache_fresh(1_700_000_000, 1_700_003_600));
+        assert!(!is_cache_fresh(1_700_000_000, 1_700_007_200));
+        assert!(!is_cache_fresh(1_700_000_500, 1_700_000_000));
+        crystal_sys::fs::remove_dir_all(&root).unwrap();
     }
 }

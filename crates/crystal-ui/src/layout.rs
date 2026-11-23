@@ -1775,4 +1775,65 @@ mod tests {
         );
         assert!(tree.measure_reuses > before_scroll_reuses);
     }
+
+    #[test]
+    fn scroll_with_offset_keeps_user_scroll_without_view_rebuild() {
+        let text = test_text_engine();
+        let theme = Theme::default();
+        let mut tree: Tree<()> = Tree::new();
+        let make_root = |offset: f32| {
+            Node::scroll(
+                Scroll::vertical(Node::column(Column::new(
+                    (0..12)
+                        .map(|i| {
+                            Node::button(Button::new(format!("Item {i}")))
+                                .height_px(30.0)
+                                .key(format!("item-{i}"))
+                        })
+                        .collect(),
+                )))
+                .with_offset(offset),
+            )
+            .height_px(100.0)
+            .key("scroll")
+        };
+
+        tree.reconcile(make_root(0.0));
+        layout_tree(
+            &mut tree,
+            Size::new(300.0, 100.0),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            &text,
+            &theme,
+        );
+        let item0_before = tree.rect_of(WidgetId::from_str("item-0")).unwrap();
+        let scroll_id = WidgetId::from_str("scroll");
+        assert!(tree.scroll_by(scroll_id, 40.0, Instant::now(), MotionPolicy::default()));
+
+        // Re-layout without reconciling (the app handled on_scroll_position with Redraw::None).
+        layout_tree(
+            &mut tree,
+            Size::new(300.0, 100.0),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            &text,
+            &theme,
+        );
+        let item0_after = tree.rect_of(WidgetId::from_str("item-0")).unwrap();
+        assert!((item0_before.y - item0_after.y - 40.0).abs() < 0.5);
+
+        // Reconciling with a new offset (e.g. switching pages) resets the scroll position.
+        tree.reconcile(make_root(0.0));
+        layout_tree(
+            &mut tree,
+            Size::new(300.0, 100.0),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            &text,
+            &theme,
+        );
+        let item0_reset = tree.rect_of(WidgetId::from_str("item-0")).unwrap();
+        assert!((item0_reset.y - item0_before.y).abs() < 0.5);
+    }
 }

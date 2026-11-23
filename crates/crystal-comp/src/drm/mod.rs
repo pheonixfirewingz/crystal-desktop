@@ -31,7 +31,7 @@ use crystal_renderer::{Canvas, Rect};
 use crystal_sys::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::gpu::{Device as GpuDevice, Dmabuf, Format, MODIFIER_LINEAR};
-use crystal_sys::input::{InputConfig, InputSession, SeatEvent};
+use crystal_sys::input::{InputConfig, InputSession, KeyboardLeds, SeatEvent};
 use crystal_sys::signal::{Signal, SignalStream};
 use crystal_sys::vt::Console;
 use crystal_sys::watch::DirectoryWatcher;
@@ -316,6 +316,7 @@ impl DrmBackend {
         };
         backend.show_front()?;
         backend.rescan_devices();
+        backend.sync_leds();
         let no_devices = match &backend.input {
             InputSource::Session(session) => session.device_count() == 0,
             InputSource::Evdev { devices, .. } => devices.is_empty(),
@@ -385,6 +386,7 @@ impl DrmBackend {
     }
 
     fn rescan_devices(&mut self) {
+        let leds = self.keyboard_leds();
         let InputSource::Evdev { devices, .. } = &mut self.input else {
             return;
         };
@@ -407,6 +409,9 @@ impl DrmBackend {
             }
             if let Some(mut device) = Device::open(&path) {
                 device.configure(&self.input_settings);
+                if device.kind == input::Kind::Keyboard {
+                    let _ = device.device.set_leds(leds);
+                }
                 eprintln!(
                     "crystal-drm: {} {:?} ({})",
                     path.display(),
@@ -469,6 +474,7 @@ impl DrmBackend {
                 }
             }
         }
+        self.sync_leds();
         self.show_front()
     }
 
@@ -491,6 +497,29 @@ impl DrmBackend {
             locked: self.modifiers.locked(),
             group: 0,
         });
+    }
+
+    fn keyboard_leds(&self) -> KeyboardLeds {
+        let locked = self.modifiers.locked();
+        KeyboardLeds {
+            num_lock: (locked & keymap::MOD2) != 0,
+            caps_lock: (locked & keymap::LOCK) != 0,
+            scroll_lock: false,
+        }
+    }
+
+    fn sync_leds(&mut self) {
+        let leds = self.keyboard_leds();
+        match &mut self.input {
+            InputSource::Session(session) => session.set_leds(leds),
+            InputSource::Evdev { devices, .. } => {
+                for device in devices {
+                    if device.kind == input::Kind::Keyboard {
+                        let _ = device.device.set_leds(leds);
+                    }
+                }
+            }
+        }
     }
 
     fn read_input(&mut self) {
@@ -604,6 +633,7 @@ impl DrmBackend {
         } else if !self.pressed_keys.remove(&key) {
             return;
         }
+        let locked_before = self.modifiers.locked();
         let modifier_changed = self.modifiers.update(key, pressed);
         if pressed && !modifier_changed {
             self.last_typing = Some(now);
@@ -614,6 +644,9 @@ impl DrmBackend {
         });
         if modifier_changed {
             self.push_modifiers();
+            if self.modifiers.locked() != locked_before {
+                self.sync_leds();
+            }
         }
     }
 
