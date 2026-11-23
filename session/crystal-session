@@ -31,7 +31,6 @@ gvfs-udisks2-volume-monitor.service
 libinput-gestures.service
 mako.service
 p11-kit-server.service
-thunar.service
 tinysparql-xdg-portal-3.service
 xdg-desktop-portal-gtk.service
 xdg-desktop-portal-hyprland.service

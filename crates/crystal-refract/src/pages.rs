@@ -477,21 +477,7 @@ impl Refract {
                 ),
                 self.default_app("Web browser", "default_browser", "Web Browser", ""),
             ])],
-            "updates" => vec![
-                hero(
-                    graphic(IconName::ArrowsRotate),
-                    "Software Update",
-                    "Update service unavailable",
-                ),
-                group(vec![
-                    shown("Restart now", "No pending update"),
-                    shown("Last checked", "Never"),
-                ]),
-                group(vec![
-                    flag("Automatic updates", "automatic_updates", true),
-                    flag("Download on metered connections", "metered_updates", false),
-                ]),
-            ],
+            "updates" => self.updates_page(c),
             "about" => vec![
                 hero(
                     Node::logo(Logo::new(56.0)),

@@ -2519,6 +2519,21 @@ impl App for Shell {
             }
         }
         self.sync_config_error(cx);
+        if std::env::var_os("CRYSTAL_DETERMINISTIC").is_none()
+            && self.config.current().preference("automatic_updates", "on") == "on"
+        {
+            let program = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("crystal-refract"))
+                .filter(|path| crystal_sys::fs::metadata(path).is_ok_and(|m| m.is_file()))
+                .unwrap_or_else(|| std::path::PathBuf::from("crystal-refract"));
+            let mut cmd = std::process::Command::new(program);
+            cmd.arg("--check-updates-notify")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            self.track(crystal_sys::process::spawn(&mut cmd), "update-check");
+        }
         Redraw::None
     }
 

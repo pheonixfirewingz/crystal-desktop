@@ -296,11 +296,15 @@ shown.
 
 Preferences with no native consumer (Night light, refresh rate switching,
 multi-screen, per-app battery usage, account administration,
-firewall/encryption/permission records, system locale, and software updates) are
-either saved for later use or shown as unavailable. Storage queries filesystem
-capacity (`statvfs`) and mounted volumes (`/proc/mounts`) immediately when the
-page opens, runs a single bounded background scan for user categories (Apps,
-Documents, Pictures & Media, Downloads, with remaining used space grouped under
-System & Other), Trash, and user cache (`~/.cache`), wakes the UI once through a
-`Waker`, and offers confirmed Trash emptying, cache cleanup, and on-demand
-recalculation with zero idle wakeups.
+firewall/encryption/permission records, and system locale) are either saved for
+later use or shown as unavailable. Storage queries filesystem capacity
+(`statvfs`) and mounted volumes (`/proc/mounts`) immediately when the page
+opens, caches category/Trash/cache totals for 2 hours in
+`$XDG_STATE_HOME/crystal/storage-scan.cache`, and recalculates on a bounded
+background thread when stale (or on demand, or after cleanup), waking the UI
+once through a `Waker` with zero idle wakeups. Software Update detects the
+host package manager (`pacman`/`checkupdates`/`paru`/`yay`, `apt`, `dnf`, plus
+`flatpak`), lists pending updates with version transitions and installed
+packages/apps (filterable by source), streams live progress lines while
+updating via `pkexec` (falling back to `crystal-onyx` when interactive
+authorization or AUR updates are needed), and rescans once finished.

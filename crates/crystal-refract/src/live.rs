@@ -730,32 +730,34 @@ impl Refract {
             )
         };
 
+        let scan_status = if storage.scanning {
+            "Scanning…".into()
+        } else if let Some(age) = storage.cache_age_secs() {
+            crate::storage::format_age(age)
+        } else {
+            "—".into()
+        };
         let cleanup = vec![
             cleanup_row(
                 "Trash",
                 trash_text,
                 "Empty",
-                trash_can_empty,
+                trash_can_empty && !storage.scanning,
                 Msg::EmptyTrash,
             ),
             cleanup_row(
                 "Temporary files",
                 temp_text,
                 "Clean",
-                temp_can_clean,
+                temp_can_clean && !storage.scanning,
                 Msg::CleanTemp,
             ),
-            row(
+            cleanup_row(
                 "Usage scan",
-                Node::button(
-                    Button::new(if storage.scanning {
-                        "Scanning…"
-                    } else {
-                        "Recalculate"
-                    })
-                    .disabled(storage.scanning)
-                    .on_click(Msg::RefreshStorage),
-                ),
+                scan_status,
+                "Recalculate",
+                !storage.scanning,
+                Msg::RefreshStorage,
             ),
         ];
 
@@ -764,7 +766,7 @@ impl Refract {
             section(categories, cat_note),
             section(
                 cleanup,
-                "Temporary files come from your user cache (~/.cache). Storage is scanned once when this page opens and never polled in the background.",
+                "Temporary files only count unused cache files in ~/.cache older than 24 hours, skipping active app and GPU caches. Category usage is cached for 2 hours.",
             ),
         ];
 
@@ -795,6 +797,294 @@ impl Refract {
             content.push(group(volume_rows));
         }
 
+        content
+    }
+
+    pub(crate) fn updates_page(&self, c: &Config) -> Vec<Item> {
+        use crate::updates::Activity;
+        use crystal_ui::layout::{Align, Row};
+
+        const PENDING_PER_PAGE: usize = 12;
+        const INSTALLED_PER_PAGE: usize = 20;
+
+        let prefs = group(vec![
+            flag(c, "Automatic updates", "automatic_updates", true),
+            flag(
+                c,
+                "Download on metered connections",
+                "metered_updates",
+                false,
+            ),
+        ]);
+
+        let Some(updates) = &self.hardware.updates else {
+            return vec![
+                hero(
+                    graphic(IconName::ArrowsRotate),
+                    "Software Update",
+                    "Update service unavailable",
+                ),
+                group(vec![
+                    shown("Updates", "Unavailable"),
+                    shown("Last checked", "Never"),
+                ]),
+                prefs,
+            ];
+        };
+
+        let snap = &updates.snapshot;
+        let busy = updates.busy();
+        let pending_count = snap.pending.len();
+
+        let (hero_title, hero_subtitle) = match updates.activity {
+            Activity::Checking => (
+                "Checking for updates…".to_owned(),
+                "Querying installed packages and available updates".to_owned(),
+            ),
+            Activity::Updating => (
+                "Updating…".to_owned(),
+                updates
+                    .current_progress
+                    .clone()
+                    .unwrap_or_else(|| "Installing updates…".into()),
+            ),
+            Activity::UpdatingInTerminal => (
+                "Updating in Onyx…".to_owned(),
+                "Finish the update in the terminal window to refresh".to_owned(),
+            ),
+            Activity::Idle => {
+                let manager_label = match (snap.manager, snap.has_flatpak) {
+                    (Some(m), true) => format!("{} + Flatpak", m.label()),
+                    (Some(m), false) => m.label().to_owned(),
+                    (None, true) => "Flatpak".to_owned(),
+                    (None, false) => "No package manager detected".to_owned(),
+                };
+                let subtitle = if snap.total_installed > 0 {
+                    format!("{manager_label} · {} installed", snap.total_installed)
+                } else {
+                    manager_label
+                };
+                let title = if snap.manager.is_none() && !snap.has_flatpak {
+                    "Software Update".to_owned()
+                } else if pending_count == 0 {
+                    "System is up to date".to_owned()
+                } else {
+                    format!(
+                        "{pending_count} {} available",
+                        if pending_count == 1 {
+                            "update"
+                        } else {
+                            "updates"
+                        }
+                    )
+                };
+                (title, subtitle)
+            }
+        };
+
+        let mut summary_rows = Vec::new();
+        let can_update = !busy && pending_count > 0;
+        let can_terminal = !busy && (snap.manager.is_some() || snap.has_flatpak);
+        let update_label = if pending_count == 0 {
+            "Up to date".into()
+        } else {
+            format!(
+                "{pending_count} {}",
+                if pending_count == 1 {
+                    "package"
+                } else {
+                    "packages"
+                }
+            )
+        };
+        let mut update_controls = vec![
+            value(update_label),
+            Node::button(
+                Button::new("Update now")
+                    .primary()
+                    .disabled(!can_update)
+                    .on_click(Msg::RunUpdates),
+            ),
+        ];
+        if can_terminal || busy {
+            update_controls.push(Node::button(
+                Button::new("Terminal")
+                    .disabled(!can_terminal)
+                    .on_click(Msg::RunUpdatesTerminal),
+            ));
+        }
+        summary_rows.push(row(
+            "Updates",
+            Node::row(
+                Row::new(update_controls)
+                    .with_align(Align::Center)
+                    .with_gap(8.0),
+            ),
+        ));
+
+        if let Some(progress) = &updates.current_progress {
+            summary_rows.push(shown("Now updating", progress));
+        }
+
+        let checked_text = if updates.activity == Activity::Checking {
+            "Checking…".into()
+        } else if let Some(age) = updates.last_checked_age_secs() {
+            crate::storage::format_age(age)
+        } else {
+            "Never".into()
+        };
+        summary_rows.push(row(
+            "Last checked",
+            Node::row(
+                Row::new(vec![
+                    value(checked_text),
+                    Node::button(
+                        Button::new("Check now")
+                            .disabled(busy)
+                            .on_click(Msg::CheckUpdates),
+                    ),
+                ])
+                .with_align(Align::Center)
+                .with_gap(10.0),
+            ),
+        ));
+
+        let mut content = vec![
+            hero(graphic(IconName::ArrowsRotate), &hero_title, &hero_subtitle),
+            if let Some(error) = &snap.error {
+                section(summary_rows, error)
+            } else {
+                group(summary_rows)
+            },
+        ];
+
+        // Pending updates list ("what will be updated" / "what is being updated")
+        if !snap.pending.is_empty() {
+            let pages = snap.pending.len().div_ceil(PENDING_PER_PAGE);
+            let page = self.updates_page.min(pages.saturating_sub(1));
+            let mut rows: Vec<Item> = snap
+                .pending
+                .iter()
+                .skip(page * PENDING_PER_PAGE)
+                .take(PENDING_PER_PAGE)
+                .map(|item| {
+                    detail_row(
+                        icon(
+                            IconName::ArrowsRotate,
+                            if matches!(
+                                updates.activity,
+                                Activity::Updating | Activity::UpdatingInTerminal
+                            ) {
+                                ColorToken::Accent
+                            } else {
+                                ColorToken::Text2
+                            },
+                        ),
+                        &item.name,
+                        &format!("{} → {}", item.current, item.available),
+                        vec![value(item.source)],
+                        None,
+                    )
+                })
+                .collect();
+            if pages > 1 {
+                let back = Button::new("Back")
+                    .disabled(page == 0)
+                    .on_click(Msg::UpdatesPage(page.saturating_sub(1)));
+                let next = Button::new("Next")
+                    .disabled(page + 1 >= pages)
+                    .on_click(Msg::UpdatesPage(page + 1));
+                rows.push(row(
+                    &format!(
+                        "Pending updates · {} of {pages} ({} total)",
+                        page + 1,
+                        snap.pending.len()
+                    ),
+                    Node::row(Row::new(vec![Node::button(back), Node::button(next)]).with_gap(6.0)),
+                ));
+            }
+            let note = if matches!(
+                updates.activity,
+                Activity::Updating | Activity::UpdatingInTerminal
+            ) {
+                "Packages currently being updated."
+            } else {
+                "Packages queued for the next update."
+            };
+            content.push(section(rows, note));
+        }
+
+        // Installed packages browser
+        if !snap.installed.is_empty() {
+            let mut filter_options: Vec<(&'static str, bool, Msg)> = vec![(
+                "All",
+                self.installed_filter == "All",
+                Msg::InstalledFilter("All"),
+            )];
+            for source in ["System", "AUR", "Flatpak"] {
+                if snap.count_installed_source(source) > 0 {
+                    filter_options.push((
+                        source,
+                        self.installed_filter == source,
+                        Msg::InstalledFilter(source),
+                    ));
+                }
+            }
+
+            let filtered: Vec<_> = snap
+                .installed
+                .iter()
+                .filter(|pkg| self.installed_filter == "All" || pkg.source == self.installed_filter)
+                .collect();
+            let pages = filtered.len().div_ceil(INSTALLED_PER_PAGE).max(1);
+            let page = self.installed_page.min(pages.saturating_sub(1));
+
+            let mut rows = Vec::new();
+            if filter_options.len() > 2 {
+                rows.push(stacked_row("Installed packages", segmented(filter_options)));
+            }
+            for pkg in filtered
+                .iter()
+                .skip(page * INSTALLED_PER_PAGE)
+                .take(INSTALLED_PER_PAGE)
+            {
+                let meta = if self.installed_filter == "All" {
+                    if pkg.version.is_empty() {
+                        pkg.source.to_owned()
+                    } else {
+                        format!("{} · {}", pkg.version, pkg.source)
+                    }
+                } else {
+                    pkg.version.clone()
+                };
+                rows.push(shown(&pkg.name, meta));
+            }
+            if pages > 1 {
+                let back = Button::new("Back")
+                    .disabled(page == 0)
+                    .on_click(Msg::InstalledPage(page.saturating_sub(1)));
+                let next = Button::new("Next")
+                    .disabled(page + 1 >= pages)
+                    .on_click(Msg::InstalledPage(page + 1));
+                rows.push(row(
+                    &format!(
+                        "Installed · {} of {pages} ({} shown)",
+                        page + 1,
+                        filtered.len()
+                    ),
+                    Node::row(Row::new(vec![Node::button(back), Node::button(next)]).with_gap(6.0)),
+                ));
+            }
+            content.push(section(
+                rows,
+                &format!(
+                    "Showing explicitly installed packages and Flatpak apps ({} total installed including dependencies).",
+                    snap.total_installed
+                ),
+            ));
+        }
+
+        content.push(prefs);
         content
     }
 

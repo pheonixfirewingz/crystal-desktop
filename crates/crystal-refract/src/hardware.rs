@@ -18,6 +18,7 @@ const POWER: u32 = 4;
 const PULSE: u32 = 5;
 const RFKILL: u32 = 6;
 const STORAGE: u32 = 7;
+const UPDATES: u32 = 8;
 
 #[derive(Default)]
 pub struct Hardware {
@@ -46,6 +47,9 @@ pub struct Hardware {
     pub native_mode: Option<String>,
     pub viewport: (u32, u32),
     pub storage: Option<crate::storage::Storage>,
+    pub storage_status: Option<String>,
+    pub updates: Option<crate::updates::Updates>,
+    pub updates_status: Option<String>,
 }
 
 fn deterministic() -> bool {
@@ -127,6 +131,7 @@ impl Hardware {
             }
             "language" => self.read_clock(),
             "storage" => self.storage = crate::storage::Storage::open(),
+            "updates" => self.updates = crate::updates::Updates::open(),
             _ => {}
         }
     }
@@ -519,6 +524,9 @@ impl Hardware {
         if let Some(storage) = &self.storage {
             sources.push(Source::new(STORAGE, storage.as_fd()));
         }
+        if let Some(updates) = &self.updates {
+            sources.push(Source::new(UPDATES, updates.as_fd()));
+        }
     }
 
     pub fn ready(&mut self, id: u32) -> Redraw {
@@ -584,10 +592,32 @@ impl Hardware {
                 }
                 true
             }
-            STORAGE => self
+            STORAGE => match self
                 .storage
                 .as_mut()
-                .is_some_and(crate::storage::Storage::poll_ready),
+                .map(crate::storage::Storage::poll_ready)
+            {
+                Some((changed, status)) => {
+                    if status.is_some() {
+                        self.storage_status = status;
+                    }
+                    changed
+                }
+                None => false,
+            },
+            UPDATES => match self
+                .updates
+                .as_mut()
+                .map(crate::updates::Updates::poll_ready)
+            {
+                Some((changed, status)) => {
+                    if status.is_some() {
+                        self.updates_status = status;
+                    }
+                    changed
+                }
+                None => false,
+            },
             _ => false,
         };
         if changed { Redraw::View } else { Redraw::None }

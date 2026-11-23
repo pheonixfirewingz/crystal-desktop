@@ -5,11 +5,20 @@ mod hardware;
 mod live;
 mod pages;
 mod storage;
+mod updates;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["--check-updates-notify"] {
+        let automatic = config_path()
+            .ok()
+            .and_then(|path| ConfigStore::open(path).ok())
+            .is_none_or(|store| store.current().preference("automatic_updates", "on") == "on");
+        updates::run_login_update_check(automatic)?;
+        return Ok(());
+    }
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         match args.as_slice() {
             [] => return gui::run(None),
@@ -113,7 +122,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
+                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
                 );
                 return Ok(());
             }

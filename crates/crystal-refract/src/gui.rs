@@ -226,6 +226,12 @@ pub enum Msg {
     EmptyTrash,
     CleanTemp,
     RefreshStorage,
+    CheckUpdates,
+    RunUpdates,
+    RunUpdatesTerminal,
+    UpdatesPage(usize),
+    InstalledPage(usize),
+    InstalledFilter(&'static str),
 }
 
 impl From<FileChooserMsg> for Msg {
@@ -258,6 +264,8 @@ enum Dialog {
     EmptyTrash { items: usize, bytes: u64 },
     /// Confirm clearing cached temporary files.
     CleanTemp { bytes: u64 },
+    /// Confirm installing available system/app updates.
+    RunUpdates { count: usize },
 }
 
 pub struct Refract {
@@ -271,6 +279,9 @@ pub struct Refract {
     query: String,
     searching: bool,
     pub app_page: usize,
+    pub updates_page: usize,
+    pub installed_page: usize,
+    pub installed_filter: &'static str,
     pub slider: Option<(&'static str, u8)>,
     pub selected: Option<&'static str>,
     /// The wallpaper file chooser, while it is open.
@@ -339,6 +350,9 @@ impl Refract {
             selected: None,
             slider: None,
             app_page: 0,
+            updates_page: 0,
+            installed_page: 0,
+            installed_filter: "All",
             chooser: None,
             custom_preview: None,
             dialog: None,
@@ -380,6 +394,9 @@ impl Refract {
         self.offset = 0.0;
         self.slider = None;
         self.app_page = 0;
+        self.updates_page = 0;
+        self.installed_page = 0;
+        self.installed_filter = "All";
         self.selected = None;
         self.searching = false;
         self.chooser = None;
@@ -537,31 +554,24 @@ impl Refract {
                     .err()
                     .map(|e| e.to_string());
             }
-            Dialog::EmptyTrash { .. } => match crate::storage::empty_trash() {
-                Ok((items, bytes)) => {
-                    self.status = Some(format!(
-                        "Emptied Trash ({items} {}, {} freed).",
-                        if items == 1 { "item" } else { "items" },
-                        crate::storage::format_bytes(bytes)
-                    ));
-                    if let Some(storage) = &mut self.hardware.storage {
-                        storage.refresh();
-                    }
+            Dialog::EmptyTrash { .. } => {
+                if let Some(storage) = &mut self.hardware.storage {
+                    self.status = Some("Emptying Trash…".into());
+                    storage.start_empty_trash();
                 }
-                Err(error) => self.status = Some(error.to_string()),
-            },
-            Dialog::CleanTemp { .. } => match crate::storage::clean_temp() {
-                Ok((_, bytes)) => {
-                    self.status = Some(format!(
-                        "Cleaned temporary files ({} freed).",
-                        crate::storage::format_bytes(bytes)
-                    ));
-                    if let Some(storage) = &mut self.hardware.storage {
-                        storage.refresh();
-                    }
+            }
+            Dialog::CleanTemp { .. } => {
+                if let Some(storage) = &mut self.hardware.storage {
+                    self.status = Some("Cleaning temporary files…".into());
+                    storage.start_clean_temp();
                 }
-                Err(error) => self.status = Some(error.to_string()),
-            },
+            }
+            Dialog::RunUpdates { .. } => {
+                if let Some(updates) = &mut self.hardware.updates {
+                    self.status = None;
+                    updates.run_updates();
+                }
+            }
         }
         let _ = cx;
     }
@@ -679,6 +689,18 @@ impl Refract {
                     )),
                     IconName::HardDrive,
                     Some("Clean"),
+                ),
+                Dialog::RunUpdates { count } => (
+                    format!(
+                        "Install {count} {}?",
+                        if *count == 1 { "update" } else { "updates" }
+                    ),
+                    Some(
+                        "Run system updates now? If no graphical authentication agent answers, Onyx terminal will open so you can authorize interactively."
+                            .into(),
+                    ),
+                    IconName::ArrowsRotate,
+                    Some("Update"),
                 ),
             };
         Some(
@@ -1162,6 +1184,38 @@ impl App for Refract {
                     storage.refresh();
                 }
             }
+            Msg::CheckUpdates => {
+                if let Some(updates) = &mut self.hardware.updates {
+                    self.status = None;
+                    updates.check();
+                }
+            }
+            Msg::RunUpdates => {
+                if let Some(count) = self
+                    .hardware
+                    .updates
+                    .as_ref()
+                    .filter(|u| !u.busy())
+                    .map(|u| u.snapshot.pending.len())
+                    .filter(|&c| c > 0)
+                {
+                    self.open_dialog(Dialog::RunUpdates { count }, None);
+                }
+            }
+            Msg::RunUpdatesTerminal => {
+                if let Some(updates) = &mut self.hardware.updates
+                    && !updates.busy()
+                {
+                    self.status = None;
+                    updates.run_updates_in_terminal();
+                }
+            }
+            Msg::UpdatesPage(page) => self.updates_page = page,
+            Msg::InstalledPage(page) => self.installed_page = page,
+            Msg::InstalledFilter(filter) => {
+                self.installed_filter = filter;
+                self.installed_page = 0;
+            }
         }
         self.sync_page(self.compact);
         Redraw::View
@@ -1186,6 +1240,12 @@ impl App for Refract {
         self.next_minute
             .into_iter()
             .chain(self.field.as_ref().and_then(|field| field.deadline()))
+            .chain(
+                self.hardware
+                    .storage
+                    .as_ref()
+                    .and_then(crate::storage::Storage::next_deadline),
+            )
             .min()
     }
 
@@ -1197,6 +1257,12 @@ impl App for Refract {
         if self.next_minute.is_some_and(|minute| minute <= now) {
             self.hardware.read_clock();
             self.arm_clock();
+            redraw = Redraw::View;
+        }
+        if let Some(storage) = &mut self.hardware.storage
+            && storage.next_deadline().is_some_and(|due| due <= now)
+        {
+            storage.refresh();
             redraw = Redraw::View;
         }
         redraw
@@ -1283,6 +1349,12 @@ impl App for Refract {
             if redraw != Redraw::None {
                 self.sync_pairing();
                 self.sync_wifi_failure();
+                if let Some(status) = self.hardware.storage_status.take() {
+                    self.status = Some(status);
+                }
+                if let Some(status) = self.hardware.updates_status.take() {
+                    self.status = Some(status);
+                }
             }
             return redraw;
         }
