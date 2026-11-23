@@ -1,0 +1,514 @@
+//! Notes library scanning, persistence, and safe atomic file I/O for Beryl.
+
+use crystal_sys::fs;
+use crystal_ui::widgets::TextArea;
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const NOTE_LIMIT: usize = 1024 * 1024;
+const MAX_NOTES: usize = 512;
+const PREVIEW_BYTES: usize = 256;
+const MAX_PREVIEW_CHARS: usize = 72;
+const MAX_RECENT: usize = 16;
+const MAX_PINNED: usize = 64;
+
+static TEMP_ID: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteEntry {
+    pub path: PathBuf,
+    pub title: String,
+    pub preview: String,
+    pub modified: u64,
+    pub size: u64,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BerylState {
+    pub pinned: Vec<PathBuf>,
+    pub recent: Vec<PathBuf>,
+}
+
+impl BerylState {
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
+        else {
+            return Self::default();
+        };
+        let read_paths = |key: &str, cap: usize| -> Vec<PathBuf> {
+            map.get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .take(cap)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            pinned: read_paths("pinned", MAX_PINNED),
+            recent: read_paths("recent", MAX_RECENT),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let to_json = |paths: &[PathBuf]| -> Vec<serde_json::Value> {
+            paths
+                .iter()
+                .filter_map(|p| p.to_str())
+                .map(|s| serde_json::Value::String(s.to_owned()))
+                .collect()
+        };
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "pinned".into(),
+            serde_json::Value::Array(to_json(&self.pinned)),
+        );
+        map.insert(
+            "recent".into(),
+            serde_json::Value::Array(to_json(&self.recent)),
+        );
+        let payload = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+            .map_err(io::Error::other)?;
+        save_note(path, &payload)
+    }
+
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned.iter().any(|p| p == path)
+    }
+
+    pub fn toggle_pin(&mut self, path: &Path) -> bool {
+        if let Some(idx) = self.pinned.iter().position(|p| p == path) {
+            self.pinned.remove(idx);
+            false
+        } else {
+            if self.pinned.len() >= MAX_PINNED {
+                self.pinned.pop();
+            }
+            self.pinned.insert(0, path.to_path_buf());
+            true
+        }
+    }
+
+    pub fn record_recent(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    pub fn replace_path(&mut self, old: &Path, new: &Path) {
+        for list in [&mut self.pinned, &mut self.recent] {
+            for item in list.iter_mut() {
+                if item == old {
+                    *item = new.to_path_buf();
+                }
+            }
+        }
+    }
+
+    pub fn remove_path(&mut self, target: &Path) {
+        self.pinned.retain(|p| p != target);
+        self.recent.retain(|p| p != target);
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from)
+}
+
+pub fn notes_dir() -> PathBuf {
+    home_dir().join("Notes")
+}
+
+pub fn default_note_path() -> PathBuf {
+    home_dir().join("notes.txt")
+}
+
+pub fn state_file_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("crystal").join("beryl.json")
+    } else {
+        home_dir()
+            .join(".config")
+            .join("crystal")
+            .join("beryl.json")
+    }
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn filename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn display_title(path: &Path) -> String {
+    let name = filename(path);
+    for ext in [".md", ".txt", ".markdown"] {
+        if let Some(stem) = name.strip_suffix(ext)
+            && !stem.is_empty()
+        {
+            return stem.to_owned();
+        }
+    }
+    name
+}
+
+pub fn short_dir(path: &Path) -> String {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let home = home_dir();
+    if !home.as_os_str().is_empty()
+        && let Ok(rel) = parent.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".into();
+        }
+        return format!("~/{}", rel.to_string_lossy());
+    }
+    parent.to_string_lossy().into_owned()
+}
+
+pub fn is_note_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("txt")
+                || ext.eq_ignore_ascii_case("markdown")
+        })
+}
+
+fn read_preview(path: &Path) -> String {
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = [0u8; PREVIEW_BYTES];
+    let Ok(n) = file.take(PREVIEW_BYTES as u64).read(&mut buf) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    extract_preview(&text)
+}
+
+pub fn extract_preview(text: &str) -> String {
+    for raw in text.lines() {
+        let trimmed = raw.trim().trim_start_matches('#').trim();
+        if !trimmed.is_empty() {
+            let mut out = String::new();
+            for ch in trimmed.chars().take(MAX_PREVIEW_CHARS) {
+                out.push(if ch == '\t' { ' ' } else { ch });
+            }
+            return out;
+        }
+    }
+    String::new()
+}
+
+fn entry_from_path(path: PathBuf, pinned: bool, active_preview: Option<&str>) -> Option<NoteEntry> {
+    let meta = fs::metadata(&path).ok();
+    if let Some(meta) = &meta
+        && !meta.is_file()
+    {
+        return None;
+    }
+    let (modified, size) = match &meta {
+        Some(m) => (
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs()),
+            m.len(),
+        ),
+        None => (now_unix_secs(), 0),
+    };
+    let preview = match active_preview {
+        Some(p) => extract_preview(p),
+        None if meta.is_some() => read_preview(&path),
+        None => String::new(),
+    };
+    let title = display_title(&path);
+    Some(NoteEntry {
+        path,
+        title,
+        preview,
+        modified,
+        size,
+        pinned,
+    })
+}
+
+/// Scans `notes_dir`, `default_note`, pinned/recent paths, and `active_path`
+/// without reading full files into memory.
+pub fn scan_notes(
+    notes_dir: &Path,
+    default_note: &Path,
+    active_path: &Path,
+    active_text: &str,
+    state: &BerylState,
+) -> Vec<NoteEntry> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+
+    let canonical_or_self =
+        |p: &Path| -> PathBuf { fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) };
+    let active_key = canonical_or_self(active_path);
+
+    let mut push_path = |path: PathBuf, allow_missing: bool| {
+        if entries.len() >= MAX_NOTES {
+            return;
+        }
+        let key = canonical_or_self(&path);
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        if !allow_missing && fs::metadata(&key).is_err() {
+            return;
+        }
+        let is_active = key == active_key;
+        let pinned = state.is_pinned(&key) || state.is_pinned(&path);
+        let preview = is_active.then_some(active_text);
+        if let Some(entry) = entry_from_path(key, pinned, preview) {
+            entries.push(entry);
+        }
+    };
+
+    // Always include the currently open note first.
+    push_path(active_path.to_path_buf(), true);
+
+    // Include ~/notes.txt if it exists.
+    if fs::metadata(default_note).is_ok() {
+        push_path(default_note.to_path_buf(), false);
+    }
+
+    // Include pinned and recent notes that still exist.
+    for path in state.pinned.iter().chain(state.recent.iter()) {
+        push_path(path.clone(), false);
+    }
+
+    // Scan ~/Notes for .md / .txt files.
+    if let Ok(read_dir) = fs::read_dir(notes_dir) {
+        for item in read_dir.flatten() {
+            let path = item.path();
+            if is_note_file(&path) {
+                push_path(path, false);
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.modified.cmp(&a.modified))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+    entries
+}
+
+pub fn next_untitled_path(notes_dir: &Path) -> PathBuf {
+    let first = notes_dir.join("Untitled.md");
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for n in 2..=9999 {
+        let candidate = notes_dir.join(format!("Untitled {n}.md"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    notes_dir.join(format!("Untitled-{}.md", now_unix_secs()))
+}
+
+pub fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("expected a file path"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    let path = parent.join(name);
+    let mut text = String::new();
+    let destination = match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let resolved = fs::canonicalize(&path)?;
+            let metadata = fs::metadata(&resolved)?;
+            if !metadata.is_file() {
+                return Err(io::Error::other("expected a regular file"));
+            }
+            if metadata.len() > NOTE_LIMIT as u64 {
+                return Err(io::Error::other("note exceeds 1 MiB"));
+            }
+            text.reserve_exact(metadata.len() as usize);
+            fs::File::open(&resolved)?
+                .take(NOTE_LIMIT as u64 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > NOTE_LIMIT {
+                return Err(io::Error::other("note exceeds 1 MiB"));
+            }
+            resolved
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path,
+        Err(error) => return Err(error),
+    };
+    Ok((destination, TextArea::new(text, NOTE_LIMIT)))
+}
+
+pub fn save_note(path: &Path, text: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("note path has no parent directory"))?;
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(_) => return Err(io::Error::other("destination is no longer a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let (temp, mut output) = loop {
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".beryl-{}-{id}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        if let Some(metadata) = metadata {
+            output.set_permissions(metadata.permissions())?;
+        }
+        output.write_all(text.as_bytes())?;
+        output.sync_all()?;
+        fs::rename(&temp, path)?;
+        fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub fn rename_note(old_path: &Path, new_name: &str) -> io::Result<PathBuf> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(io::Error::other("invalid file name"));
+    }
+    let parent = old_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let final_name = if Path::new(trimmed).extension().is_none() {
+        if let Some(ext) = old_path.extension().and_then(|e| e.to_str()) {
+            format!("{trimmed}.{ext}")
+        } else {
+            format!("{trimmed}.md")
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    let new_path = parent.join(final_name);
+    if new_path == old_path {
+        return Ok(new_path);
+    }
+    if fs::symlink_metadata(&new_path).is_ok() {
+        return Err(io::Error::other("a file with that name already exists"));
+    }
+    if fs::symlink_metadata(old_path).is_ok() {
+        fs::rename(old_path, &new_path)?;
+    }
+    Ok(new_path)
+}
+
+pub fn delete_note(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Converts a Unix timestamp in seconds to `(year, month, day)` in UTC
+/// using Howard Hinnant's civil-from-days algorithm.
+pub fn civil_date(unix_secs: u64) -> (i64, u32, u32) {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+pub fn format_date(unix_secs: u64) -> String {
+    let (y, m, d) = civil_date(unix_secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn format_relative_time(modified_secs: u64, now_secs: u64) -> String {
+    if modified_secs == 0 {
+        return String::new();
+    }
+    let delta = now_secs.saturating_sub(modified_secs);
+    if delta < 60 {
+        "Just now".into()
+    } else if delta < 3600 {
+        format!("{}m", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h", delta / 3600)
+    } else if delta < 2 * 86_400 {
+        "Yesterday".into()
+    } else if delta < 7 * 86_400 {
+        format!("{}d", delta / 86_400)
+    } else {
+        format_date(modified_secs)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}

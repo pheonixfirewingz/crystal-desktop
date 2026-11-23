@@ -42,21 +42,30 @@ pub struct FileFilter {
 }
 
 impl FileFilter {
+    pub const ALL: Self = Self {
+        name: "All files",
+        extensions: &[],
+    };
+
     pub const PNG: Self = Self {
         name: "PNG images",
         extensions: &["png"],
     };
 
     pub fn matches(&self, path: &Path) -> bool {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| self.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+        self.extensions.is_empty()
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| self.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
     }
 
     fn is_image(&self) -> bool {
-        self.extensions
-            .iter()
-            .all(|e| e.eq_ignore_ascii_case("png"))
+        !self.extensions.is_empty()
+            && self
+                .extensions
+                .iter()
+                .all(|e| e.eq_ignore_ascii_case("png"))
     }
 }
 

@@ -43,6 +43,7 @@ dependencies = [
  "crystal-config",
  "crystal-sys",
  "crystal-ui",
+ "serde_json",
 ]
 
 [[package]]

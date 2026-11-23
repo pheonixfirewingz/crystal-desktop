@@ -1,7 +1,7 @@
 //! Plain-text editing and viewport rendering shared by TextArea and TextField.
 
 use super::{CustomDiff, CustomWidget};
-use crate::event::{Breakpoint, Key, KeyEvent};
+use crate::event::{Breakpoint, DOUBLE_CLICK_DURATION, DOUBLE_CLICK_SLOP_PX, Key, KeyEvent};
 use crate::geom::{Constraints, Point, Rect, Scale, Size};
 use crate::icon::IconCache;
 use crate::text::TextEngine;
@@ -18,8 +18,18 @@ const HISTORY_STEPS: usize = 100;
 const CHECKPOINT_ROWS: usize = 128;
 // Width alone cannot bound a run of zero-advance characters.
 const MAX_ROW_BYTES: usize = 4096;
+const MAX_SEARCH_MATCHES: usize = 10_000;
 const BLINK: Duration = Duration::from_millis(500);
 const MASK: &str = "\u{2022}";
+
+/// Document counts returned by [`TextArea::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextStats {
+    pub lines: usize,
+    pub words: usize,
+    pub chars: usize,
+    pub bytes: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum EditorPointer {
@@ -120,6 +130,10 @@ struct State {
     visible: bool,
     next_blink: Option<Instant>,
     stop_blink: Option<Instant>,
+    highlights: Vec<Range<usize>>,
+    active_highlight: Option<usize>,
+    highlight_version: u64,
+    last_press: Option<(Instant, Point)>,
 }
 
 impl State {
@@ -148,6 +162,10 @@ impl State {
             visible: false,
             next_blink: None,
             stop_blink: None,
+            highlights: Vec::new(),
+            active_highlight: None,
+            highlight_version: 0,
+            last_press: None,
         }
     }
 
@@ -465,6 +483,207 @@ impl TextArea {
         read(&self.0.lock().unwrap().text)
     }
 
+    pub fn revision(&self) -> u64 {
+        self.0.lock().unwrap().revision
+    }
+
+    /// 1-based logical `(line, column)` of the caret.
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let state = self.0.lock().unwrap();
+        let caret = state.selection.caret.min(state.text.len());
+        let before = &state.text[..caret];
+        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let col = before[line_start..].chars().count() + 1;
+        (line, col)
+    }
+
+    /// Counts lines, words, characters, and bytes in the document.
+    pub fn stats(&self) -> TextStats {
+        let state = self.0.lock().unwrap();
+        let text = state.text.as_str();
+        let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let words = text.split_whitespace().count();
+        let chars = text.chars().count();
+        TextStats {
+            lines,
+            words,
+            chars,
+            bytes: text.len(),
+        }
+    }
+
+    pub fn selection_range(&self) -> Range<usize> {
+        self.0.lock().unwrap().selection.range()
+    }
+
+    pub fn selected_text(&self) -> String {
+        let state = self.0.lock().unwrap();
+        if state.masked {
+            return String::new();
+        }
+        let range = state.selection.range();
+        state.text[range].to_owned()
+    }
+
+    pub fn set_selection(&self, start: usize, end: usize) -> Redraw {
+        let mut state = self.0.lock().unwrap();
+        let len = state.text.len();
+        let start = state.text.floor_char_boundary(start.min(len));
+        let end = state.text.floor_char_boundary(end.min(len));
+        state.selection = Selection {
+            anchor: start,
+            caret: end,
+        };
+        state.row_hint = None;
+        state.preferred_x = None;
+        state.reveal();
+        state.finish(false).redraw()
+    }
+
+    pub fn insert_text(&self, text: &str) -> EditResult {
+        self.paste(text)
+    }
+
+    pub fn undo(&self) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        if state.history(false) {
+            state.finish(true)
+        } else {
+            EditResult::default()
+        }
+    }
+
+    pub fn redo(&self) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        if state.history(true) {
+            state.finish(true)
+        } else {
+            EditResult::default()
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.0.lock().unwrap().undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.0.lock().unwrap().redo.is_empty()
+    }
+
+    /// Finds all non-overlapping matches of `query` in the document, capped at
+    /// `MAX_SEARCH_MATCHES` so search stays bounded on large documents.
+    pub fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let state = self.0.lock().unwrap();
+        if state.masked {
+            return Vec::new();
+        }
+        find_matches_in(&state.text, query, case_sensitive)
+    }
+
+    /// Sets search match highlights drawn behind matching text.
+    pub fn set_highlights(&self, ranges: Vec<Range<usize>>, active: Option<usize>) {
+        let mut state = self.0.lock().unwrap();
+        if state.highlights != ranges || state.active_highlight != active {
+            state.highlights = ranges;
+            state.active_highlight = active;
+            state.highlight_version = state.highlight_version.wrapping_add(1);
+        }
+    }
+
+    pub fn clear_highlights(&self) {
+        self.set_highlights(Vec::new(), None);
+    }
+
+    /// Replaces `range` with `replacement` as a single undoable edit.
+    pub fn replace_range(&self, range: Range<usize>, replacement: &str) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        let len = state.text.len();
+        let start = state.text.floor_char_boundary(range.start.min(len));
+        let end = state
+            .text
+            .floor_char_boundary(range.end.min(len).max(start));
+        if state.replace(start..end, replacement) {
+            state.finish(true)
+        } else {
+            EditResult::default()
+        }
+    }
+
+    /// Replaces all matches of `query` with `replacement` in a single undoable
+    /// transaction. Returns `(replacement_count, EditResult)`.
+    pub fn replace_all(
+        &self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> (usize, EditResult) {
+        if query.is_empty() {
+            return (0, EditResult::default());
+        }
+        let mut state = self.0.lock().unwrap();
+        if state.masked {
+            return (0, EditResult::default());
+        }
+        let matches = find_matches_in(&state.text, query, case_sensitive);
+        if matches.is_empty() {
+            return (0, EditResult::default());
+        }
+        let first = matches.first().unwrap().start;
+        let last = matches.last().unwrap().end;
+        let mut rebuilt = String::new();
+        let mut cursor = first;
+        for m in &matches {
+            rebuilt.push_str(&state.text[cursor..m.start]);
+            rebuilt.push_str(replacement);
+            cursor = m.end;
+        }
+        if state.replace(first..last, &rebuilt) {
+            (matches.len(), state.finish(true))
+        } else {
+            (0, EditResult::default())
+        }
+    }
+
+    /// Toggles a Markdown task checkbox (`- [ ] ` / `- [x] `) on the current
+    /// logical line as an undoable edit.
+    pub fn toggle_checkbox_on_current_line(&self) -> EditResult {
+        let mut state = self.0.lock().unwrap();
+        if !state.multiline || state.masked {
+            return EditResult::default();
+        }
+        let caret = state.selection.caret.min(state.text.len());
+        let line_start = state.text[..caret].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = state.text[line_start..]
+            .find('\n')
+            .map_or(state.text.len(), |i| line_start + i);
+        let line = &state.text[line_start..line_end];
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let rest = &line[indent..];
+        let prefix_start = line_start + indent;
+        let (replace_range, inserted): (Range<usize>, &str) = if rest.starts_with("- [ ] ") {
+            (prefix_start..prefix_start + 6, "- [x] ")
+        } else if rest.starts_with("- [x] ") || rest.starts_with("- [X] ") {
+            (prefix_start..prefix_start + 6, "- [ ] ")
+        } else if rest.starts_with("- [ ]") && rest.len() == 5 {
+            (prefix_start..prefix_start + 5, "- [x] ")
+        } else if (rest.starts_with("- [x]") || rest.starts_with("- [X]")) && rest.len() == 5 {
+            (prefix_start..prefix_start + 5, "- [ ] ")
+        } else if rest.starts_with("- ") || rest.starts_with("* ") {
+            (prefix_start..prefix_start + 2, "- [ ] ")
+        } else {
+            (prefix_start..prefix_start, "- [ ] ")
+        };
+        if state.replace(replace_range, inserted) {
+            state.finish(true)
+        } else {
+            EditResult::default()
+        }
+    }
+
     pub fn node<Msg: Clone>(
         &self,
         press: fn(Point) -> Msg,
@@ -480,6 +699,7 @@ impl TextArea {
         Node::custom(Arc::new(EditorPaint {
             editor: self.clone(),
             revision: state.revision,
+            highlight_version: state.highlight_version,
             visible: state.visible,
             selection: state.selection,
             selection_rows,
@@ -516,11 +736,31 @@ impl TextArea {
                 let (row, line) = state.row(row);
                 let offset = state.offset(line, x);
                 state.preferred_x = None;
-                state.select(
-                    offset,
-                    extend || matches!(event, EditorPointer::Drag(_)),
-                    Some(row),
-                );
+                let is_double = if matches!(event, EditorPointer::Press(_)) && !extend {
+                    let now = Instant::now();
+                    let matched = state.last_press.is_some_and(|(at, prev)| {
+                        now.duration_since(at) <= DOUBLE_CLICK_DURATION
+                            && (p.x - prev.x).hypot(p.y - prev.y) <= DOUBLE_CLICK_SLOP_PX
+                    });
+                    state.last_press = if matched { None } else { Some((now, p)) };
+                    matched
+                } else {
+                    if matches!(event, EditorPointer::Drag(_)) {
+                        state.last_press = None;
+                    }
+                    false
+                };
+                if is_double && !state.masked {
+                    let (start, end) = word_bounds(&state.text, offset);
+                    state.selection.anchor = start;
+                    state.select(end, true, None);
+                } else {
+                    state.select(
+                        offset,
+                        extend || matches!(event, EditorPointer::Drag(_)),
+                        Some(row),
+                    );
+                }
             }
         }
         state.finish(false).redraw()
@@ -746,6 +986,7 @@ impl std::ops::Deref for TextField {
 struct EditorPaint {
     editor: TextArea,
     revision: u64,
+    highlight_version: u64,
     visible: bool,
     selection: Selection,
     selection_rows: Option<std::ops::RangeInclusive<usize>>,
@@ -766,7 +1007,10 @@ impl CustomWidget for EditorPaint {
         let Some(next) = next.as_any().downcast_ref::<Self>() else {
             return CustomDiff::Layout;
         };
-        if !Arc::ptr_eq(&self.editor.0, &next.editor.0) || self.viewport != next.viewport {
+        if !Arc::ptr_eq(&self.editor.0, &next.editor.0)
+            || self.viewport != next.viewport
+            || self.highlight_version != next.highlight_version
+        {
             return CustomDiff::PaintAll;
         }
         let state = next.editor.0.lock().unwrap();
@@ -914,6 +1158,29 @@ impl CustomWidget for EditorPaint {
             if y >= clipped.y + clipped.height as i32 {
                 break;
             }
+            if !state.highlights.is_empty() {
+                let first_hl = state.highlights.partition_point(|r| r.end <= line.start);
+                for (offset_idx, hl) in state.highlights[first_hl..].iter().enumerate() {
+                    if hl.start >= line.next {
+                        break;
+                    }
+                    let start = state.x(line, hl.start.max(line.start));
+                    let end = state.x(line, hl.end.min(line.end));
+                    if end > start {
+                        let is_active = state.active_highlight == Some(first_hl + offset_idx);
+                        let alpha = if is_active { 0.55 } else { 0.25 };
+                        canvas.blend(
+                            crystal_renderer::Rect {
+                                x: x + start,
+                                y,
+                                width: (end - start) as u32,
+                                height: line_height as u32,
+                            },
+                            with_alpha_factor(theme.tokens().warn, alpha),
+                        );
+                    }
+                }
+            }
             if selection.start < line.next && selection.end > line.start {
                 let start = state.x(line, selection.start.max(line.start));
                 let mut end = state.x(line, selection.end);
@@ -958,6 +1225,103 @@ impl CustomWidget for EditorPaint {
         }
         canvas.set_clip(clip);
     }
+}
+
+fn find_matches_in(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    let mut matches = Vec::new();
+    if query.is_empty() || text.is_empty() {
+        return matches;
+    }
+    if case_sensitive {
+        let mut start = 0;
+        while start < text.len() && matches.len() < MAX_SEARCH_MATCHES {
+            let Some(pos) = text[start..].find(query) else {
+                break;
+            };
+            let abs = start + pos;
+            let end = abs + query.len();
+            matches.push(abs..end);
+            start = end;
+        }
+        return matches;
+    }
+    if query.is_ascii() {
+        let q_bytes = query.as_bytes();
+        let t_bytes = text.as_bytes();
+        let q_len = q_bytes.len();
+        let mut i = 0;
+        while i + q_len <= t_bytes.len() && matches.len() < MAX_SEARCH_MATCHES {
+            if t_bytes[i..i + q_len].eq_ignore_ascii_case(q_bytes) {
+                matches.push(i..i + q_len);
+                i += q_len;
+            } else {
+                i += 1;
+            }
+        }
+        return matches;
+    }
+    let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if query_lower.is_empty() {
+        return matches;
+    }
+    let mut char_iter = text.char_indices().peekable();
+    while let Some((start, _)) = char_iter.next() {
+        if matches.len() >= MAX_SEARCH_MATCHES {
+            break;
+        }
+        let mut q_idx = 0;
+        let mut end = start;
+        let mut matched = true;
+        for (off, ch) in text[start..].char_indices() {
+            for lc in ch.to_lowercase() {
+                if q_idx >= query_lower.len() || query_lower[q_idx] != lc {
+                    matched = false;
+                    break;
+                }
+                q_idx += 1;
+            }
+            if !matched {
+                break;
+            }
+            end = start + off + ch.len_utf8();
+            if q_idx == query_lower.len() {
+                break;
+            }
+        }
+        if matched && q_idx == query_lower.len() && end > start {
+            matches.push(start..end);
+            while let Some(&(next_off, _)) = char_iter.peek() {
+                if next_off < end {
+                    char_iter.next();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
+    let offset = text.floor_char_boundary(offset.min(text.len()));
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut start = offset;
+    for (idx, ch) in text[..offset].char_indices().rev() {
+        if is_word(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = offset;
+    for (idx, ch) in text[offset..].char_indices() {
+        if is_word(ch) {
+            end = offset + idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
 }
 
 #[cfg(test)]
@@ -1089,5 +1453,41 @@ mod tests {
         assert_eq!(editor.deadline(), None);
         editor.set_focus(false);
         assert_eq!(editor.deadline(), None);
+    }
+
+    #[test]
+    fn find_replace_all_stats_and_checkbox_toggle() {
+        let editor = TextArea::new("Hello world\nhello CAFÉ\n- item".into(), 4096);
+        assert_eq!(
+            editor.stats(),
+            TextStats {
+                lines: 3,
+                words: 6,
+                chars: 29,
+                bytes: 30,
+            }
+        );
+        assert_eq!(editor.find_all("hello", false), vec![0..5, 12..17]);
+        assert_eq!(editor.find_all("hello", true), vec![12..17]);
+        assert_eq!(editor.find_all("café", false), vec![18..23]);
+
+        let (count, res) = editor.replace_all("hello", "Hi", false);
+        assert_eq!(count, 2);
+        assert!(res.changed);
+        assert_eq!(editor.with_text(str::to_owned), "Hi world\nHi CAFÉ\n- item");
+        // Single undo restores all replacements.
+        assert!(editor.undo().changed);
+        assert_eq!(
+            editor.with_text(str::to_owned),
+            "Hello world\nhello CAFÉ\n- item"
+        );
+
+        // Move to third line (after "Hello world\nhello CAFÉ\n-" = 25 bytes) and toggle checkbox twice.
+        editor.set_selection(25, 25);
+        assert_eq!(editor.cursor_line_col(), (3, 2));
+        assert!(editor.toggle_checkbox_on_current_line().changed);
+        assert!(editor.with_text(|t| t.ends_with("- [ ] item")));
+        assert!(editor.toggle_checkbox_on_current_line().changed);
+        assert!(editor.with_text(|t| t.ends_with("- [x] item")));
     }
 }

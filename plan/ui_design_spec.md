@@ -269,17 +269,29 @@ With blur off, or in power saver, all three window layers become the solid
 
 ## Beryl notes
 
-Beryl uses the standard 30px title bar, titled `file — Beryl`, and fills the
-client area with the reading layer. The editor uses Geist at 13.5px with
-1.6 line height, 16px vertical padding, 20px horizontal padding, and soft
-wrapping. On phones the editor fills the app area without a title bar.
+Beryl uses the standard 30px title bar, titled `file — Beryl`, with a compact
+glass toolbar, a collapsible notes sidebar (228px on desktop, full-width toggle
+on phones), an inline find & replace bar, a reading-layer editor, and a 26px
+status bar showing save state, cursor line/column, word count, and file size.
+The editor uses Geist at 13.5px with 1.6 line height, 16px vertical padding,
+20px horizontal padding, soft wrapping, double-click word selection, and
+search match highlights. On phones the editor fills the app area without a
+title bar.
 
-Open a UTF-8 note by passing its path to Beryl, using Lattice's Open with
-menu, or pressing Ctrl+O and entering a path. Beryl opens `~/notes.txt` by
-default. Ctrl+S saves and requests a “Note saved” notification. Edits
-autosave silently a second after the last editing keystroke. Closing or switching
-documents flushes any pending save. The web demo simulates files in memory
-and uses a browser prompt for opening a named note.
+When launched without a file argument, Beryl opens `~/notes.txt` with the
+sidebar open, listing notes from `~/Notes`, `~/notes.txt`, and pinned/recent
+files sorted by pinned state and modification time, with live filtering and
+one-line previews. When launched with an explicit path (such as from Lattice's
+Open with menu), the sidebar starts collapsed. Shortcuts: Ctrl+N creates a new
+note in `~/Notes`, Ctrl+O opens the native file chooser, Ctrl+S saves and
+requests a “Note saved” notification, Ctrl+Shift+S saves as, Ctrl+F / Ctrl+H
+open Find and Find & Replace (with F3 / Shift+F3 navigation), Ctrl+B toggles
+the sidebar, Ctrl+L toggles a Markdown checklist item (`- [ ]` / `- [x]`) on
+the current line, Ctrl+Shift+D inserts today's date, and F2 renames the active
+note. Edits autosave silently a second after the last editing keystroke (5
+seconds in power saver). Closing or switching documents flushes any pending
+save. The web demo simulates files in memory and uses a browser prompt for
+opening a named note.
 
 Notes are limited to 1 MiB. Undo and redo share up to 100 edit deltas and
 2 MiB of payload, so repeated whole-document replacements cannot exhaust
