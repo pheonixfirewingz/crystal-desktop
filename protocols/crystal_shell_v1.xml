@@ -165,5 +165,17 @@
       </description>
       <arg name="key" type="uint"/>
     </event>
+    <event name="wallpaper_luma">
+      <description summary="coarse wallpaper luminance grid for desktop icons">
+        Sent to the desktop client when the wallpaper changes (or on bind).
+        Each byte in luma is the mean sRGB luminance (0..=255) of one cell in
+        a width by height grid covering the wallpaper. Desktop icons sample
+        their own pixel area from this grid and update only when the wallpaper
+        changes.
+      </description>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="luma" type="array"/>
+    </event>
   </interface>
 </protocol>

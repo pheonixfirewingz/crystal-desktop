@@ -14,6 +14,7 @@ pub struct Icon {
     pub box_size: Option<f32>,
     pub color: ColorToken,
     pub opacity: f32,
+    pub halo: bool,
 }
 
 impl Icon {
@@ -24,6 +25,7 @@ impl Icon {
             box_size: None,
             color: ColorToken::Text,
             opacity: 1.0,
+            halo: false,
         }
     }
 
@@ -53,12 +55,18 @@ impl Icon {
         self
     }
 
+    pub fn with_halo(mut self, halo: bool) -> Self {
+        self.halo = halo;
+        self
+    }
+
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
         if (self.size - other.size).abs() > f32::EPSILON || self.box_size != other.box_size {
             LeafDiff::Layout
         } else if self.name != other.name
             || self.color != other.color
             || self.opacity != other.opacity
+            || self.halo != other.halo
         {
             LeafDiff::PaintOnly
         } else {
@@ -86,6 +94,12 @@ impl Icon {
         let rect_px = scale.to_physical_rect(rect);
         let draw_x = rect_px.x + ((rect_px.width as i32 - i32::from(px_size)) / 2);
         let draw_y = rect_px.y + ((rect_px.height as i32 - i32::from(px_size)) / 2);
+        if self.halo {
+            let halo = with_alpha_factor(theme.color(ColorToken::Halo), self.opacity);
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                icons.draw(canvas, draw_x + dx, draw_y + dy, self.name, px_size, halo);
+            }
+        }
         let color = with_alpha_factor(theme.color(self.color), self.opacity);
         icons.draw(canvas, draw_x, draw_y, self.name, px_size, color);
     }

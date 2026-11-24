@@ -1154,6 +1154,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_switcher(inner.switcher_scene());
             inner.set_theme(desktop.theme_wire());
             inner.set_surface_themes(desktop.surface_theme_wires());
+            inner.set_wallpaper_luma(desktop.wallpaper_luma());
             if launch_debug_apps {
                 debug_children = spawn_debug_apps(&inner, options)?;
                 debug_apps_pending = false;

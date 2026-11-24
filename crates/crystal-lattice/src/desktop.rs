@@ -12,16 +12,68 @@ use crystal_ui::{
     icon::{self, IconName as I},
     layout::{Align, Column, PanelBox, PressStyle, Stack},
     runner,
-    theme::ColorToken,
+    theme::{ColorToken, Side},
     tree::Node,
-    widgets::{AppLogoView, Icon, Label, MenuAnchor, MenuState, folder_icon},
+    widgets::{AppLogoView, Icon, Label, MenuAnchor, MenuState, folder_icon_with_halo},
 };
 use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::SystemTime};
 
 const ROLE_DESKTOP: u32 = 1;
 const SET_LAYOUT_MODE: u16 = 13;
+pub(super) const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
 const PHONE_APP: u32 = 1;
 const MAX_PLACEMENTS: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WallpaperLuma {
+    width: u32,
+    height: u32,
+    cells: Vec<u8>,
+}
+
+impl WallpaperLuma {
+    /// Mean sRGB luminance (`0.0..=1.0`) of the wallpaper cells covering
+    /// the desktop icon rectangle `[at.x, at.x + size] × [at.y, at.y + size]`
+    /// inside `output`.
+    fn mean_luma(&self, at: Point, size: f32, output: (u32, u32)) -> Option<f32> {
+        if self.width == 0 || self.height == 0 || output.0 == 0 || output.1 == 0 {
+            return None;
+        }
+        let ow = output.0 as f32;
+        let oh = output.1 as f32;
+        let x0 = at.x.clamp(0.0, ow);
+        let y0 = at.y.clamp(0.0, oh);
+        let x1 = (at.x + size).clamp(x0, ow);
+        let y1 = (at.y + size).clamp(y0, oh);
+        let gx0 = ((x0 / ow) * self.width as f32)
+            .floor()
+            .clamp(0.0, (self.width - 1) as f32) as u32;
+        let gy0 = ((y0 / oh) * self.height as f32)
+            .floor()
+            .clamp(0.0, (self.height - 1) as f32) as u32;
+        let gx1 = ((x1 / ow) * self.width as f32)
+            .ceil()
+            .clamp((gx0 + 1) as f32, self.width as f32) as u32;
+        let gy1 = ((y1 / oh) * self.height as f32)
+            .ceil()
+            .clamp((gy0 + 1) as f32, self.height as f32) as u32;
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for gy in gy0..gy1 {
+            let row = gy as usize * self.width as usize;
+            for gx in gx0..gx1 {
+                sum += u64::from(self.cells[row + gx as usize]);
+                count += 1;
+            }
+        }
+        (count > 0).then(|| (sum as f32) / (count as f32 * 255.0))
+    }
+
+    fn side_for_rect(&self, at: Point, size: f32, output: (u32, u32)) -> Option<Side> {
+        let luma = self.mean_luma(at, size, output)?;
+        Some(crystal_ui::theme::pick_side(luma, None))
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ProgramInfo {
@@ -41,6 +93,7 @@ pub(super) struct Desktop {
     selection: Vec<PathBuf>,
     gesture: Option<(Point, Point, Option<PathBuf>)>,
     programs: HashMap<PathBuf, ProgramInfo>,
+    wallpaper_luma: Option<WallpaperLuma>,
     pub(super) logo_watch: Option<DirectoryWatcher>,
     deterministic: bool,
 }
@@ -65,6 +118,7 @@ impl Default for Desktop {
             selection: Vec::new(),
             gesture: None,
             programs: HashMap::new(),
+            wallpaper_luma: None,
             logo_watch,
             deterministic,
         }
@@ -150,6 +204,30 @@ impl Lattice {
                 self.motion,
             ));
         }
+        Ok(Redraw::View)
+    }
+
+    pub(super) fn desktop_wallpaper_luma(&mut self, body: &[u8]) -> io::Result<Redraw> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let width = reader.uint().map_err(io::Error::other)?;
+        let height = reader.uint().map_err(io::Error::other)?;
+        let cells = reader.array().map_err(io::Error::other)?.to_vec();
+        if width == 0
+            || height == 0
+            || width.checked_mul(height).map(|n| n as usize) != Some(cells.len())
+        {
+            return Ok(Redraw::None);
+        }
+        let next = WallpaperLuma {
+            width,
+            height,
+            cells,
+        };
+        let desk = self.desktop.as_mut().unwrap();
+        if desk.wallpaper_luma.as_ref() == Some(&next) {
+            return Ok(Redraw::None);
+        }
+        desk.wallpaper_luma = Some(next);
         Ok(Redraw::View)
     }
 
@@ -344,21 +422,23 @@ impl Lattice {
                 let visual = if let Some(logo) = logo {
                     Node::app_logo(AppLogoView::new(logo, icon_size).with_opacity(opacity))
                 } else if glyph == I::Folder {
-                    folder_icon(
+                    folder_icon_with_halo(
                         self.emblem(&path),
                         icon_size,
                         ColorToken::Text,
                         ColorToken::Window,
                         opacity,
+                        true,
                     )
                 } else {
                     Node::icon(
                         Icon::new(glyph)
                             .with_size(size * 0.42)
-                            .with_opacity(opacity),
+                            .with_opacity(opacity)
+                            .with_halo(true),
                     )
                 };
-                let node = Node::panel_box(
+                let mut node = Node::panel_box(
                     PanelBox::new(Node::column(
                         Column::new(vec![visual, label])
                             .with_align(Align::Center)
@@ -376,6 +456,13 @@ impl Lattice {
                 .height_px(size)
                 .stack_position(at)
                 .on_secondary(menu.clone());
+                if let Some(side) = desk
+                    .wallpaper_luma
+                    .as_ref()
+                    .and_then(|grid| grid.side_for_rect(at, size, desk.output))
+                {
+                    node = node.with_theme_side(side);
+                }
                 let node = if compact {
                     node.on_click(Msg::Open(path)).on_long_press(menu)
                 } else {
@@ -625,5 +712,24 @@ mod tests {
         assert_eq!(display_name(".hidden", true), ".hidden");
         assert_eq!(display_name(".hidden.sh", true), ".hidden");
         assert_eq!(display_name("notes.txt", false), "notes.txt");
+    }
+
+    #[test]
+    fn desktop_icon_samples_its_own_pixel_area_on_split_wallpaper() {
+        // 4×2 grid: left half dark (20/255), right half bright (235/255).
+        let grid = WallpaperLuma {
+            width: 4,
+            height: 2,
+            cells: vec![20, 20, 235, 235, 20, 20, 235, 235],
+        };
+        let output = (1280, 720);
+        assert_eq!(
+            grid.side_for_rect(Point::new(8.0, 8.0), 96.0, output),
+            Some(Side::Dim)
+        );
+        assert_eq!(
+            grid.side_for_rect(Point::new(960.0, 8.0), 96.0, output),
+            Some(Side::Bright)
+        );
     }
 }

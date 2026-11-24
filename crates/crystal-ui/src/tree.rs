@@ -8,7 +8,7 @@ use crate::layout::{
     Axis, Column, ContainerKind, Dimension, Grid, LayoutStyle, PanelBox, Row, Scroll, Stack,
 };
 use crate::text::TextLayout;
-use crate::theme::WidgetGlass;
+use crate::theme::{Side, WidgetGlass};
 use crate::widgets::{
     Button, Chip, Custom, CustomDiff, CustomWidget, Divider, Icon, IconButton, Interaction, Label,
     LeafDiff, LeafWidget, Scrollbar,
@@ -116,6 +116,9 @@ pub struct Node<Msg> {
     pub id: Option<WidgetId>,
     pub layout: LayoutStyle,
     pub surface: WidgetGlass,
+    /// Optional local adaptive side override for this subtree (e.g. a desktop
+    /// icon sampling its own pixel area of the wallpaper).
+    pub theme_side: Option<Side>,
     pub kind: NodeKind<Msg>,
     pub children: Vec<Node<Msg>>,
     /// Pointer messages for this node, overriding its leaf's own.
@@ -143,6 +146,7 @@ impl<Msg> Node<Msg> {
             id: None,
             layout: LayoutStyle::default(),
             surface: WidgetGlass::None,
+            theme_side: None,
             kind: NodeKind::Container(kind),
             children,
             interaction: None,
@@ -154,6 +158,7 @@ impl<Msg> Node<Msg> {
             id: None,
             layout: LayoutStyle::default(),
             surface: WidgetGlass::None,
+            theme_side: None,
             kind: NodeKind::Leaf(leaf),
             children: Vec::new(),
             interaction: None,
@@ -186,10 +191,18 @@ impl<Msg> Node<Msg> {
             id: None,
             layout: LayoutStyle::default(),
             surface,
+            theme_side: None,
             kind: NodeKind::Container(ContainerKind::Box(panel.props)),
             children: vec![panel.child],
             interaction: None,
         }
+    }
+
+    /// Overrides the adaptive theme side (`Side::Bright` / `Side::Dim`) for
+    /// this node and its descendants during painting.
+    pub fn with_theme_side(mut self, side: Side) -> Self {
+        self.theme_side = Some(side);
+        self
     }
 
     pub fn label(label: Label) -> Self {
@@ -544,6 +557,7 @@ pub struct RetainedNode<Msg> {
     pub children: Vec<usize>,
     pub layout: LayoutStyle,
     pub surface: WidgetGlass,
+    pub theme_side: Option<Side>,
     pub kind: NodeKind<Msg>,
     pub state: WidgetState,
     pub dirty: DirtyFlags,
@@ -931,7 +945,8 @@ impl<Msg> Tree<Msg> {
                 slot.children = new_children;
 
                 let mut layout_dirty = children_changed || slot.layout != decl.layout;
-                let mut paint_dirty = slot.surface != decl.surface;
+                let mut paint_dirty =
+                    slot.surface != decl.surface || slot.theme_side != decl.theme_side;
                 let mut partial_damage = Vec::new();
 
                 match (&mut slot.kind, decl.kind) {
@@ -1024,6 +1039,7 @@ impl<Msg> Tree<Msg> {
 
                 slot.layout = decl.layout;
                 slot.surface = decl.surface;
+                slot.theme_side = decl.theme_side;
                 slot.interaction = decl.interaction;
                 (layout_dirty, paint_dirty, partial_damage)
             };
@@ -1058,6 +1074,7 @@ impl<Msg> Tree<Msg> {
                 children: Vec::new(),
                 layout: decl.layout,
                 surface: decl.surface,
+                theme_side: decl.theme_side,
                 kind: decl.kind,
                 state,
                 dirty: DirtyFlags::LAYOUT

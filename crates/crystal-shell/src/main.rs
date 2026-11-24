@@ -82,6 +82,7 @@ pub mod protocol {
     pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
     pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
     pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
+    pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -115,6 +116,7 @@ pub mod protocol {
         (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
         (SHELL_EVT_WINDOW_ICON, "window_icon"),
         (SHELL_EVT_MEDIA_KEY, "media_key"),
+        (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.

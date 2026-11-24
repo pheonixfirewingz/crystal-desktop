@@ -1322,11 +1322,12 @@ fn paint_node<Msg: Clone>(
     let Some(node) = tree.node(idx) else {
         return;
     };
-    let (rect, padding, bounds, surface) = (
+    let (rect, padding, bounds, surface, theme_side) = (
         node.cached_rect,
         node.layout.padding,
         node.paint_bounds(),
         node.surface,
+        node.theme_side,
     );
     if rect.is_empty() || bounds.is_empty() {
         return;
@@ -1335,6 +1336,15 @@ fn paint_node<Msg: Clone>(
     if bounds_px.intersect(clip_px).is_none() {
         return;
     }
+    let local_theme;
+    let theme = if let Some(side) = theme_side
+        && side != theme.side()
+    {
+        local_theme = theme.with_side(side);
+        &local_theme
+    } else {
+        theme
+    };
     // Cloned only for nodes the damage reaches: most of a tree lies outside
     // a small repaint, and a leaf may hold a whole document's text.
     let (kind_clone, state, children) =

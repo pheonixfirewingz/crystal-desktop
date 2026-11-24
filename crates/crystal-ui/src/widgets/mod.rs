@@ -25,8 +25,8 @@ pub mod tabs;
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
-    AppIcon, app_tile, file_icon, folder_icon, icon_chip, list_row, menu, menu_item,
-    menu_separator, popover, radio_cards, section_header, slider_row, status_strip,
+    AppIcon, app_tile, file_icon, folder_icon, folder_icon_with_halo, icon_chip, list_row, menu,
+    menu_item, menu_separator, popover, radio_cards, section_header, slider_row, status_strip,
     status_strip_button, taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{

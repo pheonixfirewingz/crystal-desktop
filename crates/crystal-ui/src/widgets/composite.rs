@@ -256,12 +256,26 @@ pub fn folder_icon<Msg>(
     emblem_color: ColorToken,
     opacity: f32,
 ) -> Node<Msg> {
+    folder_icon_with_halo(emblem, size, color, emblem_color, opacity, false)
+}
+
+/// Like [`folder_icon`], with an optional wallpaper contrast halo on the outer
+/// folder glyph.
+pub fn folder_icon_with_halo<Msg>(
+    emblem: Option<IconName>,
+    size: f32,
+    color: ColorToken,
+    emblem_color: ColorToken,
+    opacity: f32,
+    halo: bool,
+) -> Node<Msg> {
     let folder = Node::icon(
         Icon::new(IconName::Folder)
             .with_size(size)
             .with_box_size(size)
             .with_color(color)
-            .with_opacity(opacity),
+            .with_opacity(opacity)
+            .with_halo(halo),
     );
     let Some(emblem) = emblem else {
         return folder;

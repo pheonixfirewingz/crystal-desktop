@@ -459,58 +459,195 @@ pub mod process {
         ffi::cvt(unsafe { ffi::kill(pid, signo) }).map(|_| ())
     }
 
-    pub fn launch_origin(pid: u32) -> crate::process::ProcessOrigin {
+    /// Extracts the AppImage FUSE mount root (e.g. `/tmp/.mount_Foo123`) from
+    /// an executable path inside it.
+    fn extract_appimage_mount_dir(exe: &str) -> Option<&str> {
+        let idx = exe.find("/.mount_")?;
+        let end = exe[idx + 1..]
+            .find('/')
+            .map_or(exe.len(), |off| idx + 1 + off);
+        (end > idx + "/.mount_".len()).then_some(&exe[..end])
+    }
+
+    fn unescape_mountinfo(field: &str) -> String {
+        field.replace("\\040", " ").replace("\\011", "\t")
+    }
+
+    /// Reads `/proc/self/mountinfo` to find the mount source (typically the
+    /// `.AppImage` filename) for `appdir`.
+    fn mount_source_for_dir(appdir: &str) -> Option<String> {
         use std::io::Read;
+        const MAX_MOUNTINFO: u64 = 512 * 1024;
+        let file = std::fs::File::open("/proc/self/mountinfo").ok()?;
+        let mut text = String::new();
+        file.take(MAX_MOUNTINFO).read_to_string(&mut text).ok()?;
+        for line in text.lines() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let Some(mount_point) = left.split_whitespace().nth(4) else {
+                continue;
+            };
+            if unescape_mountinfo(mount_point) != appdir {
+                continue;
+            }
+            if let Some(source) = right.split_whitespace().nth(1) {
+                let source = unescape_mountinfo(source);
+                if !source.is_empty() {
+                    return Some(source);
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads `APPIMAGE`, `APPDIR`, and `FLATPAK_ID` from `/proc/<pid>/environ`.
+    fn read_proc_environ(pid: u32) -> (Option<String>, Option<String>, Option<String>) {
+        use std::io::Read;
+        const MAX_ENVIRON: u64 = 128 * 1024;
+        let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) else {
+            return (None, None, None);
+        };
+        let mut bytes = Vec::new();
+        if file.take(MAX_ENVIRON).read_to_end(&mut bytes).is_err() {
+            return (None, None, None);
+        }
+        let (mut appimage, mut appdir, mut flatpak_id) = (None, None, None);
+        for entry in bytes.split(|&b| b == 0) {
+            let Ok(text) = std::str::from_utf8(entry) else {
+                continue;
+            };
+            let Some((key, value)) = text.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() || value.contains('\0') {
+                continue;
+            }
+            match key {
+                "APPIMAGE"
+                    if value.starts_with('/')
+                        && std::fs::metadata(value).is_ok_and(|m| m.is_file()) =>
+                {
+                    appimage = Some(value.to_owned());
+                }
+                "APPDIR"
+                    if value.starts_with('/')
+                        && std::fs::metadata(value).is_ok_and(|m| m.is_dir()) =>
+                {
+                    appdir = Some(value.to_owned());
+                }
+                "FLATPAK_ID" if !value.contains('/') => {
+                    flatpak_id = Some(value.to_owned());
+                }
+                _ => {}
+            }
+        }
+        (appimage, appdir, flatpak_id)
+    }
+
+    /// Recovers the `.AppImage` file path for a mounted `appdir` when the
+    /// Wayland client process (such as Electron/Chromium) zeroed its own
+    /// `/proc/<pid>/environ`. Checks sibling/child processes for `APPDIR` +
+    /// `APPIMAGE` first, then falls back to the AppImage FUSE helper's cmdline.
+    fn find_appimage_for_mount(appdir: &str) -> Option<String> {
+        use std::io::Read;
+        const MAX_PROCS: usize = 4096;
+        let mount_source = mount_source_for_dir(appdir);
+        let mut fuse_fallback = None;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return None;
+        };
+        for entry in entries.flatten().take(MAX_PROCS) {
+            let Some(other_pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let (other_ai, other_dir, _) = read_proc_environ(other_pid);
+            if other_dir.as_deref() == Some(appdir)
+                && let Some(ai) = other_ai
+            {
+                return Some(ai);
+            }
+            if fuse_fallback.is_none()
+                && let Some(ref expected_name) = mount_source
+                && let Ok(file) = std::fs::File::open(format!("/proc/{other_pid}/cmdline"))
+            {
+                let mut cmd = Vec::new();
+                if file.take(4096).read_to_end(&mut cmd).is_ok()
+                    && let Some(arg0) = cmd
+                        .split(|&b| b == 0)
+                        .next()
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                    && arg0.starts_with('/')
+                    && !arg0.contains("/.mount_")
+                    && std::path::Path::new(arg0)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        == Some(expected_name.as_str())
+                    && std::fs::metadata(arg0).is_ok_and(|m| m.is_file())
+                {
+                    fuse_fallback = Some(arg0.to_owned());
+                }
+            }
+        }
+        fuse_fallback
+    }
+
+    pub fn launch_origin(pid: u32) -> crate::process::ProcessOrigin {
         let mut origin = crate::process::ProcessOrigin::default();
         if pid == 0 {
             return origin;
         }
-        const MAX_ENVIRON: u64 = 128 * 1024;
-        if let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) {
-            let mut bytes = Vec::new();
-            if file.take(MAX_ENVIRON).read_to_end(&mut bytes).is_ok() {
-                for entry in bytes.split(|&b| b == 0) {
-                    let Ok(text) = std::str::from_utf8(entry) else {
-                        continue;
-                    };
-                    let Some((key, value)) = text.split_once('=') else {
-                        continue;
-                    };
-                    let value = value.trim();
-                    if value.is_empty() || value.contains('\0') {
-                        continue;
-                    }
-                    match key {
-                        "APPIMAGE"
-                            if value.starts_with('/')
-                                && std::fs::metadata(value).is_ok_and(|m| m.is_file()) =>
-                        {
-                            origin.appimage = Some(value.to_owned());
-                        }
-                        "APPDIR"
-                            if value.starts_with('/')
-                                && std::fs::metadata(value).is_ok_and(|m| m.is_dir()) =>
-                        {
-                            origin.appdir = Some(value.to_owned());
-                        }
-                        "FLATPAK_ID" if !value.contains('/') => {
-                            origin.flatpak_id = Some(value.to_owned());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let (appimage, appdir, flatpak_id) = read_proc_environ(pid);
+        origin.appimage = appimage;
+        origin.appdir = appdir;
+        origin.flatpak_id = flatpak_id;
         if let Ok(target) = std::fs::read_link(format!("/proc/{pid}/exe"))
             && let Some(exe) = target.to_str()
             && exe.starts_with('/')
             && !exe.ends_with(" (deleted)")
-            && !exe.contains("/.mount_")
-            && std::fs::metadata(exe).is_ok_and(|m| m.is_file())
         {
-            origin.executable = Some(exe.to_owned());
+            if let Some(mount_dir) = extract_appimage_mount_dir(exe) {
+                if origin.appdir.is_none() && std::fs::metadata(mount_dir).is_ok_and(|m| m.is_dir())
+                {
+                    origin.appdir = Some(mount_dir.to_owned());
+                }
+            } else if std::fs::metadata(exe).is_ok_and(|m| m.is_file()) {
+                origin.executable = Some(exe.to_owned());
+            }
+        }
+        if origin.appimage.is_none()
+            && let Some(ref appdir) = origin.appdir
+        {
+            origin.appimage = find_appimage_for_mount(appdir);
         }
         origin
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn extracts_appimage_mount_root_from_exe_path() {
+            assert_eq!(
+                extract_appimage_mount_dir("/tmp/.mount_T3-CodPfdghE/t3code"),
+                Some("/tmp/.mount_T3-CodPfdghE")
+            );
+            assert_eq!(
+                extract_appimage_mount_dir("/tmp/.mount_Obsidi123/usr/bin/obsidian"),
+                Some("/tmp/.mount_Obsidi123")
+            );
+            assert_eq!(extract_appimage_mount_dir("/usr/bin/firefox"), None);
+            assert_eq!(
+                unescape_mountinfo("/tmp/.mount_My\\040App/foo"),
+                "/tmp/.mount_My App/foo"
+            );
+        }
     }
 }
 

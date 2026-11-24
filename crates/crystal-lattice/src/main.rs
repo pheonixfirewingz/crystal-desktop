@@ -825,9 +825,15 @@ impl App for Lattice {
     }
 
     fn on_protocol(&mut self, opcode: u16, body: &[u8], cx: &mut UpdateCx) -> Redraw {
-        if opcode == 2 && self.desktop.is_some() {
-            let result = self.desktop_state(body, cx);
-            return self.report(result);
+        if self.desktop.is_some() {
+            if opcode == 2 {
+                let result = self.desktop_state(body, cx);
+                return self.report(result);
+            }
+            if opcode == desktop::SHELL_EVT_WALLPAPER_LUMA {
+                let result = self.desktop_wallpaper_luma(body);
+                return self.report(result);
+            }
         }
         Redraw::None
     }

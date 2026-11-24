@@ -8,7 +8,7 @@
 use crate::geom::{Rect, Scale};
 use crate::tree::Tree;
 use crystal_renderer::{Canvas, CornerRadii, MAX_GLASS_REGIONS};
-pub use crystal_renderer::{GlassKind, GlassRegion, Side, ThemeWire, Tokens};
+pub use crystal_renderer::{GlassKind, GlassRegion, Side, ThemeWire, Tokens, pick_side};
 
 /// Semantic adaptive color slot resolved against [`Tokens`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -336,6 +336,34 @@ impl Theme {
     pub fn color(&self, token: ColorToken) -> u32 {
         token.resolve(&self.effective_tokens)
     }
+
+    /// Returns a copy of this theme whose adaptive tokens use `side`
+    /// (`Side::Bright` or `Side::Dim`), keeping accessibility and accent
+    /// settings intact. Used for elements (such as desktop icons) whose
+    /// contrast follows their own pixel area on the wallpaper.
+    pub fn with_side(&self, side: Side) -> Self {
+        if self.effective_tokens.side == side {
+            return self.clone();
+        }
+        let luma = match side {
+            Side::Bright => 0.85,
+            Side::Dim => 0.15,
+        };
+        let tokens = Tokens::from_side(
+            side,
+            0.0,
+            luma,
+            self.effective_tokens.custom_accent,
+            self.effective_tokens.glass_enabled,
+        );
+        Self {
+            base_tokens: tokens,
+            effective_tokens: tokens,
+            text_scale: self.text_scale,
+            bold_text: self.bold_text,
+            reduce_transparency: self.reduce_transparency,
+        }
+    }
 }
 
 /// Extracts up to `MAX_GLASS_REGIONS` (64) client-declared glass regions from a
@@ -415,6 +443,19 @@ mod tests {
         assert!(!theme.glass_enabled());
         assert_eq!(theme.side(), Side::Dim);
         assert_eq!(theme.color(ColorToken::WindowGlass), dim.window);
+
+        // Local side override flips text/halo tokens without mutating the base theme.
+        let bright_override = theme.with_side(Side::Bright);
+        assert_eq!(bright_override.side(), Side::Bright);
+        assert_ne!(
+            bright_override.color(ColorToken::Text),
+            theme.color(ColorToken::Text)
+        );
+        assert_ne!(
+            bright_override.color(ColorToken::Halo),
+            theme.color(ColorToken::Halo)
+        );
+        assert_eq!(theme.side(), Side::Dim);
     }
 
     #[test]

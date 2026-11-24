@@ -204,8 +204,10 @@ while keeping contrast with the side's text.
 
 - text on glass, windows, and cards uses the side's `text` tokens;
 - text straight on the wallpaper (desktop icon labels and their glyphs)
-  uses the side's `text`, with a soft halo in the opposite tone (light
-  halo on the bright side, dark halo on the dim side);
+  samples the wallpaper luminance of each icon's own pixel area (recomputed
+  only when the wallpaper changes) and uses that area's side `text` with a
+  soft halo in the opposite tone (light halo on the bright side, dark halo on
+  the dim side);
 - text on an accent fill (the active workspace, badges, the selected
   sidebar row) uses `on accent`;
 - text on a preview of another wallpaper (wallpaper thumbnails) follows

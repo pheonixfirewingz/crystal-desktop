@@ -91,6 +91,7 @@ pub mod protocol {
     pub const SHELL_EVT_CLIPBOARD_ITEM: u16 = 6;
     pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
     pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
+    pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -138,6 +139,7 @@ pub mod protocol {
         (SHELL_EVT_CLIPBOARD_ITEM, "clipboard_item"),
         (SHELL_EVT_WINDOW_ICON, "window_icon"),
         (SHELL_EVT_MEDIA_KEY, "media_key"),
+        (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -644,6 +646,10 @@ struct ThemeHub {
     surfaces: HashMap<(u64, u32), ThemeWire>,
     /// The output uses the phone layout; apps get `Compact`.
     compact: bool,
+    /// Coarse wallpaper luminance grid sent to the desktop client only when
+    /// the wallpaper changes.
+    wallpaper_luma: Option<(u32, u32, Arc<[u8]>)>,
+    wallpaper_luma_generation: u64,
 }
 
 impl Default for ThemeHub {
@@ -652,6 +658,8 @@ impl Default for ThemeHub {
             global: ThemeWire::from_tokens(&Tokens::default()),
             surfaces: HashMap::new(),
             compact: false,
+            wallpaper_luma: None,
+            wallpaper_luma_generation: 0,
         }
     }
 }
@@ -917,6 +925,23 @@ impl InnerServer {
         let mut theme = self.theme.lock().unwrap();
         if theme.surfaces != states {
             theme.surfaces = states;
+            drop(theme);
+            self.bell.ring_clients();
+        }
+    }
+    /// Publishes the coarse wallpaper luminance grid to the desktop client
+    /// only when the wallpaper changes.
+    pub fn set_wallpaper_luma(&self, luma: Option<(u32, u32, Arc<[u8]>)>) {
+        let mut theme = self.theme.lock().unwrap();
+        let same = match (&theme.wallpaper_luma, &luma) {
+            (Some((aw, ah, ap)), Some((bw, bh, bp))) => aw == bw && ah == bh && Arc::ptr_eq(ap, bp),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            theme.wallpaper_luma = luma;
+            theme.wallpaper_luma_generation =
+                theme.wallpaper_luma_generation.wrapping_add(1).max(1);
             drop(theme);
             self.bell.ring_clients();
         }
@@ -3153,6 +3178,7 @@ enum Object {
     CrystalShell {
         last_state: Option<ShellState>,
         clipboard_generation: u64,
+        wallpaper_luma_generation: u64,
     },
     CrystalTheme {
         version: u32,
@@ -3848,6 +3874,7 @@ fn dispatch(
                     Object::CrystalShell {
                         last_state: None,
                         clipboard_generation: 0,
+                        wallpaper_luma_generation: 0,
                     }
                 }
                 (GLOBAL_CRYSTAL_THEME, "crystal_theme_v1")
@@ -7960,11 +7987,21 @@ fn send_shell_state(
     } else {
         None
     };
+    let wallpaper_luma_snapshot = if context.client_id == DESKTOP_CLIENT {
+        let theme = context.theme.lock().unwrap();
+        Some((
+            theme.wallpaper_luma_generation,
+            theme.wallpaper_luma.clone(),
+        ))
+    } else {
+        None
+    };
     let output_size = context.output_size.load(Ordering::Acquire);
     for (id, object) in objects.iter_mut() {
         let Object::CrystalShell {
             last_state,
             clipboard_generation,
+            wallpaper_luma_generation,
         } = object
         else {
             continue;
@@ -8075,6 +8112,18 @@ fn send_shell_state(
                 )?;
             }
             *clipboard_generation = generation;
+        }
+        if let Some((generation, ref luma)) = wallpaper_luma_snapshot
+            && *wallpaper_luma_generation != generation
+        {
+            if let Some((width, height, bytes)) = luma {
+                connection.send(
+                    *id,
+                    protocol::SHELL_EVT_WALLPAPER_LUMA,
+                    Arguments::new().uint(*width).uint(*height).array(bytes),
+                )?;
+            }
+            *wallpaper_luma_generation = generation;
         }
     }
     Ok(())

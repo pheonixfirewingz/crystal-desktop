@@ -82,6 +82,45 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// Downsamples an opaque/ARGB wallpaper buffer into a coarse luminance grid
+/// (`width`, `height`, `u8` cells in `0..=255`, at most `64 × 64` = 4 KiB)
+/// so desktop icons can sample their own pixel area without keeping a second
+/// full-size wallpaper buffer.
+fn wallpaper_luma_grid(pixels: &[u32], width: u32, height: u32) -> Option<(u32, u32, Arc<[u8]>)> {
+    if width == 0 || height == 0 || pixels.len() != width as usize * height as usize {
+        return None;
+    }
+    let cols = (width / 16).clamp(1, 64);
+    let rows = (height / 16).clamp(1, 64);
+    let mut cells = Vec::with_capacity(cols as usize * rows as usize);
+    let stride = width as usize;
+    for cy in 0..rows {
+        let y0 = (u64::from(cy) * u64::from(height) / u64::from(rows)) as usize;
+        let y1 = ((u64::from(cy + 1) * u64::from(height) / u64::from(rows)) as usize).max(y0 + 1);
+        for cx in 0..cols {
+            let x0 = (u64::from(cx) * u64::from(width) / u64::from(cols)) as usize;
+            let x1 =
+                ((u64::from(cx + 1) * u64::from(width) / u64::from(cols)) as usize).max(x0 + 1);
+            let mut sum = 0.0f64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = y * stride;
+                for &pixel in &pixels[row + x0..row + x1] {
+                    sum += f64::from(crystal_renderer::rgb_luma([
+                        ((pixel >> 16) & 255) as u8,
+                        ((pixel >> 8) & 255) as u8,
+                        (pixel & 255) as u8,
+                    ]));
+                    count += 1;
+                }
+            }
+            let mean = if count == 0 { 0.0 } else { sum / count as f64 };
+            cells.push((mean * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    Some((cols, rows, Arc::from(cells)))
+}
+
 #[derive(Clone)]
 pub struct SurfaceLayer {
     pub client_id: u64,
@@ -214,6 +253,9 @@ pub struct DesktopState {
     surface_sides: HashMap<(u64, u32), Side>,
     surface_tokens: HashMap<(u64, u32), Tokens>,
     surface_wires: HashMap<(u64, u32), ThemeWire>,
+    /// Coarse wallpaper luminance grid (`width`, `height`, `u8` cells 0..=255)
+    /// rebuilt only when the wallpaper layer itself changes.
+    wallpaper_luma: Option<(u32, u32, Arc<[u8]>)>,
     snap_preview: Option<Rect>,
     osd_pill: Option<(OsdKind, String)>,
     /// Dims everything below the shell's popovers (notification centre).
@@ -278,6 +320,7 @@ impl DesktopState {
             surface_sides: HashMap::new(),
             surface_tokens: HashMap::new(),
             surface_wires: HashMap::new(),
+            wallpaper_luma: None,
             snap_preview: None,
             home_bar: false,
             switcher: None,
@@ -368,6 +411,9 @@ impl DesktopState {
     }
     pub fn surface_theme_wires(&self) -> HashMap<(u64, u32), ThemeWire> {
         self.surface_wires.clone()
+    }
+    pub fn wallpaper_luma(&self) -> Option<(u32, u32, Arc<[u8]>)> {
+        self.wallpaper_luma.clone()
     }
     pub fn overall_luma(&self) -> f32 {
         self.overall_luma
@@ -463,6 +509,11 @@ impl DesktopState {
         self.layers = layers;
         if wallpaper_changed {
             self.glass_cache_dirty = true;
+            self.wallpaper_luma = self
+                .layers
+                .iter()
+                .find(|l| l.kind == LayerKind::Wallpaper)
+                .and_then(|wp| wallpaper_luma_grid(&wp.pixels, wp.width, wp.height));
             if self.switcher.is_some() {
                 self.invalidate_full();
             }
@@ -797,8 +848,12 @@ impl DesktopState {
         painter.set_clip(full);
         if let Some(font) = self.font.as_mut() {
             for rect in &damage {
-                for (x, y, title, color) in &labels {
-                    painter.text(font, *rect, *x, *y, title, *color, 13);
+                for (x, y, title, color, visible) in &labels {
+                    for piece in visible {
+                        if let Some(clip) = rect.intersect(*piece) {
+                            painter.text(font, clip, *x, *y, title, *color, 13);
+                        }
+                    }
                 }
                 if let Some((x, y, ref text, color)) = osd_label {
                     painter.text(font, *rect, x, y, text, color, 14);
@@ -1160,14 +1215,19 @@ impl DesktopState {
         labels
     }
 
-    fn decoration_labels(&self) -> Vec<(i32, i32, String, u32)> {
+    /// Window titles as `(x, y, text, color, visible)`, where `visible` is
+    /// the part of the title bar no higher layer covers. Titles are drawn
+    /// after the layers, so without it a lower window's title would show
+    /// through the windows above it.
+    fn decoration_labels(&self) -> Vec<(i32, i32, String, u32, Vec<Rect>)> {
         if self.switcher.is_some() || self.lock_screen.is_some() {
             return Vec::new();
         }
         self.layers
             .iter()
-            .filter(|layer| layer.kind == LayerKind::Application)
-            .filter_map(|layer| {
+            .enumerate()
+            .filter(|(_, layer)| layer.kind == LayerKind::Application)
+            .filter_map(|(idx, layer)| {
                 let metadata = layer.decoration.as_ref()?;
                 if !metadata.has_chrome() {
                     return None;
@@ -1185,6 +1245,10 @@ impl DesktopState {
                 };
                 let available = (controls_left - title_x - 8).max(0);
                 let max_chars = (available / 7) as usize;
+                let visible = uncovered(&self.layers[idx + 1..], decoration.titlebar);
+                if visible.is_empty() {
+                    return None;
+                }
                 Some((
                     title_x,
                     decoration.titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 14) / 2,
@@ -1194,6 +1258,7 @@ impl DesktopState {
                     } else {
                         self.tokens.text_2
                     },
+                    visible,
                 ))
             })
             .collect()
@@ -1781,6 +1846,35 @@ fn has_non_wallpaper_underneath(layers: &[SurfaceLayer], layer_idx: usize, regio
         !matches!(under.kind, LayerKind::Wallpaper | LayerKind::Desktop)
             && layer_damage(under).intersect(region).is_some()
     })
+}
+
+/// The parts of `region` that none of `above` covers. A window with
+/// server chrome covers its whole frame; any other layer its buffer.
+fn uncovered(above: &[SurfaceLayer], region: Rect) -> Vec<Rect> {
+    let mut visible = vec![region];
+    for layer in above {
+        if matches!(layer.kind, LayerKind::Wallpaper | LayerKind::Desktop) {
+            continue;
+        }
+        let cover = match &layer.decoration {
+            Some(metadata) if layer.kind == LayerKind::Application && metadata.has_chrome() => {
+                DecorationLayout::for_window(layer_rect(layer), metadata.maximized, metadata.tiled)
+                    .frame
+            }
+            _ => layer_rect(layer),
+        };
+        visible = visible
+            .into_iter()
+            .flat_map(|piece| match piece.intersect(cover) {
+                Some(hole) => subtract(piece, hole),
+                None => vec![piece],
+            })
+            .collect();
+        if visible.is_empty() {
+            break;
+        }
+    }
+    visible
 }
 
 fn layer_rect(layer: &SurfaceLayer) -> Rect {
@@ -3697,5 +3791,110 @@ mod tests {
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.direct_flips, 1);
         assert_eq!(backend.composed_frames, 3);
+    }
+
+    #[test]
+    fn titles_are_hidden_where_a_higher_window_covers_them() {
+        let window = |x, y| SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x,
+            y,
+            width: 100,
+            height: 100,
+            pixels: Arc::from(vec![0xffff_ffff; 100 * 100]),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+        };
+        let titlebar = Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 30,
+        };
+        assert_eq!(uncovered(&[], titlebar), vec![titlebar]);
+        assert!(
+            uncovered(&[window(-10, -10)], titlebar)
+                .iter()
+                .all(|piece| piece.x >= 90)
+        );
+        let mut wallpaper = window(0, 0);
+        wallpaper.kind = LayerKind::Wallpaper;
+        assert_eq!(uncovered(&[wallpaper], titlebar), vec![titlebar]);
+        let mut wide = window(-10, -10);
+        wide.width = 300;
+        assert!(uncovered(&[wide], titlebar).is_empty());
+    }
+
+    #[test]
+    fn wallpaper_luma_grid_tracks_pixel_areas_and_updates_only_on_wallpaper_change() {
+        let (w, h) = (128u32, 64u32);
+        let mut split_pixels = vec![0xff00_0000u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                split_pixels[(y * w + x) as usize] =
+                    if x < w / 2 { 0xff10_1418 } else { 0xfff4_f6fa };
+            }
+        }
+        let split_wp = SurfaceLayer {
+            client_id: 1,
+            surface_id: 1,
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            pixels: Arc::from(split_pixels),
+            kind: LayerKind::Wallpaper,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+        };
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_layers(vec![split_wp.clone()]);
+        let (gw, gh, first) = desktop.wallpaper_luma().expect("wallpaper luma grid");
+        assert_eq!((gw, gh), (8, 4));
+        assert!(first[0] < 30, "left side should be dark: {}", first[0]);
+        assert!(
+            first[(gw - 1) as usize] > 225,
+            "right side should be bright: {}",
+            first[(gw - 1) as usize]
+        );
+
+        // Adding a window or changing blur/accent must not rebuild the wallpaper luma grid.
+        let app = SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 10,
+            y: 10,
+            width: 32,
+            height: 32,
+            pixels: Arc::from(vec![0xffff_ffff; 32 * 32]),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+        };
+        desktop.set_layers(vec![split_wp.clone(), app]);
+        desktop.set_blur_radius(12);
+        desktop.set_accent(Some(0x7b_5cff));
+        let (_, _, same) = desktop.wallpaper_luma().expect("wallpaper luma grid");
+        assert!(Arc::ptr_eq(&first, &same));
+
+        // Replacing the wallpaper updates the luma grid.
+        desktop.set_layers(vec![solid_wallpaper(w, h, 0xff08_0a0e)]);
+        let (_, _, updated) = desktop.wallpaper_luma().expect("updated luma grid");
+        assert!(!Arc::ptr_eq(&first, &updated));
+        assert!(updated.iter().all(|&cell| cell < 25));
     }
 }
