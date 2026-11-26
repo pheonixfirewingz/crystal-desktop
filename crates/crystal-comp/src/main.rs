@@ -1530,10 +1530,8 @@ fn desktop_is_web_browser(contents: &str) -> bool {
                 "NoDisplay" | "Hidden" if val.trim().eq_ignore_ascii_case("true") => {
                     return false;
                 }
-                "Categories" => {
-                    if val.split(';').any(|c| c.trim() == "WebBrowser") {
-                        has_browser = true;
-                    }
+                "Categories" if val.split(';').any(|c| c.trim() == "WebBrowser") => {
+                    has_browser = true;
                 }
                 _ => {}
             }

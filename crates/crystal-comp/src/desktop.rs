@@ -150,7 +150,7 @@ pub struct ClientBuffer {
     pub dmabuf: crystal_sys::gpu::Dmabuf,
     /// Optional explicit-sync acquire fence (`wp_linux_drm_syncobj_surface_v1`)
     /// exported as a `sync_file` on commit for the GPU renderer to wait on.
-    acquire_fence: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
+    acquire_fence: std::sync::Mutex<Option<crystal_sys::fd::OwnedFd>>,
 }
 
 impl ClientBuffer {
@@ -161,11 +161,11 @@ impl ClientBuffer {
         }
     }
 
-    pub fn set_acquire_fence(&self, fence: Option<std::os::fd::OwnedFd>) {
+    pub fn set_acquire_fence(&self, fence: Option<crystal_sys::fd::OwnedFd>) {
         *self.acquire_fence.lock().unwrap() = fence;
     }
 
-    pub fn take_acquire_fence(&self) -> Option<std::os::fd::OwnedFd> {
+    pub fn take_acquire_fence(&self) -> Option<crystal_sys::fd::OwnedFd> {
         self.acquire_fence.lock().unwrap().take()
     }
 }
