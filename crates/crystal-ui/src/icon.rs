@@ -154,6 +154,23 @@ pub fn app_glyph(app_id: &str) -> (IconName, crate::theme::ColorToken) {
         )
     } else if id == "network" {
         (IconName::Wifi, ColorToken::IconData(0x2f8ae6))
+    } else if id.contains("browser")
+        || id.contains("firefox")
+        || id.contains("chrome")
+        || id.contains("chromium")
+        || id.contains("brave")
+        || id.contains("zen")
+        || id.contains("vivaldi")
+    {
+        (IconName::Globe, ColorToken::IconData(0x3d8bf2))
+    } else if id.contains("code") || id.contains("ide") || id.contains("editor") {
+        (IconName::Code, ColorToken::IconData(0x2f8ae6))
+    } else if id.contains("music") || id.contains("spotify") || id.contains("audio") {
+        (IconName::Music, ColorToken::IconData(0x22a85a))
+    } else if id.contains("video") || id.contains("mpv") || id.contains("vlc") {
+        (IconName::Film, ColorToken::IconData(0xf0a01c))
+    } else if id.contains("image") || id.contains("photo") || id.contains("gimp") {
+        (IconName::Image, ColorToken::IconData(0xa855f7))
     } else {
         (IconName::WindowRestore, ColorToken::Text2)
     }

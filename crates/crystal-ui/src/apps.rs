@@ -1,6 +1,5 @@
 //! Installed applications: XDG desktop-entry discovery, `Exec` parsing,
-//! and launching. Every app is drawn as one Font Awesome glyph
-//! (`crate::icon::app_glyph`); desktop-entry icon images are not loaded.
+//! and launching.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
@@ -13,6 +12,10 @@ pub struct AppEntry {
     /// The desktop entry's `Icon=`: a theme icon name or an absolute path
     /// (`crate::appicon` finds its logo). Crystal's own apps have none.
     pub icon: Option<String>,
+    /// Whether the desktop entry requests running inside a terminal (`Terminal=true`).
+    pub terminal: bool,
+    /// Optional working directory (`Path=` in the desktop entry).
+    pub working_dir: Option<String>,
 }
 
 /// Crystal's own apps, pinned to the taskbar and Start in the spec's order
@@ -33,6 +36,8 @@ pub fn builtin_apps() -> Vec<AppEntry> {
         kind: kind.into(),
         command: vec![binary.into()],
         icon: None,
+        terminal: false,
+        working_dir: None,
     })
     .collect()
 }
@@ -58,37 +63,98 @@ pub fn app_for_window<'a>(apps: &'a [AppEntry], app_id: &str) -> Option<&'a AppE
     })
 }
 
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':' | b'=' | b'+')
+        })
+    {
+        return arg.to_owned();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// Starts `app` with `extra` arguments appended. Crystal binaries resolve
-/// beside the running shell.
+/// beside the running shell; `Terminal=true` apps run inside Onyx.
 pub fn launch(app: &AppEntry, extra: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Child> {
     let (program, arguments) = app
         .command
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty Exec"))?;
-    let path = program
-        .starts_with("crystal-")
-        .then(|| sibling(program))
-        .flatten()
-        .unwrap_or_else(|| std::path::PathBuf::from(program));
-    let mut command = std::process::Command::new(path);
-    command.args(arguments).args(extra);
+    let mut command = if app.terminal {
+        let onyx =
+            sibling("crystal-onyx").unwrap_or_else(|| std::path::PathBuf::from("crystal-onyx"));
+        let mut parts = Vec::with_capacity(app.command.len() + extra.len());
+        parts.push(shell_quote(program));
+        for arg in arguments {
+            parts.push(shell_quote(arg));
+        }
+        for arg in extra {
+            parts.push(shell_quote(&arg.to_string_lossy()));
+        }
+        let mut cmd = std::process::Command::new(onyx);
+        cmd.arg("--command").arg(parts.join(" "));
+        cmd
+    } else {
+        let path = program
+            .starts_with("crystal-")
+            .then(|| sibling(program))
+            .flatten()
+            .unwrap_or_else(|| std::path::PathBuf::from(program));
+        let mut cmd = std::process::Command::new(path);
+        cmd.args(arguments).args(extra);
+        cmd
+    };
+    if let Some(dir) = app.working_dir.as_deref()
+        && std::path::Path::new(dir).is_dir()
+    {
+        command.current_dir(dir);
+    }
     crystal_sys::process::spawn(&mut command)
 }
 
-/// Indices of the apps whose name or kind contains `query`
-/// (case-insensitive).
+/// Indices of the apps whose name, kind, desktop id, or binary matches
+/// `query` (case-insensitive), ordered with name-prefix matches first.
 pub fn matching_apps(apps: &[AppEntry], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    apps.iter()
+    if query.is_empty() {
+        return (0..apps.len()).collect();
+    }
+    let mut scored: Vec<(u8, usize)> = apps
+        .iter()
         .enumerate()
-        .filter(|(_, app)| {
-            query.is_empty()
-                || format!("{} {}", app.name, app.kind)
-                    .to_lowercase()
-                    .contains(&query)
+        .filter_map(|(index, app)| {
+            let name = app.name.to_lowercase();
+            let kind = app.kind.to_lowercase();
+            if name.starts_with(&query) {
+                return Some((0, index));
+            }
+            if name.contains(&query) || kind.contains(&query) {
+                return Some((1, index));
+            }
+            let id = app.id.to_lowercase();
+            let bin = app
+                .command
+                .first()
+                .and_then(|cmd| std::path::Path::new(cmd).file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            (id.contains(&query) || bin.contains(&query)).then_some((2, index))
         })
-        .map(|(index, _)| index)
-        .collect()
+        .collect();
+    scored.sort_by_key(|&(rank, _)| rank);
+    scored.into_iter().map(|(_, index)| index).collect()
 }
 
 pub fn discover_apps() -> Vec<AppEntry> {
@@ -105,6 +171,8 @@ pub fn discover_apps() -> Vec<AppEntry> {
         kind: "Task Manager".into(),
         command: vec!["crystal-quartz".into()],
         icon: None,
+        terminal: false,
+        working_dir: None,
     });
     let mut directories = Vec::new();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -182,7 +250,11 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
     let mut hidden = false;
     let mut kind = None;
     let mut category = None;
+    let mut fallback_category = None;
     let mut icon = None;
+    let mut terminal = false;
+    let mut working_dir = None;
+    let mut try_exec = None;
     for line in contents.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -192,27 +264,65 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
         if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
             continue;
         };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
         match key {
             "Name" => name = Some(value.to_owned()),
             "Exec" => exec = Some(value),
+            "TryExec" if !value.is_empty() => try_exec = Some(value),
             "Type" => application = value == "Application",
-            "GenericName" => kind = Some(value.to_owned()),
-            "Icon" if !value.trim().is_empty() => icon = Some(value.trim().to_owned()),
+            "GenericName" if !value.is_empty() => kind = Some(value.to_owned()),
+            "Icon" if !value.is_empty() => icon = Some(value.to_owned()),
+            "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
+            "Path" if !value.is_empty() => working_dir = Some(value.to_owned()),
             "Categories" => {
-                category = value.split(';').find_map(|item| match item {
-                    "TerminalEmulator" => Some("Terminal"),
-                    "FileManager" => Some("Files"),
-                    "TextEditor" => Some("Text Editor"),
-                    "WebBrowser" => Some("Web Browser"),
-                    _ => None,
-                })
+                for item in value.split(';') {
+                    match item {
+                        "TerminalEmulator" => category = Some("Terminal"),
+                        "FileManager" => category = Some("Files"),
+                        "TextEditor" => category = Some("Text Editor"),
+                        "WebBrowser" => category = Some("Web Browser"),
+                        "Development" if fallback_category.is_none() => {
+                            fallback_category = Some("Development")
+                        }
+                        "Graphics" if fallback_category.is_none() => {
+                            fallback_category = Some("Graphics")
+                        }
+                        "AudioVideo" | "Audio" | "Video" if fallback_category.is_none() => {
+                            fallback_category = Some("Media")
+                        }
+                        "Game" if fallback_category.is_none() => fallback_category = Some("Game"),
+                        "Office" if fallback_category.is_none() => {
+                            fallback_category = Some("Office")
+                        }
+                        "Network" if fallback_category.is_none() => {
+                            fallback_category = Some("Internet")
+                        }
+                        "Settings" if fallback_category.is_none() => {
+                            fallback_category = Some("Settings")
+                        }
+                        "System" if fallback_category.is_none() => {
+                            fallback_category = Some("System")
+                        }
+                        "Utility" if fallback_category.is_none() => {
+                            fallback_category = Some("Utility")
+                        }
+                        _ => {}
+                    }
+                }
             }
             "Hidden" | "NoDisplay" if value.eq_ignore_ascii_case("true") => hidden = true,
             _ => {}
         }
+    }
+    if let Some(target) = try_exec
+        && target.starts_with('/')
+        && !std::path::Path::new(target).exists()
+    {
+        return None;
     }
     let command = tokenize_exec(exec?)?;
     let name = name?;
@@ -222,9 +332,12 @@ pub fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
         kind: category
             .map(str::to_owned)
             .or(kind)
+            .or_else(|| fallback_category.map(str::to_owned))
             .unwrap_or_else(|| "App".into()),
         command,
         icon,
+        terminal,
+        working_dir,
     })
 }
 
@@ -327,5 +440,34 @@ mod tests {
             "Lattice"
         );
         assert!(app_for_window(&apps, "").is_none());
+    }
+
+    #[test]
+    fn parses_terminal_path_try_exec_and_matches_by_id_or_binary() {
+        let htop = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Htop\nExec=htop\nTerminal=true\nPath=/tmp\n",
+        )
+        .unwrap();
+        assert!(htop.terminal);
+        assert_eq!(htop.working_dir.as_deref(), Some("/tmp"));
+
+        let missing = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Missing\nTryExec=/nonexistent/crystal-test-bin\nExec=/nonexistent/crystal-test-bin\n",
+        );
+        assert!(missing.is_none());
+
+        let mut apps = builtin_apps();
+        apps.push(AppEntry {
+            id: "com.example.BraveBrowser".into(),
+            name: "Web Browser".into(),
+            kind: "Internet".into(),
+            command: vec!["/usr/bin/brave-origin".into()],
+            icon: Some("brave-origin".into()),
+            terminal: false,
+            working_dir: None,
+        });
+        let hits = matching_apps(&apps, "brave");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(apps[hits[0]].id, "com.example.BraveBrowser");
     }
 }

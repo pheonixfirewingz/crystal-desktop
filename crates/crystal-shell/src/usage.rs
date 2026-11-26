@@ -332,6 +332,8 @@ mod tests {
             kind: "Terminal".into(),
             command: vec!["/opt/crystal/crystal-onyx".into()],
             icon: None,
+            terminal: false,
+            working_dir: None,
         }];
         let process = |pid, name: &str, cpu_ticks, memory_kib| ProcessUsage {
             pid,

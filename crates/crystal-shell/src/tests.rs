@@ -46,6 +46,8 @@ fn test_shell(name: &str) -> Shell {
                 kind: "Terminal".into(),
                 command: vec!["crystal-onyx".into()],
                 icon: None,
+                terminal: false,
+                working_dir: None,
             },
             AppEntry {
                 id: "crystal.lattice".into(),
@@ -53,6 +55,8 @@ fn test_shell(name: &str) -> Shell {
                 kind: "Files".into(),
                 command: vec!["crystal-lattice".into()],
                 icon: None,
+                terminal: false,
+                working_dir: None,
             },
             AppEntry {
                 id: "crystal.refract".into(),
@@ -60,6 +64,8 @@ fn test_shell(name: &str) -> Shell {
                 kind: "Settings".into(),
                 command: vec!["crystal-refract".into()],
                 icon: None,
+                terminal: false,
+                working_dir: None,
             },
         ],
         windows: vec![Window {
@@ -355,6 +361,8 @@ fn start_results_show_logos_and_closing_start_frees_theirs() {
         kind: "App".into(),
         command: vec!["paint".into()],
         icon: Some("paint".into()),
+        terminal: false,
+        working_dir: None,
     });
     shell
         .logos
@@ -366,6 +374,71 @@ fn start_results_show_logos_and_closing_start_frees_theirs() {
     // Start is closed and Paint has no window: trimming frees its logo.
     shell.trim_logos();
     assert!(shell.logos.is_empty());
+}
+
+#[test]
+fn start_all_apps_and_pinned_third_party_apps_show_and_render_logos() {
+    let mut shell = test_shell("start-all-apps");
+    let logo = crystal_ui::appicon::AppLogo {
+        width: 2,
+        height: 2,
+        pixels: vec![0xff10_80f0; 4].into(),
+    };
+    shell.apps.push(AppEntry {
+        id: "brave-origin".into(),
+        name: "Brave".into(),
+        kind: "Web Browser".into(),
+        command: vec!["brave-origin".into()],
+        icon: Some("brave-origin".into()),
+        terminal: false,
+        working_dir: None,
+    });
+    shell
+        .logos
+        .insert("brave-origin".into(), Some(logo.clone()));
+
+    // Idle Start lists built-ins; toggling All apps lists every installed app alphabetically.
+    assert_eq!(shell.start_items().len(), 3);
+    shell.start.all_apps = true;
+    let all = shell.start_items();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0], start::Item::App(3)); // "Brave" sorts first
+
+    // Pinning Brave to the taskbar includes it in Start's Pinned grid and renders its logo.
+    shell.start.all_apps = false;
+    let mut cfg = shell.config.current().clone();
+    cfg.taskbar_pins.push("brave-origin".into());
+    shell.config.save(cfg).unwrap();
+    assert!(shell.start_items().contains(&start::Item::App(3)));
+
+    let width = shell.popover_surface_width(Panel::Start);
+    if let Some(mut start_surf) = surface((width, 420), Tokens::derive(0.12, None, None, true)) {
+        start_surf.render_node(start::view(&shell));
+        let mut saw_logo = false;
+        start_surf.surface.tree.visit_preorder(|node| {
+            if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::AppLogo(_)) =
+                &node.kind
+            {
+                saw_logo = true;
+            }
+        });
+        assert!(
+            saw_logo,
+            "pinned third-party tile should render its AppLogo"
+        );
+
+        shell.start.all_apps = true;
+        start_surf.render_node(start::view(&shell));
+        let mut saw_all_apps_logo = false;
+        start_surf.surface.tree.visit_preorder(|node| {
+            if let crystal_ui::tree::NodeKind::Leaf(crystal_ui::widgets::LeafWidget::AppLogo(_)) =
+                &node.kind
+            {
+                saw_all_apps_logo = true;
+            }
+        });
+        assert!(saw_all_apps_logo, "All apps list should render AppLogo");
+    }
 }
 
 #[test]

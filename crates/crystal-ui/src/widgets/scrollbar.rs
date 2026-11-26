@@ -1,7 +1,7 @@
 //! Auto-hiding transparent overlay [`Scrollbar`] widget and shared thumb
 //! renderer used by both [`Scrollbar`] and [`crate::layout::Scroll`].
 
-use crate::geom::{Constraints, Radii, Rect, Scale, Size};
+use crate::geom::{Constraints, Point, Radii, Rect, Scale, Size};
 use crate::layout::Axis;
 use crate::theme::{ColorToken, Theme, with_alpha_factor};
 use crate::tree::WidgetState;
@@ -12,6 +12,14 @@ use std::time::Instant;
 /// Interactive hit-target width (vertical) or height (horizontal) of an
 /// overlay [`Scrollbar`] in logical pixels.
 pub const SCROLLBAR_HIT_WIDTH: f32 = 10.0;
+
+/// Resting thumb opacity multiplier for [`crate::layout::Scroll`] containers
+/// whenever their content overflows the viewport. Keeps scrollbars visible at
+/// rest with zero idle timers, while brightening to `1.0` on scroll or hover.
+pub(crate) const SCROLLBAR_REST_OPACITY: f32 = 0.65;
+
+const SCROLLBAR_MARGIN: f32 = 2.0;
+const SCROLLBAR_MIN_THUMB: f32 = 20.0;
 
 /// Auto-hiding overlay scrollbar for externally managed scrollables (such as
 /// Onyx's 10,000-line terminal scrollback buffer).
@@ -152,6 +160,137 @@ impl<Msg> Scrollbar<Msg> {
     }
 }
 
+/// Returns the interactive hit strip along the trailing edge of `viewport`.
+pub(crate) fn hit_rect(viewport: Rect, axis: Axis) -> Rect {
+    match axis {
+        Axis::Vertical => {
+            let w = SCROLLBAR_HIT_WIDTH.min(viewport.width);
+            Rect::new(viewport.right() - w, viewport.y, w, viewport.height)
+        }
+        Axis::Horizontal => {
+            let h = SCROLLBAR_HIT_WIDTH.min(viewport.height);
+            Rect::new(viewport.x, viewport.bottom() - h, viewport.width, h)
+        }
+    }
+}
+
+/// Computes the thumb rectangle in logical coordinates, or `None` when
+/// `content_extent` does not overflow `viewport_extent`.
+pub(crate) fn thumb_rect(
+    track_rect: Rect,
+    axis: Axis,
+    offset: f32,
+    viewport_extent: f32,
+    content_extent: f32,
+    thickness: f32,
+) -> Option<Rect> {
+    if content_extent <= viewport_extent + 0.5 {
+        return None;
+    }
+    let margin = SCROLLBAR_MARGIN;
+    let max_scroll = (content_extent - viewport_extent).max(1.0);
+    let ratio = (viewport_extent / content_extent).clamp(0.0, 1.0);
+    let scroll_frac = (offset / max_scroll).clamp(0.0, 1.0);
+    Some(match axis {
+        Axis::Vertical => {
+            let track = (track_rect.height - margin * 2.0).max(16.0);
+            let thumb_len = (track * ratio).clamp(SCROLLBAR_MIN_THUMB, track);
+            let thumb_y = track_rect.y + margin + (track - thumb_len) * scroll_frac;
+            Rect::new(
+                track_rect.right() - thickness - margin,
+                thumb_y,
+                thickness,
+                thumb_len,
+            )
+        }
+        Axis::Horizontal => {
+            let track = (track_rect.width - margin * 2.0).max(16.0);
+            let thumb_len = (track * ratio).clamp(SCROLLBAR_MIN_THUMB, track);
+            let thumb_x = track_rect.x + margin + (track - thumb_len) * scroll_frac;
+            Rect::new(
+                thumb_x,
+                track_rect.bottom() - thickness - margin,
+                thumb_len,
+                thickness,
+            )
+        }
+    })
+}
+
+/// Computes `(grab_offset, target_offset)` for a pointer press at `point`
+/// inside `track_rect`. Pressing on the thumb keeps the current offset and
+/// records the grab offset; pressing on the track jumps the thumb center to
+/// `point`.
+pub(crate) fn press_track(
+    track_rect: Rect,
+    axis: Axis,
+    point: Point,
+    offset: f32,
+    viewport_extent: f32,
+    content_extent: f32,
+) -> Option<(f32, f32)> {
+    let thumb = thumb_rect(
+        track_rect,
+        axis,
+        offset,
+        viewport_extent,
+        content_extent,
+        6.0,
+    )?;
+    let (pos, thumb_start, thumb_len) = match axis {
+        Axis::Vertical => (point.y, thumb.y, thumb.height),
+        Axis::Horizontal => (point.x, thumb.x, thumb.width),
+    };
+    if pos >= thumb_start && pos <= thumb_start + thumb_len {
+        Some((pos - thumb_start, offset))
+    } else {
+        let grab = thumb_len * 0.5;
+        let next = drag_offset(
+            track_rect,
+            axis,
+            point,
+            grab,
+            viewport_extent,
+            content_extent,
+        );
+        Some((grab, next))
+    }
+}
+
+/// Computes the scroll offset for a thumb drag at `point` with the recorded
+/// `grab_offset` along `axis`.
+pub(crate) fn drag_offset(
+    track_rect: Rect,
+    axis: Axis,
+    point: Point,
+    grab_offset: f32,
+    viewport_extent: f32,
+    content_extent: f32,
+) -> f32 {
+    let max_scroll = (content_extent - viewport_extent).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let margin = SCROLLBAR_MARGIN;
+    let ratio = (viewport_extent / content_extent).clamp(0.0, 1.0);
+    let (track_start, track_len, pos) = match axis {
+        Axis::Vertical => (
+            track_rect.y + margin,
+            (track_rect.height - margin * 2.0).max(16.0),
+            point.y,
+        ),
+        Axis::Horizontal => (
+            track_rect.x + margin,
+            (track_rect.width - margin * 2.0).max(16.0),
+            point.x,
+        ),
+    };
+    let thumb_len = (track_len * ratio).clamp(SCROLLBAR_MIN_THUMB, track_len);
+    let travel = (track_len - thumb_len).max(1.0);
+    let frac = ((pos - grab_offset - track_start) / travel).clamp(0.0, 1.0);
+    frac * max_scroll
+}
+
 /// Draws a thin pill overlay scrollbar thumb inside `track_rect`, inset from
 /// the trailing edge. Used by both [`Scrollbar`] and [`crate::layout::Scroll`].
 #[allow(clippy::too_many_arguments)]
@@ -168,41 +307,22 @@ pub(crate) fn paint_overlay_thumb(
     theme: &Theme,
     scale: Scale,
 ) {
-    if content_extent <= viewport_extent + 0.5 || opacity <= 0.01 {
+    if opacity <= 0.01 {
         return;
     }
+    let thickness = if emphasized { 6.0 } else { 4.0 };
+    let Some(thumb_logical) = thumb_rect(
+        track_rect,
+        axis,
+        offset,
+        viewport_extent,
+        content_extent,
+        thickness,
+    ) else {
+        return;
+    };
     let alpha = if emphasized { 0.72 } else { 0.55 };
     let thumb_color = with_alpha_factor(theme.color(ColorToken::Text3), alpha * opacity);
-    let thickness = if emphasized { 6.0 } else { 4.0 };
-    let margin = 2.0f32;
-    let max_scroll = (content_extent - viewport_extent).max(1.0);
-    let ratio = (viewport_extent / content_extent).clamp(0.0, 1.0);
-    let scroll_frac = (offset / max_scroll).clamp(0.0, 1.0);
-
-    let thumb_logical = match axis {
-        Axis::Vertical => {
-            let track = (track_rect.height - margin * 2.0).max(16.0);
-            let thumb_len = (track * ratio).clamp(20.0, track);
-            let thumb_y = track_rect.y + margin + (track - thumb_len) * scroll_frac;
-            Rect::new(
-                track_rect.right() - thickness - margin,
-                thumb_y,
-                thickness,
-                thumb_len,
-            )
-        }
-        Axis::Horizontal => {
-            let track = (track_rect.width - margin * 2.0).max(16.0);
-            let thumb_len = (track * ratio).clamp(20.0, track);
-            let thumb_x = track_rect.x + margin + (track - thumb_len) * scroll_frac;
-            Rect::new(
-                thumb_x,
-                track_rect.bottom() - thickness - margin,
-                thumb_len,
-                thickness,
-            )
-        }
-    };
     canvas.set_clip(clip_px);
     let thumb_px = scale.to_physical_rect(thumb_logical);
     let radius = CornerRadii::uniform(scale.to_physical_f32(thickness * 0.5));

@@ -509,6 +509,8 @@ pub struct WidgetState {
     pub scrollbar_opacity: Tween,
     pub scrollbar_hide_at: Option<Instant>,
     pub scrollbar_pending_reveal: bool,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_pressed: bool,
 }
 
 impl Default for WidgetState {
@@ -525,6 +527,8 @@ impl Default for WidgetState {
             scrollbar_opacity: Tween::settled(0.0),
             scrollbar_hide_at: None,
             scrollbar_pending_reveal: false,
+            scrollbar_hovered: false,
+            scrollbar_pressed: false,
         }
     }
 }
@@ -1030,6 +1034,12 @@ impl<Msg> Tree<Msg> {
                         *old_l = new_l;
                     }
                     (old_kind, new_kind) => {
+                        if matches!(new_kind, NodeKind::Container(ContainerKind::Scroll(_)))
+                            && !matches!(old_kind, NodeKind::Container(ContainerKind::Scroll(_)))
+                        {
+                            slot.state.scrollbar_opacity =
+                                Tween::settled(crate::widgets::scrollbar::SCROLLBAR_REST_OPACITY);
+                        }
                         *old_kind = new_kind;
                         layout_dirty = true;
                         paint_dirty = true;
@@ -1062,6 +1072,10 @@ impl<Msg> Tree<Msg> {
             used_indices.insert(slot_idx);
             self.id_to_index.insert(id, slot_idx);
             let mut state = WidgetState::default();
+            if matches!(decl.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+                state.scrollbar_opacity =
+                    Tween::settled(crate::widgets::scrollbar::SCROLLBAR_REST_OPACITY);
+            }
             if let NodeKind::Leaf(LeafWidget::Scrollbar(s)) = &decl.kind
                 && s.activity_seq > 0
                 && s.has_overflow()

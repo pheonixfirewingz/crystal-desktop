@@ -1559,6 +1559,12 @@ fn paint_scrollbar(
     scale: Scale,
     now: Instant,
 ) {
+    let emphasized = state.scrollbar_hovered || state.scrollbar_pressed;
+    let opacity = if emphasized {
+        1.0
+    } else {
+        state.scrollbar_opacity.value(now)
+    };
     crate::widgets::scrollbar::paint_overlay_thumb(
         canvas,
         clip_px,
@@ -1567,8 +1573,8 @@ fn paint_scrollbar(
         state.scroll_offset,
         state.scroll_viewport_extent,
         state.scroll_content_extent,
-        state.scrollbar_opacity.value(now),
-        false,
+        opacity,
+        emphasized,
         theme,
         scale,
     );

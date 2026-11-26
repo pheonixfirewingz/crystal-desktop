@@ -1,7 +1,8 @@
-//! App logos: icons from XDG icon themes, `.desktop` / `.flatpakref` files,
-//! Windows PE executables (`.exe`), `.ico` files, and AppImages, decoded once
-//! and kept at a small fixed size. SVG-only icons have no logo; callers draw
-//! the app's glyph (`crate::icon::app_glyph`) instead.
+//! App logos: icons from XDG icon themes (PNG, ICO, and SVG via
+//! `rsvg-convert`), `.desktop` / `.flatpakref` files, Windows PE executables
+//! (`.exe`), `.ico` files, and AppImages, decoded once and kept at a small
+//! fixed size. When no icon file can be decoded, callers draw the app's glyph
+//! (`crate::icon::app_glyph`) instead.
 
 use crate::runner::Runner;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -64,6 +65,54 @@ fn icon_bases() -> Vec<PathBuf> {
     bases
 }
 
+/// Theme categories to search inside each icon theme directory.
+const CATEGORIES: [&str; 6] = [
+    "apps",
+    "status",
+    "categories",
+    "places",
+    "devices",
+    "mimetypes",
+];
+
+/// Strips a redundant `.png`, `.ico`, or `.svg` extension from a bare theme
+/// icon name (some `.desktop` entries write `Icon=foo.png`).
+fn strip_icon_ext(icon: &str) -> &str {
+    for ext in [".png", ".PNG", ".svg", ".SVG", ".ico", ".ICO"] {
+        if let Some(stem) = icon.strip_suffix(ext)
+            && !stem.is_empty()
+        {
+            return stem;
+        }
+    }
+    icon
+}
+
+/// Non-`hicolor` icon theme directories directly under `base` (bounded so a
+/// cluttered directory never stalls discovery).
+fn other_themes(base: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut themes = Vec::new();
+    for entry in entries.flatten().take(32) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(name, "hicolor" | "default" | "locolor")
+            || name.to_ascii_lowercase().contains("cursor")
+        {
+            continue;
+        }
+        if path.is_dir() {
+            themes.push(path);
+        }
+    }
+    themes.sort();
+    themes
+}
+
 /// The PNG (or explicit `.ico`) file for `icon` (an `Icon=` value), if there is one.
 pub fn find_png(icon: &str) -> Option<PathBuf> {
     find_png_in(icon, &icon_bases())
@@ -86,10 +135,11 @@ fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
     if icon.contains('/') {
         return None;
     }
-    let file = format!("{icon}.png");
+    let stem = strip_icon_ext(icon);
+    let file = format!("{stem}.png");
     for size in SIZES {
         for base in bases {
-            for category in ["apps", "status"] {
+            for category in CATEGORIES {
                 let path = base.join("hicolor").join(size).join(category).join(&file);
                 if path.is_file() {
                     return Some(path);
@@ -97,15 +147,86 @@ fn find_png_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
             }
         }
     }
-    bases
-        .iter()
-        .map(|base| base.join(&file))
-        .find(|path| path.is_file())
+    for base in bases {
+        let candidate = base.join(&file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for base in bases {
+        for theme in other_themes(base) {
+            for size in SIZES {
+                for category in ["apps", "status", "categories"] {
+                    let path = theme.join(size).join(category).join(&file);
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Finds a PNG, ICO, or SVG icon file for `icon` in `bases` (preferring PNG/ICO
+/// over SVG so raster icons decode with zero subprocess overhead).
+fn find_icon_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(png) = find_png_in(icon, bases) {
+        return Some(png);
+    }
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    if icon.starts_with('/') {
+        let path = PathBuf::from(icon);
+        let is_svg = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        return (is_svg && path.is_file()).then_some(path);
+    }
+    if icon.contains('/') {
+        return None;
+    }
+    let stem = strip_icon_ext(icon);
+    let svg = format!("{stem}.svg");
+    for base in bases {
+        for category in CATEGORIES {
+            let path = base.join("hicolor/scalable").join(category).join(&svg);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    for base in bases {
+        let candidate = base.join(&svg);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for base in bases {
+        for theme in other_themes(base) {
+            for subdir in ["scalable", "apps/scalable", "64x64", "48x48"] {
+                for category in ["apps", "status", "categories"] {
+                    let path = theme.join(subdir).join(category).join(&svg);
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+            let flat = theme.join("apps/scalable").join(&svg);
+            if flat.is_file() {
+                return Some(flat);
+            }
+        }
+    }
+    None
 }
 
 /// Decodes the logo for `icon`, scaled down to fit [`LOGO_PIXELS`].
 pub fn load(icon: &str) -> Option<AppLogo> {
-    from_file(&find_png(icon)?)
+    from_file(&find_icon_in(icon, &icon_bases())?)
 }
 
 /// Decodes `icon` searching `theme_path` (from a StatusNotifierItem's
@@ -116,7 +237,7 @@ pub fn load_with_theme_path(icon: &str, theme_path: Option<&str>) -> Option<AppL
         bases.push(PathBuf::from(dir));
     }
     bases.extend(icon_bases());
-    let path = find_png_in(icon, &bases)?;
+    let path = find_icon_in(icon, &bases)?;
     from_file(&path)
 }
 
@@ -275,7 +396,39 @@ fn from_file(path: &Path) -> Option<AppLogo> {
     if std::fs::metadata(path).ok()?.len() > MAX_ICON_BYTES as u64 {
         return None;
     }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return from_svg_file(path);
+    }
     let bytes = std::fs::read(path).ok()?;
+    from_bytes(&bytes)
+}
+
+/// Rasterizes an SVG icon to [`LOGO_PIXELS`] using `rsvg-convert` when
+/// installed. Returns `None` cleanly if `rsvg-convert` is unavailable.
+fn from_svg_file(path: &Path) -> Option<AppLogo> {
+    let size = LOGO_PIXELS.to_string();
+    let mut child = Command::new("rsvg-convert")
+        .args(["-w", &size, "-h", &size, "--keep-aspect-ratio"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let stdout = child.stdout.take()?;
+    let read_ok = stdout
+        .take(MAX_ICON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok();
+    let status = child.wait().ok()?;
+    if !read_ok || !status.success() || bytes.len() > MAX_ICON_BYTES {
+        return None;
+    }
     from_bytes(&bytes)
 }
 
@@ -1045,6 +1198,25 @@ mod tests {
         assert_eq!(
             find_png_in(absolute.to_str().unwrap(), &bases),
             Some(absolute.clone())
+        );
+        // Bare icon names with redundant extensions and non-hicolor / SVG fallbacks.
+        assert_eq!(
+            find_png_in("demo.png", &bases),
+            Some(theme.join("hicolor/48x48/apps/demo.png"))
+        );
+        let alt_dir = theme.join("Adwaita/48x48/apps");
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        std::fs::write(alt_dir.join("alt-app.png"), b"").unwrap();
+        assert_eq!(
+            find_png_in("alt-app", &bases),
+            Some(alt_dir.join("alt-app.png"))
+        );
+        let svg_dir = theme.join("hicolor/scalable/apps");
+        std::fs::create_dir_all(&svg_dir).unwrap();
+        std::fs::write(svg_dir.join("vector-app.svg"), b"<svg/>").unwrap();
+        assert_eq!(
+            find_icon_in("vector-app", &bases),
+            Some(svg_dir.join("vector-app.svg"))
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

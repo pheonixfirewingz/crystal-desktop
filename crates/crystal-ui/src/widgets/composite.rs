@@ -200,24 +200,14 @@ pub fn tile_grid<Msg>(columns: usize, tiles: Vec<Node<Msg>>) -> Node<Msg> {
     Node::grid(Grid::fixed(columns, tiles).with_gap(4.0))
 }
 
-/// An app tile (`.app-cell`): a 30px glyph in a 44px box over a 12px label,
-/// in a 12px-radius cell that takes `hover` on hover or when selected.
-pub fn app_tile<Msg>(
-    glyph: IconName,
-    color: ColorToken,
-    label: &str,
-    selected: bool,
-    msg: Msg,
-) -> Node<Msg> {
+/// An app tile (`.app-cell`): a 30px glyph or 36px logo in a 44px box over a
+/// 12px label, in a 12px-radius cell that takes `hover` on hover or when
+/// selected.
+pub fn app_tile<Msg>(icon: &AppIcon, label: &str, selected: bool, msg: Msg) -> Node<Msg> {
     Node::panel_box(
         PanelBox::new(Node::column(
             Column::new(vec![
-                Node::icon(
-                    Icon::new(glyph)
-                        .with_size(30.0)
-                        .with_box_size(44.0)
-                        .with_color(color),
-                ),
+                icon.view(30.0, 36.0, 44.0),
                 Node::label(
                     Label::new(label)
                         .with_style(TextStyle::caption().with_size(12.0).with_ellipsis(true)),

@@ -160,9 +160,9 @@ pub mod protocol {
 /// Shell surfaces. The taskbar is the run loop's primary surface.
 pub const TASKBAR: SurfaceId = SurfaceId::PRIMARY;
 /// Most app logos kept (48×48 ARGB, 9 KiB each).
-const MAX_LOGOS: usize = 48;
-/// Start search loads logos for at most this many results (more than fit).
-const MAX_START_LOGOS: usize = 24;
+const MAX_LOGOS: usize = 128;
+/// Start loads logos for at most this many apps while open; closing Start frees them.
+const MAX_START_LOGOS: usize = 96;
 pub const WALLPAPER: SurfaceId = SurfaceId(1);
 pub const START: SurfaceId = SurfaceId(2);
 pub const QUICK: SurfaceId = SurfaceId(3);
@@ -275,6 +275,7 @@ pub enum Msg {
     UsageButton,
     ClockButton,
     Run(start::Item),
+    StartAllApps(bool),
     StartAppMenu(String),
     StartPower,
     Toggle(Toggle),
@@ -922,7 +923,11 @@ impl Shell {
                 );
             }
             if open && which == Panel::Start {
+                if !self.deterministic {
+                    self.apps = apps::discover_apps();
+                }
                 self.start.open(self.compact());
+                self.load_start_logos();
             }
             if !open && which == Panel::Start {
                 // Logos only Start's results used are not needed any more.
@@ -1931,26 +1936,6 @@ impl Shell {
         }
     }
 
-    /// Loads `key`'s logo unless it is cached, or a Crystal app.
-    fn ensure_logo(&mut self, key: String, app: Option<&AppEntry>, app_id: Option<&str>) {
-        // Deterministic runs (goldens) must not depend on the host's icons.
-        if self.deterministic
-            || key.is_empty()
-            || key.starts_with("crystal.")
-            || self.logos.contains_key(&key)
-        {
-            return;
-        }
-        if self.logos.len() >= MAX_LOGOS {
-            self.trim_logos();
-        }
-        let logo = app
-            .and_then(|app| app.icon.as_deref())
-            .and_then(crystal_ui::appicon::load)
-            .or_else(|| app_id.and_then(crystal_ui::appicon::load));
-        self.logos.insert(key, logo);
-    }
-
     /// The taskbar keys of apps with open windows.
     fn window_app_keys(&self) -> Vec<String> {
         self.windows
@@ -1960,37 +1945,43 @@ impl Shell {
     }
 
     /// Drops every logo but those of pinned apps, open windows, and the
-    /// results Start shows now.
+    /// apps Start shows now.
     fn trim_logos(&mut self) {
         let mut keep = self.window_app_keys();
         keep.extend(self.config.current().taskbar_pins.iter().cloned());
         if self.panel() == Some(Panel::Start) {
-            keep.extend(
-                self.start_result_apps()
-                    .map(|index| self.apps[index].id.clone()),
-            );
+            keep.extend(self.start_logo_keys());
         }
         self.logos.retain(|key, _| keep.contains(key));
     }
 
-    /// Indices of the apps in Start's first [`MAX_START_LOGOS`] results.
-    fn start_result_apps(&self) -> impl Iterator<Item = usize> + '_ {
-        self.start
-            .items(&self.apps, self.compact())
+    /// Runnable Start items for the current query/view and taskbar pins.
+    pub fn start_items(&self) -> Vec<start::Item> {
+        self.start.items_with_pins(
+            &self.apps,
+            &self.config.current().taskbar_pins,
+            self.compact(),
+        )
+    }
+
+    /// Keys of the apps in Start's first [`MAX_START_LOGOS`] items.
+    fn start_logo_keys(&self) -> Vec<String> {
+        self.start_items()
             .into_iter()
             .filter_map(|item| match item {
-                start::Item::App(index) => Some(index),
+                start::Item::App(index) => self.apps.get(index).map(|app| app.id.clone()),
+                start::Item::Pinned(key) => Some(key),
                 _ => None,
             })
             .take(MAX_START_LOGOS)
+            .collect()
     }
 
-    /// Loads logos for the apps Start's search shows (after each edit).
+    /// Loads logos for the apps Start currently displays (on open, All apps
+    /// toggle, and search edits).
     fn load_start_logos(&mut self) {
-        let indices: Vec<usize> = self.start_result_apps().collect();
-        for index in indices {
-            let app = self.apps[index].clone();
-            self.ensure_logo(app.id.clone(), Some(&app), None);
+        for key in self.start_logo_keys() {
+            self.load_logo_for_key(&key, None, None);
         }
     }
 
@@ -2250,7 +2241,18 @@ impl Shell {
             start::Item::App(index) => {
                 if let Some(app) = self.apps.get(index) {
                     let id = app.id.clone();
-                    self.taskbar_click(&id, cx);
+                    if self.compact() {
+                        self.taskbar_click(&id, cx);
+                    } else {
+                        self.launch_id(&id, &[]);
+                    }
+                }
+            }
+            start::Item::Pinned(key) => {
+                if self.compact() {
+                    self.taskbar_click(&key, cx);
+                } else {
+                    self.launch_id(&key, &[]);
                 }
             }
             start::Item::Recent(index) => {
@@ -2488,13 +2490,17 @@ impl Shell {
     }
 
     fn on_start_key(&mut self, key: &KeyEvent, cx: &mut UpdateCx) -> Redraw {
-        let count = self.start.items(&self.apps, self.compact()).len();
+        let count = self.start_items().len();
         match key.key {
             Key::Escape => {
                 self.set_panel(None, cx);
             }
             Key::Enter => {
-                if let Some(item) = self.start.selected_item(&self.apps, self.compact()) {
+                if let Some(item) = self.start.selected_item_with_pins(
+                    &self.apps,
+                    &self.config.current().taskbar_pins,
+                    self.compact(),
+                ) {
                     self.run_item(item, cx);
                 }
             }
@@ -2780,6 +2786,12 @@ impl App for Shell {
                 self.set_panel((!open).then_some(Panel::Centre), cx);
             }
             Msg::Run(item) => self.run_item(item, cx),
+            Msg::StartAllApps(show) => {
+                self.start.all_apps = show;
+                self.start.selection = None;
+                self.load_start_logos();
+                cx.invalidate_surface(START, Redraw::View);
+            }
             Msg::StartPower => self.power_menu(Panel::Start, cx),
             Msg::QuickPower => self.power_menu(Panel::Quick, cx),
             Msg::Toggle(toggle) => {

@@ -981,9 +981,10 @@ impl SyncobjTimeline {
         unsafe {
             let _ = ffi::clock_gettime(ffi::CLOCK_MONOTONIC, &mut ts);
         }
-        let now_ns = (ts.seconds as i64)
+        let now_ns = ts
+            .seconds
             .saturating_mul(1_000_000_000)
-            .saturating_add(ts.nanoseconds as i64);
+            .saturating_add(ts.nanoseconds);
         let deadline = now_ns.saturating_add(timeout_ns.min(i64::MAX as u64) as i64);
         let handle = self.handle;
         let mut req = SyncobjTimelineWait {

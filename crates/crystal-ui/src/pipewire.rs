@@ -428,6 +428,8 @@ struct PwConn {
     stream: UnixStream,
     seq: u32,
     next_proxy: u32,
+    /// Received bytes not yet forming a whole message.
+    inbuf: Vec<u8>,
 }
 
 impl PwConn {
@@ -443,6 +445,7 @@ impl PwConn {
             stream,
             seq: 0,
             next_proxy: 3, // 0=Core, 1=Client, 2=Registry
+            inbuf: Vec::new(),
         };
         conn.hello()?;
         Ok(conn)
@@ -474,22 +477,48 @@ impl PwConn {
         Ok(seq)
     }
 
+    /// Reads one whole message. Bytes of a message that arrives split across
+    /// reads stay buffered, so a nonblocking `WouldBlock` mid-message never
+    /// loses framing: the next call resumes where this one stopped.
     fn read_msg(&mut self) -> io::Result<PwMessage> {
-        let mut hdr = [0u8; 16];
-        self.stream.read_exact(&mut hdr)?;
-        let id = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
-        let word1 = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
-        let opcode = (word1 >> 24) as u8;
-        let size = (word1 & 0x00ff_ffff) as usize;
-        if size > MAX_MSG_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "PipeWire message exceeds bound",
-            ));
+        loop {
+            if self.inbuf.len() >= 16 {
+                let word1 = u32::from_ne_bytes(self.inbuf[4..8].try_into().unwrap());
+                let size = (word1 & 0x00ff_ffff) as usize;
+                if size > MAX_MSG_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "PipeWire message exceeds bound",
+                    ));
+                }
+                if self.inbuf.len() >= 16 + size {
+                    let id = u32::from_ne_bytes(self.inbuf[0..4].try_into().unwrap());
+                    let body = self.inbuf[16..16 + size].to_vec();
+                    self.inbuf.drain(..16 + size);
+                    if self.inbuf.is_empty() {
+                        // Keep no idle buffer capacity after a large burst.
+                        self.inbuf = Vec::new();
+                    }
+                    return Ok(PwMessage {
+                        id,
+                        opcode: (word1 >> 24) as u8,
+                        body,
+                    });
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "PipeWire closed the connection",
+                    ));
+                }
+                Ok(n) => self.inbuf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
         }
-        let mut body = vec![0u8; size];
-        self.stream.read_exact(&mut body)?;
-        Ok(PwMessage { id, opcode, body })
     }
 
     fn hello(&mut self) -> io::Result<()> {
@@ -1106,7 +1135,30 @@ pub fn set_card_profile(card_id: u32, profile_name: &str) -> io::Result<()> {
 
 pub struct PwSubscription {
     conn: PwConn,
+    detailed: bool,
     device_proxies: Vec<u32>,
+    node_proxies: Vec<u32>,
+    metadata_proxy: Option<u32>,
+    /// Global ids of the audio objects whose removal is a mixer change.
+    watched: std::collections::HashSet<u32>,
+}
+
+/// Whether a registry global is an audio object the mixer shows.
+fn watches(g: &GlobalEntry, detailed: bool) -> bool {
+    let class = g.props.get("media.class").map(String::as_str).unwrap_or("");
+    match g.iface.as_str() {
+        "PipeWire:Interface:Metadata" => {
+            g.props.get("metadata.name").map(String::as_str) == Some("default")
+        }
+        "PipeWire:Interface:Node" => {
+            matches!(
+                class,
+                "Audio/Sink" | "Audio/Source" | "Audio/Source/Virtual"
+            ) || (detailed && matches!(class, "Stream/Output/Audio" | "Stream/Input/Audio"))
+        }
+        "PipeWire:Interface:Device" => detailed && class == "Audio/Device",
+        _ => false,
+    }
 }
 
 impl PwSubscription {
@@ -1114,36 +1166,26 @@ impl PwSubscription {
         let mut conn = PwConn::connect()?;
         let globals = collect_globals(&mut conn)?;
         let mut device_proxies = Vec::new();
-        for g in &globals {
+        let mut node_proxies = Vec::new();
+        let mut metadata_proxy = None;
+        let mut watched = std::collections::HashSet::new();
+        for g in globals.iter().filter(|g| watches(g, detailed)) {
+            watched.insert(g.id);
             match g.iface.as_str() {
-                "PipeWire:Interface:Metadata"
-                    if g.props.get("metadata.name").map(String::as_str) == Some("default") =>
-                {
-                    let _ =
-                        conn.bind_global(g.id, "PipeWire:Interface:Metadata", PW_VERSION_METADATA)?;
+                "PipeWire:Interface:Metadata" => {
+                    metadata_proxy = Some(conn.bind_global(
+                        g.id,
+                        "PipeWire:Interface:Metadata",
+                        PW_VERSION_METADATA,
+                    )?);
                 }
                 "PipeWire:Interface:Node" => {
-                    let class = g.props.get("media.class").map(String::as_str).unwrap_or("");
-                    let watch = matches!(
-                        class,
-                        "Audio/Sink" | "Audio/Source" | "Audio/Source/Virtual"
-                    ) || (detailed
-                        && matches!(class, "Stream/Output/Audio" | "Stream/Input/Audio"));
-                    if watch {
-                        let proxy =
-                            conn.bind_global(g.id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
-                        conn.subscribe_params(
-                            proxy,
-                            NODE_METHOD_SUBSCRIBE_PARAMS,
-                            &[SPA_PARAM_PROPS],
-                        )?;
-                    }
+                    let proxy =
+                        conn.bind_global(g.id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+                    conn.subscribe_params(proxy, NODE_METHOD_SUBSCRIBE_PARAMS, &[SPA_PARAM_PROPS])?;
+                    node_proxies.push(proxy);
                 }
-                "PipeWire:Interface:Device"
-                    if detailed
-                        && g.props.get("media.class").map(String::as_str)
-                            == Some("Audio/Device") =>
-                {
+                _ => {
                     let proxy =
                         conn.bind_global(g.id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
                     conn.subscribe_params(
@@ -1153,7 +1195,6 @@ impl PwSubscription {
                     )?;
                     device_proxies.push(proxy);
                 }
-                _ => {}
             }
         }
         // Drain initial state burst so the socket is quiet until a real change occurs.
@@ -1161,7 +1202,11 @@ impl PwSubscription {
         conn.stream.set_nonblocking(true)?;
         Ok(Self {
             conn,
+            detailed,
             device_proxies,
+            node_proxies,
+            metadata_proxy,
+            watched,
         })
     }
 
@@ -1181,16 +1226,33 @@ impl PwSubscription {
                     return Ok(None);
                 }
                 if self.device_proxies.contains(&msg.id) {
-                    return Ok(Some(Change::Card));
+                    return Ok((msg.opcode == DEVICE_EVENT_PARAM).then_some(Change::Card));
                 }
-                if msg.id == REGISTRY_ID
-                    && (msg.opcode == REGISTRY_EVENT_GLOBAL
-                        || msg.opcode == REGISTRY_EVENT_GLOBAL_REMOVE)
-                {
-                    return Ok(Some(Change::Mixer));
+                if msg.id == REGISTRY_ID {
+                    // Every PipeWire connection (including Crystal's own
+                    // short-lived control connections) adds and removes a
+                    // Client global, and streams add Ports and Links. Only
+                    // audio devices, nodes, and the default metadata matter;
+                    // reacting to anything else made a re-read feedback loop.
+                    return Ok(match msg.opcode {
+                        REGISTRY_EVENT_GLOBAL => parse_global(&msg.body)
+                            .filter(|g| watches(g, self.detailed))
+                            .map(|g| {
+                                self.watched.insert(g.id);
+                                Change::Mixer
+                            }),
+                        REGISTRY_EVENT_GLOBAL_REMOVE => read_pod(&msg.body)
+                            .and_then(|(pod, _)| pod.struct_fields().first()?.as_int())
+                            .filter(|id| self.watched.remove(&(*id as u32)))
+                            .map(|_| Change::Mixer),
+                        _ => None,
+                    });
                 }
-                if msg.id != CORE_ID && msg.id != CLIENT_ID {
-                    return Ok(Some(Change::Mixer));
+                if self.node_proxies.contains(&msg.id) {
+                    return Ok((msg.opcode == NODE_EVENT_PARAM).then_some(Change::Mixer));
+                }
+                if Some(msg.id) == self.metadata_proxy {
+                    return Ok((msg.opcode == METADATA_EVENT_PROPERTY).then_some(Change::Mixer));
                 }
                 Ok(None)
             }
@@ -1229,5 +1291,31 @@ mod tests {
         assert!(!mixer.sinks.is_empty() || !mixer.sources.is_empty());
         let mut sub = PwSubscription::connect(true).expect("live PipeWire subscription");
         let _ = sub.next_change();
+    }
+
+    /// Re-reading the mixer opens a connection, which adds and removes a
+    /// Client global. That must not wake a subscriber, or every change
+    /// re-reads forever (crystal-shell, pipewire, and wireplumber at full CPU).
+    #[test]
+    fn own_connections_do_not_wake_a_subscription() {
+        if !is_available() {
+            return;
+        }
+        let mut sub = PwSubscription::connect(true).expect("live PipeWire subscription");
+        for _ in 0..3 {
+            read_mixer(true).expect("live PipeWire mixer read");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let mut changes = 0;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let mut fds = [crystal_sys::poll::PollFd::readable(sub.as_fd())];
+            if crystal_sys::poll::wait(&mut fds, Some(left)).unwrap() == 0 {
+                break;
+            }
+            if sub.next_change().unwrap().is_some() {
+                changes += 1;
+            }
+        }
+        assert_eq!(changes, 0, "control connections woke the subscription");
     }
 }
