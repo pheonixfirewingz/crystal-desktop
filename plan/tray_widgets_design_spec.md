@@ -73,9 +73,11 @@ do not show it.
   3. **Apps:** a header ("Apps", with "CPU · Memory" on the right), then up
      to six apps ranked by memory. Each row has the app glyph (the Crystal
      logo for the desktop itself), the name, CPU percent, and memory
-     (`52 MB`, `1.2 GB`). An app's memory is its proportional share (Pss):
-     pages shared between processes are split among them, so multi-process
-     apps are not counted twice. Processes are grouped by app: the compositor and
+     (`52 MB`, `1.2 GB`). An app's memory is its private memory: its
+     proportional share (Pss) of anonymous and shared-memory pages, so
+     multi-process apps are not counted twice. File pages (binaries,
+     libraries, fonts) are left out: the system drops them whenever any
+     app needs the memory. Processes are grouped by app: the compositor and
      shell are one "Crystal" row, a process whose name matches an app's
      command is that app, and anything else keeps its process name. Only
      the user's own processes are listed.

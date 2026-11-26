@@ -27,9 +27,11 @@ use std::rc::Rc;
 const SLOTS: usize = 2;
 /// Push-constant bytes every pipeline accepts.
 pub const PUSH_BYTES: usize = 128;
-/// A slot's upload buffer above this size is released when a frame needs
-/// far less, so one large upload does not stay resident.
-const STAGING_KEEP: usize = 16 << 20;
+/// A slot's upload buffer above this size is released by the first frame
+/// that needs no more than this, so a large upload (the wallpaper, a whole
+/// window) does not stay resident; frames that keep uploading that much
+/// keep their buffer and allocate nothing.
+const STAGING_KEEP: usize = 1 << 20;
 
 fn error(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("vulkan: {what}"))
@@ -134,6 +136,8 @@ struct Inner {
     next_slot: Cell<usize>,
     /// Serial of the frame being recorded (or the next one).
     serial: Cell<u64>,
+    /// A frame is being recorded: objects released now may be in it.
+    recording: Cell<bool>,
     garbage: RefCell<Vec<(u64, Garbage)>>,
     name: String,
     primary_node: Option<u64>,
@@ -151,9 +155,11 @@ impl Inner {
     }
 
     /// Queues `garbage` for destruction once the frame being recorded (and
-    /// every earlier one) has completed.
+    /// every earlier one) has completed; between frames, once every
+    /// submitted frame has.
     fn defer(&self, garbage: Garbage) {
-        self.garbage.borrow_mut().push((self.serial.get(), garbage));
+        let serial = self.serial.get() - u64::from(!self.recording.get());
+        self.garbage.borrow_mut().push((serial, garbage));
     }
 
     /// The newest serial such that it and every earlier frame completed:
@@ -338,7 +344,44 @@ fn dev_t(major: i64, minor: i64) -> u64 {
         | (minor & 0xff)
 }
 
+/// Whether the calling thread is the process's only one.
+fn only_thread() -> bool {
+    std::fs::read_dir("/proc/self/task").is_ok_and(|tasks| tasks.count() == 1)
+}
+
+/// The kernel driver of the DRM device `node` (a `dev_t`), e.g. `i915`.
+fn kernel_driver(node: u64) -> Option<String> {
+    let major = ((node >> 8) & 0xfff) | ((node >> 32) & !0xfff);
+    let minor = (node & 0xff) | ((node >> 12) & !0xff);
+    let link = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver")).ok()?;
+    Some(link.file_name()?.to_str()?.to_owned())
+}
+
+/// The loader glob matching the Mesa (or vendor) Vulkan driver manifest for
+/// a kernel driver, when it is known.
+fn vulkan_driver_glob(kernel_driver: &str) -> Option<&'static str> {
+    Some(match kernel_driver {
+        "i915" | "xe" => "*intel*",
+        "amdgpu" | "radeon" => "*radeon*",
+        "nouveau" => "*nouveau*",
+        "nvidia" => "*nvidia*",
+        "virtio_gpu" | "virtio-pci" => "*virtio*",
+        "msm" => "*freedreno*",
+        "panfrost" | "panthor" => "*panfrost*",
+        "v3d" | "vc4" => "*broadcom*",
+        "asahi" => "*asahi*",
+        _ => return None,
+    })
+}
+
 impl Device {
+    /// Destroys images and buffers that were released while frames still
+    /// used them, once those frames have completed. Call it when a frame's
+    /// fence signals: without a next frame (an idle desktop) they would
+    /// otherwise stay allocated. Never blocks.
+    pub fn release_completed(&self) {
+        self.inner.collect_garbage();
+    }
     /// Opens the GPU whose DRM primary or render node is `node` (a
     /// `dev_t`), or the best hardware GPU when `node` is `None`. Software
     /// rasterizers (llvmpipe) are only used when `allow_software` is set.
@@ -386,22 +429,46 @@ impl Device {
         Self::create(library, instance_fns, instance, candidate)
     }
 
-    /// [`Self::open`] without software rasterizers, keeping their drivers
-    /// out of the process: the Vulkan loader otherwise maps every installed
-    /// driver for the instance's lifetime, and llvmpipe brings all of LLVM
-    /// (about 18 MiB resident) into a compositor that never uses it.
+    /// [`Self::open`] with only the driver the GPU needs: the Vulkan loader
+    /// otherwise maps every installed driver for the instance's lifetime,
+    /// and llvmpipe and RADV both bring all of LLVM (about 18 MiB resident)
+    /// into a compositor that never uses it. When `node`'s kernel driver is
+    /// known, only its Vulkan driver is loaded (`VK_LOADER_DRIVERS_SELECT`);
+    /// software rasterizers are never loaded.
     ///
-    /// # Safety
-    /// Sets `VK_LOADER_DRIVERS_DISABLE` in the process environment while the
-    /// instance is created, so no other thread may run (one that read the
-    /// environment meanwhile would race the change). A value the user set
-    /// is respected and left alone.
-    pub unsafe fn open_hardware(node: Option<u64>) -> io::Result<Self> {
+    /// The loader is steered through the process environment, which is
+    /// only safe to change while no other thread runs. With other threads
+    /// running, every installed driver is loaded instead, as by
+    /// [`Self::open`]. Values the user set are respected and left alone.
+    pub fn open_hardware(node: Option<u64>) -> io::Result<Self> {
         const DISABLE: &str = "VK_LOADER_DRIVERS_DISABLE";
-        if std::env::var_os(DISABLE).is_some() {
+        const SELECT: &str = "VK_LOADER_DRIVERS_SELECT";
+        // Only this thread could start another, so the answer holds until
+        // the environment is restored below.
+        if !only_thread() {
             return Self::open(node, false);
         }
-        // SAFETY: the caller guarantees no other thread runs.
+        let user_set = |name| std::env::var_os(name).is_some();
+        let select = node
+            .and_then(kernel_driver)
+            .and_then(|driver| vulkan_driver_glob(&driver))
+            .filter(|_| !user_set(SELECT) && !user_set(DISABLE));
+        if let Some(glob) = select {
+            // SAFETY: no other thread runs (checked above).
+            unsafe { std::env::set_var(SELECT, glob) };
+            let device = Self::open(node, false);
+            // SAFETY: as above; children must not inherit the setting.
+            unsafe { std::env::remove_var(SELECT) };
+            if device.is_ok() {
+                return device;
+            }
+            // The driver may be packaged under another name: retry with
+            // every hardware driver.
+        }
+        if user_set(DISABLE) {
+            return Self::open(node, false);
+        }
+        // SAFETY: no other thread runs (checked above).
         unsafe { std::env::set_var(DISABLE, "*lvp*,*swiftshader*") };
         let device = Self::open(node, false);
         // SAFETY: as above; children must not inherit the setting.
@@ -550,6 +617,7 @@ impl Device {
             slots: RefCell::new(Vec::new()),
             next_slot: Cell::new(0),
             serial: Cell::new(1),
+            recording: Cell::new(false),
             garbage: RefCell::new(Vec::new()),
             name: candidate.name,
             primary_node: candidate.primary_node,
@@ -1296,6 +1364,7 @@ impl Device {
             )?;
         }
         inner.collect_garbage();
+        inner.recording.set(true);
         Ok(Frame {
             device: self.clone(),
             slot: index,
@@ -2386,12 +2455,7 @@ impl Frame {
             &command_buffers[1..]
         };
         inner.serial.set(inner.serial.get() + 1);
-        let release_staging = {
-            let slots = inner.slots.borrow();
-            slots[self.slot].staging.as_ref().is_some_and(|staging| {
-                staging.size > STAGING_KEEP && self.staging_used < staging.size / 8
-            })
-        };
+        inner.recording.set(false);
         // SAFETY: the command buffer is complete; the fence was reset only
         // here, right before the submit that signals it.
         let fd = unsafe {
@@ -2431,12 +2495,26 @@ impl Frame {
             )?;
             (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
         };
-        if release_staging && let Some(staging) = inner.slots.borrow_mut()[self.slot].staging.take()
-        {
-            inner.defer(Garbage::Buffer {
-                buffer: staging.buffer,
-                memory: staging.memory,
-            });
+        // A frame that uploaded little ends a large upload: every slot's
+        // oversized buffer goes once that slot's last frame completes.
+        if self.staging_used <= STAGING_KEEP {
+            let mut slots = inner.slots.borrow_mut();
+            for slot in slots.iter_mut() {
+                if slot
+                    .staging
+                    .as_ref()
+                    .is_some_and(|staging| staging.size > STAGING_KEEP)
+                    && let Some(staging) = slot.staging.take()
+                {
+                    inner.garbage.borrow_mut().push((
+                        slot.serial,
+                        Garbage::Buffer {
+                            buffer: staging.buffer,
+                            memory: staging.memory,
+                        },
+                    ));
+                }
+            }
         }
         Ok(fd)
     }
@@ -2451,6 +2529,7 @@ impl Drop for Frame {
         // reset next time. Nothing was submitted, so the fence stays
         // signalled. Foreign images were never handed back, so forget that
         // they were acquired.
+        self.device.inner.recording.set(false);
         self.end_rendering();
         for image in self.foreign.drain(..) {
             image.acquired.set(0);
@@ -2613,6 +2692,61 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn large_uploads_and_dropped_images_are_freed_without_another_frame() {
+        let Some(device) = device() else {
+            return;
+        };
+        let wait = |fence: Option<OwnedFd>| {
+            if let Some(fence) = fence {
+                let mut fds = [crate::poll::PollFd::readable(std::os::fd::AsFd::as_fd(
+                    &fence,
+                ))];
+                crate::poll::wait(&mut fds, None).unwrap();
+            }
+        };
+        let (width, height) = (1024, 1024);
+        let pixels = vec![0xff11_2233u32; width as usize * height as usize];
+        let image = device
+            .create_image(width, height, Format::Argb8888)
+            .unwrap();
+        let mut frame = device.begin_frame().unwrap();
+        frame
+            .upload(&image, 0, 0, width, height, &pixels, width as usize)
+            .unwrap();
+        wait(frame.submit().unwrap());
+        assert!(device.inner.slots.borrow().iter().any(|slot| {
+            slot.staging
+                .as_ref()
+                .is_some_and(|staging| staging.size > STAGING_KEEP)
+        }));
+        // A frame that uploads nothing ends the large upload.
+        wait(device.begin_frame().unwrap().submit().unwrap());
+        device.release_completed();
+        assert!(
+            device
+                .inner
+                .slots
+                .borrow()
+                .iter()
+                .all(|slot| slot.staging.is_none())
+        );
+        // An image dropped between frames goes once submitted frames are done.
+        drop(image);
+        device.release_completed();
+        assert!(device.inner.garbage.borrow().is_empty());
+    }
+
+    #[test]
+    fn hardware_drivers_select_one_vulkan_driver() {
+        assert_eq!(vulkan_driver_glob("i915"), Some("*intel*"));
+        assert_eq!(vulkan_driver_glob("xe"), Some("*intel*"));
+        assert_eq!(vulkan_driver_glob("amdgpu"), Some("*radeon*"));
+        assert_eq!(vulkan_driver_glob("unknown-gpu"), None);
+        // Device 0:0 has no sysfs driver link.
+        assert_eq!(kernel_driver(dev_t(0, 0)), None);
     }
 
     #[test]

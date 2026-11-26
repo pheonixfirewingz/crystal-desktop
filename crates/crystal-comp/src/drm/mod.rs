@@ -216,8 +216,9 @@ impl DrmBackend {
         let saved_crtc = card.save_crtc(&output).ok();
         let (gpu, framebuffers, scanout) = match options.renderer {
             RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?, Vec::new()),
-            // SAFETY: `open` runs before any other thread starts (above).
-            choice => match unsafe { GpuDevice::open_hardware(Some(card.device_number()?)) }
+            // Runs before any other thread starts, so only the GPU's own
+            // Vulkan driver is loaded.
+            choice => match GpuDevice::open_hardware(Some(card.device_number()?))
                 .and_then(|device| open_gpu_with(&card, device, &output))
             {
                 Ok((gpu, framebuffers, scanout)) => {
@@ -722,6 +723,11 @@ impl DrmBackend {
         }
         self.render_fence = None;
         self.gpu_time = Some(self.submitted_at.elapsed());
+        // Buffers the frame released (a large upload) go now, not at the
+        // next frame, which an idle desktop may never draw.
+        if let Some(gpu) = &self.gpu {
+            gpu.device().release_completed();
+        }
         if self.session_active && !self.blanked {
             self.flip_to(1 - self.front)?;
         }

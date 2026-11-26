@@ -1,19 +1,15 @@
 use crate::system::{
-    CpuTimes, DetailedMemory, DiskStat, GpuStat, Memory, NetStat, PowerStat, ProcessInfo,
-    ProcessUsage, SystemSummary, lookup_pci_name, parse_cpu_times, parse_cpuinfo,
-    parse_detailed_memory, parse_disk_stats, parse_drm_uevent, parse_loadavg, parse_memory,
-    parse_net_stats, parse_per_cpu_times, parse_process_stat, parse_process_stat_full,
-    parse_stat_counters, parse_uptime,
+    CgroupUsage, CpuTimes, DetailedMemory, DiskStat, GpuStat, Memory, NetStat, PowerStat,
+    ProcessInfo, ProcessUsage, SystemSummary, lookup_pci_name, parse_cgroup_path,
+    parse_cgroup_private_kib, parse_cpu_times, parse_cpuinfo, parse_detailed_memory,
+    parse_disk_stats, parse_drm_uevent, parse_loadavg, parse_memory, parse_net_stats,
+    parse_per_cpu_times, parse_process_stat, parse_process_stat_full, parse_stat_counters,
+    parse_uptime,
 };
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-
-/// `  1234 kB` as kibibytes.
-fn kib(value: &str) -> Option<u64> {
-    value.split_whitespace().next()?.parse().ok()
-}
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("unreadable {what}"))
@@ -104,9 +100,9 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
             continue;
         }
         // Kernel threads have no VmRSS line.
-        let Some(resident_kib) = field("VmRSS:").and_then(kib) else {
+        if field("VmRSS:").is_none() {
             continue;
-        };
+        }
         // Skip Type 2 AppImage FUSE mount helpers so the mount daemon is not
         // listed as a standalone running app in the system tray usage panel.
         if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok()
@@ -114,16 +110,11 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         {
             continue;
         }
-        // Pss splits shared pages among their users; VmRSS counts them in
-        // full for every process, which overstates multi-process apps.
-        let memory_kib = if read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok() {
-            rollup_buf
-                .lines()
-                .find_map(|line| line.strip_prefix("Pss:"))
-                .and_then(kib)
-                .unwrap_or(resident_kib)
-        } else {
-            resident_kib
+        let rollup = read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok();
+        let Some(memory_kib) =
+            crate::system::parse_private_kib(rollup.then_some(rollup_buf.as_str()), &buf)
+        else {
+            continue;
         };
         if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
             continue;
@@ -154,6 +145,8 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
     let mut status_buf = String::with_capacity(2048);
     let mut stat_buf = String::with_capacity(512);
     let mut io_buf = String::with_capacity(256);
+    let mut rollup_buf = String::with_capacity(1024);
+    let mut cgroup_buf = String::with_capacity(128);
     let mut cmd_bytes = Vec::with_capacity(256);
 
     for entry in std::fs::read_dir("/proc")?
@@ -173,13 +166,31 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
         }
         let field = |key: &str| status_buf.lines().find_map(|line| line.strip_prefix(key));
         // Skip kernel threads (no VmRSS).
-        let Some(memory_kib) = field("VmRSS:").and_then(kib) else {
+        if field("VmRSS:").is_none() {
             continue;
-        };
+        }
         let uid = field("Uid:")
             .and_then(|uids| uids.split_whitespace().next())
             .and_then(|u| u.parse::<u32>().ok())
             .unwrap_or(0);
+        // Other users' smaps_rollup is unreadable: skip the failing open.
+        let rollup =
+            uid == my_uid && read_into_string(&path.join("smaps_rollup"), &mut rollup_buf).is_ok();
+        let Some(memory_kib) =
+            crate::system::parse_private_kib(rollup.then_some(rollup_buf.as_str()), &status_buf)
+        else {
+            continue;
+        };
+        let gpu_kib = if uid == my_uid {
+            process_gpu_kib(&path, &mut cgroup_buf)
+        } else {
+            0
+        };
+        let cgroup = if read_into_string(&path.join("cgroup"), &mut cgroup_buf).is_ok() {
+            parse_cgroup_path(&cgroup_buf).unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
         if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
             continue;
         }
@@ -235,12 +246,98 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             threads,
             read_bytes,
             write_bytes,
+            cgroup,
+            gpu_kib,
         });
         if list.len() == MAX_PROCESSES {
             break;
         }
     }
     Ok(list)
+}
+
+/// GPU memory of the process at `/proc/<pid>` (`path`), from the fdinfo of
+/// its open `/dev/dri` descriptors; connections opened more than once
+/// (the same client id) count once. `buf` is scratch.
+fn process_gpu_kib(path: &Path, buf: &mut String) -> u64 {
+    let Ok(fds) = std::fs::read_dir(path.join("fd")) else {
+        return 0;
+    };
+    let mut clients: Vec<(u64, u64)> = Vec::new();
+    for fd in fds.flatten() {
+        let is_gpu =
+            std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with("/dev/dri/"));
+        if !is_gpu || read_into_string(&path.join("fdinfo").join(fd.file_name()), buf).is_err() {
+            continue;
+        }
+        if let Some((client, kib)) = crate::system::drm_client_gpu_kib(buf)
+            && !clients.iter().any(|(seen, _)| *seen == client)
+        {
+            clients.push((client, kib));
+        }
+    }
+    clients.iter().map(|(_, kib)| kib).sum()
+}
+
+pub fn gpu_memory_kib() -> io::Result<u64> {
+    let uid = super::process::user_id().to_string();
+    let mut status = String::with_capacity(2048);
+    let mut scratch = String::with_capacity(512);
+    let mut total = 0;
+    for entry in std::fs::read_dir("/proc")?.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_none_or(|name| name.parse::<u32>().is_err())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let own = read_into_string(&path.join("status"), &mut status).is_ok()
+            && status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().next())
+                == Some(uid.as_str());
+        if own {
+            total += process_gpu_kib(&path, &mut scratch);
+        }
+    }
+    Ok(total)
+}
+
+pub fn cgroup_usage(cgroup: &str) -> io::Result<CgroupUsage> {
+    if cgroup.split('/').any(|part| part == "..") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let root = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+    let stat = std::fs::read_to_string(root.join("memory.stat"))?;
+    let private_kib = parse_cgroup_private_kib(&stat).ok_or_else(|| invalid("memory.stat"))?;
+    // Processes of the whole subtree: services such as systemd-udevd put
+    // their processes in child groups without memory accounting of their own.
+    const MAX_DEPTH: usize = 8;
+    let mut pids = Vec::new();
+    let mut pending = vec![(root, 0)];
+    while let Some((directory, depth)) = pending.pop() {
+        if let Ok(procs) = std::fs::read_to_string(directory.join("cgroup.procs")) {
+            pids.extend(
+                procs
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<u32>().ok()),
+            );
+        }
+        if depth < MAX_DEPTH
+            && let Ok(entries) = std::fs::read_dir(&directory)
+        {
+            pending.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|entry| (entry.path(), depth + 1)),
+            );
+        }
+    }
+    Ok(CgroupUsage { private_kib, pids })
 }
 
 pub fn disk_stats() -> io::Result<Vec<DiskStat>> {

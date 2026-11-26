@@ -231,9 +231,52 @@ impl GlyphCache {
     }
 }
 
+/// A font file's bytes: owned, or a read-only mapping of the file whose
+/// pages every process using the same font shares (and only the tables
+/// and glyphs read are resident).
+#[derive(Clone)]
+pub struct FontBytes(Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+struct MappedFont(crystal_sys::fs::MappedFile);
+
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
+impl FontBytes {
+    /// Maps the font file at `path`, or reads it where it cannot be mapped.
+    pub fn open(path: &FsPath) -> io::Result<Self> {
+        match crystal_sys::fs::MappedFile::open(path) {
+            Ok(mapped) => Ok(Self(Arc::new(MappedFont(mapped)))),
+            Err(_) => Ok(Self::from(Arc::<[u8]>::from(std::fs::read(path)?))),
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for FontBytes {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+
+impl std::ops::Deref for FontBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+
+impl std::fmt::Debug for FontBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontBytes({} bytes)", self.len())
+    }
+}
+
 /// Shared outline data for measuring text without a second glyph cache.
 #[derive(Clone, Debug)]
-pub struct FontMeasure(Arc<[u8]>);
+pub struct FontMeasure(FontBytes);
 
 impl FontMeasure {
     /// Byte offsets and pen positions after each character in a run.
@@ -270,8 +313,8 @@ impl FontMeasure {
 /// Software font rasterizer supporting UI and monospace faces with a shared
 /// bounded LRU glyph cache.
 pub struct SoftwareFont {
-    ui: Arc<[u8]>,
-    mono: Option<Arc<[u8]>>,
+    ui: FontBytes,
+    mono: Option<FontBytes>,
     cache: GlyphCache,
     raw_path: Path,
     filler: PathFiller,
@@ -285,12 +328,21 @@ impl SoftwareFont {
     }
 
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> io::Result<Self> {
-        let ui = data.into();
+        Self::from_font_bytes(FontBytes::from(data.into()), None)
+    }
+
+    /// A font from UI and optional monospace face bytes (see [`FontBytes`]).
+    pub fn from_font_bytes(ui: FontBytes, mono: Option<FontBytes>) -> io::Result<Self> {
         Face::parse(&ui, 0)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid TTF/OTF font"))?;
+        if let Some(mono) = &mono {
+            Face::parse(mono, 0).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid monospace TTF/OTF font")
+            })?;
+        }
         Ok(Self {
             ui,
-            mono: None,
+            mono,
             cache: GlyphCache::new(GLYPH_CACHE_BUDGET),
             raw_path: Path::new(),
             filler: PathFiller::new(),
@@ -300,37 +352,26 @@ impl SoftwareFont {
     }
 
     pub fn from_faces(ui: impl Into<Arc<[u8]>>, mono: Option<Arc<[u8]>>) -> io::Result<Self> {
-        let mut font = Self::from_bytes(ui)?;
-        if let Some(mono_bytes) = mono {
-            Face::parse(&mono_bytes, 0).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid monospace TTF/OTF font")
-            })?;
-            font.mono = Some(mono_bytes);
-        }
-        Ok(font)
+        Self::from_font_bytes(FontBytes::from(ui.into()), mono.map(FontBytes::from))
     }
 
     pub fn open(path: &FsPath) -> io::Result<Self> {
-        Self::from_bytes(Arc::<[u8]>::from(std::fs::read(path)?))
+        Self::from_font_bytes(FontBytes::open(path)?, None)
     }
 
     pub fn open_faces(ui_path: &FsPath, mono_path: Option<&FsPath>) -> io::Result<Self> {
-        let ui = Arc::<[u8]>::from(std::fs::read(ui_path)?);
-        let mono = mono_path
-            .map(|p| std::fs::read(p).map(Arc::<[u8]>::from))
-            .transpose()?;
-        Self::from_faces(ui, mono)
+        let mono = mono_path.map(FontBytes::open).transpose()?;
+        Self::from_font_bytes(FontBytes::open(ui_path)?, mono)
     }
 
     pub fn open_default() -> io::Result<Self> {
         let ui_path = default_font_path().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no supported system font found")
         })?;
-        let mono_bytes = default_mono_font_path()
-            .and_then(|path| std::fs::read(path).ok())
-            .map(Arc::<[u8]>::from)
+        let mono = default_mono_font_path()
+            .and_then(|path| FontBytes::open(&path).ok())
             .filter(|bytes| Face::parse(bytes, 0).is_ok());
-        Self::from_faces(Arc::<[u8]>::from(std::fs::read(&ui_path)?), mono_bytes)
+        Self::from_font_bytes(FontBytes::open(&ui_path)?, mono)
     }
 
     pub fn with_cache_budget(mut self, max_bytes: usize) -> Self {

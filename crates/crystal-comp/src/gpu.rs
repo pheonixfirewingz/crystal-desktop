@@ -1361,6 +1361,7 @@ impl crate::desktop::Backend for OffscreenBackend {
             crystal_sys::poll::wait(&mut fds, None)?;
             self.last_wait = started.elapsed();
             self.waited += self.last_wait;
+            self.gpu.device().release_completed();
         }
         Ok(())
     }

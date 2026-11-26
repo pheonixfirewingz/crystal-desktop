@@ -132,8 +132,7 @@ impl LockScreen {
                 if ctrl {
                     self.clear_password();
                 } else if let Some(last) = self.password.last_mut() {
-                    // SAFETY: `last` is a valid mutable byte in `self.password`.
-                    unsafe { std::ptr::write_volatile(last, 0) };
+                    crystal_sys::secret::zeroize(std::slice::from_mut(last));
                     self.password.pop();
                 }
                 self.error = None;
@@ -245,13 +244,7 @@ impl LockScreen {
 }
 
 fn zeroize(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: `byte` is a valid mutable reference.
-        unsafe {
-            std::ptr::write_volatile(byte, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    crystal_sys::secret::zeroize(bytes);
 }
 
 /// Translates a US-layout evdev keycode to printable ASCII for password entry.

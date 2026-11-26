@@ -17,6 +17,62 @@ pub mod fd {
 pub mod fs {
     pub use std::os::unix::fs::FileExt;
 
+    /// A read-only `MAP_PRIVATE` mapping of a whole file, unmapped on drop.
+    #[derive(Debug)]
+    pub struct MappedFile {
+        address: *mut u8,
+        length: usize,
+    }
+
+    // SAFETY: the mapping is read-only and owned by this value.
+    unsafe impl Send for MappedFile {}
+    // SAFETY: only immutable views are handed out.
+    unsafe impl Sync for MappedFile {}
+
+    impl MappedFile {
+        pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::open(path)?;
+            let length = usize::try_from(file.metadata()?.len())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            if length == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "empty file",
+                ));
+            }
+            // SAFETY: a null hint with a live descriptor asks for a fresh
+            // read-only private region; failure is reported as MAP_FAILED.
+            let address = unsafe {
+                super::ffi::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    super::ffi::PROT_READ,
+                    super::ffi::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if address == super::ffi::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { address, length })
+        }
+
+        pub fn bytes(&self) -> &[u8] {
+            // SAFETY: the region is mapped readable for `length` bytes while
+            // `self` lives.
+            unsafe { std::slice::from_raw_parts(self.address, self.length) }
+        }
+    }
+
+    impl Drop for MappedFile {
+        fn drop(&mut self) {
+            // SAFETY: address/length describe the mapping made by `open`.
+            unsafe { super::ffi::munmap(self.address, self.length) };
+        }
+    }
+
     pub fn rename_noreplace(
         source: &std::path::Path,
         target: &std::path::Path,
@@ -143,6 +199,14 @@ pub mod shm {
             // SAFETY: as in `bytes`, and `&mut self` makes the view unique.
             unsafe { std::slice::from_raw_parts_mut(self.address, self.length) }
         }
+
+        /// The mapping as 32-bit pixels; a trailing partial pixel is left out.
+        pub fn pixels_mut(&mut self) -> &mut [u32] {
+            // SAFETY: mappings start on a page boundary, so the address is
+            // aligned for u32; every bit pattern is a valid u32; the length
+            // is rounded down to whole pixels; `&mut self` makes it unique.
+            unsafe { std::slice::from_raw_parts_mut(self.address.cast::<u32>(), self.length / 4) }
+        }
     }
 
     impl Drop for Mapping {
@@ -150,6 +214,32 @@ pub mod shm {
             // SAFETY: address/length describe a mapping created by `new`.
             unsafe { ffi::munmap(self.address, self.length) };
         }
+    }
+
+    /// Zeroes `pixels`. Whole pages of a shared memory mapping are given
+    /// back to the system (`MADV_REMOVE`) instead of written, so a cleared
+    /// transparent area holds no memory; anything else is written.
+    pub fn zero_pixels(pixels: &mut [u32]) {
+        const PAGE: usize = 4096;
+        let start = pixels.as_mut_ptr() as usize;
+        let end = start + std::mem::size_of_val(pixels);
+        let first = start.next_multiple_of(PAGE);
+        let last = end / PAGE * PAGE;
+        if last > first {
+            // SAFETY: [first, last) lies inside `pixels`, which the caller
+            // borrows uniquely; MADV_REMOVE only makes those pages read as
+            // zero. On any other mapping it fails and nothing changes.
+            let released =
+                unsafe { ffi::madvise(first as *mut u8, last - first, ffi::MADV_REMOVE) } == 0;
+            if released {
+                let head = (first - start) / 4;
+                let tail = (last - start) / 4;
+                pixels[..head].fill(0);
+                pixels[tail..].fill(0);
+                return;
+            }
+        }
+        pixels.fill(0);
     }
 
     pub fn memfd(name: &str) -> io::Result<File> {
@@ -987,6 +1077,77 @@ pub mod time {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn inherited_streams_are_taken_once_and_only_if_sockets() {
+        use std::io::Read as _;
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (mine, theirs) = crate::net::UnixStream::pair().unwrap();
+        let fd = theirs.into_raw_fd();
+        let mut taken = crate::net::take_inherited_stream(fd).unwrap();
+        // SAFETY: F_GETFD reads descriptor flags.
+        assert_ne!(
+            unsafe { ffi::fcntl(taken.as_raw_fd(), 1) } & 1,
+            0,
+            "close-on-exec"
+        );
+        assert!(
+            crate::net::take_inherited_stream(fd).is_err(),
+            "taken twice"
+        );
+        (&mine).write_all(b"hi").unwrap();
+        let mut bytes = [0; 2];
+        taken.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"hi");
+
+        let file = shm::memfd("not-a-socket").unwrap();
+        assert!(crate::net::take_inherited_stream(file.as_raw_fd()).is_err());
+        // A refused descriptor is left open.
+        file.set_len(4).unwrap();
+        assert!(crate::net::take_inherited_stream(1).is_err());
+    }
+
+    #[test]
+    fn mappings_read_as_pixels_and_secrets_are_wiped() {
+        use std::os::fd::AsFd;
+        let file = shm::memfd("pixels").unwrap();
+        file.set_len(4096).unwrap();
+        let mut mapping = shm::Mapping::new(file.as_fd(), 4096, 0).unwrap();
+        mapping.pixels_mut()[1] = 0x0403_0201;
+        assert_eq!(mapping.pixels_mut().len(), 1024);
+        assert_eq!(&mapping.bytes()[4..8], &0x0403_0201u32.to_ne_bytes());
+        let mut secret = *b"hunter2";
+        crate::secret::zeroize(&mut secret);
+        assert_eq!(secret, [0; 7]);
+    }
+
+    #[test]
+    fn zeroing_shared_pixels_releases_whole_pages() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        let length = 64 * 4096;
+        let file = shm::memfd("zero-test").unwrap();
+        file.set_len(length as u64).unwrap();
+        let mut mapping = shm::Mapping::new(file.as_fd(), length, 0).unwrap();
+        // SAFETY: the page-aligned mapping holds whole u32s.
+        let (_, pixels, _) = unsafe { mapping.bytes_mut().align_to_mut::<u32>() };
+        pixels.fill(0xffff_ffff);
+        let written = file.metadata().unwrap().blocks();
+        // Zero all but one pixel at each end: 62 whole pages are released.
+        let end = pixels.len() - 1;
+        shm::zero_pixels(&mut pixels[1..end]);
+        // Measured before reading: reading a released page through a
+        // shared mapping allocates it again.
+        let released = written - file.metadata().unwrap().blocks();
+        assert_eq!(released * 512, 62 * 4096);
+        assert!(pixels[1..end].iter().all(|&pixel| pixel == 0));
+        assert_eq!((pixels[0], pixels[end]), (0xffff_ffff, 0xffff_ffff));
+
+        // Memory that is not a shared mapping is simply written.
+        let mut heap = vec![7u32; 8192];
+        shm::zero_pixels(&mut heap[3..]);
+        assert!(heap[3..].iter().all(|&pixel| pixel == 0) && heap[2] == 7);
+    }
 
     #[test]
     fn cvt_preserves_success() {

@@ -626,6 +626,10 @@ pub struct SurfaceSnapshot {
     /// contents are already cropped to it (always zero); a dma-buf is
     /// sampled from here.
     pub source_offset: (u32, u32),
+    /// The part of the surface `pixels` holds, when it is trimmed to what
+    /// the client drew (the desktop-icon layer); the rest is transparent.
+    /// `None`: `pixels` is the whole surface.
+    pub pixel_bounds: Option<Rect>,
     /// The client draws its own title bar and borders: Crystal adds no
     /// frame, and its content rectangle is the whole window.
     pub client_decorated: bool,
@@ -6846,6 +6850,256 @@ fn read_buffer_rows(
     Ok(())
 }
 
+/// Pixels and damage history of a committed buffer kept whole: `full` is
+/// the cropped buffer. Without `shm` (a dma-buf) only the damage is kept.
+fn read_whole(
+    shm: Option<&Buffer>,
+    read_shape: (usize, (usize, usize)),
+    full: Rect,
+    damaged: Option<Rect>,
+    previous: Option<(Arc<[u32]>, DamageHistory)>,
+) -> io::Result<(Arc<[u32]>, DamageHistory)> {
+    let (width, height) = (full.width, full.height);
+    Ok(match (shm, previous, damaged) {
+        // The GPU renderer reads a dma-buf itself; only the damage is kept.
+        (None, previous, damaged) => {
+            let history = match (previous, damaged) {
+                (Some((_, history)), Some(rect)) => history.after(rect),
+                (Some((_, history)), None) => history,
+                (None, _) => DamageHistory::default().after(full),
+            };
+            (Arc::from([]), history)
+        }
+        (Some(buffer), Some((old, history)), Some(rect)) => {
+            debug_assert!(buffer.size >= width as usize * height as usize * 4);
+            let mut pixels: Arc<[u32]> = Arc::from(&old[..]);
+            drop(old);
+            let target = Arc::get_mut(&mut pixels).expect("freshly copied pixels are unique");
+            read_buffer_rows(
+                buffer,
+                target,
+                read_shape,
+                rect.y as usize..(rect.y as usize + rect.height as usize),
+                rect.x as usize..(rect.x as usize + rect.width as usize),
+            )?;
+            (pixels, history.after(rect))
+        }
+        // A commit without damage changes nothing visible.
+        (Some(_), Some((old, history)), None) => (old, history),
+        (Some(buffer), None, _) => {
+            let mut pixels: Arc<[u32]> = vec![0u32; width as usize * height as usize].into();
+            let target = Arc::get_mut(&mut pixels).expect("new pixels are unique");
+            read_buffer_rows(
+                buffer,
+                target,
+                read_shape,
+                0..height as usize,
+                0..width as usize,
+            )?;
+            (pixels, DamageHistory::default().after(full))
+        }
+    })
+}
+
+/// Rows scanned at a time while finding a trimmed buffer's drawn part.
+const TRIM_SCAN_ROWS: usize = 32;
+
+/// Like [`read_whole`], but keeps only the bounding box of the buffer's
+/// non-transparent pixels (in `full`'s coordinates, returned alongside):
+/// everything outside it is transparent. Damage that draws outside the box
+/// grows it; damage that clears one of its edges shrinks it (from the kept
+/// pixels, without reading the client again). No full-size copy is made.
+fn read_trimmed(
+    buffer: &Buffer,
+    read_shape: (usize, (usize, usize)),
+    full: Rect,
+    damaged: Option<Rect>,
+    previous: Option<(Arc<[u32]>, DamageHistory, Rect)>,
+) -> io::Result<(Arc<[u32]>, DamageHistory, Rect)> {
+    let (_, origin) = read_shape;
+    let (old, history, bounds) = match (previous, damaged) {
+        (Some(previous), None) => return Ok(previous),
+        (Some(previous), Some(rect)) if rect != full => previous,
+        (previous, _) => {
+            let history = previous.map(|(_, history, _)| history).unwrap_or_default();
+            let (pixels, bounds) = read_drawn(buffer, read_shape, full)?;
+            return Ok((pixels, history.after(local_rect(bounds)), bounds));
+        }
+    };
+    let rect = damaged.expect("matched above");
+    let mut damage = vec![0u32; rect.width as usize * rect.height as usize];
+    read_buffer_rows(
+        buffer,
+        &mut damage,
+        (
+            rect.width as usize,
+            (origin.0 + rect.x as usize, origin.1 + rect.y as usize),
+        ),
+        0..rect.height as usize,
+        0..rect.width as usize,
+    )?;
+    let drawn = drawn_bounds(&damage, rect.width as usize, 0).map(|inner| Rect {
+        x: rect.x + inner.x,
+        y: rect.y + inner.y,
+        ..inner
+    });
+    let grown = drawn.map_or(bounds, |drawn| union_damage(bounds, drawn));
+    let Some(inside) = rect.intersect(grown) else {
+        return Ok((old, history, bounds));
+    };
+    let mut pixels: Arc<[u32]> = if grown == bounds {
+        Arc::from(&old[..])
+    } else {
+        // Place the old box inside the larger one.
+        let mut pixels = vec![0u32; grown.width as usize * grown.height as usize];
+        copy_rect(&old, bounds, &mut pixels, grown, bounds);
+        pixels.into()
+    };
+    drop(old);
+    let target = Arc::get_mut(&mut pixels).expect("freshly copied pixels are unique");
+    copy_rect(&damage, rect, target, grown, inside);
+    drop(damage);
+    let (pixels, kept) = if edges_drawn(&pixels, grown) {
+        (pixels, grown)
+    } else {
+        crop_to_drawn(&pixels, grown)
+    };
+    let changed = if kept == bounds {
+        Rect {
+            x: inside.x - kept.x,
+            y: inside.y - kept.y,
+            ..inside
+        }
+    } else {
+        local_rect(kept)
+    };
+    Ok((pixels, history.after(changed), kept))
+}
+
+/// `rect` moved to the origin.
+fn local_rect(rect: Rect) -> Rect {
+    Rect { x: 0, y: 0, ..rect }
+}
+
+/// Whether each edge row and column of `pixels` (covering `bounds`) has a
+/// drawn pixel, so the box is still tight.
+fn edges_drawn(pixels: &[u32], bounds: Rect) -> bool {
+    let (width, height) = (bounds.width as usize, bounds.height as usize);
+    let row = |y: usize| pixels[y * width..(y + 1) * width].iter().any(|&p| p != 0);
+    let column = |x: usize| (0..height).any(|y| pixels[y * width + x] != 0);
+    row(0) && row(height - 1) && column(0) && column(width - 1)
+}
+
+/// The drawn part of `pixels` (covering `bounds`) and its box; one
+/// transparent pixel at the box's corner when nothing is drawn.
+fn crop_to_drawn(pixels: &[u32], bounds: Rect) -> (Arc<[u32]>, Rect) {
+    let Some(inner) = drawn_bounds(pixels, bounds.width as usize, 0) else {
+        let empty = Rect {
+            width: 1,
+            height: 1,
+            ..bounds
+        };
+        return (Arc::from([0u32]), empty);
+    };
+    let tight = Rect {
+        x: bounds.x + inner.x,
+        y: bounds.y + inner.y,
+        ..inner
+    };
+    let mut cropped = vec![0u32; tight.width as usize * tight.height as usize];
+    copy_rect(pixels, bounds, &mut cropped, tight, tight);
+    (cropped.into(), tight)
+}
+
+/// Copies the part `area` of `from` (covering `from_rect`) into `to`
+/// (covering `to_rect`); all three are in the same coordinates.
+fn copy_rect(from: &[u32], from_rect: Rect, to: &mut [u32], to_rect: Rect, area: Rect) {
+    let width = area.width as usize;
+    for row in 0..area.height as usize {
+        let y = area.y as usize + row;
+        let source =
+            (y - from_rect.y as usize) * from_rect.width as usize + (area.x - from_rect.x) as usize;
+        let target =
+            (y - to_rect.y as usize) * to_rect.width as usize + (area.x - to_rect.x) as usize;
+        to[target..target + width].copy_from_slice(&from[source..source + width]);
+    }
+}
+
+/// Finds the drawn part of the cropped buffer `full` and reads just that.
+/// A buffer with nothing drawn keeps one transparent pixel.
+fn read_drawn(
+    buffer: &Buffer,
+    (_, origin): (usize, (usize, usize)),
+    full: Rect,
+) -> io::Result<(Arc<[u32]>, Rect)> {
+    let width = full.width as usize;
+    let mut strip = vec![0u32; width * TRIM_SCAN_ROWS.min(full.height as usize)];
+    let mut found: Option<Rect> = None;
+    let mut top = 0;
+    while top < full.height as usize {
+        let rows = TRIM_SCAN_ROWS.min(full.height as usize - top);
+        let strip = &mut strip[..width * rows];
+        read_buffer_rows(
+            buffer,
+            strip,
+            (width, (origin.0, origin.1 + top)),
+            0..rows,
+            0..width,
+        )?;
+        if let Some(drawn) = drawn_bounds(strip, width, top as i32) {
+            found = Some(found.map_or(drawn, |found| union_damage(found, drawn)));
+        }
+        top += rows;
+    }
+    drop(strip);
+    let Some(bounds) = found else {
+        let empty = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        return Ok((Arc::from([0u32]), empty));
+    };
+    let mut pixels: Arc<[u32]> = vec![0u32; bounds.width as usize * bounds.height as usize].into();
+    let target = Arc::get_mut(&mut pixels).expect("new pixels are unique");
+    read_buffer_rows(
+        buffer,
+        target,
+        (
+            bounds.width as usize,
+            (origin.0 + bounds.x as usize, origin.1 + bounds.y as usize),
+        ),
+        0..bounds.height as usize,
+        0..bounds.width as usize,
+    )?;
+    Ok((pixels, bounds))
+}
+
+/// The bounding box of the non-zero pixels of `pixels` (`width` wide),
+/// shifted down by `top` rows.
+fn drawn_bounds(pixels: &[u32], width: usize, top: i32) -> Option<Rect> {
+    let (mut left, mut right) = (usize::MAX, 0);
+    let (mut first, mut last) = (None, 0);
+    for (y, row) in pixels.chunks_exact(width.max(1)).enumerate() {
+        let Some(start) = row.iter().position(|&pixel| pixel != 0) else {
+            continue;
+        };
+        let end = row.iter().rposition(|&pixel| pixel != 0).unwrap_or(start);
+        left = left.min(start);
+        right = right.max(end + 1);
+        first.get_or_insert(y);
+        last = y;
+    }
+    let first = first?;
+    Some(Rect {
+        x: left as i32,
+        y: top + first as i32,
+        width: (right - left) as u32,
+        height: (last - first + 1) as u32,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_buffer(
     objects: &HashMap<u32, Object>,
@@ -6914,47 +7168,29 @@ fn commit_buffer(
         .iter()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
         .filter(|s| same_origin && s.buffer_size == (width, height))
-        .map(|s| (Arc::clone(&s.pixels), s.history.clone()));
+        .map(|s| (Arc::clone(&s.pixels), s.history.clone(), s.pixel_bounds));
     let damaged = damage.and_then(|rect| rect.intersect(full));
-    let (pixels, history): (Arc<[u32]>, DamageHistory) = match (shm, previous, damaged) {
-        // The GPU renderer reads a dma-buf itself; only the damage is kept.
-        (None, previous, damaged) => {
-            let history = match (previous, damaged) {
-                (Some((_, history)), Some(rect)) => history.after(rect),
-                (Some((_, history)), None) => history,
-                (None, _) => DamageHistory::default().after(full),
-            };
-            (Arc::from([]), history)
-        }
-        (Some(buffer), Some((old, history)), Some(rect)) => {
-            debug_assert!(buffer.size >= width as usize * height as usize * 4);
-            let mut pixels: Arc<[u32]> = Arc::from(&old[..]);
-            drop(old);
-            let target = Arc::get_mut(&mut pixels).expect("freshly copied pixels are unique");
-            read_buffer_rows(
-                buffer,
-                target,
-                read_shape,
-                rect.y as usize..(rect.y as usize + rect.height as usize),
-                rect.x as usize..(rect.x as usize + rect.width as usize),
-            )?;
-            (pixels, history.after(rect))
-        }
-        // A commit without damage changes nothing visible.
-        (Some(_), Some((old, history)), None) => (old, history),
-        (Some(buffer), None, _) => {
-            let mut pixels: Arc<[u32]> = vec![0u32; width as usize * height as usize].into();
-            let target = Arc::get_mut(&mut pixels).expect("new pixels are unique");
-            read_buffer_rows(
-                buffer,
-                target,
-                read_shape,
-                0..height as usize,
-                0..width as usize,
-            )?;
-            (pixels, DamageHistory::default().after(full))
-        }
-    };
+    // The desktop-icon layer covers the output but is almost all
+    // transparent: only its drawn part is kept.
+    let trim = argb && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
+    let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
+        match (shm, previous) {
+            (Some(buffer), previous) if trim => {
+                let previous = previous.and_then(|(pixels, history, bounds)| {
+                    bounds.map(|bounds| (pixels, history, bounds))
+                });
+                let (pixels, history, bounds) =
+                    read_trimmed(buffer, read_shape, full, damaged, previous)?;
+                (pixels, history, Some(bounds))
+            }
+            (shm, previous) => {
+                let previous = previous
+                    .filter(|(_, _, bounds)| bounds.is_none())
+                    .map(|(pixels, history, _)| (pixels, history));
+                let (pixels, history) = read_whole(shm, read_shape, full, damaged, previous)?;
+                (pixels, history, None)
+            }
+        };
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
             return None;
@@ -7341,6 +7577,7 @@ fn commit_buffer(
         glass_regions,
         history,
         source_offset: if shm.is_some() { (0, 0) } else { source_offset },
+        pixel_bounds,
         dmabuf,
         client_decorated,
         icon: if is_xdg_toplevel {
@@ -8689,6 +8926,81 @@ mod tests {
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
 
+    /// A 40×30 SHM buffer (offset by 2 rows in its pool) with `drawn`
+    /// pixels set to their index + 1.
+    fn trim_buffer(drawn: &[(usize, usize)]) -> Buffer {
+        let (width, height) = (40usize, 30usize);
+        let mut bytes = vec![0u8; (height + 2) * width * 4];
+        for &(x, y) in drawn {
+            let at = ((y + 2) * width + x) * 4;
+            bytes[at..at + 4].copy_from_slice(&((y * width + x) as u32 + 1).to_ne_bytes());
+        }
+        let mut file = memfd().unwrap();
+        file.write_all(&bytes).unwrap();
+        Buffer {
+            file,
+            offset: 2 * width * 4,
+            width: width as u32,
+            height: height as u32,
+            stride: width * 4,
+            size: width * height * 4,
+            argb: true,
+        }
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn desktop_layer_keeps_only_its_drawn_part() {
+        let full = rect(0, 0, 40, 30);
+        let shape = (40, (0, 0));
+        let buffer = trim_buffer(&[(5, 4), (9, 12)]);
+        let (pixels, history, bounds) = read_trimmed(&buffer, shape, full, None, None).unwrap();
+        assert_eq!(bounds, rect(5, 4, 5, 9));
+        assert_eq!(pixels.len(), 45);
+        assert_eq!(pixels[0], 4 * 40 + 5 + 1);
+        assert_eq!(pixels[8 * 5 + 4], 12 * 40 + 9 + 1);
+
+        // Drawing inside the box updates it in place.
+        let buffer = trim_buffer(&[(5, 4), (9, 12), (7, 6)]);
+        let previous = Some((Arc::clone(&pixels), history.clone(), bounds));
+        let damage = Some(rect(6, 5, 10, 3));
+        let (inside, inside_history, same) =
+            read_trimmed(&buffer, shape, full, damage, previous).unwrap();
+        assert_eq!(same, bounds);
+        assert_eq!(inside[2 * 5 + 2], 6 * 40 + 7 + 1);
+        assert_eq!(inside_history.since(&history), Some(rect(1, 1, 4, 3)));
+
+        // Drawing outside it grows the box around the old contents.
+        let buffer = trim_buffer(&[(5, 4), (9, 12), (30, 25)]);
+        let previous = Some((pixels, history.clone(), bounds));
+        let (grown, grown_history, wider) =
+            read_trimmed(&buffer, shape, full, Some(rect(28, 20, 4, 8)), previous).unwrap();
+        assert_eq!(wider, rect(5, 4, 26, 22));
+        assert_eq!(grown.len(), 26 * 22);
+        assert_eq!(grown[0], 4 * 40 + 5 + 1);
+        assert_eq!(grown[21 * 26 + 25], 25 * 40 + 30 + 1);
+        assert_eq!(grown_history.since(&history), Some(rect(0, 0, 26, 22)));
+
+        // Clearing an edge shrinks it back.
+        let buffer = trim_buffer(&[(5, 4), (9, 12)]);
+        let previous = Some((grown, grown_history, wider));
+        let (_, _, shrunk) =
+            read_trimmed(&buffer, shape, full, Some(rect(28, 20, 4, 8)), previous).unwrap();
+        assert_eq!(shrunk, bounds);
+
+        // Nothing drawn keeps one transparent pixel.
+        let (empty, _, bounds) = read_trimmed(&trim_buffer(&[]), shape, full, None, None).unwrap();
+        assert_eq!((&*empty, bounds), (&[0u32][..], rect(0, 0, 1, 1)));
+    }
+
     #[test]
     fn shm_client_commits_owned_surface_copy() {
         let (server_stream, client_stream) = UnixStream::pair().unwrap();
@@ -9085,6 +9397,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -9280,6 +9593,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -9335,6 +9649,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -9464,6 +9779,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -9549,6 +9865,11 @@ mod tests {
 
         bind_clipboard_client(&mut source);
         bind_clipboard_client(&mut receiver);
+        // Each client has its own server thread: a round trip makes sure the
+        // receiver's data device exists before the selection is set, or the
+        // selection may be broadcast before it and never reach it.
+        receiver.send(1, 0, Arguments::new().new_id(7)).unwrap();
+        while receiver.receive().unwrap().sender_id != 7 {}
         source.send(4, 0, Arguments::new().new_id(6)).unwrap();
         source
             .send(6, 0, Arguments::new().string("text/plain;charset=utf-8"))
@@ -9683,6 +10004,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                pixel_bounds: None,
                 client_decorated: false,
                 icon: None,
                 input_region: None,
@@ -9714,6 +10036,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                pixel_bounds: None,
                 client_decorated: false,
                 icon: None,
                 input_region: None,
@@ -10152,6 +10475,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -10566,6 +10890,7 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                pixel_bounds: None,
                 client_decorated: true,
                 icon: None,
                 input_region: None,
@@ -10807,6 +11132,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -11829,6 +12155,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -11860,6 +12187,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -12067,6 +12395,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,
@@ -12098,6 +12427,7 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            pixel_bounds: None,
             client_decorated: false,
             icon: None,
             input_region: None,

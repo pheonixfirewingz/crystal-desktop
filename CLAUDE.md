@@ -52,7 +52,8 @@ The higher priority wins a trade-off. Say so in the change description.
 
 - New OS APIs: declare in `crystal-sys/src/lib.rs`, implement in `linux/`,
   stub in `luna/` with `luna_gap!`, add to the `parity` test, and document in
-  `PORTING.md`. Other crates may not use `std::os`, `extern`, or inline asm.
+  `PORTING.md`. Other crates may not use `std::os`, `extern`, inline asm, or
+  `unsafe` (the workspace denies `unsafe_code`; only `crystal-sys` allows it).
 - The compositor core never branches on the backend. Backend code goes
   behind `crystal_comp::desktop::Backend`.
 - Widgets go in `crystal-ui`, never in an app. Colours come only from the

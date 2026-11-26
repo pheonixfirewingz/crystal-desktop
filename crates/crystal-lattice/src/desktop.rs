@@ -1,9 +1,5 @@
 use super::{Lattice, Msg, Target, view};
-use crystal_sys::{
-    fd::{FromRawFd, RawFd},
-    net::UnixStream,
-    watch::DirectoryWatcher,
-};
+use crystal_sys::{fd::RawFd, watch::DirectoryWatcher};
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
     WireArg,
@@ -143,10 +139,9 @@ pub(super) fn run(app: Lattice) -> io::Result<()> {
         .and_then(|fd| fd.parse().ok())
         .filter(|fd| *fd == 3)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    // SAFETY: crystal-comp passes unique ownership of its authenticated socket.
-    // Duplicate with close-on-exec, then close the inherited descriptor. Apps
-    // launched from the desktop must never inherit its authenticated socket.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) }.try_clone()?;
+    // crystal-comp passes its authenticated socket; apps launched from the
+    // desktop must never inherit it (it is taken close-on-exec).
+    let stream = crystal_sys::net::take_inherited_stream(fd)?;
     crystal_ui::run_with_options(
         SurfaceSpec {
             role: SurfaceRoleSpec::Shell {

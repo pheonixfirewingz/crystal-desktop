@@ -30,6 +30,21 @@ pub mod fs {
     // pread/pwrite map to IO_SUBMIT entries without `io_flags::CURRENT_OFFSET`.
     pub use std::os::unix::fs::FileExt;
 
+    #[derive(Debug)]
+    pub struct MappedFile {
+        _private: (),
+    }
+
+    impl MappedFile {
+        pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+            luna_gap!("MEMORY_MAP of a file object, read-only and shared through the page cache")
+        }
+
+        pub fn bytes(&self) -> &[u8] {
+            luna_gap!("a file mapping")
+        }
+    }
+
     pub fn rename_noreplace(
         source: &std::path::Path,
         target: &std::path::Path,
@@ -95,6 +110,10 @@ pub mod net {
         luna_gap!("SOCKET receive returning transferred handles installed as descriptors")
     }
 
+    pub fn take_inherited_stream(fd: crate::fd::RawFd) -> io::Result<UnixStream> {
+        luna_gap!("adopting a socket handle inherited from the parent task")
+    }
+
     pub fn peer_pid(_stream: &UnixStream) -> Option<u32> {
         None
     }
@@ -121,6 +140,14 @@ pub mod shm {
         pub fn bytes_mut(&mut self) -> &mut [u8] {
             luna_gap!("a shared memory mapping")
         }
+
+        pub fn pixels_mut(&mut self) -> &mut [u32] {
+            luna_gap!("a shared memory mapping")
+        }
+    }
+
+    pub fn zero_pixels(pixels: &mut [u32]) {
+        luna_gap!("decommitting pages of a shareable memory object (MADV_REMOVE)")
     }
 
     pub fn memfd(name: &str) -> io::Result<File> {
@@ -647,6 +674,13 @@ pub mod system {
             "enumerating tasks with state, parent pid, threads, command line, and I/O counters"
         )
     }
+    pub fn gpu_memory_kib() -> io::Result<u64> {
+        luna_gap!("per-task GPU buffer accounting")
+    }
+
+    pub fn cgroup_usage(cgroup: &str) -> io::Result<crate::system::CgroupUsage> {
+        luna_gap!("per-service memory accounting and membership (a resource group of tasks)")
+    }
     pub fn disk_stats() -> io::Result<Vec<DiskStat>> {
         luna_gap!("block-device read/write throughput counters")
     }
@@ -793,9 +827,11 @@ pub mod gpu {
             )
         }
 
-        /// # Safety
-        /// No other thread may run (see the Linux backend).
-        pub unsafe fn open_hardware(node: Option<u64>) -> io::Result<Self> {
+        pub fn release_completed(&self) {
+            luna_gap!("GPU completion fences")
+        }
+
+        pub fn open_hardware(node: Option<u64>) -> io::Result<Self> {
             luna_gap!(
                 "a GPU driver with a Vulkan 1.3 ICD (dma-buf import/export, DRM format modifiers, sync_file)"
             )

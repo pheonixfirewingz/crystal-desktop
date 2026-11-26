@@ -17,6 +17,30 @@ pub const MAX_RECV_FDS: usize =
 // Wayland requests carry at most eight descriptors per message.
 const _: () = assert!(MAX_RECV_FDS >= 8);
 
+pub fn take_inherited_stream(fd: i32) -> io::Result<UnixStream> {
+    use std::os::unix::fs::FileTypeExt;
+    const F_GETFD: i32 = 1;
+    // SAFETY: F_GETFD only reads descriptor flags; it fails on a closed one.
+    if unsafe { ffi::fcntl(fd, F_GETFD) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is open (checked above) and stays open while borrowed;
+    // only a close-on-exec duplicate is made from it here.
+    let duplicate = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    let file = std::fs::File::from(duplicate);
+    if !file.metadata()?.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "inherited descriptor is not a socket",
+        ));
+    }
+    // SAFETY: the parent handed this process the descriptor; the caller
+    // (`crate::net::take_inherited_stream`) takes each one once, and nothing
+    // else in Crystal owns it. Dropping it closes the inheritable original.
+    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    Ok(UnixStream::from(OwnedFd::from(file)))
+}
+
 pub fn send(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
     // SAFETY: a null control pointer with zero length is a plain message.
     unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0) }

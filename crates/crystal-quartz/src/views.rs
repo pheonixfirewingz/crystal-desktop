@@ -609,6 +609,18 @@ fn section_banner(title: &str) -> Node<Msg> {
     .fill_width()
 }
 
+/// Tables show a GPU memory column from this content width.
+const GPU_COLUMN_WIDTH: f32 = 600.0;
+
+/// A process's GPU memory, or a dash when it holds none.
+fn format_gpu_kib(kib: u64) -> String {
+    if kib == 0 {
+        "–".into()
+    } else {
+        format_kib(kib)
+    }
+}
+
 fn table_header(
     active: SortColumn,
     ascending: bool,
@@ -619,6 +631,7 @@ fn table_header(
     let show_disk = !details_mode && content_width >= 680.0;
     let show_power = !details_mode && content_width >= 760.0;
     let show_threads = content_width >= 620.0;
+    let show_gpu = content_width >= GPU_COLUMN_WIDTH;
 
     let col = |label: &str, key: SortColumn, width: Option<f32>, align_right: bool| {
         let text = if active == key {
@@ -667,6 +680,9 @@ fn table_header(
     }
     cols.push(col("CPU", SortColumn::Cpu, Some(68.0), true));
     cols.push(col("Memory", SortColumn::Memory, Some(94.0), true));
+    if show_gpu {
+        cols.push(col("GPU memory", SortColumn::GpuMemory, Some(94.0), true));
+    }
     if show_disk {
         cols.push(col("Disk", SortColumn::Disk, Some(86.0), true));
     }
@@ -796,6 +812,9 @@ fn process_group_row(
         68.0,
     ));
     cells.push(tabular_cell(format_kib(g.memory_kib), mem_color, 94.0));
+    if content_width >= GPU_COLUMN_WIDTH {
+        cells.push(tabular_cell(format_gpu_kib(g.gpu_kib), fg2, 94.0));
+    }
     if show_disk {
         cells.push(tabular_cell(format_disk_rate(g.disk_bps), fg2, 86.0));
     }
@@ -888,6 +907,9 @@ fn subprocess_row(
 
     cells.push(tabular_cell(format!("{:.1}%", p.cpu_percent), fg, 68.0));
     cells.push(tabular_cell(format_kib(p.memory_kib), fg, 94.0));
+    if content_width >= GPU_COLUMN_WIDTH {
+        cells.push(tabular_cell(format_gpu_kib(p.gpu_kib), fg2, 94.0));
+    }
     if show_disk {
         cells.push(tabular_cell(format_disk_rate(p.disk_bps), fg2, 86.0));
     }
@@ -1441,12 +1463,21 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
                             0.0
                         }),
                         Node::label(
-                            Label::new(format!(
-                                "In use {} · Cached {} · Available {}",
-                                format_kib(mem.used_kib),
-                                format_kib(mem.cached_kib),
-                                format_kib(mem.available_kib)
-                            ))
+                            Label::new(match app.telemetry.gpu_in_ram_kib {
+                                Some(gpu) => format!(
+                                    "In use {} · GPU {} · Cached {} · Available {}",
+                                    format_kib(mem.used_kib),
+                                    format_kib(gpu),
+                                    format_kib(mem.cached_kib),
+                                    format_kib(mem.available_kib)
+                                ),
+                                None => format!(
+                                    "In use {} · Cached {} · Available {}",
+                                    format_kib(mem.used_kib),
+                                    format_kib(mem.cached_kib),
+                                    format_kib(mem.available_kib)
+                                ),
+                            })
                             .secondary()
                             .with_style(
                                 TextStyle::caption()
@@ -1466,7 +1497,7 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
         )
         .fill_width();
 
-    let stats = stat_grid(vec![
+    let mut stats = vec![
         ("In use", format!("{} ({pct}%)", format_kib(mem.used_kib))),
         ("Available", format_kib(mem.available_kib)),
         (
@@ -1483,7 +1514,12 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
                 "Not configured".into()
             },
         ),
-    ]);
+    ];
+    // Integrated graphics keep GPU buffers in RAM: shown apart, not in use.
+    if let Some(gpu) = app.telemetry.gpu_in_ram_kib {
+        stats.insert(1, ("GPU buffers", format_kib(gpu)));
+    }
+    let stats = stat_grid(stats);
 
     Node::column(Column::new(vec![header, graph, composition, stats]).with_gap(14.0)).fill_width()
 }
@@ -1703,7 +1739,17 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
         ("Utilization", format!("{:.1}%", gpu.utilization_percent)),
         ("Clock speed", freq_str),
         ("Dedicated VRAM", vram_str),
-        ("Shared GPU memory", format_bytes(gpu.shared_total_bytes)),
+        (
+            "Shared GPU memory",
+            match gpu.shared_used_bytes {
+                Some(used) => format!(
+                    "{} / {}",
+                    format_bytes(used),
+                    format_bytes(gpu.shared_total_bytes)
+                ),
+                None => format_bytes(gpu.shared_total_bytes),
+            },
+        ),
         ("Temperature", temp_str),
         (
             "Driver",
@@ -2228,6 +2274,9 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 }
                 cells.push(tabular_cell(format!("{:.1}%", p.cpu_percent), fg, 68.0));
                 cells.push(tabular_cell(format_kib(p.memory_kib), fg, 94.0));
+                if content_width >= GPU_COLUMN_WIDTH {
+                    cells.push(tabular_cell(format_gpu_kib(p.gpu_kib), fg2, 94.0));
+                }
                 if show_threads {
                     cells.push(tabular_cell(p.threads.to_string(), fg2, 64.0));
                 }

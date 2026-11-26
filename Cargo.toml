@@ -30,6 +30,14 @@ png = { version = "0.18", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# Only crystal-sys, the OS boundary, may contain unsafe code (it allows it).
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# One codegen unit with LTO shrinks each binary's resident code; the
+# desktop runs seven of them at once.
+[profile.release]
+lto = "fat"
+codegen-units = 1

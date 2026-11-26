@@ -625,13 +625,20 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
             icon: surface.icon.as_ref().and_then(|icon| icon.titlebar.clone()),
         },
     );
+    // A trimmed surface is drawn as just the part its pixels hold.
+    let bounds = surface.pixel_bounds.unwrap_or(crystal_renderer::Rect {
+        x: 0,
+        y: 0,
+        width: surface.width,
+        height: surface.height,
+    });
     SurfaceLayer {
         client_id: surface.client_id,
         surface_id: surface.surface_id,
-        x: surface.x,
-        y: surface.y,
-        width: surface.width,
-        height: surface.height,
+        x: surface.x + bounds.x,
+        y: surface.y + bounds.y,
+        width: bounds.width,
+        height: bounds.height,
         pixels: surface.pixels,
         kind: match surface.kind {
             SurfaceKind::Wallpaper => LayerKind::Wallpaper,

@@ -102,6 +102,8 @@ pub struct ProcessRow {
     pub state: ProcessState,
     pub cpu_percent: f32,
     pub memory_kib: u64,
+    /// GPU memory, its own metric (never part of `memory_kib`).
+    pub gpu_kib: u64,
     pub disk_bps: u64,
     pub threads: u32,
     pub is_app: bool,
@@ -117,6 +119,7 @@ pub struct ProcessGroup {
     pub state: ProcessState,
     pub cpu_percent: f32,
     pub memory_kib: u64,
+    pub gpu_kib: u64,
     pub disk_bps: u64,
     pub threads: u32,
     pub count: usize,
@@ -238,6 +241,8 @@ pub struct GpuTelemetry {
     pub vram_used_bytes: Option<u64>,
     pub vram_total_bytes: Option<u64>,
     pub shared_total_bytes: u64,
+    /// GPU buffers in system RAM, on a GPU without dedicated VRAM.
+    pub shared_used_bytes: Option<u64>,
     pub temp_c: Option<i32>,
     pub util_history: SampleHistory,
     pub vram_history: SampleHistory,
@@ -333,6 +338,7 @@ pub enum SortColumn {
     #[default]
     Cpu,
     Memory,
+    GpuMemory,
     Disk,
     Power,
     Threads,
@@ -346,8 +352,12 @@ pub struct TelemetryState {
     pub cpu_history: SampleHistory,
     pub core_percents: Vec<f32>,
     pub core_histories: Vec<SampleHistory>,
+    /// RAM; on integrated graphics `used_kib` leaves out GPU buffers,
+    /// which are reported apart in `gpu_in_ram_kib`.
     pub memory: DetailedMemory,
     pub memory_history: SampleHistory,
+    /// GPU buffers held in system RAM (integrated GPUs only), last known.
+    pub gpu_in_ram_kib: Option<u64>,
     pub processes: Vec<ProcessRow>,
     pub groups: Vec<ProcessGroup>,
     pub total_threads: u32,
@@ -383,6 +393,7 @@ impl TelemetryState {
             core_histories: Vec::new(),
             memory: DetailedMemory::default(),
             memory_history: SampleHistory::default(),
+            gpu_in_ram_kib: None,
             processes: Vec::new(),
             groups: Vec::new(),
             total_threads: 0,
@@ -459,15 +470,12 @@ impl TelemetryState {
             self.last_cores = cores_now;
         }
 
-        // Detailed Memory
-        if let Ok(mem) = crystal_sys::system::detailed_memory() {
-            self.memory = mem;
-            let frac = if mem.total_kib > 0 {
-                mem.used_kib as f32 / mem.total_kib as f32
-            } else {
-                0.0
-            };
-            self.memory_history.push(frac);
+        // Detailed Memory (its history is pushed below, once GPU buffers
+        // are known and taken out).
+        let memory = crystal_sys::system::detailed_memory().ok();
+        if let Some(mem) = memory {
+            // The GPU page sizes shared memory from the total.
+            self.memory.total_kib = mem.total_kib;
         }
 
         // Processes (only when viewing Processes, Details, or AppHistory)
@@ -494,6 +502,35 @@ impl TelemetryState {
         // Power & Energy (cheap single sysfs read)
         if let Ok(raw_power) = crystal_sys::system::power_stats() {
             self.update_power(&raw_power, elapsed_secs);
+        }
+
+        // RAM and GPU memory are separate metrics. An integrated GPU keeps
+        // its buffers in RAM, where they count as used (shared memory):
+        // they are taken out of RAM and shown as GPU memory instead.
+        let integrated =
+            !self.gpus.is_empty() && self.gpus.iter().all(|gpu| gpu.vram_total_bytes.is_none());
+        let gpu_kib = match scope {
+            SampleScope::Full => Some(self.processes.iter().map(|p| p.gpu_kib).sum()),
+            SampleScope::PerformanceOnly => crystal_sys::system::gpu_memory_kib().ok(),
+            SampleScope::Lightweight => self.gpu_in_ram_kib,
+        };
+        self.gpu_in_ram_kib = gpu_kib.filter(|_| integrated);
+        for gpu in &mut self.gpus {
+            gpu.shared_used_bytes = self
+                .gpu_in_ram_kib
+                .map(|kib| kib.saturating_mul(1024).min(gpu.shared_total_bytes));
+        }
+        if let Some(mut mem) = memory {
+            mem.used_kib = mem
+                .used_kib
+                .saturating_sub(self.gpu_in_ram_kib.unwrap_or(0));
+            self.memory = mem;
+            let frac = if mem.total_kib > 0 {
+                mem.used_kib as f32 / mem.total_kib as f32
+            } else {
+                0.0
+            };
+            self.memory_history.push(frac);
         }
     }
 
@@ -560,6 +597,7 @@ impl TelemetryState {
                 state: p.state,
                 cpu_percent,
                 memory_kib: p.memory_kib,
+                gpu_kib: p.gpu_kib,
                 disk_bps,
                 threads: p.threads,
                 is_app,
@@ -569,6 +607,10 @@ impl TelemetryState {
         self.last_proc_ticks = next_prev;
         self.total_threads = threads_sum;
         self.groups = group_processes(&rows);
+        let cgroups: HashMap<u32, &str> = raw.iter().map(|p| (p.pid, p.cgroup.as_str())).collect();
+        apply_cgroup_totals(&mut self.groups, &cgroups, |cgroup| {
+            crystal_sys::system::cgroup_usage(cgroup).ok()
+        });
         self.processes = rows;
     }
 
@@ -879,6 +921,67 @@ fn is_session_boundary(p: &ProcessRow) -> bool {
         )
 }
 
+/// Gives a group that is exactly one control group (a systemd service such
+/// as `systemd-udevd` with its forked workers) that group's private memory.
+/// Per-process figures of processes Crystal may not inspect count memory a
+/// fork still shares with its parent once per process, which overstates
+/// such groups many times over. The control group is the members' nearest
+/// common one; slices, which gather many units, are never used.
+fn apply_cgroup_totals(
+    groups: &mut [ProcessGroup],
+    cgroups: &HashMap<u32, &str>,
+    usage: impl Fn(&str) -> Option<crystal_sys::system::CgroupUsage>,
+) {
+    for group in groups.iter_mut().filter(|group| group.count > 1) {
+        let mut common: Option<&str> = None;
+        for row in &group.members {
+            let Some(&cgroup) = cgroups.get(&row.pid) else {
+                common = None;
+                break;
+            };
+            common = Some(match common {
+                None => cgroup,
+                Some(common) => common_cgroup(common, cgroup),
+            });
+        }
+        let Some(cgroup) = common
+            .filter(|cgroup| !cgroup.is_empty() && *cgroup != "/" && !cgroup.ends_with(".slice"))
+        else {
+            continue;
+        };
+        let Some(usage) = usage(cgroup) else {
+            continue;
+        };
+        let mut pids: Vec<u32> = group.members.iter().map(|row| row.pid).collect();
+        let mut listed = usage.pids;
+        pids.sort_unstable();
+        listed.sort_unstable();
+        if pids == listed {
+            group.memory_kib = usage.private_kib;
+        }
+    }
+}
+
+/// The deepest control group containing both `a` and `b`.
+fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut end = 0;
+    for ((index, x), y) in a.char_indices().zip(b.chars()) {
+        if x != y {
+            return &a[..end];
+        }
+        if x == '/' {
+            end = index;
+        }
+    }
+    let shorter = a.len().min(b.len());
+    let at_boundary = |text: &str| text.len() == shorter || text[shorter..].starts_with('/');
+    if at_boundary(a) && at_boundary(b) {
+        &a[..shorter]
+    } else {
+        &a[..end]
+    }
+}
+
 /// Groups processes into compacted application/process trees by walking `ppid`
 /// up to the nearest non-session root ancestor, then merging same-named groups
 /// (e.g. T3 Code + its Electron renderer/GPU/utility/antigravity/resource-monitor
@@ -927,6 +1030,7 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
                 state: root.state,
                 cpu_percent: 0.0,
                 memory_kib: 0,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 0,
                 count: 0,
@@ -941,6 +1045,7 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
         }
         entry.cpu_percent += row.cpu_percent;
         entry.memory_kib = entry.memory_kib.saturating_add(row.memory_kib);
+        entry.gpu_kib = entry.gpu_kib.saturating_add(row.gpu_kib);
         entry.disk_bps = entry.disk_bps.saturating_add(row.disk_bps);
         entry.threads = entry.threads.saturating_add(row.threads);
         entry.count += 1;
@@ -960,6 +1065,7 @@ pub fn sort_group_refs(groups: &mut [&ProcessGroup], column: SortColumn, ascendi
                 .partial_cmp(&b.cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal),
             SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+            SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
             SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
             SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
                 .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
@@ -986,6 +1092,7 @@ pub fn sort_process_refs(rows: &mut [&ProcessRow], column: SortColumn, ascending
                 .partial_cmp(&b.cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal),
             SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+            SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
             SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
             SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
                 .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
@@ -1013,6 +1120,7 @@ pub fn sort_groups(groups: &mut [ProcessGroup], column: SortColumn, ascending: b
                 .partial_cmp(&b.cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal),
             SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+            SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
             SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
             SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
                 .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
@@ -1252,6 +1360,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_service_group_shows_its_cgroup_private_memory() {
+        let row = |pid: u32, ppid: u32, name: &str, memory_kib: u64| ProcessRow {
+            pid,
+            ppid,
+            uid: 0,
+            name: name.into(),
+            display_name: name.into(),
+            app_key: name.into(),
+            cmdline: name.into(),
+            state: ProcessState::Sleeping,
+            cpu_percent: 0.0,
+            memory_kib,
+            gpu_kib: 0,
+            disk_bps: 0,
+            threads: 1,
+            is_app: false,
+        };
+        // udevd and two forked workers, each counting the shared parent
+        // pages again; and a two-process group spanning two cgroups.
+        let rows = vec![
+            row(655, 1, "systemd-udevd", 3_700),
+            row(658, 655, "(udev-worker)", 2_500),
+            row(659, 655, "(udev-worker)", 2_700),
+            row(800, 1, "agent", 1_000),
+            row(801, 800, "helper", 500),
+        ];
+        let udev = "/system.slice/systemd-udevd.service";
+        let cgroups = HashMap::from([
+            (655, "/system.slice/systemd-udevd.service/udev"),
+            (658, "/system.slice/systemd-udevd.service/workers"),
+            (659, "/system.slice/systemd-udevd.service/workers"),
+            (800, "/system.slice/agent.service"),
+            (801, "/system.slice/other.service"),
+        ]);
+        let mut groups = group_processes(&rows);
+        apply_cgroup_totals(&mut groups, &cgroups, |cgroup| {
+            (cgroup == udev).then(|| crystal_sys::system::CgroupUsage {
+                private_kib: 4_200,
+                pids: vec![659, 655, 658],
+            })
+        });
+        let memory = |name: &str| groups.iter().find(|g| g.name == name).unwrap().memory_kib;
+        assert_eq!(memory("systemd-udevd"), 4_200);
+        assert_eq!(memory("agent"), 1_500);
+        assert_eq!(
+            common_cgroup("/a/b.service/x", "/a/b.service/y"),
+            "/a/b.service"
+        );
+        assert_eq!(common_cgroup("/a/b", "/a/bc"), "/a");
+        assert_eq!(common_cgroup("/a/b", "/a/b"), "/a/b");
+        assert_eq!(common_cgroup("/a/b/c", "/a/b"), "/a/b");
+
+        // A cgroup holding processes outside the group keeps the sum.
+        let mut groups = group_processes(&rows);
+        apply_cgroup_totals(&mut groups, &cgroups, |_| {
+            Some(crystal_sys::system::CgroupUsage {
+                private_kib: 1,
+                pids: vec![655, 658, 659, 700],
+            })
+        });
+        assert_eq!(
+            groups
+                .iter()
+                .find(|g| g.name == "systemd-udevd")
+                .unwrap()
+                .memory_kib,
+            8_900
+        );
+    }
+
+    #[test]
     fn groups_and_sorts_processes() {
         let rows = vec![
             ProcessRow {
@@ -1265,6 +1444,7 @@ mod tests {
                 state: ProcessState::Running,
                 cpu_percent: 4.5,
                 memory_kib: 200_000,
+                gpu_kib: 0,
                 disk_bps: 1024,
                 threads: 12,
                 is_app: true,
@@ -1280,6 +1460,7 @@ mod tests {
                 state: ProcessState::Sleeping,
                 cpu_percent: 2.5,
                 memory_kib: 300_000,
+                gpu_kib: 0,
                 disk_bps: 2048,
                 threads: 8,
                 is_app: true,
@@ -1295,6 +1476,7 @@ mod tests {
                 state: ProcessState::Sleeping,
                 cpu_percent: 0.5,
                 memory_kib: 15_000,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 2,
                 is_app: true,
@@ -1324,6 +1506,7 @@ mod tests {
                 state: ProcessState::Sleeping,
                 cpu_percent: 0.1,
                 memory_kib: 10_000,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 1,
                 is_app: true,
@@ -1339,6 +1522,7 @@ mod tests {
                 state: ProcessState::Sleeping,
                 cpu_percent: 1.0,
                 memory_kib: 150_000,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 10,
                 is_app: true,
@@ -1354,6 +1538,7 @@ mod tests {
                 state: ProcessState::Running,
                 cpu_percent: 3.0,
                 memory_kib: 80_000,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 6,
                 is_app: true,
@@ -1369,6 +1554,7 @@ mod tests {
                 state: ProcessState::Sleeping,
                 cpu_percent: 2.0,
                 memory_kib: 120_000,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 8,
                 is_app: false,
@@ -1384,6 +1570,7 @@ mod tests {
                 state: ProcessState::Sleeping,
                 cpu_percent: 0.2,
                 memory_kib: 5_000,
+                gpu_kib: 0,
                 disk_bps: 0,
                 threads: 2,
                 is_app: false,
@@ -1413,6 +1600,8 @@ mod tests {
             threads: 1,
             read_bytes: 0,
             write_bytes: 0,
+            cgroup: String::new(),
+            gpu_kib: 0,
         };
         let (name, key, is_app) = classify_process(&fuse_info, &[], 1000);
         assert_eq!(
@@ -1430,6 +1619,7 @@ mod tests {
             state: ProcessState::Sleeping,
             cpu_percent: 0.0,
             memory_kib: 18_500,
+            gpu_kib: 0,
             disk_bps: 0,
             threads: 1,
             is_app,

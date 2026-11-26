@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+crystal-sys = { path = "../crystal-sys" }
 png.workspace = true
 ttf-parser.workspace = true
 

@@ -14,6 +14,9 @@
 //! see `PORTING.md`. A unit test pins both backends to one signature list so
 //! the stub cannot drift from the real implementation.
 
+// The only crate allowed `unsafe`: the workspace denies it everywhere else.
+#![allow(unsafe_code)]
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -47,6 +50,13 @@ pub mod fs {
     ) -> std::io::Result<()> {
         crate::platform::fs::rename_noreplace(source, target)
     }
+
+    /// A file mapped read-only, for large files that are only read (fonts).
+    /// Its pages are shared through the page cache with every process that
+    /// maps the same file, and only the parts read are resident. Map only
+    /// files that are replaced rather than rewritten in place (system
+    /// fonts): truncating a mapped file would fault its readers.
+    pub use crate::platform::fs::MappedFile;
 
     /// Builds a Unix path from bytes read from a filesystem interchange format.
     pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
@@ -105,6 +115,28 @@ pub mod net {
     use std::io;
 
     pub use crate::platform::net::{UnixDatagram, UnixListener, UnixStream};
+
+    /// Takes the Unix stream socket a parent left open as descriptor `fd`
+    /// (Crystal passes authenticated compositor connections this way) and
+    /// returns it duplicated with close-on-exec, so programs this process
+    /// starts never inherit it; the inherited descriptor is closed. Call it
+    /// before opening anything else. Each descriptor is taken at most once,
+    /// and standard input, output, and error, or anything but a socket, are
+    /// refused.
+    pub fn take_inherited_stream(fd: crate::fd::RawFd) -> io::Result<UnixStream> {
+        use std::sync::Mutex;
+        static TAKEN: Mutex<Vec<crate::fd::RawFd>> = Mutex::new(Vec::new());
+        let mut taken = TAKEN.lock().unwrap_or_else(|poison| poison.into_inner());
+        if fd < 3 || taken.contains(&fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not an inherited descriptor",
+            ));
+        }
+        let stream = crate::platform::net::take_inherited_stream(fd)?;
+        taken.push(fd);
+        Ok(stream)
+    }
 
     /// Maximum descriptors one [`recv_with_fds`] call can accept.
     pub const MAX_RECV_FDS: usize = crate::platform::net::MAX_RECV_FDS;
@@ -169,6 +201,13 @@ pub mod shm {
         crate::platform::shm::memfd(name)
     }
 
+    /// Zeroes `pixels`. Where they lie in a shared mapping (a memfd), whole
+    /// pages are released instead of written: a transparent area that is
+    /// cleared again takes no memory until something is drawn in it.
+    pub fn zero_pixels(pixels: &mut [u32]) {
+        crate::platform::shm::zero_pixels(pixels)
+    }
+
     /// Creates a memfd holding `pixels` in native byte order, ready to share
     /// as a `wl_shm` pool, without an intermediate heap copy.
     pub fn pixel_memfd(name: &str, pixels: &[u32]) -> io::Result<File> {
@@ -190,6 +229,85 @@ pub mod shm {
 ///
 /// Every Crystal loop sleeps here instead of polling on a timer, so an idle
 /// desktop costs no CPU wakeups at all.
+/// Wiping secrets (typed passwords) from memory.
+pub mod secret {
+    /// Overwrites `bytes` with zeros in a way the compiler may not remove,
+    /// even when the buffer is never read again.
+    pub fn zeroize(bytes: &mut [u8]) {
+        for byte in bytes.iter_mut() {
+            // SAFETY: `byte` is a valid, exclusive reference.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Test support: a global allocator that counts allocations.
+pub mod alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// The system allocator, counting allocations and reallocations while
+    /// [`Self::start`] is in effect. Install it with `#[global_allocator]`.
+    pub struct CountingAllocator {
+        counting: AtomicBool,
+        count: AtomicUsize,
+    }
+
+    impl CountingAllocator {
+        pub const fn new() -> Self {
+            Self {
+                counting: AtomicBool::new(false),
+                count: AtomicUsize::new(0),
+            }
+        }
+
+        /// Starts counting from zero.
+        pub fn start(&self) {
+            self.count.store(0, Ordering::SeqCst);
+            self.counting.store(true, Ordering::SeqCst);
+        }
+
+        /// Stops counting and returns the allocations since [`Self::start`].
+        pub fn stop(&self) -> usize {
+            self.counting.store(false, Ordering::SeqCst);
+            self.count.load(Ordering::SeqCst)
+        }
+
+        fn note(&self) {
+            if self.counting.load(Ordering::Relaxed) {
+                self.count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl Default for CountingAllocator {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    // SAFETY: every call is forwarded unchanged to the system allocator.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            self.note();
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from this allocator, i.e. from `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            self.note();
+            // SAFETY: as in `dealloc`, with the caller's `realloc` contract.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+}
+
 pub mod poll {
     use crate::fd::BorrowedFd;
     use std::io;
@@ -807,6 +925,26 @@ pub mod system {
         per_cpu_times, power_stats, processes, system_summary,
     };
 
+    /// GPU memory of the current user's processes in KiB (see
+    /// [`ProcessInfo::gpu_kib`]); on integrated GPUs this is system RAM
+    /// that programs' own memory figures leave out.
+    pub use crate::platform::system::gpu_memory_kib;
+
+    /// Memory of a control group (a systemd service or scope) that the
+    /// system cannot give to other programs, and the processes in it and
+    /// its child groups.
+    pub use crate::platform::system::cgroup_usage;
+
+    /// See [`cgroup_usage`].
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct CgroupUsage {
+        /// Anonymous and shared memory plus unreclaimable kernel memory;
+        /// page cache and reclaimable kernel caches, which the system frees
+        /// for any program that needs them, are left out.
+        pub private_kib: u64,
+        pub pids: Vec<u32>,
+    }
+
     /// CPU time spent since boot, summed over every CPU, in clock ticks.
     /// Usage over an interval is `Δbusy / Δtotal`.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -866,8 +1004,7 @@ pub mod system {
         pub name: String,
         /// User plus system CPU time since the process started, in ticks.
         pub cpu_ticks: u64,
-        /// Proportional set size: pages shared between processes are split
-        /// among them, so per-app sums do not count shared memory twice.
+        /// Private memory (see [`parse_private_kib`]).
         pub memory_kib: u64,
     }
 
@@ -917,10 +1054,19 @@ pub mod system {
         pub cmdline: String,
         pub state: ProcessState,
         pub cpu_ticks: u64,
+        /// Private memory (see [`parse_private_kib`]).
         pub memory_kib: u64,
         pub threads: u32,
         pub read_bytes: u64,
         pub write_bytes: u64,
+        /// The process's control group (`/system.slice/foo.service`), or
+        /// empty when unknown.
+        pub cgroup: String,
+        /// GPU buffers its GPU connections hold, in KiB, kept apart from
+        /// `memory_kib`: buffers shared with another connection (a window
+        /// the compositor shows) count half (see [`drm_client_gpu_kib`]).
+        /// Only known for the current user's processes, otherwise 0.
+        pub gpu_kib: u64,
     }
 
     /// Cumulative block-device counters from `/proc/diskstats`.
@@ -1134,6 +1280,88 @@ pub mod system {
         })
     }
 
+    /// A process's private memory in KiB: anonymous and shared-memory
+    /// pages, which no other program can use while it holds them. Pages of
+    /// files (its binary, libraries, fonts) are left out: the system drops
+    /// and rereads them whenever any program needs the memory. With the
+    /// process's `smaps_rollup` (only readable for one's own processes),
+    /// pages shared with other processes are split among them (`Pss_*`);
+    /// otherwise `status`'s resident counts are used, which count pages a
+    /// forked process still shares with its parent in full.
+    pub fn parse_private_kib(rollup: Option<&str>, status: &str) -> Option<u64> {
+        let field = |text: &str, key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+        };
+        if let Some(rollup) = rollup
+            && let Some(anon) = field(rollup, "Pss_Anon:")
+        {
+            return Some(anon + field(rollup, "Pss_Shmem:").unwrap_or(0));
+        }
+        match field(status, "RssAnon:") {
+            Some(anon) => Some(anon + field(status, "RssShmem:").unwrap_or(0)),
+            None => field(status, "VmRSS:"),
+        }
+    }
+
+    /// A control group's private memory in KiB from its `memory.stat`
+    /// (bytes): anonymous, shared memory, socket buffers, and kernel memory
+    /// except reclaimable slab caches. See [`CgroupUsage`].
+    pub fn parse_cgroup_private_kib(stat: &str) -> Option<u64> {
+        let field = |key: &str| {
+            stat.lines().find_map(|line| {
+                let (name, value) = line.split_once(' ')?;
+                (name == key).then(|| value.trim().parse::<u64>().ok())?
+            })
+        };
+        let anon = field("anon")?;
+        let kernel = field("kernel")
+            .unwrap_or(0)
+            .saturating_sub(field("slab_reclaimable").unwrap_or(0));
+        let bytes = anon + field("shmem").unwrap_or(0) + field("sock").unwrap_or(0) + kernel;
+        Some(bytes / 1024)
+    }
+
+    /// One GPU connection's memory from its `/proc/<pid>/fdinfo/<fd>`
+    /// (`drm-client-id`, `drm-resident-*`, `drm-shared-*`): its client id
+    /// and its resident KiB with shared buffers counted half, as each is
+    /// held by two connections. `None` for anything but a GPU connection.
+    pub fn drm_client_gpu_kib(fdinfo: &str) -> Option<(u64, u64)> {
+        let kib = |value: &str| {
+            let mut words = value.split_whitespace();
+            let number: u64 = words.next()?.parse().ok()?;
+            Some(match words.next() {
+                None => number / 1024,
+                Some("KiB") => number,
+                Some("MiB") => number << 10,
+                Some("GiB") => number << 20,
+                Some(_) => return None,
+            })
+        };
+        let mut client = None;
+        let (mut resident, mut shared) = (0u64, 0u64);
+        for line in fdinfo.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if key == "drm-client-id" {
+                client = value.trim().parse().ok();
+            } else if key.starts_with("drm-resident-") {
+                resident += kib(value).unwrap_or(0);
+            } else if key.starts_with("drm-shared-") {
+                shared += kib(value).unwrap_or(0);
+            }
+        }
+        let shared = shared.min(resident);
+        Some((client?, resident - shared + shared / 2))
+    }
+
+    /// The unified (cgroup v2) path in `/proc/<pid>/cgroup`.
+    pub fn parse_cgroup_path(cgroup: &str) -> Option<&str> {
+        cgroup.lines().find_map(|line| line.strip_prefix("0::"))
+    }
+
     /// Parses full memory metrics from `/proc/meminfo`.
     pub fn parse_detailed_memory(meminfo: &str) -> Option<DetailedMemory> {
         let field = |key: &str| {
@@ -1326,6 +1554,48 @@ pub mod system {
         use super::*;
 
         #[test]
+        fn private_memory_leaves_out_file_pages() {
+            let rollup = "Rss: 9000 kB\nPss: 4000 kB\nPss_Anon: 1200 kB\nPss_File: 2700 kB\nPss_Shmem: 100 kB\n";
+            let status =
+                "VmRSS:\t9000 kB\nRssAnon:\t2500 kB\nRssFile:\t6000 kB\nRssShmem:\t500 kB\n";
+            assert_eq!(parse_private_kib(Some(rollup), status), Some(1300));
+            assert_eq!(parse_private_kib(None, status), Some(3000));
+            assert_eq!(
+                parse_private_kib(Some("Rss: 1 kB\n"), "VmRSS:\t700 kB\n"),
+                Some(700)
+            );
+            assert_eq!(parse_private_kib(None, "Name:\tkthreadd\n"), None);
+        }
+
+        #[test]
+        fn gpu_connections_count_shared_buffers_half() {
+            let fdinfo = "pos:\t0\ndrm-driver:\ti915\ndrm-client-id:\t1196\ndrm-total-system0:\t103148 KiB\ndrm-shared-system0:\t28608 KiB\ndrm-resident-system0:\t101100 KiB\ndrm-resident-stolen-system0:\t0\n";
+            assert_eq!(
+                drm_client_gpu_kib(fdinfo),
+                Some((1196, 101_100 - 28_608 + 14_304))
+            );
+            assert_eq!(
+                drm_client_gpu_kib("drm-client-id: 7\ndrm-resident-vram0: 2 MiB\n"),
+                Some((7, 2048))
+            );
+            assert_eq!(drm_client_gpu_kib("pos:\t0\nflags:\t02\n"), None);
+        }
+
+        #[test]
+        fn cgroup_private_memory_leaves_out_caches() {
+            let stat = "anon 17833984\nfile 33665024\nkernel 11755520\nsock 0\nshmem 12349440\nslab_reclaimable 5000000\n";
+            assert_eq!(
+                parse_cgroup_private_kib(stat),
+                Some((17_833_984 + 12_349_440 + 11_755_520 - 5_000_000) / 1024)
+            );
+            assert_eq!(parse_cgroup_private_kib("file 10\n"), None);
+            assert_eq!(
+                parse_cgroup_path("0::/system.slice/systemd-udevd.service\n"),
+                Some("/system.slice/systemd-udevd.service")
+            );
+        }
+
+        #[test]
         fn parses_proc_samples() {
             let stat = "cpu  100 5 50 800 40 3 2 0 0 0\ncpu0 1 2 3 4 5 6 7 8\ncpu1 10 0 10 80 0 0 0 0\nctxt 98765\nprocesses 1234\n";
             assert_eq!(
@@ -1513,6 +1783,8 @@ mod parity {
             use b::fd::{BorrowedFd, OwnedFd, RawFd};
             use b::net::UnixStream;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::rename_noreplace;
+            let _: fn(&Path) -> io::Result<b::fs::MappedFile> = b::fs::MappedFile::open;
+            let _: fn(&b::fs::MappedFile) -> &[u8] = b::fs::MappedFile::bytes;
             let _: fn(Vec<u8>) -> std::path::PathBuf = b::fs::path_from_bytes;
             let _: fn(&FileType) -> bool = b::fs::is_socket;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
@@ -1558,6 +1830,8 @@ mod parity {
             let _: fn() -> io::Result<crate::system::DetailedMemory> = b::system::detailed_memory;
             let _: fn() -> io::Result<Vec<crate::system::ProcessUsage>> = b::system::processes;
             let _: fn() -> io::Result<Vec<crate::system::ProcessInfo>> = b::system::detailed_processes;
+            let _: fn(&str) -> io::Result<crate::system::CgroupUsage> = b::system::cgroup_usage;
+            let _: fn() -> io::Result<u64> = b::system::gpu_memory_kib;
             let _: fn() -> io::Result<Vec<crate::system::DiskStat>> = b::system::disk_stats;
             let _: fn() -> io::Result<Vec<crate::system::NetStat>> = b::system::net_stats;
             let _: fn() -> io::Result<Vec<crate::system::GpuStat>> = b::system::gpu_stats;
@@ -1585,6 +1859,10 @@ mod parity {
                 b::shm::Mapping::new;
             let _: fn(&b::shm::Mapping) -> &[u8] = b::shm::Mapping::bytes;
             let _: fn(&mut b::shm::Mapping) -> &mut [u8] = b::shm::Mapping::bytes_mut;
+            let _: fn(&mut b::shm::Mapping) -> &mut [u32] = b::shm::Mapping::pixels_mut;
+            let _: fn(crate::fd::RawFd) -> io::Result<crate::net::UnixStream> =
+                b::net::take_inherited_stream;
+            let _: fn(&mut [u32]) = b::shm::zero_pixels;
             let _: fn(&mut [crate::poll::PollFd<'_>], Option<std::time::Duration>) -> io::Result<usize> =
                 b::poll::wait;
             let _: fn() -> io::Result<b::poll::Waker> = b::poll::Waker::new;
@@ -1632,9 +1910,9 @@ mod parity {
             let _: fn(&mut b::drm::Cursor) -> &mut [u8] = b::drm::Cursor::bytes_mut;
             let _: usize = b::gpu::PUSH_BYTES;
             let _: fn(Option<u64>, bool) -> io::Result<b::gpu::Device> = b::gpu::Device::open;
-            let _: unsafe fn(Option<u64>) -> io::Result<b::gpu::Device> =
-                b::gpu::Device::open_hardware;
+            let _: fn(Option<u64>) -> io::Result<b::gpu::Device> = b::gpu::Device::open_hardware;
             let _: fn(&b::gpu::Device) -> &str = b::gpu::Device::name;
+            let _: fn(&b::gpu::Device) = b::gpu::Device::release_completed;
             let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::primary_node;
             let _: fn(&b::gpu::Device) -> Option<u64> = b::gpu::Device::render_node;
             let _: fn(&b::gpu::Device, crate::gpu::Format) -> Vec<u64> = b::gpu::Device::texture_modifiers;

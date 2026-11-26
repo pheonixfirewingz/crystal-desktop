@@ -28,8 +28,7 @@ use crystal_ui::wallpaper;
 use apps::AppEntry;
 use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
 use crystal_renderer::Theme;
-use crystal_sys::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
-use crystal_sys::net::UnixStream;
+use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
 use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
 use crystal_ui::geom::{Point, Size};
@@ -3387,10 +3386,9 @@ fn main() -> Result<()> {
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
     let fd: RawFd = std::env::var("CRYSTAL_SHELL_FD")?.parse()?;
-    // SAFETY: crystal-comp passes unique ownership of its authenticated socket.
-    // Duplicate with close-on-exec, then close the inherited descriptor so apps
-    // launched by the shell never inherit its authenticated socket.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) }.try_clone()?;
+    // crystal-comp passes its authenticated socket; apps launched by the
+    // shell must never inherit it (it is taken close-on-exec).
+    let stream = crystal_sys::net::take_inherited_stream(fd)?;
     let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
     let apps = apps::discover_apps();
     // The first sample gives memory at once; CPU needs a second one.

@@ -37,6 +37,8 @@ pub const EFD_CLOEXEC: i32 = 0o2_000_000;
 pub const PROT_READ: i32 = 1;
 pub const PROT_WRITE: i32 = 2;
 pub const MAP_SHARED: i32 = 1;
+pub const MAP_PRIVATE: i32 = 2;
+pub const MADV_REMOVE: i32 = 9;
 pub const SYS_PIDFD_OPEN: i64 = 434;
 pub const SIG_BLOCK: i32 = 0;
 pub const SIG_SETMASK: i32 = 2;
@@ -266,6 +268,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut u8;
     pub fn munmap(address: *mut u8, length: usize) -> i32;
+    pub fn madvise(address: *mut u8, length: usize, advice: i32) -> i32;
     pub fn syscall(number: i64, ...) -> i64;
     pub fn sigemptyset(set: *mut SigSet) -> i32;
     pub fn sigaddset(set: *mut SigSet, signal: i32) -> i32;

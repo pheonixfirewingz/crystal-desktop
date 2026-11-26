@@ -698,6 +698,7 @@ mod tests {
                 vram_used_bytes: None,
                 vram_total_bytes: None,
                 shared_total_bytes: 8 * 1024 * 1024 * 1024,
+                shared_used_bytes: None,
                 temp_c: Some(48),
                 util_history: Default::default(),
                 vram_history: Default::default(),

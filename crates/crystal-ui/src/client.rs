@@ -999,6 +999,8 @@ struct ShmSlot {
     argb: bool,
     busy: bool,
     pending_sync: DamageList,
+    /// Never painted: the memfd is all zeros and none of it is resident.
+    zeroed: bool,
 }
 
 impl ShmSlot {
@@ -1029,10 +1031,15 @@ impl ShmSlot {
                     } else {
                         scale_premultiplied(pixel, alpha)
                     };
-                    target.copy_from_slice(&pixel.to_ne_bytes());
+                    // A new slot is already zero: skipping transparent
+                    // pixels keeps their pages unallocated.
+                    if pixel != 0 || !self.zeroed {
+                        target.copy_from_slice(&pixel.to_ne_bytes());
+                    }
                 }
             }
         }
+        self.zeroed = false;
         self.pending_sync.clear();
     }
 }
@@ -1872,6 +1879,7 @@ impl WaylandRuntime {
                 argb,
                 busy: false,
                 pending_sync,
+                zeroed: true,
             };
             self.buffer_to_slot.insert(new_buf_id, (id, slot_idx));
             self.surfaces.get_mut(&id).unwrap().slots[slot_idx] = Some(slot);
@@ -1887,7 +1895,7 @@ impl WaylandRuntime {
         id: SurfaceId,
         dimensions: (u32, u32),
         argb: bool,
-        paint: impl FnOnce(&mut [u32], DamageList) -> T,
+        paint: impl FnOnce(&mut [u32], DamageList, bool) -> T,
     ) -> io::Result<Option<(usize, T)>> {
         let (width, height) = dimensions;
         let slots = &self.surfaces[&id].slots;
@@ -1909,11 +1917,9 @@ impl WaylandRuntime {
             .as_mut()
             .unwrap();
         let stale = std::mem::take(&mut slot.pending_sync);
-        // SAFETY: every bit pattern is a valid u32; the memfd mapping starts
-        // on a page boundary and was sized for exactly width * height pixels.
-        let (prefix, pixels, suffix) = unsafe { slot.mapping.bytes_mut().align_to_mut::<u32>() };
-        assert!(prefix.is_empty() && suffix.is_empty());
-        Ok(Some((index, paint(pixels, stale))))
+        let zeroed = std::mem::replace(&mut slot.zeroed, false);
+        let pixels = slot.mapping.pixels_mut();
+        Ok(Some((index, paint(pixels, stale, zeroed))))
     }
 
     pub(crate) fn present_shm(

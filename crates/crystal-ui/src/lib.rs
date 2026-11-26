@@ -788,7 +788,7 @@ impl<Msg> SurfaceState<Msg> {
         Msg: Clone,
     {
         let mut pixels = std::mem::take(&mut self.pixels);
-        let frame = self.render_into(text, icons, now, &mut pixels, DamageList::new());
+        let frame = self.render_into(text, icons, now, &mut pixels, DamageList::new(), false);
         self.pixels = pixels;
         frame
     }
@@ -800,6 +800,7 @@ impl<Msg> SurfaceState<Msg> {
         now: Instant,
         pixels: &mut [u32],
         stale: DamageList,
+        zeroed: bool,
     ) -> RenderedFrame
     where
         Msg: Clone,
@@ -824,8 +825,13 @@ impl<Msg> SurfaceState<Msg> {
         if !self.damage.as_slice().is_empty() {
             let (w, h) = self.viewport_px;
             text.set_contrast_backdrop(self.theme.tokens().window);
+            // A new buffer is already transparent: clearing it would only
+            // make its untouched pages resident.
+            let clear = !(zeroed && bg == 0);
             for &dmg in self.damage.as_slice() {
-                clear_rect(pixels, w, dmg, bg);
+                if clear {
+                    clear_rect(pixels, w, dmg, bg, self.direct_shm);
+                }
                 let mut canvas = Canvas::new(pixels, w, h);
                 paint_tree(
                     &mut self.tree,
@@ -869,12 +875,34 @@ impl<Msg> SurfaceState<Msg> {
     }
 }
 
-fn clear_rect(pixels: &mut [u32], stride: u32, rect: crystal_renderer::Rect, fill: u32) {
+/// Clearing a transparent shared buffer releases its pages from this many
+/// contiguous bytes on, instead of writing zeros.
+const RELEASE_CLEAR_BYTES: usize = 64 << 10;
+
+fn clear_rect(
+    pixels: &mut [u32],
+    stride: u32,
+    rect: crystal_renderer::Rect,
+    fill: u32,
+    shared: bool,
+) {
     let x0 = rect.x.max(0) as usize;
     let y0 = rect.y.max(0) as usize;
     let x1 = (x0 + rect.width as usize).min(stride as usize);
     let max_rows = pixels.len() / stride.max(1) as usize;
     let y1 = (y0 + rect.height as usize).min(max_rows);
+    // Full-width rows are one contiguous span: a large transparent one
+    // gives its pages back (a desktop-sized, mostly empty surface then
+    // holds memory only where something is drawn).
+    if shared
+        && fill == 0
+        && x0 == 0
+        && x1 == stride as usize
+        && (y1.saturating_sub(y0)) * stride as usize * 4 >= RELEASE_CLEAR_BYTES
+    {
+        crystal_sys::shm::zero_pixels(&mut pixels[y0 * x1..y1 * x1]);
+        return;
+    }
     for row in y0..y1 {
         let start = row * stride as usize + x0;
         let end = row * stride as usize + x1;
@@ -1575,8 +1603,8 @@ pub fn run_with_options<A: App>(
             }
             let (slot, frame) = if st.direct_shm {
                 let Some((slot, frame)) =
-                    runtime.paint_shm(sid, st.viewport_px, st.argb, |pixels, stale| {
-                        st.render_into(&mut text, &mut icons, now, pixels, stale)
+                    runtime.paint_shm(sid, st.viewport_px, st.argb, |pixels, stale, zeroed| {
+                        st.render_into(&mut text, &mut icons, now, pixels, stale, zeroed)
                     })?
                 else {
                     continue;
