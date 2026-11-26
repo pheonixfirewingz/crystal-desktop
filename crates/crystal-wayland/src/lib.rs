@@ -291,6 +291,7 @@ impl Connection {
     }
     pub fn unregister_interface(&mut self, object: u32) {
         self.interfaces.remove(&object);
+        self.fd_events.retain(|&(id, _), _| id != object);
     }
     pub fn register_fd_event(&mut self, object: u32, opcode: u16, count: usize) {
         self.fd_events.insert((object, opcode), count);

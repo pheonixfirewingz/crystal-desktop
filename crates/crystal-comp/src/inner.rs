@@ -905,10 +905,14 @@ impl InnerServer {
             bytes.extend_from_slice(&modifier.to_ne_bytes());
         }
         io::Write::write_all(&mut table, &bytes)?;
+        let syncobj = crystal_sys::drm::SyncobjDevice::open_device(main_device)
+            .ok()
+            .map(Arc::new);
         *self.gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
             main_device,
             formats: formats.to_vec(),
             table,
+            syncobj,
         }));
         Ok(())
     }
@@ -3197,10 +3201,13 @@ enum Object {
     },
     Buffer(Buffer),
     Callback,
-    XdgWmBase,
+    XdgWmBase {
+        version: u32,
+    },
     XdgPositioner(PositionerState),
     XdgSurface {
         _surface: u32,
+        version: u32,
         configure_serial: Option<u32>,
         acked: bool,
         toplevel: Option<u32>,
@@ -3208,6 +3215,7 @@ enum Object {
     },
     XdgToplevel {
         xdg_surface: u32,
+        version: u32,
         title: String,
         app_id: String,
         maximized: bool,
@@ -3378,12 +3386,12 @@ enum Object {
     PointerConstraints,
     LockedPointer {
         surface: u32,
-        _lifetime: u32,
+        lifetime: u32,
         active: bool,
     },
     ConfinedPointer {
         surface: u32,
-        _lifetime: u32,
+        lifetime: u32,
         active: bool,
     },
     KeyboardShortcutsInhibitManager,
@@ -3393,12 +3401,10 @@ enum Object {
     LinuxDrmSyncobjManager,
     SyncobjSurface {
         surface: u32,
-        acquire: Option<(u32, u64)>,
-        release: Option<(u32, u64)>,
+        acquire: Option<(u32, Arc<crystal_sys::drm::SyncobjTimeline>, u64)>,
+        release: Option<(u32, Arc<crystal_sys::drm::SyncobjTimeline>, u64)>,
     },
-    SyncobjTimeline {
-        _fd: OwnedFd,
-    },
+    SyncobjTimeline(Arc<crystal_sys::drm::SyncobjTimeline>),
 }
 
 fn object_interface(object: &Object) -> &'static str {
@@ -3414,7 +3420,7 @@ fn object_interface(object: &Object) -> &'static str {
             "wl_buffer"
         }
         Object::Callback => "wl_callback",
-        Object::XdgWmBase => "xdg_wm_base",
+        Object::XdgWmBase { .. } => "xdg_wm_base",
         Object::XdgPositioner(_) => "xdg_positioner",
         Object::XdgSurface { .. } => "xdg_surface",
         Object::XdgToplevel { .. } => "xdg_toplevel",
@@ -3472,7 +3478,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::KeyboardShortcutsInhibitor { .. } => "zwp_keyboard_shortcuts_inhibitor_v1",
         Object::LinuxDrmSyncobjManager => "wp_linux_drm_syncobj_manager_v1",
         Object::SyncobjSurface { .. } => "wp_linux_drm_syncobj_surface_v1",
-        Object::SyncobjTimeline { .. } => "wp_linux_drm_syncobj_timeline_v1",
+        Object::SyncobjTimeline(_) => "wp_linux_drm_syncobj_timeline_v1",
     }
 }
 
@@ -3601,6 +3607,10 @@ struct DmabufSupport {
     formats: Vec<(u32, u64)>,
     /// `format_table` contents: (format, padding, modifier) entries.
     table: File,
+    /// Open DRM render/primary node supporting `DRM_CAP_SYNCOBJ_TIMELINE`, when
+    /// available on this device. `wp_linux_drm_syncobj_manager_v1` is only
+    /// advertised while this is `Some`.
+    syncobj: Option<Arc<crystal_sys::drm::SyncobjDevice>>,
 }
 
 impl DmabufSupport {
@@ -3625,6 +3635,8 @@ struct Buffer {
     size: usize,
     argb: bool,
 }
+
+type SyncobjRelease = (Arc<crystal_sys::drm::SyncobjTimeline>, u64);
 
 struct ClientContext<'a> {
     client_id: u64,
@@ -3652,10 +3664,12 @@ struct ClientContext<'a> {
     /// Positions the trusted shell assigned to its surfaces.
     shell_positions: HashMap<u32, (i32, i32)>,
     gpu: &'a GpuShared,
-    /// The dma-buf each surface shows, which the compositor may read.
-    current_dmabufs: HashMap<u32, u32>,
-    /// Replaced dma-bufs and the generation that frees them.
-    pending_releases: Vec<(u32, u64)>,
+    /// The dma-buf each surface shows, plus its optional explicit-sync release
+    /// timeline point to signal once the compositor is done reading it.
+    current_dmabufs: HashMap<u32, (u32, Option<SyncobjRelease>)>,
+    /// Replaced dma-bufs, the generation that frees them, and any explicit-sync
+    /// release timeline point to signal on retirement.
+    pending_releases: Vec<(u32, u64, Option<SyncobjRelease>)>,
     /// Toplevels whose first configure waits for the initial commit:
     /// xdg_surface to (toplevel, serial).
     initial_configures: HashMap<u32, (u32, u32)>,
@@ -3878,10 +3892,11 @@ fn send_pending_state(
     let released = context.gpu.released.load(Ordering::Acquire);
     let mut index = 0;
     while index < context.pending_releases.len() {
-        let (buffer, generation) = context.pending_releases[index];
-        if generation <= released {
-            context.pending_releases.swap_remove(index);
-            if matches!(objects.get(&buffer), Some(Object::DmabufBuffer(_))) {
+        if context.pending_releases[index].1 <= released {
+            let (buffer, _, syncobj_release) = context.pending_releases.swap_remove(index);
+            if let Some((timeline, point)) = syncobj_release {
+                let _ = timeline.signal(point);
+            } else if buffer != 0 && matches!(objects.get(&buffer), Some(Object::DmabufBuffer(_))) {
                 connection.send(buffer, 0, Arguments::new())?;
             }
         } else {
@@ -4022,8 +4037,9 @@ fn dispatch(
     } else {
         None
     };
+    let sender_id = message.sender_id;
     let object = objects
-        .get_mut(&message.sender_id)
+        .get_mut(&sender_id)
         .ok_or_else(|| protocol_error("request for unknown object"))?;
     match object {
         Object::Display => match message.opcode {
@@ -4040,8 +4056,14 @@ fn dispatch(
                 let id = read_new_id(&message.body, objects)?;
                 objects.insert(id, Object::Registry);
                 connection.register_interface(id, "wl_registry");
-                let dmabuf = context.gpu.dmabuf.lock().unwrap().is_some();
-                announce_globals(connection, id, context.trusted_shell, dmabuf)?;
+                let (dmabuf, syncobj) = {
+                    let guard = context.gpu.dmabuf.lock().unwrap();
+                    (
+                        guard.is_some(),
+                        guard.as_ref().is_some_and(|s| s.syncobj.is_some()),
+                    )
+                };
+                announce_globals(connection, id, context.trusted_shell, dmabuf, syncobj)?;
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
         },
@@ -4064,7 +4086,7 @@ fn dispatch(
                     Object::Shm { version }
                 }
                 (GLOBAL_XDG_WM_BASE, "xdg_wm_base") if (1..=6).contains(&version) => {
-                    Object::XdgWmBase
+                    Object::XdgWmBase { version }
                 }
                 (GLOBAL_SEAT, "wl_seat") if (1..=9).contains(&version) => Object::Seat { version },
                 (GLOBAL_OUTPUT, "wl_output") if (1..=4).contains(&version) => {
@@ -4121,7 +4143,14 @@ fn dispatch(
                     "zwp_keyboard_shortcuts_inhibit_manager_v1",
                 ) if version == 1 => Object::KeyboardShortcutsInhibitManager,
                 (GLOBAL_LINUX_DRM_SYNCOBJ, "wp_linux_drm_syncobj_manager_v1")
-                    if version == 1 && context.gpu.dmabuf.lock().unwrap().is_some() =>
+                    if version == 1
+                        && context
+                            .gpu
+                            .dmabuf
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|s| s.syncobj.is_some()) =>
                 {
                     connection.register_fd_event(id, 2, 1);
                     Object::LinuxDrmSyncobjManager
@@ -4374,9 +4403,19 @@ fn dispatch(
                     hub.idle_inhibitors
                         .retain(|&(c, _, s)| !(c == context.client_id && s == id));
                     hub.shortcut_inhibitors.remove(&(context.client_id, id));
+                    if hub.pointer_focus == Some((context.client_id, id)) {
+                        hub.pointer_focus = None;
+                    }
                     if hub.pointer_lock == Some((context.client_id, id)) {
                         hub.pointer_lock = None;
                     }
+                    if hub.keyboard_focus == Some((context.client_id, id)) {
+                        let next = hub.wm.focused();
+                        set_keyboard_focus(&mut hub, next);
+                    }
+                }
+                if context.pointer_surface == Some(id) {
+                    context.pointer_surface = None;
                 }
                 retire_dmabuf(context, id, None);
                 let mut clipboard = context.clipboard.lock().unwrap();
@@ -4454,7 +4493,8 @@ fn dispatch(
                     return Err(protocol_error("invalid surface role"));
                 }
                 let surface_id = message.sender_id;
-                // Validate and clear pending wp_linux_drm_syncobj_surface_v1 points.
+                let mut syncobj_acquire = None;
+                let mut syncobj_release = None;
                 for object in objects.values_mut() {
                     if let Object::SyncobjSurface {
                         surface,
@@ -4463,17 +4503,49 @@ fn dispatch(
                     } = object
                         && *surface == surface_id
                     {
-                        if let (Some(a), Some(r)) = (*acquire, *release)
-                            && a == r
-                        {
+                        syncobj_acquire = acquire.take();
+                        syncobj_release = release.take();
+                    }
+                }
+                let explicit_sync = match (syncobj_acquire, syncobj_release) {
+                    (None, None) => None,
+                    (Some(_), None) => {
+                        return Err(protocol_error(
+                            "syncobj acquire point without release point",
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(protocol_error(
+                            "syncobj release point without acquire point",
+                        ));
+                    }
+                    (Some((acq_id, acq_tl, acq_pt)), Some((rel_id, rel_tl, rel_pt))) => {
+                        if acq_id == rel_id && acq_pt == rel_pt {
                             return Err(protocol_error(
                                 "syncobj acquire and release points conflict",
                             ));
                         }
-                        *acquire = None;
-                        *release = None;
+                        match buffer_change {
+                            Some(Some(buf_id)) => match objects.get(&buf_id) {
+                                Some(Object::DmabufBuffer(dmabuf)) => {
+                                    let fence = acq_tl.export_sync_file(acq_pt).ok().flatten();
+                                    dmabuf.set_acquire_fence(fence);
+                                    Some((rel_tl, rel_pt))
+                                }
+                                _ => {
+                                    return Err(protocol_error(
+                                        "syncobj requires a dma-buf buffer",
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Err(protocol_error(
+                                    "syncobj points committed without a buffer",
+                                ));
+                            }
+                        }
                     }
-                }
+                };
                 if let Some(region) = context.pending_input_regions.remove(&surface_id) {
                     match region {
                         Some(region) => context.input_regions.insert(surface_id, region),
@@ -4550,8 +4622,12 @@ fn dispatch(
                             (w, h, tiled)
                         }
                     };
+                    let toplevel_version = match objects.get(&toplevel) {
+                        Some(Object::XdgToplevel { version, .. }) => *version,
+                        _ => 1,
+                    };
                     let mut states = Vec::new();
-                    if tiled {
+                    if tiled && toplevel_version >= 2 {
                         for state in 5u32..=8 {
                             states.extend(state.to_ne_bytes());
                         }
@@ -4579,6 +4655,7 @@ fn dispatch(
                         connection,
                         surface_role,
                         regions,
+                        explicit_sync,
                         context,
                     )?,
                     Some(None) => unmap_surface(context, message.sender_id),
@@ -4648,7 +4725,7 @@ fn dispatch(
             }
             _ => return Err(protocol_error("invalid wl_region opcode")),
         },
-        Object::XdgWmBase => match message.opcode {
+        Object::XdgWmBase { version } => match message.opcode {
             0 => {
                 objects.remove(&message.sender_id);
             }
@@ -4657,6 +4734,7 @@ fn dispatch(
                 objects.insert(id, Object::XdgPositioner(PositionerState::default()));
             }
             2 => {
+                let wm_version = *version;
                 let mut reader = Reader::new(&message.body);
                 let id = reader.uint()?;
                 let surface = reader.uint()?;
@@ -4672,6 +4750,7 @@ fn dispatch(
                     id,
                     Object::XdgSurface {
                         _surface: surface,
+                        version: wm_version,
                         configure_serial: None,
                         acked: false,
                         toplevel: None,
@@ -4684,6 +4763,7 @@ fn dispatch(
         },
         Object::XdgSurface {
             _surface: _,
+            version,
             configure_serial,
             acked,
             toplevel,
@@ -4718,6 +4798,7 @@ fn dispatch(
                     return Err(protocol_error("xdg_surface already has a role"));
                 }
                 *toplevel = Some(id);
+                let surface_version = *version;
                 let xdg_surface = message.sender_id;
                 let configured = context.serial;
                 context.serial = context.serial.wrapping_add(1).max(1);
@@ -4728,6 +4809,7 @@ fn dispatch(
                     id,
                     Object::XdgToplevel {
                         xdg_surface,
+                        version: surface_version,
                         title: String::new(),
                         app_id: String::new(),
                         maximized: false,
@@ -5032,6 +5114,7 @@ fn dispatch(
                     .ok_or_else(|| protocol_error("invalid popup reposition request"))?;
                 *positioner = replacement;
                 let (x, y, width, height) = popup_geometry(positioner);
+                let xdg = *xdg_surface;
                 connection.send(
                     message.sender_id,
                     0,
@@ -5039,7 +5122,16 @@ fn dispatch(
                 )?;
                 connection.send(message.sender_id, 2, Arguments::new().uint(token))?;
                 let serial = next_serial(context);
-                connection.send(*xdg_surface, 0, Arguments::new().uint(serial))?;
+                if let Some(Object::XdgSurface {
+                    configure_serial,
+                    acked,
+                    ..
+                }) = objects.get_mut(&xdg)
+                {
+                    *configure_serial = Some(serial);
+                    *acked = false;
+                }
+                connection.send(xdg, 0, Arguments::new().uint(serial))?;
             }
             _ => return Err(protocol_error("invalid xdg_popup opcode")),
         },
@@ -6412,9 +6504,15 @@ fn dispatch(
         | Object::KeyboardShortcutsInhibitor { .. }
         | Object::LinuxDrmSyncobjManager
         | Object::SyncobjSurface { .. }
-        | Object::SyncobjTimeline { .. } => {
+        | Object::SyncobjTimeline(_) => {
             dispatch_extension(connection, objects, message, context)?;
         }
+    }
+    // Wayland requires wl_display.delete_id for every client-allocated object
+    // ID destroyed by a client request so libwayland-client can recycle IDs.
+    if sender_id < 0xff00_0000 && !objects.contains_key(&sender_id) {
+        connection.unregister_interface(sender_id);
+        connection.send(1, 1, Arguments::new().uint(sender_id))?;
     }
     Ok(())
 }
@@ -6774,12 +6872,15 @@ fn dispatch_extension(
                     });
             }
             clipboard.primary_selection = selection.clone();
-            let peers = clipboard
-                .primary_devices
-                .iter()
-                .copied()
-                .collect::<Vec<_>>();
-            for peer in peers {
+            let focused_client = {
+                let hub = context.input.lock().unwrap();
+                hub.keyboard_grab
+                    .or(hub.keyboard_focus)
+                    .map(|(client, _)| client)
+            };
+            if let Some(peer) = focused_client
+                && clipboard.primary_devices.contains(&peer)
+            {
                 clipboard
                     .queues
                     .entry(peer)
@@ -6790,6 +6891,17 @@ fn dispatch_extension(
         (Some(Object::PrimarySelectionDevice), 1) => {
             objects.remove(&id);
             connection.unregister_interface(id);
+            if !objects
+                .values()
+                .any(|obj| matches!(obj, Object::PrimarySelectionDevice))
+            {
+                context
+                    .clipboard
+                    .lock()
+                    .unwrap()
+                    .primary_devices
+                    .remove(&context.client_id);
+            }
         }
         (Some(Object::PrimarySelectionOffer { .. }), 0) => {
             let mime_type = reader.string()?.to_owned();
@@ -7005,7 +7117,7 @@ fn dispatch_extension(
                     new_id,
                     Object::LockedPointer {
                         surface,
-                        _lifetime: lifetime,
+                        lifetime,
                         active,
                     },
                 );
@@ -7019,7 +7131,7 @@ fn dispatch_extension(
                     new_id,
                     Object::ConfinedPointer {
                         surface,
-                        _lifetime: lifetime,
+                        lifetime,
                         active,
                     },
                 );
@@ -7136,7 +7248,18 @@ fn dispatch_extension(
                 .fds
                 .pop()
                 .ok_or_else(|| protocol_error("syncobj timeline missing fd"))?;
-            objects.insert(new_id, Object::SyncobjTimeline { _fd: fd });
+            let device = context
+                .gpu
+                .dmabuf
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.syncobj.clone())
+                .ok_or_else(|| protocol_error("DRM syncobj is not enabled"))?;
+            let timeline = device
+                .import_timeline(fd.as_fd())
+                .map_err(|_| protocol_error("invalid DRM syncobj timeline fd"))?;
+            objects.insert(new_id, Object::SyncobjTimeline(Arc::new(timeline)));
             connection.register_interface(new_id, "wp_linux_drm_syncobj_timeline_v1");
         }
         (Some(Object::SyncobjSurface { .. }), 0) => {
@@ -7145,25 +7268,26 @@ fn dispatch_extension(
         }
         (Some(Object::SyncobjSurface { .. }), 1 | 2) => {
             let is_acquire = message.opcode == 1;
-            let timeline = reader.uint()?;
+            let timeline_id = reader.uint()?;
             let point_hi = reader.uint()?;
             let point_lo = reader.uint()?;
             let point = (u64::from(point_hi) << 32) | u64::from(point_lo);
-            if !matches!(objects.get(&timeline), Some(Object::SyncobjTimeline { .. })) {
+            let Some(Object::SyncobjTimeline(timeline)) = objects.get(&timeline_id) else {
                 return Err(protocol_error("syncobj point timeline is invalid"));
-            }
+            };
+            let timeline = Arc::clone(timeline);
             if let Some(Object::SyncobjSurface {
                 acquire, release, ..
             }) = objects.get_mut(&id)
             {
                 if is_acquire {
-                    *acquire = Some((timeline, point));
+                    *acquire = Some((timeline_id, timeline, point));
                 } else {
-                    *release = Some((timeline, point));
+                    *release = Some((timeline_id, timeline, point));
                 }
             }
         }
-        (Some(Object::SyncobjTimeline { .. }), 0) => {
+        (Some(Object::SyncobjTimeline(_)), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
         }
@@ -7323,19 +7447,17 @@ fn client_dmabuf(
     if size < needed {
         return Err("dma-buf smaller than its layout");
     }
-    Ok(ClientBuffer {
-        dmabuf: crystal_sys::gpu::Dmabuf {
-            width,
-            height,
-            format,
-            modifier: plane.modifier,
-            planes: vec![crystal_sys::gpu::DmabufPlane {
-                fd: OwnedFd::from(file),
-                offset: plane.offset,
-                stride: plane.stride,
-            }],
-        },
-    })
+    Ok(ClientBuffer::new(crystal_sys::gpu::Dmabuf {
+        width,
+        height,
+        format,
+        modifier: plane.modifier,
+        planes: vec![crystal_sys::gpu::DmabufPlane {
+            fd: OwnedFd::from(file),
+            offset: plane.offset,
+            stride: plane.stride,
+        }],
+    }))
 }
 
 /// One feedback tranche: every format and modifier, on the main device.
@@ -7674,19 +7796,33 @@ fn xdg_role_surface(objects: &HashMap<u32, Object>, xdg_surface: u32) -> Option<
 
 /// Called after `surface` stops showing its dma-buf (a new buffer, a null
 /// attach, or destruction): the buffer goes back to the client once the
-/// compositor no longer reads it.
-fn retire_dmabuf(context: &mut ClientContext<'_>, surface: u32, next: Option<u32>) {
+/// compositor no longer reads it, signaling its explicit-sync release timeline
+/// point if one was attached.
+fn retire_dmabuf(
+    context: &mut ClientContext<'_>,
+    surface: u32,
+    next: Option<(u32, Option<SyncobjRelease>)>,
+) {
+    let next_id = next.as_ref().map(|(id, _)| *id);
     let previous = match next {
-        Some(buffer) => context.current_dmabufs.insert(surface, buffer),
+        Some(entry) => context.current_dmabufs.insert(surface, entry),
         None => context.current_dmabufs.remove(&surface),
     };
-    if let Some(buffer) = next {
-        // Showing a buffer again cancels its pending release.
-        context.pending_releases.retain(|&(id, _)| id != buffer);
+    if let Some(buffer) = next_id {
+        // Showing a buffer again cancels its pending implicit wl_buffer.release
+        // (explicit-sync release timeline points must still be signaled).
+        context
+            .pending_releases
+            .retain(|(id, _, syncobj)| syncobj.is_some() || *id != buffer);
     }
-    if let Some(previous) = previous.filter(|&previous| Some(previous) != next) {
+    if let Some((prev_id, prev_release)) = previous
+        && (Some(prev_id) != next_id || prev_release.is_some())
+    {
         let generation = context.gpu.replaced.fetch_add(1, Ordering::AcqRel) + 1;
-        context.pending_releases.push((previous, generation));
+        let release_buf = if Some(prev_id) == next_id { 0 } else { prev_id };
+        context
+            .pending_releases
+            .push((release_buf, generation, prev_release));
     }
 }
 
@@ -8201,6 +8337,43 @@ fn drawn_bounds(pixels: &[u32], width: usize, top: i32) -> Option<Rect> {
     })
 }
 
+/// Reads an SHM buffer through a `wp_viewport` source rectangle and destination
+/// size, then crops to `crop` (the surface's window geometry).
+fn read_viewport_shm(
+    buffer: &Buffer,
+    src_fixed: (i32, i32, i32, i32),
+    surface_size: (u32, u32),
+    crop: Rect,
+) -> io::Result<Arc<[u32]>> {
+    let raw_w = buffer.width as usize;
+    let raw_h = buffer.height as usize;
+    let mut raw = vec![0u32; raw_w * raw_h];
+    read_buffer_rows(buffer, &mut raw, (raw_w, (0, 0)), 0..raw_h, 0..raw_w)?;
+    let (sx, sy, sw, sh) = (
+        f64::from(src_fixed.0) / 256.0,
+        f64::from(src_fixed.1) / 256.0,
+        f64::from(src_fixed.2) / 256.0,
+        f64::from(src_fixed.3) / 256.0,
+    );
+    let dst_w = crop.width as usize;
+    let dst_h = crop.height as usize;
+    let surf_w = f64::from(surface_size.0.max(1));
+    let surf_h = f64::from(surface_size.1.max(1));
+    let mut out = vec![0u32; dst_w * dst_h];
+    for dy in 0..dst_h {
+        let fy = (f64::from(crop.y + dy as i32) + 0.5) / surf_h;
+        let by = (sy + fy * sh).floor().clamp(0.0, (raw_h - 1) as f64) as usize;
+        let src_row = &raw[by * raw_w..(by + 1) * raw_w];
+        let dst_row = &mut out[dy * dst_w..(dy + 1) * dst_w];
+        for (dx, slot) in dst_row.iter_mut().enumerate() {
+            let fx = (f64::from(crop.x + dx as i32) + 0.5) / surf_w;
+            let bx = (sx + fx * sw).floor().clamp(0.0, (raw_w - 1) as f64) as usize;
+            *slot = src_row[bx];
+        }
+    }
+    Ok(Arc::from(out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_buffer(
     objects: &HashMap<u32, Object>,
@@ -8210,6 +8383,7 @@ fn commit_buffer(
     connection: &mut Connection,
     role: Option<SurfaceRole>,
     glass_regions: Arc<[GlassRegion]>,
+    syncobj_release: Option<SyncobjRelease>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let (shm, dmabuf, single_pixel) = match objects.get(&buffer_id) {
@@ -8219,7 +8393,15 @@ fn commit_buffer(
         Some(_) => return Err(protocol_error("attached object is not a buffer")),
         None => return Err(protocol_error("missing attached buffer")),
     };
-    let (width, height, argb) = match (shm, &dmabuf, single_pixel) {
+    let viewport = objects.values().find_map(|object| match object {
+        Object::Viewport {
+            surface,
+            source,
+            destination,
+        } if *surface == surface_id => Some((*source, *destination)),
+        _ => None,
+    });
+    let (raw_width, raw_height, argb) = match (shm, &dmabuf, single_pixel) {
         (Some(buffer), _, _) => (buffer.width, buffer.height, buffer.argb),
         (None, Some(buffer), _) => (
             buffer.dmabuf.width,
@@ -8229,6 +8411,34 @@ fn commit_buffer(
         (None, None, Some((_, argb))) => (1, 1, argb),
         (None, None, None) => unreachable!("a buffer is SHM, dma-buf, or single-pixel"),
     };
+    let (vp_source, vp_dest) = viewport.unwrap_or((None, None));
+    if let Some((sx, sy, sw, sh)) = vp_source {
+        if vp_dest.is_none() && (sw % 256 != 0 || sh % 256 != 0) {
+            return Err(protocol_error("viewport source size is not an integer"));
+        }
+        if i64::from(sx) + i64::from(sw) > i64::from(raw_width) * 256
+            || i64::from(sy) + i64::from(sh) > i64::from(raw_height) * 256
+        {
+            return Err(protocol_error("viewport source rectangle out of buffer"));
+        }
+    }
+    let (width, height) = match (vp_dest, vp_source) {
+        (Some((dw, dh)), _) => {
+            let (w, h) = (dw as u32, dh as u32);
+            if dmabuf.is_none()
+                && (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .is_none_or(|bytes| bytes > MAX_BUFFER_BYTES)
+            {
+                return Err(protocol_error("viewport destination exceeds buffer limit"));
+            }
+            (w, h)
+        }
+        (None, Some((_, _, sw, sh))) => ((sw / 256) as u32, (sh / 256) as u32),
+        (None, None) => (raw_width, raw_height),
+    };
+    let viewport_active = vp_source.is_some() || vp_dest.is_some();
     // Show only the window geometry: client-drawn shadows and resize
     // borders around it are cropped, and Crystal draws the frame.
     let buffer_rect = Rect {
@@ -8254,7 +8464,13 @@ fn commit_buffer(
         y: rect.y - origin.1,
         ..rect
     });
-    let source_offset = (origin.0 as u32, origin.1 as u32);
+    let vp_src_origin = vp_source.map_or((0u32, 0u32), |(sx, sy, _, _)| {
+        ((sx / 256) as u32, (sy / 256) as u32)
+    });
+    let source_offset = (
+        vp_src_origin.0.saturating_add(origin.0 as u32),
+        vp_src_origin.1.saturating_add(origin.1 as u32),
+    );
     let read_shape = (width as usize, (origin.0 as usize, origin.1 as usize));
     let full = Rect {
         x: 0,
@@ -8275,14 +8491,26 @@ fn commit_buffer(
     let damaged = damage.and_then(|rect| rect.intersect(full));
     // The desktop-icon layer covers the output but is almost all
     // transparent: only its drawn part is kept.
-    let trim = argb && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
+    let trim =
+        !viewport_active && argb && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
     let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
         match (shm, single_pixel, previous) {
             (None, Some((pixel, _)), _) => (
-                Arc::from([pixel]),
+                Arc::from(vec![pixel; (width as usize) * (height as usize)]),
                 DamageHistory::default().after(full),
                 None,
             ),
+            (Some(buffer), None, _) if viewport_active => {
+                let src = vp_source.unwrap_or((
+                    0,
+                    0,
+                    (raw_width as i32) * 256,
+                    (raw_height as i32) * 256,
+                ));
+                let pixels =
+                    read_viewport_shm(buffer, src, (buffer_rect.width, buffer_rect.height), crop)?;
+                (pixels, DamageHistory::default().after(full), None)
+            }
             (Some(buffer), None, previous) if trim => {
                 let previous = previous.and_then(|(pixels, history, bounds)| {
                     bounds.map(|bounds| (pixels, history, bounds))
@@ -8728,7 +8956,7 @@ fn commit_buffer(
         connection.send(buffer_id, 0, Arguments::new())?;
         retire_dmabuf(context, surface_id, None);
     } else {
-        retire_dmabuf(context, surface_id, Some(buffer_id));
+        retire_dmabuf(context, surface_id, Some((buffer_id, syncobj_release)));
     }
     Ok(())
 }
@@ -8786,6 +9014,7 @@ fn announce_globals(
     registry: u32,
     trusted_shell: bool,
     dmabuf: bool,
+    syncobj: bool,
 ) -> io::Result<()> {
     if dmabuf {
         connection.send(
@@ -8796,14 +9025,16 @@ fn announce_globals(
                 .string("zwp_linux_dmabuf_v1")
                 .uint(LINUX_DMABUF_VERSION),
         )?;
-        connection.send(
-            registry,
-            0,
-            Arguments::new()
-                .uint(GLOBAL_LINUX_DRM_SYNCOBJ)
-                .string("wp_linux_drm_syncobj_manager_v1")
-                .uint(1),
-        )?;
+        if syncobj {
+            connection.send(
+                registry,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_LINUX_DRM_SYNCOBJ)
+                    .string("wp_linux_drm_syncobj_manager_v1")
+                    .uint(1),
+            )?;
+        }
     }
     connection.send(
         registry,
@@ -9144,6 +9375,9 @@ fn send_pending_clipboard(
                 x,
                 y,
             } => {
+                if !objects.contains_key(&surface) {
+                    continue;
+                }
                 let Some((device, device_version)) =
                     objects.iter().find_map(|(id, object)| match object {
                         Object::DataDevice { version } => Some((*id, *version)),
@@ -9836,7 +10070,7 @@ fn send_pending_input(
         .remove(&context.client_id)
         .unwrap_or_default();
     for event in events {
-        let pointer_event = matches!(
+        let mut pointer_event = matches!(
             event,
             RoutedInput::PointerEnter { .. }
                 | RoutedInput::PointerLeave { .. }
@@ -9846,6 +10080,9 @@ fn send_pending_input(
         );
         match event {
             RoutedInput::PointerEnter { surface, x, y } => {
+                if !objects.contains_key(&surface) {
+                    continue;
+                }
                 context.pointer_surface = Some(surface);
                 let (x, y) = to_buffer_space(context, Some(surface), x, y);
                 if !pointers.is_empty() {
@@ -9862,13 +10099,54 @@ fn send_pending_input(
                         )?;
                     }
                 }
+                let mut activated = Vec::new();
+                let mut lock_surface = false;
+                for (&obj_id, obj) in objects.iter_mut() {
+                    match obj {
+                        Object::LockedPointer {
+                            surface: s,
+                            lifetime,
+                            active,
+                        } if *s == surface && !*active && *lifetime == 2 => {
+                            *active = true;
+                            lock_surface = true;
+                            activated.push(obj_id);
+                        }
+                        Object::ConfinedPointer {
+                            surface: s,
+                            lifetime,
+                            active,
+                        } if *s == surface && !*active && *lifetime == 2 => {
+                            *active = true;
+                            activated.push(obj_id);
+                        }
+                        _ => {}
+                    }
+                }
+                if !activated.is_empty() {
+                    if lock_surface {
+                        context.input.lock().unwrap().pointer_lock =
+                            Some((context.client_id, surface));
+                    }
+                    for obj_id in activated {
+                        connection.send(obj_id, 0, Arguments::new())?;
+                    }
+                }
             }
             RoutedInput::PointerLeave { surface } => {
-                if !pointers.is_empty() {
-                    let serial = next_serial(context);
-                    for &id in &pointers {
-                        connection.send(id, 1, Arguments::new().uint(serial).object(surface))?;
+                if objects.contains_key(&surface) {
+                    if !pointers.is_empty() {
+                        let serial = next_serial(context);
+                        for &id in &pointers {
+                            connection.send(
+                                id,
+                                1,
+                                Arguments::new().uint(serial).object(surface),
+                            )?;
+                        }
                     }
+                } else {
+                    pointer_event = false;
                 }
                 let mut deactivated = Vec::new();
                 for (&obj_id, obj) in objects.iter_mut() {
@@ -9972,6 +10250,9 @@ fn send_pending_input(
                 }
             }
             RoutedInput::KeyboardEnter { surface } => {
+                if !objects.contains_key(&surface) {
+                    continue;
+                }
                 // Wayland requires sending the current wl_data_device.selection
                 // immediately before wl_keyboard.enter so focused clients (GTK,
                 // Qt, Firefox, Chrome, Crystal apps) always see the clipboard.
@@ -10007,6 +10288,9 @@ fn send_pending_input(
                 }
             }
             RoutedInput::KeyboardLeave { surface } => {
+                if !objects.contains_key(&surface) {
+                    continue;
+                }
                 if !keyboards.is_empty() {
                     let serial = next_serial(context);
                     for &id in &keyboards {
@@ -10098,11 +10382,15 @@ fn send_pending_input(
                             input.wm.is_window_tiled((context.client_id, surface)),
                         )
                     };
+                    let toplevel_version = match objects.get(&top) {
+                        Some(Object::XdgToplevel { version, .. }) => *version,
+                        _ => 1,
+                    };
                     let mut states = 4u32.to_ne_bytes().to_vec();
                     if resizing {
                         states.extend(3u32.to_ne_bytes());
                     }
-                    if tiled {
+                    if tiled && toplevel_version >= 2 {
                         for state in 5u32..=8 {
                             states.extend(state.to_ne_bytes());
                         }
@@ -10433,7 +10721,11 @@ mod tests {
             &[0xff112233, 0xff445566, 0xff778899, 0xffaabbcc]
         );
         drop(surfaces);
-        // wl_shm announces its two formats, then the buffer is released.
+        // wl_region#15 was destroyed -> wl_display.delete_id(15), then wl_shm
+        // announces its two formats, then the buffer is released.
+        let del_region = client.receive().unwrap();
+        assert_eq!((del_region.sender_id, del_region.opcode), (1, 1));
+        assert_eq!(Reader::new(&del_region.body).uint().unwrap(), 15);
         for format in [0, 1] {
             let event = client.receive().unwrap();
             assert_eq!((event.sender_id, event.opcode), (5, 0));
@@ -10634,6 +10926,9 @@ mod tests {
             .send(23, 1, Arguments::new().int(12).int(18))
             .unwrap();
         client.send(23, 0, Arguments::new()).unwrap();
+        let del_sub = client.receive().unwrap();
+        assert_eq!((del_sub.sender_id, del_sub.opcode), (1, 1));
+        assert_eq!(Reader::new(&del_sub.body).uint().unwrap(), 23);
         client.send(8, 1, Arguments::new().new_id(24)).unwrap();
         client
             .send(24, 1, Arguments::new().int(20).int(10))
@@ -11681,6 +11976,7 @@ mod tests {
                 7,
                 Object::XdgSurface {
                     _surface: 6,
+                    version: 6,
                     configure_serial: None,
                     acked: true,
                     toplevel: Some(8),
@@ -11691,6 +11987,7 @@ mod tests {
                 8,
                 Object::XdgToplevel {
                     xdg_surface: 7,
+                    version: 6,
                     title: "Resize".into(),
                     app_id: "test.resize".into(),
                     maximized: true,
@@ -12578,19 +12875,17 @@ mod tests {
             let menu = SurfaceSnapshot {
                 client_id: 5,
                 pixels: Arc::from([]),
-                dmabuf: Some(Arc::new(ClientBuffer {
-                    dmabuf: crystal_sys::gpu::Dmabuf {
-                        width: 100,
-                        height: 100,
-                        format: crystal_sys::gpu::Format::Argb8888,
-                        modifier: 0,
-                        planes: vec![crystal_sys::gpu::DmabufPlane {
-                            fd,
-                            offset: 0,
-                            stride: 400,
-                        }],
-                    },
-                })),
+                dmabuf: Some(Arc::new(ClientBuffer::new(crystal_sys::gpu::Dmabuf {
+                    width: 100,
+                    height: 100,
+                    format: crystal_sys::gpu::Format::Argb8888,
+                    modifier: 0,
+                    planes: vec![crystal_sys::gpu::DmabufPlane {
+                        fd,
+                        offset: 0,
+                        stride: 400,
+                    }],
+                }))),
                 ..shell_surface(
                     2,
                     kind,
@@ -12703,7 +12998,8 @@ mod tests {
         let mut client = Connection::from_stream(client_stream).unwrap();
         client.send(1, 1, Arguments::new().new_id(2)).unwrap();
         let mut globals = HashMap::new();
-        for _ in 0..PUBLIC_GLOBALS + 2 {
+        let extra = 1 + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
+        for _ in 0..PUBLIC_GLOBALS + extra {
             let message = client.receive().unwrap();
             let mut reader = Reader::new(&message.body);
             let name = reader.uint().unwrap();
@@ -14020,6 +14316,17 @@ mod tests {
                 },
             ),
             (4, Object::DataDevice { version: 3 }),
+            (
+                5,
+                Object::Surface {
+                    attached: None,
+                    role: None,
+                    frame_callbacks: Vec::new(),
+                    glass_regions: Vec::new(),
+                    glass_dirty: false,
+                    damage: None,
+                },
+            ),
         ]);
         let surfaces = Arc::new(Mutex::new(Vec::new()));
         let presentation = AtomicU64::new(0);
@@ -14174,8 +14481,10 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let device = (226u64 << 8) | 128;
+        let has_syncobj = crystal_sys::drm::SyncobjDevice::open_device(device).is_ok();
         let mut globals = HashMap::new();
-        for _ in 0..PUBLIC_GLOBALS + 2 {
+        for _ in 0..PUBLIC_GLOBALS + 1 + usize::from(has_syncobj) {
             let msg = client.receive().unwrap();
             let mut r = Reader::new(&msg.body);
             let name = r.uint().unwrap();
@@ -14197,7 +14506,12 @@ mod tests {
         assert_eq!(globals["zwp_relative_pointer_manager_v1"].1, 1);
         assert_eq!(globals["zwp_pointer_constraints_v1"].1, 1);
         assert_eq!(globals["zwp_keyboard_shortcuts_inhibit_manager_v1"].1, 1);
-        assert_eq!(globals["wp_linux_drm_syncobj_manager_v1"].1, 1);
+        assert_eq!(
+            globals
+                .get("wp_linux_drm_syncobj_manager_v1")
+                .map(|(_, v)| *v),
+            has_syncobj.then_some(1)
+        );
 
         let bind = |client: &mut Connection, iface: &str, ver: u32, id: u32| {
             client
@@ -14230,6 +14544,9 @@ mod tests {
             assert_eq!((fmt.sender_id, fmt.opcode), (5, 0));
         }
         client.send(5, 1, Arguments::new()).unwrap(); // wl_shm.release
+        let del_shm = client.receive().unwrap();
+        assert_eq!((del_shm.sender_id, del_shm.opcode), (1, 1));
+        assert_eq!(Reader::new(&del_shm.body).uint().unwrap(), 5);
 
         // 3. wp_fractional_scale_manager_v1 sends preferred_scale(120).
         bind(&mut client, "wp_fractional_scale_manager_v1", 1, 6);
@@ -14272,6 +14589,9 @@ mod tests {
         client.send(10, 0, Arguments::new().new_id(11)).unwrap(); // wl_pointer = 11
         client.send(10, 2, Arguments::new().new_id(12)).unwrap(); // wl_touch = 12
         client.send(12, 0, Arguments::new()).unwrap(); // wl_touch.release
+        let del_touch = client.receive().unwrap();
+        assert_eq!((del_touch.sender_id, del_touch.opcode), (1, 1));
+        assert_eq!(Reader::new(&del_touch.body).uint().unwrap(), 12);
 
         // Give surface 4 pointer focus so cursor_shape and pointer lock apply.
         server.input.lock().unwrap().pointer_focus = Some((42, 4));
@@ -14299,6 +14619,9 @@ mod tests {
         let _ = client.receive().unwrap();
         assert!(server.idle_inhibited());
         client.send(17, 0, Arguments::new()).unwrap(); // destroy inhibitor
+        let del_inhib = client.receive().unwrap();
+        assert_eq!((del_inhib.sender_id, del_inhib.opcode), (1, 1));
+        assert_eq!(Reader::new(&del_inhib.body).uint().unwrap(), 17);
         client.send(1, 0, Arguments::new().new_id(19)).unwrap();
         let _ = client.receive().unwrap();
         let _ = client.receive().unwrap();
@@ -14370,24 +14693,7 @@ mod tests {
         let active_ev = client.receive().unwrap();
         assert_eq!((active_ev.sender_id, active_ev.opcode), (29, 0));
 
-        // 11. wp_linux_drm_syncobj_manager_v1 get_surface + import_timeline(fd) + points.
-        bind(&mut client, "wp_linux_drm_syncobj_manager_v1", 1, 30);
-        client
-            .send(30, 1, Arguments::new().new_id(31).object(4))
-            .unwrap();
-        let dummy_fd = File::open("/dev/null").unwrap();
-        client
-            .send_fd(30, 2, Arguments::new().new_id(32), dummy_fd.as_fd())
-            .unwrap();
-        client
-            .send(31, 1, Arguments::new().object(32).uint(0).uint(1))
-            .unwrap();
-        client
-            .send(31, 2, Arguments::new().object(32).uint(0).uint(2))
-            .unwrap();
-        client.send(4, 6, Arguments::new()).unwrap(); // commit clears points
-
-        // 12. zwp_primary_selection_device_manager_v1 sets selection and receives offer.
+        // 11. zwp_primary_selection_device_manager_v1 sets selection and receives offer.
         bind(
             &mut client,
             "zwp_primary_selection_device_manager_v1",
@@ -14412,6 +14718,132 @@ mod tests {
         let p_sel_ev = client.receive().unwrap();
         assert_eq!((p_sel_ev.sender_id, p_sel_ev.opcode), (35, 1));
         assert_eq!(Reader::new(&p_sel_ev.body).uint().unwrap(), offer_id);
+
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn viewporter_crops_scales_and_validates_bounds() {
+        let server = test_server(Vec::new());
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 43, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS {
+            let msg = client.receive().unwrap();
+            let mut r = Reader::new(&msg.body);
+            let name = r.uint().unwrap();
+            let iface = r.string().unwrap().to_owned();
+            let ver = r.uint().unwrap();
+            globals.insert(iface, (name, ver));
+        }
+        let bind = |client: &mut Connection, iface: &str, ver: u32, id: u32| {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[iface].0)
+                        .string(iface)
+                        .uint(ver)
+                        .new_id(id),
+                )
+                .unwrap();
+        };
+        bind(&mut client, "wl_compositor", 4, 3);
+        bind(&mut client, "wl_shm", 1, 4);
+        for _ in 0..2 {
+            let _ = client.receive().unwrap();
+        }
+        bind(&mut client, "wp_viewporter", 1, 5);
+        bind(&mut client, "wp_single_pixel_buffer_manager_v1", 1, 6);
+
+        client.send(3, 0, Arguments::new().new_id(7)).unwrap(); // wl_surface = 7
+        client
+            .send(5, 1, Arguments::new().new_id(8).object(7))
+            .unwrap(); // wp_viewport = 8
+
+        // 2x2 SHM buffer: [red, green; blue, white]
+        let mut file = memfd().unwrap();
+        file.set_len(16).unwrap();
+        let src_pixels: [u32; 4] = [0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xffff_ffff];
+        for p in src_pixels {
+            file.write_all(&p.to_ne_bytes()).unwrap();
+        }
+        file.seek(SeekFrom::Start(0)).unwrap();
+        client
+            .send_fd(4, 0, Arguments::new().new_id(9).int(16), file.as_fd())
+            .unwrap();
+        client
+            .send(
+                9,
+                0,
+                Arguments::new()
+                    .new_id(10)
+                    .int(0)
+                    .int(2)
+                    .int(2)
+                    .int(8)
+                    .uint(0),
+            )
+            .unwrap();
+
+        // Crop bottom-right 1x1 pixel (white) and scale to 3x2.
+        client
+            .send(8, 1, Arguments::new().int(256).int(256).int(256).int(256))
+            .unwrap();
+        client.send(8, 2, Arguments::new().int(3).int(2)).unwrap();
+        client
+            .send(7, 1, Arguments::new().object(10).int(0).int(0))
+            .unwrap();
+        client.send(7, 6, Arguments::new()).unwrap();
+        let rel = client.receive().unwrap();
+        assert_eq!((rel.sender_id, rel.opcode), (10, 0));
+        let snaps = server.surfaces();
+        assert_eq!((snaps[0].width, snaps[0].height), (3, 2));
+        assert_eq!(&*snaps[0].pixels, &[0xffff_ffff; 6]);
+
+        // Unset source, attach single-pixel buffer stretched to 3x2.
+        client
+            .send(
+                8,
+                1,
+                Arguments::new().int(-256).int(-256).int(-256).int(-256),
+            )
+            .unwrap();
+        client
+            .send(
+                6,
+                1,
+                Arguments::new()
+                    .new_id(11)
+                    .uint(0x1100_0000)
+                    .uint(0x2200_0000)
+                    .uint(0x3300_0000)
+                    .uint(0xffff_ffff),
+            )
+            .unwrap();
+        client
+            .send(7, 1, Arguments::new().object(11).int(0).int(0))
+            .unwrap();
+        client.send(7, 6, Arguments::new()).unwrap();
+        let rel2 = client.receive().unwrap();
+        assert_eq!((rel2.sender_id, rel2.opcode), (11, 0));
+        let snaps = server.surfaces();
+        assert_eq!((snaps[0].width, snaps[0].height), (3, 2));
+        assert_eq!(&*snaps[0].pixels, &[0xff11_2233; 6]);
+
+        // Destroying wp_viewport sends wl_display.delete_id(8).
+        client.send(8, 0, Arguments::new()).unwrap();
+        let del = client.receive().unwrap();
+        assert_eq!((del.sender_id, del.opcode), (1, 1));
+        assert_eq!(Reader::new(&del.body).uint().unwrap(), 8);
 
         drop(client);
         let _ = thread.join();

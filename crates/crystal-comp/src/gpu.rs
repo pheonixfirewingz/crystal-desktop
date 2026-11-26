@@ -605,14 +605,17 @@ impl GpuPainter {
             seen.seen = serial;
             return Ok(());
         }
-        // The client's GPU may still be writing: wait for its implicit
-        // fence on the GPU (kernels without fence export block in the
-        // client's own submission instead).
-        if import.image.is_some()
-            && let Some(plane) = buffer.dmabuf.planes.first()
-            && let Ok(Some(fence)) = crystal_sys::gpu::read_fence(plane.fd.as_fd())
-        {
-            frame.wait(fence)?;
+        // The client's GPU may still be writing: wait on its explicit-sync
+        // acquire fence (`wp_linux_drm_syncobj_v1`) if present, otherwise on
+        // the dma-buf's implicit write fence.
+        if import.image.is_some() {
+            if let Some(fence) = buffer.take_acquire_fence() {
+                frame.wait(fence)?;
+            } else if let Some(plane) = buffer.dmabuf.planes.first()
+                && let Ok(Some(fence)) = crystal_sys::gpu::read_fence(plane.fd.as_fd())
+            {
+                frame.wait(fence)?;
+            }
         }
         let content = self.fresh_content();
         self.client_frames.insert(
@@ -1642,7 +1645,7 @@ mod tests {
                 crystal_sys::poll::wait(&mut fds, None).unwrap();
             }
         };
-        let buffer = Arc::new(ClientBuffer { dmabuf });
+        let buffer = Arc::new(ClientBuffer::new(dmabuf));
         let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
         gpu.add_offscreen_target().unwrap();
         let mut gpu_backend = OffscreenBackend::new(gpu);

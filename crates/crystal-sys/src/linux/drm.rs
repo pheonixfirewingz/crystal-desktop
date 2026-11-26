@@ -9,9 +9,10 @@ use super::ffi::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr};
 use crate::shm::Mapping;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
 const fn drm_iowr<T>(number: u8) -> usize {
     ioc(IOC_READ | IOC_WRITE, b'd', number, std::mem::size_of::<T>())
@@ -35,10 +36,21 @@ const MODE_CURSOR: usize = drm_iowr::<ModeCursor>(0xa3);
 const GEM_CLOSE: usize = ioc(IOC_WRITE, b'd', 0x09, std::mem::size_of::<GemClose>());
 const PRIME_FD_TO_HANDLE: usize = drm_iowr::<PrimeHandle>(0x2e);
 const ADD_FB2: usize = drm_iowr::<FbCommand2>(0xb8);
+const SYNCOBJ_CREATE: usize = drm_iowr::<SyncobjCreate>(0xbf);
+const SYNCOBJ_DESTROY: usize = drm_iowr::<SyncobjDestroy>(0xc0);
+const SYNCOBJ_HANDLE_TO_FD: usize = drm_iowr::<SyncobjHandle>(0xc1);
+const SYNCOBJ_FD_TO_HANDLE: usize = drm_iowr::<SyncobjHandle>(0xc2);
+const SYNCOBJ_TIMELINE_WAIT: usize = drm_iowr::<SyncobjTimelineWait>(0xca);
+const SYNCOBJ_TRANSFER: usize = drm_iowr::<SyncobjTransfer>(0xcc);
+const SYNCOBJ_TIMELINE_SIGNAL: usize = drm_iowr::<SyncobjTimelineArray>(0xcd);
 const FB_MODIFIERS: u32 = 2;
 
 const CAP_CURSOR_WIDTH: u64 = 0x8;
 const CAP_CURSOR_HEIGHT: u64 = 0x9;
+const CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+const SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE: u32 = 1 << 0;
+const SYNCOBJ_WAIT_FOR_SUBMIT: u32 = 1 << 1;
+const SYNCOBJ_WAIT_AVAILABLE: u32 = 1 << 2;
 const CURSOR_BO: u32 = 0x01;
 const CURSOR_MOVE: u32 = 0x02;
 
@@ -734,6 +746,270 @@ impl AsFd for Card {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct SyncobjCreate {
+    handle: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SyncobjDestroy {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SyncobjHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+    pad: u32,
+    point: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SyncobjTransfer {
+    src_handle: u32,
+    dst_handle: u32,
+    src_point: u64,
+    dst_point: u64,
+    flags: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SyncobjTimelineWait {
+    handles: u64,
+    points: u64,
+    timeout_nsec: i64,
+    count_handles: u32,
+    flags: u32,
+    first_signaled: u32,
+    pad: u32,
+    deadline_nsec: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SyncobjTimelineArray {
+    handles: u64,
+    points: u64,
+    count_handles: u32,
+    flags: u32,
+}
+
+/// A DRM device node supporting timeline syncobjs (`DRM_CAP_SYNCOBJ_TIMELINE`).
+pub struct SyncobjDevice {
+    file: Arc<File>,
+}
+
+/// An imported DRM timeline syncobj handle, destroyed on drop.
+pub struct SyncobjTimeline {
+    device: Arc<File>,
+    handle: u32,
+}
+
+impl SyncobjDevice {
+    /// Opens the `/dev/dri/*` node matching `dev_t` (`device_number`) and
+    /// verifies `DRM_CAP_SYNCOBJ_TIMELINE` support.
+    pub fn open_device(device_number: u64) -> io::Result<Self> {
+        let mut entries = std::fs::read_dir("/dev/dri")?;
+        let path = entries.find_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            (meta.rdev() == device_number).then(|| entry.path())
+        });
+        let path = path.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no /dev/dri node matches the GPU device number",
+            )
+        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(ffi::O_CLOEXEC)
+            .open(path)?;
+        let mut cap = GetCap {
+            capability: CAP_SYNCOBJ_TIMELINE,
+            value: 0,
+        };
+        ioctl_ptr(file.as_raw_fd(), GET_CAP, &mut cap)?;
+        if cap.value == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DRM device does not support timeline syncobjs",
+            ));
+        }
+        Ok(Self {
+            file: Arc::new(file),
+        })
+    }
+
+    /// Imports a client's DRM syncobj file descriptor as a timeline handle.
+    pub fn import_timeline(&self, fd: BorrowedFd<'_>) -> io::Result<SyncobjTimeline> {
+        let mut req = SyncobjHandle {
+            handle: 0,
+            flags: 0,
+            fd: fd.as_raw_fd(),
+            pad: 0,
+            point: 0,
+        };
+        ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_FD_TO_HANDLE, &mut req)?;
+        Ok(SyncobjTimeline {
+            device: Arc::clone(&self.file),
+            handle: req.handle,
+        })
+    }
+
+    /// Creates a new timeline syncobj and exports a shareable file descriptor
+    /// (for testing).
+    pub fn create_timeline(&self) -> io::Result<(SyncobjTimeline, OwnedFd)> {
+        let mut create = SyncobjCreate {
+            handle: 0,
+            flags: 0,
+        };
+        ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_CREATE, &mut create)?;
+        let timeline = SyncobjTimeline {
+            device: Arc::clone(&self.file),
+            handle: create.handle,
+        };
+        let mut export = SyncobjHandle {
+            handle: timeline.handle,
+            flags: 0,
+            fd: -1,
+            pad: 0,
+            point: 0,
+        };
+        ioctl_ptr(self.file.as_raw_fd(), SYNCOBJ_HANDLE_TO_FD, &mut export)?;
+        // SAFETY: the kernel returned a fresh syncobj file descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(export.fd) };
+        Ok((timeline, fd))
+    }
+}
+
+impl SyncobjTimeline {
+    /// Extracts a `sync_file` fd representing `point` on this timeline so the
+    /// compositor GPU can wait on it before sampling a client dma-buf.
+    /// Returns `Ok(None)` if `point` has no unsignaled fence.
+    pub fn export_sync_file(&self, point: u64) -> io::Result<Option<OwnedFd>> {
+        let fd = self.device.as_raw_fd();
+        let mut create = SyncobjCreate {
+            handle: 0,
+            flags: 0,
+        };
+        ioctl_ptr(fd, SYNCOBJ_CREATE, &mut create)?;
+        let tmp = SyncobjTimeline {
+            device: Arc::clone(&self.device),
+            handle: create.handle,
+        };
+        let transfer_once = || {
+            let mut xfer = SyncobjTransfer {
+                src_handle: self.handle,
+                dst_handle: tmp.handle,
+                src_point: point,
+                dst_point: 0,
+                flags: 0,
+                pad: 0,
+            };
+            ioctl_ptr(fd, SYNCOBJ_TRANSFER, &mut xfer)
+        };
+        if let Err(err) = transfer_once() {
+            // If the client has not materialized the timeline point yet, wait
+            // briefly for submission/materialization and retry once.
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+            ) {
+                let _ = self.wait_point(
+                    point,
+                    50_000_000,
+                    SYNCOBJ_WAIT_AVAILABLE | SYNCOBJ_WAIT_FOR_SUBMIT,
+                );
+                transfer_once()?;
+            } else {
+                return Err(err);
+            }
+        }
+        let mut export = SyncobjHandle {
+            handle: tmp.handle,
+            flags: SYNCOBJ_HANDLE_TO_FD_EXPORT_SYNC_FILE,
+            fd: -1,
+            pad: 0,
+            point: 0,
+        };
+        match ioctl_ptr(fd, SYNCOBJ_HANDLE_TO_FD, &mut export) {
+            Ok(()) if export.fd >= 0 => {
+                // SAFETY: the kernel returned a fresh sync_file descriptor.
+                Ok(Some(unsafe { OwnedFd::from_raw_fd(export.fd) }))
+            }
+            Ok(()) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Signals `point` on this timeline (used to release a client dma-buf once
+    /// the compositor is done reading it).
+    pub fn signal(&self, point: u64) -> io::Result<()> {
+        let handle = self.handle;
+        let mut req = SyncobjTimelineArray {
+            handles: std::ptr::from_ref(&handle) as u64,
+            points: std::ptr::from_ref(&point) as u64,
+            count_handles: 1,
+            flags: 0,
+        };
+        ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_TIMELINE_SIGNAL, &mut req)
+    }
+
+    /// Waits up to `timeout_ns` (relative) for `point` on this timeline.
+    pub fn wait_signaled(&self, point: u64, timeout_ns: u64) -> io::Result<()> {
+        self.wait_point(point, timeout_ns, SYNCOBJ_WAIT_FOR_SUBMIT)
+    }
+
+    fn wait_point(&self, point: u64, timeout_ns: u64, flags: u32) -> io::Result<()> {
+        let mut ts = ffi::Timespec {
+            seconds: 0,
+            nanoseconds: 0,
+        };
+        // SAFETY: valid Timespec pointer.
+        unsafe {
+            let _ = ffi::clock_gettime(ffi::CLOCK_MONOTONIC, &mut ts);
+        }
+        let now_ns = (ts.seconds as i64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.nanoseconds as i64);
+        let deadline = now_ns.saturating_add(timeout_ns.min(i64::MAX as u64) as i64);
+        let handle = self.handle;
+        let mut req = SyncobjTimelineWait {
+            handles: std::ptr::from_ref(&handle) as u64,
+            points: std::ptr::from_ref(&point) as u64,
+            timeout_nsec: deadline,
+            count_handles: 1,
+            flags,
+            first_signaled: 0,
+            pad: 0,
+            deadline_nsec: 0,
+        };
+        ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_TIMELINE_WAIT, &mut req)
+    }
+}
+
+impl Drop for SyncobjTimeline {
+    fn drop(&mut self) {
+        let mut req = SyncobjDestroy {
+            handle: self.handle,
+            pad: 0,
+        };
+        let _ = ioctl_ptr(self.device.as_raw_fd(), SYNCOBJ_DESTROY, &mut req);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +1040,18 @@ mod tests {
         assert_eq!(PAGE_FLIP, 0xc018_64b0);
         assert_eq!(CREATE_DUMB, 0xc020_64b2);
         assert_eq!(SET_MASTER, 0x641e);
+        assert_eq!(std::mem::size_of::<SyncobjCreate>(), 8);
+        assert_eq!(std::mem::size_of::<SyncobjDestroy>(), 8);
+        assert_eq!(std::mem::size_of::<SyncobjHandle>(), 24);
+        assert_eq!(std::mem::size_of::<SyncobjTransfer>(), 32);
+        assert_eq!(std::mem::size_of::<SyncobjTimelineWait>(), 48);
+        assert_eq!(std::mem::size_of::<SyncobjTimelineArray>(), 24);
+        assert_eq!(SYNCOBJ_CREATE, 0xc008_64bf);
+        assert_eq!(SYNCOBJ_DESTROY, 0xc008_64c0);
+        assert_eq!(SYNCOBJ_HANDLE_TO_FD, 0xc018_64c1);
+        assert_eq!(SYNCOBJ_FD_TO_HANDLE, 0xc018_64c2);
+        assert_eq!(SYNCOBJ_TIMELINE_WAIT, 0xc030_64ca);
+        assert_eq!(SYNCOBJ_TRANSFER, 0xc020_64cc);
+        assert_eq!(SYNCOBJ_TIMELINE_SIGNAL, 0xc018_64cd);
     }
 }

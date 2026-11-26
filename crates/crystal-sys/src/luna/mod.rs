@@ -444,6 +444,45 @@ pub mod drm {
         }
     }
 
+    pub struct SyncobjDevice {
+        _private: (),
+    }
+
+    pub struct SyncobjTimeline {
+        _private: (),
+    }
+
+    impl SyncobjDevice {
+        pub fn open_device(_device_number: u64) -> io::Result<Self> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DRM syncobj timelines are not available on Luna",
+            ))
+        }
+
+        pub fn import_timeline(&self, _fd: BorrowedFd<'_>) -> io::Result<SyncobjTimeline> {
+            luna_gap!("a DRM syncobj timeline handle")
+        }
+
+        pub fn create_timeline(&self) -> io::Result<(SyncobjTimeline, std::os::fd::OwnedFd)> {
+            luna_gap!("a DRM syncobj timeline handle")
+        }
+    }
+
+    impl SyncobjTimeline {
+        pub fn export_sync_file(&self, _point: u64) -> io::Result<Option<std::os::fd::OwnedFd>> {
+            luna_gap!("exporting a sync_file from a DRM syncobj timeline")
+        }
+
+        pub fn signal(&self, _point: u64) -> io::Result<()> {
+            luna_gap!("signaling a DRM syncobj timeline")
+        }
+
+        pub fn wait_signaled(&self, _point: u64, _timeout_ns: u64) -> io::Result<()> {
+            luna_gap!("waiting on a DRM syncobj timeline")
+        }
+    }
+
     pub struct Card {
         _private: (),
     }

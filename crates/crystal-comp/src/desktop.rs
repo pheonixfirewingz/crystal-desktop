@@ -148,6 +148,26 @@ pub struct SurfaceLayer {
 #[derive(Debug)]
 pub struct ClientBuffer {
     pub dmabuf: crystal_sys::gpu::Dmabuf,
+    /// Optional explicit-sync acquire fence (`wp_linux_drm_syncobj_surface_v1`)
+    /// exported as a `sync_file` on commit for the GPU renderer to wait on.
+    acquire_fence: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
+}
+
+impl ClientBuffer {
+    pub fn new(dmabuf: crystal_sys::gpu::Dmabuf) -> Self {
+        Self {
+            dmabuf,
+            acquire_fence: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn set_acquire_fence(&self, fence: Option<std::os::fd::OwnedFd>) {
+        *self.acquire_fence.lock().unwrap() = fence;
+    }
+
+    pub fn take_acquire_fence(&self) -> Option<std::os::fd::OwnedFd> {
+        self.acquire_fence.lock().unwrap().take()
+    }
 }
 
 /// Buffers compare by identity: each client buffer is one object.
@@ -3732,19 +3752,17 @@ mod tests {
 
         let (w, h) = (320, 240);
         let fd = crystal_sys::shm::pixel_memfd("direct-scanout-test", &[0]).unwrap();
-        let buffer = Arc::new(ClientBuffer {
-            dmabuf: crystal_sys::gpu::Dmabuf {
-                width: w,
-                height: h,
-                format: crystal_sys::gpu::Format::Xrgb8888,
-                modifier: crystal_sys::gpu::MODIFIER_LINEAR,
-                planes: vec![crystal_sys::gpu::DmabufPlane {
-                    fd: fd.into(),
-                    offset: 0,
-                    stride: w * 4,
-                }],
-            },
-        });
+        let buffer = Arc::new(ClientBuffer::new(crystal_sys::gpu::Dmabuf {
+            width: w,
+            height: h,
+            format: crystal_sys::gpu::Format::Xrgb8888,
+            modifier: crystal_sys::gpu::MODIFIER_LINEAR,
+            planes: vec![crystal_sys::gpu::DmabufPlane {
+                fd: fd.into(),
+                offset: 0,
+                stride: w * 4,
+            }],
+        }));
         let fullscreen = SurfaceLayer {
             client_id: 2,
             surface_id: 1,

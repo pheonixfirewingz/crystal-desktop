@@ -487,7 +487,9 @@ pub mod signal {
 
 /// Direct DRM/KMS scan-out with dumb buffers and the cursor plane.
 pub mod drm {
-    pub use crate::platform::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
+    pub use crate::platform::drm::{
+        Card, CrtcState, Cursor, Framebuffer, Output, SyncobjDevice, SyncobjTimeline,
+    };
 }
 
 /// GPU rendering through Vulkan, loaded at run time (no link-time
