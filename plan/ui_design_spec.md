@@ -608,8 +608,9 @@ transfers. The Windows-style keys for shell panels come in addition.
 |---|---|---|
 | Super (tap) | Start | Windows |
 | Super+R | Start with search | Hyprland (`menu`) |
-| Super+Q | Open Onyx (terminal) | Hyprland |
+| Super+Q / Super+T | Open terminal (default: Onyx) | Hyprland / Crystal |
 | Super+E | Open Lattice (files) | Hyprland |
+| Super+B | Open default web browser | Crystal |
 | Super+C | Close window | Hyprland (`killactive`) |
 | Super+V | Clipboard history (paste, pin, delete, clear all) | Windows 11 |
 | Super+J | Flip the split | Hyprland (`togglesplit`) |

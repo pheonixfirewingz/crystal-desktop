@@ -1,15 +1,24 @@
-//! Raw Linux/glibc x86_64 ABI used by the Linux backend. Nothing outside
-//! `crate::linux` may name these items.
+//! Raw Linux x86_64 kernel syscall ABI and minimal dynamic-linker/libc FFI.
+//!
+//! Nothing outside `crate::linux` may name these items. All kernel operations
+//! invoke `syscall` directly with kernel UAPI layouts so `crystal-sys` does not
+//! depend on glibc-specific wrappers or struct layouts across Linux distros.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::io;
 
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("crystal-sys direct Linux syscalls currently support x86_64");
+
+pub const AT_FDCWD: i32 = -100;
 pub const O_RDWR: i32 = 2;
 pub const O_NOCTTY: i32 = 0o400;
 pub const O_NONBLOCK: i32 = 0o4_000;
 pub const O_CLOEXEC: i32 = 0o2_000_000;
+pub const F_GETFD: i32 = 1;
 pub const F_GETFL: i32 = 3;
 pub const F_SETFL: i32 = 4;
+pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const MFD_CLOEXEC: u32 = 1;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_PEERCRED: i32 = 17;
@@ -19,6 +28,8 @@ pub const MSG_CTRUNC: i32 = 8;
 pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 pub const TIOCSCTTY: usize = 0x540e;
 pub const TIOCSWINSZ: usize = 0x5414;
+pub const TIOCGPTN: usize = 0x8004_5430;
+pub const TIOCSPTLCK: usize = 0x4004_5431;
 pub const SIGHUP: i32 = 1;
 pub const WNOHANG: i32 = 1;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
@@ -39,17 +50,58 @@ pub const PROT_WRITE: i32 = 2;
 pub const MAP_SHARED: i32 = 1;
 pub const MAP_PRIVATE: i32 = 2;
 pub const MADV_REMOVE: i32 = 9;
-pub const SYS_PIDFD_OPEN: i64 = 434;
 pub const SIG_BLOCK: i32 = 0;
 pub const SIG_SETMASK: i32 = 2;
+pub const KERNEL_SIGSET_SIZE: usize = std::mem::size_of::<u64>();
 pub const SFD_NONBLOCK: i32 = 0o4_000;
 pub const SFD_CLOEXEC: i32 = 0o2_000_000;
 pub const AF_NETLINK: i32 = 16;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_NONBLOCK: i32 = 0o4_000;
 pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
+pub const NETLINK_ROUTE: i32 = 0;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const PR_SET_TIMERSLACK: i32 = 29;
+pub const RTLD_NOW: i32 = 2;
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+// Linux x86_64 syscall numbers (`asm/unistd_64.h`).
+const SYS_CLOSE: usize = 3;
+const SYS_POLL: usize = 7;
+const SYS_MMAP: usize = 9;
+const SYS_MUNMAP: usize = 11;
+const SYS_RT_SIGPROCMASK: usize = 14;
+const SYS_IOCTL: usize = 16;
+const SYS_MADVISE: usize = 28;
+const SYS_DUP2: usize = 33;
+const SYS_GETPID: usize = 39;
+const SYS_SOCKET: usize = 41;
+const SYS_SENDMSG: usize = 46;
+const SYS_RECVMSG: usize = 47;
+const SYS_BIND: usize = 49;
+const SYS_GETSOCKOPT: usize = 55;
+const SYS_WAIT4: usize = 61;
+const SYS_KILL: usize = 62;
+const SYS_UNAME: usize = 63;
+const SYS_FCNTL: usize = 72;
+const SYS_GETUID: usize = 102;
+const SYS_GETGID: usize = 104;
+const SYS_SETSID: usize = 112;
+const SYS_STATFS: usize = 137;
+const SYS_PRCTL: usize = 157;
+const SYS_SCHED_SETAFFINITY: usize = 203;
+const SYS_SCHED_GETAFFINITY: usize = 204;
+const SYS_CLOCK_GETTIME: usize = 228;
+const SYS_INOTIFY_ADD_WATCH: usize = 254;
+const SYS_OPENAT: usize = 257;
+const SYS_SIGNALFD4: usize = 289;
+const SYS_EVENTFD2: usize = 290;
+const SYS_PIPE2: usize = 293;
+const SYS_INOTIFY_INIT1: usize = 294;
+const SYS_RENAMEAT2: usize = 316;
+const SYS_MEMFD_CREATE: usize = 319;
+const SYS_PIDFD_OPEN: usize = 434;
 
 #[repr(C)]
 pub struct Iovec {
@@ -90,7 +142,7 @@ pub struct WinSize {
     pub pixel_height: u16,
 }
 
-/// `struct sockaddr_nl`.
+/// Kernel `struct sockaddr_nl`.
 #[repr(C)]
 pub struct SockaddrNl {
     pub family: u16,
@@ -99,6 +151,7 @@ pub struct SockaddrNl {
     pub groups: u32,
 }
 
+/// Kernel `struct pollfd`.
 #[repr(C)]
 pub struct PollFd {
     pub fd: i32,
@@ -106,13 +159,7 @@ pub struct PollFd {
     pub revents: i16,
 }
 
-/// glibc `sigset_t`: 1024 signal bits.
-#[repr(C)]
-pub struct SigSet {
-    pub bits: [u64; 16],
-}
-
-/// glibc `cpu_set_t`: 1024 CPU bits (`CPU_SETSIZE`).
+/// Kernel `cpu_set_t`: 1024 CPU bits (`CPU_SETSIZE`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuSet {
@@ -147,6 +194,7 @@ impl CpuSet {
     }
 }
 
+/// POSIX `struct tm` on Linux x86_64 (identical in glibc and musl).
 #[repr(C)]
 pub struct Tm {
     pub second: i32,
@@ -162,137 +210,517 @@ pub struct Tm {
     pub zone: *const c_char,
 }
 
-pub const RTLD_NOW: i32 = 2;
-pub const CLOCK_MONOTONIC: i32 = 1;
-
+/// Kernel `struct timespec` on Linux x86_64.
 #[repr(C)]
 pub struct Timespec {
     pub seconds: i64,
     pub nanoseconds: i64,
 }
 
-/// glibc x86_64 `struct statvfs` (112 bytes).
+/// Kernel x86_64 `struct statfs` (120 bytes).
 #[repr(C)]
-pub struct Statvfs {
-    pub bsize: u64,
-    pub frsize: u64,
-    pub blocks: u64,
-    pub bfree: u64,
-    pub bavail: u64,
-    pub files: u64,
-    pub ffree: u64,
-    pub favail: u64,
-    pub fsid: u64,
-    pub flag: u64,
-    pub namemax: u64,
-    pub spare: [i32; 6],
+pub struct Statfs {
+    pub f_type: i64,
+    pub f_bsize: i64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: i64,
+    pub f_frsize: i64,
+    pub f_flags: i64,
+    pub f_spare: [i64; 4],
 }
 
-/// glibc `struct passwd`.
+/// Kernel `struct new_utsname` (390 bytes).
 #[repr(C)]
-pub struct Passwd {
-    pub pw_name: *mut c_char,
-    pub pw_passwd: *mut c_char,
-    pub pw_uid: u32,
-    pub pw_gid: u32,
-    pub pw_gecos: *mut c_char,
-    pub pw_dir: *mut c_char,
-    pub pw_shell: *mut c_char,
+pub struct UtsName {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
 }
 
+// Minimal C runtime symbols that cannot be expressed as raw syscalls:
+// - `dlopen`/`dlsym`/`dlclose`: runtime loading of Vulkan, libinput, libudev, PAM.
+// - `calloc`/`free`: PAM conversation responses freed by libpam.
+// - `localtime_r`/`tzset`: POSIX timezone database resolution.
+// - `mallopt` (glibc only): heap mmap threshold tuning.
 unsafe extern "C" {
-    pub fn dlopen(filename: *const c_char, flags: i32) -> *mut std::ffi::c_void;
-    pub fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void;
-    pub fn dlclose(handle: *mut std::ffi::c_void) -> i32;
-    pub fn calloc(nmemb: usize, size: usize) -> *mut std::ffi::c_void;
-    pub fn free(ptr: *mut std::ffi::c_void);
-    pub fn getpwuid_r(
-        uid: u32,
-        pwd: *mut Passwd,
-        buf: *mut c_char,
-        buflen: usize,
-        result: *mut *mut Passwd,
-    ) -> i32;
-    pub fn sendmsg(fd: i32, message: *const Msghdr, flags: i32) -> isize;
-    pub fn recvmsg(fd: i32, message: *mut Msghdr, flags: i32) -> isize;
-    pub fn getsockopt(
-        fd: i32,
-        level: i32,
-        optname: i32,
-        optval: *mut std::ffi::c_void,
-        optlen: *mut u32,
-    ) -> i32;
-    pub fn memfd_create(name: *const c_char, flags: u32) -> i32;
-    pub fn pipe2(descriptors: *mut i32, flags: i32) -> i32;
-    pub fn fcntl(fd: i32, command: i32, ...) -> i32;
-    pub fn renameat2(
-        old_fd: i32,
-        old_path: *const c_char,
-        new_fd: i32,
-        new_path: *const c_char,
-        flags: u32,
-    ) -> i32;
-    pub fn inotify_init1(flags: i32) -> i32;
-    pub fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> i32;
-    pub fn getpid() -> i32;
-    pub fn getuid() -> u32;
-    pub fn mallopt(param: i32, value: i32) -> i32;
-    pub fn getgid() -> u32;
-    pub fn dup2(old: i32, new: i32) -> i32;
-    pub fn posix_openpt(flags: i32) -> i32;
-    pub fn grantpt(fd: i32) -> i32;
-    pub fn unlockpt(fd: i32) -> i32;
-    pub fn ptsname_r(fd: i32, buffer: *mut c_char, length: usize) -> i32;
-    pub fn fork() -> i32;
-    pub fn setsid() -> i32;
-    pub fn open(path: *const c_char, flags: i32, ...) -> i32;
-    pub fn ioctl(fd: i32, request: usize, ...) -> i32;
-    pub fn close(fd: i32) -> i32;
-    pub fn execvp(file: *const c_char, argv: *const *const c_char) -> i32;
-    pub fn setenv(name: *const c_char, value: *const c_char, overwrite: i32) -> i32;
-    pub fn _exit(status: i32) -> !;
-    pub fn kill(pid: i32, signal: i32) -> i32;
-    pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-    pub fn time(value: *mut i64) -> i64;
+    pub fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    pub fn dlclose(handle: *mut c_void) -> i32;
+    pub fn calloc(nmemb: usize, size: usize) -> *mut c_void;
+    pub fn free(ptr: *mut c_void);
     pub fn localtime_r(value: *const i64, result: *mut Tm) -> *mut Tm;
     pub fn tzset();
-    pub fn clock_gettime(clock: i32, value: *mut Timespec) -> i32;
-    pub fn poll(fds: *mut PollFd, count: u64, timeout_ms: i32) -> i32;
-    pub fn eventfd(initial: u32, flags: i32) -> i32;
-    pub fn mmap(
-        address: *mut u8,
-        length: usize,
-        protection: i32,
-        flags: i32,
-        fd: i32,
-        offset: i64,
-    ) -> *mut u8;
-    pub fn munmap(address: *mut u8, length: usize) -> i32;
-    pub fn madvise(address: *mut u8, length: usize, advice: i32) -> i32;
-    pub fn syscall(number: i64, ...) -> i64;
-    pub fn sigemptyset(set: *mut SigSet) -> i32;
-    pub fn sigaddset(set: *mut SigSet, signal: i32) -> i32;
-    pub fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
-    pub fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
-    pub fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-    pub fn bind(fd: i32, address: *const SockaddrNl, length: u32) -> i32;
-    pub fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
-    pub fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
-    pub fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
-    pub fn statvfs(path: *const c_char, buf: *mut Statvfs) -> i32;
+    #[cfg(target_env = "gnu")]
+    pub fn mallopt(param: i32, value: i32) -> i32;
 }
 
-/// Converts the conventional negative syscall result into `io::Error`.
-pub fn cvt(result: i32) -> io::Result<i32> {
-    if result < 0 {
-        Err(io::Error::last_os_error())
+/// Converts a raw Linux syscall return value into `io::Result<usize>`.
+/// Linux encodes `-errno` in `[-4095, -1]`.
+#[inline]
+pub fn cvt_syscall(ret: isize) -> io::Result<usize> {
+    if (-4095..0).contains(&ret) {
+        Err(io::Error::from_raw_os_error((-ret) as i32))
     } else {
-        Ok(result)
+        Ok(ret as usize)
     }
 }
 
-/// `MAP_FAILED`.
-pub const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+#[inline]
+pub fn cvt_i32(ret: isize) -> io::Result<i32> {
+    cvt_syscall(ret).map(|v| v as i32)
+}
+
+#[inline(always)]
+unsafe fn syscall0(nr: usize) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall1(nr: usize, a1: usize) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall6(
+    nr: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    // SAFETY: caller upholds the Linux x86_64 syscall contract for `nr`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+pub unsafe fn close(fd: i32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_close`.
+    cvt_syscall(unsafe { syscall1(SYS_CLOSE, fd as usize) }).map(|_| ())
+}
+
+pub unsafe fn openat(dirfd: i32, path: *const c_char, flags: i32, mode: u32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_openat`.
+    cvt_i32(unsafe {
+        syscall4(
+            SYS_OPENAT,
+            dirfd as isize as usize,
+            path as usize,
+            flags as usize,
+            mode as usize,
+        )
+    })
+}
+
+pub unsafe fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_poll`.
+    cvt_syscall(unsafe { syscall3(SYS_POLL, fds as usize, count, timeout_ms as isize as usize) })
+}
+
+pub unsafe fn mmap(
+    address: *mut u8,
+    length: usize,
+    protection: i32,
+    flags: i32,
+    fd: i32,
+    offset: i64,
+) -> io::Result<*mut u8> {
+    // SAFETY: forwarded to `SYS_mmap`.
+    cvt_syscall(unsafe {
+        syscall6(
+            SYS_MMAP,
+            address as usize,
+            length,
+            protection as usize,
+            flags as usize,
+            fd as isize as usize,
+            offset as usize,
+        )
+    })
+    .map(|addr| addr as *mut u8)
+}
+
+pub unsafe fn munmap(address: *mut u8, length: usize) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_munmap`.
+    cvt_syscall(unsafe { syscall2(SYS_MUNMAP, address as usize, length) }).map(|_| ())
+}
+
+pub unsafe fn madvise(address: *mut u8, length: usize, advice: i32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_madvise`.
+    cvt_syscall(unsafe { syscall3(SYS_MADVISE, address as usize, length, advice as usize) })
+        .map(|_| ())
+}
+
+pub unsafe fn rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_rt_sigprocmask` with the 8-byte kernel sigset.
+    cvt_syscall(unsafe {
+        syscall4(
+            SYS_RT_SIGPROCMASK,
+            how as usize,
+            set as usize,
+            oldset as usize,
+            KERNEL_SIGSET_SIZE,
+        )
+    })
+    .map(|_| ())
+}
+
+pub unsafe fn ioctl_raw(fd: i32, request: usize, arg: usize) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_ioctl`.
+    cvt_i32(unsafe { syscall3(SYS_IOCTL, fd as usize, request, arg) })
+}
+
+pub unsafe fn dup2(old: i32, new: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_dup2`.
+    cvt_i32(unsafe { syscall2(SYS_DUP2, old as usize, new as usize) })
+}
+
+pub fn getpid() -> i32 {
+    // SAFETY: `getpid` takes no arguments and cannot fail.
+    unsafe { syscall0(SYS_GETPID) as i32 }
+}
+
+pub fn getuid() -> u32 {
+    // SAFETY: `getuid` takes no arguments and cannot fail.
+    unsafe { syscall0(SYS_GETUID) as u32 }
+}
+
+pub fn getgid() -> u32 {
+    // SAFETY: `getgid` takes no arguments and cannot fail.
+    unsafe { syscall0(SYS_GETGID) as u32 }
+}
+
+pub unsafe fn socket(domain: i32, kind: i32, protocol: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_socket`.
+    cvt_i32(unsafe {
+        syscall3(
+            SYS_SOCKET,
+            domain as usize,
+            kind as usize,
+            protocol as usize,
+        )
+    })
+}
+
+pub unsafe fn bind(fd: i32, address: *const SockaddrNl, length: u32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_bind`.
+    cvt_syscall(unsafe { syscall3(SYS_BIND, fd as usize, address as usize, length as usize) })
+        .map(|_| ())
+}
+
+pub unsafe fn sendmsg(fd: i32, message: *const Msghdr, flags: i32) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_sendmsg`.
+    cvt_syscall(unsafe { syscall3(SYS_SENDMSG, fd as usize, message as usize, flags as usize) })
+}
+
+pub unsafe fn recvmsg(fd: i32, message: *mut Msghdr, flags: i32) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_recvmsg`.
+    cvt_syscall(unsafe { syscall3(SYS_RECVMSG, fd as usize, message as usize, flags as usize) })
+}
+
+pub unsafe fn getsockopt(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *mut c_void,
+    optlen: *mut u32,
+) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_getsockopt`.
+    cvt_syscall(unsafe {
+        syscall5(
+            SYS_GETSOCKOPT,
+            fd as usize,
+            level as usize,
+            optname as usize,
+            optval as usize,
+            optlen as usize,
+        )
+    })
+    .map(|_| ())
+}
+
+pub unsafe fn wait4(pid: i32, status: *mut i32, options: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_wait4` with null rusage.
+    cvt_i32(unsafe {
+        syscall4(
+            SYS_WAIT4,
+            pid as isize as usize,
+            status as usize,
+            options as usize,
+            0,
+        )
+    })
+}
+
+pub unsafe fn kill(pid: i32, signal: i32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_kill`.
+    cvt_syscall(unsafe { syscall2(SYS_KILL, pid as isize as usize, signal as usize) }).map(|_| ())
+}
+
+pub unsafe fn uname(buf: *mut UtsName) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_uname`.
+    cvt_syscall(unsafe { syscall1(SYS_UNAME, buf as usize) }).map(|_| ())
+}
+
+pub unsafe fn fcntl(fd: i32, command: i32, arg: usize) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_fcntl`.
+    cvt_i32(unsafe { syscall3(SYS_FCNTL, fd as usize, command as usize, arg) })
+}
+
+pub unsafe fn setsid() -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_setsid`.
+    cvt_i32(unsafe { syscall0(SYS_SETSID) })
+}
+
+pub unsafe fn statfs(path: *const c_char, buf: *mut Statfs) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_statfs`.
+    cvt_syscall(unsafe { syscall2(SYS_STATFS, path as usize, buf as usize) }).map(|_| ())
+}
+
+pub unsafe fn prctl(
+    option: i32,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
+    arg5: usize,
+) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_prctl`.
+    cvt_i32(unsafe { syscall5(SYS_PRCTL, option as usize, arg2, arg3, arg4, arg5) })
+}
+
+pub unsafe fn sched_getaffinity(
+    pid: i32,
+    cpusetsize: usize,
+    mask: *mut CpuSet,
+) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_sched_getaffinity`. Returns bytes written on success.
+    cvt_syscall(unsafe {
+        syscall3(
+            SYS_SCHED_GETAFFINITY,
+            pid as usize,
+            cpusetsize,
+            mask as usize,
+        )
+    })
+}
+
+pub unsafe fn sched_setaffinity(
+    pid: i32,
+    cpusetsize: usize,
+    mask: *const CpuSet,
+) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_sched_setaffinity`.
+    cvt_syscall(unsafe {
+        syscall3(
+            SYS_SCHED_SETAFFINITY,
+            pid as usize,
+            cpusetsize,
+            mask as usize,
+        )
+    })
+    .map(|_| ())
+}
+
+pub unsafe fn clock_gettime(clock: i32, value: *mut Timespec) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_clock_gettime`.
+    cvt_syscall(unsafe { syscall2(SYS_CLOCK_GETTIME, clock as usize, value as usize) }).map(|_| ())
+}
+
+pub unsafe fn inotify_init1(flags: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_inotify_init1`.
+    cvt_i32(unsafe { syscall1(SYS_INOTIFY_INIT1, flags as usize) })
+}
+
+pub unsafe fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_inotify_add_watch`.
+    cvt_i32(unsafe {
+        syscall3(
+            SYS_INOTIFY_ADD_WATCH,
+            fd as usize,
+            path as usize,
+            mask as usize,
+        )
+    })
+}
+
+pub unsafe fn signalfd4(fd: i32, mask: *const u64, flags: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_signalfd4` with the 8-byte kernel sigset.
+    cvt_i32(unsafe {
+        syscall4(
+            SYS_SIGNALFD4,
+            fd as isize as usize,
+            mask as usize,
+            KERNEL_SIGSET_SIZE,
+            flags as usize,
+        )
+    })
+}
+
+pub unsafe fn eventfd2(initial: u32, flags: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_eventfd2`.
+    cvt_i32(unsafe { syscall2(SYS_EVENTFD2, initial as usize, flags as usize) })
+}
+
+pub unsafe fn pipe2(descriptors: *mut i32, flags: i32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_pipe2`.
+    cvt_syscall(unsafe { syscall2(SYS_PIPE2, descriptors as usize, flags as usize) }).map(|_| ())
+}
+
+pub unsafe fn renameat2(
+    old_fd: i32,
+    old_path: *const c_char,
+    new_fd: i32,
+    new_path: *const c_char,
+    flags: u32,
+) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_renameat2`.
+    cvt_syscall(unsafe {
+        syscall5(
+            SYS_RENAMEAT2,
+            old_fd as isize as usize,
+            old_path as usize,
+            new_fd as isize as usize,
+            new_path as usize,
+            flags as usize,
+        )
+    })
+    .map(|_| ())
+}
+
+pub unsafe fn memfd_create(name: *const c_char, flags: u32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_memfd_create`.
+    cvt_i32(unsafe { syscall2(SYS_MEMFD_CREATE, name as usize, flags as usize) })
+}
+
+pub unsafe fn pidfd_open(pid: u32, flags: u32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_pidfd_open`.
+    cvt_i32(unsafe { syscall2(SYS_PIDFD_OPEN, pid as usize, flags as usize) })
+}
 
 /// Linux `_IOC` request encoding for x86_64.
 pub const fn ioc(direction: usize, kind: u8, number: u8, size: usize) -> usize {
@@ -305,13 +733,13 @@ pub const IOC_READ: usize = 2;
 pub fn ioctl_ptr<T>(fd: i32, request: usize, value: &mut T) -> io::Result<()> {
     // SAFETY: `value` is a live, exclusively borrowed object of the type the
     // request encodes; the kernel reads or writes at most its size.
-    cvt(unsafe { ioctl(fd, request, std::ptr::from_mut(value)) }).map(|_| ())
+    unsafe { ioctl_raw(fd, request, std::ptr::from_mut(value) as usize) }.map(|_| ())
 }
 
 /// Issues one ioctl whose argument is a plain integer.
 pub fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
     // SAFETY: the request takes an integer argument by value.
-    cvt(unsafe { ioctl(fd, request, value) }).map(|_| ())
+    unsafe { ioctl_raw(fd, request, value) }.map(|_| ())
 }
 
 /// Rounds a control-message length up to `cmsghdr` alignment.

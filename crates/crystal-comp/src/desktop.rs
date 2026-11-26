@@ -574,8 +574,20 @@ impl DesktopState {
             }
             let key = (layer.client_id, layer.surface_id);
             present.push(key);
+            // The desktop layer is trimmed to its icons, but it spans the
+            // output and draws menus anywhere: theme it over all of it.
+            let backdrop = if layer.kind == LayerKind::Desktop {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: self.output_size.0,
+                    height: self.output_size.1,
+                }
+            } else {
+                layer_rect(layer)
+            };
             let measured = if self.glass_cache.is_valid() {
-                self.glass_cache.mean_luma(layer_rect(layer))
+                self.glass_cache.mean_luma(backdrop)
             } else {
                 self.overall_luma
             };

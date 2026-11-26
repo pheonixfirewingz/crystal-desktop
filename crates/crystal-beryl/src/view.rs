@@ -148,9 +148,19 @@ impl Beryl {
         }
         top_stack.push(body);
 
-        let main_layout = Node::column(Column::new(top_stack))
+        let main_layout = if self.drag_over {
+            Node::panel_box(
+                PanelBox::new(Node::column(Column::new(top_stack)))
+                    .with_radii(Radii::ZERO)
+                    .with_border(ColorToken::Accent),
+            )
             .fill_width()
-            .fill_height();
+            .fill_height()
+        } else {
+            Node::column(Column::new(top_stack))
+                .fill_width()
+                .fill_height()
+        };
 
         let Some(overlay) = &self.overlay else {
             return main_layout;

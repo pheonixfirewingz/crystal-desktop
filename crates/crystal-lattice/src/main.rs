@@ -12,8 +12,9 @@ use crystal_sys::{
 use crystal_ui::{
     App, Breakpoint, Redraw, Source, SourceSet, SurfaceId, SurfaceSpec, UpdateCx, ViewCx,
     anim::MotionPolicy,
+    dnd,
     event::{Key, KeyEvent},
-    geom::Point,
+    geom::{Point, Size},
     runner::{self, Launch},
     tree::Node,
     userdirs::{self, UserDir},
@@ -55,6 +56,33 @@ enum CompressDialog {
     },
 }
 
+#[derive(Clone, Debug)]
+struct TabState {
+    path: PathBuf,
+    selected: Option<PathBuf>,
+    scroll: f32,
+    collapsed: [bool; 2],
+}
+
+impl TabState {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            selected: None,
+            scroll: 0.0,
+            collapsed: [false; 2],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DropTarget {
+    CurrentDir,
+    Folder(PathBuf),
+    Place(PathBuf),
+    Tab(usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
     Go(PathBuf),
@@ -67,6 +95,10 @@ enum Msg {
     NewTab(Option<PathBuf>),
     Tab(usize),
     CloseTab(usize),
+    HoverTab(Option<usize>),
+    DragDown(Point),
+    DragMove(Point),
+    DragUp(Point),
     New(bool),
     Group(usize),
     Scroll(f32),
@@ -114,8 +146,9 @@ struct Lattice {
     trash: PathBuf,
     /// The XDG user directories that exist, for Places and folder emblems.
     user_dirs: Vec<(UserDir, PathBuf)>,
-    tabs: Vec<PathBuf>,
+    tabs: Vec<TabState>,
     active: usize,
+    hovered_tab: Option<usize>,
     entries: Vec<Entry>,
     selected: Option<PathBuf>,
     grid: bool,
@@ -129,6 +162,15 @@ struct Lattice {
     rename: Option<(PathBuf, InlineRename)>,
     reveal: Option<PathBuf>,
     scroll: f32,
+    viewport: Size,
+    /// Active pointer drag candidate `(item_path, press_point, started_wayland_drag)`.
+    drag_origin: Option<(PathBuf, Point, bool)>,
+    /// Whether an incoming Wayland drag offers `text/uri-list`.
+    drag_accepts_uri: bool,
+    /// Actions offered by the incoming Wayland drag source.
+    drag_source_actions: u32,
+    /// Current highlighted drop target in window mode.
+    drop_target: Option<DropTarget>,
     menu: Option<MenuState<Msg>>,
     dialog: Option<Dialog>,
     /// A program waiting for its first-run confirmation, and its runner.
@@ -156,11 +198,31 @@ impl Lattice {
     }
 
     fn path(&self) -> &Path {
-        &self.tabs[self.active]
+        &self.tabs[self.active].path
     }
 
     fn in_trash(&self) -> bool {
         self.path() == self.trash
+    }
+
+    fn save_active_tab_state(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selected = self.selected.clone();
+            tab.scroll = self.scroll;
+            tab.collapsed = self.collapsed;
+        }
+    }
+
+    fn restore_active_tab(&mut self) -> io::Result<()> {
+        let tab = self.tabs[self.active].clone();
+        self.arm_watch();
+        self.selected = tab.selected;
+        self.reveal = None;
+        self.scroll = tab.scroll;
+        self.collapsed = tab.collapsed;
+        self.entries.clear();
+        self.drawer.set_open(false, self.now, self.motion);
+        self.reload()
     }
 
     fn reload(&mut self) -> io::Result<()> {
@@ -193,10 +255,11 @@ impl Lattice {
             if self.tabs.len() >= MAX_TABS {
                 return Ok(());
             }
-            self.tabs.push(path);
+            self.save_active_tab_state();
+            self.tabs.push(TabState::new(path));
             self.active = self.tabs.len() - 1;
         } else {
-            self.tabs[self.active] = path;
+            self.tabs[self.active].path = path;
         }
         self.enter_tab()
     }
@@ -528,17 +591,59 @@ impl Lattice {
             Msg::CompressCancel => self.cancel_compress(),
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
-            Msg::Tab(index) => {
+            Msg::Tab(index) if index < self.tabs.len() && index != self.active => {
+                self.save_active_tab_state();
                 self.active = index;
-                self.enter_tab()?;
+                self.hovered_tab = None;
+                self.restore_active_tab()?;
             }
-            Msg::CloseTab(index) if self.tabs.len() > 1 => {
+            Msg::CloseTab(index) if self.tabs.len() > 1 && index < self.tabs.len() => {
+                self.save_active_tab_state();
                 self.tabs.remove(index);
                 self.active = self
                     .active
                     .saturating_sub(usize::from(index < self.active))
                     .min(self.tabs.len() - 1);
-                self.enter_tab()?;
+                self.hovered_tab = None;
+                self.restore_active_tab()?;
+            }
+            Msg::HoverTab(hovered) => {
+                if self.hovered_tab == hovered {
+                    return Ok(Redraw::None);
+                }
+                self.hovered_tab = hovered;
+            }
+            Msg::DragDown(point) => {
+                if self.rename.is_some() || self.in_trash() {
+                    self.drag_origin = None;
+                    return Ok(Redraw::None);
+                }
+                let point = cx.pointer().unwrap_or(point);
+                self.drag_origin = self
+                    .entry_at(point)
+                    .map(|entry| (entry.path.clone(), point, false));
+                return Ok(Redraw::None);
+            }
+            Msg::DragMove(point) => {
+                let point = cx.pointer().unwrap_or(point);
+                if let Some((path, origin, started)) = self.drag_origin.as_mut()
+                    && !*started
+                    && (point.x - origin.x).abs() + (point.y - origin.y).abs() > 6.0
+                {
+                    *started = true;
+                    let dragged_path = path.clone();
+                    let label = view::basename(&dragged_path);
+                    cx.start_file_drag(
+                        vec![dragged_path],
+                        dnd::action::COPY | dnd::action::MOVE,
+                        Some(label),
+                    );
+                }
+                return Ok(Redraw::None);
+            }
+            Msg::DragUp(_) => {
+                self.drag_origin = None;
+                return Ok(Redraw::None);
             }
             Msg::New(folder) if !self.in_trash() => {
                 if self.desktop.is_some() && !files::is_directory(self.path()) {
@@ -661,6 +766,61 @@ impl Lattice {
             }
         }
     }
+
+    fn send_drag_acceptance(&self, cx: &mut UpdateCx) {
+        let supported = dnd::action::COPY | dnd::action::MOVE;
+        let preferred =
+            if cx.modifiers().ctrl || (self.drag_source_actions & dnd::action::MOVE) == 0 {
+                dnd::action::COPY
+            } else {
+                dnd::action::MOVE
+            };
+        cx.accept_drag(Some(dnd::MIME_URI_LIST.to_owned()), supported, preferred);
+    }
+
+    fn window_drop(
+        &mut self,
+        target: Option<DropTarget>,
+        action: u32,
+        paths: &[PathBuf],
+    ) -> io::Result<()> {
+        let destination_dir = match target {
+            Some(DropTarget::Folder(dir)) | Some(DropTarget::Place(dir)) => dir,
+            Some(DropTarget::Tab(idx)) if idx < self.tabs.len() => self.tabs[idx].path.clone(),
+            _ => self.path().to_path_buf(),
+        };
+        let is_copy = action == dnd::action::COPY;
+        let mut last_created = None;
+        for src in paths {
+            if destination_dir == self.trash {
+                if src.parent() != Some(&self.trash) {
+                    files::move_to_trash_at(src, &data_home()?)?;
+                }
+                continue;
+            }
+            if !is_copy && src.parent() == Some(destination_dir.as_path()) {
+                continue;
+            }
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let dest = unique_destination(&destination_dir, name);
+            if is_copy {
+                files::copy_item(src, &dest)?;
+            } else {
+                files::move_path(src, &dest)?;
+            }
+            last_created = Some(dest);
+        }
+        self.reload()?;
+        if let Some(created) = last_created
+            && created.parent() == Some(self.path())
+        {
+            self.selected = Some(created.clone());
+            self.reveal = Some(created);
+        }
+        Ok(())
+    }
 }
 
 impl App for Lattice {
@@ -702,10 +862,96 @@ impl App for Lattice {
         _: &crystal_ui::text::TextEngine,
         _: &mut UpdateCx,
     ) -> Redraw {
+        self.viewport = size;
         if self.desktop.is_none() {
             self.breakpoint = Breakpoint::from_logical_width(size.width);
         }
         Redraw::View
+    }
+
+    fn on_drag_enter(
+        &mut self,
+        _: SurfaceId,
+        point: Point,
+        mime_types: &[String],
+        source_actions: u32,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        if !mime_types.iter().any(|m| m == dnd::MIME_URI_LIST) {
+            self.drag_accepts_uri = false;
+            self.drop_target = None;
+            cx.accept_drag(None, dnd::action::NONE, dnd::action::NONE);
+            return Redraw::None;
+        }
+        self.drag_accepts_uri = true;
+        self.drag_source_actions = source_actions;
+        if self.desktop.is_none() {
+            self.drop_target = self.hit_drop_target(point);
+        }
+        self.send_drag_acceptance(cx);
+        Redraw::View
+    }
+
+    fn on_drag_motion(&mut self, _: SurfaceId, point: Point, cx: &mut UpdateCx) -> Redraw {
+        if !self.drag_accepts_uri {
+            return Redraw::None;
+        }
+        self.send_drag_acceptance(cx);
+        if self.desktop.is_some() {
+            return Redraw::None;
+        }
+        let next = self.hit_drop_target(point);
+        if next != self.drop_target {
+            self.drop_target = next;
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+
+    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
+        self.drag_accepts_uri = false;
+        self.drag_source_actions = 0;
+        if self.drop_target.take().is_some() {
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+
+    fn on_drop(
+        &mut self,
+        _: SurfaceId,
+        point: Point,
+        action: u32,
+        paths: Vec<PathBuf>,
+        _: &mut UpdateCx,
+    ) -> Redraw {
+        self.drag_accepts_uri = false;
+        self.drag_source_actions = 0;
+        let target = self.drop_target.take();
+        if paths.is_empty() {
+            return Redraw::View;
+        }
+        let result = if self.desktop.is_some() {
+            self.desktop_drop(point, action, &paths)
+        } else {
+            let target = target.or_else(|| self.hit_drop_target(point));
+            self.window_drop(target, action, &paths)
+        };
+        self.report(result.map(|()| Redraw::View))
+    }
+
+    fn on_drag_finished(&mut self, cancelled: bool, action: u32, _: &mut UpdateCx) -> Redraw {
+        self.drag_origin = None;
+        if let Some(desk) = self.desktop.as_mut() {
+            desk.clear_drag();
+        }
+        if !cancelled && action == dnd::action::MOVE {
+            let result = self.reload().map(|()| Redraw::View);
+            return self.report(result);
+        }
+        Redraw::None
     }
 
     fn sources(&self) -> SourceSet<'_> {
@@ -1002,6 +1248,30 @@ impl App for Lattice {
             }
             (Key::Raw(20), true, false, false) if self.desktop.is_none() => Msg::NewTab(None),
             (Key::Raw(17), true, false, false) => Msg::CloseTab(self.active),
+            (Key::Tab, true, false, false) | (Key::PageDown, true, false, false)
+                if self.desktop.is_none() && self.tabs.len() > 1 =>
+            {
+                Msg::Tab((self.active + 1) % self.tabs.len())
+            }
+            (Key::Tab, true, true, false) | (Key::PageUp, true, false, false)
+                if self.desktop.is_none() && self.tabs.len() > 1 =>
+            {
+                Msg::Tab((self.active + self.tabs.len() - 1) % self.tabs.len())
+            }
+            (Key::Raw(code @ 2..=10), true, false, false)
+                if self.desktop.is_none() && !self.tabs.is_empty() =>
+            {
+                let target = if code == 10 && self.tabs.len() >= 9 {
+                    self.tabs.len() - 1
+                } else {
+                    (code - 2) as usize
+                };
+                if target < self.tabs.len() {
+                    Msg::Tab(target)
+                } else {
+                    return Some(Redraw::None);
+                }
+            }
             (Key::Raw(35), true, false, false) => Msg::ShowHidden,
             (Key::Raw(49), true, true, false) => Msg::New(true),
             (Key::Raw(46), true, true, false) => action(Action::CopyPath(
@@ -1093,8 +1363,9 @@ fn main() -> io::Result<()> {
         home,
         trash,
         user_dirs,
-        tabs: vec![initial],
+        tabs: vec![TabState::new(initial)],
         active: 0,
+        hovered_tab: None,
         entries: Vec::new(),
         selected: None,
         grid: true,
@@ -1108,6 +1379,11 @@ fn main() -> io::Result<()> {
         rename: None,
         reveal: None,
         scroll: 0.0,
+        viewport: Size::new(900.0, 560.0),
+        drag_origin: None,
+        drag_accepts_uri: false,
+        drag_source_actions: 0,
+        drop_target: None,
         menu: None,
         dialog: None,
         confirm_run: None,
@@ -1142,4 +1418,190 @@ fn main() -> io::Result<()> {
         SurfaceSpec::toplevel("Lattice", "crystal.lattice", (900, 560)),
         app,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crystal_ui::event::Modifiers;
+
+    fn test_lattice(root: &Path) -> Lattice {
+        let home = root.join("home");
+        let trash = root.join("trash");
+        let cfg_path = root.join("config.json");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&trash).unwrap();
+        let (config, _) = crystal_config::ConfigStore::open_resilient(cfg_path).unwrap();
+        let config_watch = crystal_config::ConfigWatcher::new(config.path()).unwrap();
+        let mut app = Lattice {
+            home: home.clone(),
+            trash,
+            user_dirs: Vec::new(),
+            tabs: vec![TabState::new(home)],
+            active: 0,
+            hovered_tab: None,
+            entries: Vec::new(),
+            selected: None,
+            grid: true,
+            sort_date: false,
+            show_hidden: false,
+            collapsed: [false; 2],
+            watch: None,
+            watching_parent: false,
+            pins: Vec::new(),
+            clipboard: None,
+            rename: None,
+            reveal: None,
+            scroll: 0.0,
+            viewport: Size::new(900.0, 560.0),
+            drag_origin: None,
+            drag_accepts_uri: false,
+            drag_source_actions: 0,
+            drop_target: None,
+            menu: None,
+            dialog: None,
+            confirm_run: None,
+            compress: None,
+            drawer: Drawer::default(),
+            breakpoint: Breakpoint::Desktop,
+            motion: MotionPolicy::default(),
+            no_animations: true,
+            now: Instant::now(),
+            status: None,
+            children: Vec::new(),
+            open_menu: false,
+            desktop: None,
+            config,
+            config_watch,
+        };
+        app.enter_tab().unwrap();
+        app
+    }
+
+    #[test]
+    fn tabs_preserve_per_tab_state_and_support_keyboard_switching() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-tabs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir_a = root.join("home/alpha");
+        let dir_b = root.join("home/beta");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("one.txt");
+        fs::write(&file_a, b"1").unwrap();
+
+        let mut app = test_lattice(&root);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+
+        // Open dir_a in tab 2 and dir_b in tab 3.
+        app.update(Msg::NewTab(Some(dir_a.clone())), &mut cx);
+        app.update(Msg::Select(Some(file_a.clone())), &mut cx);
+        app.update(Msg::Scroll(42.0), &mut cx);
+        app.update(Msg::Group(0), &mut cx);
+        app.update(Msg::NewTab(Some(dir_b.clone())), &mut cx);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active, 2);
+        assert_eq!(app.path(), dir_b);
+
+        // Ctrl+Shift+Tab goes back to tab 1 (dir_a) and restores its scroll, selection, and collapsed state.
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        app.on_key(
+            SurfaceId::PRIMARY,
+            &KeyEvent::new(15, true, ctrl_shift),
+            &mut cx,
+        );
+        assert_eq!(app.active, 1);
+        assert_eq!(app.path(), dir_a);
+        assert_eq!(app.selected, Some(file_a));
+        assert_eq!(app.scroll, 42.0);
+        assert_eq!(app.collapsed, [true, false]);
+
+        // Ctrl+1 jumps to first tab (home), Ctrl+Tab advances to tab 1.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(2, true, ctrl), &mut cx);
+        assert_eq!(app.active, 0);
+        app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(15, true, ctrl), &mut cx);
+        assert_eq!(app.active, 1);
+
+        // Ctrl+W closes active tab.
+        app.on_key(SurfaceId::PRIMARY, &KeyEvent::new(17, true, ctrl), &mut cx);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.path(), dir_b);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drag_and_drop_moves_and_copies_files_and_folders_across_targets() {
+        let root = std::env::temp_dir().join(format!("crystal-lattice-dnd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_dir = root.join("external");
+        let dst_dir = root.join("home/dest");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let file = src_dir.join("hello.txt");
+        let folder = src_dir.join("bundle");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&file, b"hi").unwrap();
+        fs::write(folder.join("nested.txt"), b"inside").unwrap();
+
+        let mut app = test_lattice(&root);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+
+        // Drag enter over empty background accepts text/uri-list with MOVE preferred by default.
+        app.on_drag_enter(
+            SurfaceId::PRIMARY,
+            Point::new(500.0, 400.0),
+            &[dnd::MIME_URI_LIST.to_owned()],
+            dnd::action::COPY | dnd::action::MOVE,
+            &mut cx,
+        );
+        assert_eq!(app.drop_target, Some(DropTarget::CurrentDir));
+        assert_eq!(
+            cx.drag_acceptances(),
+            vec![(
+                Some(dnd::MIME_URI_LIST),
+                dnd::action::COPY | dnd::action::MOVE,
+                dnd::action::MOVE
+            )]
+        );
+
+        // Drop with COPY copies the file into current dir (home).
+        app.on_drop(
+            SurfaceId::PRIMARY,
+            Point::new(500.0, 400.0),
+            dnd::action::COPY,
+            vec![file.clone()],
+            &mut cx,
+        );
+        assert!(file.exists());
+        assert_eq!(fs::read(app.home.join("hello.txt")).unwrap(), b"hi");
+
+        // Open dest in tab 1 and drop the folder onto tab 1 with MOVE.
+        app.update(Msg::NewTab(Some(dst_dir.clone())), &mut cx);
+        app.update(Msg::Tab(0), &mut cx);
+        app.drop_target = Some(DropTarget::Tab(1));
+        app.on_drop(
+            SurfaceId::PRIMARY,
+            Point::new(100.0, 20.0),
+            dnd::action::MOVE,
+            vec![folder.clone()],
+            &mut cx,
+        );
+        assert!(!folder.exists());
+        assert_eq!(
+            fs::read(dst_dir.join("bundle/nested.txt")).unwrap(),
+            b"inside"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

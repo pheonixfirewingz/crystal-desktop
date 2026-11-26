@@ -1,9 +1,10 @@
-use super::{Lattice, Msg, Target, view};
-use crystal_sys::{fd::RawFd, watch::DirectoryWatcher};
+use super::{Lattice, Msg, Target, files, view};
+use crystal_sys::{fd::RawFd, fs, watch::DirectoryWatcher};
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
     WireArg,
     appicon::{self, AppLogo},
+    dnd,
     geom::{Insets, Point, Radii},
     icon::{self, IconName as I},
     layout::{Align, Column, PanelBox, PressStyle, Stack},
@@ -88,6 +89,8 @@ pub(super) struct Desktop {
     positions: HashMap<PathBuf, Point>,
     selection: Vec<PathBuf>,
     gesture: Option<(Point, Point, Option<PathBuf>)>,
+    /// Desktop icon drag that transitioned into a Wayland cross-app drag.
+    wayland_drag: Option<(Point, Point, PathBuf)>,
     programs: HashMap<PathBuf, ProgramInfo>,
     wallpaper_luma: Option<WallpaperLuma>,
     pub(super) logo_watch: Option<DirectoryWatcher>,
@@ -113,11 +116,19 @@ impl Default for Desktop {
             positions: HashMap::new(),
             selection: Vec::new(),
             gesture: None,
+            wayland_drag: None,
             programs: HashMap::new(),
             wallpaper_luma: None,
             logo_watch,
             deterministic,
         }
+    }
+}
+
+impl Desktop {
+    pub(super) fn clear_drag(&mut self) {
+        self.wayland_drag = None;
+        self.gesture = None;
     }
 }
 
@@ -262,13 +273,89 @@ impl Lattice {
                 }
                 desk.gesture = Some((point, point, item));
             }
-            Action::Drag(point) => self.move_gesture(cx.pointer().unwrap_or(point), false),
-            Action::End(point) => self.move_gesture(cx.pointer().unwrap_or(point), true),
+            Action::Drag(point) => self.move_gesture(cx.pointer().unwrap_or(point), false, cx),
+            Action::End(point) => self.move_gesture(cx.pointer().unwrap_or(point), true, cx),
         }
         Ok(())
     }
 
-    fn move_gesture(&mut self, point: Point, done: bool) {
+    pub(super) fn desktop_drop(
+        &mut self,
+        point: Point,
+        action: u32,
+        paths: &[PathBuf],
+    ) -> io::Result<()> {
+        let cell_size = [72.0, 92.0, 116.0][self.desktop.as_ref().unwrap().size.min(2) as usize];
+        let snap_grid = self.config.current().desktop_snap_to_grid;
+        let output = self.desktop.as_ref().unwrap().output;
+        let wayland_drag = self.desktop.as_mut().unwrap().wayland_drag.take();
+        let desktop_dir = self.path().to_path_buf();
+        let is_copy = action == dnd::action::COPY;
+        let place_at = |raw: Point| {
+            let snap = |v: f32| {
+                if snap_grid {
+                    (v / cell_size).round() * cell_size
+                } else {
+                    v
+                }
+            };
+            Point::new(
+                snap(raw.x).clamp(0.0, (output.0 as f32 - cell_size).max(0.0)),
+                snap(raw.y).clamp(0.0, (output.1 as f32 - cell_size - 56.0).max(0.0)),
+            )
+        };
+        let mut needs_reload = false;
+        for (idx, src) in paths.iter().enumerate() {
+            if !is_copy && src.parent() == Some(desktop_dir.as_path()) {
+                let raw = if let Some((origin, item_at, ref dragged)) = wayland_drag
+                    && dragged == src
+                {
+                    Point::new(
+                        item_at.x + (point.x - origin.x),
+                        item_at.y + (point.y - origin.y),
+                    )
+                } else {
+                    Point::new(
+                        point.x - cell_size * 0.5,
+                        point.y - cell_size * 0.5 + idx as f32 * cell_size,
+                    )
+                };
+                let desk = self.desktop.as_mut().unwrap();
+                if desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(src) {
+                    desk.positions.insert(src.clone(), place_at(raw));
+                }
+                continue;
+            }
+            if !files::is_directory(&desktop_dir) {
+                fs::create_dir_all(&desktop_dir)?;
+                self.arm_watch();
+            }
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let dest = files::unique_destination(&desktop_dir, name);
+            if is_copy {
+                files::copy_item(src, &dest)?;
+            } else {
+                files::move_path(src, &dest)?;
+            }
+            let raw = Point::new(
+                point.x - cell_size * 0.5,
+                point.y - cell_size * 0.5 + idx as f32 * cell_size,
+            );
+            let desk = self.desktop.as_mut().unwrap();
+            if desk.positions.len() < MAX_PLACEMENTS {
+                desk.positions.insert(dest, place_at(raw));
+            }
+            needs_reload = true;
+        }
+        if needs_reload {
+            self.reload()?;
+        }
+        Ok(())
+    }
+
+    fn move_gesture(&mut self, point: Point, done: bool, cx: &mut UpdateCx) {
         let items = self.desktop_items();
         let desk = self.desktop.as_mut().unwrap();
         let Some((origin, end, item)) = desk.gesture.as_mut() else {
@@ -278,6 +365,31 @@ impl Lattice {
         let dx = point.x - origin.x;
         let dy = point.y - origin.y;
         let moved = dx.abs() + dy.abs() > 6.0;
+        if !done
+            && moved
+            && desk.wayland_drag.is_none()
+            && let Some(path) = item.clone()
+        {
+            let origin_pt = *origin;
+            let item_at = items
+                .iter()
+                .find(|it| it.path == path)
+                .map_or(origin_pt, |it| it.at);
+            let paths = if desk.selection.contains(&path) && desk.selection.len() > 1 {
+                desk.selection.clone()
+            } else {
+                vec![path.clone()]
+            };
+            let label = if paths.len() == 1 {
+                view::basename(&path)
+            } else {
+                format!("{} items", paths.len())
+            };
+            desk.wayland_drag = Some((origin_pt, item_at, path));
+            desk.gesture = None;
+            cx.start_file_drag(paths, dnd::action::COPY | dnd::action::MOVE, Some(label));
+            return;
+        }
         if item.is_none() && (moved || done) {
             desk.selection = items
                 .iter()

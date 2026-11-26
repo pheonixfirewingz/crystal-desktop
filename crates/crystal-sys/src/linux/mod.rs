@@ -42,7 +42,7 @@ pub mod fs {
                 ));
             }
             // SAFETY: a null hint with a live descriptor asks for a fresh
-            // read-only private region; failure is reported as MAP_FAILED.
+            // read-only private region.
             let address = unsafe {
                 super::ffi::mmap(
                     std::ptr::null_mut(),
@@ -52,10 +52,7 @@ pub mod fs {
                     file.as_raw_fd(),
                     0,
                 )
-            };
-            if address == super::ffi::MAP_FAILED {
-                return Err(std::io::Error::last_os_error());
-            }
+            }?;
             Ok(Self { address, length })
         }
 
@@ -69,7 +66,7 @@ pub mod fs {
     impl Drop for MappedFile {
         fn drop(&mut self) {
             // SAFETY: address/length describe the mapping made by `open`.
-            unsafe { super::ffi::munmap(self.address, self.length) };
+            let _ = unsafe { super::ffi::munmap(self.address, self.length) };
         }
     }
 
@@ -85,19 +82,17 @@ pub mod fs {
         };
         let source = path(source)?;
         let target = path(target)?;
-        const AT_FDCWD: i32 = -100;
         const RENAME_NOREPLACE: u32 = 1;
         // SAFETY: both path pointers are valid NUL-terminated strings for the call.
-        ffi::cvt(unsafe {
+        unsafe {
             ffi::renameat2(
-                AT_FDCWD,
+                ffi::AT_FDCWD,
                 source.as_ptr(),
-                AT_FDCWD,
+                ffi::AT_FDCWD,
                 target.as_ptr(),
                 RENAME_NOREPLACE,
             )
-        })?;
-        Ok(())
+        }
     }
 
     pub fn path_from_bytes(bytes: Vec<u8>) -> std::path::PathBuf {
@@ -113,6 +108,11 @@ pub mod fs {
         std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
     }
 
+    pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+    }
+
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mut permissions = std::fs::metadata(path)?.permissions();
@@ -126,21 +126,21 @@ pub mod fs {
         use std::ffi::CString;
         let c_path = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let mut raw = std::mem::MaybeUninit::<ffi::Statvfs>::zeroed();
+        let mut raw = std::mem::MaybeUninit::<ffi::Statfs>::zeroed();
         // SAFETY: `c_path` is a valid NUL-terminated string and `raw` points to
-        // writable storage sized for glibc x86_64 `struct statvfs`.
-        ffi::cvt(unsafe { ffi::statvfs(c_path.as_ptr(), raw.as_mut_ptr()) })?;
-        // SAFETY: `statvfs` returned 0, initializing `raw`.
+        // writable storage sized for kernel x86_64 `struct statfs`.
+        unsafe { ffi::statfs(c_path.as_ptr(), raw.as_mut_ptr()) }?;
+        // SAFETY: `statfs` succeeded, initializing `raw`.
         let raw = unsafe { raw.assume_init() };
-        let unit = if raw.frsize != 0 {
-            raw.frsize
+        let unit = if raw.f_frsize > 0 {
+            raw.f_frsize as u64
         } else {
-            raw.bsize
+            raw.f_bsize.max(0) as u64
         };
         Ok(crate::fs::FsSpace {
-            total_bytes: raw.blocks.saturating_mul(unit),
-            available_bytes: raw.bavail.saturating_mul(unit),
-            free_bytes: raw.bfree.saturating_mul(unit),
+            total_bytes: raw.f_blocks.saturating_mul(unit),
+            available_bytes: raw.f_bavail.saturating_mul(unit),
+            free_bytes: raw.f_bfree.saturating_mul(unit),
         })
     }
 }
@@ -172,7 +172,7 @@ pub mod shm {
             let offset = i64::try_from(offset)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mapping offset"))?;
             // SAFETY: a null hint with a live descriptor asks the kernel for a
-            // fresh region; failure is reported as MAP_FAILED.
+            // fresh shared region.
             let address = unsafe {
                 ffi::mmap(
                     std::ptr::null_mut(),
@@ -182,10 +182,7 @@ pub mod shm {
                     fd.as_raw_fd(),
                     offset,
                 )
-            };
-            if address == ffi::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
+            }?;
             Ok(Self { address, length })
         }
 
@@ -212,25 +209,47 @@ pub mod shm {
     impl Drop for Mapping {
         fn drop(&mut self) {
             // SAFETY: address/length describe a mapping created by `new`.
-            unsafe { ffi::munmap(self.address, self.length) };
+            let _ = unsafe { ffi::munmap(self.address, self.length) };
         }
+    }
+
+    fn kernel_page_size() -> usize {
+        const AT_PAGESZ: usize = 6;
+        if let Ok(bytes) = std::fs::read("/proc/self/auxv") {
+            let entry_size = std::mem::size_of::<usize>() * 2;
+            for chunk in bytes.chunks_exact(entry_size) {
+                let half = std::mem::size_of::<usize>();
+                let key = usize::from_ne_bytes(chunk[..half].try_into().unwrap());
+                let val = usize::from_ne_bytes(chunk[half..].try_into().unwrap());
+                if key == AT_PAGESZ && val.is_power_of_two() {
+                    return val;
+                }
+                if key == 0 {
+                    break;
+                }
+            }
+        }
+        4096
     }
 
     /// Zeroes `pixels`. Whole pages of a shared memory mapping are given
     /// back to the system (`MADV_REMOVE`) instead of written, so a cleared
     /// transparent area holds no memory; anything else is written.
     pub fn zero_pixels(pixels: &mut [u32]) {
-        const PAGE: usize = 4096;
+        // madvise rounds the length up to whole pages, so the range must be
+        // aligned to the kernel's real page size, not an assumed constant.
+        static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let page = *PAGE_SIZE.get_or_init(kernel_page_size);
         let start = pixels.as_mut_ptr() as usize;
         let end = start + std::mem::size_of_val(pixels);
-        let first = start.next_multiple_of(PAGE);
-        let last = end / PAGE * PAGE;
+        let first = start.next_multiple_of(page);
+        let last = end / page * page;
         if last > first {
             // SAFETY: [first, last) lies inside `pixels`, which the caller
             // borrows uniquely; MADV_REMOVE only makes those pages read as
             // zero. On any other mapping it fails and nothing changes.
             let released =
-                unsafe { ffi::madvise(first as *mut u8, last - first, ffi::MADV_REMOVE) } == 0;
+                unsafe { ffi::madvise(first as *mut u8, last - first, ffi::MADV_REMOVE) }.is_ok();
             if released {
                 let head = (first - start) / 4;
                 let tail = (last - start) / 4;
@@ -246,7 +265,7 @@ pub mod shm {
         let name = CString::new(name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "memfd name contains NUL"))?;
         // SAFETY: name is a valid NUL-terminated string.
-        let fd = ffi::cvt(unsafe { ffi::memfd_create(name.as_ptr(), ffi::MFD_CLOEXEC) })?;
+        let fd = unsafe { ffi::memfd_create(name.as_ptr(), ffi::MFD_CLOEXEC) }?;
         // SAFETY: successful memfd_create returns ownership of a new descriptor.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
@@ -261,7 +280,7 @@ pub mod pipe {
     pub fn nonblocking_read_pipe() -> io::Result<(File, File)> {
         let mut descriptors = [-1; 2];
         // SAFETY: `descriptors` points to storage for both returned descriptors.
-        ffi::cvt(unsafe { ffi::pipe2(descriptors.as_mut_ptr(), ffi::O_CLOEXEC) })?;
+        unsafe { ffi::pipe2(descriptors.as_mut_ptr(), ffi::O_CLOEXEC) }?;
         // SAFETY: pipe2 returned two new uniquely-owned descriptors.
         let (reader, writer) = unsafe {
             (
@@ -275,8 +294,8 @@ pub mod pipe {
 
     pub(super) fn set_nonblocking(fd: i32) -> io::Result<()> {
         // SAFETY: F_GETFL/F_SETFL take only integer arguments on a live descriptor.
-        let flags = ffi::cvt(unsafe { ffi::fcntl(fd, ffi::F_GETFL) })?;
-        ffi::cvt(unsafe { ffi::fcntl(fd, ffi::F_SETFL, flags | ffi::O_NONBLOCK) })?;
+        let flags = unsafe { ffi::fcntl(fd, ffi::F_GETFL, 0) }?;
+        unsafe { ffi::fcntl(fd, ffi::F_SETFL, (flags | ffi::O_NONBLOCK) as usize) }?;
         Ok(())
     }
 }
@@ -301,12 +320,9 @@ pub mod process {
     /// child before `exec`, so children never inherit [`super::signal::SignalStream`]'s
     /// blocked signals (`SIGTERM`, `SIGINT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`).
     pub(super) unsafe fn reset_signal_mask() {
-        let mut empty = ffi::SigSet { bits: [0; 16] };
-        // SAFETY: empty is a valid sigset_t; SIG_SETMASK is async-signal-safe.
-        unsafe {
-            ffi::sigemptyset(&mut empty);
-            ffi::pthread_sigmask(ffi::SIG_SETMASK, &empty, std::ptr::null_mut());
-        }
+        let empty = 0u64;
+        // SAFETY: `empty` is an 8-byte kernel sigset; `rt_sigprocmask` is a direct syscall.
+        let _ = unsafe { ffi::rt_sigprocmask(ffi::SIG_SETMASK, &empty, std::ptr::null_mut()) };
     }
 
     /// Restores the process's pre-pinning CPU affinity mask in a freshly forked
@@ -430,9 +446,7 @@ pub mod process {
         }
         let mut current = ffi::CpuSet::empty();
         // SAFETY: `current` is a valid `cpu_set_t` for pid 0 (calling thread).
-        ffi::cvt(unsafe {
-            ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut current)
-        })?;
+        unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut current) }?;
         let mut desired = ffi::CpuSet::empty();
         for cpu in ecores {
             desired.set(cpu);
@@ -448,9 +462,7 @@ pub mod process {
             ORIGINAL_AFFINITY_SAVED.store(true, Ordering::Release);
         }
         // SAFETY: `target` is a non-empty subset of the calling thread's allowed CPUs.
-        ffi::cvt(unsafe {
-            ffi::sched_setaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &target)
-        })?;
+        unsafe { ffi::sched_setaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &target) }?;
         Ok(true)
     }
 
@@ -459,7 +471,7 @@ pub mod process {
             .unwrap_or(usize::MAX)
             .max(1);
         // SAFETY: PR_SET_TIMERSLACK takes one integer nanosecond argument.
-        ffi::cvt(unsafe { ffi::prctl(ffi::PR_SET_TIMERSLACK, nanos, 0, 0, 0) })?;
+        unsafe { ffi::prctl(ffi::PR_SET_TIMERSLACK, nanos, 0, 0, 0) }?;
         Ok(())
     }
 
@@ -490,43 +502,42 @@ pub mod process {
                 reset_cpu_affinity();
                 // SAFETY: source is live and target is private to the
                 // not-yet-executed child process.
-                if ffi::dup2(source, target) == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
+                ffi::dup2(source, target).map(|_| ())
             });
         }
         command.spawn()
     }
 
     pub fn user_id() -> u32 {
-        // SAFETY: getuid takes no arguments and cannot fail.
-        unsafe { ffi::getuid() }
+        ffi::getuid()
     }
 
     pub fn exit_notifier(child: &Child) -> io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
         // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
-        let fd = unsafe { ffi::syscall(ffi::SYS_PIDFD_OPEN, child.id() as i64, 0i64) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fd = unsafe { ffi::pidfd_open(child.id(), 0) }?;
         // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 
     pub fn return_large_allocations() -> io::Result<()> {
-        // glibc raises its mmap threshold after the first large free and then
-        // keeps freed surface buffers in the heap. A fixed threshold makes
-        // every block of 128 KiB or more an mmap that is unmapped on free.
-        const M_MMAP_THRESHOLD: i32 = -3;
-        // SAFETY: mallopt only adjusts allocator tunables; it is called
-        // before the caller starts other threads.
-        if unsafe { ffi::mallopt(M_MMAP_THRESHOLD, 128 * 1024) } == 1 {
+        #[cfg(target_env = "gnu")]
+        {
+            // glibc raises its mmap threshold after the first large free and then
+            // keeps freed surface buffers in the heap. A fixed threshold makes
+            // every block of 128 KiB or more an mmap that is unmapped on free.
+            const M_MMAP_THRESHOLD: i32 = -3;
+            // SAFETY: mallopt only adjusts allocator tunables; it is called
+            // before the caller starts other threads.
+            if unsafe { ffi::mallopt(M_MMAP_THRESHOLD, 128 * 1024) } == 1 {
+                Ok(())
+            } else {
+                Err(io::Error::other("mallopt(M_MMAP_THRESHOLD) failed"))
+            }
+        }
+        #[cfg(not(target_env = "gnu"))]
+        {
             Ok(())
-        } else {
-            Err(io::Error::other("mallopt(M_MMAP_THRESHOLD) failed"))
         }
     }
 
@@ -546,7 +557,7 @@ pub mod process {
             crate::process::ProcessSignal::Continue => 18,
         };
         // SAFETY: pid > 0 targets a single process with a standard POSIX signal number.
-        ffi::cvt(unsafe { ffi::kill(pid, signo) }).map(|_| ())
+        unsafe { ffi::kill(pid, signo) }
     }
 
     /// Extracts the AppImage FUSE mount root (e.g. `/tmp/.mount_Foo123`) from
@@ -772,22 +783,23 @@ pub mod poll {
             i32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
         });
         // SAFETY: raw holds fds.len() initialized pollfd entries.
-        let ready = unsafe { ffi::poll(raw.as_mut_ptr(), fds.len() as u64, milliseconds) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            for entry in fds.iter_mut() {
-                entry.ready = false;
+        let ready = match unsafe { ffi::poll(raw.as_mut_ptr(), fds.len(), milliseconds) } {
+            Ok(ready) => ready,
+            Err(error) => {
+                for entry in fds.iter_mut() {
+                    entry.ready = false;
+                }
+                return if error.kind() == io::ErrorKind::Interrupted {
+                    Ok(0)
+                } else {
+                    Err(error)
+                };
             }
-            return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(0)
-            } else {
-                Err(error)
-            };
-        }
+        };
         for (slot, entry) in raw.iter().zip(fds.iter_mut()) {
             entry.ready = slot.revents & (ffi::POLLIN | ffi::POLLERR | ffi::POLLHUP) != 0;
         }
-        Ok(ready as usize)
+        Ok(ready)
     }
 
     /// Nonblocking eventfd counter.
@@ -797,9 +809,9 @@ pub mod poll {
 
     impl Waker {
         pub fn new() -> io::Result<Self> {
-            // SAFETY: eventfd has no pointer arguments and returns a new fd.
-            let fd = ffi::cvt(unsafe { ffi::eventfd(0, ffi::EFD_NONBLOCK | ffi::EFD_CLOEXEC) })?;
-            // SAFETY: fd is uniquely owned after a successful eventfd call.
+            // SAFETY: eventfd2 has no pointer arguments and returns a new fd.
+            let fd = unsafe { ffi::eventfd2(0, ffi::EFD_NONBLOCK | ffi::EFD_CLOEXEC) }?;
+            // SAFETY: fd is uniquely owned after a successful eventfd2 call.
             Ok(Self {
                 file: unsafe { File::from_raw_fd(fd) },
             })
@@ -846,24 +858,15 @@ pub mod signal {
 
     impl SignalStream {
         pub fn new(signals: &[Signal]) -> io::Result<Self> {
-            let mut set = ffi::SigSet { bits: [0; 16] };
-            // SAFETY: set is a valid sigset_t for every call below.
-            unsafe {
-                ffi::sigemptyset(&mut set);
-                for signal in signals {
-                    ffi::sigaddset(&mut set, number(*signal));
-                }
+            let mut mask = 0u64;
+            for signal in signals {
+                mask |= 1u64 << (number(*signal) - 1);
             }
-            // SAFETY: set is initialized; a null old-mask pointer is allowed.
-            let result =
-                unsafe { ffi::pthread_sigmask(ffi::SIG_BLOCK, &set, std::ptr::null_mut()) };
-            if result != 0 {
-                return Err(io::Error::from_raw_os_error(result));
-            }
+            // SAFETY: `mask` is an 8-byte kernel sigset; a null old-mask pointer is allowed.
+            unsafe { ffi::rt_sigprocmask(ffi::SIG_BLOCK, &mask, std::ptr::null_mut()) }?;
             // SAFETY: -1 requests a new signalfd for the initialized mask.
-            let fd =
-                ffi::cvt(unsafe { ffi::signalfd(-1, &set, ffi::SFD_NONBLOCK | ffi::SFD_CLOEXEC) })?;
-            // SAFETY: fd is uniquely owned after a successful signalfd call.
+            let fd = unsafe { ffi::signalfd4(-1, &mask, ffi::SFD_NONBLOCK | ffi::SFD_CLOEXEC) }?;
+            // SAFETY: fd is uniquely owned after a successful signalfd4 call.
             Ok(Self {
                 file: unsafe { File::from_raw_fd(fd) },
             })
@@ -929,7 +932,7 @@ pub mod watch {
             let directory = CString::new(directory.as_os_str().as_encoded_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
             // SAFETY: inotify_init1 has no pointer arguments and returns a new fd.
-            let fd = ffi::cvt(unsafe { ffi::inotify_init1(ffi::O_NONBLOCK | ffi::O_CLOEXEC) })?;
+            let fd = unsafe { ffi::inotify_init1(ffi::O_NONBLOCK | ffi::O_CLOEXEC) }?;
             // SAFETY: fd is uniquely owned after successful inotify_init1.
             let file = unsafe { File::from_raw_fd(fd) };
             let mask = ffi::IN_CLOSE_WRITE
@@ -941,7 +944,7 @@ pub mod watch {
                 | ffi::IN_MOVED_FROM
                 | ffi::IN_ATTRIB;
             // SAFETY: fd is live and directory is a valid NUL-terminated pathname.
-            ffi::cvt(unsafe { ffi::inotify_add_watch(fd, directory.as_ptr(), mask) })?;
+            unsafe { ffi::inotify_add_watch(fd, directory.as_ptr(), mask) }?;
             Ok(Self { file })
         }
 
@@ -982,13 +985,13 @@ pub mod uevent {
     impl UeventSocket {
         pub fn open() -> io::Result<Self> {
             // SAFETY: socket has no pointer arguments and returns a new fd.
-            let fd = ffi::cvt(unsafe {
+            let fd = unsafe {
                 ffi::socket(
                     ffi::AF_NETLINK,
                     ffi::SOCK_DGRAM | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
                     ffi::NETLINK_KOBJECT_UEVENT,
                 )
-            })?;
+            }?;
             // SAFETY: fd is uniquely owned after a successful socket call.
             let file = unsafe { File::from_raw_fd(fd) };
             let address = ffi::SockaddrNl {
@@ -998,9 +1001,7 @@ pub mod uevent {
                 groups: 1,
             };
             // SAFETY: address is a live sockaddr_nl of the length passed.
-            ffi::cvt(unsafe {
-                ffi::bind(fd, &address, std::mem::size_of::<ffi::SockaddrNl>() as u32)
-            })?;
+            unsafe { ffi::bind(fd, &address, std::mem::size_of::<ffi::SockaddrNl>() as u32) }?;
             Ok(Self { file })
         }
 
@@ -1041,7 +1042,7 @@ pub mod time {
         };
         // SAFETY: clock_gettime writes one timespec to a valid pointer.
         // CLOCK_MONOTONIC always exists on Linux, so it cannot fail.
-        unsafe { ffi::clock_gettime(ffi::CLOCK_MONOTONIC, &mut now) };
+        let _ = unsafe { ffi::clock_gettime(ffi::CLOCK_MONOTONIC, &mut now) };
         std::time::Duration::new(
             u64::try_from(now.seconds).unwrap_or(0),
             u32::try_from(now.nanoseconds).unwrap_or(0),
@@ -1053,8 +1054,13 @@ pub mod time {
         // /etc/localtime changed, so a new time zone applies at once.
         // SAFETY: tzset takes no arguments and updates libc's zone state.
         unsafe { ffi::tzset() };
-        // SAFETY: time accepts a null output pointer.
-        let timestamp = unsafe { ffi::time(std::ptr::null_mut()) };
+        let mut now = ffi::Timespec {
+            seconds: 0,
+            nanoseconds: 0,
+        };
+        // SAFETY: clock_gettime writes one timespec to a valid pointer.
+        unsafe { ffi::clock_gettime(ffi::CLOCK_REALTIME, &mut now) }.ok()?;
+        let timestamp = now.seconds;
         let mut local = std::mem::MaybeUninit::<ffi::Tm>::uninit();
         // SAFETY: localtime_r initializes `local` from a valid time_t value.
         if unsafe { ffi::localtime_r(&timestamp, local.as_mut_ptr()) }.is_null() {
@@ -1087,7 +1093,7 @@ mod tests {
         let mut taken = crate::net::take_inherited_stream(fd).unwrap();
         // SAFETY: F_GETFD reads descriptor flags.
         assert_ne!(
-            unsafe { ffi::fcntl(taken.as_raw_fd(), 1) } & 1,
+            unsafe { ffi::fcntl(taken.as_raw_fd(), ffi::F_GETFD, 0) }.unwrap() & 1,
             0,
             "close-on-exec"
         );
@@ -1151,8 +1157,8 @@ mod tests {
 
     #[test]
     fn cvt_preserves_success() {
-        assert_eq!(ffi::cvt(7).unwrap(), 7);
-        assert!(ffi::cvt(-1).is_err());
+        assert_eq!(ffi::cvt_syscall(7).unwrap(), 7);
+        assert!(ffi::cvt_syscall(-1).is_err());
     }
 
     #[test]
@@ -1246,18 +1252,11 @@ mod tests {
 
     #[test]
     fn spawn_resets_blocked_signal_mask_in_child() {
-        let mut blocked = ffi::SigSet { bits: [0; 16] };
-        let mut previous = ffi::SigSet { bits: [0; 16] };
+        let blocked = (1u64 << 0) | (1u64 << 1) | (1u64 << 14);
+        let mut previous = 0u64;
         // SAFETY: block SIGTERM/SIGINT/SIGHUP on this test thread, then restore.
         unsafe {
-            ffi::sigemptyset(&mut blocked);
-            ffi::sigaddset(&mut blocked, 1);
-            ffi::sigaddset(&mut blocked, 2);
-            ffi::sigaddset(&mut blocked, 15);
-            assert_eq!(
-                ffi::pthread_sigmask(ffi::SIG_BLOCK, &blocked, &mut previous),
-                0
-            );
+            ffi::rt_sigprocmask(ffi::SIG_BLOCK, &blocked, &mut previous).unwrap();
         }
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "grep '^SigBlk:' /proc/self/status"])
@@ -1273,7 +1272,7 @@ mod tests {
         child.wait().unwrap();
         // SAFETY: restore the thread's original signal mask.
         unsafe {
-            ffi::pthread_sigmask(ffi::SIG_SETMASK, &previous, std::ptr::null_mut());
+            ffi::rt_sigprocmask(ffi::SIG_SETMASK, &previous, std::ptr::null_mut()).unwrap();
         }
         assert_eq!(out.trim(), "SigBlk:\t0000000000000000");
     }
@@ -1290,16 +1289,12 @@ mod tests {
     fn prefer_efficiency_cores_and_spawn_restores_child_affinity() {
         let mut original = ffi::CpuSet::empty();
         // SAFETY: reading the test thread's current affinity mask.
-        assert_eq!(
-            unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut original) },
-            0
-        );
+        unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut original) }
+            .unwrap();
         let pinned = process::prefer_efficiency_cores().unwrap();
         let mut after = ffi::CpuSet::empty();
-        assert_eq!(
-            unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut after) },
-            0
-        );
+        unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut after) }
+            .unwrap();
         if pinned {
             assert_ne!(after, original);
             assert!(!after.is_empty());
@@ -1360,6 +1355,43 @@ mod tests {
         assert!((1..=12).contains(&now.month) && (1..=31).contains(&now.day));
         assert!(now.hour < 24 && now.minute < 60 && now.year >= 2024);
     }
+
+    #[test]
+    fn statvfs_and_kernel_uapi_layouts_match_x86_64() {
+        assert_eq!(std::mem::size_of::<ffi::Statfs>(), 120);
+        assert_eq!(std::mem::size_of::<ffi::UtsName>(), 390);
+        let space = fs::statvfs(std::path::Path::new("/")).unwrap();
+        assert!(space.total_bytes > 0);
+    }
+
+    #[test]
+    fn pty_spawns_and_reads_output_via_direct_ptmx_ioctls() {
+        use std::io::Read as _;
+        let pty = pty::Pty::spawn(
+            c"/bin/sh",
+            &[c"sh", c"-c", c"printf '%s' \"$CRYSTAL_PTY_TEST\""],
+            &[(c"CRYSTAL_PTY_TEST", c"ok-direct")],
+        )
+        .unwrap();
+        pty.resize(80, 24, 0, 0).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && !out.ends_with(b"ok-direct") {
+            match pty.master().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut fds = [crate::poll::PollFd::readable(std::os::fd::AsFd::as_fd(
+                        pty.master(),
+                    ))];
+                    let _ = poll::wait(&mut fds, Some(std::time::Duration::from_millis(50)));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(out, b"ok-direct");
+    }
 }
 
 #[cfg(test)]
@@ -1393,6 +1425,7 @@ mod directory_watcher_tests {
     }
 }
 
+pub mod alsa;
 pub mod auth;
 pub mod power;
 pub mod rfkill;

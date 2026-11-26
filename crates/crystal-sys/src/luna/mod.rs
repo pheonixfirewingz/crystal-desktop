@@ -36,8 +36,14 @@ pub mod fs {
     }
 
     impl MappedFile {
+        /// Gap: `MEMORY_MAP` of a file object, read-only and shared through
+        /// the page cache. Until it exists this fails, and callers read the
+        /// file instead (PORTING.md).
         pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
-            luna_gap!("MEMORY_MAP of a file object, read-only and shared through the page cache")
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "crystal-sys LunaOS backend: no file mappings",
+            ))
         }
 
         pub fn bytes(&self) -> &[u8] {
@@ -62,6 +68,10 @@ pub mod fs {
 
     pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
         luna_gap!("POSIX execute permission bits reported through std::fs::Metadata")
+    }
+
+    pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
+        luna_gap!("object owner and POSIX write bits reported through std::fs::Metadata")
     }
 
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
@@ -111,7 +121,13 @@ pub mod net {
     }
 
     pub fn take_inherited_stream(fd: crate::fd::RawFd) -> io::Result<UnixStream> {
-        luna_gap!("adopting a socket handle inherited from the parent task")
+        use crate::fd::FromRawFd;
+        // Through the unix-family std this module assumes: duplicate the
+        // inherited descriptor close-on-exec, then close the original.
+        // SAFETY: the parent handed this process `fd`; the caller
+        // (`crate::net::take_inherited_stream`) takes each one once.
+        let inherited = unsafe { UnixStream::from_raw_fd(fd) };
+        inherited.try_clone()
     }
 
     pub fn peer_pid(_stream: &UnixStream) -> Option<u32> {
@@ -793,6 +809,41 @@ pub mod route {
     }
     pub fn hostname() -> io::Result<String> {
         luna_gap!("reading the hostname")
+    }
+}
+
+pub mod alsa {
+    use std::io;
+    pub struct ControlMonitor {
+        _private: (),
+    }
+    impl std::os::fd::AsFd for ControlMonitor {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a waitable audio mixer notification descriptor")
+        }
+    }
+    impl ControlMonitor {
+        pub fn open(_card: u32) -> io::Result<Self> {
+            luna_gap!("audio mixer change notifications")
+        }
+        pub fn drain(&mut self) -> io::Result<bool> {
+            luna_gap!("draining audio mixer notifications")
+        }
+    }
+    pub fn cards() -> io::Result<Vec<crate::alsa::MixerCard>> {
+        luna_gap!("direct audio hardware mixer enumeration")
+    }
+    pub fn set_playback_volume(_card: u32, _percent: u32) -> io::Result<()> {
+        luna_gap!("setting audio playback volume")
+    }
+    pub fn set_playback_muted(_card: u32, _muted: bool) -> io::Result<()> {
+        luna_gap!("setting audio playback mute")
+    }
+    pub fn set_capture_volume(_card: u32, _percent: u32) -> io::Result<()> {
+        luna_gap!("setting audio capture volume")
+    }
+    pub fn set_capture_muted(_card: u32, _muted: bool) -> io::Result<()> {
+        luna_gap!("setting audio capture mute")
     }
 }
 

@@ -44,6 +44,17 @@ const GLOBAL_PRESENTATION: u32 = 14;
 const GLOBAL_WM_DIALOG: u32 = 15;
 const GLOBAL_TOPLEVEL_ICON: u32 = 16;
 const GLOBAL_TOPLEVEL_DRAG: u32 = 17;
+const GLOBAL_FRACTIONAL_SCALE: u32 = 18;
+const GLOBAL_SINGLE_PIXEL_BUFFER: u32 = 19;
+const GLOBAL_CURSOR_SHAPE: u32 = 20;
+const GLOBAL_XDG_ACTIVATION: u32 = 21;
+const GLOBAL_PRIMARY_SELECTION: u32 = 22;
+const GLOBAL_TEXT_INPUT: u32 = 23;
+const GLOBAL_IDLE_INHIBIT: u32 = 24;
+const GLOBAL_RELATIVE_POINTER: u32 = 25;
+const GLOBAL_POINTER_CONSTRAINTS: u32 = 26;
+const GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT: u32 = 27;
+const GLOBAL_LINUX_DRM_SYNCOBJ: u32 = 28;
 /// `zwp_linux_dmabuf_v1` version 4 adds format feedback; 3 lists formats.
 const LINUX_DMABUF_VERSION: u32 = 4;
 /// Client dma-bufs are capped like SHM buffers.
@@ -207,6 +218,10 @@ enum RoutedInput {
         axis: u32,
         value: f64,
     },
+    RelativePointerMotion {
+        dx: f64,
+        dy: f64,
+    },
     KeyboardEnter {
         surface: u32,
     },
@@ -369,6 +384,7 @@ struct InputHub {
     keyboard_grab: Option<(u64, u32)>,
     terminal_requested: bool,
     files_requested: bool,
+    browser_requested: bool,
     active_panel: Option<u32>,
     panel_requests: VecDeque<u32>,
     /// Volume, microphone, and backlight key presses for the shell.
@@ -390,6 +406,18 @@ struct InputHub {
     home_swipe: Option<(f64, f64)>,
     /// Last locked modifiers (Caps Lock / Num Lock) for synthetic paste.
     locked_modifiers: u32,
+    /// Client-requested cursor shape (`wp_cursor_shape_device_v1.set_shape`).
+    client_cursor_shape: Option<(u64, CursorShape)>,
+    /// Active `zwp_idle_inhibitor_v1` objects: `(client_id, inhibitor_id, surface_id)`.
+    idle_inhibitors: Vec<(u64, u32, u32)>,
+    /// Surfaces inhibiting compositor keyboard shortcuts: `(client_id, surface_id)`.
+    shortcut_inhibitors: HashSet<(u64, u32)>,
+    /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
+    pointer_lock: Option<(u64, u32)>,
+    /// Valid `xdg_activation_v1` tokens waiting to be consumed.
+    activation_tokens: HashSet<String>,
+    /// Counter for generating unique `xdg_activation_v1` token strings.
+    next_activation_token: u64,
 }
 
 const MAX_CLIPBOARD_HISTORY: usize = 25;
@@ -483,13 +511,24 @@ enum ClipboardEvent {
     Finished {
         source: u32,
     },
+    PrimarySelection(Option<SelectionDescriptor>),
+    PrimaryCancelled {
+        source: u32,
+    },
+    PrimarySend {
+        source: u32,
+        mime_type: String,
+        fd: OwnedFd,
+    },
 }
 
 #[derive(Default)]
 struct ClipboardHub {
     devices: HashSet<u64>,
+    primary_devices: HashSet<u64>,
     queues: HashMap<u64, VecDeque<ClipboardEvent>>,
     selection: Option<SelectionDescriptor>,
+    primary_selection: Option<SelectionDescriptor>,
     drag: Option<DragDescriptor>,
     history: Vec<ClipboardEntry>,
     next_entry_id: u64,
@@ -587,6 +626,25 @@ impl ClipboardHub {
                 .entry(peer)
                 .or_default()
                 .push_back(ClipboardEvent::Selection(None));
+        }
+    }
+
+    fn clear_primary_selection(&mut self, client_id: u64, source_filter: Option<u32>) {
+        let Some(current) = self.primary_selection.as_ref() else {
+            return;
+        };
+        if current.client != client_id
+            || source_filter.is_some_and(|source| current.source != source)
+        {
+            return;
+        }
+        self.primary_selection = None;
+        let peers = self.primary_devices.iter().copied().collect::<Vec<_>>();
+        for peer in peers {
+            self.queues
+                .entry(peer)
+                .or_default()
+                .push_back(ClipboardEvent::PrimarySelection(None));
         }
     }
 }
@@ -1118,10 +1176,19 @@ impl InnerServer {
     /// and during a resize, otherwise the arrow.
     pub fn cursor_shape(&self) -> CursorShape {
         let hub = self.input.lock().unwrap();
-        hub.resizing
-            .map(|resize| resize.edges)
-            .or(hub.resize_hover)
-            .map_or(CursorShape::Arrow, ResizeEdges::cursor)
+        if let Some(edges) = hub.resizing.map(|resize| resize.edges).or(hub.resize_hover) {
+            return edges.cursor();
+        }
+        if let Some((client, shape)) = hub.client_cursor_shape
+            && hub.pointer_focus.is_some_and(|(focus, _)| focus == client)
+        {
+            return shape;
+        }
+        CursorShape::Arrow
+    }
+    /// Whether any client currently holds an active `zwp_idle_inhibitor_v1`.
+    pub fn idle_inhibited(&self) -> bool {
+        !self.input.lock().unwrap().idle_inhibitors.is_empty()
     }
     pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
         let now = Instant::now();
@@ -1448,6 +1515,10 @@ impl InnerServer {
     pub fn take_files_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().files_requested)
     }
+
+    pub fn take_browser_request(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().browser_requested)
+    }
     pub fn take_panel_request(&self) -> Option<u32> {
         self.input.lock().unwrap().panel_requests.pop_front()
     }
@@ -1479,6 +1550,18 @@ impl InnerServer {
         }
         match event {
             InputEvent::PointerMotion { x, y } => {
+                let dx = x - hub.pointer_x;
+                let dy = y - hub.pointer_y;
+                if let Some((lock_client, _)) = hub.pointer_lock {
+                    if dx != 0.0 || dy != 0.0 {
+                        queue_input(
+                            &mut hub,
+                            lock_client,
+                            RoutedInput::RelativePointerMotion { dx, dy },
+                        );
+                    }
+                    return;
+                }
                 hub.pointer_x = x;
                 hub.pointer_y = y;
                 if let Some((start_x, start_y)) = hub.home_swipe {
@@ -1657,6 +1740,13 @@ impl InnerServer {
                             y: local_y,
                         },
                     );
+                    if dx != 0.0 || dy != 0.0 {
+                        queue_input(
+                            &mut hub,
+                            client,
+                            RoutedInput::RelativePointerMotion { dx, dy },
+                        );
+                    }
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
@@ -2076,6 +2166,13 @@ impl InnerServer {
                 if matches!(key, 42 | 54) {
                     hub.shift_down = pressed;
                 }
+                if hub.keyboard_grab.is_none()
+                    && let Some(focused) = hub.keyboard_focus
+                    && hub.shortcut_inhibitors.contains(&focused)
+                {
+                    queue_input(&mut hub, focused.0, RoutedInput::Key { key, pressed });
+                    return;
+                }
                 if u16::try_from(key).is_ok_and(|key| crystal_sys::input::MEDIA_KEYS.contains(&key))
                 {
                     // The shell owns volume and brightness; windows never
@@ -2123,7 +2220,7 @@ impl InnerServer {
                         toggle_start(&mut hub, protocol::PANEL_START_SEARCH);
                         return;
                     }
-                    if key == 16 {
+                    if key == 16 || key == 20 {
                         close_panel(&mut hub);
                         hub.terminal_requested = true;
                         return;
@@ -2131,6 +2228,11 @@ impl InnerServer {
                     if key == 18 {
                         close_panel(&mut hub);
                         hub.files_requested = true;
+                        return;
+                    }
+                    if key == 48 {
+                        close_panel(&mut hub);
+                        hub.browser_requested = true;
                         return;
                     }
                     if key == 38 {
@@ -3070,8 +3172,12 @@ impl Drop for InnerServer {
 enum Object {
     Display,
     Registry,
-    Compositor,
-    Shm,
+    Compositor {
+        version: u32,
+    },
+    Shm {
+        version: u32,
+    },
     Region {
         rectangles: Vec<(i32, i32, u32, u32)>,
     },
@@ -3221,18 +3327,92 @@ enum Object {
         /// The attached xdg_toplevel and its offset from the pointer.
         attached: Option<(u32, i32, i32)>,
     },
+    Touch {
+        _version: u32,
+    },
+    FractionalScaleManager,
+    FractionalScale {
+        surface: u32,
+    },
+    SinglePixelBufferManager,
+    SinglePixelBuffer {
+        pixel: u32,
+        argb: bool,
+    },
+    CursorShapeManager {
+        version: u32,
+    },
+    CursorShapeDevice {
+        version: u32,
+    },
+    XdgActivation,
+    XdgActivationToken {
+        committed: bool,
+        app_id: Option<String>,
+        surface: Option<u32>,
+        serial: Option<u32>,
+    },
+    PrimarySelectionManager,
+    PrimarySelectionSource {
+        mime_types: Vec<String>,
+        used: bool,
+    },
+    PrimarySelectionDevice,
+    PrimarySelectionOffer {
+        source_client: u64,
+        source: u32,
+        mime_types: Vec<String>,
+    },
+    TextInputManager,
+    TextInput {
+        enabled: bool,
+        pending_enabled: bool,
+        serial: u32,
+    },
+    IdleInhibitManager,
+    IdleInhibitor {
+        _surface: u32,
+    },
+    RelativePointerManager,
+    RelativePointer,
+    PointerConstraints,
+    LockedPointer {
+        surface: u32,
+        _lifetime: u32,
+        active: bool,
+    },
+    ConfinedPointer {
+        surface: u32,
+        _lifetime: u32,
+        active: bool,
+    },
+    KeyboardShortcutsInhibitManager,
+    KeyboardShortcutsInhibitor {
+        surface: u32,
+    },
+    LinuxDrmSyncobjManager,
+    SyncobjSurface {
+        surface: u32,
+        acquire: Option<(u32, u64)>,
+        release: Option<(u32, u64)>,
+    },
+    SyncobjTimeline {
+        _fd: OwnedFd,
+    },
 }
 
 fn object_interface(object: &Object) -> &'static str {
     match object {
         Object::Display => "wl_display",
         Object::Registry => "wl_registry",
-        Object::Compositor => "wl_compositor",
-        Object::Shm => "wl_shm",
+        Object::Compositor { .. } => "wl_compositor",
+        Object::Shm { .. } => "wl_shm",
         Object::Region { .. } => "wl_region",
         Object::Surface { .. } => "wl_surface",
         Object::Pool { .. } => "wl_shm_pool",
-        Object::Buffer(_) | Object::DmabufBuffer(_) => "wl_buffer",
+        Object::Buffer(_) | Object::DmabufBuffer(_) | Object::SinglePixelBuffer { .. } => {
+            "wl_buffer"
+        }
         Object::Callback => "wl_callback",
         Object::XdgWmBase => "xdg_wm_base",
         Object::XdgPositioner(_) => "xdg_positioner",
@@ -3242,6 +3422,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::Seat { .. } => "wl_seat",
         Object::Pointer { .. } => "wl_pointer",
         Object::Keyboard { .. } => "wl_keyboard",
+        Object::Touch { .. } => "wl_touch",
         Object::Output { .. } => "wl_output",
         Object::Subcompositor => "wl_subcompositor",
         Object::Subsurface { .. } => "wl_subsurface",
@@ -3267,6 +3448,31 @@ fn object_interface(object: &Object) -> &'static str {
         Object::ToplevelIcon { .. } => "xdg_toplevel_icon_v1",
         Object::ToplevelDragManager => "xdg_toplevel_drag_manager_v1",
         Object::ToplevelDrag { .. } => "xdg_toplevel_drag_v1",
+        Object::FractionalScaleManager => "wp_fractional_scale_manager_v1",
+        Object::FractionalScale { .. } => "wp_fractional_scale_v1",
+        Object::SinglePixelBufferManager => "wp_single_pixel_buffer_manager_v1",
+        Object::CursorShapeManager { .. } => "wp_cursor_shape_manager_v1",
+        Object::CursorShapeDevice { .. } => "wp_cursor_shape_device_v1",
+        Object::XdgActivation => "xdg_activation_v1",
+        Object::XdgActivationToken { .. } => "xdg_activation_token_v1",
+        Object::PrimarySelectionManager => "zwp_primary_selection_device_manager_v1",
+        Object::PrimarySelectionSource { .. } => "zwp_primary_selection_source_v1",
+        Object::PrimarySelectionDevice => "zwp_primary_selection_device_v1",
+        Object::PrimarySelectionOffer { .. } => "zwp_primary_selection_offer_v1",
+        Object::TextInputManager => "zwp_text_input_manager_v3",
+        Object::TextInput { .. } => "zwp_text_input_v3",
+        Object::IdleInhibitManager => "zwp_idle_inhibit_manager_v1",
+        Object::IdleInhibitor { .. } => "zwp_idle_inhibitor_v1",
+        Object::RelativePointerManager => "zwp_relative_pointer_manager_v1",
+        Object::RelativePointer => "zwp_relative_pointer_v1",
+        Object::PointerConstraints => "zwp_pointer_constraints_v1",
+        Object::LockedPointer { .. } => "zwp_locked_pointer_v1",
+        Object::ConfinedPointer { .. } => "zwp_confined_pointer_v1",
+        Object::KeyboardShortcutsInhibitManager => "zwp_keyboard_shortcuts_inhibit_manager_v1",
+        Object::KeyboardShortcutsInhibitor { .. } => "zwp_keyboard_shortcuts_inhibitor_v1",
+        Object::LinuxDrmSyncobjManager => "wp_linux_drm_syncobj_manager_v1",
+        Object::SyncobjSurface { .. } => "wp_linux_drm_syncobj_surface_v1",
+        Object::SyncobjTimeline { .. } => "wp_linux_drm_syncobj_timeline_v1",
     }
 }
 
@@ -3620,6 +3826,14 @@ fn serve_client(
             let next = hub.wm.focused();
             set_keyboard_focus(&mut hub, next);
         }
+        hub.idle_inhibitors.retain(|&(c, _, _)| c != client_id);
+        hub.shortcut_inhibitors.retain(|&(c, _)| c != client_id);
+        if hub.pointer_lock.is_some_and(|(c, _)| c == client_id) {
+            hub.pointer_lock = None;
+        }
+        if hub.client_cursor_shape.is_some_and(|(c, _)| c == client_id) {
+            hub.client_cursor_shape = None;
+        }
         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
         hub.client_pids.remove(&client_id);
         if client_id == SHELL_CLIENT {
@@ -3628,8 +3842,10 @@ fn serve_client(
     }
     let mut clipboard = clipboard.lock().unwrap();
     clipboard.devices.remove(&client_id);
+    clipboard.primary_devices.remove(&client_id);
     clipboard.queues.remove(&client_id);
     clipboard.promote_or_clear_client_selection(client_id, None);
+    clipboard.clear_primary_selection(client_id, None);
     if clipboard.drag.as_ref().is_some_and(|drag| {
         drag.origin_client == client_id
             || drag.target.is_some_and(|(target, _)| target == client_id)
@@ -3840,17 +4056,17 @@ fn dispatch(
             let id = reader.uint()?;
             ensure_new_id(objects, id)?;
             let bound = match (name, interface.as_str()) {
-                (GLOBAL_COMPOSITOR, "wl_compositor") if (1..=4).contains(&version) => {
-                    Object::Compositor
+                (GLOBAL_COMPOSITOR, "wl_compositor") if (1..=6).contains(&version) => {
+                    Object::Compositor { version }
                 }
-                (GLOBAL_SHM, "wl_shm") if version == 1 => {
+                (GLOBAL_SHM, "wl_shm") if (1..=2).contains(&version) => {
                     connection.register_fd_event(id, 0, 1);
-                    Object::Shm
+                    Object::Shm { version }
                 }
                 (GLOBAL_XDG_WM_BASE, "xdg_wm_base") if (1..=6).contains(&version) => {
                     Object::XdgWmBase
                 }
-                (GLOBAL_SEAT, "wl_seat") if (1..=7).contains(&version) => Object::Seat { version },
+                (GLOBAL_SEAT, "wl_seat") if (1..=9).contains(&version) => Object::Seat { version },
                 (GLOBAL_OUTPUT, "wl_output") if (1..=4).contains(&version) => {
                     Object::Output { version }
                 }
@@ -3866,6 +4082,49 @@ fn dispatch(
                 }
                 (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1") if version == 1 => {
                     Object::ToplevelDragManager
+                }
+                (GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1") if version == 1 => {
+                    Object::FractionalScaleManager
+                }
+                (GLOBAL_SINGLE_PIXEL_BUFFER, "wp_single_pixel_buffer_manager_v1")
+                    if version == 1 =>
+                {
+                    Object::SinglePixelBufferManager
+                }
+                (GLOBAL_CURSOR_SHAPE, "wp_cursor_shape_manager_v1")
+                    if (1..=2).contains(&version) =>
+                {
+                    Object::CursorShapeManager { version }
+                }
+                (GLOBAL_XDG_ACTIVATION, "xdg_activation_v1") if version == 1 => {
+                    Object::XdgActivation
+                }
+                (GLOBAL_PRIMARY_SELECTION, "zwp_primary_selection_device_manager_v1")
+                    if version == 1 =>
+                {
+                    Object::PrimarySelectionManager
+                }
+                (GLOBAL_TEXT_INPUT, "zwp_text_input_manager_v3") if version == 1 => {
+                    Object::TextInputManager
+                }
+                (GLOBAL_IDLE_INHIBIT, "zwp_idle_inhibit_manager_v1") if version == 1 => {
+                    Object::IdleInhibitManager
+                }
+                (GLOBAL_RELATIVE_POINTER, "zwp_relative_pointer_manager_v1") if version == 1 => {
+                    Object::RelativePointerManager
+                }
+                (GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1") if version == 1 => {
+                    Object::PointerConstraints
+                }
+                (
+                    GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT,
+                    "zwp_keyboard_shortcuts_inhibit_manager_v1",
+                ) if version == 1 => Object::KeyboardShortcutsInhibitManager,
+                (GLOBAL_LINUX_DRM_SYNCOBJ, "wp_linux_drm_syncobj_manager_v1")
+                    if version == 1 && context.gpu.dmabuf.lock().unwrap().is_some() =>
+                {
+                    connection.register_fd_event(id, 2, 1);
+                    Object::LinuxDrmSyncobjManager
                 }
                 (GLOBAL_DATA_DEVICE_MANAGER, "wl_data_device_manager")
                     if (1..=3).contains(&version) =>
@@ -3911,7 +4170,7 @@ fn dispatch(
             match objects.get(&id) {
                 // The two formats every compositor must support; clients
                 // such as Mesa's software GL check for them.
-                Some(Object::Shm) => {
+                Some(Object::Shm { .. }) => {
                     connection.send(id, 0, Arguments::new().uint(0))?;
                     connection.send(id, 0, Arguments::new().uint(1))?;
                 }
@@ -3957,8 +4216,9 @@ fn dispatch(
                 _ => {}
             }
         }
-        Object::Compositor => match message.opcode {
+        Object::Compositor { version } => match message.opcode {
             0 => {
+                let comp_version = *version;
                 let id = read_new_id(&message.body, objects)?;
                 objects.insert(
                     id,
@@ -3971,6 +4231,12 @@ fn dispatch(
                         damage: None,
                     },
                 );
+                connection.register_interface(id, "wl_surface");
+                if comp_version >= 6 {
+                    // preferred_buffer_scale (op 2, int) + preferred_buffer_transform (op 3, uint)
+                    connection.send(id, 2, Arguments::new().int(1))?;
+                    connection.send(id, 3, Arguments::new().uint(0))?;
+                }
             }
             1 => {
                 let id = read_new_id(&message.body, objects)?;
@@ -3983,29 +4249,33 @@ fn dispatch(
             }
             _ => return Err(protocol_error("invalid wl_compositor opcode")),
         },
-        Object::Shm => {
-            if message.opcode != 0 {
-                return Err(protocol_error("invalid wl_shm opcode"));
+        Object::Shm { version } => match (message.opcode, *version) {
+            (0, _) => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let size = reader.int()?;
+                ensure_new_id(objects, id)?;
+                if size <= 0 || size as usize > MAX_BUFFER_BYTES {
+                    return Err(protocol_error("invalid SHM pool size"));
+                }
+                let fd = message
+                    .fds
+                    .pop()
+                    .ok_or_else(|| protocol_error("SHM pool missing fd"))?;
+                objects.insert(
+                    id,
+                    Object::Pool {
+                        file: File::from(fd),
+                        size: size as usize,
+                    },
+                );
             }
-            let mut reader = Reader::new(&message.body);
-            let id = reader.uint()?;
-            let size = reader.int()?;
-            ensure_new_id(objects, id)?;
-            if size <= 0 || size as usize > MAX_BUFFER_BYTES {
-                return Err(protocol_error("invalid SHM pool size"));
+            (1, version) if version >= 2 => {
+                objects.remove(&message.sender_id);
+                connection.unregister_interface(message.sender_id);
             }
-            let fd = message
-                .fds
-                .pop()
-                .ok_or_else(|| protocol_error("SHM pool missing fd"))?;
-            objects.insert(
-                id,
-                Object::Pool {
-                    file: File::from(fd),
-                    size: size as usize,
-                },
-            );
-        }
+            _ => return Err(protocol_error("invalid wl_shm opcode")),
+        },
         Object::Pool { file, size } => match message.opcode {
             0 => {
                 let pool_file = file.try_clone()?;
@@ -4101,6 +4371,12 @@ fn dispatch(
                         }
                         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                     }
+                    hub.idle_inhibitors
+                        .retain(|&(c, _, s)| !(c == context.client_id && s == id));
+                    hub.shortcut_inhibitors.remove(&(context.client_id, id));
+                    if hub.pointer_lock == Some((context.client_id, id)) {
+                        hub.pointer_lock = None;
+                    }
                 }
                 retire_dmabuf(context, id, None);
                 let mut clipboard = context.clipboard.lock().unwrap();
@@ -4178,6 +4454,26 @@ fn dispatch(
                     return Err(protocol_error("invalid surface role"));
                 }
                 let surface_id = message.sender_id;
+                // Validate and clear pending wp_linux_drm_syncobj_surface_v1 points.
+                for object in objects.values_mut() {
+                    if let Object::SyncobjSurface {
+                        surface,
+                        acquire,
+                        release,
+                    } = object
+                        && *surface == surface_id
+                    {
+                        if let (Some(a), Some(r)) = (*acquire, *release)
+                            && a == r
+                        {
+                            return Err(protocol_error(
+                                "syncobj acquire and release points conflict",
+                            ));
+                        }
+                        *acquire = None;
+                        *release = None;
+                    }
+                }
                 if let Some(region) = context.pending_input_regions.remove(&surface_id) {
                     match region {
                         Some(region) => context.input_regions.insert(surface_id, region),
@@ -4237,27 +4533,36 @@ fn dispatch(
                     && let Some((toplevel, serial)) = context.initial_configures.remove(&xdg)
                 {
                     let transient = transient_of(objects, toplevel).0.is_some();
-                    let (width, height) = {
+                    let (width, height, tiled) = {
                         let input = context.input.lock().unwrap();
                         if transient && !input.wm.is_phone() {
                             // Dialogs float at the size they choose.
-                            (0, 0)
+                            (0, 0, false)
                         } else {
-                            configured_size_for_new_window(
+                            let (w, h) = configured_size_for_new_window(
                                 &input.wm,
                                 unpack_size(context.output_size.load(Ordering::Acquire)),
                                 (input.reserved_top, input.reserved_bottom),
                                 !context.server_decorated.contains(&toplevel),
-                            )
+                            );
+                            let tiled = !input.wm.is_phone()
+                                && input.wm.layout_mode() == LayoutMode::Tiling;
+                            (w, h, tiled)
                         }
                     };
+                    let mut states = Vec::new();
+                    if tiled {
+                        for state in 5u32..=8 {
+                            states.extend(state.to_ne_bytes());
+                        }
+                    }
                     connection.send(
                         toplevel,
                         0,
                         Arguments::new()
                             .int(width as i32)
                             .int(height as i32)
-                            .array(&[]),
+                            .array(&states),
                     )?;
                     connection.send(xdg, 0, Arguments::new().uint(serial))?;
                 }
@@ -4309,7 +4614,7 @@ fn dispatch(
             }
             _ => return Err(protocol_error("invalid wl_surface opcode")),
         },
-        Object::Buffer(_) => {
+        Object::Buffer(_) | Object::SinglePixelBuffer { .. } => {
             if message.opcode == 0 {
                 objects.remove(&message.sender_id);
             } else {
@@ -4753,11 +5058,22 @@ fn dispatch(
                     },
                 );
             }
+            (2, version) => {
+                let id = read_new_id(&message.body, objects)?;
+                objects.insert(id, Object::Touch { _version: version });
+            }
             (3, _) => {
                 objects.remove(&message.sender_id);
             }
             _ => return Err(protocol_error("unsupported wl_seat request")),
         },
+        Object::Touch { .. } => {
+            if message.opcode == 0 {
+                objects.remove(&message.sender_id);
+            } else {
+                return Err(protocol_error("unsupported wl_touch request"));
+            }
+        }
         Object::Pointer { .. } => match message.opcode {
             0 => {
                 let mut reader = Reader::new(&message.body);
@@ -4829,6 +5145,10 @@ fn dispatch(
                         synchronized: true,
                     },
                 );
+                // If the client committed a buffer to this wl_surface before
+                // assigning the subsurface role (Firefox/Tor Browser), drop
+                // any premature window-manager tile entry it created.
+                unmap_surface(context, surface);
             }
             _ => return Err(protocol_error("invalid wl_subcompositor opcode")),
         },
@@ -6068,6 +6388,787 @@ fn dispatch(
         | Object::DmabufParams { .. }
         | Object::DmabufFeedback
         | Object::DmabufBuffer(_) => dispatch_dmabuf(connection, objects, message, context)?,
+        Object::FractionalScaleManager
+        | Object::FractionalScale { .. }
+        | Object::SinglePixelBufferManager
+        | Object::CursorShapeManager { .. }
+        | Object::CursorShapeDevice { .. }
+        | Object::XdgActivation
+        | Object::XdgActivationToken { .. }
+        | Object::PrimarySelectionManager
+        | Object::PrimarySelectionSource { .. }
+        | Object::PrimarySelectionDevice
+        | Object::PrimarySelectionOffer { .. }
+        | Object::TextInputManager
+        | Object::TextInput { .. }
+        | Object::IdleInhibitManager
+        | Object::IdleInhibitor { .. }
+        | Object::RelativePointerManager
+        | Object::RelativePointer
+        | Object::PointerConstraints
+        | Object::LockedPointer { .. }
+        | Object::ConfinedPointer { .. }
+        | Object::KeyboardShortcutsInhibitManager
+        | Object::KeyboardShortcutsInhibitor { .. }
+        | Object::LinuxDrmSyncobjManager
+        | Object::SyncobjSurface { .. }
+        | Object::SyncobjTimeline { .. } => {
+            dispatch_extension(connection, objects, message, context)?;
+        }
+    }
+    Ok(())
+}
+
+fn cursor_shape_from_protocol(shape: u32) -> CursorShape {
+    match shape {
+        // e_resize, w_resize, ew_resize, col_resize
+        18 | 25 | 26 | 30 => CursorShape::ResizeHorizontal,
+        // n_resize, s_resize, ns_resize, row_resize
+        19 | 22 | 27 | 31 => CursorShape::ResizeVertical,
+        // nw_resize, se_resize, nwse_resize
+        21 | 23 | 29 => CursorShape::ResizeDiagonalDown,
+        // ne_resize, sw_resize, nesw_resize
+        20 | 24 | 28 => CursorShape::ResizeDiagonalUp,
+        _ => CursorShape::Arrow,
+    }
+}
+
+fn dispatch_extension(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match (objects.get(&id), message.opcode) {
+        // wp_fractional_scale_manager_v1
+        (Some(Object::FractionalScaleManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::FractionalScaleManager), 1) => {
+            let new_id = reader.uint()?;
+            let surface = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("fractional scale target is not a surface"));
+            }
+            if objects.values().any(|obj| {
+                matches!(obj, Object::FractionalScale { surface: existing } if *existing == surface)
+            }) {
+                return Err(protocol_error("surface already has a fractional scale"));
+            }
+            objects.insert(new_id, Object::FractionalScale { surface });
+            connection.register_interface(new_id, "wp_fractional_scale_v1");
+            // 120 = 1.0x scale (denominator is 120 per spec).
+            connection.send(new_id, 0, Arguments::new().uint(120))?;
+        }
+        (Some(Object::FractionalScale { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+
+        // wp_single_pixel_buffer_manager_v1
+        (Some(Object::SinglePixelBufferManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::SinglePixelBufferManager), 1) => {
+            let new_id = reader.uint()?;
+            let r = reader.uint()?;
+            let g = reader.uint()?;
+            let b = reader.uint()?;
+            let a = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            let a8 = a >> 24;
+            let r8 = r >> 24;
+            let g8 = g >> 24;
+            let b8 = b >> 24;
+            let pixel = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+            objects.insert(
+                new_id,
+                Object::SinglePixelBuffer {
+                    pixel,
+                    argb: a8 < 255,
+                },
+            );
+            connection.register_interface(new_id, "wl_buffer");
+        }
+
+        // wp_cursor_shape_manager_v1 & wp_cursor_shape_device_v1
+        (Some(Object::CursorShapeManager { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::CursorShapeManager { version }), 1) => {
+            let version = *version;
+            let new_id = reader.uint()?;
+            let pointer = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&pointer), Some(Object::Pointer { .. })) {
+                return Err(protocol_error("cursor shape target is not a wl_pointer"));
+            }
+            objects.insert(new_id, Object::CursorShapeDevice { version });
+            connection.register_interface(new_id, "wp_cursor_shape_device_v1");
+        }
+        (Some(Object::CursorShapeManager { version }), 2) => {
+            // get_tablet_tool_v2: no tablet tool exists, create an inert device.
+            let version = *version;
+            let new_id = reader.uint()?;
+            let _tablet_tool = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            objects.insert(new_id, Object::CursorShapeDevice { version });
+            connection.register_interface(new_id, "wp_cursor_shape_device_v1");
+        }
+        (Some(Object::CursorShapeDevice { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::CursorShapeDevice { version }), 1) => {
+            let max_shape = if *version >= 2 { 36 } else { 34 };
+            let _serial = reader.uint()?;
+            let shape = reader.uint()?;
+            if !(1..=max_shape).contains(&shape) {
+                return Err(protocol_error("invalid cursor shape"));
+            }
+            let mapped = cursor_shape_from_protocol(shape);
+            let mut hub = context.input.lock().unwrap();
+            if hub
+                .pointer_focus
+                .is_some_and(|(focus_client, _)| focus_client == context.client_id)
+            {
+                hub.client_cursor_shape = Some((context.client_id, mapped));
+            }
+        }
+
+        // xdg_activation_v1 & xdg_activation_token_v1
+        (Some(Object::XdgActivation), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::XdgActivation), 1) => {
+            let new_id = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            objects.insert(
+                new_id,
+                Object::XdgActivationToken {
+                    committed: false,
+                    app_id: None,
+                    surface: None,
+                    serial: None,
+                },
+            );
+            connection.register_interface(new_id, "xdg_activation_token_v1");
+        }
+        (Some(Object::XdgActivation), 2) => {
+            let token = reader.string()?.to_owned();
+            let surface = reader.uint()?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("activation target is not a wl_surface"));
+            }
+            let output = unpack_size(context.output_size.load(Ordering::Acquire));
+            let now = Instant::now();
+            let mut surfaces = context.shared.lock().unwrap();
+            let mut hub = context.input.lock().unwrap();
+            if hub.activation_tokens.remove(&token) {
+                let target = (context.client_id, surface);
+                if hub.wm.window(target).is_some() {
+                    let reserved = (hub.reserved_top, hub.reserved_bottom);
+                    if let Some(w) = hub.wm.window_mut(target) {
+                        w.minimized = false;
+                        let ws = w.workspace;
+                        if ws != hub.active_workspace {
+                            hub.wm.set_workspace(ws, output, reserved, now);
+                            hub.active_workspace = hub.wm.active_workspace();
+                        }
+                    }
+                    if let Some(snapshot) = surfaces
+                        .iter_mut()
+                        .find(|s| s.client_id == target.0 && s.surface_id == target.1)
+                    {
+                        snapshot.minimized = false;
+                    }
+                    hub.wm.set_focused(Some(target));
+                    set_keyboard_focus(&mut hub, Some(target));
+                    sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                }
+            }
+        }
+        (Some(Object::XdgActivationToken { .. }), 0) => {
+            let serial = reader.uint()?;
+            let seat = reader.uint()?;
+            if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
+                return Err(protocol_error("activation token seat is invalid"));
+            }
+            if let Some(Object::XdgActivationToken {
+                committed,
+                serial: slot,
+                ..
+            }) = objects.get_mut(&id)
+            {
+                if *committed {
+                    return Err(protocol_error("activation token already used"));
+                }
+                *slot = Some(serial);
+            }
+        }
+        (Some(Object::XdgActivationToken { .. }), 1) => {
+            let app_id = reader.string()?.to_owned();
+            if let Some(Object::XdgActivationToken {
+                committed,
+                app_id: slot,
+                ..
+            }) = objects.get_mut(&id)
+            {
+                if *committed {
+                    return Err(protocol_error("activation token already used"));
+                }
+                *slot = Some(app_id);
+            }
+        }
+        (Some(Object::XdgActivationToken { .. }), 2) => {
+            let surface = reader.uint()?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("activation token surface is invalid"));
+            }
+            if let Some(Object::XdgActivationToken {
+                committed,
+                surface: slot,
+                ..
+            }) = objects.get_mut(&id)
+            {
+                if *committed {
+                    return Err(protocol_error("activation token already used"));
+                }
+                *slot = Some(surface);
+            }
+        }
+        (Some(Object::XdgActivationToken { .. }), 3) => {
+            if let Some(Object::XdgActivationToken { committed, .. }) = objects.get_mut(&id) {
+                if *committed {
+                    return Err(protocol_error("activation token already used"));
+                }
+                *committed = true;
+            }
+            let token = {
+                let mut hub = context.input.lock().unwrap();
+                hub.next_activation_token = hub.next_activation_token.wrapping_add(1).max(1);
+                let token = format!(
+                    "crystal-act-{}-{}",
+                    context.client_id, hub.next_activation_token
+                );
+                if hub.activation_tokens.len() >= 128 {
+                    hub.activation_tokens.clear();
+                }
+                hub.activation_tokens.insert(token.clone());
+                token
+            };
+            connection.send(id, 0, Arguments::new().string(&token))?;
+        }
+        (Some(Object::XdgActivationToken { .. }), 4) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+
+        // zwp_primary_selection_device_manager_v1 & friends
+        (Some(Object::PrimarySelectionManager), 0) => {
+            let new_id = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            objects.insert(
+                new_id,
+                Object::PrimarySelectionSource {
+                    mime_types: Vec::new(),
+                    used: false,
+                },
+            );
+            connection.register_interface(new_id, "zwp_primary_selection_source_v1");
+        }
+        (Some(Object::PrimarySelectionManager), 1) => {
+            let new_id = reader.uint()?;
+            let seat = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
+                return Err(protocol_error("primary selection seat is invalid"));
+            }
+            objects.insert(new_id, Object::PrimarySelectionDevice);
+            connection.register_interface(new_id, "zwp_primary_selection_device_v1");
+            let focused = {
+                let hub = context.input.lock().unwrap();
+                hub.keyboard_grab
+                    .or(hub.keyboard_focus)
+                    .is_some_and(|(client, _)| client == context.client_id)
+            };
+            let mut clipboard = context.clipboard.lock().unwrap();
+            clipboard.primary_devices.insert(context.client_id);
+            if focused && clipboard.primary_selection.is_some() {
+                let selection = clipboard.primary_selection.clone();
+                clipboard
+                    .queues
+                    .entry(context.client_id)
+                    .or_default()
+                    .push_back(ClipboardEvent::PrimarySelection(selection));
+            }
+        }
+        (Some(Object::PrimarySelectionManager), 2) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::PrimarySelectionSource { .. }), 0) => {
+            let mime_type = reader.string()?.to_owned();
+            if let Some(Object::PrimarySelectionSource { mime_types, .. }) = objects.get_mut(&id) {
+                if mime_type.is_empty() || mime_type.len() > 256 || mime_types.len() >= 64 {
+                    return Err(protocol_error("invalid primary selection MIME type"));
+                }
+                if !mime_types.iter().any(|existing| existing == &mime_type) {
+                    mime_types.push(mime_type);
+                }
+            }
+        }
+        (Some(Object::PrimarySelectionSource { .. }), 1) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+            let mut clipboard = context.clipboard.lock().unwrap();
+            clipboard.clear_primary_selection(context.client_id, Some(id));
+        }
+        (Some(Object::PrimarySelectionDevice), 0) => {
+            let source = reader.uint()?;
+            let _serial = reader.uint()?;
+            let selection = if source == 0 {
+                None
+            } else {
+                let Some(Object::PrimarySelectionSource { mime_types, used }) =
+                    objects.get_mut(&source)
+                else {
+                    return Err(protocol_error("primary selection source is invalid"));
+                };
+                if *used {
+                    return Err(protocol_error("primary selection source already used"));
+                }
+                *used = true;
+                if mime_types.is_empty() {
+                    None
+                } else {
+                    Some(SelectionDescriptor {
+                        client: context.client_id,
+                        source,
+                        mime_types: mime_types.clone(),
+                        actions: 0,
+                        compositor_text: None,
+                    })
+                }
+            };
+            let mut clipboard = context.clipboard.lock().unwrap();
+            if let Some(previous) = clipboard.primary_selection.as_ref()
+                && selection.as_ref().is_none_or(|next| {
+                    next.client != previous.client || next.source != previous.source
+                })
+            {
+                let previous = previous.clone();
+                clipboard
+                    .queues
+                    .entry(previous.client)
+                    .or_default()
+                    .push_back(ClipboardEvent::PrimaryCancelled {
+                        source: previous.source,
+                    });
+            }
+            clipboard.primary_selection = selection.clone();
+            let peers = clipboard
+                .primary_devices
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            for peer in peers {
+                clipboard
+                    .queues
+                    .entry(peer)
+                    .or_default()
+                    .push_back(ClipboardEvent::PrimarySelection(selection.clone()));
+            }
+        }
+        (Some(Object::PrimarySelectionDevice), 1) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::PrimarySelectionOffer { .. }), 0) => {
+            let mime_type = reader.string()?.to_owned();
+            let fd = message
+                .fds
+                .pop()
+                .ok_or_else(|| protocol_error("primary selection receive missing fd"))?;
+            if let Some(Object::PrimarySelectionOffer {
+                source_client,
+                source,
+                mime_types,
+            }) = objects.get(&id)
+                && mime_types.iter().any(|existing| existing == &mime_type)
+            {
+                let mut clipboard = context.clipboard.lock().unwrap();
+                clipboard
+                    .queues
+                    .entry(*source_client)
+                    .or_default()
+                    .push_back(ClipboardEvent::PrimarySend {
+                        source: *source,
+                        mime_type,
+                        fd,
+                    });
+            }
+        }
+        (Some(Object::PrimarySelectionOffer { .. }), 1) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+
+        // zwp_text_input_manager_v3 & zwp_text_input_v3
+        (Some(Object::TextInputManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::TextInputManager), 1) => {
+            let new_id = reader.uint()?;
+            let seat = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
+                return Err(protocol_error("text input seat is invalid"));
+            }
+            objects.insert(
+                new_id,
+                Object::TextInput {
+                    enabled: false,
+                    pending_enabled: false,
+                    serial: 0,
+                },
+            );
+            connection.register_interface(new_id, "zwp_text_input_v3");
+            let focused = {
+                let hub = context.input.lock().unwrap();
+                hub.keyboard_grab
+                    .or(hub.keyboard_focus)
+                    .filter(|(c, _)| *c == context.client_id)
+                    .map(|(_, s)| s)
+            };
+            if let Some(surface) = focused {
+                connection.send(new_id, 0, Arguments::new().object(surface))?;
+            }
+        }
+        (Some(Object::TextInput { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::TextInput { .. }), 1) => {
+            if let Some(Object::TextInput {
+                pending_enabled, ..
+            }) = objects.get_mut(&id)
+            {
+                *pending_enabled = true;
+            }
+        }
+        (Some(Object::TextInput { .. }), 2) => {
+            if let Some(Object::TextInput {
+                pending_enabled, ..
+            }) = objects.get_mut(&id)
+            {
+                *pending_enabled = false;
+            }
+        }
+        (Some(Object::TextInput { .. }), 3) => {
+            let _text = reader.string()?;
+            let _cursor = reader.int()?;
+            let _anchor = reader.int()?;
+        }
+        (Some(Object::TextInput { .. }), 4) => {
+            let _cause = reader.uint()?;
+        }
+        (Some(Object::TextInput { .. }), 5) => {
+            let _hint = reader.uint()?;
+            let _purpose = reader.uint()?;
+        }
+        (Some(Object::TextInput { .. }), 6) => {
+            let _x = reader.int()?;
+            let _y = reader.int()?;
+            let _w = reader.int()?;
+            let _h = reader.int()?;
+        }
+        (Some(Object::TextInput { .. }), 7) => {
+            if let Some(Object::TextInput {
+                enabled,
+                pending_enabled,
+                serial,
+            }) = objects.get_mut(&id)
+            {
+                *enabled = *pending_enabled;
+                *serial = serial.wrapping_add(1);
+                let serial_out = *serial;
+                connection.send(id, 5, Arguments::new().uint(serial_out))?;
+            }
+        }
+
+        // zwp_idle_inhibit_manager_v1 & zwp_idle_inhibitor_v1
+        (Some(Object::IdleInhibitManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::IdleInhibitManager), 1) => {
+            let new_id = reader.uint()?;
+            let surface = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("idle inhibitor target is not a surface"));
+            }
+            objects.insert(new_id, Object::IdleInhibitor { _surface: surface });
+            connection.register_interface(new_id, "zwp_idle_inhibitor_v1");
+            context.input.lock().unwrap().idle_inhibitors.push((
+                context.client_id,
+                new_id,
+                surface,
+            ));
+        }
+        (Some(Object::IdleInhibitor { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+            context
+                .input
+                .lock()
+                .unwrap()
+                .idle_inhibitors
+                .retain(|&(c, obj, _)| !(c == context.client_id && obj == id));
+        }
+
+        // zwp_relative_pointer_manager_v1 & zwp_relative_pointer_v1
+        (Some(Object::RelativePointerManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::RelativePointerManager), 1) => {
+            let new_id = reader.uint()?;
+            let pointer = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&pointer), Some(Object::Pointer { .. })) {
+                return Err(protocol_error(
+                    "relative pointer target is not a wl_pointer",
+                ));
+            }
+            objects.insert(new_id, Object::RelativePointer);
+            connection.register_interface(new_id, "zwp_relative_pointer_v1");
+        }
+        (Some(Object::RelativePointer), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+
+        // zwp_pointer_constraints_v1 & locked/confined pointer
+        (Some(Object::PointerConstraints), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::PointerConstraints), 1 | 2) => {
+            let is_lock = message.opcode == 1;
+            let new_id = reader.uint()?;
+            let surface = reader.uint()?;
+            let pointer = reader.uint()?;
+            let region = reader.uint()?;
+            let lifetime = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("pointer constraint target is not a surface"));
+            }
+            if !matches!(objects.get(&pointer), Some(Object::Pointer { .. })) {
+                return Err(protocol_error("pointer constraint pointer is invalid"));
+            }
+            if region != 0 && !matches!(objects.get(&region), Some(Object::Region { .. })) {
+                return Err(protocol_error("pointer constraint region is invalid"));
+            }
+            if lifetime != 1 && lifetime != 2 {
+                return Err(protocol_error("invalid pointer constraint lifetime"));
+            }
+            let already = objects.values().any(|obj| {
+                matches!(
+                    obj,
+                    Object::LockedPointer { surface: s, .. }
+                        | Object::ConfinedPointer { surface: s, .. }
+                        if *s == surface
+                )
+            });
+            if already {
+                return Err(protocol_error("surface already has a pointer constraint"));
+            }
+            let mut hub = context.input.lock().unwrap();
+            let active = hub.pointer_focus == Some((context.client_id, surface));
+            if is_lock {
+                if active {
+                    hub.pointer_lock = Some((context.client_id, surface));
+                }
+                drop(hub);
+                objects.insert(
+                    new_id,
+                    Object::LockedPointer {
+                        surface,
+                        _lifetime: lifetime,
+                        active,
+                    },
+                );
+                connection.register_interface(new_id, "zwp_locked_pointer_v1");
+                if active {
+                    connection.send(new_id, 0, Arguments::new())?;
+                }
+            } else {
+                drop(hub);
+                objects.insert(
+                    new_id,
+                    Object::ConfinedPointer {
+                        surface,
+                        _lifetime: lifetime,
+                        active,
+                    },
+                );
+                connection.register_interface(new_id, "zwp_confined_pointer_v1");
+                if active {
+                    connection.send(new_id, 0, Arguments::new())?;
+                }
+            }
+        }
+        (Some(Object::LockedPointer { surface, .. }), 0) => {
+            let surface = *surface;
+            objects.remove(&id);
+            connection.unregister_interface(id);
+            let mut hub = context.input.lock().unwrap();
+            if hub.pointer_lock == Some((context.client_id, surface)) {
+                hub.pointer_lock = None;
+            }
+        }
+        (Some(Object::LockedPointer { .. }), 1) => {
+            let _x = reader.int()?;
+            let _y = reader.int()?;
+        }
+        (Some(Object::LockedPointer { .. }), 2) => {
+            let region = reader.uint()?;
+            if region != 0 && !matches!(objects.get(&region), Some(Object::Region { .. })) {
+                return Err(protocol_error("locked pointer region is invalid"));
+            }
+        }
+        (Some(Object::ConfinedPointer { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::ConfinedPointer { .. }), 1) => {
+            let region = reader.uint()?;
+            if region != 0 && !matches!(objects.get(&region), Some(Object::Region { .. })) {
+                return Err(protocol_error("confined pointer region is invalid"));
+            }
+        }
+
+        // zwp_keyboard_shortcuts_inhibit_manager_v1 & inhibitor
+        (Some(Object::KeyboardShortcutsInhibitManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::KeyboardShortcutsInhibitManager), 1) => {
+            let new_id = reader.uint()?;
+            let surface = reader.uint()?;
+            let seat = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("shortcut inhibitor target is not a surface"));
+            }
+            if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
+                return Err(protocol_error("shortcut inhibitor seat is invalid"));
+            }
+            if objects.values().any(|obj| {
+                matches!(obj, Object::KeyboardShortcutsInhibitor { surface: s } if *s == surface)
+            }) {
+                return Err(protocol_error("shortcuts already inhibited for surface"));
+            }
+            objects.insert(new_id, Object::KeyboardShortcutsInhibitor { surface });
+            connection.register_interface(new_id, "zwp_keyboard_shortcuts_inhibitor_v1");
+            context
+                .input
+                .lock()
+                .unwrap()
+                .shortcut_inhibitors
+                .insert((context.client_id, surface));
+            connection.send(new_id, 0, Arguments::new())?;
+        }
+        (Some(Object::KeyboardShortcutsInhibitor { surface }), 0) => {
+            let surface = *surface;
+            objects.remove(&id);
+            connection.unregister_interface(id);
+            context
+                .input
+                .lock()
+                .unwrap()
+                .shortcut_inhibitors
+                .remove(&(context.client_id, surface));
+        }
+
+        // wp_linux_drm_syncobj_manager_v1, surface, timeline
+        (Some(Object::LinuxDrmSyncobjManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::LinuxDrmSyncobjManager), 1) => {
+            let new_id = reader.uint()?;
+            let surface = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("syncobj surface target is not a surface"));
+            }
+            if objects.values().any(
+                |obj| matches!(obj, Object::SyncobjSurface { surface: s, .. } if *s == surface),
+            ) {
+                return Err(protocol_error("surface already has a syncobj surface"));
+            }
+            objects.insert(
+                new_id,
+                Object::SyncobjSurface {
+                    surface,
+                    acquire: None,
+                    release: None,
+                },
+            );
+            connection.register_interface(new_id, "wp_linux_drm_syncobj_surface_v1");
+        }
+        (Some(Object::LinuxDrmSyncobjManager), 2) => {
+            let new_id = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            let fd = message
+                .fds
+                .pop()
+                .ok_or_else(|| protocol_error("syncobj timeline missing fd"))?;
+            objects.insert(new_id, Object::SyncobjTimeline { _fd: fd });
+            connection.register_interface(new_id, "wp_linux_drm_syncobj_timeline_v1");
+        }
+        (Some(Object::SyncobjSurface { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::SyncobjSurface { .. }), 1 | 2) => {
+            let is_acquire = message.opcode == 1;
+            let timeline = reader.uint()?;
+            let point_hi = reader.uint()?;
+            let point_lo = reader.uint()?;
+            let point = (u64::from(point_hi) << 32) | u64::from(point_lo);
+            if !matches!(objects.get(&timeline), Some(Object::SyncobjTimeline { .. })) {
+                return Err(protocol_error("syncobj point timeline is invalid"));
+            }
+            if let Some(Object::SyncobjSurface {
+                acquire, release, ..
+            }) = objects.get_mut(&id)
+            {
+                if is_acquire {
+                    *acquire = Some((timeline, point));
+                } else {
+                    *release = Some((timeline, point));
+                }
+            }
+        }
+        (Some(Object::SyncobjTimeline { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+
+        _ => return Err(protocol_error("invalid extension protocol opcode")),
     }
     Ok(())
 }
@@ -7111,20 +8212,22 @@ fn commit_buffer(
     glass_regions: Arc<[GlassRegion]>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
-    let (shm, dmabuf) = match objects.get(&buffer_id) {
-        Some(Object::Buffer(buffer)) => (Some(buffer), None),
-        Some(Object::DmabufBuffer(buffer)) => (None, Some(Arc::clone(buffer))),
+    let (shm, dmabuf, single_pixel) = match objects.get(&buffer_id) {
+        Some(Object::Buffer(buffer)) => (Some(buffer), None, None),
+        Some(Object::DmabufBuffer(buffer)) => (None, Some(Arc::clone(buffer)), None),
+        Some(Object::SinglePixelBuffer { pixel, argb }) => (None, None, Some((*pixel, *argb))),
         Some(_) => return Err(protocol_error("attached object is not a buffer")),
         None => return Err(protocol_error("missing attached buffer")),
     };
-    let (width, height, argb) = match (shm, &dmabuf) {
-        (Some(buffer), _) => (buffer.width, buffer.height, buffer.argb),
-        (None, Some(buffer)) => (
+    let (width, height, argb) = match (shm, &dmabuf, single_pixel) {
+        (Some(buffer), _, _) => (buffer.width, buffer.height, buffer.argb),
+        (None, Some(buffer), _) => (
             buffer.dmabuf.width,
             buffer.dmabuf.height,
             !buffer.dmabuf.format.opaque(),
         ),
-        (None, None) => unreachable!("a buffer is either SHM or a dma-buf"),
+        (None, None, Some((_, argb))) => (1, 1, argb),
+        (None, None, None) => unreachable!("a buffer is SHM, dma-buf, or single-pixel"),
     };
     // Show only the window geometry: client-drawn shadows and resize
     // borders around it are cropped, and Crystal draws the frame.
@@ -7174,8 +8277,13 @@ fn commit_buffer(
     // transparent: only its drawn part is kept.
     let trim = argb && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
     let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
-        match (shm, previous) {
-            (Some(buffer), previous) if trim => {
+        match (shm, single_pixel, previous) {
+            (None, Some((pixel, _)), _) => (
+                Arc::from([pixel]),
+                DamageHistory::default().after(full),
+                None,
+            ),
+            (Some(buffer), None, previous) if trim => {
                 let previous = previous.and_then(|(pixels, history, bounds)| {
                     bounds.map(|bounds| (pixels, history, bounds))
                 });
@@ -7183,13 +8291,14 @@ fn commit_buffer(
                     read_trimmed(buffer, read_shape, full, damaged, previous)?;
                 (pixels, history, Some(bounds))
             }
-            (shm, previous) => {
+            (shm, None, previous) => {
                 let previous = previous
                     .filter(|(_, _, bounds)| bounds.is_none())
                     .map(|(pixels, history, _)| (pixels, history));
                 let (pixels, history) = read_whole(shm, read_shape, full, damaged, previous)?;
                 (pixels, history, None)
             }
+            (Some(_), Some(_), _) => unreachable!(),
         };
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
@@ -7614,8 +8723,8 @@ fn commit_buffer(
     }
     drop(input);
     drop(surfaces);
-    if shm.is_some() {
-        // SHM contents were copied above.
+    if shm.is_some() || single_pixel.is_some() {
+        // SHM / single-pixel contents were copied above.
         connection.send(buffer_id, 0, Arguments::new())?;
         retire_dmabuf(context, surface_id, None);
     } else {
@@ -7687,6 +8796,14 @@ fn announce_globals(
                 .string("zwp_linux_dmabuf_v1")
                 .uint(LINUX_DMABUF_VERSION),
         )?;
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_LINUX_DRM_SYNCOBJ)
+                .string("wp_linux_drm_syncobj_manager_v1")
+                .uint(1),
+        )?;
     }
     connection.send(
         registry,
@@ -7694,7 +8811,7 @@ fn announce_globals(
         Arguments::new()
             .uint(GLOBAL_COMPOSITOR)
             .string("wl_compositor")
-            .uint(4),
+            .uint(6),
     )?;
     connection.send(
         registry,
@@ -7728,22 +8845,48 @@ fn announce_globals(
             .string("wp_viewporter")
             .uint(1),
     )?;
-    for (name, interface) in [
-        (GLOBAL_PRESENTATION, "wp_presentation"),
-        (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1"),
-        (GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1"),
-        (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1"),
+    for (name, interface, version) in [
+        (GLOBAL_PRESENTATION, "wp_presentation", 1),
+        (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1", 1),
+        (GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1", 1),
+        (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1", 1),
+        (GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1", 1),
+        (
+            GLOBAL_SINGLE_PIXEL_BUFFER,
+            "wp_single_pixel_buffer_manager_v1",
+            1,
+        ),
+        (GLOBAL_CURSOR_SHAPE, "wp_cursor_shape_manager_v1", 2),
+        (GLOBAL_XDG_ACTIVATION, "xdg_activation_v1", 1),
+        (
+            GLOBAL_PRIMARY_SELECTION,
+            "zwp_primary_selection_device_manager_v1",
+            1,
+        ),
+        (GLOBAL_TEXT_INPUT, "zwp_text_input_manager_v3", 1),
+        (GLOBAL_IDLE_INHIBIT, "zwp_idle_inhibit_manager_v1", 1),
+        (
+            GLOBAL_RELATIVE_POINTER,
+            "zwp_relative_pointer_manager_v1",
+            1,
+        ),
+        (GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1", 1),
+        (
+            GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT,
+            "zwp_keyboard_shortcuts_inhibit_manager_v1",
+            1,
+        ),
     ] {
         connection.send(
             registry,
             0,
-            Arguments::new().uint(name).string(interface).uint(1),
+            Arguments::new().uint(name).string(interface).uint(version),
         )?;
     }
     connection.send(
         registry,
         0,
-        Arguments::new().uint(GLOBAL_SHM).string("wl_shm").uint(1),
+        Arguments::new().uint(GLOBAL_SHM).string("wl_shm").uint(2),
     )?;
     connection.send(
         registry,
@@ -7756,7 +8899,7 @@ fn announce_globals(
     connection.send(
         registry,
         0,
-        Arguments::new().uint(GLOBAL_SEAT).string("wl_seat").uint(7),
+        Arguments::new().uint(GLOBAL_SEAT).string("wl_seat").uint(9),
     )?;
     connection.send(
         registry,
@@ -7918,6 +9061,45 @@ fn send_selection_offer(
     Ok(())
 }
 
+fn send_primary_selection_offer(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+    selection: Option<SelectionDescriptor>,
+) -> io::Result<()> {
+    let Some(device) = objects
+        .iter()
+        .find_map(|(id, object)| matches!(object, Object::PrimarySelectionDevice).then_some(*id))
+    else {
+        return Ok(());
+    };
+    let Some(selection) = selection else {
+        connection.send(device, 1, Arguments::new().object(0))?;
+        return Ok(());
+    };
+    while objects.contains_key(&context.next_server_id) {
+        context.next_server_id = context.next_server_id.wrapping_add(1).max(0xff00_0000);
+    }
+    let offer = context.next_server_id;
+    context.next_server_id = context.next_server_id.wrapping_add(1).max(0xff00_0000);
+    connection.register_fd_event(offer, 0, 1);
+    objects.insert(
+        offer,
+        Object::PrimarySelectionOffer {
+            source_client: selection.client,
+            source: selection.source,
+            mime_types: selection.mime_types.clone(),
+        },
+    );
+    connection.register_interface(offer, "zwp_primary_selection_offer_v1");
+    connection.send(device, 0, Arguments::new().new_id(offer))?;
+    for mime_type in selection.mime_types {
+        connection.send(offer, 0, Arguments::new().string(&mime_type))?;
+    }
+    connection.send(device, 1, Arguments::new().object(offer))?;
+    Ok(())
+}
+
 fn send_pending_clipboard(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
@@ -8047,6 +9229,7 @@ fn send_pending_clipboard(
                     matches!(object, Object::DataDevice { .. }).then_some(*id)
                 }) {
                     let mut legacy_result = None;
+                    let mut rejected_v3 = None;
                     for object in objects.values_mut() {
                         if let Object::DataOffer {
                             version,
@@ -8054,6 +9237,7 @@ fn send_pending_clipboard(
                             source,
                             drag,
                             accepted,
+                            chosen_action,
                             dropped,
                             finished,
                             ..
@@ -8064,8 +9248,22 @@ fn send_pending_clipboard(
                             *dropped = true;
                             if *version < 3 {
                                 legacy_result = Some((*source_client, *source, accepted.is_some()));
+                            } else if accepted.is_none() || *chosen_action == 0 {
+                                *finished = true;
+                                rejected_v3 = Some((*source_client, *source));
                             }
                         }
+                    }
+                    if let Some((source_client, source)) = rejected_v3 {
+                        let mut clipboard = context.clipboard.lock().unwrap();
+                        clipboard
+                            .queues
+                            .entry(source_client)
+                            .or_default()
+                            .push_back(ClipboardEvent::Cancelled { source });
+                        clipboard.drag = None;
+                        connection.send(device, 2, Arguments::new())?;
+                        continue;
                     }
                     if let Some((source_client, source, accepted)) = legacy_result {
                         let mut clipboard = context.clipboard.lock().unwrap();
@@ -8118,6 +9316,34 @@ fn send_pending_clipboard(
                     Some(Object::DataSource { version, .. }) if *version >= 3
                 ) {
                     connection.send(source, 4, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::PrimarySelection(selection) => {
+                send_primary_selection_offer(connection, objects, context, selection)?;
+            }
+            ClipboardEvent::PrimaryCancelled { source } => {
+                if matches!(
+                    objects.get(&source),
+                    Some(Object::PrimarySelectionSource { .. })
+                ) {
+                    connection.send(source, 1, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::PrimarySend {
+                source,
+                mime_type,
+                fd,
+            } => {
+                if matches!(
+                    objects.get(&source),
+                    Some(Object::PrimarySelectionSource { .. })
+                ) {
+                    connection.send_fd(
+                        source,
+                        0,
+                        Arguments::new().string(&mime_type),
+                        fd.as_fd(),
+                    )?;
                 }
             }
         }
@@ -8644,6 +9870,31 @@ fn send_pending_input(
                         connection.send(id, 1, Arguments::new().uint(serial).object(surface))?;
                     }
                 }
+                let mut deactivated = Vec::new();
+                for (&obj_id, obj) in objects.iter_mut() {
+                    match obj {
+                        Object::LockedPointer {
+                            surface: s, active, ..
+                        }
+                        | Object::ConfinedPointer {
+                            surface: s, active, ..
+                        } if *s == surface && *active => {
+                            *active = false;
+                            deactivated.push(obj_id);
+                        }
+                        _ => {}
+                    }
+                }
+                if !deactivated.is_empty() {
+                    let mut hub = context.input.lock().unwrap();
+                    if hub.pointer_lock == Some((context.client_id, surface)) {
+                        hub.pointer_lock = None;
+                    }
+                    drop(hub);
+                    for obj_id in deactivated {
+                        connection.send(obj_id, 1, Arguments::new())?;
+                    }
+                }
             }
             RoutedInput::PointerMotion { x, y } => {
                 let (x, y) = to_buffer_space(context, context.pointer_surface, x, y);
@@ -8676,6 +9927,20 @@ fn send_pending_input(
             }
             RoutedInput::PointerAxis { axis, value } => {
                 for &id in &pointers {
+                    let version = match objects.get(&id) {
+                        Some(Object::Pointer { version }) => *version,
+                        _ => 1,
+                    };
+                    if version >= 5 {
+                        connection.send(id, 6, Arguments::new().uint(0))?;
+                    }
+                    if version >= 8 {
+                        let v120 = (value * 12.0).round() as i32;
+                        connection.send(id, 9, Arguments::new().uint(axis).int(v120))?;
+                    }
+                    if version >= 9 {
+                        connection.send(id, 10, Arguments::new().uint(axis).uint(0))?;
+                    }
                     connection.send(
                         id,
                         4,
@@ -8683,13 +9948,45 @@ fn send_pending_input(
                     )?;
                 }
             }
+            RoutedInput::RelativePointerMotion { dx, dy } => {
+                let rel_pointers: Vec<u32> = objects
+                    .iter()
+                    .filter_map(|(id, obj)| matches!(obj, Object::RelativePointer).then_some(*id))
+                    .collect();
+                if !rel_pointers.is_empty() {
+                    let dx_fixed = to_fixed(dx);
+                    let dy_fixed = to_fixed(dy);
+                    for id in rel_pointers {
+                        connection.send(
+                            id,
+                            0,
+                            Arguments::new()
+                                .uint(0)
+                                .uint(0)
+                                .int(dx_fixed)
+                                .int(dy_fixed)
+                                .int(dx_fixed)
+                                .int(dy_fixed),
+                        )?;
+                    }
+                }
+            }
             RoutedInput::KeyboardEnter { surface } => {
                 // Wayland requires sending the current wl_data_device.selection
                 // immediately before wl_keyboard.enter so focused clients (GTK,
                 // Qt, Firefox, Chrome, Crystal apps) always see the clipboard.
-                let current_selection = context.clipboard.lock().unwrap().selection.clone();
+                let (current_selection, current_primary) = {
+                    let clipboard = context.clipboard.lock().unwrap();
+                    (
+                        clipboard.selection.clone(),
+                        clipboard.primary_selection.clone(),
+                    )
+                };
                 if current_selection.is_some() {
                     send_selection_offer(connection, objects, context, current_selection)?;
+                }
+                if current_primary.is_some() {
+                    send_primary_selection_offer(connection, objects, context, current_primary)?;
                 }
                 if !keyboards.is_empty() {
                     let serial = next_serial(context);
@@ -8701,6 +9998,13 @@ fn send_pending_input(
                         )?;
                     }
                 }
+                let text_inputs: Vec<u32> = objects
+                    .iter()
+                    .filter_map(|(id, obj)| matches!(obj, Object::TextInput { .. }).then_some(*id))
+                    .collect();
+                for id in text_inputs {
+                    connection.send(id, 0, Arguments::new().object(surface))?;
+                }
             }
             RoutedInput::KeyboardLeave { surface } => {
                 if !keyboards.is_empty() {
@@ -8708,6 +10012,13 @@ fn send_pending_input(
                     for &id in &keyboards {
                         connection.send(id, 2, Arguments::new().uint(serial).object(surface))?;
                     }
+                }
+                let text_inputs: Vec<u32> = objects
+                    .iter()
+                    .filter_map(|(id, obj)| matches!(obj, Object::TextInput { .. }).then_some(*id))
+                    .collect();
+                for id in text_inputs {
+                    connection.send(id, 1, Arguments::new().object(surface))?;
                 }
             }
             RoutedInput::Key { key, pressed } => {
@@ -8775,18 +10086,26 @@ fn send_pending_input(
                     _ => None,
                 });
                 if let Some((xdg, top)) = target {
-                    // Activated, plus resizing while a resize drag lasts.
-                    let resizing = context
-                        .input
-                        .lock()
-                        .unwrap()
-                        .resizing
-                        .is_some_and(|resize| {
-                            (resize.client, resize.surface) == (context.client_id, surface)
-                        });
+                    // Activated, plus resizing while a resize drag lasts and
+                    // tiled edges when tiled (so GTK/Firefox drop CSD shadows
+                    // and size strictly to the tile).
+                    let (resizing, tiled) = {
+                        let input = context.input.lock().unwrap();
+                        (
+                            input.resizing.is_some_and(|resize| {
+                                (resize.client, resize.surface) == (context.client_id, surface)
+                            }),
+                            input.wm.is_window_tiled((context.client_id, surface)),
+                        )
+                    };
                     let mut states = 4u32.to_ne_bytes().to_vec();
                     if resizing {
                         states.extend(3u32.to_ne_bytes());
+                    }
+                    if tiled {
+                        for state in 5u32..=8 {
+                            states.extend(state.to_ne_bytes());
+                        }
                     }
                     connection.send(
                         top,
@@ -8921,7 +10240,7 @@ fn peer_shutdown(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     /// Globals every client sees (the shell and dma-buf add one each).
-    const PUBLIC_GLOBALS: usize = 15;
+    const PUBLIC_GLOBALS: usize = 25;
     use super::*;
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -9560,11 +10879,23 @@ mod tests {
         assert!(server.take_terminal_request());
         assert!(!server.take_terminal_request());
         server.forward_input(InputEvent::Key {
+            key: 20,
+            pressed: true,
+        });
+        assert!(server.take_terminal_request());
+        assert!(!server.take_terminal_request());
+        server.forward_input(InputEvent::Key {
             key: 18,
             pressed: true,
         });
         assert!(server.take_files_request());
         assert!(!server.take_files_request());
+        server.forward_input(InputEvent::Key {
+            key: 48,
+            pressed: true,
+        });
+        assert!(server.take_browser_request());
+        assert!(!server.take_browser_request());
         assert_eq!(server.input.lock().unwrap().active_panel, None);
         server.surfaces.lock().unwrap().push(SurfaceSnapshot {
             client_id: u64::MAX,
@@ -11372,7 +12703,7 @@ mod tests {
         let mut client = Connection::from_stream(client_stream).unwrap();
         client.send(1, 1, Arguments::new().new_id(2)).unwrap();
         let mut globals = HashMap::new();
-        for _ in 0..PUBLIC_GLOBALS + 1 {
+        for _ in 0..PUBLIC_GLOBALS + 2 {
             let message = client.receive().unwrap();
             let mut reader = Reader::new(&message.body);
             let name = reader.uint().unwrap();
@@ -12826,5 +14157,263 @@ mod tests {
         let frame = client_connection.receive().unwrap();
         assert_eq!((frame.sender_id, frame.opcode), (9, 5));
         assert_eq!(context.last_pointer_button_serial, Some(serials[0]));
+    }
+
+    #[test]
+    fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
+        let server = test_server(Vec::new());
+        let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
+        server
+            .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)])
+            .unwrap();
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 42, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS + 2 {
+            let msg = client.receive().unwrap();
+            let mut r = Reader::new(&msg.body);
+            let name = r.uint().unwrap();
+            let iface = r.string().unwrap().to_owned();
+            let ver = r.uint().unwrap();
+            globals.insert(iface, (name, ver));
+        }
+        // Check upgraded core versions and all new globals are advertised.
+        assert_eq!(globals["wl_compositor"].1, 6);
+        assert_eq!(globals["wl_shm"].1, 2);
+        assert_eq!(globals["wl_seat"].1, 9);
+        assert_eq!(globals["wp_fractional_scale_manager_v1"].1, 1);
+        assert_eq!(globals["wp_single_pixel_buffer_manager_v1"].1, 1);
+        assert_eq!(globals["wp_cursor_shape_manager_v1"].1, 2);
+        assert_eq!(globals["xdg_activation_v1"].1, 1);
+        assert_eq!(globals["zwp_primary_selection_device_manager_v1"].1, 1);
+        assert_eq!(globals["zwp_text_input_manager_v3"].1, 1);
+        assert_eq!(globals["zwp_idle_inhibit_manager_v1"].1, 1);
+        assert_eq!(globals["zwp_relative_pointer_manager_v1"].1, 1);
+        assert_eq!(globals["zwp_pointer_constraints_v1"].1, 1);
+        assert_eq!(globals["zwp_keyboard_shortcuts_inhibit_manager_v1"].1, 1);
+        assert_eq!(globals["wp_linux_drm_syncobj_manager_v1"].1, 1);
+
+        let bind = |client: &mut Connection, iface: &str, ver: u32, id: u32| {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[iface].0)
+                        .string(iface)
+                        .uint(ver)
+                        .new_id(id),
+                )
+                .unwrap();
+        };
+
+        // 1. wl_compositor v6 sends preferred_buffer_scale + preferred_buffer_transform.
+        bind(&mut client, "wl_compositor", 6, 3);
+        client.send(3, 0, Arguments::new().new_id(4)).unwrap(); // wl_surface = 4
+        let scale_ev = client.receive().unwrap();
+        assert_eq!((scale_ev.sender_id, scale_ev.opcode), (4, 2));
+        assert_eq!(Reader::new(&scale_ev.body).int().unwrap(), 1);
+        let transform_ev = client.receive().unwrap();
+        assert_eq!((transform_ev.sender_id, transform_ev.opcode), (4, 3));
+        assert_eq!(Reader::new(&transform_ev.body).uint().unwrap(), 0);
+
+        // 2. wl_shm v2 release().
+        bind(&mut client, "wl_shm", 2, 5);
+        for _ in 0..2 {
+            let fmt = client.receive().unwrap();
+            assert_eq!((fmt.sender_id, fmt.opcode), (5, 0));
+        }
+        client.send(5, 1, Arguments::new()).unwrap(); // wl_shm.release
+
+        // 3. wp_fractional_scale_manager_v1 sends preferred_scale(120).
+        bind(&mut client, "wp_fractional_scale_manager_v1", 1, 6);
+        client
+            .send(6, 1, Arguments::new().new_id(7).object(4))
+            .unwrap();
+        let frac = client.receive().unwrap();
+        assert_eq!((frac.sender_id, frac.opcode), (7, 0));
+        assert_eq!(Reader::new(&frac.body).uint().unwrap(), 120);
+
+        // 4. wp_single_pixel_buffer_manager_v1 commits a 1x1 pixel and releases buffer.
+        bind(&mut client, "wp_single_pixel_buffer_manager_v1", 1, 8);
+        client
+            .send(
+                8,
+                1,
+                Arguments::new()
+                    .new_id(9)
+                    .uint(0xffff_ffff)
+                    .uint(0x8000_0000)
+                    .uint(0x0000_0000)
+                    .uint(0xffff_ffff),
+            )
+            .unwrap();
+        client
+            .send(4, 1, Arguments::new().object(9).int(0).int(0))
+            .unwrap();
+        client.send(4, 6, Arguments::new()).unwrap();
+        let release = client.receive().unwrap();
+        assert_eq!((release.sender_id, release.opcode), (9, 0));
+        let snaps = server.surfaces();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!((snaps[0].width, snaps[0].height), (1, 1));
+        assert_eq!(&*snaps[0].pixels, &[0xffff_8000]);
+
+        // 5. wl_seat v9 get_pointer, get_keyboard, get_touch + wp_cursor_shape_manager_v1 v2.
+        bind(&mut client, "wl_seat", 9, 10);
+        let _caps = client.receive().unwrap();
+        let _seat_name = client.receive().unwrap();
+        client.send(10, 0, Arguments::new().new_id(11)).unwrap(); // wl_pointer = 11
+        client.send(10, 2, Arguments::new().new_id(12)).unwrap(); // wl_touch = 12
+        client.send(12, 0, Arguments::new()).unwrap(); // wl_touch.release
+
+        // Give surface 4 pointer focus so cursor_shape and pointer lock apply.
+        server.input.lock().unwrap().pointer_focus = Some((42, 4));
+        bind(&mut client, "wp_cursor_shape_manager_v1", 2, 13);
+        client
+            .send(13, 1, Arguments::new().new_id(14).object(11))
+            .unwrap();
+        // shape 26 = ew_resize -> CursorShape::ResizeHorizontal
+        client
+            .send(14, 1, Arguments::new().uint(1).uint(26))
+            .unwrap();
+        client.send(1, 0, Arguments::new().new_id(15)).unwrap(); // sync
+        let _done = client.receive().unwrap();
+        let _del = client.receive().unwrap();
+        assert_eq!(server.cursor_shape(), CursorShape::ResizeHorizontal);
+
+        // 6. zwp_idle_inhibit_manager_v1 sets and clears server.idle_inhibited().
+        assert!(!server.idle_inhibited());
+        bind(&mut client, "zwp_idle_inhibit_manager_v1", 1, 16);
+        client
+            .send(16, 1, Arguments::new().new_id(17).object(4))
+            .unwrap();
+        client.send(1, 0, Arguments::new().new_id(18)).unwrap();
+        let _ = client.receive().unwrap();
+        let _ = client.receive().unwrap();
+        assert!(server.idle_inhibited());
+        client.send(17, 0, Arguments::new()).unwrap(); // destroy inhibitor
+        client.send(1, 0, Arguments::new().new_id(19)).unwrap();
+        let _ = client.receive().unwrap();
+        let _ = client.receive().unwrap();
+        assert!(!server.idle_inhibited());
+
+        // 7. xdg_activation_v1 token commit -> done(token) -> activate.
+        bind(&mut client, "xdg_activation_v1", 1, 20);
+        client.send(20, 1, Arguments::new().new_id(21)).unwrap();
+        client
+            .send(21, 1, Arguments::new().string("test.app"))
+            .unwrap();
+        client.send(21, 3, Arguments::new()).unwrap(); // commit
+        let token_ev = client.receive().unwrap();
+        assert_eq!((token_ev.sender_id, token_ev.opcode), (21, 0));
+        let token = Reader::new(&token_ev.body).string().unwrap().to_owned();
+        assert!(token.starts_with("crystal-act-"));
+        client
+            .send(20, 2, Arguments::new().string(&token).object(4))
+            .unwrap();
+
+        // 8. zwp_text_input_manager_v3 commit -> done(1).
+        bind(&mut client, "zwp_text_input_manager_v3", 1, 22);
+        client
+            .send(22, 1, Arguments::new().new_id(23).object(10))
+            .unwrap();
+        // Surface 4 already has keyboard focus from its first commit, so enter(4) arrives.
+        let ti_enter = client.receive().unwrap();
+        assert_eq!((ti_enter.sender_id, ti_enter.opcode), (23, 0));
+        client.send(23, 1, Arguments::new()).unwrap(); // enable
+        client.send(23, 7, Arguments::new()).unwrap(); // commit
+        let ti_done = client.receive().unwrap();
+        assert_eq!((ti_done.sender_id, ti_done.opcode), (23, 5));
+        assert_eq!(Reader::new(&ti_done.body).uint().unwrap(), 1);
+
+        // 9. zwp_relative_pointer_manager_v1 + zwp_pointer_constraints_v1 lock_pointer.
+        bind(&mut client, "zwp_relative_pointer_manager_v1", 1, 24);
+        client
+            .send(24, 1, Arguments::new().new_id(25).object(11))
+            .unwrap();
+        bind(&mut client, "zwp_pointer_constraints_v1", 1, 26);
+        client
+            .send(
+                26,
+                1,
+                Arguments::new()
+                    .new_id(27)
+                    .object(4)
+                    .object(11)
+                    .object(0)
+                    .uint(2),
+            )
+            .unwrap();
+        let locked_ev = client.receive().unwrap();
+        assert_eq!((locked_ev.sender_id, locked_ev.opcode), (27, 0));
+        server.forward_input(InputEvent::PointerMotion { x: 10.0, y: -5.0 });
+        let rel_ev = client.receive().unwrap();
+        assert_eq!((rel_ev.sender_id, rel_ev.opcode), (25, 0));
+
+        // 10. zwp_keyboard_shortcuts_inhibit_manager_v1 sends active().
+        bind(
+            &mut client,
+            "zwp_keyboard_shortcuts_inhibit_manager_v1",
+            1,
+            28,
+        );
+        client
+            .send(28, 1, Arguments::new().new_id(29).object(4).object(10))
+            .unwrap();
+        let active_ev = client.receive().unwrap();
+        assert_eq!((active_ev.sender_id, active_ev.opcode), (29, 0));
+
+        // 11. wp_linux_drm_syncobj_manager_v1 get_surface + import_timeline(fd) + points.
+        bind(&mut client, "wp_linux_drm_syncobj_manager_v1", 1, 30);
+        client
+            .send(30, 1, Arguments::new().new_id(31).object(4))
+            .unwrap();
+        let dummy_fd = File::open("/dev/null").unwrap();
+        client
+            .send_fd(30, 2, Arguments::new().new_id(32), dummy_fd.as_fd())
+            .unwrap();
+        client
+            .send(31, 1, Arguments::new().object(32).uint(0).uint(1))
+            .unwrap();
+        client
+            .send(31, 2, Arguments::new().object(32).uint(0).uint(2))
+            .unwrap();
+        client.send(4, 6, Arguments::new()).unwrap(); // commit clears points
+
+        // 12. zwp_primary_selection_device_manager_v1 sets selection and receives offer.
+        bind(
+            &mut client,
+            "zwp_primary_selection_device_manager_v1",
+            1,
+            33,
+        );
+        client.send(33, 0, Arguments::new().new_id(34)).unwrap(); // source
+        client
+            .send(33, 1, Arguments::new().new_id(35).object(10))
+            .unwrap(); // device
+        client
+            .send(34, 0, Arguments::new().string("text/plain"))
+            .unwrap();
+        client
+            .send(35, 0, Arguments::new().object(34).uint(1))
+            .unwrap();
+        let p_offer_ev = client.receive().unwrap();
+        assert_eq!((p_offer_ev.sender_id, p_offer_ev.opcode), (35, 0));
+        let offer_id = Reader::new(&p_offer_ev.body).uint().unwrap();
+        let p_mime_ev = client.receive().unwrap();
+        assert_eq!((p_mime_ev.sender_id, p_mime_ev.opcode), (offer_id, 0));
+        let p_sel_ev = client.receive().unwrap();
+        assert_eq!((p_sel_ev.sender_id, p_sel_ev.opcode), (35, 1));
+        assert_eq!(Reader::new(&p_sel_ev.body).uint().unwrap(), offer_id);
+
+        drop(client);
+        let _ = thread.join();
     }
 }

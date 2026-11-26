@@ -622,7 +622,7 @@ impl DrmBackend {
                 let paced = self
                     .last_media_repeat
                     .is_none_or(|last| now.duration_since(last) >= MEDIA_REPEAT_INTERVAL);
-                if crystal_sys::input::MEDIA_KEYS.contains(&key) && paced {
+                if crystal_sys::input::REPEATING_MEDIA_KEYS.contains(&key) && paced {
                     self.last_media_repeat = Some(now);
                     self.events.push_back(InputEvent::Key {
                         key: u32::from(key),

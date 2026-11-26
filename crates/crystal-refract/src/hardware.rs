@@ -24,6 +24,13 @@ const RFKILL: u32 = 6;
 const STORAGE: u32 = 7;
 const UPDATES: u32 = 8;
 const APPS: u32 = 9;
+const METER: u32 = 10;
+
+/// App volume sliders and card profile choices the Sound page shows at
+/// most. Their keys name a position in [`pulse::Mixer::streams`] and
+/// [`Hardware::cards`].
+pub const APP_SLOTS: usize = 8;
+pub const CARD_SLOTS: usize = 4;
 
 const SLIDER_PREVIEW_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -98,6 +105,13 @@ pub struct Hardware {
     pulse_events: Option<pulse::Subscription>,
     pub mixer: Option<pulse::Mixer>,
     pub mixer_error: Option<String>,
+    /// Sound cards with a profile to choose, re-read only on card events.
+    pub cards: Vec<pulse::Card>,
+    /// The microphone test: a record stream that runs only while the
+    /// Sound page asks for it.
+    meter: Option<pulse::LevelMeter>,
+    /// The newest microphone peak (0–1) while the test runs.
+    pub level: Option<f32>,
     last_preview: Option<Instant>,
     local_time: Option<time::LocalTime>,
     pub native_mode: Option<String>,
@@ -177,8 +191,9 @@ impl Hardware {
                 }
             }
             "sound" => {
-                self.pulse_events = pulse::Subscription::connect().ok();
+                self.pulse_events = pulse::Subscription::connect_detailed().ok();
                 self.read_mixer();
+                self.read_cards();
             }
             "datetime" => {
                 self.read_clock();
@@ -216,7 +231,7 @@ impl Hardware {
     }
 
     pub fn read_mixer(&mut self) {
-        match pulse::Mixer::read() {
+        match pulse::Mixer::read_detailed() {
             Ok(mixer) => {
                 self.mixer = Some(mixer);
                 self.mixer_error = None;
@@ -226,6 +241,88 @@ impl Hardware {
                 self.mixer_error = Some(error.to_string());
             }
         }
+    }
+
+    fn read_cards(&mut self) {
+        self.cards = pulse::read_cards().unwrap_or_default();
+    }
+
+    /// Starts or stops the microphone test on the current input.
+    pub fn toggle_meter(&mut self) -> io::Result<()> {
+        if self.meter.take().is_some() {
+            self.level = None;
+            return Ok(());
+        }
+        self.start_meter()
+    }
+
+    fn start_meter(&mut self) -> io::Result<()> {
+        if deterministic() {
+            self.level = Some(0.0);
+            return Ok(());
+        }
+        let source = self
+            .mixer
+            .as_ref()
+            .and_then(pulse::Mixer::source)
+            .ok_or_else(|| io::Error::other("There is no microphone to test"))?;
+        self.meter = Some(pulse::LevelMeter::start(&source.name)?);
+        self.level = Some(0.0);
+        Ok(())
+    }
+
+    /// Whether `key` is a sound setting the audio server keeps itself, so
+    /// it is applied by [`Self::set_sound`] and never written to config.
+    pub fn is_sound_key(key: &str) -> bool {
+        matches!(key, "mute" | "input_mute" | "input_volume" | "balance")
+            || key.starts_with("app_volume_")
+            || key.starts_with("card_profile_")
+    }
+
+    /// Applies a sound setting from a switch, released slider, or choice.
+    pub fn set_sound(&mut self, key: &str, value: &str) -> io::Result<()> {
+        if deterministic() {
+            return Ok(());
+        }
+        let Some(mixer) = &self.mixer else {
+            return Err(io::Error::other("The audio server is not running"));
+        };
+        let on = value == "on";
+        let level = || value.parse::<u32>().unwrap_or(0).min(100);
+        match key {
+            "mute" => {
+                if let Some(sink) = mixer.sink() {
+                    pulse::set_muted(&sink_state(sink), on)?;
+                }
+            }
+            "input_mute" => {
+                if let Some(source) = mixer.source() {
+                    pulse::set_source_muted(source, on)?;
+                }
+            }
+            "input_volume" => {
+                if let Some(source) = mixer.source() {
+                    pulse::set_source_volume(source, level())?;
+                }
+            }
+            "balance" => {
+                if let Some(sink) = mixer.sink() {
+                    pulse::set_sink_balance(sink, balance(level()))?;
+                }
+            }
+            _ => {
+                if let Some(stream) = slot(key, "app_volume_").and_then(|i| mixer.streams.get(i)) {
+                    pulse::set_stream_volume(stream, level())?;
+                } else if let Some(card) =
+                    slot(key, "card_profile_").and_then(|i| self.cards.get(i))
+                {
+                    pulse::set_card_profile(card, value)?;
+                    self.read_cards();
+                }
+            }
+        }
+        self.read_mixer();
+        Ok(())
     }
 
     /// Applies a slider or switch that has a live consumer.
@@ -252,31 +349,6 @@ impl Hardware {
             }
             "volume_feedback" if config.preference("volume_feedback", "on") == "on" => {
                 crystal_ui::sound::play_feedback()?;
-            }
-            "mute" => {
-                if let Some(sink) = self.mixer.as_ref().and_then(pulse::Mixer::sink) {
-                    pulse::set_muted(&sink_state(sink), config.preference("mute", "off") == "on")?;
-                    self.read_mixer();
-                }
-            }
-            "input_volume" => {
-                if let Some(source) = self.mixer.as_ref().and_then(pulse::Mixer::source) {
-                    let percent = config
-                        .preference("input_volume", "70")
-                        .parse()
-                        .unwrap_or(70);
-                    pulse::set_source_volume(source, percent)?;
-                    self.read_mixer();
-                }
-            }
-            "input_mute" => {
-                if let Some(source) = self.mixer.as_ref().and_then(pulse::Mixer::source) {
-                    pulse::set_source_muted(
-                        source,
-                        config.preference("input_mute", "off") == "on",
-                    )?;
-                    self.read_mixer();
-                }
             }
             "brightness" if self.brightness.is_some() => {
                 crystal_ui::dbus::system::set_brightness(
@@ -323,7 +395,16 @@ impl Hardware {
                     pulse::set_source_volume(source, u32::from(percent))?;
                 }
             }
-            _ => {}
+            "balance" => {
+                if let Some(sink) = mixer.sink() {
+                    pulse::set_sink_balance(sink, balance(u32::from(percent)))?;
+                }
+            }
+            _ => {
+                if let Some(stream) = slot(key, "app_volume_").and_then(|i| mixer.streams.get(i)) {
+                    pulse::set_stream_volume(stream, u32::from(percent))?;
+                }
+            }
         }
         Ok(())
     }
@@ -337,6 +418,10 @@ impl Hardware {
     pub fn set_input_device(&mut self, name: &str) -> io::Result<()> {
         pulse::set_default_source(name)?;
         self.read_mixer();
+        // The test follows the new microphone.
+        if self.meter.take().is_some() {
+            self.start_meter()?;
+        }
         Ok(())
     }
 
@@ -601,6 +686,9 @@ impl Hardware {
         if let Some(loader) = &self.apps_loader {
             sources.push(Source::new(APPS, loader.waker.as_fd()));
         }
+        if let Some(meter) = &self.meter {
+            sources.push(Source::new(METER, meter.as_fd()));
+        }
     }
 
     pub fn ready(&mut self, id: u32) -> Redraw {
@@ -646,11 +734,19 @@ impl Hardware {
                 changed
             }
             PULSE => {
-                let mut changed = false;
+                let (mut changed, mut cards) = (false, false);
                 // Drain every queued event, then read the mixer once.
                 for _ in 0..64 {
-                    match self.pulse_events.as_mut().map(pulse::Subscription::drain) {
-                        Some(Ok(event)) => changed |= event,
+                    match self
+                        .pulse_events
+                        .as_mut()
+                        .map(pulse::Subscription::next_change)
+                    {
+                        Some(Ok(Some(change))) => {
+                            changed = true;
+                            cards |= change == pulse::Change::Card;
+                        }
+                        Some(Ok(None)) => {}
                         Some(Err(_)) => {
                             self.pulse_events = None;
                             break;
@@ -661,12 +757,39 @@ impl Hardware {
                         break;
                     }
                 }
+                if cards {
+                    self.read_cards();
+                }
                 if changed || self.pulse_events.is_none() {
                     self.read_mixer();
                     true
                 } else {
                     false
                 }
+            }
+            METER => {
+                let mut changed = false;
+                // Keep only the newest of any queued peaks.
+                for _ in 0..16 {
+                    match self.meter.as_mut().map(pulse::LevelMeter::read) {
+                        Some(Ok(Some(peak))) => {
+                            changed |= self.level != Some(peak);
+                            self.level = Some(peak);
+                        }
+                        Some(Ok(None)) => {}
+                        Some(Err(_)) => {
+                            self.meter = None;
+                            self.level = None;
+                            changed = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                    if !self.meter.as_ref().is_some_and(readable) {
+                        break;
+                    }
+                }
+                changed
             }
             STORAGE => match self
                 .storage
@@ -754,9 +877,21 @@ pub enum DeviceAction {
     Remove,
 }
 
-fn readable(source: &pulse::Subscription) -> bool {
+fn readable(source: &impl AsFd) -> bool {
     let mut fds = [crystal_sys::poll::PollFd::readable(source.as_fd())];
     crystal_sys::poll::wait(&mut fds, Some(std::time::Duration::ZERO)).unwrap_or(0) > 0
+}
+
+/// The position in a slot key such as `app_volume_3`.
+fn slot(key: &str, prefix: &str) -> Option<usize> {
+    key.strip_prefix(prefix)?.parse().ok()
+}
+
+/// A balance slider's 0–100 as −100 (left) … 100 (right), snapped to the
+/// centre near it.
+fn balance(level: u32) -> i32 {
+    let balance = level.min(100) as i32 * 2 - 100;
+    if balance.abs() <= 4 { 0 } else { balance }
 }
 
 fn sink_state(device: &pulse::AudioDevice) -> pulse::SinkState {

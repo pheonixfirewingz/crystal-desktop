@@ -18,11 +18,13 @@ pub mod appicon;
 pub mod apps;
 pub mod client;
 pub mod dbus;
+pub mod dnd;
 pub mod event;
 pub mod geom;
 pub mod gpu;
 pub mod icon;
 pub mod layout;
+pub mod pipewire;
 pub mod pulse;
 pub mod runner;
 pub mod sound;
@@ -211,6 +213,17 @@ enum SurfaceAction {
     SetClipboard(String),
     RequestClipboard,
     CancelClipboard,
+    StartDrag {
+        surface: SurfaceId,
+        paths: Vec<PathBuf>,
+        actions: u32,
+        label: Option<String>,
+    },
+    AcceptDrag {
+        mime: Option<String>,
+        actions: u32,
+        preferred: u32,
+    },
 }
 
 /// Placement of a shell surface whose height follows its content: `x` and
@@ -413,6 +426,53 @@ impl UpdateCx {
         self.actions.push(SurfaceAction::CancelClipboard);
     }
 
+    /// Starts a Wayland drag-and-drop operation carrying `paths` as
+    /// `text/uri-list` (and plain text fallback).
+    pub fn start_file_drag(&mut self, paths: Vec<PathBuf>, actions: u32, label: Option<String>) {
+        self.actions.push(SurfaceAction::StartDrag {
+            surface: self.surface,
+            paths,
+            actions,
+            label,
+        });
+    }
+
+    /// Updates MIME acceptance and DnD action negotiation for the active drag
+    /// offer over this client.
+    pub fn accept_drag(&mut self, mime: Option<String>, actions: u32, preferred: u32) {
+        self.actions.push(SurfaceAction::AcceptDrag {
+            mime,
+            actions,
+            preferred,
+        });
+    }
+
+    /// File drag payloads queued by the app (tests).
+    pub fn started_file_drags(&self) -> Vec<&[PathBuf]> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                SurfaceAction::StartDrag { paths, .. } => Some(paths.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drag acceptance responses queued by the app (tests).
+    pub fn drag_acceptances(&self) -> Vec<(Option<&str>, u32, u32)> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                SurfaceAction::AcceptDrag {
+                    mime,
+                    actions,
+                    preferred,
+                } => Some((mime.as_deref(), *actions, *preferred)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Clipboard payloads queued by the app (tests).
     pub fn clipboard_sets(&self) -> Vec<&str> {
         self.actions
@@ -502,6 +562,47 @@ pub trait App {
     /// Called when an asynchronous clipboard read completes after
     /// [`UpdateCx::request_clipboard`].
     fn on_clipboard(&mut self, _text: String, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when a Wayland drag-and-drop operation enters `surface` at
+    /// logical `point`. Call [`UpdateCx::accept_drag`] to accept the offer.
+    fn on_drag_enter(
+        &mut self,
+        _surface: SurfaceId,
+        _point: Point,
+        _mime_types: &[String],
+        _source_actions: u32,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when the pointer moves over `surface` during a Wayland drag.
+    fn on_drag_motion(&mut self, _surface: SurfaceId, _point: Point, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when a Wayland drag leaves `surface` or is rejected on drop.
+    fn on_drag_leave(&mut self, _surface: SurfaceId, _cx: &mut UpdateCx) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when a file/folder drop (`text/uri-list`) finishes transferring
+    /// onto `surface` at logical `point` with the negotiated DnD `action`.
+    fn on_drop(
+        &mut self,
+        _surface: SurfaceId,
+        _point: Point,
+        _action: u32,
+        _paths: Vec<PathBuf>,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        Redraw::None
+    }
+
+    /// Called when a drag started by this app finishes or is cancelled.
+    fn on_drag_finished(&mut self, _cancelled: bool, _action: u32, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
 
@@ -1148,6 +1249,7 @@ pub fn run_with_options<A: App>(
             &mut buffer_surfaces,
             &mut pending_actions,
             options.scale,
+            &mut text,
         )?;
     }
 
@@ -1414,6 +1516,56 @@ pub fn run_with_options<A: App>(
                     app_redraw = app_redraw.max(redraw);
                     apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
+                RuntimeEvent::DragEnter {
+                    surface,
+                    x,
+                    y,
+                    mime_types,
+                    source_actions,
+                } => {
+                    let scale = surfaces.get(&surface).map_or(options.scale, |st| st.scale);
+                    let point = scale.to_logical_point(x as f32, y as f32);
+                    let mut cx = UpdateCx::new(surface);
+                    cx.pointer = Some(point);
+                    cx.modifiers = modifiers;
+                    cx.breakpoint = surfaces.get(&surface).map(|st| st.breakpoint());
+                    let redraw =
+                        app.on_drag_enter(surface, point, &mime_types, source_actions, &mut cx);
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        mark_one(st, redraw);
+                    }
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                }
+                RuntimeEvent::DragMotion { surface, x, y } => {
+                    let scale = surfaces.get(&surface).map_or(options.scale, |st| st.scale);
+                    let point = scale.to_logical_point(x as f32, y as f32);
+                    let mut cx = UpdateCx::new(surface);
+                    cx.pointer = Some(point);
+                    cx.modifiers = modifiers;
+                    cx.breakpoint = surfaces.get(&surface).map(|st| st.breakpoint());
+                    let redraw = app.on_drag_motion(surface, point, &mut cx);
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        mark_one(st, redraw);
+                    }
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                }
+                RuntimeEvent::DragLeave { surface } => {
+                    let mut cx = UpdateCx::new(surface);
+                    cx.modifiers = modifiers;
+                    cx.breakpoint = surfaces.get(&surface).map(|st| st.breakpoint());
+                    let redraw = app.on_drag_leave(surface, &mut cx);
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        mark_one(st, redraw);
+                    }
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                }
+                RuntimeEvent::DragFinished { cancelled, action } => {
+                    let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                    cx.modifiers = modifiers;
+                    let redraw = app.on_drag_finished(cancelled, action, &mut cx);
+                    app_redraw = app_redraw.max(redraw);
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                }
                 RuntimeEvent::Key {
                     surface,
                     key,
@@ -1469,6 +1621,40 @@ pub fn run_with_options<A: App>(
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
                 Err(error) => return Err(error),
             }
+        }
+
+        match runtime.take_drop_data() {
+            Ok(Some(drop_payload)) => {
+                let scale = surfaces
+                    .get(&drop_payload.surface)
+                    .map_or(options.scale, |st| st.scale);
+                let point = scale.to_logical_point(drop_payload.x as f32, drop_payload.y as f32);
+                let paths = if drop_payload.mime == dnd::MIME_URI_LIST {
+                    dnd::decode_uri_list(&drop_payload.bytes)
+                } else {
+                    Vec::new()
+                };
+                let mut cx = UpdateCx::new(drop_payload.surface);
+                cx.pointer = Some(point);
+                cx.modifiers = modifiers;
+                cx.breakpoint = surfaces
+                    .get(&drop_payload.surface)
+                    .map(|st| st.breakpoint());
+                let redraw = app.on_drop(
+                    drop_payload.surface,
+                    point,
+                    drop_payload.action,
+                    paths,
+                    &mut cx,
+                );
+                if let Some(st) = surfaces.get_mut(&drop_payload.surface) {
+                    mark_one(st, redraw);
+                }
+                apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+            }
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+            Err(error) => return Err(error),
         }
 
         // 2. Dispatch ready App::sources().
@@ -1540,6 +1726,7 @@ pub fn run_with_options<A: App>(
             &mut buffer_surfaces,
             &mut pending_actions,
             options.scale,
+            &mut text,
         )?;
 
         if !running {
@@ -1770,6 +1957,7 @@ fn process_surface_actions<Msg>(
     buffer_surfaces: &mut BTreeSet<SurfaceId>,
     pending_actions: &mut Vec<SurfaceAction>,
     scale: Scale,
+    text: &mut TextEngine,
 ) -> io::Result<()> {
     let tokens = runtime.tokens();
     let output_breakpoint = runtime.compact().map(breakpoint_from_compact);
@@ -1850,7 +2038,79 @@ fn process_surface_actions<Msg>(
             SurfaceAction::RequestClipboard => {
                 let _ = runtime.request_clipboard_text();
             }
+            SurfaceAction::StartDrag {
+                surface,
+                paths,
+                actions,
+                label,
+            } => {
+                if !paths.is_empty() {
+                    let uri_list = dnd::encode_uri_list(&paths).into_bytes();
+                    let plain = dnd::encode_plain_paths(&paths).into_bytes();
+                    let payloads = vec![
+                        (dnd::MIME_URI_LIST.to_owned(), uri_list),
+                        (dnd::MIME_TEXT_PLAIN.to_owned(), plain),
+                    ];
+                    let icon_buf = label
+                        .as_deref()
+                        .map(|text_label| render_drag_badge(text_label, &tokens, scale, text));
+                    let icon = icon_buf.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+                    let _ = runtime.start_drag(surface, payloads, actions, icon);
+                }
+            }
+            SurfaceAction::AcceptDrag {
+                mime,
+                actions,
+                preferred,
+            } => {
+                let _ = runtime.accept_drag(mime.as_deref(), actions, preferred);
+            }
         }
     }
     Ok(())
+}
+
+fn render_drag_badge(
+    label: &str,
+    tokens: &Tokens,
+    scale: Scale,
+    text: &mut TextEngine,
+) -> (u32, u32, Vec<u32>) {
+    let style = text::TextStyle::caption().with_ellipsis(true);
+    let max_text_w = 180.0_f32;
+    let layout = text.layout_text(label, style, Some(max_text_w), scale);
+    let logical = layout.logical_size();
+    let pad_x = 12.0_f32;
+    let pad_y = 6.0_f32;
+    let w_logical = (logical.width.min(max_text_w) + pad_x * 2.0).clamp(48.0, 220.0);
+    let h_logical = (logical.height + pad_y * 2.0).max(28.0);
+    let w = scale.to_physical_ceil_u32(w_logical).max(1);
+    let h = scale.to_physical_ceil_u32(h_logical).max(1);
+    let mut pixels = vec![0u32; w as usize * h as usize];
+    let mut canvas = Canvas::new(&mut pixels, w, h);
+    let rect = crystal_renderer::Rect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    let radius = scale.to_physical_u32(10.0);
+    let border = scale.to_physical_u32(1.0).max(1);
+    canvas.rounded_fill(rect, radius, tokens.window_panel);
+    canvas.rounded_border(rect, radius, border, tokens.accent);
+    let pad_x_px = scale.to_physical_i32(pad_x);
+    let text_rect = crystal_renderer::Rect {
+        x: pad_x_px,
+        y: 0,
+        width: w.saturating_sub(pad_x_px.max(0) as u32 * 2),
+        height: h,
+    };
+    text.draw_layout(
+        &mut canvas,
+        text_rect,
+        &layout,
+        text::TextAlign::Start,
+        tokens.text,
+    );
+    (w, h, pixels)
 }

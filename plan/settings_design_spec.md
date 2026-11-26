@@ -110,8 +110,16 @@ and where it matters, how the setting saves energy.
 
 ### Sound
 - **Output volume** slider (shared with Quick Settings), **Mute**,
-  **Output** device. Footnote: the mixer runs only while something plays.
-- **Input** device and **Input volume** slider.
+  **Balance** (outputs with a left and a right channel; the label reads
+  "Centre", "20% left"), **Output** device. Footnote: the audio server keeps
+  the device choice.
+- **Input** device, **Input volume** slider, **Mute microphone**, and
+  **Input level** with a **Test** button that runs a level meter until
+  Stop. Footnote: muted, the apps using the microphone, or none.
+- **Apps:** one volume slider per app that is playing (at most 8), or
+  "Nothing is playing".
+- **Profiles:** one choice per sound card with more than one available
+  profile (at most 4).
 - **Alert sound** (Crystal, Chime, Pop, None), **Play feedback when volume
   changes**, **Mono audio**.
 
@@ -264,9 +272,16 @@ stay in sync with Refract without waking on access-point or device chatter.
 
 Network exposes live Airplane mode (rfkill), Ethernet link state, primary
 connection, host name, and IP address (netlink). Sound uses the PulseAudio /
-PipeWire-Pulse mixer live for output volume, output mute, output device
-selection, input device selection, input volume, and microphone mute, reacting
-to server subscription events. The volume sliders apply while dragged. Alert
+PipeWire-Pulse mixer live for output volume, output mute, balance, output
+device selection, input device selection, input volume, microphone mute, app
+stream volumes, the apps recording, and card profiles, reacting to server
+subscription events (cards are re-read only on card events, over a separate
+protocol-29 connection for profile availability). None of these are written
+to `config.json`: the server keeps them. Volume changes keep each channel's
+balance, and levels show the loudest channel. The volume sliders apply while
+dragged. The microphone test is a peak-detect record stream (25 peaks a
+second, one float each) that exists only between Test and Stop or leaving
+the page, so an idle Sound page records nothing. Alert
 sound and volume feedback are stored as the `alert_sound` and
 `volume_feedback` preferences and played by the shell: the sounds are
 synthesized, uploaded once to the server's sample cache, and played by name,

@@ -245,13 +245,25 @@ impl AsRef<[u8]> for MappedFont {
     }
 }
 
+/// Package-managed, read-only trees whose font files are replaced (a new
+/// file renamed over the old), never rewritten in place.
+const MAPPABLE_FONT_ROOTS: &[&str] = &["/usr/share/", "/nix/store/", "/gnu/store/"];
+
 impl FontBytes {
-    /// Maps the font file at `path`, or reads it where it cannot be mapped.
+    /// Maps the font file at `path` when it lies in a system font tree, and
+    /// reads it otherwise. A mapped file truncated or rewritten in place
+    /// would fault (SIGBUS) on the next glyph, and user font folders and
+    /// `CRYSTAL_FONT` overrides are rewritten by ordinary tools.
     pub fn open(path: &FsPath) -> io::Result<Self> {
-        match crystal_sys::fs::MappedFile::open(path) {
-            Ok(mapped) => Ok(Self(Arc::new(MappedFont(mapped)))),
-            Err(_) => Ok(Self::from(Arc::<[u8]>::from(std::fs::read(path)?))),
+        let mappable = std::fs::canonicalize(path).is_ok_and(|real| {
+            MAPPABLE_FONT_ROOTS
+                .iter()
+                .any(|root| real.starts_with(root))
+        });
+        if mappable && let Ok(mapped) = crystal_sys::fs::MappedFile::open(path) {
+            return Ok(Self(Arc::new(MappedFont(mapped))));
         }
+        Ok(Self::from(Arc::<[u8]>::from(std::fs::read(path)?)))
     }
 }
 

@@ -208,6 +208,7 @@ pub struct Beryl {
     pub focus: FocusTarget,
     pub error: Option<String>,
     pub focused: bool,
+    pub drag_over: bool,
     pub no_animations: bool,
     pub config: Option<(ConfigStore, ConfigWatcher)>,
 }
@@ -336,6 +337,7 @@ impl Beryl {
             focus: FocusTarget::Editor,
             error: None,
             focused: false,
+            drag_over: false,
             no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
             config,
         })
@@ -1021,6 +1023,68 @@ impl App for Beryl {
         self.build_view(cx)
     }
 
+    fn on_drag_enter(
+        &mut self,
+        _: SurfaceId,
+        _: crystal_ui::geom::Point,
+        mime_types: &[String],
+        _: u32,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        if mime_types
+            .iter()
+            .any(|m| m == crystal_ui::dnd::MIME_URI_LIST)
+        {
+            self.drag_over = true;
+            cx.accept_drag(
+                Some(crystal_ui::dnd::MIME_URI_LIST.to_owned()),
+                crystal_ui::dnd::action::COPY,
+                crystal_ui::dnd::action::COPY,
+            );
+            Redraw::View
+        } else {
+            cx.accept_drag(
+                None,
+                crystal_ui::dnd::action::NONE,
+                crystal_ui::dnd::action::NONE,
+            );
+            Redraw::None
+        }
+    }
+
+    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
+        if std::mem::take(&mut self.drag_over) {
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+
+    fn on_drop(
+        &mut self,
+        _: SurfaceId,
+        _: crystal_ui::geom::Point,
+        _: u32,
+        paths: Vec<PathBuf>,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        self.drag_over = false;
+        let mut opened = false;
+        let mut saw_dir = false;
+        for path in paths {
+            if fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                saw_dir = true;
+                continue;
+            }
+            self.open_file_in_tab(path, cx);
+            opened = true;
+        }
+        if !opened && saw_dir {
+            self.error = Some("Beryl opens files, not folders.".into());
+        }
+        Redraw::View
+    }
+
     fn update(&mut self, msg: Message, cx: &mut UpdateCx) -> Redraw {
         match msg {
             Message::Noop => Redraw::None,
@@ -1615,6 +1679,54 @@ mod tests {
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.current_tab().display_name(), "new 1");
         assert!(app.current_tab().path.is_none());
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dropping_files_opens_tabs_and_rejects_directories() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-dnd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let subdir = directory.join("folder");
+        fs::create_dir_all(&subdir).unwrap();
+        let dropped = directory.join("dropped.md");
+        fs::write(&dropped, "hello from lattice").unwrap();
+
+        let mut app = test_app(&directory, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+
+        app.on_drag_enter(
+            SurfaceId::PRIMARY,
+            crystal_ui::geom::Point::new(100.0, 100.0),
+            &[crystal_ui::dnd::MIME_URI_LIST.to_owned()],
+            crystal_ui::dnd::action::COPY | crystal_ui::dnd::action::MOVE,
+            &mut cx,
+        );
+        assert!(app.drag_over);
+        assert_eq!(
+            cx.drag_acceptances(),
+            vec![(
+                Some(crystal_ui::dnd::MIME_URI_LIST),
+                crystal_ui::dnd::action::COPY,
+                crystal_ui::dnd::action::COPY
+            )]
+        );
+
+        app.on_drop(
+            SurfaceId::PRIMARY,
+            crystal_ui::geom::Point::new(100.0, 100.0),
+            crystal_ui::dnd::action::COPY,
+            vec![subdir.clone(), dropped.clone()],
+            &mut cx,
+        );
+        assert!(!app.drag_over);
+        assert_eq!(app.current_tab().display_name(), "dropped.md");
+        assert!(
+            app.current_tab()
+                .editor
+                .with_text(|t| t == "hello from lattice")
+        );
 
         fs::remove_dir_all(directory).unwrap();
     }

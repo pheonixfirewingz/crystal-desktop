@@ -131,7 +131,7 @@ pub struct Window {
     size: (u32, u32),
     data_device: bool,
     data_sources: HashMap<u32, Vec<u8>>,
-    data_offers: HashMap<u32, Vec<String>>,
+    data_offers: HashMap<u32, DataOfferInfo>,
     selection_offer: Option<u32>,
     pending_paste: Option<PendingPaste>,
     last_serial: u32,
@@ -456,7 +456,14 @@ impl Window {
             }
             (DATA_DEVICE, 0) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
-                self.data_offers.insert(offer, Vec::new());
+                self.data_offers.insert(
+                    offer,
+                    DataOfferInfo {
+                        mime_types: Vec::new(),
+                        source_actions: 0,
+                        chosen_action: 0,
+                    },
+                );
             }
             (DATA_DEVICE, 5) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
@@ -471,7 +478,9 @@ impl Window {
             }
             (sender, 0) if self.data_offers.contains_key(&sender) => {
                 let mime_type = Reader::new(&message.body).string()?.to_owned();
-                self.data_offers.entry(sender).or_default().push(mime_type);
+                if let Some(info) = self.data_offers.get_mut(&sender) {
+                    info.mime_types.push(mime_type);
+                }
             }
             (sender, 1) if self.data_sources.contains_key(&sender) => {
                 let _mime_type = Reader::new(&message.body).string()?;
@@ -770,9 +779,10 @@ impl Window {
         let Some(offer) = self.selection_offer else {
             return Ok(false);
         };
-        let Some(mime_types) = self.data_offers.get(&offer) else {
+        let Some(info) = self.data_offers.get(&offer) else {
             return Ok(false);
         };
+        let mime_types = &info.mime_types;
         let mime_type = [
             "text/plain;charset=utf-8",
             "UTF8_STRING",
@@ -967,11 +977,79 @@ pub enum RuntimeEvent {
     PopupDone {
         surface: SurfaceId,
     },
+    /// A Wayland drag-and-drop operation entered `surface`.
+    DragEnter {
+        surface: SurfaceId,
+        x: f64,
+        y: f64,
+        mime_types: Vec<String>,
+        source_actions: u32,
+    },
+    /// Pointer moved over `surface` during a Wayland drag-and-drop operation.
+    DragMotion {
+        surface: SurfaceId,
+        x: f64,
+        y: f64,
+    },
+    /// Wayland drag-and-drop left `surface`.
+    DragLeave {
+        surface: SurfaceId,
+    },
+    /// A Wayland drag started by this client finished or was cancelled.
+    DragFinished {
+        cancelled: bool,
+        action: u32,
+    },
     /// A `crystal_shell_v1` event (trusted shell only), undecoded.
     Protocol {
         opcode: u16,
         body: Vec<u8>,
     },
+}
+
+/// Completed drag-and-drop payload read asynchronously from a `wl_data_offer`.
+#[derive(Clone, Debug)]
+pub struct DropPayload {
+    pub surface: SurfaceId,
+    pub x: f64,
+    pub y: f64,
+    pub action: u32,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+struct DataOfferInfo {
+    mime_types: Vec<String>,
+    source_actions: u32,
+    chosen_action: u32,
+}
+
+struct ActiveDragSource {
+    id: u32,
+    payloads: Vec<(String, Vec<u8>)>,
+    icon_surface: Option<u32>,
+    chosen_action: u32,
+}
+
+struct ActiveDragOffer {
+    id: u32,
+    serial: u32,
+    surface: SurfaceId,
+    x: f64,
+    y: f64,
+    accepted_mime: Option<String>,
+    chosen_action: u32,
+}
+
+struct PendingDrop {
+    offer: u32,
+    surface: SurfaceId,
+    x: f64,
+    y: f64,
+    action: u32,
+    mime: String,
+    reader: File,
+    bytes: Vec<u8>,
 }
 
 /// Readiness outcome returned by [`WaylandRuntime::wait`].
@@ -1081,10 +1159,14 @@ pub struct WaylandRuntime {
     keyboard_focus: Option<SurfaceId>,
     data_device: bool,
     data_sources: HashMap<u32, Vec<u8>>,
-    data_offers: HashMap<u32, Vec<String>>,
+    data_offers: HashMap<u32, DataOfferInfo>,
     selection_offer: Option<u32>,
     pending_paste: Option<PendingPaste>,
+    active_drag_source: Option<ActiveDragSource>,
+    active_drag_offer: Option<ActiveDragOffer>,
+    pending_drop: Option<PendingDrop>,
     last_serial: u32,
+    last_pointer_button_serial: u32,
     crystal_theme: bool,
     crystal_glass: bool,
     crystal_shell: bool,
@@ -1292,7 +1374,11 @@ impl WaylandRuntime {
             data_offers: HashMap::new(),
             selection_offer: None,
             pending_paste: None,
+            active_drag_source: None,
+            active_drag_offer: None,
+            pending_drop: None,
             last_serial: 0,
+            last_pointer_button_serial: 0,
             crystal_theme,
             crystal_glass,
             crystal_shell,
@@ -1994,17 +2080,24 @@ impl WaylandRuntime {
                 extra_ready_mask: 0,
             });
         }
-        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(2);
+        let max_extra = crystal_sys::poll::MAX_FDS.saturating_sub(3);
         let extra = if extra.len() > max_extra {
             &extra[..max_extra]
         } else {
             extra
         };
-        let mut fds = Vec::with_capacity(2 + extra.len());
+        let mut fds = Vec::with_capacity(3 + extra.len());
         fds.push(PollFd::readable(self.connection.as_fd()));
         let paste_idx = if let Some(paste) = &self.pending_paste {
             let idx = fds.len();
             fds.push(PollFd::readable(paste.reader.as_fd()));
+            Some(idx)
+        } else {
+            None
+        };
+        let drop_idx = if let Some(drop_read) = &self.pending_drop {
+            let idx = fds.len();
+            fds.push(PollFd::readable(drop_read.reader.as_fd()));
             Some(idx)
         } else {
             None
@@ -2014,7 +2107,9 @@ impl WaylandRuntime {
             fds.push(PollFd::readable(*fd));
         }
         let ready = crystal_sys::poll::wait(&mut fds, timeout)?;
-        let wayland_ready = fds[0].is_ready() || paste_idx.is_some_and(|idx| fds[idx].is_ready());
+        let wayland_ready = fds[0].is_ready()
+            || paste_idx.is_some_and(|idx| fds[idx].is_ready())
+            || drop_idx.is_some_and(|idx| fds[idx].is_ready());
         let mut mask = 0u32;
         for (i, pfd) in fds[extra_start..].iter().enumerate() {
             if pfd.is_ready() && i < 32 {
@@ -2063,9 +2158,10 @@ impl WaylandRuntime {
         let Some(offer) = self.selection_offer else {
             return Ok(false);
         };
-        let Some(mime_types) = self.data_offers.get(&offer) else {
+        let Some(info) = self.data_offers.get(&offer) else {
             return Ok(false);
         };
+        let mime_types = &info.mime_types;
         let mime_type = [
             "text/plain;charset=utf-8",
             "UTF8_STRING",
@@ -2114,6 +2210,175 @@ impl WaylandRuntime {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
                 Err(error) => {
                     self.pending_paste = None;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Starts a Wayland `wl_data_device` drag-and-drop operation from `surface`.
+    pub fn start_drag(
+        &mut self,
+        surface: SurfaceId,
+        payloads: Vec<(String, Vec<u8>)>,
+        actions: u32,
+        icon: Option<(u32, u32, &[u32])>,
+    ) -> io::Result<bool> {
+        if !self.data_device || payloads.is_empty() || self.active_drag_source.is_some() {
+            return Ok(false);
+        }
+        let Some(origin) = self.surfaces.get(&surface).map(|s| s.wl_surface) else {
+            return Ok(false);
+        };
+        let serial = self.last_pointer_button_serial;
+        if serial == 0 {
+            return Ok(false);
+        }
+        let source = self.allocate_id();
+        self.connection
+            .send(DATA_DEVICE_MANAGER, 0, Arguments::new().new_id(source))?;
+        self.connection.register_fd_event(source, 1, 1);
+        for (mime, _) in &payloads {
+            self.connection
+                .send(source, 0, Arguments::new().string(mime))?;
+        }
+        self.connection
+            .send(source, 2, Arguments::new().uint(actions.max(1)))?;
+
+        let icon_surface = if let Some((width, height, pixels)) = icon
+            && width > 0
+            && height > 0
+            && pixels.len() == width as usize * height as usize
+        {
+            let wl_icon = self.allocate_id();
+            self.connection
+                .send(COMPOSITOR, 0, Arguments::new().new_id(wl_icon))?;
+            let size = width as usize * height as usize * 4;
+            let file = crystal_sys::shm::pixel_memfd("crystal-dnd-icon", pixels)?;
+            let pool_id = self.allocate_id();
+            let buffer_id = self.allocate_id();
+            self.connection.send_fd(
+                SHM,
+                0,
+                Arguments::new().new_id(pool_id).int(size as i32),
+                file.as_fd(),
+            )?;
+            self.connection.send(
+                pool_id,
+                0,
+                Arguments::new()
+                    .new_id(buffer_id)
+                    .int(0)
+                    .int(width as i32)
+                    .int(height as i32)
+                    .int((width * 4) as i32)
+                    .uint(0),
+            )?;
+            self.connection.send(pool_id, 1, Arguments::new())?;
+            self.ephemeral_buffers.insert(buffer_id);
+            self.connection
+                .send(wl_icon, 1, Arguments::new().object(buffer_id).int(0).int(0))?;
+            self.connection.send(
+                wl_icon,
+                9,
+                Arguments::new()
+                    .int(0)
+                    .int(0)
+                    .int(width as i32)
+                    .int(height as i32),
+            )?;
+            self.connection.send(wl_icon, 6, Arguments::new())?;
+            Some(wl_icon)
+        } else {
+            None
+        };
+
+        self.connection.send(
+            DATA_DEVICE,
+            0,
+            Arguments::new()
+                .object(source)
+                .object(origin)
+                .object(icon_surface.unwrap_or(0))
+                .uint(serial),
+        )?;
+        self.active_drag_source = Some(ActiveDragSource {
+            id: source,
+            payloads,
+            icon_surface,
+            chosen_action: 0,
+        });
+        Ok(true)
+    }
+
+    /// Updates acceptance and DnD actions for the currently hovered drag offer.
+    pub fn accept_drag(
+        &mut self,
+        mime: Option<&str>,
+        actions: u32,
+        preferred: u32,
+    ) -> io::Result<()> {
+        let Some(active) = self.active_drag_offer.as_mut() else {
+            return Ok(());
+        };
+        let offer = active.id;
+        let serial = active.serial;
+        active.accepted_mime = mime.map(str::to_owned);
+        self.connection.send(
+            offer,
+            0,
+            Arguments::new().uint(serial).optional_string(mime),
+        )?;
+        let (acts, pref) = if mime.is_some() && actions != 0 {
+            (actions & 7, preferred & actions & 7)
+        } else {
+            (0, 0)
+        };
+        self.connection
+            .send(offer, 4, Arguments::new().uint(acts).uint(pref))?;
+        Ok(())
+    }
+
+    /// Drains an in-flight drag-and-drop transfer pipe, finishing the Wayland
+    /// offer once EOF is reached.
+    pub fn take_drop_data(&mut self) -> io::Result<Option<DropPayload>> {
+        let Some(pending) = self.pending_drop.as_mut() else {
+            return Ok(None);
+        };
+        let mut buffer = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut pending.reader, &mut buffer) {
+                Ok(0) => {
+                    let pending = self.pending_drop.take().unwrap();
+                    self.data_offers.remove(&pending.offer);
+                    let _ = self.connection.send(pending.offer, 3, Arguments::new());
+                    let _ = self.connection.send(pending.offer, 2, Arguments::new());
+                    return Ok(Some(DropPayload {
+                        surface: pending.surface,
+                        x: pending.x,
+                        y: pending.y,
+                        action: pending.action,
+                        mime: pending.mime,
+                        bytes: pending.bytes,
+                    }));
+                }
+                Ok(count) => {
+                    if pending.bytes.len() + count > 4 * 1024 * 1024 {
+                        let pending = self.pending_drop.take().unwrap();
+                        self.data_offers.remove(&pending.offer);
+                        let _ = self.connection.send(pending.offer, 2, Arguments::new());
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "drop payload exceeds 4 MiB",
+                        ));
+                    }
+                    pending.bytes.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => {
+                    let pending = self.pending_drop.take().unwrap();
+                    self.data_offers.remove(&pending.offer);
+                    let _ = self.connection.send(pending.offer, 2, Arguments::new());
                     return Err(error);
                 }
             }
@@ -2227,10 +2492,14 @@ impl WaylandRuntime {
             }
             (POINTER, 3) => {
                 let mut reader = Reader::new(&message.body);
-                self.last_serial = reader.uint()?;
+                let serial = reader.uint()?;
+                self.last_serial = serial;
                 let _time = reader.uint()?;
                 let button = reader.uint()?;
                 let state = reader.uint()?;
+                if state == 1 {
+                    self.last_pointer_button_serial = serial;
+                }
                 if let Some(surface) = self.pointer_focus.or_else(|| self.default_surface()) {
                     return Ok(Some(RuntimeEvent::PointerButton {
                         surface,
@@ -2325,7 +2594,123 @@ impl WaylandRuntime {
             }
             (DATA_DEVICE, 0) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
-                self.data_offers.insert(offer, Vec::new());
+                self.data_offers.insert(
+                    offer,
+                    DataOfferInfo {
+                        mime_types: Vec::new(),
+                        source_actions: 0,
+                        chosen_action: 0,
+                    },
+                );
+            }
+            (DATA_DEVICE, 1) if self.data_device => {
+                let mut reader = Reader::new(&message.body);
+                let serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                let x = from_fixed(reader.int()?);
+                let y = from_fixed(reader.int()?);
+                let offer = reader.uint()?;
+                if let Some(previous) = self.active_drag_offer.take()
+                    && previous.id != offer
+                    && self
+                        .pending_drop
+                        .as_ref()
+                        .is_none_or(|p| p.offer != previous.id)
+                {
+                    self.data_offers.remove(&previous.id);
+                    let _ = self.connection.send(previous.id, 2, Arguments::new());
+                }
+                if let Some(&surface) = self.wl_surface_to_id.get(&wl_surface) {
+                    let (mime_types, source_actions) = if offer != 0 {
+                        let info = self.data_offers.get(&offer);
+                        let mimes = info.map_or_else(Vec::new, |i| i.mime_types.clone());
+                        let actions = info.map_or(0, |i| i.source_actions);
+                        self.active_drag_offer = Some(ActiveDragOffer {
+                            id: offer,
+                            serial,
+                            surface,
+                            x,
+                            y,
+                            accepted_mime: None,
+                            chosen_action: info.map_or(0, |i| i.chosen_action),
+                        });
+                        (mimes, actions)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    return Ok(Some(RuntimeEvent::DragEnter {
+                        surface,
+                        x,
+                        y,
+                        mime_types,
+                        source_actions,
+                    }));
+                } else if offer != 0 {
+                    self.data_offers.remove(&offer);
+                    let _ = self.connection.send(offer, 2, Arguments::new());
+                }
+            }
+            (DATA_DEVICE, 2) if self.data_device => {
+                if let Some(active) = self.active_drag_offer.take() {
+                    if self
+                        .pending_drop
+                        .as_ref()
+                        .is_none_or(|p| p.offer != active.id)
+                    {
+                        self.data_offers.remove(&active.id);
+                        let _ = self.connection.send(active.id, 2, Arguments::new());
+                    }
+                    return Ok(Some(RuntimeEvent::DragLeave {
+                        surface: active.surface,
+                    }));
+                }
+            }
+            (DATA_DEVICE, 3) if self.data_device => {
+                let mut reader = Reader::new(&message.body);
+                let _time = reader.uint()?;
+                let x = from_fixed(reader.int()?);
+                let y = from_fixed(reader.int()?);
+                if let Some(active) = self.active_drag_offer.as_mut() {
+                    active.x = x;
+                    active.y = y;
+                    return Ok(Some(RuntimeEvent::DragMotion {
+                        surface: active.surface,
+                        x,
+                        y,
+                    }));
+                }
+            }
+            (DATA_DEVICE, 4) if self.data_device => {
+                if let Some(active) = self.active_drag_offer.take() {
+                    if let Some(mime) = active.accepted_mime
+                        && active.chosen_action != 0
+                        && let Ok((reader, writer)) = pipe()
+                    {
+                        self.connection.send_fd(
+                            active.id,
+                            1,
+                            Arguments::new().string(&mime),
+                            writer.as_fd(),
+                        )?;
+                        drop(writer);
+                        self.pending_drop = Some(PendingDrop {
+                            offer: active.id,
+                            surface: active.surface,
+                            x: active.x,
+                            y: active.y,
+                            action: active.chosen_action,
+                            mime,
+                            reader,
+                            bytes: Vec::new(),
+                        });
+                    } else {
+                        self.data_offers.remove(&active.id);
+                        let _ = self.connection.send(active.id, 2, Arguments::new());
+                        return Ok(Some(RuntimeEvent::DragLeave {
+                            surface: active.surface,
+                        }));
+                    }
+                }
             }
             (DATA_DEVICE, 5) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
@@ -2340,7 +2725,83 @@ impl WaylandRuntime {
             }
             (sender, 0) if self.data_offers.contains_key(&sender) => {
                 let mime_type = Reader::new(&message.body).string()?.to_owned();
-                self.data_offers.entry(sender).or_default().push(mime_type);
+                if let Some(info) = self.data_offers.get_mut(&sender) {
+                    info.mime_types.push(mime_type);
+                }
+            }
+            (sender, 1) if self.data_offers.contains_key(&sender) => {
+                let actions = Reader::new(&message.body).uint()?;
+                if let Some(info) = self.data_offers.get_mut(&sender) {
+                    info.source_actions = actions;
+                }
+            }
+            (sender, 2) if self.data_offers.contains_key(&sender) => {
+                let action = Reader::new(&message.body).uint()?;
+                if let Some(info) = self.data_offers.get_mut(&sender) {
+                    info.chosen_action = action;
+                }
+                if let Some(active) = self.active_drag_offer.as_mut()
+                    && active.id == sender
+                {
+                    active.chosen_action = action;
+                }
+            }
+            (sender, opcode)
+                if self
+                    .active_drag_source
+                    .as_ref()
+                    .is_some_and(|src| src.id == sender) =>
+            {
+                match opcode {
+                    0 | 3 => {}
+                    1 => {
+                        let mime_type = Reader::new(&message.body).string()?.to_owned();
+                        let fd = message.fds.pop().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "drag send missing fd")
+                        })?;
+                        if let Some(src) = &self.active_drag_source
+                            && let Some((_, bytes)) =
+                                src.payloads.iter().find(|(m, _)| m == &mime_type)
+                        {
+                            let bytes = bytes.clone();
+                            std::thread::spawn(move || {
+                                let mut destination = File::from(fd);
+                                let _ = destination.write_all(&bytes);
+                            });
+                        }
+                    }
+                    2 => {
+                        if let Some(src) = self.active_drag_source.take() {
+                            let _ = self.connection.send(src.id, 1, Arguments::new());
+                            if let Some(icon) = src.icon_surface {
+                                let _ = self.connection.send(icon, 0, Arguments::new());
+                            }
+                            return Ok(Some(RuntimeEvent::DragFinished {
+                                cancelled: true,
+                                action: 0,
+                            }));
+                        }
+                    }
+                    4 => {
+                        if let Some(src) = self.active_drag_source.take() {
+                            let _ = self.connection.send(src.id, 1, Arguments::new());
+                            if let Some(icon) = src.icon_surface {
+                                let _ = self.connection.send(icon, 0, Arguments::new());
+                            }
+                            return Ok(Some(RuntimeEvent::DragFinished {
+                                cancelled: false,
+                                action: src.chosen_action,
+                            }));
+                        }
+                    }
+                    5 => {
+                        let action = Reader::new(&message.body).uint()?;
+                        if let Some(src) = self.active_drag_source.as_mut() {
+                            src.chosen_action = action;
+                        }
+                    }
+                    _ => {}
+                }
             }
             (sender, 1) if self.data_sources.contains_key(&sender) => {
                 let _mime_type = Reader::new(&message.body).string()?;

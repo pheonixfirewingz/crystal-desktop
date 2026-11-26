@@ -1,0 +1,1233 @@
+//! Pure-Rust native PipeWire wire-protocol client (`$XDG_RUNTIME_DIR/pipewire-0`).
+//!
+//! Speaks PipeWire's 16-byte framed binary protocol and SPA POD encoding directly
+//! over a Unix-domain socket with zero C libraries or `unsafe` code. Supports
+//! mixer enumeration (sinks, sources, defaults, app streams, cards/profiles),
+//! volume/mute/balance/default/profile control, and pollable event subscriptions.
+
+use crate::pulse::{AudioDevice, Card, Change, Mixer, SinkState, Stream};
+use crystal_sys::fd::{AsFd, BorrowedFd};
+use crystal_sys::net::UnixStream;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+const CORE_ID: u32 = 0;
+const CLIENT_ID: u32 = 1;
+const REGISTRY_ID: u32 = 2;
+
+const CORE_METHOD_HELLO: u8 = 1;
+const CORE_METHOD_SYNC: u8 = 2;
+const CORE_METHOD_PONG: u8 = 3;
+const CORE_METHOD_GET_REGISTRY: u8 = 5;
+
+const CORE_EVENT_DONE: u8 = 1;
+const CORE_EVENT_PING: u8 = 2;
+const CORE_EVENT_ERROR: u8 = 3;
+
+const CLIENT_METHOD_UPDATE_PROPERTIES: u8 = 2;
+
+const REGISTRY_METHOD_BIND: u8 = 1;
+const REGISTRY_EVENT_GLOBAL: u8 = 0;
+const REGISTRY_EVENT_GLOBAL_REMOVE: u8 = 1;
+
+const NODE_METHOD_SUBSCRIBE_PARAMS: u8 = 1;
+const NODE_METHOD_ENUM_PARAMS: u8 = 2;
+const NODE_METHOD_SET_PARAM: u8 = 3;
+const NODE_EVENT_PARAM: u8 = 1;
+
+const DEVICE_METHOD_SUBSCRIBE_PARAMS: u8 = 1;
+const DEVICE_METHOD_ENUM_PARAMS: u8 = 2;
+const DEVICE_METHOD_SET_PARAM: u8 = 3;
+const DEVICE_EVENT_PARAM: u8 = 1;
+
+const METADATA_METHOD_SET_PROPERTY: u8 = 1;
+const METADATA_EVENT_PROPERTY: u8 = 0;
+
+const PW_VERSION_CORE: i32 = 3;
+const PW_VERSION_REGISTRY: i32 = 3;
+const PW_VERSION_NODE: u32 = 3;
+const PW_VERSION_DEVICE: u32 = 3;
+const PW_VERSION_METADATA: u32 = 3;
+
+const SPA_TYPE_NONE: u32 = 1;
+const SPA_TYPE_BOOL: u32 = 2;
+const SPA_TYPE_ID: u32 = 3;
+const SPA_TYPE_INT: u32 = 4;
+const SPA_TYPE_FLOAT: u32 = 6;
+const SPA_TYPE_STRING: u32 = 8;
+const SPA_TYPE_ARRAY: u32 = 13;
+const SPA_TYPE_STRUCT: u32 = 14;
+const SPA_TYPE_OBJECT: u32 = 15;
+
+const SPA_TYPE_OBJECT_PROPS: u32 = 0x40002;
+const SPA_TYPE_OBJECT_PARAM_PROFILE: u32 = 0x40007;
+
+const SPA_PARAM_PROPS: u32 = 2;
+const SPA_PARAM_ENUM_PROFILE: u32 = 8;
+const SPA_PARAM_PROFILE: u32 = 9;
+const SPA_PARAM_ROUTE: u32 = 13;
+
+const SPA_PROP_VOLUME: u32 = 0x10003;
+const SPA_PROP_MUTE: u32 = 0x10004;
+const SPA_PROP_CHANNEL_VOLUMES: u32 = 0x10008;
+const SPA_PROP_CHANNEL_MAP: u32 = 0x1000b;
+const SPA_PROP_SOFT_MUTE: u32 = 0x1000f;
+const SPA_PROP_SOFT_VOLUMES: u32 = 0x10010;
+
+const SPA_PARAM_PROFILE_INDEX: u32 = 1;
+const SPA_PARAM_PROFILE_NAME: u32 = 2;
+const SPA_PARAM_PROFILE_DESCRIPTION: u32 = 3;
+const SPA_PARAM_PROFILE_AVAILABLE: u32 = 5;
+
+const NORMAL_VOLUME: f32 = 65_536.0;
+const MAX_VOLUME: u32 = 65_536 * 3 / 2;
+const CLIENT_NAME: &str = "Crystal Shell";
+const MAX_MSG_SIZE: usize = 512 * 1024;
+const MAX_GLOBALS: usize = 512;
+
+/// Returns the PipeWire native socket path (`$PIPEWIRE_RUNTIME_DIR/pipewire-0`
+/// or `$XDG_RUNTIME_DIR/pipewire-0`).
+pub fn socket_path() -> Option<PathBuf> {
+    if let Some(name) = std::env::var_os("PIPEWIRE_REMOTE") {
+        let p = PathBuf::from(&name);
+        if p.is_absolute() {
+            return Some(p);
+        }
+        let dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR")
+            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))?;
+        return Some(PathBuf::from(dir).join(name));
+    }
+    let dir =
+        std::env::var_os("PIPEWIRE_RUNTIME_DIR").or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))?;
+    Some(PathBuf::from(dir).join("pipewire-0"))
+}
+
+pub fn is_available() -> bool {
+    socket_path().is_some_and(|path| path.exists())
+}
+
+// ---------------------------------------------------------------------------
+// SPA POD encoder / decoder
+// ---------------------------------------------------------------------------
+
+fn pad8(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+struct PodWriter {
+    buf: Vec<u8>,
+}
+
+impl PodWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(128),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.buf
+    }
+
+    fn pad(&mut self) {
+        let target = pad8(self.buf.len());
+        self.buf.resize(target, 0);
+    }
+
+    fn push_header(&mut self, size: u32, kind: u32) {
+        self.buf.extend_from_slice(&size.to_ne_bytes());
+        self.buf.extend_from_slice(&kind.to_ne_bytes());
+    }
+
+    fn none(&mut self) {
+        self.push_header(0, SPA_TYPE_NONE);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.push_header(4, SPA_TYPE_BOOL);
+        self.buf.extend_from_slice(&u32::from(value).to_ne_bytes());
+        self.pad();
+    }
+
+    fn id(&mut self, value: u32) {
+        self.push_header(4, SPA_TYPE_ID);
+        self.buf.extend_from_slice(&value.to_ne_bytes());
+        self.pad();
+    }
+
+    fn int(&mut self, value: i32) {
+        self.push_header(4, SPA_TYPE_INT);
+        self.buf.extend_from_slice(&value.to_ne_bytes());
+        self.pad();
+    }
+
+    fn string(&mut self, value: &str) {
+        let len = value.len() + 1;
+        self.push_header(len as u32, SPA_TYPE_STRING);
+        self.buf.extend_from_slice(value.as_bytes());
+        self.buf.push(0);
+        self.pad();
+    }
+
+    fn array_f32(&mut self, values: &[f32]) {
+        let body_len = 8 + values.len() * 4;
+        self.push_header(body_len as u32, SPA_TYPE_ARRAY);
+        self.buf.extend_from_slice(&4u32.to_ne_bytes());
+        self.buf.extend_from_slice(&SPA_TYPE_FLOAT.to_ne_bytes());
+        for &v in values {
+            self.buf.extend_from_slice(&v.to_ne_bytes());
+        }
+        self.pad();
+    }
+
+    fn array_id(&mut self, values: &[u32]) {
+        let body_len = 8 + values.len() * 4;
+        self.push_header(body_len as u32, SPA_TYPE_ARRAY);
+        self.buf.extend_from_slice(&4u32.to_ne_bytes());
+        self.buf.extend_from_slice(&SPA_TYPE_ID.to_ne_bytes());
+        for &v in values {
+            self.buf.extend_from_slice(&v.to_ne_bytes());
+        }
+        self.pad();
+    }
+
+    fn struct_pod(&mut self, f: impl FnOnce(&mut Self)) {
+        let start = self.buf.len();
+        self.push_header(0, SPA_TYPE_STRUCT);
+        let body_start = self.buf.len();
+        f(self);
+        let body_len = (self.buf.len() - body_start) as u32;
+        self.buf[start..start + 4].copy_from_slice(&body_len.to_ne_bytes());
+        self.pad();
+    }
+
+    fn object_pod(&mut self, object_type: u32, object_id: u32, f: impl FnOnce(&mut Self)) {
+        let start = self.buf.len();
+        self.push_header(0, SPA_TYPE_OBJECT);
+        let body_start = self.buf.len();
+        self.buf.extend_from_slice(&object_type.to_ne_bytes());
+        self.buf.extend_from_slice(&object_id.to_ne_bytes());
+        f(self);
+        let body_len = (self.buf.len() - body_start) as u32;
+        self.buf[start..start + 4].copy_from_slice(&body_len.to_ne_bytes());
+        self.pad();
+    }
+
+    fn prop(&mut self, key: u32, value: impl FnOnce(&mut Self)) {
+        self.buf.extend_from_slice(&key.to_ne_bytes());
+        self.buf.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        value(self);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pod<'a> {
+    kind: u32,
+    body: &'a [u8],
+}
+
+fn read_pod(data: &[u8]) -> Option<(Pod<'_>, &[u8])> {
+    if data.len() < 8 {
+        return None;
+    }
+    let size = u32::from_ne_bytes(data[0..4].try_into().ok()?) as usize;
+    let kind = u32::from_ne_bytes(data[4..8].try_into().ok()?);
+    let end = 8usize.checked_add(size)?;
+    if end > data.len() {
+        return None;
+    }
+    let next = pad8(end).min(data.len());
+    Some((
+        Pod {
+            kind,
+            body: &data[8..end],
+        },
+        &data[next..],
+    ))
+}
+
+impl<'a> Pod<'a> {
+    fn as_bool(self) -> Option<bool> {
+        (self.kind == SPA_TYPE_BOOL && self.body.len() >= 4)
+            .then(|| u32::from_ne_bytes(self.body[0..4].try_into().unwrap()) != 0)
+    }
+
+    fn as_id(self) -> Option<u32> {
+        (self.kind == SPA_TYPE_ID && self.body.len() >= 4)
+            .then(|| u32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+    }
+
+    fn as_int(self) -> Option<i32> {
+        (self.kind == SPA_TYPE_INT && self.body.len() >= 4)
+            .then(|| i32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+    }
+
+    fn as_float(self) -> Option<f32> {
+        (self.kind == SPA_TYPE_FLOAT && self.body.len() >= 4)
+            .then(|| f32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+    }
+
+    fn as_str(self) -> Option<&'a str> {
+        if self.kind != SPA_TYPE_STRING {
+            return None;
+        }
+        let end = self
+            .body
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.body.len());
+        std::str::from_utf8(&self.body[..end]).ok()
+    }
+
+    fn as_f32_array(self) -> Option<Vec<f32>> {
+        if self.kind != SPA_TYPE_ARRAY || self.body.len() < 8 {
+            return None;
+        }
+        let child_size = u32::from_ne_bytes(self.body[0..4].try_into().ok()?) as usize;
+        let child_type = u32::from_ne_bytes(self.body[4..8].try_into().ok()?);
+        if child_type != SPA_TYPE_FLOAT || child_size != 4 {
+            return None;
+        }
+        Some(
+            self.body[8..]
+                .chunks_exact(4)
+                .take(32)
+                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
+    }
+
+    fn as_id_array(self) -> Option<Vec<u32>> {
+        if self.kind != SPA_TYPE_ARRAY || self.body.len() < 8 {
+            return None;
+        }
+        let child_size = u32::from_ne_bytes(self.body[0..4].try_into().ok()?) as usize;
+        let child_type = u32::from_ne_bytes(self.body[4..8].try_into().ok()?);
+        if child_type != SPA_TYPE_ID || child_size != 4 {
+            return None;
+        }
+        Some(
+            self.body[8..]
+                .chunks_exact(4)
+                .take(32)
+                .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
+    }
+
+    fn struct_fields(self) -> Vec<Pod<'a>> {
+        if self.kind != SPA_TYPE_STRUCT {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut rest = self.body;
+        while let Some((pod, next)) = read_pod(rest) {
+            out.push(pod);
+            rest = next;
+        }
+        out
+    }
+
+    fn object_props(self) -> Option<ObjectPod<'a>> {
+        if self.kind != SPA_TYPE_OBJECT || self.body.len() < 8 {
+            return None;
+        }
+        let obj_type = u32::from_ne_bytes(self.body[0..4].try_into().ok()?);
+        let mut props = Vec::new();
+        let mut rest = &self.body[8..];
+        while rest.len() >= 16 {
+            let key = u32::from_ne_bytes(rest[0..4].try_into().ok()?);
+            let _flags = u32::from_ne_bytes(rest[4..8].try_into().ok()?);
+            let Some((val, next)) = read_pod(&rest[8..]) else {
+                break;
+            };
+            props.push((key, val));
+            rest = next;
+        }
+        Some(ObjectPod { obj_type, props })
+    }
+}
+
+struct ObjectPod<'a> {
+    obj_type: u32,
+    props: Vec<(u32, Pod<'a>)>,
+}
+
+fn linear_to_pa_volume(linear: f32) -> u32 {
+    if !linear.is_finite() || linear <= 0.0 {
+        return 0;
+    }
+    ((linear.cbrt() * NORMAL_VOLUME).round() as u32).min(MAX_VOLUME)
+}
+
+fn pa_volume_to_linear(vol: u32) -> f32 {
+    let x = (vol.min(MAX_VOLUME) as f32) / NORMAL_VOLUME;
+    x * x * x
+}
+
+fn spa_channel_to_pa(ch: u32) -> u8 {
+    match ch {
+        2 => 0,  // MONO
+        3 => 1,  // FL
+        4 => 2,  // FR
+        5 => 3,  // FC
+        12 => 5, // RL
+        13 => 6, // RR
+        6 => 7,  // LFE
+        7 => 10, // SL
+        8 => 11, // SR
+        _ => 0,
+    }
+}
+
+fn extract_json_name(json: &str) -> Option<String> {
+    let idx = json.find("\"name\"")?;
+    let rest = &json[idx + "\"name\"".len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => out.push(chars.next()?),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn format_json_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 12);
+    out.push_str("{\"name\":\"");
+    for ch in name.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
+    }
+    out.push_str("\"}");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Wire connection
+// ---------------------------------------------------------------------------
+
+struct PwMessage {
+    id: u32,
+    opcode: u8,
+    body: Vec<u8>,
+}
+
+struct PwConn {
+    stream: UnixStream,
+    seq: u32,
+    next_proxy: u32,
+}
+
+impl PwConn {
+    fn connect() -> io::Result<Self> {
+        let path = socket_path().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no PipeWire runtime directory")
+        })?;
+        let stream = UnixStream::connect(&path)?;
+        let timeout = Some(Duration::from_secs(2));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        let mut conn = Self {
+            stream,
+            seq: 0,
+            next_proxy: 3, // 0=Core, 1=Client, 2=Registry
+        };
+        conn.hello()?;
+        Ok(conn)
+    }
+
+    fn alloc_proxy(&mut self) -> u32 {
+        let id = self.next_proxy;
+        self.next_proxy = self.next_proxy.saturating_add(1);
+        id
+    }
+
+    fn send(&mut self, id: u32, opcode: u8, pod: &[u8]) -> io::Result<u32> {
+        if pod.len() > 0x00ff_ffff {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PipeWire message too large",
+            ));
+        }
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let word1 = ((opcode as u32) << 24) | (pod.len() as u32);
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&id.to_ne_bytes());
+        hdr[4..8].copy_from_slice(&word1.to_ne_bytes());
+        hdr[8..12].copy_from_slice(&seq.to_ne_bytes());
+        // hdr[12..16] = n_fds = 0
+        self.stream.write_all(&hdr)?;
+        self.stream.write_all(pod)?;
+        Ok(seq)
+    }
+
+    fn read_msg(&mut self) -> io::Result<PwMessage> {
+        let mut hdr = [0u8; 16];
+        self.stream.read_exact(&mut hdr)?;
+        let id = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
+        let word1 = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
+        let opcode = (word1 >> 24) as u8;
+        let size = (word1 & 0x00ff_ffff) as usize;
+        if size > MAX_MSG_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PipeWire message exceeds bound",
+            ));
+        }
+        let mut body = vec![0u8; size];
+        self.stream.read_exact(&mut body)?;
+        Ok(PwMessage { id, opcode, body })
+    }
+
+    fn hello(&mut self) -> io::Result<()> {
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| w.int(PW_VERSION_CORE));
+        self.send(CORE_ID, CORE_METHOD_HELLO, &w.finish())?;
+
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| {
+            w.struct_pod(|w| {
+                w.int(1);
+                w.string("application.name");
+                w.string(CLIENT_NAME);
+            });
+        });
+        self.send(CLIENT_ID, CLIENT_METHOD_UPDATE_PROPERTIES, &w.finish())?;
+
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| {
+            w.int(PW_VERSION_REGISTRY);
+            w.int(REGISTRY_ID as i32);
+        });
+        self.send(CORE_ID, CORE_METHOD_GET_REGISTRY, &w.finish())?;
+        Ok(())
+    }
+
+    fn send_sync(&mut self, tag: i32) -> io::Result<()> {
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| {
+            w.int(0);
+            w.int(tag);
+        });
+        self.send(CORE_ID, CORE_METHOD_SYNC, &w.finish())?;
+        Ok(())
+    }
+
+    fn send_pong(&mut self, id: i32, seq: i32) -> io::Result<()> {
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| {
+            w.int(id);
+            w.int(seq);
+        });
+        self.send(CORE_ID, CORE_METHOD_PONG, &w.finish())?;
+        Ok(())
+    }
+
+    fn bind_global(&mut self, global_id: u32, iface: &str, version: u32) -> io::Result<u32> {
+        let proxy = self.alloc_proxy();
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| {
+            w.int(global_id as i32);
+            w.string(iface);
+            w.int(version as i32);
+            w.int(proxy as i32);
+        });
+        self.send(REGISTRY_ID, REGISTRY_METHOD_BIND, &w.finish())?;
+        Ok(proxy)
+    }
+
+    fn enum_params(&mut self, proxy: u32, opcode: u8, param_id: u32) -> io::Result<()> {
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| {
+            w.int(0); // seq
+            w.id(param_id);
+            w.int(0); // start
+            w.int(i32::MAX); // num
+            w.none(); // filter
+        });
+        self.send(proxy, opcode, &w.finish())?;
+        Ok(())
+    }
+
+    fn subscribe_params(&mut self, proxy: u32, opcode: u8, ids: &[u32]) -> io::Result<()> {
+        let mut w = PodWriter::new();
+        w.struct_pod(|w| w.array_id(ids));
+        self.send(proxy, opcode, &w.finish())?;
+        Ok(())
+    }
+
+    fn sync_until(&mut self, tag: i32, mut on_msg: impl FnMut(&PwMessage)) -> io::Result<()> {
+        self.send_sync(tag)?;
+        loop {
+            let msg = self.read_msg()?;
+            if msg.id == CORE_ID {
+                if msg.opcode == CORE_EVENT_DONE {
+                    if let Some((pod, _)) = read_pod(&msg.body) {
+                        let fields = pod.struct_fields();
+                        if fields.get(1).and_then(|p| p.as_int()) == Some(tag) {
+                            return Ok(());
+                        }
+                    }
+                } else if msg.opcode == CORE_EVENT_PING {
+                    if let Some((pod, _)) = read_pod(&msg.body) {
+                        let fields = pod.struct_fields();
+                        if let (Some(pid), Some(pseq)) = (
+                            fields.first().and_then(|p| p.as_int()),
+                            fields.get(1).and_then(|p| p.as_int()),
+                        ) {
+                            let _ = self.send_pong(pid, pseq);
+                        }
+                    }
+                } else if msg.opcode == CORE_EVENT_ERROR {
+                    continue;
+                }
+            }
+            on_msg(&msg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry state & queries
+// ---------------------------------------------------------------------------
+
+struct GlobalEntry {
+    id: u32,
+    iface: String,
+    props: HashMap<String, String>,
+}
+
+fn parse_global(body: &[u8]) -> Option<GlobalEntry> {
+    let (pod, _) = read_pod(body)?;
+    let fields = pod.struct_fields();
+    let id = fields.first()?.as_int()? as u32;
+    let iface = fields.get(2)?.as_str()?.to_owned();
+    let mut props = HashMap::new();
+    if let Some(dict) = fields.get(4) {
+        let df = dict.struct_fields();
+        let mut i = 1;
+        while i + 1 < df.len() {
+            if let (Some(k), Some(v)) = (df[i].as_str(), df[i + 1].as_str()) {
+                props.insert(k.to_owned(), v.to_owned());
+            }
+            i += 2;
+        }
+    }
+    Some(GlobalEntry { id, iface, props })
+}
+
+#[derive(Default)]
+struct NodeProps {
+    volumes: Vec<u32>,
+    positions: Vec<u8>,
+    muted: bool,
+}
+
+fn apply_props_param(param: Pod<'_>, state: &mut NodeProps) {
+    let Some(obj) = param.object_props() else {
+        return;
+    };
+    if obj.obj_type != SPA_TYPE_OBJECT_PROPS {
+        return;
+    }
+    let mut channel_vols: Option<Vec<u32>> = None;
+    let mut soft_vols: Option<Vec<u32>> = None;
+    let mut scalar_vol: Option<u32> = None;
+    for (key, val) in obj.props {
+        match key {
+            SPA_PROP_MUTE | SPA_PROP_SOFT_MUTE => {
+                if let Some(m) = val.as_bool() {
+                    state.muted = m;
+                }
+            }
+            SPA_PROP_CHANNEL_VOLUMES => {
+                if let Some(arr) = val.as_f32_array()
+                    && !arr.is_empty()
+                {
+                    channel_vols = Some(arr.into_iter().map(linear_to_pa_volume).collect());
+                }
+            }
+            SPA_PROP_SOFT_VOLUMES => {
+                if let Some(arr) = val.as_f32_array()
+                    && !arr.is_empty()
+                {
+                    soft_vols = Some(arr.into_iter().map(linear_to_pa_volume).collect());
+                }
+            }
+            SPA_PROP_VOLUME => {
+                if let Some(v) = val.as_float() {
+                    scalar_vol = Some(linear_to_pa_volume(v));
+                }
+            }
+            SPA_PROP_CHANNEL_MAP => {
+                if let Some(arr) = val.as_id_array() {
+                    state.positions = arr.into_iter().map(spa_channel_to_pa).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(vols) = channel_vols.or(soft_vols) {
+        state.volumes = vols;
+    } else if let Some(v) = scalar_vol
+        && state.volumes.is_empty()
+    {
+        state.volumes = vec![v, v];
+    }
+}
+
+fn collect_globals(conn: &mut PwConn) -> io::Result<Vec<GlobalEntry>> {
+    let mut globals = Vec::new();
+    conn.sync_until(1, |msg| {
+        if msg.id == REGISTRY_ID
+            && msg.opcode == REGISTRY_EVENT_GLOBAL
+            && globals.len() < MAX_GLOBALS
+            && let Some(entry) = parse_global(&msg.body)
+        {
+            globals.push(entry);
+        }
+    })?;
+    Ok(globals)
+}
+
+pub fn read_mixer(detailed: bool) -> io::Result<Mixer> {
+    let mut conn = PwConn::connect()?;
+    let globals = collect_globals(&mut conn)?;
+
+    let mut default_meta_proxy = None;
+    let mut node_proxies: HashMap<u32, usize> = HashMap::new();
+    let mut node_props: HashMap<u32, NodeProps> = HashMap::new();
+
+    for (idx, g) in globals.iter().enumerate() {
+        match g.iface.as_str() {
+            "PipeWire:Interface:Metadata"
+                if g.props.get("metadata.name").map(String::as_str) == Some("default") =>
+            {
+                default_meta_proxy = Some(conn.bind_global(
+                    g.id,
+                    "PipeWire:Interface:Metadata",
+                    PW_VERSION_METADATA,
+                )?);
+            }
+            "PipeWire:Interface:Node" => {
+                let class = g.props.get("media.class").map(String::as_str).unwrap_or("");
+                let interesting = matches!(
+                    class,
+                    "Audio/Sink" | "Audio/Source" | "Audio/Source/Virtual"
+                ) || (detailed
+                    && matches!(class, "Stream/Output/Audio" | "Stream/Input/Audio"));
+                if interesting {
+                    let proxy =
+                        conn.bind_global(g.id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+                    conn.enum_params(proxy, NODE_METHOD_ENUM_PARAMS, SPA_PARAM_PROPS)?;
+                    node_proxies.insert(proxy, idx);
+                    node_props.insert(proxy, NodeProps::default());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut default_sink = String::new();
+    let mut configured_sink = String::new();
+    let mut default_source = String::new();
+    let mut configured_source = String::new();
+
+    conn.sync_until(2, |msg| {
+        if Some(msg.id) == default_meta_proxy && msg.opcode == METADATA_EVENT_PROPERTY {
+            if let Some((pod, _)) = read_pod(&msg.body) {
+                let fields = pod.struct_fields();
+                let key = fields.get(1).and_then(|p| p.as_str()).unwrap_or("");
+                let val = fields.get(3).and_then(|p| p.as_str()).unwrap_or("");
+                if let Some(name) = extract_json_name(val) {
+                    match key {
+                        "default.audio.sink" => default_sink = name,
+                        "default.configured.audio.sink" => configured_sink = name,
+                        "default.audio.source" => default_source = name,
+                        "default.configured.audio.source" => configured_source = name,
+                        _ => {}
+                    }
+                }
+            }
+        } else if msg.opcode == NODE_EVENT_PARAM
+            && let Some(state) = node_props.get_mut(&msg.id)
+            && let Some((pod, _)) = read_pod(&msg.body)
+        {
+            let fields = pod.struct_fields();
+            if let Some(param) = fields.get(4) {
+                apply_props_param(*param, state);
+            }
+        }
+    })?;
+
+    let mut mixer = Mixer {
+        default_sink: if !default_sink.is_empty() {
+            default_sink
+        } else {
+            configured_sink
+        },
+        default_source: if !default_source.is_empty() {
+            default_source
+        } else {
+            configured_source
+        },
+        ..Mixer::default()
+    };
+
+    for (proxy, idx) in node_proxies {
+        let g = &globals[idx];
+        let class = g.props.get("media.class").map(String::as_str).unwrap_or("");
+        let props = node_props.remove(&proxy).unwrap_or_default();
+        let volumes = if props.volumes.is_empty() {
+            vec![NORMAL_VOLUME as u32, NORMAL_VOLUME as u32]
+        } else {
+            props.volumes
+        };
+        let positions = if props.positions.len() == volumes.len() {
+            props.positions
+        } else if volumes.len() == 2 {
+            vec![1, 2]
+        } else {
+            vec![0; volumes.len()]
+        };
+
+        match class {
+            "Audio/Sink" => {
+                let name = g.props.get("node.name").cloned().unwrap_or_default();
+                let description = g
+                    .props
+                    .get("node.description")
+                    .or_else(|| g.props.get("node.nick"))
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                mixer.sinks.push(AudioDevice {
+                    index: g.id,
+                    name,
+                    description,
+                    volumes,
+                    positions,
+                    muted: props.muted,
+                });
+            }
+            "Audio/Source" | "Audio/Source/Virtual" => {
+                let name = g.props.get("node.name").cloned().unwrap_or_default();
+                let description = g
+                    .props
+                    .get("node.description")
+                    .or_else(|| g.props.get("node.nick"))
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                mixer.sources.push(AudioDevice {
+                    index: g.id,
+                    name,
+                    description,
+                    volumes,
+                    positions,
+                    muted: props.muted,
+                });
+            }
+            "Stream/Output/Audio" if detailed => {
+                let app = g
+                    .props
+                    .get("application.name")
+                    .or_else(|| g.props.get("node.name"))
+                    .cloned()
+                    .unwrap_or_default();
+                if app != CLIENT_NAME && !app.is_empty() {
+                    mixer.streams.push(Stream {
+                        index: g.id,
+                        app,
+                        volumes,
+                        muted: props.muted,
+                    });
+                }
+            }
+            "Stream/Input/Audio" if detailed => {
+                let app = g
+                    .props
+                    .get("application.name")
+                    .or_else(|| g.props.get("node.name"))
+                    .cloned()
+                    .unwrap_or_default();
+                if app != CLIENT_NAME && !app.is_empty() && !mixer.recorders.contains(&app) {
+                    mixer.recorders.push(app);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    mixer.sinks.sort_by_key(|d| d.index);
+    mixer.sources.sort_by_key(|d| d.index);
+    mixer.streams.sort_by_key(|s| s.index);
+
+    if mixer.default_sink.is_empty()
+        && let Some(first) = mixer.sinks.first()
+    {
+        mixer.default_sink = first.name.clone();
+    }
+    if mixer.default_source.is_empty()
+        && let Some(first) = mixer.sources.first()
+    {
+        mixer.default_source = first.name.clone();
+    }
+
+    Ok(mixer)
+}
+
+pub fn read_default_sink() -> io::Result<SinkState> {
+    let mixer = read_mixer(false)?;
+    let sink = mixer
+        .sink()
+        .or_else(|| mixer.sinks.first())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no PipeWire audio sink"))?;
+    Ok(SinkState {
+        index: sink.index,
+        name: sink.name.clone(),
+        volumes: sink.volumes.clone(),
+        muted: sink.muted,
+    })
+}
+
+pub fn set_node_volumes(node_id: u32, volumes: &[u32]) -> io::Result<()> {
+    let mut conn = PwConn::connect()?;
+    let proxy = conn.bind_global(node_id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+    let linear: Vec<f32> = volumes.iter().map(|&v| pa_volume_to_linear(v)).collect();
+    let mut w = PodWriter::new();
+    w.struct_pod(|w| {
+        w.id(SPA_PARAM_PROPS);
+        w.int(0);
+        w.object_pod(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_PROPS, |w| {
+            w.prop(SPA_PROP_CHANNEL_VOLUMES, |w| w.array_f32(&linear));
+        });
+    });
+    conn.send(proxy, NODE_METHOD_SET_PARAM, &w.finish())?;
+    conn.sync_until(1, |_| {})
+}
+
+pub fn set_node_muted(node_id: u32, muted: bool) -> io::Result<()> {
+    let mut conn = PwConn::connect()?;
+    let proxy = conn.bind_global(node_id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+    let mut w = PodWriter::new();
+    w.struct_pod(|w| {
+        w.id(SPA_PARAM_PROPS);
+        w.int(0);
+        w.object_pod(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_PROPS, |w| {
+            w.prop(SPA_PROP_MUTE, |w| w.bool(muted));
+        });
+    });
+    conn.send(proxy, NODE_METHOD_SET_PARAM, &w.finish())?;
+    conn.sync_until(1, |_| {})
+}
+
+pub fn set_default(key: &str, name: &str) -> io::Result<()> {
+    let mut conn = PwConn::connect()?;
+    let globals = collect_globals(&mut conn)?;
+    let meta = globals
+        .iter()
+        .find(|g| {
+            g.iface == "PipeWire:Interface:Metadata"
+                && g.props.get("metadata.name").map(String::as_str) == Some("default")
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no PipeWire default metadata"))?;
+    let proxy = conn.bind_global(meta.id, "PipeWire:Interface:Metadata", PW_VERSION_METADATA)?;
+    let json = format_json_name(name);
+    let mut w = PodWriter::new();
+    w.struct_pod(|w| {
+        w.int(0); // subject
+        w.string(key);
+        w.string("Spa:String:JSON");
+        w.string(&json);
+    });
+    conn.send(proxy, METADATA_METHOD_SET_PROPERTY, &w.finish())?;
+    conn.sync_until(2, |_| {})
+}
+
+pub fn read_cards() -> io::Result<Vec<Card>> {
+    let mut conn = PwConn::connect()?;
+    let globals = collect_globals(&mut conn)?;
+    let mut dev_proxies: HashMap<u32, usize> = HashMap::new();
+    let mut profiles_by_proxy: HashMap<u32, Vec<(i32, String, String)>> = HashMap::new();
+    let mut active_by_proxy: HashMap<u32, String> = HashMap::new();
+
+    for (idx, g) in globals.iter().enumerate() {
+        if g.iface == "PipeWire:Interface:Device"
+            && g.props.get("media.class").map(String::as_str) == Some("Audio/Device")
+        {
+            let proxy = conn.bind_global(g.id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
+            conn.enum_params(proxy, DEVICE_METHOD_ENUM_PARAMS, SPA_PARAM_ENUM_PROFILE)?;
+            conn.enum_params(proxy, DEVICE_METHOD_ENUM_PARAMS, SPA_PARAM_PROFILE)?;
+            dev_proxies.insert(proxy, idx);
+        }
+    }
+
+    conn.sync_until(2, |msg| {
+        if msg.opcode != DEVICE_EVENT_PARAM || !dev_proxies.contains_key(&msg.id) {
+            return;
+        }
+        let Some((pod, _)) = read_pod(&msg.body) else {
+            return;
+        };
+        let fields = pod.struct_fields();
+        let Some(param_id) = fields.get(1).and_then(|p| p.as_id()) else {
+            return;
+        };
+        let Some(param) = fields.get(4) else {
+            return;
+        };
+        let Some(obj) = param.object_props() else {
+            return;
+        };
+        if obj.obj_type != SPA_TYPE_OBJECT_PARAM_PROFILE {
+            return;
+        }
+        let mut idx_val = None;
+        let mut name = None;
+        let mut desc = None;
+        let mut available = 2u32; // SPA_PARAM_AVAILABILITY_yes
+        for (k, v) in obj.props {
+            match k {
+                SPA_PARAM_PROFILE_INDEX => idx_val = v.as_int(),
+                SPA_PARAM_PROFILE_NAME => name = v.as_str().map(str::to_owned),
+                SPA_PARAM_PROFILE_DESCRIPTION => desc = v.as_str().map(str::to_owned),
+                SPA_PARAM_PROFILE_AVAILABLE => {
+                    if let Some(a) = v.as_id() {
+                        available = a;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = name {
+            if param_id == SPA_PARAM_PROFILE {
+                active_by_proxy.insert(msg.id, name);
+            } else if param_id == SPA_PARAM_ENUM_PROFILE && available != 1 {
+                let d = desc.unwrap_or_else(|| name.clone());
+                profiles_by_proxy
+                    .entry(msg.id)
+                    .or_default()
+                    .push((idx_val.unwrap_or(0), name, d));
+            }
+        }
+    })?;
+
+    let mut cards = Vec::new();
+    for (proxy, gidx) in dev_proxies {
+        let g = &globals[gidx];
+        let list = profiles_by_proxy.remove(&proxy).unwrap_or_default();
+        if list.len() <= 1 {
+            continue;
+        }
+        let name = g.props.get("device.name").cloned().unwrap_or_default();
+        let description = g
+            .props
+            .get("device.description")
+            .or_else(|| g.props.get("device.nick"))
+            .cloned()
+            .unwrap_or_else(|| name.clone());
+        let active = active_by_proxy.remove(&proxy).unwrap_or_default();
+        cards.push(Card {
+            index: g.id,
+            name,
+            description,
+            profiles: list.into_iter().map(|(_, n, d)| (n, d)).collect(),
+            active,
+        });
+    }
+    cards.sort_by_key(|c| c.index);
+    Ok(cards)
+}
+
+pub fn set_card_profile(card_id: u32, profile_name: &str) -> io::Result<()> {
+    let mut conn = PwConn::connect()?;
+    let proxy = conn.bind_global(card_id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
+    conn.enum_params(proxy, DEVICE_METHOD_ENUM_PARAMS, SPA_PARAM_ENUM_PROFILE)?;
+    let mut found_index: Option<i32> = None;
+    conn.sync_until(1, |msg| {
+        if msg.id != proxy || msg.opcode != DEVICE_EVENT_PARAM {
+            return;
+        }
+        let Some((pod, _)) = read_pod(&msg.body) else {
+            return;
+        };
+        let fields = pod.struct_fields();
+        let Some(param) = fields.get(4) else {
+            return;
+        };
+        let Some(obj) = param.object_props() else {
+            return;
+        };
+        if obj.obj_type != SPA_TYPE_OBJECT_PARAM_PROFILE {
+            return;
+        }
+        let mut idx_val = None;
+        let mut name = None;
+        for (k, v) in obj.props {
+            if k == SPA_PARAM_PROFILE_INDEX {
+                idx_val = v.as_int();
+            } else if k == SPA_PARAM_PROFILE_NAME {
+                name = v.as_str();
+            }
+        }
+        if name == Some(profile_name) {
+            found_index = idx_val;
+        }
+    })?;
+    let profile_index = found_index
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PipeWire profile not found"))?;
+    let mut w = PodWriter::new();
+    w.struct_pod(|w| {
+        w.id(SPA_PARAM_PROFILE);
+        w.int(0);
+        w.object_pod(SPA_TYPE_OBJECT_PARAM_PROFILE, SPA_PARAM_PROFILE, |w| {
+            w.prop(SPA_PARAM_PROFILE_INDEX, |w| w.int(profile_index));
+        });
+    });
+    conn.send(proxy, DEVICE_METHOD_SET_PARAM, &w.finish())?;
+    conn.sync_until(2, |_| {})
+}
+
+// ---------------------------------------------------------------------------
+// Pollable PipeWire subscription
+// ---------------------------------------------------------------------------
+
+pub struct PwSubscription {
+    conn: PwConn,
+    device_proxies: Vec<u32>,
+}
+
+impl PwSubscription {
+    pub fn connect(detailed: bool) -> io::Result<Self> {
+        let mut conn = PwConn::connect()?;
+        let globals = collect_globals(&mut conn)?;
+        let mut device_proxies = Vec::new();
+        for g in &globals {
+            match g.iface.as_str() {
+                "PipeWire:Interface:Metadata"
+                    if g.props.get("metadata.name").map(String::as_str) == Some("default") =>
+                {
+                    let _ =
+                        conn.bind_global(g.id, "PipeWire:Interface:Metadata", PW_VERSION_METADATA)?;
+                }
+                "PipeWire:Interface:Node" => {
+                    let class = g.props.get("media.class").map(String::as_str).unwrap_or("");
+                    let watch = matches!(
+                        class,
+                        "Audio/Sink" | "Audio/Source" | "Audio/Source/Virtual"
+                    ) || (detailed
+                        && matches!(class, "Stream/Output/Audio" | "Stream/Input/Audio"));
+                    if watch {
+                        let proxy =
+                            conn.bind_global(g.id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+                        conn.subscribe_params(
+                            proxy,
+                            NODE_METHOD_SUBSCRIBE_PARAMS,
+                            &[SPA_PARAM_PROPS],
+                        )?;
+                    }
+                }
+                "PipeWire:Interface:Device"
+                    if detailed
+                        && g.props.get("media.class").map(String::as_str)
+                            == Some("Audio/Device") =>
+                {
+                    let proxy =
+                        conn.bind_global(g.id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
+                    conn.subscribe_params(
+                        proxy,
+                        DEVICE_METHOD_SUBSCRIBE_PARAMS,
+                        &[SPA_PARAM_PROFILE, SPA_PARAM_ROUTE],
+                    )?;
+                    device_proxies.push(proxy);
+                }
+                _ => {}
+            }
+        }
+        // Drain initial state burst so the socket is quiet until a real change occurs.
+        conn.sync_until(2, |_| {})?;
+        conn.stream.set_nonblocking(true)?;
+        Ok(Self {
+            conn,
+            device_proxies,
+        })
+    }
+
+    pub fn next_change(&mut self) -> io::Result<Option<Change>> {
+        match self.conn.read_msg() {
+            Ok(msg) => {
+                if msg.id == CORE_ID && msg.opcode == CORE_EVENT_PING {
+                    if let Some((pod, _)) = read_pod(&msg.body) {
+                        let fields = pod.struct_fields();
+                        if let (Some(pid), Some(pseq)) = (
+                            fields.first().and_then(|p| p.as_int()),
+                            fields.get(1).and_then(|p| p.as_int()),
+                        ) {
+                            let _ = self.conn.send_pong(pid, pseq);
+                        }
+                    }
+                    return Ok(None);
+                }
+                if self.device_proxies.contains(&msg.id) {
+                    return Ok(Some(Change::Card));
+                }
+                if msg.id == REGISTRY_ID
+                    && (msg.opcode == REGISTRY_EVENT_GLOBAL
+                        || msg.opcode == REGISTRY_EVENT_GLOBAL_REMOVE)
+                {
+                    return Ok(Some(Change::Mixer));
+                }
+                if msg.id != CORE_ID && msg.id != CLIENT_ID {
+                    return Ok(Some(Change::Mixer));
+                }
+                Ok(None)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl AsFd for PwSubscription {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.conn.stream.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_volume_round_trips() {
+        for pct in [0u32, 25, 50, 75, 100, 125] {
+            let pa = crate::pulse::percent_volume(pct);
+            let linear = pa_volume_to_linear(pa);
+            let back = linear_to_pa_volume(linear);
+            assert!((i64::from(pa) - i64::from(back)).abs() <= 2);
+        }
+    }
+
+    #[test]
+    fn connects_to_live_pipewire_when_running() {
+        if !is_available() {
+            return;
+        }
+        let mixer = read_mixer(true).expect("live PipeWire mixer read");
+        assert!(!mixer.sinks.is_empty() || !mixer.sources.is_empty());
+        let mut sub = PwSubscription::connect(true).expect("live PipeWire subscription");
+        let _ = sub.next_change();
+    }
+}

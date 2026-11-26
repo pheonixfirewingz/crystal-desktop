@@ -337,6 +337,8 @@ pub enum Msg {
     FieldFocus,
     Noop,
     TestNotification,
+    /// Starts or stops the microphone level meter.
+    TestMicrophone,
     EmptyTrash,
     CleanTemp,
     RefreshStorage,
@@ -1785,7 +1787,15 @@ impl App for Refract {
             }
             Msg::CommitSlider => {
                 if let Some((key, value)) = self.slider.take() {
-                    self.save(key, value.to_string(), cx);
+                    if crate::hardware::Hardware::is_sound_key(key) {
+                        self.status = self
+                            .hardware
+                            .set_sound(key, &value.to_string())
+                            .err()
+                            .map(|e| e.to_string());
+                    } else {
+                        self.save(key, value.to_string(), cx);
+                    }
                 }
             }
             Msg::AppPage(page) => self.app_page = page,
@@ -1811,6 +1821,9 @@ impl App for Refract {
                     "input_device" => Some(self.hardware.set_input_device(&value)),
                     "timezone" => Some(self.hardware.set_timezone(&value)),
                     "auto_time" => Some(self.hardware.set_ntp(value == "on")),
+                    key if crate::hardware::Hardware::is_sound_key(key) => {
+                        Some(self.hardware.set_sound(key, &value))
+                    }
                     _ => None,
                 };
                 match result {
@@ -1853,6 +1866,9 @@ impl App for Refract {
                 return field.pointer(event, cx.modifiers().shift);
             }
             Msg::FieldFocus | Msg::Noop => return Redraw::None,
+            Msg::TestMicrophone => {
+                self.status = self.hardware.toggle_meter().err().map(|e| e.to_string());
+            }
             Msg::TestNotification => {
                 self.status = crystal_ui::dbus::send_test_notification()
                     .err()

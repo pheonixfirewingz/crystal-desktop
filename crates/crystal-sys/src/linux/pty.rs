@@ -1,10 +1,13 @@
-//! Linux pseudoterminal sessions (`posix_openpt` + `fork`/`execvp`).
+//! Linux pseudoterminal sessions (`/dev/ptmx` ioctls + `Command::pre_exec`).
 
 use super::ffi;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 
 /// A child process whose controlling terminal is a new PTY. Dropping the
 /// session hangs up the child and reaps it if it has already exited.
@@ -21,34 +24,65 @@ impl Pty {
         argv: &[&CStr],
         environment: &[(&CStr, &CStr)],
     ) -> io::Result<Self> {
-        // Everything the child touches is allocated before fork.
-        let mut arguments: Vec<*const c_char> = argv.iter().map(|value| value.as_ptr()).collect();
-        arguments.push(std::ptr::null());
-        // SAFETY: this sequence follows the Linux PTY ownership contract and
-        // the master descriptor is transferred into one owning `File`.
-        let master =
-            ffi::cvt(unsafe { ffi::posix_openpt(ffi::O_RDWR | ffi::O_NOCTTY | ffi::O_CLOEXEC) })?;
-        // SAFETY: posix_openpt returned a fresh descriptor owned only here.
-        let master = unsafe { File::from_raw_fd(master) };
-        let raw_master = master.as_raw_fd();
-        // SAFETY: grantpt/unlockpt take only the live master descriptor.
-        ffi::cvt(unsafe { ffi::grantpt(raw_master) })?;
-        ffi::cvt(unsafe { ffi::unlockpt(raw_master) })?;
-        let mut path = [0 as c_char; 128];
-        // SAFETY: path is writable for its full length.
-        if unsafe { ffi::ptsname_r(raw_master, path.as_mut_ptr(), path.len()) } != 0 {
-            return Err(io::Error::last_os_error());
+        // SAFETY: `/dev/ptmx` is a static NUL-terminated path; `openat` returns
+        // a fresh PTY master descriptor owned only here.
+        let raw_master = unsafe {
+            ffi::openat(
+                ffi::AT_FDCWD,
+                c"/dev/ptmx".as_ptr(),
+                ffi::O_RDWR | ffi::O_NOCTTY | ffi::O_CLOEXEC,
+                0,
+            )
+        }?;
+        // SAFETY: `raw_master` is uniquely owned by `master`.
+        let master = unsafe { File::from_raw_fd(raw_master) };
+        let mut unlock: i32 = 0;
+        ffi::ioctl_ptr(raw_master, ffi::TIOCSPTLCK, &mut unlock)?;
+        let mut pty_number: u32 = 0;
+        ffi::ioctl_ptr(raw_master, ffi::TIOCGPTN, &mut pty_number)?;
+        let slave_path = CString::new(format!("/dev/pts/{pty_number}"))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pts path"))?;
+
+        let mut command = Command::new(OsStr::from_bytes(program.to_bytes()));
+        if let Some((first, rest)) = argv.split_first() {
+            command.arg0(OsStr::from_bytes(first.to_bytes()));
+            for arg in rest {
+                command.arg(OsStr::from_bytes(arg.to_bytes()));
+            }
         }
-        // SAFETY: fork has no preconditions; the child only calls
-        // async-signal-safe functions on pre-allocated data until exec.
-        let child = ffi::cvt(unsafe { ffi::fork() })?;
-        if child == 0 {
-            // SAFETY: we are the single-threaded child; every pointer refers
-            // to memory allocated before fork.
-            unsafe { exec_child(&path, raw_master, program, &arguments, environment) }
+        for (name, value) in environment {
+            command.env(
+                OsStr::from_bytes(name.to_bytes()),
+                OsStr::from_bytes(value.to_bytes()),
+            );
         }
+
+        // SAFETY: `pre_exec` runs only async-signal-safe direct syscalls on
+        // pre-allocated `slave_path` and `raw_master`.
+        unsafe {
+            command.pre_exec(move || {
+                super::process::reset_signal_mask();
+                super::process::reset_cpu_affinity();
+                ffi::setsid()?;
+                let slave = ffi::openat(ffi::AT_FDCWD, slave_path.as_ptr(), ffi::O_RDWR, 0)?;
+                ffi::ioctl_int(slave, ffi::TIOCSCTTY, 0)?;
+                for target in 0..=2 {
+                    ffi::dup2(slave, target)?;
+                }
+                if slave > 2 {
+                    let _ = ffi::close(slave);
+                }
+                let _ = ffi::close(raw_master);
+                Ok(())
+            });
+        }
+
+        let child = command.spawn()?;
         super::pipe::set_nonblocking(raw_master)?;
-        Ok(Self { master, child })
+        Ok(Self {
+            master,
+            child: child.id() as i32,
+        })
     }
 
     /// The PTY master: write input to it and read terminal output from it.
@@ -64,52 +98,13 @@ impl Pty {
         pixel_width: u16,
         pixel_height: u16,
     ) -> io::Result<()> {
-        let size = ffi::WinSize {
+        let mut size = ffi::WinSize {
             rows,
             columns,
             pixel_width,
             pixel_height,
         };
-        // SAFETY: ioctl reads a valid `WinSize` for this PTY descriptor.
-        ffi::cvt(unsafe { ffi::ioctl(self.master.as_raw_fd(), ffi::TIOCSWINSZ, &size) })?;
-        Ok(())
-    }
-}
-
-/// # Safety
-/// Must run only in a freshly forked child; never returns.
-unsafe fn exec_child(
-    path: &[c_char],
-    master: i32,
-    program: &CStr,
-    arguments: &[*const c_char],
-    environment: &[(&CStr, &CStr)],
-) -> ! {
-    // SAFETY: the caller guarantees a forked child; all pointers are valid.
-    unsafe {
-        super::process::reset_signal_mask();
-        super::process::reset_cpu_affinity();
-        if ffi::setsid() < 0 {
-            ffi::_exit(126);
-        }
-        let slave = ffi::open(path.as_ptr(), ffi::O_RDWR);
-        if slave < 0 || ffi::ioctl(slave, ffi::TIOCSCTTY, 0) < 0 {
-            ffi::_exit(126);
-        }
-        for target in 0..=2 {
-            if ffi::dup2(slave, target) < 0 {
-                ffi::_exit(126);
-            }
-        }
-        if slave > 2 {
-            ffi::close(slave);
-        }
-        ffi::close(master);
-        for (name, value) in environment {
-            ffi::setenv(name.as_ptr(), value.as_ptr(), 1);
-        }
-        ffi::execvp(program.as_ptr(), arguments.as_ptr());
-        ffi::_exit(127)
+        ffi::ioctl_ptr(self.master.as_raw_fd(), ffi::TIOCSWINSZ, &mut size)
     }
 }
 
@@ -118,8 +113,8 @@ impl Drop for Pty {
         let mut status = 0;
         // SAFETY: `child` is the process created and owned by this session.
         unsafe {
-            ffi::kill(self.child, ffi::SIGHUP);
-            ffi::waitpid(self.child, &mut status, ffi::WNOHANG);
+            let _ = ffi::kill(self.child, ffi::SIGHUP);
+            let _ = ffi::wait4(self.child, &mut status, ffi::WNOHANG);
         }
     }
 }

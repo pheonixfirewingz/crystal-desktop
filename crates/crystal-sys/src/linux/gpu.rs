@@ -27,11 +27,14 @@ use std::rc::Rc;
 const SLOTS: usize = 2;
 /// Push-constant bytes every pipeline accepts.
 pub const PUSH_BYTES: usize = 128;
-/// A slot's upload buffer above this size is released by the first frame
-/// that needs no more than this, so a large upload (the wallpaper, a whole
-/// window) does not stay resident; frames that keep uploading that much
-/// keep their buffer and allocate nothing.
+/// A slot's upload buffer above this size is released once
+/// [`STAGING_SMALL_FRAMES`] frames in a row needed no more than this, so a
+/// large upload (the wallpaper, a whole window) does not stay resident;
+/// frames that keep uploading that much, even every few frames (a video
+/// slower than the output), keep their buffer and allocate nothing.
 const STAGING_KEEP: usize = 1 << 20;
+/// Consecutive small-upload frames that end a large upload.
+const STAGING_SMALL_FRAMES: u32 = 8;
 
 fn error(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("vulkan: {what}"))
@@ -138,6 +141,8 @@ struct Inner {
     serial: Cell<u64>,
     /// A frame is being recorded: objects released now may be in it.
     recording: Cell<bool>,
+    /// Frames in a row that uploaded no more than [`STAGING_KEEP`].
+    small_frames: Cell<u32>,
     garbage: RefCell<Vec<(u64, Garbage)>>,
     name: String,
     primary_node: Option<u64>,
@@ -618,6 +623,7 @@ impl Device {
             next_slot: Cell::new(0),
             serial: Cell::new(1),
             recording: Cell::new(false),
+            small_frames: Cell::new(0),
             garbage: RefCell::new(Vec::new()),
             name: candidate.name,
             primary_node: candidate.primary_node,
@@ -2495,9 +2501,17 @@ impl Frame {
             )?;
             (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
         };
-        // A frame that uploaded little ends a large upload: every slot's
-        // oversized buffer goes once that slot's last frame completes.
-        if self.staging_used <= STAGING_KEEP {
+        // A run of frames that uploaded little ends a large upload: every
+        // slot's oversized buffer goes once that slot's last frame
+        // completes. One small frame is not enough, or uploads arriving
+        // every other frame would reallocate their buffer each time.
+        let small = if self.staging_used <= STAGING_KEEP {
+            inner.small_frames.get().saturating_add(1)
+        } else {
+            0
+        };
+        inner.small_frames.set(small);
+        if small >= STAGING_SMALL_FRAMES {
             let mut slots = inner.slots.borrow_mut();
             for slot in slots.iter_mut() {
                 if slot
@@ -2670,12 +2684,8 @@ fn intersect2d(a: vk::Rect2D, b: vk::Rect2D) -> Option<vk::Rect2D> {
 /// # Safety
 /// `fd` must be an open descriptor.
 unsafe fn libc_dup(fd: i32) -> io::Result<OwnedFd> {
-    const F_DUPFD_CLOEXEC: i32 = 1030;
     // SAFETY: fcntl on an open descriptor.
-    let duplicate = unsafe { super::ffi::fcntl(fd, F_DUPFD_CLOEXEC, 0) };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let duplicate = unsafe { super::ffi::fcntl(fd, super::ffi::F_DUPFD_CLOEXEC, 0) }?;
     // SAFETY: a fresh descriptor we own.
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
@@ -2722,8 +2732,21 @@ mod tests {
                 .as_ref()
                 .is_some_and(|staging| staging.size > STAGING_KEEP)
         }));
-        // A frame that uploads nothing ends the large upload.
+        // Alternating small frames keep the buffer.
         wait(device.begin_frame().unwrap().submit().unwrap());
+        device.release_completed();
+        assert!(
+            device
+                .inner
+                .slots
+                .borrow()
+                .iter()
+                .any(|slot| slot.staging.is_some())
+        );
+        // A run of frames that upload nothing ends the large upload.
+        for _ in 1..STAGING_SMALL_FRAMES {
+            wait(device.begin_frame().unwrap().submit().unwrap());
+        }
         device.release_completed();
         assert!(
             device

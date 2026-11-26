@@ -7,11 +7,11 @@ Lattice is the official file manager for the Crystal Desktop environment.
 Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of floating glass panels and a clean hierarchy.
 
 ### Tab Management
-- **Style**: Traditional browser-like attached tabs (unlike Onyx's floating pills). The tabs sit immediately below the window titlebar, visually connecting to the toolbar below them.
-- **Visibility**: The tab bar is **completely hidden** when only one tab is open to maximize vertical screen space.
-- **New Tab**: Because the '+' button is hidden when there is only one tab, users can open a new tab via `Ctrl+T`, Middle-clicking a folder, or Right-clicking a folder -> "Open in New Tab". This reveals the tab bar.
-- **Background**: The active tab blends seamlessly into the toolbar's background, while inactive tabs use a darker, recessed shade.
-- **Behavior**: Clicking '+' opens a new tab. Tabs have an 'X' to close.
+- **Style**: Traditional browser-like attached tabs (unlike Onyx's floating pills) with top-rounded corners (`8px 8px 0 0`). The tabs sit in a frosted strip immediately below the window titlebar, visually connecting to the toolbar below them.
+- **Visibility**: Always visible in window mode, with each tab showing its folder/place glyph and a `'+'` button beside the tabs to open a new tab. The close `'X'` button appears when more than one tab is open.
+- **New Tab & Navigation**: Click `'+'`, press `Ctrl+T`, middle-click any folder or sidebar Place, or right-click a folder/Place -> "Open in new tab". Switch tabs with clicks, `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+PageUp` / `Ctrl+PageDown`, or `Ctrl+1`–`Ctrl+9`. Close with `'X'`, middle-click, or `Ctrl+W`. Each tab remembers its scroll position, selection, and collapsed groups.
+- **Background**: The active tab blends seamlessly into the page background (`window page`), while inactive tabs use a recessed shade (`hover`).
+- **Drag and Drop**: Files and folders can be dragged out of Lattice or Desktop mode via Wayland `wl_data_device` (`text/uri-list` and plain-text fallback) and dropped into another Lattice window, a folder, a sidebar Place (including Trash), a tab, the Desktop, Onyx (inserts shell-quoted paths), Beryl (opens dropped files in tabs), or external Wayland apps. Drag moves by default and copies when `Ctrl` is held.
 
 ### Toolbar
 - **Height**: 44px, with no divider line. The bar sits on the frosted page.

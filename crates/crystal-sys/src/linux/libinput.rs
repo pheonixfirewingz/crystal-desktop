@@ -87,19 +87,15 @@ unsafe extern "C" fn open_restricted(
     _user_data: *mut c_void,
 ) -> c_int {
     // SAFETY: libinput passes a valid NUL-terminated device path.
-    let fd = unsafe { ffi::open(path, flags | ffi::O_CLOEXEC) };
-    if fd < 0 {
-        -io::Error::last_os_error().raw_os_error().unwrap_or(1)
-    } else {
-        fd
+    match unsafe { ffi::openat(ffi::AT_FDCWD, path, flags | ffi::O_CLOEXEC, 0) } {
+        Ok(fd) => fd,
+        Err(err) => -err.raw_os_error().unwrap_or(1),
     }
 }
 
 unsafe extern "C" fn close_restricted(fd: c_int, _user_data: *mut c_void) {
     // SAFETY: `fd` was returned by `open_restricted` and is now owned by libinput.
-    unsafe {
-        ffi::close(fd);
-    }
+    let _ = unsafe { ffi::close(fd) };
 }
 
 struct Api {

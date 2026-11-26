@@ -1,4 +1,4 @@
-use super::{CompressDialog, Entry, Lattice, Msg, Target, files, zip};
+use super::{CompressDialog, DropTarget, Entry, Lattice, Msg, Target, files, zip};
 use crystal_sys::fs;
 use crystal_ui::{
     ViewCx,
@@ -13,7 +13,11 @@ use crystal_ui::{
         TabItem, Tabs, empty_state, folder_icon,
     },
 };
-use std::{io, path::Path, time::UNIX_EPOCH};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
 
 pub fn basename(path: &Path) -> String {
     path.file_name()
@@ -79,6 +83,124 @@ impl Lattice {
         }
     }
 
+    pub fn tab_glyph(&self, path: &Path) -> I {
+        if path == self.home {
+            I::House
+        } else if path == self.trash {
+            I::TrashCan
+        } else {
+            self.small_glyph(path, true)
+        }
+    }
+
+    fn place_entries(&self) -> Vec<(PathBuf, I)> {
+        std::iter::once((self.home.clone(), I::House))
+            .chain(
+                self.user_dirs
+                    .iter()
+                    .map(|(dir, path)| (path.clone(), dir.glyph())),
+            )
+            .chain(std::iter::once((self.trash.clone(), I::TrashCan)))
+            .chain(self.pins.iter().cloned().map(|p| (p, I::Star)))
+            .collect()
+    }
+
+    pub fn entry_at(&self, point: Point) -> Option<&Entry> {
+        let compact = self.breakpoint.is_compact();
+        let tab_h = Tabs::<Msg>::bar_height(self.breakpoint);
+        let sidebar = if compact { 0.0 } else { 181.0 };
+        let page_w = (self.viewport.width - if compact { 0.0 } else { 180.0 }).max(1.0);
+        // Page padding: top 4, left 12, right 12; toolbar: 44 + 8 gap = 52; panel padding: 8.
+        let files_x0 = sidebar + 12.0 + 8.0;
+        let files_w = (page_w - 24.0 - 16.0).max(1.0);
+        let files_y0 = tab_h + 4.0 + 44.0 + 8.0;
+        if point.x < files_x0 || point.x > files_x0 + files_w || point.y < files_y0 {
+            return None;
+        }
+        let local_x = point.x - files_x0;
+        let local_y = point.y - files_y0 + self.scroll;
+        let folders = self.entries.partition_point(|e| e.directory);
+        let columns = if self.grid {
+            ((page_w - 37.0 + 4.0) / 104.0).floor().max(1.0) as usize
+        } else {
+            1
+        };
+        let row_height = if self.grid { 92.0 } else { 36.0 };
+        let extents = [(0, folders), (folders, self.entries.len())];
+        let mut cursor = 8.0_f32;
+        let mut group_count = 0usize;
+        for (group, (start, end)) in extents.into_iter().enumerate() {
+            if start == end {
+                continue;
+            }
+            cursor += 30.0 + if group_count > 0 { 2.0 } else { 0.0 };
+            group_count += 1;
+            if self.collapsed[group] {
+                continue;
+            }
+            cursor += 2.0;
+            let row_count = (end - start).div_ceil(columns);
+            let group_h = row_count as f32 * row_height;
+            if local_y >= cursor && local_y < cursor + group_h {
+                let row = ((local_y - cursor) / row_height).floor() as usize;
+                let col = if self.grid {
+                    let cell_w = ((files_w + 4.0) / columns as f32).max(1.0);
+                    (local_x / cell_w).floor().clamp(0.0, (columns - 1) as f32) as usize
+                } else {
+                    0
+                };
+                let idx = start + row * columns + col;
+                if idx < end {
+                    return self.entries.get(idx);
+                }
+                return None;
+            }
+            cursor += group_h;
+        }
+        None
+    }
+
+    pub fn hit_drop_target(&self, point: Point) -> Option<DropTarget> {
+        let compact = self.breakpoint.is_compact();
+        let tab_h = Tabs::<Msg>::bar_height(self.breakpoint);
+        if point.y < tab_h {
+            // Estimate tab pill spans along the top strip (left padding 8, gap 6).
+            let mut x = 8.0_f32;
+            let close_extra = if self.tabs.len() > 1 { 24.0 } else { 0.0 };
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let name = self.place_name(&tab.path);
+                let approx_w = (name.chars().count() as f32 * 7.2).min(180.0)
+                    + 14.0
+                    + 6.0
+                    + 24.0
+                    + close_extra;
+                if point.x >= x && point.x <= x + approx_w {
+                    return Some(DropTarget::Tab(i));
+                }
+                x += approx_w + 6.0;
+            }
+            return Some(DropTarget::CurrentDir);
+        }
+        if !compact && point.x < 180.0 {
+            let places = self.place_entries();
+            // Places column: 12px top padding + ~18px "Places" caption, then 32px rows.
+            let y_places = tab_h + 12.0 + 18.0;
+            if point.y >= y_places {
+                let idx = ((point.y - y_places) / 32.0).floor() as usize;
+                if let Some((path, _)) = places.get(idx) {
+                    return Some(DropTarget::Place(path.clone()));
+                }
+            }
+            return Some(DropTarget::CurrentDir);
+        }
+        if let Some(entry) = self.entry_at(point)
+            && entry.directory
+        {
+            return Some(DropTarget::Folder(entry.path.clone()));
+        }
+        Some(DropTarget::CurrentDir)
+    }
+
     fn places(&self, compact: bool) -> Node<Msg> {
         let mut rows = vec![Node::label(
             Label::new("Places")
@@ -86,46 +208,40 @@ impl Lattice {
                 .with_style(TextStyle::caption()),
         )];
         // Home, the XDG user directories that exist, Trash, then pins.
-        let places = std::iter::once((self.home.clone(), I::House))
-            .chain(
-                self.user_dirs
-                    .iter()
-                    .map(|(dir, path)| (path.clone(), dir.glyph())),
-            )
-            .chain(std::iter::once((self.trash.clone(), I::TrashCan)));
-        for (index, (path, glyph)) in places
-            .chain(self.pins.iter().cloned().map(|p| (p, I::Star)))
-            .enumerate()
-        {
+        for (index, (path, glyph)) in self.place_entries().into_iter().enumerate() {
             let selected = path == self.path();
+            let drop_here = self.drop_target.as_ref() == Some(&DropTarget::Place(path.clone()));
             let color = if selected { C::OnAccent } else { C::Text };
             let point = Point::new(28.0, 42.0 + index as f32 * 32.0);
             let msg = Msg::Context(Target::Place(path.clone()), point);
-            let mut row = Node::panel_box(
-                PanelBox::new(Node::row(
-                    Row::new(vec![
-                        icon(glyph, 16.0, color),
-                        Node::label(
-                            Label::new(self.place_name(&path))
-                                .with_color(color)
-                                .ellipsis(true),
-                        ),
-                    ])
-                    .with_gap(10.0)
-                    .with_align(Align::Center),
-                ))
-                .with_padding(Insets::xy(8.0, 0.0))
-                .with_radii(Radii::uniform(8.0))
-                .pressable(if selected {
-                    PressStyle::Accent
-                } else {
-                    PressStyle::Hover
-                }),
-            )
-            .fill_width()
-            .height_px(if compact { 44.0 } else { 32.0 })
-            .on_click(Msg::Go(path))
-            .on_secondary(msg.clone());
+            let mut panel = PanelBox::new(Node::row(
+                Row::new(vec![
+                    icon(glyph, 16.0, color),
+                    Node::label(
+                        Label::new(self.place_name(&path))
+                            .with_color(color)
+                            .ellipsis(true),
+                    ),
+                ])
+                .with_gap(10.0)
+                .with_align(Align::Center),
+            ))
+            .with_padding(Insets::xy(8.0, 0.0))
+            .with_radii(Radii::uniform(8.0))
+            .pressable(if selected {
+                PressStyle::Accent
+            } else {
+                PressStyle::Hover
+            });
+            if drop_here {
+                panel = panel.with_border(C::Accent);
+            }
+            let mut row = Node::panel_box(panel)
+                .fill_width()
+                .height_px(if compact { 44.0 } else { 32.0 })
+                .on_click(Msg::Go(path.clone()))
+                .on_middle(Msg::NewTab(Some(path)))
+                .on_secondary(msg.clone());
             if compact {
                 row = row.on_long_press(msg);
             }
@@ -217,26 +333,34 @@ impl Lattice {
             Msg::Select(Some(entry.path.clone()))
         };
         let msg = Msg::Context(Target::Item(entry.path.clone()), Point::new(220.0, 94.0));
-        let mut node = Node::panel_box(
-            PanelBox::new(content)
-                .with_padding(Insets::all(6.0))
-                .with_radii(Radii::uniform(12.0))
-                .pressable(PressStyle::Selection)
-                .selected(self.selected.as_ref() == Some(&entry.path)),
-        )
-        .key(format!("file-{index}-{}", entry.name))
-        .fill_width()
-        .height_px(if self.grid { 88.0 } else { 34.0 })
-        .on_click(if editing.is_some() {
-            Msg::Inside
-        } else if self.in_trash() {
-            Msg::Select(Some(entry.path.clone()))
-        } else {
-            select
-        })
-        .on_secondary(msg.clone());
+        let drop_here = entry.directory
+            && self.drop_target.as_ref() == Some(&DropTarget::Folder(entry.path.clone()));
+        let mut panel = PanelBox::new(content)
+            .with_padding(Insets::all(6.0))
+            .with_radii(Radii::uniform(12.0))
+            .pressable(PressStyle::Selection)
+            .selected(self.selected.as_ref() == Some(&entry.path) || drop_here);
+        if drop_here {
+            panel = panel.with_border(C::Accent);
+        }
+        let mut node = Node::panel_box(panel)
+            .key(format!("file-{index}-{}", entry.name))
+            .fill_width()
+            .height_px(if self.grid { 88.0 } else { 34.0 })
+            .on_click(if editing.is_some() {
+                Msg::Inside
+            } else if self.in_trash() {
+                Msg::Select(Some(entry.path.clone()))
+            } else {
+                select
+            })
+            .on_secondary(msg.clone());
         if !self.in_trash() && editing.is_none() {
-            node = node.on_double_click(Msg::Open(entry.path.clone()));
+            node = node
+                .on_double_click(Msg::Open(entry.path.clone()))
+                .on_pointer_down(Msg::DragDown)
+                .on_pointer_drag(Msg::DragMove)
+                .on_pointer_up(Msg::DragUp);
             if entry.directory {
                 node = node.on_middle(Msg::NewTab(Some(entry.path.clone())));
             }
@@ -360,7 +484,11 @@ impl Lattice {
                 PanelBox::new(ListView::build(groups))
                     .with_background(C::WindowPanel)
                     .with_padding(Insets::all(8.0))
-                    .with_border(C::Edge)
+                    .with_border(if self.drop_target == Some(DropTarget::CurrentDir) {
+                        C::Accent
+                    } else {
+                        C::Edge
+                    })
                     .with_radii(Radii::uniform(14.0)),
             )
             .fill_width();
@@ -394,19 +522,35 @@ impl Lattice {
         let compact = cx.is_compact();
         let viewport = cx.viewport();
         let mut rows = Vec::new();
+        let can_close = self.tabs.len() > 1;
+        let drop_tab = match self.drop_target {
+            Some(DropTarget::Tab(idx)) => Some(idx),
+            _ => None,
+        };
         let tabs = Tabs::attached(
             self.tabs
                 .iter()
                 .enumerate()
-                .map(|(i, p)| {
-                    TabItem::new(format!("tab-{i}"), self.place_name(p), Msg::Tab(i))
-                        .on_close(Msg::CloseTab(i))
+                .map(|(i, tab)| {
+                    let mut item =
+                        TabItem::new(format!("tab-{i}"), self.place_name(&tab.path), Msg::Tab(i))
+                            .with_icon(self.tab_glyph(&tab.path))
+                            .on_hover(Msg::HoverTab(Some(i)), Msg::HoverTab(None));
+                    if can_close {
+                        item = item.on_close(Msg::CloseTab(i));
+                    }
+                    item
                 })
                 .collect(),
             self.active,
         )
+        .hovered(self.hovered_tab)
+        .drop_target(drop_tab)
+        .hide_single(false)
         .on_new(Msg::NewTab(None));
-        let tabs = tabs.build(cx.breakpoint());
+        let tabs = tabs.build(cx.breakpoint()).map(|strip| {
+            Node::panel_box(PanelBox::new(strip).with_glass(WidgetGlass::Panel)).fill_width()
+        });
         let tab_height = if tabs.is_some() {
             Tabs::<Msg>::bar_height(cx.breakpoint())
         } else {

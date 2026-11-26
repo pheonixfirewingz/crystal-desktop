@@ -65,7 +65,9 @@ impl InputDevice {
 
     fn bits(&self, request: usize, bytes: &mut [u8]) -> bool {
         // SAFETY: `bytes` is writable for the length encoded in `request`.
-        unsafe { ffi::ioctl(self.file.as_raw_fd(), request, bytes.as_mut_ptr()) >= 0 }
+        unsafe {
+            ffi::ioctl_raw(self.file.as_raw_fd(), request, bytes.as_mut_ptr() as usize).is_ok()
+        }
     }
 
     pub fn name(&self) -> String {

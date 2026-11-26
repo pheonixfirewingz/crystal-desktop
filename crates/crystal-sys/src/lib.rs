@@ -80,6 +80,12 @@ pub mod fs {
         crate::platform::fs::is_executable(metadata)
     }
 
+    /// Reports whether root owns the file and neither its group nor others
+    /// may write it: nobody but root can have replaced it.
+    pub fn is_root_owned_and_protected(metadata: &std::fs::Metadata) -> bool {
+        crate::platform::fs::is_root_owned_and_protected(metadata)
+    }
+
     /// Grants execute permission to everyone who may read the file.
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
         crate::platform::fs::set_executable(path)
@@ -701,8 +707,7 @@ pub mod input {
     pub const KEY_BRIGHTNESSUP: u16 = 225;
     pub const KEY_MICMUTE: u16 = 248;
     /// Volume, microphone, and backlight keys. The compositor hands them
-    /// to the shell instead of the focused window, and they repeat while
-    /// held.
+    /// to the shell instead of the focused window.
     pub const MEDIA_KEYS: [u16; 6] = [
         KEY_MUTE,
         KEY_VOLUMEDOWN,
@@ -710,6 +715,15 @@ pub mod input {
         KEY_BRIGHTNESSDOWN,
         KEY_BRIGHTNESSUP,
         KEY_MICMUTE,
+    ];
+    /// The media keys that step a level and so repeat while held. The mute
+    /// keys toggle: repeating them would flip the mute on every repeat and
+    /// leave it in whichever state the release happened to land on.
+    pub const REPEATING_MEDIA_KEYS: [u16; 4] = [
+        KEY_VOLUMEDOWN,
+        KEY_VOLUMEUP,
+        KEY_BRIGHTNESSDOWN,
+        KEY_BRIGHTNESSUP,
     ];
     pub const INPUT_PROP_POINTER: u16 = 0x00;
     pub const INPUT_PROP_DIRECT: u16 = 0x01;
@@ -1788,6 +1802,7 @@ mod parity {
             let _: fn(Vec<u8>) -> std::path::PathBuf = b::fs::path_from_bytes;
             let _: fn(&FileType) -> bool = b::fs::is_socket;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
+            let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;
@@ -1979,11 +1994,58 @@ mod parity {
             let _: fn(&b::vt::Console) -> io::Result<()> = b::vt::Console::acknowledge_acquire;
             let _: fn(&b::vt::Console, u16) -> io::Result<()> = b::vt::Console::switch_to;
             let _: fn(&mut b::vt::Console) = b::vt::Console::restore;
+            let _: fn() -> io::Result<Vec<crate::alsa::MixerCard>> = b::alsa::cards;
+            let _: fn(u32, u32) -> io::Result<()> = b::alsa::set_playback_volume;
+            let _: fn(u32, bool) -> io::Result<()> = b::alsa::set_playback_muted;
+            let _: fn(u32, u32) -> io::Result<()> = b::alsa::set_capture_volume;
+            let _: fn(u32, bool) -> io::Result<()> = b::alsa::set_capture_muted;
+            let _: fn(u32) -> io::Result<b::alsa::ControlMonitor> = b::alsa::ControlMonitor::open;
+            let _: fn(&mut b::alsa::ControlMonitor) -> io::Result<bool> =
+                b::alsa::ControlMonitor::drain;
         })+};
     }
 
     #[test]
     fn luna_stub_mirrors_every_linux_signature() {
         assert_backend_signatures!(linux, luna);
+    }
+}
+
+/// Direct hardware audio mixer (Linux kernel ALSA control devices).
+pub mod alsa {
+    pub use crate::platform::alsa::ControlMonitor;
+
+    /// One sound card's primary playback and capture mixer state.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct MixerCard {
+        pub card: u32,
+        pub name: String,
+        pub description: String,
+        pub has_playback: bool,
+        pub playback_percent: u32,
+        pub playback_muted: bool,
+        pub has_capture: bool,
+        pub capture_percent: u32,
+        pub capture_muted: bool,
+    }
+
+    pub fn cards() -> std::io::Result<Vec<MixerCard>> {
+        crate::platform::alsa::cards()
+    }
+
+    pub fn set_playback_volume(card: u32, percent: u32) -> std::io::Result<()> {
+        crate::platform::alsa::set_playback_volume(card, percent)
+    }
+
+    pub fn set_playback_muted(card: u32, muted: bool) -> std::io::Result<()> {
+        crate::platform::alsa::set_playback_muted(card, muted)
+    }
+
+    pub fn set_capture_volume(card: u32, percent: u32) -> std::io::Result<()> {
+        crate::platform::alsa::set_capture_volume(card, percent)
+    }
+
+    pub fn set_capture_muted(card: u32, muted: bool) -> std::io::Result<()> {
+        crate::platform::alsa::set_capture_muted(card, muted)
     }
 }

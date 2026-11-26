@@ -1,16 +1,62 @@
 //! Pages backed by live services: Wi-Fi, Bluetooth, Network, Sound,
 //! Displays, Battery, Date & Time, Keyboard, and Mouse & Touchpad.
 use crate::gui::{Msg, Refract};
+use crate::hardware::{APP_SLOTS, CARD_SLOTS};
 use crate::pages::{Item, action, graphic, percent, section, shown};
 use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
 use crystal_ui::icon::IconName;
+use crystal_ui::layout::{Align, Row};
 use crystal_ui::sound::Alert;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::*;
 use crystal_ui::widgets::{Button, Icon};
+
+/// Keys for the app volume sliders, by position in the stream list.
+macro_rules! app_volume_slots {
+    ($($slot:literal),*) => {
+        [$((concat!("app_volume_", $slot), |v| percent(concat!("app_volume_", $slot), v))),*]
+    };
+}
+type SliderSlot = (&'static str, fn(f32) -> Msg);
+const APP_VOLUME: [SliderSlot; APP_SLOTS] = app_volume_slots!(0, 1, 2, 3, 4, 5, 6, 7);
+const CARD_PROFILE: [&str; CARD_SLOTS] = [
+    "card_profile_0",
+    "card_profile_1",
+    "card_profile_2",
+    "card_profile_3",
+];
+
+/// A peak (0–1) on the level bar: −60 dBFS at the left end, full scale at
+/// the right, so speech fills the middle.
+fn level_fraction(peak: f32) -> f32 {
+    if peak <= 0.001 {
+        0.0
+    } else {
+        ((20.0 * peak.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+    }
+}
+
+/// "Centre", "20% left", or "35% right".
+fn balance_label(balance: i32) -> String {
+    match balance {
+        0 => "Balance · Centre".into(),
+        b if b < 0 => format!("Balance · {}% left", -b),
+        b => format!("Balance · {b}% right"),
+    }
+}
+
+/// "Brave", "Brave and Discord", or "Brave, Discord, and 2 more".
+fn app_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b}, and {} more", rest.len()),
+    }
+}
 
 /// Time zones offered besides the current one.
 pub const TIME_ZONES: &[&str] = &[
@@ -395,6 +441,18 @@ impl Refract {
             ),
             self.toggle_row("Mute", "mute", sink.is_some_and(|sink| sink.muted)),
         ];
+        if let Some(balance) = sink.and_then(crystal_ui::pulse::AudioDevice::balance) {
+            let shown = self
+                .slider
+                .filter(|(key, _)| *key == "balance")
+                .map_or(balance, |(_, level)| i32::from(level) * 2 - 100);
+            output.push(self.slider(
+                &balance_label(shown),
+                "balance",
+                ((balance + 100) / 2) as u8,
+                |v| percent("balance", v),
+            ));
+        }
         output.push(
             self.choices(
                 "Output",
@@ -429,16 +487,92 @@ impl Refract {
                     |v| percent("input_volume", v),
                 ));
                 input.push(self.toggle_row("Mute microphone", "input_mute", source.muted));
+                input.push(self.input_level());
             }
         }
-        vec![
+        let input_note = match source {
+            None => "Plug in or connect a microphone to use it.".to_owned(),
+            Some(source) if source.muted => {
+                "The microphone is muted: apps that record hear silence.".to_owned()
+            }
+            Some(_) if !mixer.recorders.is_empty() => {
+                format!("In use by {}.", app_list(&mixer.recorders))
+            }
+            Some(_) => "No app is using the microphone. Test it to see its level.".to_owned(),
+        };
+        let mut page = vec![
             section(
                 output,
                 "The audio server keeps the device choice. Bluetooth headphones appear here once connected.",
             ),
-            group(input),
-            self.sound_alerts(c),
-        ]
+            section(input, &input_note),
+            self.app_volumes(mixer),
+        ];
+        if !hw.cards.is_empty() {
+            page.push(section(
+                hw.cards
+                    .iter()
+                    .zip(CARD_PROFILE)
+                    .map(|(card, key)| {
+                        self.choices(
+                            &card.description,
+                            key,
+                            card.active_description(),
+                            card.profiles
+                                .iter()
+                                .map(|(name, description)| (name.as_str(), description.as_str())),
+                        )
+                    })
+                    .collect(),
+                "A profile chooses which of a card's outputs and inputs are on. A Bluetooth headset needs its headset profile for the microphone.",
+            ));
+        }
+        page.push(self.sound_alerts(c));
+        page
+    }
+
+    /// The microphone level bar and the button that starts its test.
+    fn input_level(&self) -> Item {
+        let level = self.hardware.level;
+        stacked_row(
+            "Input level",
+            Node::row(
+                Row::new(vec![
+                    usage_bar(level.map_or(0.0, level_fraction)).grow(1.0),
+                    Node::button(
+                        Button::new(if level.is_some() { "Stop" } else { "Test" })
+                            .on_click(Msg::TestMicrophone),
+                    ),
+                ])
+                .with_align(Align::Center)
+                .with_gap(12.0),
+            )
+            .fill_width(),
+        )
+    }
+
+    /// One volume slider per app that is playing.
+    fn app_volumes(&self, mixer: &crystal_ui::pulse::Mixer) -> Item {
+        let note = "Apps appear here while they play sound. Each keeps its own level within the output volume.";
+        if mixer.streams.is_empty() {
+            return section(vec![shown("Apps", "Nothing is playing")], note);
+        }
+        section(
+            mixer
+                .streams
+                .iter()
+                .zip(APP_VOLUME)
+                .map(|(stream, (key, to_msg))| {
+                    let label = if stream.muted {
+                        format!("{} · Muted", stream.app)
+                    } else {
+                        stream.app.clone()
+                    };
+                    self.slider(&label, key, stream.percent().min(100) as u8, to_msg)
+                })
+                .collect(),
+            note,
+        )
     }
 
     pub(crate) fn display_page(&self, c: &Config, cx: &ViewCx<'_, Msg>) -> Vec<Item> {
@@ -1215,7 +1349,10 @@ impl Refract {
                 "Repeat applies to every app at once. The layout and key changes apply when Crystal runs on its own VT; a nested session follows its host.",
             ),
             group(vec![
-                shown("Super+Q / E / C", "Terminal / Files / Close"),
+                shown(
+                    "Super+Q / T · E · B · C",
+                    "Terminal · Files · Browser · Close",
+                ),
                 shown("Super+1…9", "Go to workspace"),
                 action(
                     "All shortcuts",

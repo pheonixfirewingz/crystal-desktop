@@ -113,6 +113,7 @@ struct OnyxApp {
     search_match_idx: usize,
     scroll_activity: u64,
     menu_open: bool,
+    drag_over: bool,
     config: Option<ConfigStore>,
     config_watcher: Option<ConfigWatcher>,
 }
@@ -158,6 +159,7 @@ impl OnyxApp {
             search_match_idx: 0,
             scroll_activity: 0,
             menu_open: false,
+            drag_over: false,
             config,
             config_watcher,
         })
@@ -842,14 +844,72 @@ impl App for OnyxApp {
             children.push(self.view_find_bar());
         }
 
-        Node::panel_box(
-            PanelBox::new(Node::column(Column::new(children)))
-                .with_radii(Radii::ZERO)
-                .with_glass(WidgetGlass::Onyx),
-        )
-        .fill_width()
-        .fill_height()
-        .key("onyx_root")
+        let mut root_panel = PanelBox::new(Node::column(Column::new(children)))
+            .with_radii(Radii::ZERO)
+            .with_glass(WidgetGlass::Onyx);
+        if self.drag_over {
+            root_panel = root_panel.with_border(ColorToken::Accent);
+        }
+        Node::panel_box(root_panel)
+            .fill_width()
+            .fill_height()
+            .key("onyx_root")
+    }
+
+    fn on_drag_enter(
+        &mut self,
+        _: SurfaceId,
+        _: Point,
+        mime_types: &[String],
+        _: u32,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        if mime_types
+            .iter()
+            .any(|m| m == crystal_ui::dnd::MIME_URI_LIST)
+        {
+            self.drag_over = true;
+            cx.accept_drag(
+                Some(crystal_ui::dnd::MIME_URI_LIST.to_owned()),
+                crystal_ui::dnd::action::COPY,
+                crystal_ui::dnd::action::COPY,
+            );
+            Redraw::View
+        } else {
+            cx.accept_drag(
+                None,
+                crystal_ui::dnd::action::NONE,
+                crystal_ui::dnd::action::NONE,
+            );
+            Redraw::None
+        }
+    }
+
+    fn on_drag_leave(&mut self, _: SurfaceId, _: &mut UpdateCx) -> Redraw {
+        if std::mem::take(&mut self.drag_over) {
+            Redraw::View
+        } else {
+            Redraw::None
+        }
+    }
+
+    fn on_drop(
+        &mut self,
+        _: SurfaceId,
+        _: Point,
+        _: u32,
+        paths: Vec<std::path::PathBuf>,
+        _: &mut UpdateCx,
+    ) -> Redraw {
+        self.drag_over = false;
+        if !paths.is_empty() {
+            let mut quoted = crystal_ui::dnd::shell_quote_paths(&paths);
+            quoted.push(' ');
+            if let Some(pty) = self.sessions[self.active].pty.as_ref() {
+                let _ = pty.master().write_all(quoted.as_bytes());
+            }
+        }
+        Redraw::View
     }
 
     fn view_surface(&self, surface: SurfaceId, cx: &mut ViewCx<'_, Self::Msg>) -> Node<Self::Msg> {
@@ -1515,5 +1575,32 @@ mod tests {
             Some(Redraw::None)
         );
         assert_eq!(copy_cx.clipboard_sets(), vec!["hello"]);
+    }
+
+    #[test]
+    fn drag_and_drop_accepts_uri_list_and_clears_highlight() {
+        let mut app = test_app(1, Some("true"));
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(
+            app.on_drag_enter(
+                SurfaceId::PRIMARY,
+                Point::new(40.0, 40.0),
+                &[crystal_ui::dnd::MIME_URI_LIST.to_owned()],
+                crystal_ui::dnd::action::COPY | crystal_ui::dnd::action::MOVE,
+                &mut cx,
+            ),
+            Redraw::View
+        );
+        assert!(app.drag_over);
+        assert_eq!(
+            cx.drag_acceptances(),
+            vec![(
+                Some(crystal_ui::dnd::MIME_URI_LIST),
+                crystal_ui::dnd::action::COPY,
+                crystal_ui::dnd::action::COPY
+            )]
+        );
+        assert_eq!(app.on_drag_leave(SurfaceId::PRIMARY, &mut cx), Redraw::View);
+        assert!(!app.drag_over);
     }
 }

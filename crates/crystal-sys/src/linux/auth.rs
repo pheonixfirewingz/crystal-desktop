@@ -161,30 +161,22 @@ unsafe extern "C" fn pam_conversation(
     PAM_SUCCESS
 }
 
-/// Returns the current login user's name from the system user database.
+/// Returns the current login user's name from `/etc/passwd` (or `$USER`).
 pub fn current_username() -> io::Result<String> {
-    // SAFETY: `getuid` is always safe.
-    let uid = unsafe { ffi::getuid() };
-    let mut pwd = std::mem::MaybeUninit::<ffi::Passwd>::zeroed();
-    let mut buf = vec![0u8; 4096];
-    let mut result: *mut ffi::Passwd = ptr::null_mut();
-    // SAFETY: `pwd`, `buf`, and `result` are valid writable pointers for `getpwuid_r`.
-    let rc = unsafe {
-        ffi::getpwuid_r(
-            uid,
-            pwd.as_mut_ptr(),
-            buf.as_mut_ptr().cast::<c_char>(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc == 0 && !result.is_null() {
-        // SAFETY: `result` points to the initialized `Passwd` whose `pw_name` lies in `buf`.
-        let name = unsafe { CStr::from_ptr((*result).pw_name) };
-        if let Ok(text) = name.to_str()
-            && !text.is_empty()
-        {
-            return Ok(text.to_owned());
+    let uid = ffi::getuid();
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let Some(name) = fields.next() else {
+                continue;
+            };
+            let _pw = fields.next();
+            let Some(uid_str) = fields.next() else {
+                continue;
+            };
+            if uid_str.parse::<u32>().ok() == Some(uid) && !name.is_empty() {
+                return Ok(name.to_owned());
+            }
         }
     }
     if let Ok(user) = std::env::var("USER")

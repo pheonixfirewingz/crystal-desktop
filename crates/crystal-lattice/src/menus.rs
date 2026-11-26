@@ -142,6 +142,13 @@ impl Lattice {
                         action(Launch("crystal-lattice", path.clone())),
                     ),
                 ];
+                if !shortcut && self.desktop.is_none() {
+                    rows.push(row(
+                        "Open in new tab",
+                        I::Plus,
+                        Msg::NewTab(Some(path.clone())),
+                    ));
+                }
                 if self.pins.contains(&path) {
                     rows.push(row(
                         "Remove from Places",

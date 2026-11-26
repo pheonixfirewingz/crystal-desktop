@@ -565,23 +565,15 @@ fn is_trusted_executable(path: &std::path::Path) -> bool {
     if !meta.is_file() || !crystal_sys::fs::is_executable(&meta) {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
-            return false;
-        }
-        let Some(parent) = canonical.parent() else {
-            return false;
-        };
-        let Ok(parent_meta) = std::fs::metadata(parent) else {
-            return false;
-        };
-        if parent_meta.uid() != 0 || (parent_meta.mode() & 0o022) != 0 {
-            return false;
-        }
-    }
-    true
+    // The binary and its directory: a writable directory lets anyone swap
+    // the file.
+    canonical
+        .parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .is_some_and(|parent| {
+            crystal_sys::fs::is_root_owned_and_protected(&meta)
+                && crystal_sys::fs::is_root_owned_and_protected(&parent)
+        })
 }
 
 /// Returns `true` when a trusted, root-owned `sudo` binary is available.

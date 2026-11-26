@@ -63,13 +63,15 @@ impl<Msg> TabItem<Msg> {
     }
 }
 
-/// Tab strip widget (`TabStyle::Pill` floating glass pills).
+/// Tab strip widget (`TabStyle::Pill` floating glass pills or `TabStyle::Attached`
+/// browser-like attached tabs).
 #[derive(Clone, Debug)]
 pub struct Tabs<Msg> {
     pub style: TabStyle,
     pub items: Vec<TabItem<Msg>>,
     pub active: usize,
     pub hovered: Option<usize>,
+    pub drop_target: Option<usize>,
     pub hide_single: bool,
     pub on_new: Option<Msg>,
 }
@@ -91,6 +93,7 @@ impl<Msg: Clone> Tabs<Msg> {
             items,
             active,
             hovered: None,
+            drop_target: None,
             hide_single: true,
             on_new: None,
         }
@@ -107,6 +110,12 @@ impl<Msg: Clone> Tabs<Msg> {
     /// Index of the currently hovered tab (reveals its close `'X'` button).
     pub fn hovered(mut self, hovered: Option<usize>) -> Self {
         self.hovered = hovered;
+        self
+    }
+
+    /// Index of the tab currently highlighted as a drag-and-drop target.
+    pub fn drop_target(mut self, drop_target: Option<usize>) -> Self {
+        self.drop_target = drop_target;
         self
     }
 
@@ -131,10 +140,16 @@ impl<Msg: Clone> Tabs<Msg> {
         let compact = breakpoint.is_compact();
         let attached = self.style == TabStyle::Attached;
         let bar_h = Self::bar_height(breakpoint);
-        let pill_h = if compact { 34.0 } else { 28.0 };
+        let pill_h = if compact {
+            34.0
+        } else if attached {
+            30.0
+        } else {
+            28.0
+        };
         let close_sz = if compact { 24.0 } else { 18.0 };
         let pad = if attached {
-            Insets::new(0.0, 8.0, 0.0, 8.0)
+            Insets::new(4.0, 8.0, 0.0, 8.0)
         } else if compact {
             Insets::new(5.0, 8.0, 5.0, 8.0)
         } else {
@@ -220,6 +235,7 @@ impl<Msg: Clone> Tabs<Msg> {
                 0.0,
                 12.0,
             );
+            let is_drop_target = self.drop_target == Some(idx);
             let panel = PanelBox::new(Node::row(
                 Row::new(row_children)
                     .with_gap(6.0)
@@ -231,14 +247,25 @@ impl<Msg: Clone> Tabs<Msg> {
                 PressStyle::GlassPill
             })
             .selected(is_active)
-            .with_radii(Radii::uniform(if attached { 8.0 } else { pill_h * 0.5 }))
+            .with_radii(if attached {
+                Radii::new(8.0, 8.0, 0.0, 0.0)
+            } else {
+                Radii::uniform(pill_h * 0.5)
+            })
             .with_padding(pill_pad);
             let panel = if attached {
-                panel.with_background(if is_active {
+                let p = panel.with_background(if is_active {
                     ColorToken::WindowPage
                 } else {
                     ColorToken::Hover
-                })
+                });
+                if is_drop_target {
+                    p.with_border(ColorToken::Accent)
+                } else {
+                    p
+                }
+            } else if is_drop_target {
+                panel.with_border(ColorToken::Accent)
             } else {
                 panel
             };

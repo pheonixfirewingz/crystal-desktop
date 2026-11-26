@@ -19,11 +19,8 @@ const _: () = assert!(MAX_RECV_FDS >= 8);
 
 pub fn take_inherited_stream(fd: i32) -> io::Result<UnixStream> {
     use std::os::unix::fs::FileTypeExt;
-    const F_GETFD: i32 = 1;
     // SAFETY: F_GETFD only reads descriptor flags; it fails on a closed one.
-    if unsafe { ffi::fcntl(fd, F_GETFD) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    unsafe { ffi::fcntl(fd, ffi::F_GETFD, 0) }?;
     // SAFETY: `fd` is open (checked above) and stays open while borrowed;
     // only a close-on-exec duplicate is made from it here.
     let duplicate = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
@@ -54,7 +51,7 @@ pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
     };
     let mut len = size_of::<ffi::Ucred>() as u32;
     // SAFETY: cred is writable and len holds its byte size.
-    let status = unsafe {
+    let ok = unsafe {
         ffi::getsockopt(
             stream.as_raw_fd(),
             ffi::SOL_SOCKET,
@@ -62,9 +59,9 @@ pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
             (&mut cred as *mut ffi::Ucred).cast(),
             &mut len,
         )
-    };
-    (status == 0 && len as usize == size_of::<ffi::Ucred>() && cred.pid > 0)
-        .then_some(cred.pid as u32)
+    }
+    .is_ok();
+    (ok && len as usize == size_of::<ffi::Ucred>() && cred.pid > 0).then_some(cred.pid as u32)
 }
 
 pub fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<usize> {
@@ -148,12 +145,7 @@ unsafe fn send_message(
     };
     // SAFETY: every pointer in message stays valid for this blocking call and
     // sendmsg never writes through the payload iovec.
-    let sent = unsafe { ffi::sendmsg(stream.as_raw_fd(), &message, 0) };
-    if sent < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(sent as usize)
-    }
+    unsafe { ffi::sendmsg(stream.as_raw_fd(), &message, 0) }
 }
 
 pub fn recv_with_fds(
@@ -176,10 +168,7 @@ pub fn recv_with_fds(
         flags: 0,
     };
     // SAFETY: message points to valid writable byte and ancillary buffers.
-    let read = unsafe { ffi::recvmsg(stream.as_raw_fd(), &mut message, ffi::MSG_CMSG_CLOEXEC) };
-    if read < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let read = unsafe { ffi::recvmsg(stream.as_raw_fd(), &mut message, ffi::MSG_CMSG_CLOEXEC) }?;
     let header_len = size_of::<Cmsghdr>();
     let data_offset = cmsg_align(header_len);
     let base = control.as_ptr().cast::<u8>();
@@ -208,7 +197,7 @@ pub fn recv_with_fds(
         offset += cmsg_align(header.len);
     }
     Ok(Received {
-        bytes: read as usize,
+        bytes: read,
         control_truncated: message.flags & ffi::MSG_CTRUNC != 0,
     })
 }
@@ -241,7 +230,7 @@ mod tests {
         };
         // SAFETY: all message pointers refer to writable storage for this call.
         assert_eq!(
-            unsafe { ffi::recvmsg(receiver.as_raw_fd(), &mut message, 0) },
+            unsafe { ffi::recvmsg(receiver.as_raw_fd(), &mut message, 0) }.unwrap(),
             5
         );
         let header = control.as_ptr().cast::<Cmsghdr>();
@@ -277,8 +266,8 @@ mod tests {
         );
         assert_eq!(&buffer[..3], b"one");
         let received_fd = fds.pop().unwrap();
-        // SAFETY: F_GETFD (= 1) reads descriptor flags without side effects.
-        let fd_flags = unsafe { ffi::fcntl(received_fd.as_raw_fd(), 1) };
+        // SAFETY: F_GETFD reads descriptor flags without side effects.
+        let fd_flags = unsafe { ffi::fcntl(received_fd.as_raw_fd(), ffi::F_GETFD, 0) }.unwrap();
         assert_ne!(
             fd_flags & 1,
             0,

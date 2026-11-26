@@ -1839,7 +1839,7 @@ const BT_DEVICES = [
 S.cfg = {
   net: 'crystal-home', known: ['crystal-home', 'Café Lumen'], askJoin: true, btOn: ['Studio Headphones'],
   airplane: false, vpn: false, metered: false, ethernet: false,
-  mute: false, out: 'speakers', inp: 'mic', inVol: 70, alert: 'crystal', volFeedback: true, monoAudio: false,
+  mute: false, balance: 50, out: 'speakers', inp: 'mic', inVol: 70, micMute: false, appMusic: 80, appBrowser: 100, profile: 'duplex', alert: 'crystal', volFeedback: true, monoAudio: false,
   previews: 'always', dndSched: false, dndFrom: '22:00', dndTo: '07:00', appNotif: { onyx: true, lattice: true, refract: true, beryl: true, system: true },
   night: false, nightTemp: 40, nightSched: 'sunset', refresh: '60',
   textSize: '100', contrast: false, bold: false, pointer: 'normal', sticky: false,
@@ -1899,10 +1899,19 @@ function morePages(id) {
     sound: () => group(
         `<div class="prow stack-row"><span class="lbl">Output volume</span><div class="slider-row">${svg(S.vol == 0 || S.cfg.mute ? 'mute' : 'volume')}<input type="range" class="ref-range" data-set="vol" aria-label="Output volume" min="0" max="100" value="${S.vol}" /></div></div>`
         + row('Mute', cfgSw(id, 'mute', 'Mute'))
+        + `<div class="prow stack-row"><span class="lbl">Balance · ${S.cfg.balance == 50 ? 'Centre' : S.cfg.balance < 50 ? `${(50 - S.cfg.balance) * 2}% left` : `${(S.cfg.balance - 50) * 2}% right`}</span>${cfgRange(id, 'balance', 'Balance')}</div>`
         + row('Output', cfgSel(id, 'out', 'Output device', [['speakers', 'Built-in speakers'], ['phones', 'Studio Headphones'], ['hdmi', 'HDMI display']])),
-        'Crystal’s mixer runs only while something plays, and sleeps when everything is silent.')
+        'The audio server keeps the device choice. Bluetooth headphones appear here once connected.')
       + group(row('Input', cfgSel(id, 'inp', 'Input device', [['mic', 'Built-in microphone'], ['phones', 'Studio Headphones']]))
-        + `<div class="prow stack-row"><span class="lbl">Input volume</span>${cfgRange(id, 'inVol', 'Input volume')}</div>`)
+        + `<div class="prow stack-row"><span class="lbl">Input volume</span>${cfgRange(id, 'inVol', 'Input volume')}</div>`
+        + row('Mute microphone', cfgSw(id, 'micMute', 'Mute microphone'))
+        + `<div class="prow stack-row"><span class="lbl">Input level</span><div class="slider-row"><div class="use-bar" style="flex:1"><i style="width:${S.cfg.micMute ? 0 : 38}%"></i></div>${act('mic-test', 'Test')}</div></div>`,
+        S.cfg.micMute ? 'The microphone is muted: apps that record hear silence.' : 'No app is using the microphone. Test it to see its level.')
+      + group(`<div class="prow stack-row"><span class="lbl">Music</span>${cfgRange(id, 'appMusic', 'Music volume')}</div>`
+        + `<div class="prow stack-row"><span class="lbl">Brave</span>${cfgRange(id, 'appBrowser', 'Brave volume')}</div>`,
+        'Apps appear here while they play sound. Each keeps its own level within the output volume.')
+      + group(row('Built-in Audio', cfgSel(id, 'profile', 'Built-in Audio profile', [['duplex', 'Analog Stereo Duplex'], ['output', 'Analog Stereo Output'], ['input', 'Analog Stereo Input'], ['off', 'Off']])),
+        'A profile chooses which of a card’s outputs and inputs are on. A Bluetooth headset needs its headset profile for the microphone.')
       + group(row('Alert sound', cfgSel(id, 'alert', 'Alert sound', [['crystal', 'Crystal'], ['chime', 'Chime'], ['pop', 'Pop'], ['none', 'None']])) + row('Play feedback when volume changes', cfgSw(id, 'volFeedback', 'Volume feedback')) + row('Mono audio', cfgSw(id, 'monoAudio', 'Mono audio'))),
     display: () => { const r = R(); return group(
         `<div class="prow stack-row"><span class="lbl">Brightness</span><div class="slider-row">${svg('sun')}<input type="range" class="ref-range" data-set="bright" aria-label="Brightness" min="5" max="100" value="${S.bright}" /></div></div>`
@@ -2142,7 +2151,8 @@ APP_INIT.refract = (w, opts) => {
       ({ test: sendDemoNotif, keys: openKeys, 'empty-trash': () => { FILES.emptyTrash(); render(); },
          clean: () => demo('Cleaned 1.2 GB of temporary files'), 'other-net': () => demo('Joining hidden networks is not part of the demo'),
          password: () => demo('Changing the password is not part of the demo'), 'add-user': () => demo('Adding users is not part of the demo'),
-         restart: () => showOSD('update', 'Restart is not part of the demo') })[a.dataset.act]?.();
+         restart: () => showOSD('update', 'Restart is not part of the demo'),
+         'mic-test': () => showOSD('mic', 'The level meter needs a real microphone') })[a.dataset.act]?.();
     }
   });
   w.body.addEventListener('input', e => {
