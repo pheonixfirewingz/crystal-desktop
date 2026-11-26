@@ -1058,6 +1058,52 @@ impl std::ops::Deref for TextField {
     }
 }
 
+/// What the accessibility export may know about an editor node.
+pub(crate) struct EditorSemantics {
+    pub multiline: bool,
+    pub masked: bool,
+    pub focused: bool,
+    /// The text, cut to `max` bytes on a character boundary. Always `None`
+    /// for masked editors and when the caller did not ask for it.
+    pub value: Option<String>,
+    /// The text was longer than `max`.
+    pub cut: bool,
+}
+
+/// Whether `widget` is a masked editor node (a password [`TextField`]).
+pub(crate) fn editor_masked(widget: &dyn CustomWidget) -> bool {
+    widget
+        .as_any()
+        .downcast_ref::<EditorPaint>()
+        .and_then(|paint| paint.editor.0.lock().ok().map(|state| state.masked))
+        .unwrap_or(false)
+}
+
+/// Describes `widget` when it is a [`TextArea`] or [`TextField`] node. The
+/// masked flag is read under the same lock as the text, and a masked
+/// editor's text is never copied.
+pub(crate) fn editor_semantics(
+    widget: &dyn CustomWidget,
+    read_value: bool,
+    max: usize,
+) -> Option<EditorSemantics> {
+    let paint = widget.as_any().downcast_ref::<EditorPaint>()?;
+    let state = paint.editor.0.lock().ok()?;
+    let mut cut = false;
+    let value = (read_value && !state.masked).then(|| {
+        let end = state.text.floor_char_boundary(max.min(state.text.len()));
+        cut = end < state.text.len();
+        state.text[..end].to_owned()
+    });
+    Some(EditorSemantics {
+        multiline: state.multiline,
+        masked: state.masked,
+        focused: state.focused,
+        value,
+        cut,
+    })
+}
+
 #[derive(Debug)]
 struct EditorPaint {
     editor: TextArea,

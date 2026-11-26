@@ -82,6 +82,8 @@ pub mod protocol {
     pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
     pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
     pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
+    /// Which accessibility consumers read windows (I8 reading indicator).
+    pub const SHELL_EVT_A11Y_READING: u16 = 10;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -116,6 +118,7 @@ pub mod protocol {
         (SHELL_EVT_WINDOW_ICON, "window_icon"),
         (SHELL_EVT_MEDIA_KEY, "media_key"),
         (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
+        (SHELL_EVT_A11Y_READING, "a11y_reading"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -399,6 +402,10 @@ pub struct Shell {
     system_session: bool,
     pub apps: Vec<AppEntry>,
     pub windows: Vec<Window>,
+    /// `crystal_shell_v1.a11y_reading` kinds: bit 0 screen reader, bit 1
+    /// agent. Nonzero while a consumer reads windows; the taskbar shows the
+    /// reading indicator (`taskbar::reading_indicator`).
+    pub a11y_reading: u32,
     /// App logos by taskbar key, loaded once when a window of the app
     /// first appears (`None`: the app has no PNG logo). Bounded by
     /// [`MAX_LOGOS`].
@@ -3012,6 +3019,16 @@ impl App for Shell {
                 .map(|panel| self.on_open_panel(panel, cx))
                 .map_err(Into::into),
             protocol::SHELL_EVT_WINDOW_MENU => self.on_window_menu(body, cx),
+            protocol::SHELL_EVT_A11Y_READING => {
+                let mut reader = crystal_wayland::Reader::new(body);
+                reader
+                    .uint()
+                    .and_then(|active| Ok((active, reader.uint()?)))
+                    .map(|(active, kinds)| {
+                        self.a11y_reading = if active != 0 { kinds } else { 0 };
+                    })
+                    .map_err(Into::into)
+            }
             protocol::SHELL_EVT_MEDIA_KEY => crystal_wayland::Reader::new(body)
                 .uint()
                 .map(|key| self.on_media_key(key, cx))
@@ -3036,7 +3053,8 @@ impl App for Shell {
         if let Err(error) = result {
             eprintln!("crystal-shell: invalid crystal_shell_v1 event: {error}");
         }
-        if opcode == protocol::SHELL_EVT_STATE {
+        // The reading indicator (I8) is drawn from compositor state only.
+        if opcode == protocol::SHELL_EVT_STATE || opcode == protocol::SHELL_EVT_A11Y_READING {
             Redraw::View
         } else {
             Redraw::None
@@ -3430,6 +3448,7 @@ fn main() -> Result<()> {
         system_session: std::env::var_os("CRYSTAL_SYSTEM_SESSION").is_some(),
         apps,
         windows: Vec::new(),
+        a11y_reading: 0,
         logos: HashMap::new(),
         window_icons: HashMap::new(),
         process_origins: HashMap::new(),

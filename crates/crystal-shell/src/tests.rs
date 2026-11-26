@@ -39,6 +39,7 @@ fn test_shell(name: &str) -> Shell {
         deterministic: true,
         animations_env: false,
         system_session: false,
+        a11y_reading: 0,
         apps: vec![
             AppEntry {
                 id: "crystal.onyx".into(),
@@ -1868,4 +1869,32 @@ fn uevent_cooldown_rearms_within_seconds_instead_of_waiting_a_minute() {
     assert_eq!(shell.next_deadline(), Some(rearm));
     shell.on_deadline(rearm, &mut cx);
     assert!(shell.uevents_rearm_at.is_none());
+}
+
+/// I8: the taskbar shows which consumer reads windows, with a label a
+/// screen reader can speak, and nothing while none does.
+#[test]
+fn reading_indicator_follows_the_compositor() {
+    let mut shell = test_shell("reading");
+    let labels = |shell: &Shell| -> Vec<String> {
+        let mut tree = crystal_ui::tree::Tree::new();
+        tree.reconcile(taskbar::view(shell));
+        crystal_ui::a11y::snapshot(&tree)
+            .nodes
+            .into_iter()
+            .map(|node| node.label)
+            .filter(|label| label.contains("reading windows"))
+            .collect()
+    };
+    assert!(taskbar::reading_indicator(&shell).is_none());
+    assert!(labels(&shell).is_empty());
+    shell.a11y_reading = taskbar::READING_SCREEN_READER;
+    assert_eq!(labels(&shell), ["Screen reader is reading windows"]);
+    shell.a11y_reading = taskbar::READING_AGENT;
+    assert_eq!(labels(&shell), ["Assistant is reading windows"]);
+    shell.a11y_reading = taskbar::READING_SCREEN_READER | taskbar::READING_AGENT;
+    assert_eq!(
+        labels(&shell),
+        ["Screen reader is reading windows, Assistant is reading windows"]
+    );
 }

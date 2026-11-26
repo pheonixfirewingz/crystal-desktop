@@ -401,6 +401,49 @@ fn battery_indicator(battery: crystal_sys::power::Battery, power_saver: bool) ->
     )
 }
 
+/// `a11y_reading` bit for the screen reader and the agent.
+pub const READING_SCREEN_READER: u32 = 1;
+pub const READING_AGENT: u32 = 2;
+
+/// I8: which consumers read windows right now, from the compositor's
+/// `a11y_reading` event only (no app can draw or hide it). The screen
+/// reader shows the accessibility figure, the agent an eye, both in
+/// `accent`. Not a button: it only informs.
+pub fn reading_indicator(shell: &Shell) -> Option<Node<Msg>> {
+    let kinds = shell.a11y_reading;
+    let mut icons = Vec::new();
+    let mut labels = Vec::new();
+    if kinds & READING_SCREEN_READER != 0 {
+        icons.push(small_icon(
+            IconName::UniversalAccess,
+            ColorToken::Accent,
+            false,
+        ));
+        labels.push("Screen reader is reading windows");
+    }
+    if kinds & READING_AGENT != 0 {
+        icons.push(small_icon(IconName::Eye, ColorToken::Accent, false));
+        labels.push("Assistant is reading windows");
+    }
+    if icons.is_empty() {
+        return None;
+    }
+    Some(
+        Node::panel_box(
+            PanelBox::new(Node::row(
+                Row::new(icons).with_gap(6.0).with_align(Align::Center),
+            ))
+            .with_padding(Insets::xy(8.0, 0.0)),
+        )
+        .height_px(40.0)
+        .semantics(
+            crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Label)
+                .with_label(labels.join(", "))
+                .with_live(true),
+        ),
+    )
+}
+
 /// One-click system tray toggle that blocks idle screen-blanking and sleep.
 fn block_sleep_button(shell: &Shell) -> Node<Msg> {
     let blocked = shell.quick().block_sleep;
@@ -636,6 +679,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             right_items.push(tray_item_button(item));
         }
     }
+    right_items.extend(reading_indicator(shell));
     right_items.extend([
         usage_button(shell),
         block_sleep_button(shell),

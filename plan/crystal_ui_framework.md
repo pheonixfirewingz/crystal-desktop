@@ -231,6 +231,50 @@ pub struct Action { label, icon, shortcut, checked, disabled, danger, in_strip, 
 - Text size and bold text from Refract › Accessibility scale the type
   tokens.
 
+### Semantics and accessibility
+
+The contract is `accessibility_agent_spec.md`. `crystal_ui::a11y` holds the
+app side.
+
+- Every widget reports a default role and label from what it already holds.
+  `Button`, `IconButton` (its accessible label), `Chip` (a `Toggle`, checked
+  when selected), `Label`, `Slider` (value `NN%`), `SearchField`, and the
+  `TextField`/`TextArea` editors all do. A clickable panel, label, image, or
+  custom widget becomes a `Button` whose label is its descendants' text.
+  Layout containers (`Row`, `Column`, `Grid`, `Stack`, `Scroll`, and panels
+  without glass or a background) are flattened. Dividers, scrollbars,
+  indicators, and unlabelled images are left out.
+- `Node::semantics(Semantics { role, label, description, sensitivity, live,
+  checked })` overrides the defaults. It is stored as
+  `Option<Box<Semantics>>`, so a node without overrides costs one pointer.
+  The shared builders set it on menus (`Menu`, `MenuItem`), tabs (`TabList`,
+  `Tab`), dialogs and prompts (`Dialog`), the scrim (`Dismiss`), switches,
+  and toggle tiles (`Toggle`).
+- `Sensitivity::Secret` applies to the whole subtree, and a masked
+  `TextField` is secret automatically. A secret node exports its role, its
+  explicit `Semantics::label`, and its flags. Its widget text is never read
+  into a `String`. `Private` is flagged for the compositor to enforce.
+- `CustomWidget::describe` (default `None`) gives a custom widget a label.
+- `a11y::snapshot(&tree)` builds the snapshot from the last layout. It
+  enforces the limits as it goes and then runs the codec's `sanitize` and
+  `validate`. Node ids are the retained `WidgetId`: the app's key, or the
+  structural hash of parent, index, and kind, which stays stable across
+  rebuilds. `a11y::perform(&tree, id, action, value)` returns the node's own
+  `Msg`, or a `Refusal`. The runner calls `a11y::perform_at`, which first
+  refuses (`Stale`) unless the tree is still at the snapshot generation the
+  compositor passes along.
+- The runner binds `crystal_a11y_provider_v1` when it is offered. Without a
+  subscription a surface does no extra work: no snapshot, no message, no
+  timer. A snapshot is built only for a `snapshot_request`. While a surface
+  is subscribed, a committed frame whose `Tree::semantic_revision` moved
+  sends one `changed`. The revision moves on rebuilds and focus changes, not
+  on hover or animation, and inside secret content (a `Secret` subtree or
+  a masked editor) only on structure changes, so typing a password reports
+  nothing. A surface whose root is `Private` sends `set_private` before its
+  first commit. `perform` delivers the message through the same
+  `update` path as a click. Focus moves keyboard focus. Nothing synthesises
+  input.
+
 ## Testing
 
 - `crystal-ui` widgets render headless to buffers, and golden images are

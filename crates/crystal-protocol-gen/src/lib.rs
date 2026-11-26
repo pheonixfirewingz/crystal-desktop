@@ -111,4 +111,74 @@ mod tests {
         );
         assert!(generate_rust(&parsed).contains("REQ_CREATE_POOL"));
     }
+
+    #[test]
+    fn every_protocol_file_parses() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
+        let mut files = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "xml") {
+                let xml = std::fs::read_to_string(&path).unwrap();
+                parse(&xml).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                files += 1;
+            }
+        }
+        assert!(files >= 4);
+    }
+
+    #[test]
+    fn a11y_protocol_pins_message_order_and_fds() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
+        let xml = std::fs::read_to_string(root.join("crystal_a11y_v1.xml")).unwrap();
+        let interfaces = parse(&xml).unwrap();
+        fn list(messages: &[Message]) -> Vec<(&str, usize)> {
+            messages
+                .iter()
+                .map(|m| (m.name.as_str(), m.fd_count))
+                .collect()
+        }
+        let [provider, consumer] = &interfaces[..] else {
+            panic!("expected two interfaces");
+        };
+        assert_eq!(provider.name, "crystal_a11y_provider_v1");
+        assert_eq!(provider.version, 1);
+        assert_eq!(
+            list(&provider.requests),
+            [
+                ("destroy", 0),
+                ("snapshot", 1),
+                ("changed", 0),
+                ("performed", 0),
+                ("set_private", 0)
+            ]
+        );
+        assert_eq!(
+            list(&provider.events),
+            [("subscribe", 0), ("snapshot_request", 0), ("perform", 0)]
+        );
+        assert_eq!(consumer.name, "crystal_a11y_consumer_v1");
+        assert_eq!(consumer.version, 1);
+        assert_eq!(
+            list(&consumer.requests),
+            [
+                ("hello", 0),
+                ("subscribe", 0),
+                ("snapshot", 0),
+                ("perform", 0)
+            ]
+        );
+        assert_eq!(
+            list(&consumer.events),
+            [
+                ("window", 0),
+                ("window_removed", 0),
+                ("focus", 0),
+                ("snapshot", 1),
+                ("changed", 0),
+                ("result", 0),
+                ("denied", 0),
+            ]
+        );
+    }
 }

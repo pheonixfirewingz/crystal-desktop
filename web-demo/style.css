@@ -517,6 +517,8 @@ i.i.fa-off { opacity: .4; }
 /* Quick settings */
 /* Usage applet: CPU and memory, then the apps using the most. */
 .usage-btn { gap: 6px; }
+.a11y-reading { gap: 6px; color: var(--accent); cursor: default; pointer-events: none; }
+.a11y-reading[hidden] { display: none; }
 .usage { width: 320px; right: 8px; bottom: 64px; padding: 16px; display: grid; gap: 12px; }
 .compact .tb-right .usage-btn { display: none; }
 .use-meter { display: grid; gap: 6px; }

@@ -32,6 +32,32 @@ pub mod protocol {
         (GLASS_REQ_DESTROY, "destroy"),
     ];
     pub const GLASS_EVENTS: &[(u16, &str)] = &[];
+
+    /// `crystal_a11y_provider_v1` (`protocols/crystal_a11y_v1.xml`).
+    pub const A11Y_PROVIDER_VERSION: u32 = 1;
+    pub const A11Y_REQ_DESTROY: u16 = 0;
+    pub const A11Y_REQ_SNAPSHOT: u16 = 1;
+    pub const A11Y_REQ_CHANGED: u16 = 2;
+    pub const A11Y_REQ_PERFORMED: u16 = 3;
+    pub const A11Y_REQ_SET_PRIVATE: u16 = 4;
+    pub const A11Y_EVT_SUBSCRIBE: u16 = 0;
+    pub const A11Y_EVT_SNAPSHOT_REQUEST: u16 = 1;
+    pub const A11Y_EVT_PERFORM: u16 = 2;
+    pub const A11Y_PERFORMED_OK: u32 = 0;
+    pub const A11Y_PERFORMED_REFUSED: u32 = 1;
+    pub const A11Y_PERFORMED_UNKNOWN: u32 = 2;
+    pub const A11Y_REQUESTS: &[(u16, &str)] = &[
+        (A11Y_REQ_DESTROY, "destroy"),
+        (A11Y_REQ_SNAPSHOT, "snapshot"),
+        (A11Y_REQ_CHANGED, "changed"),
+        (A11Y_REQ_PERFORMED, "performed"),
+        (A11Y_REQ_SET_PRIVATE, "set_private"),
+    ];
+    pub const A11Y_EVENTS: &[(u16, &str)] = &[
+        (A11Y_EVT_SUBSCRIBE, "subscribe"),
+        (A11Y_EVT_SNAPSHOT_REQUEST, "snapshot_request"),
+        (A11Y_EVT_PERFORM, "perform"),
+    ];
 }
 
 const DISPLAY: u32 = 1;
@@ -55,6 +81,7 @@ const LINUX_DMABUF: u32 = 18;
 const DMABUF_FEEDBACK: u32 = 19;
 const DMABUF_SYNC: u32 = 20;
 const DECORATION_MANAGER: u32 = 21;
+const CRYSTAL_A11Y: u32 = 22;
 const FIRST_DYNAMIC_ID: u32 = 32;
 
 /// `crystal_shell_v1` (trusted shell only) version and the requests the
@@ -1005,6 +1032,28 @@ pub enum RuntimeEvent {
         opcode: u16,
         body: Vec<u8>,
     },
+    /// The compositor starts (`on`) or stops wanting `changed` for a surface.
+    A11ySubscribe {
+        surface: SurfaceId,
+        on: bool,
+    },
+    /// Describe `surface` now; answer with [`WaylandRuntime::a11y_snapshot`].
+    A11ySnapshotRequest {
+        serial: u32,
+        surface: SurfaceId,
+    },
+    /// Run `action` (a raw `action` code) on node `node` of `surface`;
+    /// answer with [`WaylandRuntime::a11y_performed`]. `surface` is `None`
+    /// when the event named a surface this client does not have.
+    A11yPerform {
+        serial: u32,
+        surface: Option<SurfaceId>,
+        node: u64,
+        /// The generation of the snapshot the consumer read `node` from.
+        generation: u64,
+        action: u32,
+        value: String,
+    },
 }
 
 /// Completed drag-and-drop payload read asynchronously from a `wl_data_offer`.
@@ -1179,6 +1228,8 @@ pub struct WaylandRuntime {
     gpu_buffers: HashSet<u32>,
     /// `zxdg_decoration_manager_v1` is bound.
     decorations: bool,
+    /// `crystal_a11y_provider_v1` is bound.
+    a11y: bool,
 }
 
 /// Where an app's GPU rendering goes: the compositor's render node
@@ -1355,6 +1406,16 @@ impl WaylandRuntime {
                 CRYSTAL_GLASS,
             )?;
         }
+        let a11y = globals.contains_key("crystal_a11y_provider_v1");
+        if a11y {
+            bind(
+                &mut connection,
+                &globals,
+                "crystal_a11y_provider_v1",
+                protocol::A11Y_PROVIDER_VERSION,
+                CRYSTAL_A11Y,
+            )?;
+        }
         connection.set_nonblocking(true)?;
         Ok(Self {
             connection,
@@ -1387,7 +1448,73 @@ impl WaylandRuntime {
             gpu,
             gpu_buffers: HashSet::new(),
             decorations,
+            a11y,
         })
+    }
+
+    /// Whether the compositor offered `crystal_a11y_provider_v1`.
+    pub fn has_a11y(&self) -> bool {
+        self.a11y
+    }
+
+    /// Answers `snapshot_request` `serial` with `bytes` (an encoded
+    /// snapshot) in a sealed memfd, which is closed once sent.
+    pub fn a11y_snapshot(&mut self, serial: u32, bytes: &[u8]) -> io::Result<()> {
+        if !self.a11y {
+            return Ok(());
+        }
+        let size = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snapshot too large"))?;
+        let file = crystal_sys::shm::sealed_memfd("crystal-a11y-snapshot", bytes)?;
+        self.connection.send_fd(
+            CRYSTAL_A11Y,
+            protocol::A11Y_REQ_SNAPSHOT,
+            Arguments::new().uint(serial).uint(size),
+            file.as_fd(),
+        )
+    }
+
+    /// Tells the compositor a subscribed surface's tree changed.
+    pub fn a11y_changed(&mut self, id: SurfaceId) -> io::Result<()> {
+        let Some(wl_surface) = self.surfaces.get(&id).map(|s| s.wl_surface) else {
+            return Ok(());
+        };
+        if !self.a11y {
+            return Ok(());
+        }
+        self.connection.send(
+            CRYSTAL_A11Y,
+            protocol::A11Y_REQ_CHANGED,
+            Arguments::new().object(wl_surface),
+        )
+    }
+
+    /// Declares a surface private as a whole (`set_private`): the agent never
+    /// sees the window. Sent once, before the surface's first commit.
+    pub fn a11y_set_private(&mut self, id: SurfaceId) -> io::Result<()> {
+        let Some(wl_surface) = self.surfaces.get(&id).map(|s| s.wl_surface) else {
+            return Ok(());
+        };
+        if !self.a11y {
+            return Ok(());
+        }
+        self.connection.send(
+            CRYSTAL_A11Y,
+            protocol::A11Y_REQ_SET_PRIVATE,
+            Arguments::new().object(wl_surface),
+        )
+    }
+
+    /// Answers `perform` `serial` with a `performed` code.
+    pub fn a11y_performed(&mut self, serial: u32, result: u32) -> io::Result<()> {
+        if !self.a11y {
+            return Ok(());
+        }
+        self.connection.send(
+            CRYSTAL_A11Y,
+            protocol::A11Y_REQ_PERFORMED,
+            Arguments::new().uint(serial).uint(result),
+        )
     }
 
     /// The compositor's GPU, when it takes GPU buffers. Apps that render
@@ -2838,6 +2965,43 @@ impl WaylandRuntime {
                     return Ok(Some(RuntimeEvent::Frame { surface }));
                 }
             }
+            // Events name only this client's own surfaces; anything else is
+            // dropped (snapshots) or answered `unknown` (actions).
+            (CRYSTAL_A11Y, protocol::A11Y_EVT_SUBSCRIBE) if self.a11y => {
+                let mut reader = Reader::new(&message.body);
+                let wl_surface = reader.uint()?;
+                let on = reader.uint()? != 0;
+                if let Some(&surface) = self.wl_surface_to_id.get(&wl_surface) {
+                    return Ok(Some(RuntimeEvent::A11ySubscribe { surface, on }));
+                }
+            }
+            (CRYSTAL_A11Y, protocol::A11Y_EVT_SNAPSHOT_REQUEST) if self.a11y => {
+                let mut reader = Reader::new(&message.body);
+                let serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                if let Some(&surface) = self.wl_surface_to_id.get(&wl_surface) {
+                    return Ok(Some(RuntimeEvent::A11ySnapshotRequest { serial, surface }));
+                }
+            }
+            (CRYSTAL_A11Y, protocol::A11Y_EVT_PERFORM) if self.a11y => {
+                let mut reader = Reader::new(&message.body);
+                let serial = reader.uint()?;
+                let wl_surface = reader.uint()?;
+                let lo = reader.uint()?;
+                let hi = reader.uint()?;
+                let generation_lo = reader.uint()?;
+                let generation_hi = reader.uint()?;
+                let action = reader.uint()?;
+                let value = reader.string()?.to_owned();
+                return Ok(Some(RuntimeEvent::A11yPerform {
+                    serial,
+                    surface: self.wl_surface_to_id.get(&wl_surface).copied(),
+                    node: u64::from(hi) << 32 | u64::from(lo),
+                    generation: u64::from(generation_hi) << 32 | u64::from(generation_lo),
+                    action,
+                    value,
+                }));
+            }
             (CRYSTAL_SHELL, opcode) if self.crystal_shell => {
                 return Ok(Some(RuntimeEvent::Protocol {
                     opcode,
@@ -3192,5 +3356,25 @@ mod tests {
             assert_eq!(reqs, expected_reqs, "{file} requests");
             assert_eq!(evts, expected_evts, "{file} events");
         }
+        let xml = std::fs::read_to_string(root.join("crystal_a11y_v1.xml")).unwrap();
+        let interfaces = crystal_protocol_gen::parse(&xml).unwrap();
+        let provider = &interfaces[0];
+        assert_eq!(provider.name, "crystal_a11y_provider_v1");
+        assert_eq!(provider.version, protocol::A11Y_PROVIDER_VERSION);
+        let names = |messages: &[crystal_protocol_gen::Message]| {
+            messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (i as u16, m.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let owned = |table: &[(u16, &str)]| {
+            table
+                .iter()
+                .map(|&(i, name)| (i, name.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&provider.requests), owned(protocol::A11Y_REQUESTS));
+        assert_eq!(names(&provider.events), owned(protocol::A11Y_EVENTS));
     }
 }

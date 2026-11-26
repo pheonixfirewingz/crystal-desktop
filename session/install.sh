@@ -6,6 +6,12 @@
 #   session/install.sh           build, install binaries and launcher
 #   session/install.sh --system  also register the session with the greeter
 #                                (writes /usr/share/wayland-sessions, sudo)
+#
+# This install is user-writable, so the compositor starts no accessibility
+# consumer (screen reader, agent) from it and counts none of its executables
+# as Crystal apps: any process of the user could replace them. A secure
+# install is root-owned and not group- or world-writable, such as
+# /usr/lib/crystal (plan/accessibility_agent_spec.md, H1).
 set -eu
 cd "$(dirname "$0")/.."
 bins="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz"
@@ -22,6 +28,7 @@ install -m 755 session/crystal-vt-test "$HOME/.local/bin/crystal-vt-test"
 # Release installs run without session logging; use session/debug_install.sh to enable it.
 rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/crystal/debug"
 echo "installed to $lib and $HOME/.local/bin/crystal-session"
+echo "note: a user-writable install runs no accessibility consumers (needs a root-owned install, e.g. /usr/lib/crystal)"
 
 if [ "${1:-}" = "--system" ]; then
     sed "s|@SESSION@|$HOME/.local/bin/crystal-session|" session/crystal.desktop |

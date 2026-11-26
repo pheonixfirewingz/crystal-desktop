@@ -1,4 +1,5 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
+use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
 use crate::desktop::{ClientBuffer, DamageHistory, InputEvent};
 use crate::phone::{self, CardSource, HomeGesture, Switcher, SwitcherAction, SwitcherScene};
 use crate::wm::{
@@ -55,6 +56,10 @@ const GLOBAL_RELATIVE_POINTER: u32 = 25;
 const GLOBAL_POINTER_CONSTRAINTS: u32 = 26;
 const GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT: u32 = 27;
 const GLOBAL_LINUX_DRM_SYNCOBJ: u32 = 28;
+/// `crystal_a11y_provider_v1`: announced to every client.
+const GLOBAL_A11Y_PROVIDER: u32 = 29;
+/// `crystal_a11y_consumer_v1`: announced only on consumer connections.
+const GLOBAL_A11Y_CONSUMER: u32 = 30;
 /// `zwp_linux_dmabuf_v1` version 4 adds format feedback; 3 lists formats.
 const LINUX_DMABUF_VERSION: u32 = 4;
 /// Client dma-bufs are capped like SHM buffers.
@@ -103,6 +108,9 @@ pub mod protocol {
     pub const SHELL_EVT_WINDOW_ICON: u16 = 7;
     pub const SHELL_EVT_MEDIA_KEY: u16 = 8;
     pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
+    /// I8: which consumer kinds read windows (`kinds` bit 0 screen
+    /// reader, bit 1 agent), sent when it changes.
+    pub const SHELL_EVT_A11Y_READING: u16 = 10;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -151,6 +159,7 @@ pub mod protocol {
         (SHELL_EVT_WINDOW_ICON, "window_icon"),
         (SHELL_EVT_MEDIA_KEY, "media_key"),
         (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
+        (SHELL_EVT_A11Y_READING, "a11y_reading"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -786,6 +795,7 @@ pub struct InnerServer {
     theme: Arc<Mutex<ThemeHub>>,
     protocol_errors: Arc<AtomicU64>,
     gpu: GpuShared,
+    a11y: SharedHub,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -814,6 +824,12 @@ impl InnerServer {
         let protocol_errors = Arc::new(AtomicU64::new(0));
         let gpu = GpuShared::default();
         let thread_gpu = gpu.clone();
+        // H1: only a root-owned install has Crystal apps at all.
+        let a11y_hub: SharedHub = Arc::new(Mutex::new(A11yHub::new(
+            a11y::trusted_directory(false),
+            SHELL_CLIENT,
+        )));
+        let thread_a11y = Arc::clone(&a11y_hub);
         let thread_surfaces = Arc::clone(&surfaces);
         let thread_stop = Arc::clone(&stop);
         let thread_presentation = Arc::clone(&presentation);
@@ -846,6 +862,7 @@ impl InnerServer {
                             clipboard: Arc::clone(&thread_clipboard),
                             theme: Arc::clone(&thread_theme),
                             gpu: thread_gpu.clone(),
+                            a11y: Arc::clone(&thread_a11y),
                         };
                         let client_protocol_errors = Arc::clone(&thread_protocol_errors);
                         std::thread::spawn(move || {
@@ -890,6 +907,7 @@ impl InnerServer {
             theme,
             protocol_errors,
             gpu,
+            a11y: a11y_hub,
         })
     }
 
@@ -962,6 +980,84 @@ impl InnerServer {
             }
         });
     }
+    /// Attaches a consumer connection the compositor created for a consumer
+    /// it spawned (I1). Only this connection is offered
+    /// `crystal_a11y_consumer_v1`, and `kind` is fixed here: the consumer's
+    /// `hello` must repeat it.
+    pub fn attach_a11y_consumer(&self, stream: UnixStream, kind: ConsumerKind) {
+        let client_id = self.a11y.lock().unwrap().register_consumer(kind);
+        let shared = self.client_shared();
+        let protocol_errors = Arc::clone(&self.protocol_errors);
+        std::thread::spawn(move || {
+            if let Err(error) = serve_client(stream, client_id, false, shared)
+                && !peer_shutdown(&error)
+            {
+                protocol_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "crystal-inner: {} consumer failure: {error}",
+                    kind.env_value()
+                );
+            }
+        });
+    }
+
+    /// Disconnects every consumer of `kind` now and drops its subscriptions
+    /// and pending requests (the consumer was switched off).
+    pub fn close_a11y_consumers(&self, kind: ConsumerKind) {
+        let wake = {
+            let mut hub = self.a11y.lock().unwrap();
+            hub.close_consumers(kind);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// `--insecure-dev-consumers`: executables next to the compositor count
+    /// as Crystal apps whoever owns them. Development only.
+    pub fn trust_insecure_a11y_install(&self) {
+        self.a11y.lock().unwrap().trust_insecure_install();
+    }
+
+    /// Applies `accessibility.screen_reader` and `assistant` live: pending
+    /// requests are cancelled, and windows the new policy blocks lose their
+    /// subscriptions and action tables at once.
+    pub fn set_a11y_policy(
+        &self,
+        screen_reader: bool,
+        assistant: crystal_config::AssistantSettings,
+    ) {
+        let wake = {
+            let surfaces = self.surfaces.lock().unwrap();
+            let mut hub = self.a11y.lock().unwrap();
+            hub.set_policy(
+                a11y::A11yPolicy {
+                    screen_reader,
+                    assistant,
+                },
+                &surfaces,
+            );
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// Nothing is served while the session is locked, blanked, or on an
+    /// inactive VT (I6). Cheap when nothing changed.
+    pub fn set_a11y_gate(&self, locked: bool, output_active: bool) {
+        let wake = {
+            let mut hub = self.a11y.lock().unwrap();
+            hub.set_gate(locked, output_active);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
     fn client_shared(&self) -> ClientShared {
         ClientShared {
             bell: Arc::clone(&self.bell),
@@ -974,6 +1070,7 @@ impl InnerServer {
             clipboard: Arc::clone(&self.clipboard),
             theme: Arc::clone(&self.theme),
             gpu: self.gpu.clone(),
+            a11y: Arc::clone(&self.a11y),
         }
     }
     /// Publishes the global adaptive theme wire state to connected Crystal
@@ -3405,6 +3502,8 @@ enum Object {
         release: Option<(u32, Arc<crystal_sys::drm::SyncobjTimeline>, u64)>,
     },
     SyncobjTimeline(Arc<crystal_sys::drm::SyncobjTimeline>),
+    A11yProvider,
+    A11yConsumer,
 }
 
 fn object_interface(object: &Object) -> &'static str {
@@ -3479,6 +3578,8 @@ fn object_interface(object: &Object) -> &'static str {
         Object::LinuxDrmSyncobjManager => "wp_linux_drm_syncobj_manager_v1",
         Object::SyncobjSurface { .. } => "wp_linux_drm_syncobj_surface_v1",
         Object::SyncobjTimeline(_) => "wp_linux_drm_syncobj_timeline_v1",
+        Object::A11yProvider => "crystal_a11y_provider_v1",
+        Object::A11yConsumer => "crystal_a11y_consumer_v1",
     }
 }
 
@@ -3555,6 +3656,13 @@ impl Bell {
         self.ring_compositor();
     }
 
+    /// Wakes one client thread.
+    fn ring(&self, client: u64) {
+        if let Some(waker) = self.clients.lock().unwrap().get(&client) {
+            waker.wake();
+        }
+    }
+
     fn ring_clients(&self) {
         for waker in self.clients.lock().unwrap().values() {
             waker.wake();
@@ -3590,6 +3698,7 @@ struct ClientShared {
     clipboard: Arc<Mutex<ClipboardHub>>,
     theme: Arc<Mutex<ThemeHub>>,
     gpu: GpuShared,
+    a11y: SharedHub,
 }
 
 /// GPU buffer sharing between client threads and the compositor.
@@ -3689,6 +3798,7 @@ struct ClientContext<'a> {
     /// Toplevels that negotiated server-side decorations; the rest draw
     /// their own (`zxdg_decoration_manager_v1` semantics).
     server_decorated: HashSet<u32>,
+    a11y: A11yConn,
 }
 
 fn serve_client(
@@ -3708,6 +3818,7 @@ fn serve_client(
         clipboard,
         theme,
         gpu,
+        a11y: a11y_hub,
     } = shared_state;
     let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
     if client_pid > 0 {
@@ -3716,6 +3827,24 @@ fn serve_client(
             .unwrap()
             .client_pids
             .insert(client_id, client_pid);
+    }
+    // I4: whether the peer runs a root-owned executable next to the
+    // compositor's own, decided here from the peer's process (a pidfd where
+    // the kernel has SO_PEERPIDFD) and /proc, never from its app_id. See the
+    // spec for the limits.
+    let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
+    {
+        let (crystal_dir, insecure) = a11y_hub.lock().unwrap().install_trust();
+        let executable = (!trusted_shell && crystal_dir.is_some())
+            .then(|| crystal_sys::net::peer_executable(&stream))
+            .flatten();
+        let sibling =
+            a11y::is_crystal_executable(crystal_dir.as_deref(), insecure, executable.as_deref());
+        let crystal_app = trusted_shell || sibling;
+        let agent_sensitive = sibling && a11y::agent_sensitive(executable.as_deref());
+        let mut hub = a11y_hub.lock().unwrap();
+        hub.register_client(client_id, trusted_shell, crystal_app, agent_sensitive);
+        a11y_conn.kind = hub.consumer_kind(client_id);
     }
     stream.set_nonblocking(true)?;
     let mut connection = Connection::from_stream(stream)?;
@@ -3751,6 +3880,7 @@ fn serve_client(
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
+        a11y: a11y_conn,
     };
     let waker = bell.register(client_id)?;
     // Unregister on every exit path, then wake peers for the cleanup below.
@@ -3764,6 +3894,10 @@ fn serve_client(
     let _departure = Departure(&bell, client_id);
     let result = loop {
         waker.drain();
+        // A consumer that was switched off is disconnected at once.
+        if context.a11y.kind.is_some() && a11y_hub.lock().unwrap().consumer_closed(client_id) {
+            break Ok(());
+        }
         for (&id, object) in &objects {
             connection.register_interface(id, object_interface(object));
         }
@@ -3816,11 +3950,48 @@ fn serve_client(
             PollFd::readable(connection.as_fd()),
             PollFd::readable(waker.as_fd()),
         ];
-        if let Err(error) = crystal_sys::poll::wait(&mut fds, None) {
+        // Broker deadlines are real and exist only while needed: a
+        // consumer's pending requests, the shell's reading-indicator latch,
+        // and an app's held (rate-limited) change. Otherwise the thread
+        // sleeps until an event.
+        let timeout = if context.a11y.kind.is_some()
+            || client_id == SHELL_CLIENT
+            || context.a11y.changes_held
+        {
+            let hub = a11y_hub.lock().unwrap();
+            [
+                context.a11y.kind.and_then(|_| hub.next_deadline(client_id)),
+                (client_id == SHELL_CLIENT)
+                    .then(|| hub.reading_deadline())
+                    .flatten(),
+                context
+                    .a11y
+                    .changes_held
+                    .then(|| hub.change_deadline(client_id))
+                    .flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        } else {
+            None
+        }
+        .map(|at| at.saturating_duration_since(Instant::now()));
+        if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
             break Err(error);
         }
     };
     bell.unregister(client_id);
+    {
+        let wake = {
+            let mut hub = a11y_hub.lock().unwrap();
+            hub.client_gone(client_id);
+            hub.take_wake()
+        };
+        for client in wake {
+            bell.ring(client);
+        }
+    }
     {
         let output = unpack_size(output_size.load(Ordering::Acquire));
         let now = Instant::now();
@@ -3889,6 +4060,7 @@ fn send_pending_state(
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
     send_theme_state(connection, objects, context)?;
+    send_a11y_state(connection, objects, context)?;
     let released = context.gpu.released.load(Ordering::Acquire);
     let mut index = 0;
     while index < context.pending_releases.len() {
@@ -3989,6 +4161,15 @@ fn dispatch(
     mut message: Message,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
+    match objects.get(&message.sender_id) {
+        Some(Object::A11yProvider) => {
+            return dispatch_a11y_provider(connection, objects, message, context);
+        }
+        Some(Object::A11yConsumer) => {
+            return dispatch_a11y_consumer(connection, message, context);
+        }
+        _ => {}
+    }
     let mut prepared_popup = if message.opcode == 2
         && matches!(
             objects.get(&message.sender_id),
@@ -4063,7 +4244,14 @@ fn dispatch(
                         guard.as_ref().is_some_and(|s| s.syncobj.is_some()),
                     )
                 };
-                announce_globals(connection, id, context.trusted_shell, dmabuf, syncobj)?;
+                announce_globals(
+                    connection,
+                    id,
+                    context.trusted_shell,
+                    context.a11y.kind.is_some(),
+                    dmabuf,
+                    syncobj,
+                )?;
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
         },
@@ -4184,6 +4372,25 @@ fn dispatch(
                 {
                     Object::CrystalGlass
                 }
+                (GLOBAL_A11Y_PROVIDER, "crystal_a11y_provider_v1")
+                    if version == a11y::wire::PROVIDER_VERSION
+                        && !objects
+                            .values()
+                            .any(|object| matches!(object, Object::A11yProvider)) =>
+                {
+                    connection.register_fd_event(id, a11y::wire::PROVIDER_REQ_SNAPSHOT, 1);
+                    with_a11y(context, |hub, client| hub.provider_bound(client));
+                    Object::A11yProvider
+                }
+                (GLOBAL_A11Y_CONSUMER, "crystal_a11y_consumer_v1")
+                    if context.a11y.kind.is_some()
+                        && version == a11y::wire::CONSUMER_VERSION
+                        && !objects
+                            .values()
+                            .any(|object| matches!(object, Object::A11yConsumer)) =>
+                {
+                    Object::A11yConsumer
+                }
                 (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1")
                     if (3..=LINUX_DMABUF_VERSION).contains(&version)
                         && context.gpu.dmabuf.lock().unwrap().is_some() =>
@@ -4244,6 +4451,10 @@ fn dispatch(
                 }
                 _ => {}
             }
+        }
+        // Handled before the object was looked up mutably.
+        Object::A11yProvider | Object::A11yConsumer => {
+            return Err(protocol_error("unexpected a11y dispatch"));
         }
         Object::Compositor { version } => match message.opcode {
             0 => {
@@ -4417,6 +4628,9 @@ fn dispatch(
                 if context.pointer_surface == Some(id) {
                     context.pointer_surface = None;
                 }
+                // The id may be reused: nothing more may name it.
+                with_a11y(context, |a11y, client| a11y.window_gone(client, id, false));
+                context.a11y.changed.remove(&id);
                 retire_dmabuf(context, id, None);
                 let mut clipboard = context.clipboard.lock().unwrap();
                 if clipboard.drag.as_ref().is_some_and(|drag| {
@@ -4481,6 +4695,8 @@ fn dispatch(
             }
             7 | 8 | 10 => {}
             6 => {
+                // A new frame: the app may report one more tree change.
+                context.a11y.changed.remove(&message.sender_id);
                 let buffer_change = attached.take();
                 let committed_damage = damage.take();
                 let surface_role = *role;
@@ -7511,6 +7727,9 @@ fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
     }
     drop((hub, surfaces));
+    with_a11y(context, |a11y, client| {
+        a11y.window_gone(client, surface, true)
+    });
     retire_dmabuf(context, surface, None);
     // An unmapped toplevel is detached from a toplevel drag.
     let mut clipboard = context.clipboard.lock().unwrap();
@@ -8949,8 +9168,17 @@ fn commit_buffer(
         input.wm.set_focused(Some(id));
         set_keyboard_focus(&mut input, Some(id));
     }
+    // A fresh window id per mapping (lock order: surfaces, input, a11y).
+    let a11y_wake = inserted.then(|| {
+        let mut hub = context.a11y.hub.lock().unwrap();
+        hub.window_mapped(context.client_id, surface_id, kind);
+        hub.take_wake()
+    });
     drop(input);
     drop(surfaces);
+    for client in a11y_wake.into_iter().flatten() {
+        context.bell.ring(client);
+    }
     if shm.is_some() || single_pixel.is_some() {
         // SHM / single-pixel contents were copied above.
         connection.send(buffer_id, 0, Arguments::new())?;
@@ -9013,6 +9241,7 @@ fn announce_globals(
     connection: &mut Connection,
     registry: u32,
     trusted_shell: bool,
+    a11y_consumer: bool,
     dmabuf: bool,
     syncobj: bool,
 ) -> io::Result<()> {
@@ -9156,6 +9385,14 @@ fn announce_globals(
             .string("crystal_glass_v1")
             .uint(protocol::CRYSTAL_GLASS_VERSION),
     )?;
+    connection.send(
+        registry,
+        0,
+        Arguments::new()
+            .uint(GLOBAL_A11Y_PROVIDER)
+            .string("crystal_a11y_provider_v1")
+            .uint(a11y::wire::PROVIDER_VERSION),
+    )?;
     if trusted_shell {
         connection.send(
             registry,
@@ -9164,6 +9401,17 @@ fn announce_globals(
                 .uint(GLOBAL_CRYSTAL_SHELL)
                 .string("crystal_shell_v1")
                 .uint(protocol::CRYSTAL_SHELL_VERSION),
+        )?;
+    }
+    // I1: only on connections the compositor created for a consumer.
+    if a11y_consumer {
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_A11Y_CONSUMER)
+                .string("crystal_a11y_consumer_v1")
+                .uint(a11y::wire::CONSUMER_VERSION),
         )?;
     }
     Ok(())
@@ -9821,6 +10069,484 @@ fn send_shell_state(
                 )?;
             }
             *wallpaper_luma_generation = generation;
+        }
+    }
+    Ok(())
+}
+
+/// Runs `f` on the accessibility broker, then wakes the client threads it
+/// queued work for (after the lock is released).
+fn with_a11y<R>(context: &ClientContext<'_>, f: impl FnOnce(&mut A11yHub, u64) -> R) -> R {
+    let (result, wake) = {
+        let mut hub = context.a11y.hub.lock().unwrap();
+        let result = f(&mut hub, context.client_id);
+        (result, hub.take_wake())
+    };
+    for client in wake {
+        context.bell.ring(client);
+    }
+    result
+}
+
+/// Like [`with_a11y`] for work that checks policy against the surface list
+/// (lock order: surfaces, then the broker).
+fn with_a11y_surfaces<R>(
+    context: &ClientContext<'_>,
+    f: impl FnOnce(&mut A11yHub, u64, &[SurfaceSnapshot]) -> R,
+) -> R {
+    let (result, wake) = {
+        let surfaces = context.shared.lock().unwrap();
+        let mut hub = context.a11y.hub.lock().unwrap();
+        let result = f(&mut hub, context.client_id, &surfaces);
+        (result, hub.take_wake())
+    };
+    for client in wake {
+        context.bell.ring(client);
+    }
+    result
+}
+
+/// Sends `wl_display.error` for an accessibility protocol error, then fails
+/// the connection.
+fn a11y_error(connection: &mut Connection, object: u32, code: u32, message: &str) -> io::Error {
+    let _ = connection.send(
+        1,
+        0,
+        Arguments::new().object(object).uint(code).string(message),
+    );
+    protocol_error(message)
+}
+
+/// `crystal_a11y_provider_v1` requests. Everything here is untrusted.
+fn dispatch_a11y_provider(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    mut message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    use a11y::wire::*;
+    let id = message.sender_id;
+    let mut reader = Reader::new(&message.body);
+    match message.opcode {
+        PROVIDER_REQ_DESTROY => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+            with_a11y(context, |hub, client| hub.provider_destroyed(client));
+        }
+        PROVIDER_REQ_SNAPSHOT => {
+            let serial = reader.uint()?;
+            let size = reader.uint()?;
+            let fd = message
+                .fds
+                .pop()
+                .ok_or_else(|| protocol_error("a11y snapshot missing fd"))?;
+            let answer = with_a11y(context, |hub, client| {
+                hub.take_answer(client, serial, a11y::Op::Snapshot)
+            });
+            let pending = match answer {
+                a11y::Answer::Pending(pending) => pending,
+                a11y::Answer::Expired => return Ok(()),
+                a11y::Answer::Bad => {
+                    return Err(a11y_error(
+                        connection,
+                        id,
+                        PROVIDER_ERROR_BAD_SERIAL,
+                        "a11y snapshot for a serial that is not pending",
+                    ));
+                }
+            };
+            // Synchronous and bounded: sealed memory, at most 1 MiB, read
+            // with positioned I/O on this client's own thread.
+            let file = File::from(fd);
+            let rebuilt = a11y::rebuild(&file, size, pending.kind);
+            drop(file);
+            let error = match &rebuilt {
+                Err(a11y::RebuildError::Unsealed) => {
+                    Some((PROVIDER_ERROR_UNSEALED, "a11y snapshot memfd is not sealed"))
+                }
+                Err(a11y::RebuildError::TooLarge) => {
+                    Some((PROVIDER_ERROR_TOO_LARGE, "a11y snapshot too large"))
+                }
+                _ => None,
+            };
+            with_a11y_surfaces(context, |hub, _, surfaces| {
+                hub.deliver_snapshot(pending, rebuilt, surfaces);
+            });
+            if let Some((code, text)) = error {
+                return Err(a11y_error(connection, id, code, text));
+            }
+        }
+        PROVIDER_REQ_CHANGED => {
+            let surface = reader.uint()?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("a11y changed names no wl_surface"));
+            }
+            let count = context.a11y.changed.entry(surface).or_insert(0);
+            *count += 1;
+            if *count > a11y::FLOOD_LIMIT {
+                return Err(a11y_error(
+                    connection,
+                    id,
+                    PROVIDER_ERROR_FLOOD,
+                    "a11y changed sent faster than the surface commits",
+                ));
+            }
+            // Only the first per commit reaches consumers, and at most one
+            // per window per CHANGE_INTERVAL; the rest are ignored until the
+            // flood limit.
+            if *count == 1 {
+                let now = Instant::now();
+                if with_a11y(context, |hub, client| {
+                    hub.provider_changed(client, surface, now)
+                }) {
+                    context.a11y.changes_held = true;
+                }
+            }
+        }
+        PROVIDER_REQ_SET_PRIVATE => {
+            let surface = reader.uint()?;
+            if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                return Err(protocol_error("a11y set_private names no wl_surface"));
+            }
+            with_a11y(context, |hub, client| {
+                hub.provider_set_private(client, surface)
+            });
+        }
+        PROVIDER_REQ_PERFORMED => {
+            let serial = reader.uint()?;
+            let result = reader.uint()?;
+            let answer = with_a11y(context, |hub, client| {
+                hub.take_answer(client, serial, a11y::Op::Perform)
+            });
+            match answer {
+                a11y::Answer::Pending(pending) => {
+                    with_a11y_surfaces(context, |hub, _, surfaces| {
+                        hub.deliver_performed(pending, result, surfaces);
+                    });
+                }
+                a11y::Answer::Expired => {}
+                a11y::Answer::Bad => {
+                    return Err(a11y_error(
+                        connection,
+                        id,
+                        PROVIDER_ERROR_BAD_SERIAL,
+                        "a11y performed for a serial that is not pending",
+                    ));
+                }
+            }
+        }
+        _ => return Err(protocol_error("invalid crystal_a11y_provider_v1 opcode")),
+    }
+    Ok(())
+}
+
+/// `crystal_a11y_consumer_v1` requests (only on consumer connections).
+fn dispatch_a11y_consumer(
+    connection: &mut Connection,
+    message: Message,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    use a11y::wire::*;
+    let id = message.sender_id;
+    let kind = context
+        .a11y
+        .kind
+        .ok_or_else(|| protocol_error("a11y consumer on a non-consumer connection"))?;
+    let mut reader = Reader::new(&message.body);
+    if message.opcode == CONSUMER_REQ_HELLO {
+        let claimed = reader.uint()?;
+        if context.a11y.hello {
+            return Err(a11y_error(
+                connection,
+                id,
+                CONSUMER_ERROR_NO_HELLO,
+                "second a11y hello",
+            ));
+        }
+        if ConsumerKind::from_wire(claimed) != Some(kind) {
+            return Err(a11y_error(
+                connection,
+                id,
+                CONSUMER_ERROR_KIND_MISMATCH,
+                "a11y hello names another consumer kind",
+            ));
+        }
+        context.a11y.hello = true;
+        with_a11y(context, |hub, client| hub.consumer_hello(client));
+        return Ok(());
+    }
+    if !context.a11y.hello {
+        return Err(a11y_error(
+            connection,
+            id,
+            CONSUMER_ERROR_NO_HELLO,
+            "a11y request before hello",
+        ));
+    }
+    let now = Instant::now();
+    let window = |reader: &mut Reader| -> io::Result<u64> {
+        Ok(a11y::wire::join(reader.uint()?, reader.uint()?))
+    };
+    match message.opcode {
+        CONSUMER_REQ_SUBSCRIBE => {
+            let window = window(&mut reader)?;
+            let on = reader.uint()? != 0;
+            with_a11y_surfaces(context, |hub, client, surfaces| {
+                hub.consumer_subscribe(client, window, on, surfaces, now);
+            });
+        }
+        CONSUMER_REQ_SNAPSHOT => {
+            let serial = reader.uint()?;
+            let window = window(&mut reader)?;
+            with_a11y_surfaces(context, |hub, client, surfaces| {
+                hub.consumer_snapshot(client, serial, window, surfaces, now);
+            });
+        }
+        CONSUMER_REQ_PERFORM => {
+            let serial = reader.uint()?;
+            let window = window(&mut reader)?;
+            let node = a11y::wire::join(reader.uint()?, reader.uint()?);
+            let generation = a11y::wire::join(reader.uint()?, reader.uint()?);
+            let code = reader.uint()?;
+            let value = reader.string()?;
+            let Some(action) = crystal_wayland::a11y::Action::from_wire(code) else {
+                return Err(a11y_error(
+                    connection,
+                    id,
+                    CONSUMER_ERROR_BAD_ACTION,
+                    "unknown a11y action",
+                ));
+            };
+            if value.len() > crystal_wayland::a11y::MAX_STRING_BYTES
+                || (action != crystal_wayland::a11y::Action::SetValue && !value.is_empty())
+            {
+                return Err(a11y_error(
+                    connection,
+                    id,
+                    CONSUMER_ERROR_BAD_VALUE,
+                    "invalid a11y action value",
+                ));
+            }
+            let request = a11y::PerformRequest {
+                node,
+                generation,
+                action,
+                value: value.to_owned(),
+            };
+            with_a11y_surfaces(context, |hub, client, surfaces| {
+                hub.consumer_perform(client, serial, window, request, surfaces, now);
+            });
+        }
+        _ => return Err(protocol_error("invalid crystal_a11y_consumer_v1 opcode")),
+    }
+    Ok(())
+}
+
+/// Sends queued broker work: provider events, the consumer's window list
+/// and answers, and the shell's reading indicator. Costs one uncontended
+/// lock for a client with nothing queued.
+fn send_a11y_state(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    use a11y::wire::*;
+    let provider = objects
+        .iter()
+        .find(|(_, object)| matches!(object, Object::A11yProvider))
+        .map(|(&id, _)| id);
+    if context.a11y.changes_held {
+        let now = Instant::now();
+        context.a11y.changes_held =
+            with_a11y(context, |hub, client| hub.flush_changes(client, now));
+    }
+    if let Some(provider) = provider {
+        let (subscriptions, events) =
+            with_a11y(context, |hub, client| hub.take_provider_events(client));
+        let alive = |surface: &u32| matches!(objects.get(surface), Some(Object::Surface { .. }));
+        for (surface, on) in subscriptions {
+            if alive(&surface) {
+                connection.send(
+                    provider,
+                    PROVIDER_EVT_SUBSCRIBE,
+                    Arguments::new().object(surface).uint(u32::from(on)),
+                )?;
+            }
+        }
+        for event in events {
+            match event {
+                a11y::ProviderEvent::SnapshotRequest { serial, surface } if alive(&surface) => {
+                    connection.send(
+                        provider,
+                        PROVIDER_EVT_SNAPSHOT_REQUEST,
+                        Arguments::new().uint(serial).object(surface),
+                    )?;
+                }
+                a11y::ProviderEvent::Perform {
+                    serial,
+                    surface,
+                    node,
+                    generation,
+                    action,
+                    value,
+                } if alive(&surface) => {
+                    let (node_lo, node_hi) = split(node);
+                    let (generation_lo, generation_hi) = split(generation);
+                    connection.send(
+                        provider,
+                        PROVIDER_EVT_PERFORM,
+                        Arguments::new()
+                            .uint(serial)
+                            .object(surface)
+                            .uint(node_lo)
+                            .uint(node_hi)
+                            .uint(generation_lo)
+                            .uint(generation_hi)
+                            .uint(action)
+                            .string(&value),
+                    )?;
+                }
+                // Its surface is gone; the request times out.
+                _ => {}
+            }
+        }
+    }
+    let consumer = objects
+        .iter()
+        .find(|(_, object)| matches!(object, Object::A11yConsumer))
+        .map(|(&id, _)| id);
+    if let Some(consumer) = consumer.filter(|_| context.a11y.hello) {
+        let now = Instant::now();
+        let (windows, events) = {
+            let surfaces = context.shared.lock().unwrap();
+            let focus = context.input.lock().unwrap().keyboard_focus;
+            let mut hub = context.a11y.hub.lock().unwrap();
+            hub.expire(context.client_id, now);
+            let windows = hub.consumer_windows(context.client_id, &surfaces, focus);
+            let events = hub.take_consumer_events(context.client_id);
+            let wake = hub.take_wake();
+            drop(hub);
+            drop(surfaces);
+            for client in wake {
+                context.bell.ring(client);
+            }
+            (windows, events)
+        };
+        if let Some((views, focused)) = windows {
+            let mut gone: Vec<u64> = context
+                .a11y
+                .windows_sent
+                .keys()
+                .filter(|id| !views.iter().any(|view| view.id == **id))
+                .copied()
+                .collect();
+            gone.sort_unstable();
+            for window in gone {
+                context.a11y.windows_sent.remove(&window);
+                let (lo, hi) = split(window);
+                connection.send(
+                    consumer,
+                    CONSUMER_EVT_WINDOW_REMOVED,
+                    Arguments::new().uint(lo).uint(hi),
+                )?;
+            }
+            for view in views {
+                if context.a11y.windows_sent.get(&view.id) == Some(&view) {
+                    continue;
+                }
+                let (lo, hi) = split(view.id);
+                connection.send(
+                    consumer,
+                    CONSUMER_EVT_WINDOW,
+                    Arguments::new()
+                        .uint(lo)
+                        .uint(hi)
+                        .string(&view.app_id)
+                        .string(&view.title)
+                        .uint(u32::from(view.trusted))
+                        .uint(u32::from(view.focused)),
+                )?;
+                context.a11y.windows_sent.insert(view.id, view);
+            }
+            if context.a11y.focus_sent != focused {
+                context.a11y.focus_sent = focused;
+                let (lo, hi) = split(focused);
+                connection.send(
+                    consumer,
+                    CONSUMER_EVT_FOCUS,
+                    Arguments::new().uint(lo).uint(hi),
+                )?;
+            }
+        }
+        for event in events {
+            match event {
+                a11y::ConsumerEvent::Snapshot {
+                    serial, file, size, ..
+                } => {
+                    connection.send_fd(
+                        consumer,
+                        CONSUMER_EVT_SNAPSHOT,
+                        Arguments::new().uint(serial).uint(size),
+                        file.as_fd(),
+                    )?;
+                }
+                a11y::ConsumerEvent::Result { serial, outcome } => {
+                    connection.send(
+                        consumer,
+                        CONSUMER_EVT_RESULT,
+                        Arguments::new().uint(serial).uint(outcome),
+                    )?;
+                }
+                a11y::ConsumerEvent::Changed(window) => {
+                    let (lo, hi) = split(window);
+                    connection.send(
+                        consumer,
+                        CONSUMER_EVT_CHANGED,
+                        Arguments::new().uint(lo).uint(hi),
+                    )?;
+                }
+                a11y::ConsumerEvent::Denied { window, reason } => {
+                    let (lo, hi) = split(window);
+                    connection.send(
+                        consumer,
+                        CONSUMER_EVT_DENIED,
+                        Arguments::new().uint(lo).uint(hi).uint(reason),
+                    )?;
+                }
+                a11y::ConsumerEvent::Removed(window) => {
+                    // Never sent as a window, or sent and since removed:
+                    // either way the consumer must not keep it.
+                    context.a11y.windows_sent.remove(&window);
+                    let (lo, hi) = split(window);
+                    connection.send(
+                        consumer,
+                        CONSUMER_EVT_WINDOW_REMOVED,
+                        Arguments::new().uint(lo).uint(hi),
+                    )?;
+                }
+            }
+        }
+    }
+    if context.client_id == SHELL_CLIENT {
+        let shell = objects
+            .iter()
+            .find(|(_, object)| matches!(object, Object::CrystalShell { .. }))
+            .map(|(&id, _)| id);
+        if let Some(shell) = shell {
+            let kinds = context
+                .a11y
+                .hub
+                .lock()
+                .unwrap()
+                .reading_kinds_at(Instant::now());
+            if kinds != context.a11y.reading_sent {
+                context.a11y.reading_sent = kinds;
+                connection.send(
+                    shell,
+                    protocol::SHELL_EVT_A11Y_READING,
+                    Arguments::new().uint(u32::from(kinds != 0)).uint(kinds),
+                )?;
+            }
         }
     }
     Ok(())
@@ -10526,9 +11252,12 @@ fn peer_shutdown(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+mod a11y_tests;
+
+#[cfg(test)]
 mod tests {
     /// Globals every client sees (the shell and dma-buf add one each).
-    const PUBLIC_GLOBALS: usize = 25;
+    const PUBLIC_GLOBALS: usize = 26;
     use super::*;
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -10645,6 +11374,7 @@ mod tests {
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
                     gpu: GpuShared::default(),
+                    a11y: Arc::default(),
                 },
             )
         });
@@ -11034,6 +11764,7 @@ mod tests {
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
             gpu: GpuShared::default(),
+            a11y: Arc::default(),
         };
         server.set_layout_mode(LayoutMode::Floating);
         server.forward_input(InputEvent::PointerMotion { x: 100.0, y: 35.0 });
@@ -11298,6 +12029,7 @@ mod tests {
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
             gpu: GpuShared::default(),
+            a11y: Arc::default(),
         };
         server.set_layout_mode(LayoutMode::Floating);
         let configures = || {
@@ -11447,6 +12179,7 @@ mod tests {
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
                 gpu: GpuShared::default(),
+                a11y: Arc::default(),
             };
             let thread =
                 std::thread::spawn(move || serve_client(server_stream, client_id, false, state));
@@ -11569,6 +12302,7 @@ mod tests {
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
                 gpu: GpuShared::default(),
+                a11y: Arc::default(),
             };
             let thread =
                 std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -11693,6 +12427,7 @@ mod tests {
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
                 gpu: GpuShared::default(),
+                a11y: Arc::default(),
             };
             let thread =
                 std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
@@ -11767,6 +12502,7 @@ mod tests {
             theme: Arc::clone(&theme),
             protocol_errors: Arc::new(AtomicU64::new(0)),
             gpu: GpuShared::default(),
+            a11y: Arc::default(),
         };
         server.forward_input(InputEvent::PointerButton {
             button: 0x110,
@@ -12028,6 +12764,7 @@ mod tests {
             trusted_shell: false,
             shell_positions: HashMap::new(),
             gpu: &gpu,
+            a11y: A11yConn::new(Arc::default()),
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
             initial_configures: HashMap::new(),
@@ -12126,6 +12863,7 @@ mod tests {
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
                     gpu: GpuShared::default(),
+                    a11y: Arc::default(),
                 },
             )
         });
@@ -12280,6 +13018,7 @@ mod tests {
                 clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                 theme: Arc::default(),
                 gpu: GpuShared::default(),
+                a11y: Arc::default(),
             };
             std::thread::spawn(move || serve_client(server_stream, 7, false, shared))
         };
@@ -12548,6 +13287,7 @@ mod tests {
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
             gpu: GpuShared::default(),
+            a11y: Arc::default(),
         };
         server.input.lock().unwrap().wm.set_layout_mode(
             LayoutMode::Floating,
@@ -12729,6 +13469,7 @@ mod tests {
             theme: Arc::default(),
             protocol_errors: Arc::new(AtomicU64::new(0)),
             gpu: GpuShared::default(),
+            a11y: Arc::default(),
         }
     }
 
@@ -13457,12 +14198,27 @@ mod tests {
                 protocol::GLASS_REQUESTS,
                 protocol::GLASS_EVENTS,
             ),
+            (
+                "crystal_a11y_v1.xml",
+                "crystal_a11y_provider_v1",
+                a11y::wire::PROVIDER_VERSION,
+                a11y::wire::PROVIDER_REQUESTS,
+                a11y::wire::PROVIDER_EVENTS,
+            ),
+            (
+                "crystal_a11y_v1.xml",
+                "crystal_a11y_consumer_v1",
+                a11y::wire::CONSUMER_VERSION,
+                a11y::wire::CONSUMER_REQUESTS,
+                a11y::wire::CONSUMER_EVENTS,
+            ),
         ] {
             let xml = std::fs::read_to_string(root.join(file)).unwrap();
             let interfaces = crystal_protocol_gen::parse(&xml).unwrap();
-            assert_eq!(interfaces.len(), 1, "{file}");
-            let iface = &interfaces[0];
-            assert_eq!(iface.name, expected_name);
+            let iface = interfaces
+                .iter()
+                .find(|iface| iface.name == expected_name)
+                .unwrap_or_else(|| panic!("{file} lacks {expected_name}"));
             assert_eq!(iface.version, expected_version);
             let reqs = iface
                 .requests
@@ -13504,6 +14260,7 @@ mod tests {
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: server_theme,
                     gpu: GpuShared::default(),
+                    a11y: Arc::default(),
                 },
             )
         });
@@ -13636,6 +14393,7 @@ mod tests {
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
                     gpu: GpuShared::default(),
+                    a11y: Arc::default(),
                 },
             )
         });
@@ -14366,6 +15124,7 @@ mod tests {
             trusted_shell: false,
             shell_positions: HashMap::new(),
             gpu: &gpu,
+            a11y: A11yConn::new(Arc::default()),
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
             initial_configures: HashMap::new(),
@@ -14442,6 +15201,7 @@ mod tests {
             trusted_shell: false,
             shell_positions: HashMap::new(),
             gpu: &gpu,
+            a11y: A11yConn::new(Arc::default()),
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
             initial_configures: HashMap::new(),

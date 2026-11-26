@@ -38,6 +38,53 @@ pub fn take_inherited_stream(fd: i32) -> io::Result<UnixStream> {
     Ok(UnixStream::from(OwnedFd::from(file)))
 }
 
+pub fn peer_executable(stream: &UnixStream) -> Option<String> {
+    let mut raw: i32 = -1;
+    let mut len = size_of::<i32>() as u32;
+    // SAFETY: raw is a writable int and len holds its byte size.
+    let status = unsafe {
+        ffi::getsockopt(
+            stream.as_raw_fd(),
+            ffi::SOL_SOCKET,
+            ffi::SO_PEERPIDFD,
+            (&mut raw as *mut i32).cast(),
+            &mut len,
+        )
+    };
+    if status.is_err() || raw < 0 {
+        // Before Linux 6.5 (ENOPROTOOPT): the connect-time pid only.
+        return peer_pid(stream).and_then(|pid| super::process::launch_origin(pid).executable);
+    }
+    // SAFETY: a successful SO_PEERPIDFD returns a new descriptor we own.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let pid = pidfd_pid(&pidfd)?;
+    let executable = super::process::launch_origin(pid).executable?;
+    // Read after the path: if the peer had exited, the pid may name
+    // another process by now, and the answer is discarded.
+    pidfd_alive(&pidfd).then_some(executable)
+}
+
+/// The pid a process descriptor names, from `/proc/self/fdinfo`. `None`
+/// once the process has exited (`Pid: -1`).
+fn pidfd_pid(pidfd: &OwnedFd) -> Option<u32> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|pid| pid.trim().parse::<i64>().ok())
+        .filter(|&pid| pid > 0)
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Whether the process a process descriptor names still runs (signal 0).
+fn pidfd_alive(pidfd: &OwnedFd) -> bool {
+    // SAFETY: pidfd_send_signal with signal 0 only checks the target; a
+    // null info pointer and zero flags are valid.
+    match unsafe { ffi::pidfd_send_signal(pidfd.as_raw_fd(), 0) } {
+        Ok(_) => true,
+        Err(error) => error.raw_os_error() == Some(ffi::EPERM),
+    }
+}
+
 pub fn send(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
     // SAFETY: a null control pointer with zero length is a plain message.
     unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0) }
@@ -278,6 +325,32 @@ mod tests {
         let mut contents = String::new();
         copy.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "shared");
+    }
+
+    #[test]
+    fn peer_executable_names_the_connecting_process() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let own = super::super::process::launch_origin(std::process::id()).executable;
+        assert!(own.is_some());
+        assert_eq!(peer_executable(&a), own);
+    }
+
+    #[test]
+    fn process_descriptors_stop_naming_exited_processes() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read _")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pidfd = super::super::process::exit_notifier(&child).unwrap();
+        assert_eq!(pidfd_pid(&pidfd), Some(child.id()));
+        assert!(pidfd_alive(&pidfd));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        // Reaped: its pid may be reused, but the descriptor knows.
+        assert_eq!(pidfd_pid(&pidfd), None);
+        assert!(!pidfd_alive(&pidfd));
     }
 
     #[test]

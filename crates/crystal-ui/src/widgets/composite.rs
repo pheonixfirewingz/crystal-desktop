@@ -3,6 +3,7 @@
 //! layout radio cards, tile grids, list rows, menu rows, and the taskbar's
 //! items. Each matches its web-demo counterpart (`web-demo/style.css`).
 
+use crate::a11y::{Role, Semantics};
 use crate::geom::{Insets, Radii};
 use crate::icon::IconName;
 use crate::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row, Stack};
@@ -38,6 +39,7 @@ pub fn menu<Msg>(rows: Vec<Node<Msg>>, width: f32) -> Node<Msg> {
             .with_glass(WidgetGlass::Glass { floating: true }),
     )
     .width_px(width)
+    .semantics(Semantics::role(Role::Menu))
 }
 
 /// One 32px menu row: a 16px icon, the label, and an optional shortcut hint
@@ -82,6 +84,7 @@ pub fn menu_item<Msg>(
     .height_px(32.0)
     .fill_width()
     .on_click(msg)
+    .semantics(Semantics::role(Role::MenuItem))
 }
 
 /// A thin `edge` rule between menu rows.
@@ -136,6 +139,7 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
         .with_padding(Insets::xy(12.0, 10.0)),
     )
     .on_click(msg)
+    .semantics(Semantics::role(Role::Toggle).with_checked(on))
 }
 
 /// A slider row (`.slider-row`): a 16px `text 2` icon, then the slider.

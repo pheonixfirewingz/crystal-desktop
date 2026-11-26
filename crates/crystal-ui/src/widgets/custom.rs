@@ -66,6 +66,14 @@ pub trait CustomWidget: Send + Sync + fmt::Debug {
         text: &mut TextEngine,
         icons: &mut IconCache,
     );
+
+    /// Text a screen reader or agent may read for this widget. The default
+    /// exports nothing beyond role `Custom`; widgets that show secrets must
+    /// keep the default (or mark their node `Sensitivity::Secret`, which
+    /// stops this from being called at all).
+    fn describe(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Shared handle stored inside [`crate::widgets::LeafWidget::Custom`].

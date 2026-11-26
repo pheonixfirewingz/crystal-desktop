@@ -1,5 +1,7 @@
 //! Wayland wire primitives used for both client and server roles.
 
+pub mod a11y;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;

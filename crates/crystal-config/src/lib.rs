@@ -95,6 +95,10 @@ pub struct Config {
     /// Extra program runners, tried before the built-in native and AppImage
     /// runners. Wine for Windows `.exe` files is one entry.
     pub runners: Vec<RunnerSpec>,
+    /// The screen reader consumer.
+    pub accessibility: AccessibilitySettings,
+    /// The AI agent consumer and its policy.
+    pub assistant: AssistantSettings,
     /// Additional settings whose consumers can be implemented independently.
     pub preferences: std::collections::BTreeMap<String, String>,
 }
@@ -166,6 +170,110 @@ impl NotificationSettings {
             .muted_apps
             .iter()
             .any(|muted| muted.eq_ignore_ascii_case(app))
+    }
+}
+
+/// Accessibility consumers (`plan/accessibility_agent_spec.md`). Settings
+/// only switch compiled-in consumers on or off: no field ever names a
+/// binary, path, or argument (I2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessibilitySettings {
+    /// Spawn the screen reader consumer.
+    pub screen_reader: bool,
+}
+
+/// When the agent may act on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssistantLevel {
+    /// Only when the user asks.
+    #[default]
+    OnRequest,
+    /// Also proactively, within the same policy.
+    Ambient,
+}
+
+impl AssistantLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnRequest => "on_request",
+            Self::Ambient => "ambient",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "on_request" => Some(Self::OnRequest),
+            "ambient" => Some(Self::Ambient),
+            _ => None,
+        }
+    }
+}
+
+/// Most entries in `allow_apps` or `deny_apps`.
+pub const MAX_ASSISTANT_APPS: usize = 256;
+/// Longest app id in `allow_apps` or `deny_apps`, in bytes.
+pub const MAX_APP_ID_BYTES: usize = 255;
+
+/// The AI agent consumer's policy. Like [`AccessibilitySettings`], it names
+/// no binary, path, or argument (I2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssistantSettings {
+    /// Master switch: `false` means no agent process and nothing served.
+    pub enabled: bool,
+    pub level: AssistantLevel,
+    /// May read allowed windows' trees.
+    pub read_windows: bool,
+    /// May perform actions at all.
+    pub act: bool,
+    /// App ids allowed beyond Crystal's own apps.
+    pub allow_apps: Vec<String>,
+    /// App ids always excluded; wins over everything else.
+    pub deny_apps: Vec<String>,
+}
+
+impl Default for AssistantSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            level: AssistantLevel::OnRequest,
+            read_windows: true,
+            act: false,
+            allow_apps: Vec::new(),
+            deny_apps: Vec::new(),
+        }
+    }
+}
+
+fn valid_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= MAX_APP_ID_BYTES
+        && !app_id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+impl AssistantSettings {
+    /// Whether the lists are within their bounds and hold only valid ids.
+    pub fn is_valid(&self) -> bool {
+        [&self.allow_apps, &self.deny_apps].iter().all(|apps| {
+            apps.len() <= MAX_ASSISTANT_APPS && apps.iter().all(|app| valid_app_id(app))
+        })
+    }
+
+    /// Whether the agent may see a window. `crystal_app` must come from the
+    /// compositor's own knowledge of the client, never from its `app_id`.
+    /// `deny_apps` matches case-insensitively and wins; `allow_apps` matches
+    /// exactly. Note that `app_id` is self-reported by the client.
+    pub fn app_allowed(&self, app_id: &str, crystal_app: bool) -> bool {
+        if !self.enabled || !self.read_windows {
+            return false;
+        }
+        if self
+            .deny_apps
+            .iter()
+            .any(|denied| denied.eq_ignore_ascii_case(app_id))
+        {
+            return false;
+        }
+        crystal_app || self.allow_apps.iter().any(|allowed| allowed == app_id)
     }
 }
 
@@ -251,6 +359,8 @@ impl Default for Config {
             notifications: NotificationSettings::default(),
             taskbar_pins: DEFAULT_TASKBAR_PINS.map(str::to_owned).to_vec(),
             runners: Vec::new(),
+            accessibility: AccessibilitySettings::default(),
+            assistant: AssistantSettings::default(),
             preferences: Default::default(),
         }
     }
@@ -336,6 +446,8 @@ impl Config {
         let taskbar_pins = parse_taskbar_pins(object)?;
         let runners = parse_runners(object)?;
         let wallpaper_schedule = schedule::parse_wallpaper_schedule(object)?;
+        let accessibility = parse_accessibility(object.get("accessibility"));
+        let assistant = parse_assistant(object.get("assistant"));
         let preferences = match object.get("preferences") {
             None => Default::default(),
             Some(Value::Object(values)) if values.len() <= 128 => values
@@ -370,6 +482,8 @@ impl Config {
             notifications,
             taskbar_pins,
             runners,
+            accessibility,
+            assistant,
             preferences,
         })
     }
@@ -400,6 +514,17 @@ impl Config {
                 "command": runner.command,
                 "confirm": runner.confirm,
             })).collect::<Vec<_>>(),
+            "accessibility": {
+                "screen_reader": self.accessibility.screen_reader,
+            },
+            "assistant": {
+                "enabled": self.assistant.enabled,
+                "level": self.assistant.level.as_str(),
+                "read_windows": self.assistant.read_windows,
+                "act": self.assistant.act,
+                "allow_apps": self.assistant.allow_apps,
+                "deny_apps": self.assistant.deny_apps,
+            },
             "preferences": self.preferences,
         });
         let mut bytes = serde_json::to_vec_pretty(&value)?;
@@ -408,6 +533,13 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        // Parsing turns an invalid assistant section off rather than failing,
+        // so refuse to save one here instead of silently changing it.
+        if !self.assistant.is_valid() {
+            return Err(ConfigError::Invalid(
+                "allow_apps and deny_apps must hold at most 256 app ids of 1–255 bytes",
+            ));
+        }
         Self::parse(&self.to_pretty_json()?).map(|_| ())
     }
 }
@@ -444,6 +576,77 @@ fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings,
         volume: percent("volume", defaults.volume, 0)?,
         brightness: percent("brightness", defaults.brightness, MIN_BRIGHTNESS)?,
     })
+}
+
+/// An absent or invalid `accessibility` section is all off. Unknown keys
+/// count as invalid, so nothing a later version adds is half-applied.
+fn parse_accessibility(value: Option<&Value>) -> AccessibilitySettings {
+    let parsed = (|| {
+        let object = value?.as_object()?;
+        if object.keys().any(|key| key != "screen_reader") {
+            return None;
+        }
+        Some(AccessibilitySettings {
+            screen_reader: match object.get("screen_reader") {
+                None => false,
+                Some(value) => value.as_bool()?,
+            },
+        })
+    })();
+    parsed.unwrap_or_default()
+}
+
+/// An absent or invalid `assistant` section is the default: disabled. Any
+/// invalid field or unknown key disables the whole section rather than
+/// keeping the fields that parsed, so a damaged file never grants more.
+fn parse_assistant(value: Option<&Value>) -> AssistantSettings {
+    const KEYS: [&str; 6] = [
+        "enabled",
+        "level",
+        "read_windows",
+        "act",
+        "allow_apps",
+        "deny_apps",
+    ];
+    let parsed = (|| {
+        let object = value?.as_object()?;
+        if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
+            return None;
+        }
+        let defaults = AssistantSettings::default();
+        let flag = |key: &str, default: bool| match object.get(key) {
+            None => Some(default),
+            Some(value) => value.as_bool(),
+        };
+        let apps = |key: &str| -> Option<Vec<String>> {
+            let Some(value) = object.get(key) else {
+                return Some(Vec::new());
+            };
+            let items = value
+                .as_array()
+                .filter(|items| items.len() <= MAX_ASSISTANT_APPS)?;
+            let mut out: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                let app = item.as_str().filter(|app| valid_app_id(app))?;
+                if !out.iter().any(|known| known == app) {
+                    out.push(app.to_owned());
+                }
+            }
+            Some(out)
+        };
+        Some(AssistantSettings {
+            enabled: flag("enabled", defaults.enabled)?,
+            level: match object.get("level") {
+                None => defaults.level,
+                Some(value) => AssistantLevel::parse(value.as_str()?)?,
+            },
+            read_windows: flag("read_windows", defaults.read_windows)?,
+            act: flag("act", defaults.act)?,
+            allow_apps: apps("allow_apps")?,
+            deny_apps: apps("deny_apps")?,
+        })
+    })();
+    parsed.unwrap_or_default()
 }
 
 fn parse_notifications(
@@ -1029,6 +1232,112 @@ mod tests {
         ] {
             assert!(Config::parse(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn accessibility_and_assistant_default_off() {
+        let defaults = Config::parse(br#"{"schema_version":1}"#).unwrap();
+        assert_eq!(defaults.accessibility, AccessibilitySettings::default());
+        assert!(!defaults.accessibility.screen_reader);
+        let assistant = &defaults.assistant;
+        assert_eq!(assistant, &AssistantSettings::default());
+        assert!(!assistant.enabled);
+        assert_eq!(assistant.level, AssistantLevel::OnRequest);
+        assert!(assistant.read_windows);
+        assert!(!assistant.act);
+        assert!(assistant.allow_apps.is_empty() && assistant.deny_apps.is_empty());
+        assert!(!assistant.app_allowed("crystal.onyx", true));
+        assert_eq!(Config::default().assistant, AssistantSettings::default());
+    }
+
+    #[test]
+    fn accessibility_and_assistant_round_trip() {
+        let mut config = Config::default();
+        config.accessibility.screen_reader = true;
+        config.assistant = AssistantSettings {
+            enabled: true,
+            level: AssistantLevel::Ambient,
+            read_windows: false,
+            act: true,
+            allow_apps: vec!["org.example.Editor".into()],
+            deny_apps: vec!["org.example.Bank".into(), "Signal".into()],
+        };
+        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(parsed.accessibility, config.accessibility);
+        assert_eq!(parsed.assistant, config.assistant);
+        let duplicate =
+            br#"{"schema_version":1,"assistant":{"enabled":true,"allow_apps":["a","a"]}}"#;
+        assert_eq!(
+            Config::parse(duplicate).unwrap().assistant.allow_apps,
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn invalid_accessibility_and_assistant_fall_back_to_off() {
+        let off = AssistantSettings::default();
+        let long = format!(r#"["{}"]"#, "a".repeat(MAX_APP_ID_BYTES + 1));
+        let many = format!(
+            "[{}]",
+            (0..=MAX_ASSISTANT_APPS)
+                .map(|i| format!(r#""app{i}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        for section in [
+            r#""on""#.to_owned(),
+            r#"{"enabled":"true"}"#.into(),
+            r#"{"enabled":1}"#.into(),
+            r#"{"enabled":true,"level":"always"}"#.into(),
+            r#"{"enabled":true,"level":2}"#.into(),
+            r#"{"enabled":true,"act":"yes"}"#.into(),
+            r#"{"enabled":true,"read_windows":null}"#.into(),
+            r#"{"enabled":true,"allow_apps":"crystal.onyx"}"#.into(),
+            r#"{"enabled":true,"allow_apps":[""]}"#.into(),
+            r#"{"enabled":true,"allow_apps":["a b"]}"#.into(),
+            r#"{"enabled":true,"allow_apps":["a\u0007"]}"#.into(),
+            r#"{"enabled":true,"deny_apps":[7]}"#.into(),
+            format!(r#"{{"enabled":true,"allow_apps":{long}}}"#),
+            format!(r#"{{"enabled":true,"deny_apps":{many}}}"#),
+            // Nothing may name a consumer binary, path, or argument (I2).
+            r#"{"enabled":true,"command":["/tmp/evil"]}"#.into(),
+            r#"{"enabled":true,"path":"/tmp/evil"}"#.into(),
+        ] {
+            let json = format!(r#"{{"schema_version":1,"assistant":{section}}}"#);
+            let parsed = Config::parse(json.as_bytes()).unwrap();
+            assert_eq!(parsed.assistant, off, "{section}");
+        }
+        for section in [
+            r#"true"#,
+            r#"{"screen_reader":"true"}"#,
+            r#"{"screen_reader":true,"binary":"/tmp/evil"}"#,
+        ] {
+            let json = format!(r#"{{"schema_version":1,"accessibility":{section}}}"#);
+            let parsed = Config::parse(json.as_bytes()).unwrap();
+            assert!(!parsed.accessibility.screen_reader, "{section}");
+        }
+        let mut invalid = Config::default();
+        invalid.assistant.allow_apps = vec![String::new()];
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn assistant_app_policy_denies_by_default() {
+        let mut policy = AssistantSettings {
+            enabled: true,
+            allow_apps: vec!["org.example.Editor".into()],
+            deny_apps: vec!["crystal.beryl".into(), "org.example.editor".into()],
+            ..AssistantSettings::default()
+        };
+        assert!(policy.app_allowed("crystal.onyx", true));
+        assert!(!policy.app_allowed("crystal.onyx", false));
+        assert!(!policy.app_allowed("Crystal.Beryl", true));
+        assert!(!policy.app_allowed("org.example.Editor", false));
+        policy.deny_apps.clear();
+        assert!(policy.app_allowed("org.example.Editor", false));
+        assert!(!policy.app_allowed("org.example.editor", false));
+        policy.read_windows = false;
+        assert!(!policy.app_allowed("crystal.onyx", true));
     }
 
     #[test]

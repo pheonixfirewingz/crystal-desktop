@@ -462,6 +462,14 @@ choices don't block it.
     minimizes it.
   - Middle-click opens a new window. Right-click opens a menu with "New
     window", "Pin to taskbar" or "Unpin from taskbar", and "Close window".
+- **Reading indicator** (right group, first): while the screen reader or
+  the agent reads windows, a non-interactive cell shows the
+  universal-access figure (screen reader) and an eye (agent), 14px in
+  `accent`, with the accessible label "Screen reader is reading windows" /
+  "Assistant is reading windows". It comes only from the compositor's
+  `crystal_shell_v1.a11y_reading` event, stays on 5 s after the last read
+  or action, and no app can draw or hide it
+  (`accessibility_agent_spec.md`, I8). Absent otherwise.
 - **Right:** the usage applet (microchip icon and CPU percent, memory icon
   and memory in use, `7%` / `5.7 GB`) that opens the usage panel
   (`tray_widgets_design_spec.md`, "Usage panel"; not on phones). Then a

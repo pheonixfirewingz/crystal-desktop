@@ -181,12 +181,14 @@ impl crate::widgets::CustomWidget for SwitchTrack {
 }
 
 pub fn switch_animated<M>(progress: f32, msg: M) -> Node<M> {
-    Node::custom(std::sync::Arc::new(SwitchTrack {
-        progress: progress.clamp(0.0, 1.0),
-    }))
-    .width_px(38.0)
-    .height_px(22.0)
-    .on_click(msg)
+    let progress = progress.clamp(0.0, 1.0);
+    Node::custom(std::sync::Arc::new(SwitchTrack { progress }))
+        .width_px(38.0)
+        .height_px(22.0)
+        .on_click(msg)
+        .semantics(
+            crate::a11y::Semantics::role(crate::a11y::Role::Toggle).with_checked(progress >= 0.5),
+        )
 }
 
 pub fn switch<M>(on: bool, msg: M) -> Node<M> {

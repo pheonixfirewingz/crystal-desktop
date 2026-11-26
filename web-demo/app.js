@@ -2291,6 +2291,18 @@ desk.addEventListener('wheel', e => {
 $('#start-btn').onclick = () => openPanel('start');
 $('#tray-btn').onclick = () => openPanel('qs');
 $('#usage-btn').onclick = () => openPanel('usage');
+/* Reading indicator (I8): only the compositor's a11y_reading drives it.
+   kinds: bit 0 screen reader, bit 1 agent. Try setA11yReading(3). */
+function setA11yReading(kinds) {
+  const el = $('#a11y-reading'); if (!el) return;
+  const parts = [], labels = [];
+  if (kinds & 1) { parts.push(svg('access')); labels.push('Screen reader is reading windows'); }
+  if (kinds & 2) { parts.push(svg('eye')); labels.push('Assistant is reading windows'); }
+  el.innerHTML = parts.join('');
+  el.setAttribute('aria-label', labels.join(', '));
+  el.hidden = parts.length === 0;
+}
+window.setA11yReading = setA11yReading;
 $('#clock-btn').onclick = () => openPanel('nc');
 $('#ss-left').onclick = () => openPanel('nc');
 $('#ss-right').onclick = () => openPanel('qs');

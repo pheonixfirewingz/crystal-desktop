@@ -33,6 +33,7 @@ pub(super) fn scrim<M>(opacity: f32, close: M) -> Node<M> {
     .fill_width()
     .fill_height()
     .on_click(close)
+    .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Button).with_label("Dismiss"))
 }
 
 pub struct Tooltip;
@@ -170,7 +171,8 @@ impl Dialog {
         )
         .width_px(width)
         .on_click(inside.clone())
-        .on_hover(inside.clone(), inside);
+        .on_hover(inside.clone(), inside)
+        .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Dialog).with_label(&self.title));
         Node::stack(
             Stack::new(vec![
                 scrim(0.0, dismiss),
@@ -253,7 +255,8 @@ impl<M: Clone> Prompt<M> {
             Insets::all(16.0),
         )
         .width_px(width)
-        .on_click(self.inside);
+        .on_click(self.inside)
+        .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Dialog).with_label(self.title));
         Node::stack(
             Stack::new(vec![
                 scrim(0.38 * progress, self.cancel.1),

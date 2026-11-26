@@ -1,6 +1,7 @@
 //! Retained widget tree with deterministic stable IDs, `view()` reconciliation
 //! diffing, ancestor layout dirty propagation, and damage rectangle tracking.
 
+use crate::a11y::Semantics;
 use crate::anim::{MotionPolicy, SCROLLBAR_FADE_DURATION, SCROLLBAR_HOLD_DURATION, Tween};
 use crate::event::{Breakpoint, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 use crate::geom::{Constraints, Insets, Point, Rect, Scale, Size};
@@ -123,6 +124,9 @@ pub struct Node<Msg> {
     pub children: Vec<Node<Msg>>,
     /// Pointer messages for this node, overriding its leaf's own.
     pub interaction: Option<Box<Interaction<Msg>>>,
+    /// Accessibility overrides ([`Node::semantics`]); boxed so nodes without
+    /// any cost one pointer.
+    pub semantics: Option<Box<Semantics>>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +154,7 @@ impl<Msg> Node<Msg> {
             kind: NodeKind::Container(kind),
             children,
             interaction: None,
+            semantics: None,
         }
     }
 
@@ -162,6 +167,7 @@ impl<Msg> Node<Msg> {
             kind: NodeKind::Leaf(leaf),
             children: Vec::new(),
             interaction: None,
+            semantics: None,
         }
     }
 
@@ -195,6 +201,7 @@ impl<Msg> Node<Msg> {
             kind: NodeKind::Container(ContainerKind::Box(panel.props)),
             children: vec![panel.child],
             interaction: None,
+            semantics: None,
         }
     }
 
@@ -357,6 +364,14 @@ impl<Msg> Node<Msg> {
     /// Long-press delivering surface-local logical coordinates.
     pub fn on_long_press_at(mut self, f: fn(Point) -> Msg) -> Self {
         self.interaction_mut().long_press_at = Some(f);
+        self
+    }
+
+    /// Overrides this node's accessible role, label, and description, and
+    /// marks it (with its subtree) `Private` or `Secret`
+    /// (`plan/accessibility_agent_spec.md`).
+    pub fn semantics(mut self, semantics: Semantics) -> Self {
+        self.semantics = Some(Box::new(semantics));
         self
     }
 
@@ -570,6 +585,7 @@ pub struct RetainedNode<Msg> {
     pub prev_rect: Option<Rect>,
     pub(crate) cached_text: Option<CachedText>,
     pub(crate) interaction: Option<Box<Interaction<Msg>>>,
+    pub(crate) semantics: Option<Box<Semantics>>,
 }
 
 impl<Msg: Clone> RetainedNode<Msg> {
@@ -587,6 +603,11 @@ impl<Msg: Clone> RetainedNode<Msg> {
 }
 
 impl<Msg> RetainedNode<Msg> {
+    /// The app's accessibility overrides for this node.
+    pub fn semantics(&self) -> Option<&Semantics> {
+        self.semantics.as_deref()
+    }
+
     pub fn surface_radius(&self) -> f32 {
         match &self.kind {
             NodeKind::Container(ContainerKind::Box(props)) => props.radii.max_radius(),
@@ -686,6 +707,9 @@ pub struct Tree<Msg> {
     pub(crate) pending_damage: Vec<Rect>,
     pub(crate) measure_reuses: u64,
     pub(crate) measure_computes: u64,
+    /// Bumped whenever reconciliation or focus changes what the tree shows
+    /// (not on hover, press, or animation ticks).
+    semantic_revision: u64,
 }
 
 impl<Msg> Default for Tree<Msg> {
@@ -704,7 +728,20 @@ impl<Msg> Tree<Msg> {
             pending_damage: Vec::new(),
             measure_reuses: 0,
             measure_computes: 0,
+            semantic_revision: 0,
         }
+    }
+
+    /// A counter that moves whenever a `view()` rebuild or a focus change
+    /// altered the tree's content; the accessibility export reports it as
+    /// the snapshot generation and the runner compares it to decide whether
+    /// a committed frame changed anything a reader could see.
+    pub fn semantic_revision(&self) -> u64 {
+        self.semantic_revision
+    }
+
+    fn bump_semantic_revision(&mut self) {
+        self.semantic_revision = self.semantic_revision.wrapping_add(1);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -888,7 +925,8 @@ impl<Msg> Tree<Msg> {
     /// matching nodes by explicit `.key(...)` or deterministic structural IDs.
     pub fn reconcile(&mut self, root_node: Node<Msg>) {
         let mut used_indices = HashSet::with_capacity(self.id_to_index.len().max(16));
-        let new_root = self.reconcile_node(root_node, None, WidgetId::ROOT, 0, &mut used_indices);
+        let new_root =
+            self.reconcile_node(root_node, None, WidgetId::ROOT, 0, false, &mut used_indices);
         self.root = Some(new_root);
 
         // Reclaim any nodes that are no longer in the reconciled tree.
@@ -897,6 +935,9 @@ impl<Msg> Tree<Msg> {
             if slot.is_some() && !used_indices.contains(&idx) {
                 to_remove.push(idx);
             }
+        }
+        if !to_remove.is_empty() {
+            self.bump_semantic_revision();
         }
         for idx in to_remove {
             if let Some(removed) = self.nodes[idx].take() {
@@ -910,17 +951,31 @@ impl<Msg> Tree<Msg> {
         }
     }
 
+    /// `secret`: an ancestor is [`crate::a11y::Sensitivity::Secret`]. Inside
+    /// secret content (that, or a masked editor) only structure changes move
+    /// the semantic revision: text, caret, and repaints there would reveal
+    /// keystroke counts and timing through `changed` (M5).
     fn reconcile_node(
         &mut self,
         decl: Node<Msg>,
         parent_idx: Option<usize>,
         parent_id: WidgetId,
         child_index: usize,
+        secret: bool,
         used_indices: &mut HashSet<usize>,
     ) -> usize {
         let id = decl
             .id
             .unwrap_or_else(|| WidgetId::structural(parent_id, child_index, decl.kind.tag()));
+        let secret = secret
+            || decl
+                .semantics
+                .as_ref()
+                .is_some_and(|s| s.sensitivity == crate::a11y::Sensitivity::Secret);
+        let masked = matches!(
+            &decl.kind,
+            NodeKind::Leaf(LeafWidget::Custom(custom)) if crate::widgets::editor_masked(custom.0.as_ref())
+        );
 
         let existing_idx = self
             .id_to_index
@@ -939,12 +994,12 @@ impl<Msg> Tree<Msg> {
             let mut new_children = Vec::with_capacity(decl.children.len());
             for (c_idx, child_decl) in decl.children.into_iter().enumerate() {
                 let child_slot =
-                    self.reconcile_node(child_decl, Some(idx), id, c_idx, used_indices);
+                    self.reconcile_node(child_decl, Some(idx), id, c_idx, secret, used_indices);
                 new_children.push(child_slot);
             }
             let children_changed = old_children != new_children;
 
-            let (needs_layout, needs_paint, partial_damage) = {
+            let (needs_layout, needs_paint, partial_damage, semantics_changed) = {
                 let slot = self.nodes[idx].as_mut().unwrap();
                 slot.children = new_children;
 
@@ -1051,8 +1106,14 @@ impl<Msg> Tree<Msg> {
                 slot.surface = decl.surface;
                 slot.theme_side = decl.theme_side;
                 slot.interaction = decl.interaction;
-                (layout_dirty, paint_dirty, partial_damage)
+                let semantics_changed = slot.semantics != decl.semantics;
+                slot.semantics = decl.semantics;
+                (layout_dirty, paint_dirty, partial_damage, semantics_changed)
             };
+            let content_changed = needs_layout || needs_paint || !partial_damage.is_empty();
+            if semantics_changed || children_changed || (content_changed && !secret && !masked) {
+                self.bump_semantic_revision();
+            }
 
             if needs_layout {
                 self.mark_layout_dirty(idx);
@@ -1100,11 +1161,19 @@ impl<Msg> Tree<Msg> {
                 prev_rect: None,
                 cached_text: None,
                 interaction: decl.interaction,
+                semantics: decl.semantics,
             });
+            self.bump_semantic_revision();
             let mut children = Vec::with_capacity(decl.children.len());
             for (c_idx, child_decl) in decl.children.into_iter().enumerate() {
-                let child_slot =
-                    self.reconcile_node(child_decl, Some(slot_idx), id, c_idx, used_indices);
+                let child_slot = self.reconcile_node(
+                    child_decl,
+                    Some(slot_idx),
+                    id,
+                    c_idx,
+                    secret,
+                    used_indices,
+                );
                 children.push(child_slot);
             }
             self.nodes[slot_idx].as_mut().unwrap().children = children;
@@ -1630,9 +1699,13 @@ impl<Msg> Tree<Msg> {
             return;
         };
         if node.state.focused != focused || node.state.focus_visible != focus_visible {
+            let focus_changed = node.state.focused != focused;
             node.state.focused = focused;
             node.state.focus_visible = focus_visible;
             self.mark_paint_dirty(idx);
+            if focus_changed {
+                self.bump_semantic_revision();
+            }
         }
     }
 }

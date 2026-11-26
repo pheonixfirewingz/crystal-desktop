@@ -177,5 +177,21 @@
       <arg name="height" type="uint"/>
       <arg name="luma" type="array"/>
     </event>
+    <event name="a11y_reading">
+      <description summary="an accessibility consumer is reading windows">
+        Sent when the set of consumer kinds that read windows changes. A
+        kind reads while it subscribes to a window or waits on a snapshot
+        or action, for 5 s after its last such request, and, for the agent,
+        whenever it is connected and windows are served (it receives the
+        window list). active is 1 while any kind reads; kinds holds bit 0
+        for the screen reader and bit 1 for the agent. The shell shows the
+        reading indicator in the taskbar while active is 1. Apps never see
+        this event and cannot suppress it
+        (plan/accessibility_agent_spec.md, I8). Not sent while nothing has
+        ever been read.
+      </description>
+      <arg name="active" type="uint"/>
+      <arg name="kinds" type="uint"/>
+    </event>
   </interface>
 </protocol>

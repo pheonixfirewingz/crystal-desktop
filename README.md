@@ -185,6 +185,16 @@ backend and logs to `~/.local/state/crystal/session.log` (the previous run is
 kept as `session.log.old`). Log out from Start › Power to return to the
 greeter. Re-run `session/install.sh` after changes and log in again.
 
+**Accessibility consumers need a root-owned install.** The screen reader
+and the agent are spawned, and executables next to the compositor count as
+Crystal's own apps, only when the binaries and every directory above them
+are owned by root and not group- or world-writable (for example
+`/usr/lib/crystal`). The `~/.local/lib/crystal` install above is writable
+by any process of your user, so it gets no consumers and no Crystal apps
+for the agent's default allow-list (`plan/accessibility_agent_spec.md`,
+H1). For development only, `crystal-comp --insecure-dev-consumers` lifts
+the check and prints a warning.
+
 ## GPU rendering
 
 On DRM, Crystal composes with Vulkan by default, loaded at runtime with

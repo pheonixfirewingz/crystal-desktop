@@ -36,6 +36,7 @@ pub use controls::{
 pub use custom::{Custom, CustomDiff, CustomWidget};
 pub use divider::Divider;
 pub use editor::{EditResult, EditorPointer, TextArea, TextField, TextStats};
+pub(crate) use editor::{editor_masked, editor_semantics};
 pub use file_chooser::{FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, Thumbnail};
 pub use graph::LineGraph;
 pub use icon::Icon;

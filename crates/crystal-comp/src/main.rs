@@ -1,3 +1,4 @@
+use crystal_comp::a11y::ConsumerKind;
 use crystal_comp::desktop::{
     Backend, DebugSnapshot, DesktopState, HeadlessBackend, InputEvent, LayerKind, SurfaceLayer,
     render_desktop, write_ppm,
@@ -29,7 +30,7 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen]
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
 [--open start|quick-settings|centre|usage|switcher|home] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic] \
-[--log-host-pings] [--input-script FILE]";
+[--log-host-pings] [--input-script FILE] [--insecure-dev-consumers]";
 
 #[derive(Default)]
 struct Options {
@@ -59,6 +60,11 @@ struct Options {
     /// Pointer steps to replay (`--input-script`), for testing apps.
     input_script: Option<PathBuf>,
     log_host_pings: bool,
+    /// Spawn accessibility consumers, and count executables next to the
+    /// compositor as Crystal apps, even when the install is not root-owned.
+    /// Development only; a command-line flag so neither configuration nor
+    /// the environment can turn it on.
+    insecure_dev_consumers: bool,
     exit_delay: Option<Duration>,
     maximize_debug_app: bool,
     unfocus_debug_app: bool,
@@ -139,6 +145,7 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 options.input_script = Some(PathBuf::from(value("--input-script")?))
             }
             "--log-host-pings" => options.log_host_pings = true,
+            "--insecure-dev-consumers" => options.insecure_dev_consumers = true,
             "--floating" => options.floating = true,
             "--exit-delay-ms" => {
                 options.exit_delay = Some(Duration::from_millis(value("--exit-delay-ms")?.parse()?))
@@ -440,6 +447,147 @@ impl ShellSupervisor {
                     self.schedule_restart();
                 }
             }
+        }
+    }
+
+    fn schedule_restart(&mut self) {
+        self.restart_at = Some(Instant::now() + self.backoff);
+        self.backoff = (self.backoff * 2).min(SHELL_BACKOFF_MAX);
+    }
+}
+
+/// Spawns an accessibility consumer from its compiled-in executable next to
+/// the compositor's own (I2): no configuration, argument, or environment
+/// variable can name another binary, and unless `insecure` the binary and
+/// every directory above it must be root-owned and not group- or
+/// world-writable (H1). It starts with an allowlisted environment (no
+/// `LD_PRELOAD`, `LD_LIBRARY_PATH`, or `WAYLAND_DISPLAY`), and its only
+/// connection is the socketpair passed as descriptor 3 (I1).
+fn spawn_consumer(
+    inner: &InnerServer,
+    kind: ConsumerKind,
+    insecure: bool,
+) -> std::io::Result<SessionChild> {
+    let own = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    let executable = crystal_comp::a11y::consumer_executable(&own, kind, insecure)?;
+    let (server, client) = crystal_sys::net::UnixStream::pair()?;
+    let mut command = Command::new(executable);
+    command
+        .env_clear()
+        .envs(crystal_comp::a11y::consumer_environment(
+            kind,
+            std::env::vars_os(),
+        ));
+    let process = SessionChild::new(crystal_sys::process::spawn_with_fd(
+        &mut command,
+        client.as_fd(),
+        3,
+    )?)?;
+    drop(client);
+    inner.attach_a11y_consumer(server, kind);
+    Ok(process)
+}
+
+/// Runs one consumer while configuration enables it, restarting it with
+/// backoff (I10). A consumer that is not installed is reported once and not
+/// retried until it is switched on again, so it costs no wakeups.
+struct ConsumerSupervisor {
+    kind: ConsumerKind,
+    insecure: bool,
+    wanted: bool,
+    process: Option<SessionChild>,
+    restart_at: Option<Instant>,
+    backoff: Duration,
+    reported_missing: bool,
+}
+
+impl ConsumerSupervisor {
+    fn new(kind: ConsumerKind, insecure: bool) -> Self {
+        Self {
+            kind,
+            insecure,
+            wanted: false,
+            process: None,
+            restart_at: None,
+            backoff: SHELL_BACKOFF_START,
+            reported_missing: false,
+        }
+    }
+
+    fn set_wanted(&mut self, inner: &InnerServer, wanted: bool) {
+        if wanted == self.wanted {
+            return;
+        }
+        self.wanted = wanted;
+        self.restart_at = None;
+        self.backoff = SHELL_BACKOFF_START;
+        if wanted {
+            self.start(inner);
+        } else {
+            // Disconnect at once, then kill and reap (SessionChild::drop).
+            inner.close_a11y_consumers(self.kind);
+            self.process = None;
+        }
+    }
+
+    fn start(&mut self, inner: &InnerServer) {
+        match spawn_consumer(inner, self.kind, self.insecure) {
+            Ok(process) => {
+                self.process = Some(process);
+                self.restart_at = None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !self.reported_missing {
+                    self.reported_missing = true;
+                    eprintln!(
+                        "refusing to start {}: {error}; {} stays off (a user-writable \
+                         install such as ~/.local/lib/crystal gets no consumers)",
+                        self.kind.executable(),
+                        self.kind.env_value()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !self.reported_missing {
+                    self.reported_missing = true;
+                    eprintln!(
+                        "{} is not installed; {} stays off",
+                        self.kind.executable(),
+                        self.kind.env_value()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("failed to start {}: {error}", self.kind.executable());
+                self.schedule_restart();
+            }
+        }
+    }
+
+    fn supervise(&mut self, inner: &InnerServer) {
+        if let Some(process) = self.process.as_mut()
+            && process.child.try_wait().ok().flatten().is_some()
+        {
+            if process.was_stable() {
+                self.backoff = SHELL_BACKOFF_START;
+            }
+            self.process = None;
+            inner.close_a11y_consumers(self.kind);
+            if self.wanted {
+                eprintln!(
+                    "{} exited; restarting in {}ms",
+                    self.kind.executable(),
+                    self.backoff.as_millis()
+                );
+                self.schedule_restart();
+            }
+        }
+        if self.wanted
+            && self.process.is_none()
+            && self.restart_at.is_some_and(|at| Instant::now() >= at)
+        {
+            self.restart_at = None;
+            self.start(inner);
         }
     }
 
@@ -929,6 +1077,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             )) as i32,
         );
         inner.set_right_alt_super(config.preference("right_alt_super", "on") == "on");
+        inner.set_a11y_policy(config.accessibility.screen_reader, config.assistant.clone());
         inner.set_theme(desktop.theme_wire());
         inner.set_surface_themes(desktop.surface_theme_wires());
     };
@@ -986,6 +1135,31 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         None => InputScript::default(),
     };
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
+    if options.insecure_dev_consumers {
+        eprintln!(
+            "WARNING: --insecure-dev-consumers: accessibility consumers and Crystal apps are \
+             trusted from {} whoever owns it. Any process of this user can replace them and \
+             read every window. Never use this outside development.",
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.display().to_string()))
+                .unwrap_or_else(|| "the compositor's directory".into())
+        );
+        inner.trust_insecure_a11y_install();
+    }
+    let mut consumers =
+        ConsumerKind::ALL.map(|kind| ConsumerSupervisor::new(kind, options.insecure_dev_consumers));
+    let consumers_wanted = |config: &crystal_config::Config, kind| {
+        !options.deterministic
+            && match kind {
+                ConsumerKind::ScreenReader => config.accessibility.screen_reader,
+                ConsumerKind::Agent => config.assistant.enabled,
+            }
+    };
+    for consumer in &mut consumers {
+        let wanted = consumers_wanted(config.current(), consumer.kind);
+        consumer.set_wanted(&inner, wanted);
+    }
     loop {
         if exit_at.is_some_and(|at| Instant::now() >= at) {
             break;
@@ -1006,6 +1180,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
+            for consumer in &mut consumers {
+                let wanted = consumers_wanted(config.current(), consumer.kind);
+                consumer.set_wanted(&inner, wanted);
+            }
             let next_power_saver = config.current().quick.power_saver && !options.deterministic;
             if next_power_saver != power_saver {
                 power_saver = next_power_saver;
@@ -1015,6 +1193,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
         }
         shell.supervise(&inner, options);
+        for consumer in &mut consumers {
+            consumer.supervise(&inner);
+        }
         if desktop_client
             .as_mut()
             .is_some_and(|process| process.child.try_wait().ok().flatten().is_some())
@@ -1030,6 +1211,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if inner.take_lock_request() && !options.deterministic {
             lock_screen.lock();
+            inner.set_a11y_gate(true, backend.output_active());
             desktop.set_lock_screen(lock_screen.view());
             surfaces_changed = true;
         }
@@ -1305,6 +1487,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
             println!("captured {}", path.display());
         }
+        // I6: nothing is served while locked, blanked, or on another VT.
+        // Before the `continue` below, so sustained input cannot keep the
+        // gate open after the output went inactive (L8).
+        inner.set_a11y_gate(lock_screen.is_active(), backend.output_active());
         if backend.has_buffered_work()
             || (options.acceptance_drag
                 && scenario.capture == Capture::Done
@@ -1321,6 +1507,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             lock_screen.wake_timeout(),
             shell
                 .restart_at
+                .map(|at| at.saturating_duration_since(Instant::now())),
+            consumers
+                .iter()
+                .filter_map(|consumer| consumer.restart_at)
+                .min()
                 .map(|at| at.saturating_duration_since(Instant::now())),
             scenario.timeout(),
             capture_quiet_until
@@ -1345,6 +1536,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         fds.push(PollFd::readable(config_watcher.as_fd()));
         for process in [shell.process.as_ref(), desktop_client.as_ref()]
             .into_iter()
+            .chain(consumers.iter().map(|consumer| consumer.process.as_ref()))
             .flatten()
         {
             fds.push(PollFd::readable(process.exited.as_fd()));

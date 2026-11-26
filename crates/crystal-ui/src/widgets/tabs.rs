@@ -1,6 +1,7 @@
 //! Floating glass pill [`Tabs`] widget (`plan/onyx_design_spec.md`,
 //! "Tab Management").
 
+use crate::a11y::{Role, Semantics};
 use crate::event::Breakpoint;
 use crate::geom::{Insets, Radii};
 use crate::icon::IconName;
@@ -217,7 +218,8 @@ impl<Msg: Clone> Tabs<Msg> {
                     .height_px(close_sz)
                     .key(WidgetId::structural(item.id, 99, 0x7a01))
                     .on_click(close_msg.clone())
-                    .on_middle(close_msg);
+                    .on_middle(close_msg)
+                    .semantics(Semantics::role(Role::Button).with_label("Close tab"));
                     row_children.push(close_btn);
                 } else {
                     // Reserve close-button width so hovering never resizes pills.
@@ -272,7 +274,8 @@ impl<Msg: Clone> Tabs<Msg> {
             let mut pill = Node::panel_box(panel)
                 .height_px(pill_h)
                 .key(item.id)
-                .on_click(item.on_select);
+                .on_click(item.on_select)
+                .semantics(Semantics::role(Role::Tab));
             if let Some(close_msg) = item.on_close {
                 pill = pill.on_middle(close_msg);
             }
@@ -301,7 +304,8 @@ impl<Msg: Clone> Tabs<Msg> {
                 .width_px(pill_h)
                 .height_px(pill_h)
                 .key("tabs_new")
-                .on_click(new_msg);
+                .on_click(new_msg)
+                .semantics(Semantics::role(Role::Button).with_label("New tab"));
             pills.push(add_pill);
         }
 
@@ -315,7 +319,8 @@ impl<Msg: Clone> Tabs<Msg> {
             Node::scroll(Scroll::horizontal(row))
                 .fill_width()
                 .height_px(bar_h)
-                .key("tabs_bar"),
+                .key("tabs_bar")
+                .semantics(Semantics::role(Role::TabList)),
         )
     }
 }

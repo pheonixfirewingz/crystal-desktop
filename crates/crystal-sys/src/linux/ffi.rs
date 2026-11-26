@@ -20,6 +20,14 @@ pub const F_GETFL: i32 = 3;
 pub const F_SETFL: i32 = 4;
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const MFD_CLOEXEC: u32 = 1;
+pub const MFD_ALLOW_SEALING: u32 = 2;
+pub const F_ADD_SEALS: i32 = 1033;
+pub const F_GET_SEALS: i32 = 1034;
+pub const F_SEAL_SEAL: i32 = 1;
+pub const F_SEAL_SHRINK: i32 = 2;
+pub const F_SEAL_GROW: i32 = 4;
+pub const F_SEAL_WRITE: i32 = 8;
+pub const EINVAL: i32 = 22;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_PEERCRED: i32 = 17;
 pub const SCM_RIGHTS: i32 = 1;
@@ -50,6 +58,9 @@ pub const PROT_WRITE: i32 = 2;
 pub const MAP_SHARED: i32 = 1;
 pub const MAP_PRIVATE: i32 = 2;
 pub const MADV_REMOVE: i32 = 9;
+pub const F_SETFD: i32 = 2;
+pub const SO_PEERPIDFD: i32 = 77;
+pub const EPERM: i32 = 1;
 pub const SIG_BLOCK: i32 = 0;
 pub const SIG_SETMASK: i32 = 2;
 pub const KERNEL_SIGSET_SIZE: usize = std::mem::size_of::<u64>();
@@ -102,6 +113,7 @@ const SYS_INOTIFY_INIT1: usize = 294;
 const SYS_RENAMEAT2: usize = 316;
 const SYS_MEMFD_CREATE: usize = 319;
 const SYS_PIDFD_OPEN: usize = 434;
+const SYS_PIDFD_SEND_SIGNAL: usize = 424;
 
 #[repr(C)]
 pub struct Iovec {
@@ -746,4 +758,11 @@ pub fn ioctl_int(fd: i32, request: usize, value: usize) -> io::Result<()> {
 pub const fn cmsg_align(length: usize) -> usize {
     let align = std::mem::size_of::<usize>();
     (length + align - 1) & !(align - 1)
+}
+
+/// `pidfd_send_signal(pidfd, signal, NULL, 0)`.
+pub unsafe fn pidfd_send_signal(pidfd: i32, signal: i32) -> io::Result<i32> {
+    // SAFETY: forwarded to `SYS_pidfd_send_signal` with a null info pointer
+    // and no flags.
+    cvt_i32(unsafe { syscall4(SYS_PIDFD_SEND_SIGNAL, pidfd as usize, signal as usize, 0, 0) })
 }

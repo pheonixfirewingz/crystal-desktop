@@ -1,0 +1,361 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="crystal_a11y_v1">
+  <copyright>
+    Crystal Desktop accessibility and agent protocol (GPL-3.0-or-later).
+  </copyright>
+  <description summary="semantic trees for the screen reader and the agent">
+    Apps describe their UI as accessibility snapshots
+    (crystal-wayland's a11y module) and accept actions on it. Only two
+    trusted consumers, the screen reader and the AI agent, can ask for
+    either, and only through the compositor, which applies policy to every
+    request and every answer. See plan/accessibility_agent_spec.md.
+
+    Snapshots travel as sealed memfds: created with sealing allowed, written
+    once, then sealed against shrinking, growing, writing, and further
+    sealing. Receivers verify all four seals, refuse anything else, read
+    with positioned I/O, and never map the descriptor. A snapshot holds at
+    most 1 MiB, 8192 nodes, 64 levels, and 4096 bytes per string; every
+    string in it is untrusted data.
+
+    Serials and sizes here are uints. Window ids, node ids, and snapshot
+    generations are 64-bit values split into _lo and _hi uints (the low and
+    high 32 bits). Window ids are never reused while the compositor runs.
+  </description>
+
+  <interface name="crystal_a11y_provider_v1" version="1">
+    <description summary="the app side: export a semantic tree on request">
+      Announced to every client. Every crystal-ui app binds it once.
+
+      The compositor is the only peer: events here come from the compositor
+      and name only this client's own wl_surface objects, so an app can
+      neither see another app's tree nor be asked about another client's
+      surface. With no consumer interested the compositor sends nothing,
+      and the app builds no snapshot and arms no timer.
+
+      Everything the app sends is untrusted. The compositor validates every
+      snapshot, removes the value of every secret node and its
+      descendants, and attaches the window's identity (app_id, window id,
+      trusted peer) from its own state, never from the snapshot. Apps must
+      still redact secrets themselves before encoding: a secret's text,
+      selection, or caret never leaves the app.
+    </description>
+
+    <enum name="error">
+      <entry name="unsealed" value="0" summary="a snapshot memfd lacks a seal or is not a memfd"/>
+      <entry name="too_large" value="1" summary="snapshot size over 1 MiB or past the end of the file"/>
+      <entry name="bad_serial" value="2" summary="an answer to a serial that is not pending"/>
+      <entry name="flood" value="3" summary="changed sent faster than the client commits frames"/>
+    </enum>
+
+    <enum name="action">
+      <description summary="an action on one node">
+        The same codes as crystal-wayland's a11y::Action. 0 is never an
+        action.
+      </description>
+      <entry name="activate" value="1"/>
+      <entry name="long_press" value="2"/>
+      <entry name="set_value" value="3"/>
+      <entry name="focus" value="4"/>
+      <entry name="scroll_into_view" value="5"/>
+    </enum>
+
+    <enum name="performed">
+      <entry name="ok" value="0" summary="the node's own message ran"/>
+      <entry name="refused" value="1" summary="the node is disabled, secret (set_value), or lacks the action, or the tree changed since the generation"/>
+      <entry name="unknown" value="2" summary="no such node or surface"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop providing">
+        Pending requests to this client are answered to the consumer as
+        unknown.
+      </description>
+    </request>
+
+    <request name="snapshot">
+      <description summary="answer a snapshot_request">
+        fd is a sealed memfd whose first size bytes hold the encoded
+        snapshot. A memfd without all four seals is the unsealed protocol
+        error; a size over 1 MiB or past the end of the file is too_large.
+        Bytes that fail to decode are not a protocol error, but the request
+        fails and the consumer is told the answer was invalid. Each serial
+        is answered once; an unknown or repeated serial is bad_serial.
+        Answers that miss the compositor's deadline are dropped.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="fd" type="fd"/>
+      <arg name="size" type="uint"/>
+    </request>
+
+    <request name="changed">
+      <description summary="a subscribed surface's tree changed">
+        Sent only while the surface is subscribed, and at most once per
+        committed frame of that surface. Faster sends are the flood
+        protocol error. Changes confined to secret content (a masked
+        field's text or caret) must not be reported: their timing would
+        reveal keystrokes. The compositor coalesces these and forwards at
+        most one per window per 100 ms before any consumer sees them.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <request name="performed">
+      <description summary="answer a perform event">
+        result is a performed value. Each serial is answered once.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="result" type="uint" enum="performed"/>
+    </request>
+
+    <request name="set_private">
+      <description summary="the whole surface is private">
+        Declares that everything the surface shows is private: the agent
+        never sees the window, its title included, for as long as the
+        wl_surface lives. Send it before the surface's first commit so the
+        window is never listed to the agent. It cannot be undone. The
+        compositor also remembers a window as private once any snapshot of
+        it is private at its root.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <event name="subscribe">
+      <description summary="start or stop reporting changes">
+        on is 1 to start sending changed for the surface, 0 to stop.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="on" type="uint"/>
+    </event>
+
+    <event name="snapshot_request">
+      <description summary="describe a surface now">
+        Answer with snapshot carrying the same serial. Serials count per
+        client, so they reveal nothing about requests to other clients.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </event>
+
+    <event name="perform">
+      <description summary="perform an action on a node">
+        Run the node's own message, exactly as a real click would, without
+        synthesising input. value is the new value for set_value and empty
+        otherwise; it never targets a secret node. node_lo and node_hi are
+        the node id from the snapshot. generation_lo and generation_hi are
+        the generation of the snapshot the node was read from: when the
+        tree's current generation differs, the node may now be another
+        control (or inside a private or secret subtree), so answer refused
+        without running anything. Answer with performed.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="node_lo" type="uint"/>
+      <arg name="node_hi" type="uint"/>
+      <arg name="generation_lo" type="uint"/>
+      <arg name="generation_hi" type="uint"/>
+      <arg name="action" type="uint" enum="action"/>
+      <arg name="value" type="string"/>
+    </event>
+  </interface>
+
+  <interface name="crystal_a11y_consumer_v1" version="1">
+    <description summary="the consumer side: read windows and act on them">
+      Announced only on connections the compositor itself created for a
+      consumer it spawned (a socketpair passed as descriptor 3, named by
+      CRYSTAL_A11Y_FD and CRYSTAL_A11Y_KIND, which the consumer removes from
+      its environment before anything else). It is never announced on the
+      public Wayland socket, no listening socket, D-Bus name, or path grants
+      it, and binding it from any other connection is impossible. The
+      compositor spawns consumers only from compiled-in executables next to
+      its own, only when they and every directory above them are owned by
+      root and not group- or world-writable, and with an allowlisted
+      environment; configuration can switch them on or off but never name a
+      binary, path, or argument.
+
+      The compositor recorded the kind when it created the connection. The
+      first request must be hello with that kind; any other request first,
+      a second hello, or a kind mismatch is a protocol error and
+      disconnects the consumer.
+
+      Policy is enforced by the compositor on every request and answer:
+      nothing is served while the session is locked, blanked, or on an
+      inactive VT (except the lock screen's public controls to the screen
+      reader); the agent never sees the lock screen, private subtrees,
+      denied apps, or anything at all while assistant.enabled is false; the
+      agent never acts on secret nodes, shell surfaces, or windows its
+      policy excludes; and while any consumer reads a window the shell shows
+      a reading indicator the app cannot suppress. Window identity (app_id,
+      title, trusted) comes from compositor state, never from an app's
+      snapshot. Windows outside this consumer's list answer exactly like
+      windows that do not exist. Pending requests are bounded per consumer
+      and per consumer and app; requests past either bound are answered
+      with result busy.
+    </description>
+
+    <enum name="error">
+      <entry name="no_hello" value="0" summary="a request before hello, or a second hello"/>
+      <entry name="kind_mismatch" value="1" summary="hello named a kind other than the connection's"/>
+      <entry name="bad_action" value="2" summary="an action code outside the action enum"/>
+      <entry name="bad_value" value="3" summary="a value over 4096 bytes, or a value with an action other than set_value"/>
+    </enum>
+
+    <enum name="kind">
+      <entry name="screen_reader" value="0"/>
+      <entry name="agent" value="1"/>
+    </enum>
+
+    <enum name="action">
+      <description summary="an action on one node">
+        The same codes as crystal_a11y_provider_v1.action.
+      </description>
+      <entry name="activate" value="1"/>
+      <entry name="long_press" value="2"/>
+      <entry name="set_value" value="3"/>
+      <entry name="focus" value="4"/>
+      <entry name="scroll_into_view" value="5"/>
+    </enum>
+
+    <enum name="outcome">
+      <entry name="ok" value="0" summary="the action ran"/>
+      <entry name="refused" value="1" summary="the app refused the action, or the generation is not the latest snapshot's"/>
+      <entry name="denied" value="2" summary="policy blocks the node or action on a window this consumer can see"/>
+      <entry name="unknown" value="3" summary="no such window in this consumer's list, or the app went away"/>
+      <entry name="timeout" value="4" summary="the app did not answer in time"/>
+      <entry name="invalid" value="5" summary="the app's snapshot failed validation"/>
+      <entry name="busy" value="6" summary="too many requests pending"/>
+    </enum>
+
+    <enum name="reason">
+      <entry name="locked" value="0" summary="the session is locked, blanked, or on an inactive VT"/>
+      <entry name="disabled" value="1" summary="this consumer is switched off"/>
+      <entry name="policy" value="2" summary="the window's app is not allowed for this consumer"/>
+      <entry name="private" value="3" summary="the window is private or the lock screen"/>
+    </enum>
+
+    <request name="hello">
+      <description summary="identify the consumer">
+        kind must equal the kind the compositor spawned this connection
+        for. Nothing is sent to the consumer before hello.
+      </description>
+      <arg name="kind" type="uint" enum="kind"/>
+    </request>
+
+    <request name="subscribe">
+      <description summary="follow or stop following a window">
+        on is 1 to receive changed for the window, 0 to stop. A window not
+        in this consumer's list (blocked or nonexistent alike) is answered
+        with window_removed.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="on" type="uint"/>
+    </request>
+
+    <request name="snapshot">
+      <description summary="ask for a window's tree">
+        Answered by a snapshot event with the same serial, or by result
+        with an outcome other than ok. Serials are the consumer's own.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </request>
+
+    <request name="perform">
+      <description summary="act on a node">
+        node_lo and node_hi are a node id from this window's latest
+        snapshot, and generation_lo and generation_hi that snapshot's
+        generation (from its header). A generation other than the latest
+        delivered snapshot's is answered refused without reaching the app,
+        and the app refuses it too when its tree moved on since. value is
+        only for set_value and is at most 4096 bytes. Answered by result
+        with the same serial. The agent is never offered focus in this
+        stage. Actions that move data out of the app need a confirmation
+        the shell draws; the consumer can neither draw nor answer it.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="node_lo" type="uint"/>
+      <arg name="node_hi" type="uint"/>
+      <arg name="generation_lo" type="uint"/>
+      <arg name="generation_hi" type="uint"/>
+      <arg name="action" type="uint" enum="action"/>
+      <arg name="value" type="string"/>
+    </request>
+
+    <event name="window">
+      <description summary="a window this consumer may know about">
+        Sent after hello for each window and again when one changes.
+        window_id is assigned by the compositor and never reused while it
+        runs. app_id and title are as the client set them (untrusted text);
+        trusted is 1 only for Crystal's own trusted peers (shell, desktop),
+        as the compositor knows them; focused is 1 for the focused window.
+        Text is cleaned of control, invisible format, tag, and variation
+        characters.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="app_id" type="string"/>
+      <arg name="title" type="string"/>
+      <arg name="trusted" type="uint"/>
+      <arg name="focused" type="uint"/>
+    </event>
+
+    <event name="window_removed">
+      <description summary="a window is gone or no longer visible to this consumer">
+        Its subscription ends. Also the answer to subscribe for a window
+        not in this consumer's list.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </event>
+
+    <event name="focus">
+      <description summary="keyboard focus moved to a window">
+        The window id is 0 when no window in this consumer's list has focus.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </event>
+
+    <event name="snapshot">
+      <description summary="a window's tree">
+        fd is a fresh sealed memfd the compositor wrote after decoding,
+        validating, and sanitising the app's snapshot (secret values
+        removed, and for the agent private subtrees dropped, focus actions
+        removed, and secret nodes' focus state hidden); the app's own
+        descriptor is never forwarded. Read the first size bytes.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="fd" type="fd"/>
+      <arg name="size" type="uint"/>
+    </event>
+
+    <event name="changed">
+      <description summary="a subscribed window's tree changed">
+        Coalesced, and at most one per window per 100 ms.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+    </event>
+
+    <event name="result">
+      <description summary="the outcome of a snapshot or perform request"/>
+      <arg name="serial" type="uint"/>
+      <arg name="outcome" type="uint" enum="outcome"/>
+    </event>
+
+    <event name="denied">
+      <description summary="policy blocks a window">
+        reason is a reason value. Sent when a window this consumer could
+        see becomes blocked while it is subscribed, has a request pending,
+        or has a snapshot queued: the subscription ends, the pending
+        request is answered denied, and the action table is dropped.
+      </description>
+      <arg name="window_lo" type="uint"/>
+      <arg name="window_hi" type="uint"/>
+      <arg name="reason" type="uint" enum="reason"/>
+    </event>
+  </interface>
+</protocol>

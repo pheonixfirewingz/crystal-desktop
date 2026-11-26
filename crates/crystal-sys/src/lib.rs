@@ -91,6 +91,18 @@ pub mod fs {
         crate::platform::fs::set_executable(path)
     }
 
+    /// Checks that `path` is a root-owned install: an absolute path whose
+    /// last component is not a symbolic link, that resolves to a regular
+    /// file owned by root (uid 0) and not writable by group or others, and
+    /// every directory above it (on the path as given and on the resolved
+    /// path) owned by root and not writable by group or others. Then no
+    /// process of an unprivileged user can replace the file or put another
+    /// next to it. Returns the resolved path. `NotFound` when the file does
+    /// not exist, `PermissionDenied` naming the first component that fails.
+    pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        crate::platform::fs::root_owned_file(path)
+    }
+
     /// Filesystem capacity reported by [`statvfs`].
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct FsSpace {
@@ -190,6 +202,64 @@ pub mod net {
     pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
         crate::platform::net::peer_pid(stream)
     }
+
+    /// The resolved executable of the process that connected `stream`, as
+    /// [`crate::process::launch_origin`] reports it. Where the kernel can
+    /// name the peer by a process descriptor taken from the socket
+    /// (`SO_PEERPIDFD`, Linux 6.5), the answer is checked against that
+    /// descriptor after the path is read, so a peer that exited and whose
+    /// pid was reused never lends another process's executable. Older
+    /// kernels fall back to the `SO_PEERCRED` pid. A peer that `exec`s
+    /// after connecting reports its new executable either way.
+    pub fn peer_executable(stream: &UnixStream) -> Option<String> {
+        crate::platform::net::peer_executable(stream)
+    }
+
+    /// Names of the variables a compositor-spawned accessibility consumer
+    /// finds its connection in.
+    pub const A11Y_FD_VAR: &str = "CRYSTAL_A11Y_FD";
+    pub const A11Y_KIND_VAR: &str = "CRYSTAL_A11Y_KIND";
+
+    /// For an accessibility consumer the compositor spawned
+    /// (`plan/accessibility_agent_spec.md`): removes `CRYSTAL_A11Y_FD` and
+    /// `CRYSTAL_A11Y_KIND` from the environment, so programs it starts never
+    /// learn them, then takes descriptor 3 with
+    /// [`take_inherited_stream`] (a close-on-exec duplicate; the inherited
+    /// descriptor is closed). Returns the connection and the kind
+    /// (`screen_reader` or `agent`). Every consumer must use this.
+    ///
+    /// # Safety
+    ///
+    /// Call it first in `main`, before the process starts any thread:
+    /// changing the environment while another thread reads it is undefined
+    /// behaviour.
+    pub unsafe fn take_a11y_consumer() -> io::Result<(UnixStream, String)> {
+        let fd = std::env::var(A11Y_FD_VAR).ok();
+        let kind = std::env::var(A11Y_KIND_VAR).ok();
+        // SAFETY: the caller guarantees no other thread exists yet.
+        unsafe {
+            std::env::remove_var(A11Y_FD_VAR);
+            std::env::remove_var(A11Y_KIND_VAR);
+        }
+        let (fd, kind) = a11y_consumer_env(fd.as_deref(), kind.as_deref())?;
+        Ok((take_inherited_stream(fd)?, kind))
+    }
+
+    /// Validates the consumer variables: the descriptor is always 3 and the
+    /// kind one of the two consumers.
+    pub fn a11y_consumer_env(
+        fd: Option<&str>,
+        kind: Option<&str>,
+    ) -> io::Result<(crate::fd::RawFd, String)> {
+        let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
+        if fd != Some("3") {
+            return Err(invalid("CRYSTAL_A11Y_FD is not 3"));
+        }
+        match kind {
+            Some(kind @ ("screen_reader" | "agent")) => Ok((3, kind.to_owned())),
+            _ => Err(invalid("CRYSTAL_A11Y_KIND names no consumer")),
+        }
+    }
 }
 
 /// Anonymous shared memory suitable for `wl_shm` pools.
@@ -205,6 +275,61 @@ pub mod shm {
     /// Creates an anonymous, close-on-exec, resizable memory file.
     pub fn memfd(name: &str) -> io::Result<File> {
         crate::platform::shm::memfd(name)
+    }
+
+    /// Creates a close-on-exec memory file that [`seal`] can make immutable.
+    pub fn sealable_memfd(name: &str) -> io::Result<File> {
+        crate::platform::shm::sealable_memfd(name)
+    }
+
+    /// Seals a [`sealable_memfd`] against writes, shrinking, growing, and
+    /// further seal changes. Fails while a writable mapping of it exists.
+    pub fn seal(file: &File) -> io::Result<()> {
+        crate::platform::shm::seal(file)
+    }
+
+    /// Whether `file` carries all four seals [`seal`] applies, so a peer that
+    /// sent it can no longer change it. Descriptors that cannot be sealed
+    /// (pipes, sockets, plain memfds) report `false`.
+    pub fn is_sealed(file: &File) -> io::Result<bool> {
+        crate::platform::shm::is_sealed(file)
+    }
+
+    /// Creates a sealed memfd holding exactly `bytes`, ready to send.
+    pub fn sealed_memfd(name: &str, bytes: &[u8]) -> io::Result<File> {
+        use crate::fs::FileExt;
+        let file = sealable_memfd(name)?;
+        file.write_all_at(bytes, 0)?;
+        seal(&file)?;
+        Ok(file)
+    }
+
+    /// Reads the first `size` bytes of a memfd a peer sent, with positioned
+    /// I/O and no mapping. Refuses unless the file is sealed, `size` is at
+    /// most `max`, and the file holds at least `size` bytes.
+    pub fn read_sealed(file: &File, size: usize, max: usize) -> io::Result<Vec<u8>> {
+        use crate::fs::FileExt;
+        if size > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed memfd too large",
+            ));
+        }
+        if !is_sealed(file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "memfd is not sealed",
+            ));
+        }
+        if file.metadata()?.len() < size as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed memfd too short",
+            ));
+        }
+        let mut bytes = vec![0; size];
+        file.read_exact_at(&mut bytes, 0)?;
+        Ok(bytes)
     }
 
     /// Zeroes `pixels`. Where they lie in a shared mapping (a memfd), whole
@@ -376,7 +501,8 @@ pub mod process {
     }
 
     /// Spawns `command` with an unblocked signal mask and `fd` duplicated into
-    /// the child at `target`.
+    /// the child at `target`, inheritable across `exec` (also when `fd`
+    /// already is descriptor `target`).
     pub fn spawn_with_fd(
         command: &mut Command,
         fd: BorrowedFd<'_>,
@@ -1818,8 +1944,13 @@ mod parity {
                 &mut Vec<OwnedFd>,
             ) -> io::Result<crate::net::Received> = b::net::recv_with_fds;
             let _: fn(&UnixStream) -> Option<u32> = b::net::peer_pid;
+            let _: fn(&UnixStream) -> Option<String> = b::net::peer_executable;
+            let _: fn(&Path) -> io::Result<std::path::PathBuf> = b::fs::root_owned_file;
             let _: fn(u32) -> crate::process::ProcessOrigin = b::process::launch_origin;
             let _: fn(&str) -> io::Result<File> = b::shm::memfd;
+            let _: fn(&str) -> io::Result<File> = b::shm::sealable_memfd;
+            let _: fn(&File) -> io::Result<()> = b::shm::seal;
+            let _: fn(&File) -> io::Result<bool> = b::shm::is_sealed;
             let _: fn() -> io::Result<(File, File)> = b::pipe::nonblocking_read_pipe;
             let _: fn(&mut Command) -> io::Result<Child> = b::process::spawn;
             let _: fn(&mut Command, BorrowedFd<'_>, RawFd) -> io::Result<Child> =

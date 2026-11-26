@@ -81,6 +81,12 @@ pub mod fs {
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
         luna_gap!("filesystem capacity query (statvfs)")
     }
+
+    pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        luna_gap!(
+            "file owner and POSIX permission bits through std::fs::Metadata, and symbolic link resolution"
+        )
+    }
 }
 
 pub mod net {
@@ -133,6 +139,13 @@ pub mod net {
     pub fn peer_pid(_stream: &UnixStream) -> Option<u32> {
         None
     }
+
+    /// Unknown, like `peer_pid`: the peer is never taken for a Crystal app.
+    /// Needs a kernel-attested peer task handle on a UNIX socket and the
+    /// executable object it runs.
+    pub fn peer_executable(_stream: &UnixStream) -> Option<String> {
+        None
+    }
 }
 
 pub mod shm {
@@ -168,6 +181,18 @@ pub mod shm {
 
     pub fn memfd(name: &str) -> io::Result<File> {
         luna_gap!("an anonymous resizable memory object that MEMORY_MAP can map shared")
+    }
+
+    pub fn sealable_memfd(name: &str) -> io::Result<File> {
+        luna_gap!("an anonymous memory object that can later be sealed immutable")
+    }
+
+    pub fn seal(file: &File) -> io::Result<()> {
+        luna_gap!("sealing a memory object against writes, resizing, and seal changes")
+    }
+
+    pub fn is_sealed(file: &File) -> io::Result<bool> {
+        luna_gap!("querying a received memory object's seals")
     }
 }
 

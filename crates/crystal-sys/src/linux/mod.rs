@@ -121,6 +121,45 @@ pub mod fs {
         std::fs::set_permissions(path, permissions)
     }
 
+    pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::MetadataExt;
+        let refuse = |at: &std::path::Path, why: &str| {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{}: {why}", at.display()),
+            )
+        };
+        let secure = |meta: &std::fs::Metadata, at: &std::path::Path| {
+            if meta.uid() != 0 {
+                Err(refuse(at, "not owned by root"))
+            } else if meta.mode() & 0o022 != 0 {
+                Err(refuse(at, "writable by group or others"))
+            } else {
+                Ok(())
+            }
+        };
+        if !path.is_absolute() {
+            return Err(Error::new(ErrorKind::InvalidInput, "path is not absolute"));
+        }
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(refuse(path, "is a symbolic link"));
+        }
+        let resolved = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&resolved)?;
+        if !meta.is_file() {
+            return Err(refuse(&resolved, "not a regular file"));
+        }
+        secure(&meta, &resolved)?;
+        // Every directory resolution passes through: on the resolved path,
+        // and on the path as given (a symbolic link in a directory the user
+        // can write could be swapped after this check).
+        for dir in resolved.ancestors().skip(1).chain(path.ancestors().skip(1)) {
+            secure(&std::fs::metadata(dir)?, dir)?;
+        }
+        Ok(resolved)
+    }
+
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
         use super::ffi;
         use std::ffi::CString;
@@ -268,6 +307,37 @@ pub mod shm {
         let fd = unsafe { ffi::memfd_create(name.as_ptr(), ffi::MFD_CLOEXEC) }?;
         // SAFETY: successful memfd_create returns ownership of a new descriptor.
         Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub fn sealable_memfd(name: &str) -> io::Result<File> {
+        let name = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "memfd name contains NUL"))?;
+        // SAFETY: name is a valid NUL-terminated string.
+        let fd =
+            unsafe { ffi::memfd_create(name.as_ptr(), ffi::MFD_CLOEXEC | ffi::MFD_ALLOW_SEALING) }?;
+        // SAFETY: successful memfd_create returns ownership of a new descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    const ALL_SEALS: i32 =
+        ffi::F_SEAL_SHRINK | ffi::F_SEAL_GROW | ffi::F_SEAL_WRITE | ffi::F_SEAL_SEAL;
+
+    pub fn seal(file: &File) -> io::Result<()> {
+        // SAFETY: fcntl on a descriptor `file` keeps open; F_ADD_SEALS takes
+        // an int argument.
+        unsafe { ffi::fcntl(file.as_raw_fd(), ffi::F_ADD_SEALS, ALL_SEALS as usize) }?;
+        Ok(())
+    }
+
+    pub fn is_sealed(file: &File) -> io::Result<bool> {
+        // SAFETY: fcntl on a descriptor `file` keeps open; F_GET_SEALS
+        // ignores its argument.
+        match unsafe { ffi::fcntl(file.as_raw_fd(), ffi::F_GET_SEALS, 0) } {
+            Ok(seals) => Ok(seals & ALL_SEALS == ALL_SEALS),
+            // Not a sealable file (pipe, socket, regular file): not sealed.
+            Err(error) if error.raw_os_error() == Some(ffi::EINVAL) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -501,8 +571,13 @@ pub mod process {
                 reset_signal_mask();
                 reset_cpu_affinity();
                 // SAFETY: source is live and target is private to the
-                // not-yet-executed child process.
-                ffi::dup2(source, target).map(|_| ())
+                // not-yet-executed child process. dup2 onto itself is a
+                // no-op that keeps close-on-exec, so clear it explicitly.
+                if source == target {
+                    ffi::fcntl(target, ffi::F_SETFD, 0).map(|_| ())
+                } else {
+                    ffi::dup2(source, target).map(|_| ())
+                }
             });
         }
         command.spawn()
@@ -1171,6 +1246,118 @@ mod tests {
         file.read_exact_at(&mut bytes, 8).unwrap();
         assert_eq!(&bytes, b"abcd");
         assert!(shm::memfd("nul\0name").is_err());
+    }
+
+    #[test]
+    fn sealed_memfds_are_immutable_and_verified() {
+        use fs::FileExt;
+        let plain = shm::memfd("crystal-sys-unsealable").unwrap();
+        assert!(!shm::is_sealed(&plain).unwrap());
+        assert!(shm::seal(&plain).is_err());
+        let (reader, _writer) = pipe::nonblocking_read_pipe().unwrap();
+        assert!(!shm::is_sealed(&reader).unwrap());
+
+        let file = shm::sealable_memfd("crystal-sys-seal").unwrap();
+        assert!(!shm::is_sealed(&file).unwrap());
+        file.write_all_at(b"snapshot", 0).unwrap();
+        // Sealing fails while a writable shared mapping exists.
+        {
+            let _mapping = shm::Mapping::new(fd::AsFd::as_fd(&file), 8, 0).unwrap();
+            assert!(shm::seal(&file).is_err());
+        }
+        shm::seal(&file).unwrap();
+        assert!(shm::is_sealed(&file).unwrap());
+        assert!(file.write_all_at(b"x", 0).is_err());
+        assert!(file.set_len(4).is_err());
+        assert!(file.set_len(64).is_err());
+        assert!(shm::Mapping::new(fd::AsFd::as_fd(&file), 8, 0).is_err());
+
+        let sealed = crate::shm::sealed_memfd("crystal-sys-sealed", b"abc").unwrap();
+        assert_eq!(crate::shm::read_sealed(&sealed, 3, 16).unwrap(), b"abc");
+        assert_eq!(crate::shm::read_sealed(&sealed, 2, 16).unwrap(), b"ab");
+        assert!(crate::shm::read_sealed(&sealed, 4, 16).is_err());
+        assert!(crate::shm::read_sealed(&sealed, 3, 2).is_err());
+        assert!(crate::shm::read_sealed(&plain, 0, 16).is_err());
+    }
+
+    #[test]
+    fn a11y_consumer_variables_name_descriptor_3_and_a_consumer() {
+        use crate::net::a11y_consumer_env;
+        assert_eq!(
+            a11y_consumer_env(Some("3"), Some("agent")).unwrap(),
+            (3, "agent".to_owned())
+        );
+        assert!(a11y_consumer_env(Some("3"), Some("screen_reader")).is_ok());
+        for (fd, kind) in [
+            (Some("4"), Some("agent")),
+            (None, Some("agent")),
+            (Some("3"), Some("shell")),
+            (Some("3"), None),
+            (Some(" 3"), Some("agent")),
+        ] {
+            assert!(a11y_consumer_env(fd, kind).is_err(), "{fd:?} {kind:?}");
+        }
+    }
+
+    #[test]
+    fn spawn_with_fd_keeps_a_descriptor_already_at_its_target() {
+        use std::os::fd::AsRawFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let raw = a.as_raw_fd();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(format!("[ -e /proc/self/fd/{raw} ]"));
+        let status = process::spawn_with_fd(&mut command, fd::AsFd::as_fd(&a), raw)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(status.success(), "descriptor {raw} was closed at exec");
+    }
+
+    #[test]
+    fn root_owned_file_refuses_user_files_links_and_writable_directories() {
+        use std::io::ErrorKind;
+        let dir = std::env::temp_dir().join(format!("crystal-sys-owned-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tool");
+        std::fs::write(&file, b"").unwrap();
+        let link = dir.join("link");
+        let _ = std::fs::remove_file(&link);
+        let root_tool = ["/usr/bin/env", "/bin/sh"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists())
+            .unwrap();
+        std::os::unix::fs::symlink(root_tool, &link).unwrap();
+        if super::process::user_id() != 0 {
+            assert_eq!(
+                fs::root_owned_file(&file).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        // A link to a root-owned file is refused: whoever owns the link's
+        // directory could point it elsewhere.
+        assert_eq!(
+            fs::root_owned_file(&link).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::root_owned_file(&dir.join("missing"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert!(fs::root_owned_file(std::path::Path::new("usr/bin/env")).is_err());
+        assert!(fs::root_owned_file(std::path::Path::new("/usr/bin")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // A system tool passes wherever the system itself is root-owned.
+        let system = std::fs::canonicalize(root_tool).unwrap();
+        let root_owned = system.ancestors().all(|p| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+        });
+        if root_owned {
+            assert_eq!(fs::root_owned_file(&system).unwrap(), system);
+        }
     }
 
     #[test]

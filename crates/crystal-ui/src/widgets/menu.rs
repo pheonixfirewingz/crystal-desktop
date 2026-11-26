@@ -532,7 +532,8 @@ impl ContextMenu {
             let card = glass(body, 14.0, Insets::all(PADDING))
                 .width_px(width)
                 .height_px(height)
-                .on_hover(send(MenuEvent::Inside), send(MenuEvent::Inside));
+                .on_hover(send(MenuEvent::Inside), send(MenuEvent::Inside))
+                .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Menu));
             layers.push(placed(card, x, y).key(format!("context-{level}").as_str()));
             let target = state.hover.or(state.focus);
             if let Some(MenuTarget {
@@ -670,7 +671,8 @@ impl ActionSheet {
         )
         .width_px(width)
         .height_px(height)
-        .on_hover(send(MenuEvent::Inside), send(MenuEvent::Inside));
+        .on_hover(send(MenuEvent::Inside), send(MenuEvent::Inside))
+        .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Menu));
         let cancel = glass(
             Node::label(
                 Label::new("Cancel").accent().with_style(
@@ -923,7 +925,8 @@ fn menu_row<Msg: Clone, M: Clone>(
     }
     let mut row = Node::panel_box(panel)
         .height_px(row_height(item, compact))
-        .fill_width();
+        .fill_width()
+        .semantics(crate::a11y::Semantics::role(crate::a11y::Role::MenuItem));
     if !compact {
         row = row.on_hover(
             send(MenuEvent::Hover(target)),

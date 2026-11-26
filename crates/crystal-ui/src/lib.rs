@@ -13,6 +13,7 @@
 //! - Synthesized event sounds: alerts and volume feedback ([`sound`])
 //! - Basic [`widgets`] (`Label`, `Icon`, `Button`, `IconButton`, `Chip`, `Divider`)
 
+pub mod a11y;
 pub mod anim;
 pub mod appicon;
 pub mod apps;
@@ -721,6 +722,11 @@ pub struct SurfaceState<Msg> {
     direct_shm: bool,
     damage: DamageList,
     last_glass_regions: Vec<GlassRegion>,
+    /// While an accessibility consumer subscribes: the tree revision last
+    /// reported with `changed`. `None` (the norm) costs nothing per frame.
+    a11y_reported: Option<u64>,
+    /// `set_private` was sent for this surface.
+    a11y_private_sent: bool,
 }
 
 impl<Msg> SurfaceState<Msg> {
@@ -765,7 +771,14 @@ impl<Msg> SurfaceState<Msg> {
             direct_shm,
             damage: DamageList::new(),
             last_glass_regions: Vec::new(),
+            a11y_reported: None,
+            a11y_private_sent: false,
         }
+    }
+
+    /// Whether an accessibility consumer subscribes to this surface.
+    pub fn a11y_subscribed(&self) -> bool {
+        self.a11y_reported.is_some()
     }
 
     pub fn viewport_logical(&self) -> Size {
@@ -1138,6 +1151,10 @@ impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
 pub struct RunStats {
     pub poll_wakeups: AtomicU64,
     pub frames_committed: AtomicU64,
+    /// Accessibility snapshots built (only on a compositor request).
+    pub a11y_snapshots: AtomicU64,
+    /// `changed` notifications sent to the compositor.
+    pub a11y_changes: AtomicU64,
 }
 
 impl RunStats {
@@ -1147,6 +1164,14 @@ impl RunStats {
 
     pub fn frames_committed(&self) -> u64 {
         self.frames_committed.load(Ordering::Relaxed)
+    }
+
+    pub fn a11y_snapshots(&self) -> u64 {
+        self.a11y_snapshots.load(Ordering::Relaxed)
+    }
+
+    pub fn a11y_changes(&self) -> u64 {
+        self.a11y_changes.load(Ordering::Relaxed)
     }
 }
 
@@ -1510,6 +1535,72 @@ pub fn run_with_options<A: App>(
                 RuntimeEvent::Keymap(next) => {
                     keymap = Some(next);
                 }
+                RuntimeEvent::A11ySubscribe { surface, on } => {
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        st.a11y_reported = on.then(|| st.tree.semantic_revision());
+                    }
+                }
+                RuntimeEvent::A11ySnapshotRequest { serial, surface } => {
+                    // Built only now, sent once, and dropped.
+                    let bytes = match surfaces.get(&surface) {
+                        Some(st) => a11y::encode(&st.tree),
+                        None => a11y::encode_empty(),
+                    };
+                    if let Some(stats) = &options.stats {
+                        stats.a11y_snapshots.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match runtime.a11y_snapshot(serial, &bytes) {
+                        Ok(()) => {}
+                        // No memfd (out of memory or descriptors): the
+                        // compositor's deadline answers the consumer.
+                        Err(error) if is_disconnect(&error) => return Err(error),
+                        Err(_) => {}
+                    }
+                }
+                RuntimeEvent::A11yPerform {
+                    serial,
+                    surface,
+                    node,
+                    generation,
+                    action,
+                    value,
+                } => {
+                    let action = a11y::Action::from_wire(action);
+                    let outcome = match (surface.and_then(|sid| surfaces.get(&sid)), action) {
+                        (Some(st), Some(action)) => {
+                            let value =
+                                (action == a11y::Action::SetValue).then_some(value.as_str());
+                            // Refused unless the tree is still the one the
+                            // consumer read (M1).
+                            a11y::perform_at(&st.tree, generation, node, action, value)
+                                .map(|msg| (action, msg))
+                        }
+                        _ => Err(a11y::Refusal::Unknown),
+                    };
+                    let code = match outcome {
+                        Ok(_) => client::protocol::A11Y_PERFORMED_OK,
+                        Err(refusal) => refusal.performed_code(),
+                    };
+                    runtime.a11y_performed(serial, code)?;
+                    if let (Ok((action, msg)), Some(surface)) = (outcome, surface) {
+                        if action == a11y::Action::Focus
+                            && let Some(st) = surfaces.get_mut(&surface)
+                        {
+                            st.input
+                                .set_focused(&mut st.tree, Some(tree::WidgetId(node)), true);
+                        }
+                        // The node's own message, through the same path
+                        // as a real click.
+                        dispatch_messages(
+                            &mut app,
+                            surface,
+                            msg.into_iter().collect(),
+                            &mut surfaces,
+                            &mut pending_actions,
+                            &mut running,
+                        );
+                    }
+                }
                 RuntimeEvent::Protocol { opcode, body } => {
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
                     let redraw = app.on_protocol(opcode, &body, &mut cx);
@@ -1803,6 +1894,12 @@ pub fn run_with_options<A: App>(
             if frame.glass_regions_changed {
                 runtime.set_glass_regions(sid, st.glass_regions())?;
             }
+            // A window private as a whole says so before its first commit,
+            // so the agent never lists it (L2).
+            if !st.a11y_private_sent && a11y::root_private(&st.tree) {
+                st.a11y_private_sent = true;
+                runtime.a11y_set_private(sid)?;
+            }
             if !frame.damage.is_empty() {
                 if let Some(slot) = slot {
                     runtime.present_shm(sid, slot, &frame.damage)?;
@@ -1820,6 +1917,18 @@ pub fn run_with_options<A: App>(
                 st.frame_pending = true;
                 if let Some(stats) = &options.stats {
                     stats.frames_committed.fetch_add(1, Ordering::Relaxed);
+                }
+                // At most one `changed` per committed frame, and only when
+                // the frame changed what a reader sees.
+                if let Some(reported) = st.a11y_reported.as_mut() {
+                    let revision = st.tree.semantic_revision();
+                    if *reported != revision {
+                        *reported = revision;
+                        runtime.a11y_changed(sid)?;
+                        if let Some(stats) = &options.stats {
+                            stats.a11y_changes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             } else if frame.glass_regions_changed {
                 runtime.commit_surface_only(sid)?;
@@ -1864,6 +1973,13 @@ pub fn run_with_options<A: App>(
     }
 
     Ok(())
+}
+
+fn is_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
 }
 
 fn dispatch_messages<A: App>(
