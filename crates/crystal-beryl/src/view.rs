@@ -22,11 +22,12 @@ const SIDEBAR_WIDTH: f32 = 228.0;
 
 pub fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
     match target {
-        FocusTarget::Editor => editor.node(
+        FocusTarget::Editor => editor.scrolling_node(
             |p: Point| Message::EditorPointer(EditorPointer::Press(p)),
             |p: Point| Message::EditorPointer(EditorPointer::Drag(p)),
             Message::EditorPointer(EditorPointer::Scroll(-3)),
             Message::EditorPointer(EditorPointer::Scroll(3)),
+            |f: f32| Message::EditorPointer(EditorPointer::ScrollTo(f)),
         ),
         FocusTarget::SidebarFilter => editor.node(
             |p: Point| Message::FilterPointer(EditorPointer::Press(p)),

@@ -524,6 +524,10 @@ pub struct InputState {
     dragging: Option<WidgetId>,
     /// The innermost node with a hover handler under the pointer.
     hover_region: Option<WidgetId>,
+    /// The scroll container whose scrollbar strip is under the pointer.
+    scrollbar_hover: Option<WidgetId>,
+    /// The scroll container whose thumb is held, and where it was grabbed.
+    scrollbar_drag: Option<(WidgetId, f32)>,
 }
 
 impl InputState {
@@ -605,6 +609,15 @@ impl InputState {
         if self.dragging.is_some_and(|id| !tree.contains(id)) {
             self.dragging = None;
         }
+        if self
+            .scrollbar_drag
+            .is_some_and(|(id, _)| !tree.contains(id))
+        {
+            self.scrollbar_drag = None;
+        }
+        if self.scrollbar_hover.is_some_and(|id| !tree.contains(id)) {
+            self.scrollbar_hover = None;
+        }
         if let Some(focused) = self.focused
             && !tree.contains(focused)
         {
@@ -650,7 +663,23 @@ impl InputState {
         if let Some(old) = self.hovered.take() {
             tree.set_hovered(old, false);
         }
+        if self.scrollbar_drag.is_none() {
+            self.set_scrollbar_hover(tree, None);
+        }
         self.set_hover_region(tree, None)
+    }
+
+    fn set_scrollbar_hover<Msg>(&mut self, tree: &mut Tree<Msg>, bar: Option<WidgetId>) {
+        if bar == self.scrollbar_hover {
+            return;
+        }
+        if let Some(old) = self.scrollbar_hover.take() {
+            tree.set_scrollbar_pointer(old, false, false);
+        }
+        if let Some(new) = bar {
+            tree.set_scrollbar_pointer(new, true, false);
+        }
+        self.scrollbar_hover = bar;
     }
 
     /// Moves the hover region, returning the old region's leave and the new
@@ -683,19 +712,30 @@ impl InputState {
         {
             self.long_press = None;
         }
+        if let Some((target, grab)) = self.scrollbar_drag {
+            return if tree.scrollbar_drag_to(target, pos, grab) {
+                tree.scroll_position_msg(target).into_iter().collect()
+            } else {
+                Vec::new()
+            };
+        }
         if let Some(target) = self.dragging {
             let mut messages = Vec::new();
             messages.extend(tree.drag_msg(target, pos));
             messages.extend(tree.pointer_drag_msg(target, pos));
             return messages;
         }
+        let bar = tree.scrollbar_at(pos);
+        self.set_scrollbar_hover(tree, bar);
         let hit = tree.hit_test(pos);
-        if hit != self.hovered {
+        // The scrollbar strip sits over the content: nothing under it hovers.
+        let hovered = if bar.is_some() { None } else { hit };
+        if hovered != self.hovered {
             if let Some(old) = self.hovered {
                 tree.set_hovered(old, false);
             }
-            self.hovered = hit;
-            if let Some(new) = hit {
+            self.hovered = hovered;
+            if let Some(new) = hovered {
                 tree.set_hovered(new, true);
             }
         }
@@ -712,6 +752,28 @@ impl InputState {
     ) -> Vec<Msg> {
         let mut messages = Vec::new();
         let pos = self.pointer.unwrap_or(Point::ZERO);
+        if button == PointerButton::Left
+            && pressed
+            && let Some(bar) = tree.scrollbar_at(pos)
+            && let Some(grab) = tree.scrollbar_grab(bar, pos)
+        {
+            self.long_press = None;
+            self.scrollbar_drag = Some((bar, grab));
+            tree.set_scrollbar_pointer(bar, true, true);
+            if tree.scrollbar_drag_to(bar, pos, grab) {
+                messages.extend(tree.scroll_position_msg(bar));
+            }
+            return messages;
+        }
+        if button == PointerButton::Left
+            && !pressed
+            && let Some((bar, _)) = self.scrollbar_drag.take()
+        {
+            let still_over = tree.scrollbar_at(pos) == Some(bar);
+            tree.set_scrollbar_pointer(bar, still_over, false);
+            self.scrollbar_hover = still_over.then_some(bar);
+            return messages;
+        }
         if pressed {
             self.focus_visible = false;
             if let Some(prev_focus) = self.focused {

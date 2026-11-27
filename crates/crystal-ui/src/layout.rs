@@ -1773,11 +1773,30 @@ mod tests {
             tree.scroll_target_at(scroll_pt, Axis::Vertical),
             Some(scroll_id)
         );
+        let rest = crate::widgets::scrollbar::SCROLLBAR_REST_OPACITY;
+        let opacity = |tree: &Tree<()>, at: Instant| {
+            tree.node(tree.index_of(scroll_id).unwrap())
+                .unwrap()
+                .state
+                .scrollbar_opacity
+                .value(at)
+        };
+        assert!((opacity(&tree, now) - rest).abs() < 0.01);
         assert!(tree.scroll_by(scroll_id, 40.0, now, MotionPolicy::default()));
         assert!(
             tree.next_scrollbar_deadline(now, MotionPolicy::default())
                 .is_some()
         );
+
+        // After the hold and fade the thumb settles back to its resting
+        // opacity (still visible) and no deadline remains.
+        let mut t = now;
+        while let Some(next) = tree.next_scrollbar_deadline(t, MotionPolicy::default()) {
+            t = next.max(t + std::time::Duration::from_millis(1));
+            tree.tick_scrollbars(t, MotionPolicy::default());
+            assert!(t < now + std::time::Duration::from_secs(5));
+        }
+        assert!((opacity(&tree, t) - rest).abs() < 0.01);
 
         // Scrolling only re-measures the scroll subtree, reusing sibling subtrees.
         let before_scroll_reuses = tree.measure_reuses;
@@ -1790,6 +1809,80 @@ mod tests {
             &theme,
         );
         assert!(tree.measure_reuses > before_scroll_reuses);
+    }
+
+    #[test]
+    fn scroll_thumb_hovers_jumps_drags_and_swallows_clicks() {
+        use crate::event::{InputState, PointerButton};
+        let text = test_text_engine();
+        let theme = Theme::default();
+        let mut tree: Tree<u32> = Tree::new();
+        tree.reconcile(
+            Node::scroll(Scroll::vertical(Node::column(Column::new(
+                (0..12)
+                    .map(|i| {
+                        Node::button(Button::new(format!("Item {i}")))
+                            .fill_width()
+                            .height_px(30.0)
+                            .on_click(i)
+                            .key(format!("item-{i}"))
+                    })
+                    .collect(),
+            ))))
+            .height_px(100.0)
+            .on_scroll_position(|y| y as u32 + 1000)
+            .key("scroll"),
+        );
+        let layout = |tree: &mut Tree<u32>| {
+            layout_tree(
+                tree,
+                Size::new(300.0, 100.0),
+                Scale::ONE,
+                Breakpoint::Desktop,
+                &text,
+                &theme,
+            )
+        };
+        layout(&mut tree);
+        let id = WidgetId::from_str("scroll");
+        let state = |tree: &Tree<u32>| tree.node(tree.index_of(id).unwrap()).unwrap().state.clone();
+        let now = Instant::now();
+        let mut input = InputState::new();
+
+        // Away from the trailing strip the row hovers, not the thumb.
+        input.pointer_motion(&mut tree, Point::new(150.0, 50.0));
+        assert!(!state(&tree).scrollbar_hovered);
+        assert!(input.hovered().is_some());
+
+        // Over the strip the thumb hovers and the row underneath does not.
+        input.pointer_motion(&mut tree, Point::new(296.0, 50.0));
+        assert!(state(&tree).scrollbar_hovered);
+        assert_eq!(input.hovered(), None);
+
+        // Pressing the track below the thumb jumps there and reports it.
+        input.pointer_motion(&mut tree, Point::new(296.0, 90.0));
+        let jumped = input.pointer_button(&mut tree, PointerButton::Left, true, now);
+        assert!(state(&tree).scrollbar_pressed);
+        let offset = state(&tree).scroll_offset;
+        assert!(offset > 100.0, "{offset}");
+        assert_eq!(jumped, vec![offset as u32 + 1000]);
+
+        // Dragging past the end clamps to the bottom, even off the strip.
+        input.pointer_motion(&mut tree, Point::new(150.0, 400.0));
+        assert!((state(&tree).scroll_offset - 260.0).abs() < 0.5);
+        input.pointer_motion(&mut tree, Point::new(150.0, -400.0));
+        assert!(state(&tree).scroll_offset.abs() < 0.5);
+        layout(&mut tree);
+
+        // Releasing clicks nothing and drops the press emphasis.
+        let released = input.pointer_button(&mut tree, PointerButton::Left, false, now);
+        assert!(released.is_empty());
+        let after = state(&tree);
+        assert!(!after.scrollbar_pressed && !after.scrollbar_hovered);
+        assert_eq!(
+            tree.next_scrollbar_deadline(now, MotionPolicy::default()),
+            None
+        );
     }
 
     #[test]

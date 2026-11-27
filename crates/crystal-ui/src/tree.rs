@@ -10,6 +10,7 @@ use crate::layout::{
 };
 use crate::text::TextLayout;
 use crate::theme::{Side, WidgetGlass};
+use crate::widgets::scrollbar::{SCROLLBAR_HIT_WIDTH, thumb_rect};
 use crate::widgets::{
     Button, Chip, Custom, CustomDiff, CustomWidget, Divider, Icon, IconButton, Interaction, Label,
     LeafDiff, LeafWidget, Scrollbar,
@@ -1321,6 +1322,166 @@ impl<Msg> Tree<Msg> {
         changed
     }
 
+    /// The innermost overflowing `Scroll` container whose scrollbar strip
+    /// (the trailing [`SCROLLBAR_HIT_WIDTH`] of its viewport) is under
+    /// `point`.
+    pub fn scrollbar_at(&self, point: Point) -> Option<WidgetId> {
+        let root = self.root?;
+        self.scrollbar_at_node(root, point, None)
+    }
+
+    fn scrollbar_at_node(&self, idx: usize, point: Point, clip: Option<Rect>) -> Option<WidgetId> {
+        let node = self.node(idx)?;
+        let effective_rect = match clip {
+            Some(c) => node.cached_rect.intersect(c)?,
+            None => node.cached_rect,
+        };
+        if !effective_rect.contains(point) {
+            return None;
+        }
+        let is_scroll = matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_)));
+        let child_clip = if is_scroll {
+            Some(effective_rect)
+        } else {
+            clip
+        };
+        for &child in node.children.iter().rev() {
+            if let Some(hit) = self.scrollbar_at_node(child, point, child_clip) {
+                return Some(hit);
+            }
+        }
+        let NodeKind::Container(ContainerKind::Scroll(props)) = &node.kind else {
+            return None;
+        };
+        if node.state.scroll_content_extent <= node.state.scroll_viewport_extent + 0.5 {
+            return None;
+        }
+        let rect = node.cached_rect;
+        let in_strip = match props.axis {
+            Axis::Vertical => point.x >= rect.right() - SCROLLBAR_HIT_WIDTH,
+            Axis::Horizontal => point.y >= rect.bottom() - SCROLLBAR_HIT_WIDTH,
+        };
+        in_strip.then_some(node.id)
+    }
+
+    /// Thumb `(start, length)` along the axis of scroll container `idx` at
+    /// `offset`, in logical pixels.
+    fn thumb_span(node: &RetainedNode<Msg>, axis: Axis, offset: f32) -> Option<(f32, f32)> {
+        let thumb = thumb_rect(
+            node.cached_rect,
+            axis,
+            offset,
+            node.state.scroll_viewport_extent,
+            node.state.scroll_content_extent,
+            0.0,
+        )?;
+        Some(match axis {
+            Axis::Vertical => (thumb.y, thumb.height),
+            Axis::Horizontal => (thumb.x, thumb.width),
+        })
+    }
+
+    fn scroll_axis(node: &RetainedNode<Msg>) -> Option<Axis> {
+        match &node.kind {
+            NodeKind::Container(ContainerKind::Scroll(props)) => Some(props.axis),
+            _ => None,
+        }
+    }
+
+    /// Where along the thumb a press at `point` grabbed it. A press on the
+    /// track outside the thumb grabs its middle, so the thumb jumps there.
+    pub fn scrollbar_grab(&self, id: WidgetId, point: Point) -> Option<f32> {
+        let node = self.node(self.index_of(id)?)?;
+        let axis = Self::scroll_axis(node)?;
+        let (start, len) = Self::thumb_span(node, axis, node.state.scroll_offset)?;
+        let along = match axis {
+            Axis::Vertical => point.y,
+            Axis::Horizontal => point.x,
+        };
+        Some(if (start..=start + len).contains(&along) {
+            along - start
+        } else {
+            len * 0.5
+        })
+    }
+
+    /// Scrolls container `id` so the thumb, held at `grab`, sits under
+    /// `point`. Returns whether the offset moved.
+    pub fn scrollbar_drag_to(&mut self, id: WidgetId, point: Point, grab: f32) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        let Some(node) = self.node_mut(idx) else {
+            return false;
+        };
+        let Some(axis) = Self::scroll_axis(node) else {
+            return false;
+        };
+        let max_scroll =
+            (node.state.scroll_content_extent - node.state.scroll_viewport_extent).max(0.0);
+        let (Some((first, _)), Some((last, _))) = (
+            Self::thumb_span(node, axis, 0.0),
+            Self::thumb_span(node, axis, max_scroll),
+        ) else {
+            return false;
+        };
+        let along = match axis {
+            Axis::Vertical => point.y,
+            Axis::Horizontal => point.x,
+        };
+        let travel = last - first;
+        let fraction = if travel > 0.0 {
+            ((along - grab - first) / travel).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let next = fraction * max_scroll;
+        if (next - node.state.scroll_offset).abs() <= 0.01 {
+            return false;
+        }
+        node.state.scroll_offset = next;
+        if let NodeKind::Container(ContainerKind::Scroll(props)) = &mut node.kind
+            && props.offset.is_some()
+        {
+            props.offset = Some(next);
+        }
+        self.mark_layout_dirty(idx);
+        true
+    }
+
+    /// Hover or press on a scroll container's scrollbar strip, which widens
+    /// and brightens its thumb. Repaints only the strip.
+    pub fn set_scrollbar_pointer(&mut self, id: WidgetId, hovered: bool, pressed: bool) {
+        let Some(idx) = self.index_of(id) else {
+            return;
+        };
+        let Some(node) = self.node_mut(idx) else {
+            return;
+        };
+        if node.state.scrollbar_hovered == hovered && node.state.scrollbar_pressed == pressed {
+            return;
+        }
+        node.state.scrollbar_hovered = hovered;
+        node.state.scrollbar_pressed = pressed;
+        let rect = node.cached_rect;
+        let strip = match Self::scroll_axis(node) {
+            Some(Axis::Vertical) => Rect::new(
+                rect.right() - SCROLLBAR_HIT_WIDTH,
+                rect.y,
+                SCROLLBAR_HIT_WIDTH,
+                rect.height,
+            ),
+            Some(Axis::Horizontal) => Rect::new(
+                rect.x,
+                rect.bottom() - SCROLLBAR_HIT_WIDTH,
+                rect.width,
+                SCROLLBAR_HIT_WIDTH,
+            ),
+            None => return,
+        };
+        self.mark_paint_dirty_rects(idx, &[strip]);
+    }
+
     /// Reveals any standalone overlay [`Scrollbar`] whose `activity_seq`
     /// bumped during the last reconcile, arming its hold/auto-hide deadline.
     pub fn arm_pending_scrollbars(&mut self, now: Instant, policy: MotionPolicy) {
@@ -1384,9 +1545,17 @@ impl<Msg> Tree<Msg> {
                 && now >= hide_at
             {
                 node.state.scrollbar_hide_at = None;
+                // Scroll containers settle back to their resting thumb so an
+                // overflowing panel always shows it can scroll; standalone
+                // overlay scrollbars (terminal scrollback) hide completely.
+                let rest = if matches!(node.kind, NodeKind::Container(ContainerKind::Scroll(_))) {
+                    crate::widgets::scrollbar::SCROLLBAR_REST_OPACITY
+                } else {
+                    0.0
+                };
                 let cur = node.state.scrollbar_opacity.value(now);
                 node.state.scrollbar_opacity =
-                    Tween::start(cur, 0.0, now, SCROLLBAR_FADE_DURATION, policy);
+                    Tween::start(cur, rest, now, SCROLLBAR_FADE_DURATION, policy);
                 touched = true;
             }
             if touched {

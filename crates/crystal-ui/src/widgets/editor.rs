@@ -1,9 +1,10 @@
 //! Plain-text editing and viewport rendering shared by TextArea and TextField.
 
-use super::{CustomDiff, CustomWidget};
+use super::{CustomDiff, CustomWidget, Scrollbar};
 use crate::event::{Breakpoint, DOUBLE_CLICK_DURATION, DOUBLE_CLICK_SLOP_PX, Key, KeyEvent};
 use crate::geom::{Constraints, Point, Rect, Scale, Size};
 use crate::icon::IconCache;
+use crate::layout::{Align, Stack};
 use crate::text::TextEngine;
 use crate::theme::{Theme, WidgetGlass, with_alpha_factor};
 use crate::tree::{Node, WidgetState};
@@ -36,6 +37,8 @@ pub enum EditorPointer {
     Press(Point),
     Drag(Point),
     Scroll(i32),
+    /// Scrubbed the overlay scrollbar to a `0.0..=1.0` position.
+    ScrollTo(f32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,6 +139,12 @@ struct State {
     active_highlight: Option<usize>,
     highlight_version: u64,
     last_press: Option<(Instant, Point)>,
+    /// `top` when the overlay scrollbar was last built; a change reveals it.
+    bar_top: usize,
+    bar_activity: u64,
+    /// Total wrapped rows, keyed by `(revision, wrap width)`. Counted only
+    /// when the view scrolls, never per keystroke.
+    bar_rows: Option<(u64, i32, usize)>,
 }
 
 impl State {
@@ -169,7 +178,25 @@ impl State {
             active_highlight: None,
             highlight_version: 0,
             last_press: None,
+            bar_top: 0,
+            bar_activity: 0,
+            bar_rows: None,
         }
+    }
+
+    /// Total wrapped rows. Reuses the row checkpoints, so after one walk only
+    /// the rows past the last edit are re-wrapped.
+    fn total_rows(&mut self) -> usize {
+        let width = self.metrics.as_ref().map_or(0, |m| m.width);
+        if let Some((revision, w, rows)) = self.bar_rows
+            && revision == self.revision
+            && w == width
+        {
+            return rows;
+        }
+        let rows = self.row(usize::MAX).0 + 1;
+        self.bar_rows = Some((self.revision, width, rows));
+        rows
     }
 
     fn line(&self, start: usize) -> Line {
@@ -780,6 +807,47 @@ impl TextArea {
         .on_pointer_drag(drag)
     }
 
+    /// [`Self::node`] with an auto-hiding overlay scrollbar on the trailing
+    /// edge. The thumb appears while the view scrolls (wheel, caret, or
+    /// scrubbing) and fades out after, so an idle editor costs nothing.
+    pub fn scrolling_node<Msg: Clone>(
+        &self,
+        press: fn(Point) -> Msg,
+        drag: fn(Point) -> Msg,
+        up: Msg,
+        down: Msg,
+        scroll_to: fn(f32) -> Msg,
+    ) -> Node<Msg> {
+        let editor = self.node(press, drag, up.clone(), down.clone());
+        let bar = {
+            let mut state = self.0.lock().unwrap();
+            if state.multiline && state.metrics.is_some() {
+                if state.top != state.bar_top {
+                    state.bar_top = state.top;
+                    state.bar_activity += 1;
+                }
+                // A hidden thumb is never painted, so its extent may go
+                // stale until the next scroll recounts it.
+                let rows = if state.bar_activity > 0 {
+                    state.total_rows()
+                } else {
+                    0
+                };
+                Scrollbar::vertical(state.top as f32, state.visible_rows() as f32, rows as f32)
+                    .activity(state.bar_activity)
+            } else {
+                Scrollbar::vertical(0.0, 0.0, 0.0)
+            }
+        };
+        let bar = Node::scrollbar(bar.on_scroll_to(scroll_to))
+            .align_self(Align::End)
+            .fill_height();
+        Node::stack(Stack::new(vec![editor, bar]))
+            .fill_width()
+            .fill_height()
+            .on_scroll(up, down)
+    }
+
     pub fn pointer(&self, event: EditorPointer, extend: bool) -> Redraw {
         let mut state = self.0.lock().unwrap();
         let Some(m) = &state.metrics else {
@@ -793,6 +861,15 @@ impl TextArea {
                 state.top = target.min((end + 1).saturating_sub(state.visible_rows()));
             }
             EditorPointer::Scroll(_) => return Redraw::None,
+            EditorPointer::ScrollTo(fraction) if state.multiline => {
+                let max_top = state.total_rows().saturating_sub(state.visible_rows());
+                let target = (fraction.clamp(0.0, 1.0) * max_top as f32).round() as usize;
+                if target == state.top {
+                    return Redraw::None;
+                }
+                state.top = target;
+            }
+            EditorPointer::ScrollTo(_) => return Redraw::None,
             EditorPointer::Press(p) | EditorPointer::Drag(p) => {
                 let x = m.scale.to_physical_i32(p.x) - m.inset.0 + state.left;
                 let y = m.scale.to_physical_i32(p.y) - m.inset.1;
@@ -1675,6 +1752,48 @@ mod tests {
         assert_eq!(editor.deadline(), None);
         editor.set_focus(false);
         assert_eq!(editor.deadline(), None);
+    }
+
+    #[test]
+    fn overlay_scrollbar_counts_rows_only_on_scroll_and_scrubs() {
+        let editor = TextArea::new("line\n".repeat(200), 4096);
+        let view = || {
+            editor.scrolling_node(
+                EditorPointer::Press,
+                EditorPointer::Drag,
+                EditorPointer::Scroll(-3),
+                EditorPointer::Scroll(3),
+                EditorPointer::ScrollTo,
+            )
+        };
+        let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
+            return;
+        };
+        let mut surface = crate::HeadlessSurface::new(200, 150, Scale::ONE, font);
+        surface.render_node(view());
+        surface.render_node(view());
+        {
+            let state = editor.0.lock().unwrap();
+            assert_eq!(state.bar_activity, 0);
+            assert_eq!(state.bar_rows, None, "an unscrolled editor counts nothing");
+        }
+
+        editor.pointer(EditorPointer::Scroll(3), false);
+        surface.render_node(view());
+        let (rows, visible) = {
+            let mut state = editor.0.lock().unwrap();
+            assert_eq!(state.bar_activity, 1);
+            assert_eq!(state.top, 3);
+            (state.total_rows(), state.visible_rows())
+        };
+        assert_eq!(rows, 201);
+
+        editor.pointer(EditorPointer::ScrollTo(1.0), false);
+        assert_eq!(editor.0.lock().unwrap().top, rows - visible);
+        editor.pointer(EditorPointer::ScrollTo(0.0), false);
+        assert_eq!(editor.0.lock().unwrap().top, 0);
+        surface.render_node(view());
+        assert_eq!(editor.0.lock().unwrap().bar_activity, 2);
     }
 
     #[test]
