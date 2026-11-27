@@ -459,6 +459,10 @@ impl DesktopState {
     pub fn blur_cache_hits(&self) -> u64 {
         self.blur_cache.hits()
     }
+    /// Live glass regions updated only around damage.
+    pub fn blur_partial_updates(&self) -> u64 {
+        self.blur_cache.partial_updates()
+    }
     /// Whether the surface `(client, surface)` is on screen: one of the
     /// shown layers, with no switcher covering them.
     pub fn shows_surface(&self, (client, surface): (u64, u32)) -> bool {
@@ -858,7 +862,12 @@ impl DesktopState {
                 return Ok(false);
             }
         };
-        let damage = expand_for_blur(damage, &live_blur_regions, w, h);
+        let partial = painter.is_software();
+        let blur_cache = &self.blur_cache;
+        let radius = self.blur_radius;
+        let damage = expand_for_blur(damage, &live_blur_regions, w, h, radius, |region| {
+            partial && blur_cache.holds_glass(region, radius)
+        });
         for rect in &damage {
             for (clip, first_layer) in self.split_by_cover(*rect, &live_blur_regions) {
                 painter.set_clip(clip);
@@ -961,6 +970,7 @@ impl DesktopState {
             }
         }
         drop(painter);
+        self.blur_cache.end_frame(&damage);
         let text_time = compose_started.elapsed() - compose_time;
         let timestamp = backend.monotonic();
         let present_started = Instant::now();
@@ -2241,9 +2251,20 @@ fn draw_titlebar(
 const SHADOW_BLUR: u32 = 24;
 const SHADOW_OFFSET: i32 = 8;
 
-/// Grows damage so every blur region it touches is recomposed whole, since
-/// a blur samples everything beneath it.
-fn expand_for_blur(mut damage: Vec<Rect>, regions: &[Rect], width: u32, height: u32) -> Vec<Rect> {
+/// Grows damage so every live blur region it touches is redrawn far enough
+/// around the change, since a blur samples everything beneath it. A region
+/// for which `partial` holds (the software canvas keeps its blur) grows by
+/// the blur's reach around the change ([`BlurCache::live_area`]) and lies
+/// in one damage rectangle aligned to its grid; any other is recomposed
+/// whole.
+fn expand_for_blur(
+    damage: Vec<Rect>,
+    regions: &[Rect],
+    width: u32,
+    height: u32,
+    radius: u32,
+    partial: impl Fn(Rect) -> bool,
+) -> Vec<Rect> {
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -2253,20 +2274,77 @@ fn expand_for_blur(mut damage: Vec<Rect>, regions: &[Rect], width: u32, height: 
     let regions = regions
         .iter()
         .filter_map(|region| region.intersect(bounds))
+        .map(|region| (region, partial(region)))
         .collect::<Vec<_>>();
+    if regions.is_empty() {
+        return damage;
+    }
+    // What each region must redraw: around the damage beneath it and the
+    // redrawn parts of other glass, until nothing grows.
+    let mut wants: Vec<Option<Rect>> = vec![None; regions.len()];
     loop {
         let mut grown = false;
-        for region in &regions {
-            let touched = damage.iter().any(|rect| rect.intersect(*region).is_some());
-            let covered = damage.iter().any(|rect| contains(*rect, *region));
-            if touched && !covered {
-                damage.push(*region);
+        for (index, &(region, partial)) in regions.iter().enumerate() {
+            let others = wants
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .filter_map(|(_, want)| *want);
+            let Some(changed) = damage
+                .iter()
+                .copied()
+                .chain(others)
+                .filter_map(|rect| rect.intersect(region))
+                .reduce(union_rect)
+            else {
+                continue;
+            };
+            let want = if partial {
+                BlurCache::live_area(region, radius, changed).unwrap_or(region)
+            } else {
+                region
+            };
+            let merged = wants[index].map_or(want, |old| union_rect(old, want));
+            if wants[index] != Some(merged) {
+                wants[index] = Some(merged);
                 grown = true;
             }
         }
         if !grown {
+            break;
+        }
+    }
+    let mut damage = coalesce_damage(
+        damage
+            .into_iter()
+            .chain(wants.into_iter().flatten())
+            .collect(),
+        width,
+        height,
+    );
+    // Merging can reach into a region from elsewhere: such a piece is
+    // aligned to the region's grid, or the region is recomposed whole.
+    loop {
+        let mut extra = Vec::new();
+        for &(region, partial) in &regions {
+            for rect in &damage {
+                let Some(inside) = rect.intersect(region) else {
+                    continue;
+                };
+                let need = if partial {
+                    BlurCache::align_live(region, radius, inside).unwrap_or(region)
+                } else {
+                    region
+                };
+                if !contains(*rect, need) {
+                    extra.push(need);
+                }
+            }
+        }
+        if extra.is_empty() {
             return damage;
         }
+        damage.extend(extra);
         damage = coalesce_damage(damage, width, height);
     }
 }
@@ -3148,6 +3226,129 @@ mod tests {
                 source_offset: (0, 0),
             },
         ]
+    }
+
+    /// A window under a glass panel (live blur), changed in small pieces:
+    /// every partially updated frame matches a full redraw.
+    #[test]
+    fn partial_live_glass_frames_match_full_redraws() {
+        let (w, h) = (400u32, 300u32);
+        let window_pixels = |seed: u32| -> Arc<[u32]> {
+            (0..260u32 * 200)
+                .map(|i| {
+                    let v = (i % 260 * 5 + i / 260 * 11 + seed).wrapping_mul(2_654_435_761);
+                    0xff00_0000 | (v >> 8 & 0xff_ffff)
+                })
+                .collect()
+        };
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: 260,
+            height: 200,
+        };
+        let layers = |pixels: Arc<[u32]>, history: DamageHistory| {
+            vec![
+                SurfaceLayer {
+                    client_id: 1,
+                    surface_id: 1,
+                    x: 40,
+                    y: 40,
+                    width: 260,
+                    height: 200,
+                    pixels,
+                    kind: LayerKind::Application,
+                    argb: false,
+                    decoration: Some(DecorationMetadata {
+                        focused: true,
+                        buffer_size: Some((260, 200)),
+                        ..DecorationMetadata::default()
+                    }),
+                    glass_regions: Arc::from([]),
+                    history,
+                    dmabuf: None,
+                    source_offset: (0, 0),
+                },
+                SurfaceLayer {
+                    client_id: 2,
+                    surface_id: 2,
+                    x: 100,
+                    y: 120,
+                    width: 250,
+                    height: 120,
+                    pixels: vec![0x6008_0808; 250 * 120].into(),
+                    kind: LayerKind::Panel,
+                    argb: true,
+                    decoration: None,
+                    glass_regions: Arc::from([]),
+                    history: DamageHistory::default().after(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 250,
+                        height: 120,
+                    }),
+                    dmabuf: None,
+                    source_offset: (0, 0),
+                },
+            ]
+        };
+        let mut pixels = window_pixels(1);
+        let mut history = DamageHistory::default().after(whole);
+        let mut incremental = DesktopState::new(w, h);
+        incremental.set_layers(layers(Arc::clone(&pixels), history.clone()));
+        let mut backend = HeadlessBackend::new(w, h).unwrap();
+        incremental.render(&mut backend).unwrap();
+        // Client commits of a few pixels under the panel, at its edges,
+        // and outside it.
+        let commits = [
+            Rect {
+                x: 120,
+                y: 130,
+                width: 4,
+                height: 3,
+            },
+            Rect {
+                x: 58,
+                y: 78,
+                width: 6,
+                height: 6,
+            },
+            Rect {
+                x: 200,
+                y: 195,
+                width: 60,
+                height: 5,
+            },
+            Rect {
+                x: 5,
+                y: 5,
+                width: 10,
+                height: 10,
+            },
+        ];
+        for (step, commit) in commits.iter().enumerate() {
+            let changed = window_pixels(step as u32 + 7);
+            let mut next = pixels.to_vec();
+            for y in commit.y..commit.y + commit.height as i32 {
+                for x in commit.x..commit.x + commit.width as i32 {
+                    let i = (y * 260 + x) as usize;
+                    next[i] = changed[i];
+                }
+            }
+            pixels = next.into();
+            history = history.after(*commit);
+            incremental.set_layers(layers(Arc::clone(&pixels), history.clone()));
+            assert!(incremental.render(&mut backend).unwrap());
+            let mut full = DesktopState::new(w, h);
+            full.set_layers(layers(Arc::clone(&pixels), history.clone()));
+            let mut reference = HeadlessBackend::new(w, h).unwrap();
+            full.render(&mut reference).unwrap();
+            assert!(
+                backend.framebuffer() == reference.framebuffer(),
+                "commit {step} differs from a full redraw"
+            );
+        }
+        assert!(incremental.blur_partial_updates() >= 2);
     }
 
     #[test]

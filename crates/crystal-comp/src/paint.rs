@@ -65,6 +65,12 @@ impl Painter<'_> {
         }
     }
 
+    /// The software canvas: its live glass can be updated in part (see
+    /// `BlurCache::live_area`).
+    pub fn is_software(&self) -> bool {
+        matches!(self, Self::Software(_))
+    }
+
     pub fn set_clip(&mut self, rect: Rect) {
         match self {
             Self::Software(canvas) => canvas.set_clip(rect),

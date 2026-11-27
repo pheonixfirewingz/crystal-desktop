@@ -11,7 +11,7 @@
 use crate::path::{self, CornerRadii, InnerStroke};
 use crate::theme::rgb_luma;
 use crate::{
-    BlurCache, Canvas, Divider, LANES, MAX_BLUR_CACHE_ENTRIES, Rect, interpolate_argb, mix,
+    BlurCache, Canvas, Divider, HARD_BLUR_CACHE_ENTRIES, LANES, Rect, interpolate_argb, mix,
     rounded_coverage,
 };
 
@@ -389,7 +389,16 @@ impl Canvas<'_> {
         {
             return;
         }
-        let key = cache.blurred(self.pixels, self.width, target, radius, GLASS_SALT);
+        // A region the cache holds is updated only inside the clip, which
+        // the caller grew by the blur's reach (see `BlurCache::live_grid`);
+        // otherwise the whole region is blurred and drawn.
+        let mut area = target.intersect(self.clip).unwrap_or(target);
+        let key = if area != target && cache.holds_glass(target, radius) {
+            cache.partial_update(self.pixels, self.width, target, area, radius)
+        } else {
+            area = target;
+            cache.blurred(self.pixels, self.width, target, radius, GLASS_SALT)
+        };
         let mask = PreparedMask::new(rect, mask);
         let scale = saturation_scale(DEFAULT_SATURATION);
         let BlurCache {
@@ -399,23 +408,24 @@ impl Canvas<'_> {
             ..
         } = cache;
         let small = &entries[&key];
+        let x0 = area.x - target.x;
         let x_mode = if small.factor == 4 {
             RowX::Factor4 {
-                x0: 0,
-                width: target.width,
+                x0,
+                width: area.width,
             }
         } else {
-            small.column_taps(target.width, columns);
+            small.column_taps(x0, area.width, columns);
             RowX::Taps(columns)
         };
         lines.reset();
         let stride = self.width as usize;
-        for y in target.y..target.y + target.height as i32 {
+        for y in area.y..area.y + area.height as i32 {
             let (full_start, full_end) = mask.full_span(y);
             let row = tap(y - target.y, small.factor, small.height);
             let (upper, lower) = lines.pair(small.image(), x_mode, row);
-            let line = &mut self.pixels[y as usize * stride + target.x as usize..]
-                [..target.width as usize];
+            let line =
+                &mut self.pixels[y as usize * stride + area.x as usize..][..area.width as usize];
             let blurred = |index: usize| {
                 saturate_pixel(
                     crate::lerp_pixel(upper[index], lower[index], row.weight),
@@ -424,7 +434,7 @@ impl Canvas<'_> {
             };
             mask.compose_row(
                 line,
-                target.x,
+                area.x,
                 y,
                 (full_start, full_end),
                 blurred,
@@ -433,7 +443,7 @@ impl Canvas<'_> {
                 },
             );
         }
-        self.push_damage(target);
+        self.push_damage(area);
     }
 
     /// Composites the pre-blurred ¼-scale wallpaper `cache` inside `rect` and
@@ -698,14 +708,25 @@ fn tap(position: i32, factor: u32, length: u32) -> Tap {
 
 /// A region's frosted blur, kept at its reduced scale before saturation.
 pub(crate) struct SmallBlur {
-    pub(crate) signature: u64,
+    /// Signature of the full-size pixels last blurred whole; `None` once a
+    /// partial update has changed the blur since.
+    pub(crate) signature: Option<u64>,
     pub(crate) pixels: Vec<u32>,
+    /// The reduced-scale pixels before blurring, kept for glass so damage
+    /// can be re-blurred locally. Empty for plain blurs.
+    pub(crate) source: Vec<u32>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) factor: u32,
+    pub(crate) salt: u32,
+    pub(crate) last_used: u64,
 }
 
 impl SmallBlur {
+    pub(crate) fn is_glass(&self) -> bool {
+        self.salt == GLASS_SALT && !self.source.is_empty()
+    }
+
     fn image(&self) -> SmallImage<'_> {
         SmallImage {
             pixels: &self.pixels,
@@ -714,11 +735,12 @@ impl SmallBlur {
         }
     }
 
-    /// Fills `columns` with the horizontal taps of a `width`-pixel region.
-    pub(crate) fn column_taps(&self, width: u32, columns: &mut Vec<Tap>) {
+    /// Fills `columns` with the horizontal taps of `width` columns of the
+    /// region, starting at column `x0`.
+    pub(crate) fn column_taps(&self, x0: i32, width: u32, columns: &mut Vec<Tap>) {
         let image = self.image();
         columns.clear();
-        columns.extend((0..width as i32).map(|x| image.tap_x(x, self.factor)));
+        columns.extend((x0..x0 + width as i32).map(|x| image.tap_x(x, self.factor)));
     }
 
     /// Writes the full-size upsampled blur into `rect` of `pixels`.
@@ -736,7 +758,7 @@ impl SmallBlur {
                 width: rect.width,
             }
         } else {
-            self.column_taps(rect.width, columns);
+            self.column_taps(0, rect.width, columns);
             RowX::Taps(columns)
         };
         lines.reset();
@@ -754,6 +776,40 @@ impl SmallBlur {
     }
 }
 
+/// The reduced-scale block size and the box-pass half-width of a blur of
+/// `radius`. Three box passes of half-width r approximate a Gaussian; r =
+/// radius / factor / 2 keeps the visual radius near the configured one. At
+/// most 128 keeps `box_pass` lanes in range; that window is already wider
+/// than any region at reduced scale.
+fn blur_scale(radius: u32) -> (u32, usize) {
+    let factor = if radius >= 8 { 4 } else { 2 };
+    (factor, (radius / factor / 2).clamp(1, 128) as usize)
+}
+
+/// See [`BlurCache::live_grid`]. A changed block moves the blurred image
+/// by up to three box half-widths, and the bilinear upsampling reads one
+/// more reduced pixel on each side.
+pub(crate) fn live_grid(radius: u32) -> (u32, u32) {
+    let (factor, box_radius) = blur_scale(radius);
+    (factor, (3 * box_radius as u32 + 2) * factor)
+}
+
+/// Three horizontal and vertical box passes over `pixels` in place.
+fn blur_passes(
+    pixels: &mut [u32],
+    scratch: &mut Vec<u32>,
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    scratch.clear();
+    scratch.resize(pixels.len(), 0);
+    for _ in 0..3 {
+        box_pass(pixels, scratch, width, height, radius, true);
+        box_pass(scratch, pixels, width, height, radius, false);
+    }
+}
+
 impl BlurCache {
     /// Makes sure the cache holds the current blur of `rect` in `pixels`
     /// and returns its key. A cheap signature of the region decides whether
@@ -767,62 +823,144 @@ impl BlurCache {
         salt: u32,
     ) -> (i32, i32, u32, u32, u32) {
         let key = (rect.x, rect.y, rect.width, rect.height, radius);
+        let tick = self.tick;
+        self.tick += 1;
         let signature = region_signature(pixels, stride, rect, radius ^ salt);
-        if self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| entry.signature == signature)
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.signature == Some(signature)
         {
+            entry.last_used = tick;
             self.hits += 1;
             return key;
         }
-        if self.entries.len() >= MAX_BLUR_CACHE_ENTRIES && !self.entries.contains_key(&key) {
-            self.entries.clear();
+        if self.entries.len() >= HARD_BLUR_CACHE_ENTRIES && !self.entries.contains_key(&key) {
+            // Never evict a region already used this frame: its caller may
+            // have grown damage only around changes, relying on it.
+            let frame_start = self.frame_start;
+            self.entries
+                .retain(|_, entry| entry.last_used >= frame_start);
+            if self.entries.len() >= HARD_BLUR_CACHE_ENTRIES {
+                self.entries.clear();
+            }
         }
-        let factor = if radius >= 8 { 4 } else { 2 };
+        let (factor, box_radius) = blur_scale(radius);
         let width = rect.width.div_ceil(factor);
         let height = rect.height.div_ceil(factor);
-        let mut small = self
+        let (mut small, mut source) = self
             .entries
             .remove(&key)
-            .map(|entry| entry.pixels)
+            .map(|entry| (entry.pixels, entry.source))
             .unwrap_or_default();
         downsample_region(pixels, stride, rect, factor, &mut small);
-        // Three box passes of half-width r approximate a Gaussian; r =
-        // radius / factor / 2 keeps the visual radius near the configured one.
-        // At most 128 keeps `box_pass` lanes in range; that window is
-        // already wider than any region at reduced scale.
-        let box_radius = (radius / factor / 2).clamp(1, 128) as usize;
-        self.scratch.clear();
-        self.scratch.resize(small.len(), 0);
-        for _ in 0..3 {
-            box_pass(
-                &small,
-                &mut self.scratch,
-                width as usize,
-                height as usize,
-                box_radius,
-                true,
-            );
-            box_pass(
-                &self.scratch,
-                &mut small,
-                width as usize,
-                height as usize,
-                box_radius,
-                false,
-            );
+        source.clear();
+        if salt == GLASS_SALT {
+            source.extend_from_slice(&small);
         }
+        blur_passes(
+            &mut small,
+            &mut self.scratch,
+            width as usize,
+            height as usize,
+            box_radius,
+        );
         self.entries.insert(
             key,
             SmallBlur {
-                signature,
+                signature: Some(signature),
                 pixels: small,
+                source,
                 width,
                 height,
                 factor,
+                salt,
+                last_used: tick,
             },
         );
+        key
+    }
+
+    /// Updates the held glass blur of `rect` where `area` (inside it) was
+    /// redrawn: re-downsamples the blocks wholly inside `area`, then
+    /// re-blurs the reduced pixels `area` samples from a window padded by
+    /// three box half-widths, so the result matches a whole recompute.
+    pub(crate) fn partial_update(
+        &mut self,
+        pixels: &[u32],
+        stride: u32,
+        rect: Rect,
+        area: Rect,
+        radius: u32,
+    ) -> (i32, i32, u32, u32, u32) {
+        let key = (rect.x, rect.y, rect.width, rect.height, radius);
+        let tick = self.tick;
+        self.tick += 1;
+        self.partial_updates += 1;
+        let (_, box_radius) = blur_scale(radius);
+        let pad = 3 * box_radius as u32;
+        let BlurCache {
+            entries,
+            scratch,
+            window,
+            ..
+        } = self;
+        let entry = entries.get_mut(&key).expect("holds_glass checked");
+        let (factor, sw, sh) = (entry.factor, entry.width, entry.height);
+        // `area` relative to the region, and the blocks wholly inside it (an
+        // edge block counts whole when `area` reaches the region's edge).
+        let (ax0, ay0) = ((area.x - rect.x) as u32, (area.y - rect.y) as u32);
+        let (ax1, ay1) = (ax0 + area.width, ay0 + area.height);
+        let blocks = |start: u32, end: u32, length: u32| {
+            let first = start.div_ceil(factor);
+            let last = if end == length {
+                length.div_ceil(factor)
+            } else {
+                end / factor
+            };
+            (first, last.max(first))
+        };
+        downsample_blocks(
+            pixels,
+            stride,
+            rect,
+            factor,
+            blocks(ax0, ax1, rect.width),
+            blocks(ay0, ay1, rect.height),
+            &mut entry.source,
+            sw,
+        );
+        // Reduced pixels the upsampling of `area` reads, and the window
+        // whose box passes give them exactly.
+        let (wx0, wx1) = (
+            tap(ax0 as i32, factor, sw).first,
+            tap(ax1 as i32 - 1, factor, sw).second + 1,
+        );
+        let (wy0, wy1) = (
+            tap(ay0 as i32, factor, sh).first,
+            tap(ay1 as i32 - 1, factor, sh).second + 1,
+        );
+        let (sx0, sx1) = (wx0.saturating_sub(pad), (wx1 + pad).min(sw));
+        let (sy0, sy1) = (wy0.saturating_sub(pad), (wy1 + pad).min(sh));
+        let window_width = (sx1 - sx0) as usize;
+        window.clear();
+        for y in sy0..sy1 {
+            let start = (y * sw + sx0) as usize;
+            window.extend_from_slice(&entry.source[start..start + window_width]);
+        }
+        blur_passes(
+            window,
+            scratch,
+            window_width,
+            (sy1 - sy0) as usize,
+            box_radius,
+        );
+        let span = (wx1 - wx0) as usize;
+        for y in wy0..wy1 {
+            let from = (y - sy0) as usize * window_width + (wx0 - sx0) as usize;
+            let to = (y * sw + wx0) as usize;
+            entry.pixels[to..to + span].copy_from_slice(&window[from..from + span]);
+        }
+        entry.signature = None;
+        entry.last_used = tick;
         key
     }
 }
@@ -1092,28 +1230,53 @@ pub(crate) fn frosted_blur(source: &[u32], width: u32, height: u32, radius: u32)
 /// `output`, reusing its allocation. Edge blocks average only the pixels
 /// that exist.
 fn downsample_region(source: &[u32], stride: u32, rect: Rect, factor: u32, output: &mut Vec<u32>) {
-    let (width, height) = (rect.width, rect.height);
-    let (out_w, out_h) = (width.div_ceil(factor), height.div_ceil(factor));
+    let (out_w, out_h) = (rect.width.div_ceil(factor), rect.height.div_ceil(factor));
     output.clear();
-    output.reserve(out_w as usize * out_h as usize);
+    output.resize(out_w as usize * out_h as usize, 0);
+    downsample_blocks(
+        source,
+        stride,
+        rect,
+        factor,
+        (0, out_w),
+        (0, out_h),
+        output,
+        out_w,
+    );
+}
+
+/// [`downsample_region`] for the blocks `columns` × `rows` only, written
+/// into `output` (`out_w` blocks a row).
+#[allow(clippy::too_many_arguments)]
+fn downsample_blocks(
+    source: &[u32],
+    stride: u32,
+    rect: Rect,
+    factor: u32,
+    columns: (u32, u32),
+    rows: (u32, u32),
+    output: &mut [u32],
+    out_w: u32,
+) {
+    let (width, height) = (rect.width, rect.height);
     // Channel sums two to a word (`LANES`): a block holds at most 256
     // pixels (factor 16), so no 16-bit lane overflows.
     debug_assert!(factor <= 16);
     let full = Divider::new(factor * factor);
-    for y in 0..out_h {
-        let rows = (y * factor..((y + 1) * factor).min(height)).map(|sy| {
+    for y in rows.0..rows.1 {
+        let lines = (y * factor..((y + 1) * factor).min(height)).map(|sy| {
             let start = (rect.y as u32 + sy) as usize * stride as usize + rect.x as usize;
             &source[start..start + width as usize]
         });
-        let block_rows = rows.len() as u32;
-        let rows = rows.collect::<SmallRows>();
-        for x in 0..out_w {
+        let block_rows = lines.len() as u32;
+        let lines = lines.collect::<SmallRows>();
+        for x in columns.0..columns.1 {
             let (from, to) = (
                 (x * factor) as usize,
                 ((x + 1) * factor).min(width) as usize,
             );
             let (mut red_blue, mut alpha_green) = (0u32, 0u32);
-            for row in rows.iter() {
+            for row in lines.iter() {
                 for pixel in &row[from..to] {
                     red_blue += pixel & LANES;
                     alpha_green += (pixel >> 8) & LANES;
@@ -1132,7 +1295,7 @@ fn downsample_region(source: &[u32], stride: u32, rect: Rect, factor: u32, outpu
                 };
                 divider.pack(alpha_green, red_blue)
             };
-            output.push(pixel);
+            output[(y * out_w + x) as usize] = pixel;
         }
     }
 }
@@ -1293,6 +1456,107 @@ fn box_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame redrawn only in `BlurCache::live_area` around a change, with
+    /// a partial glass update, matches recomposing the whole region.
+    #[test]
+    fn partial_glass_update_matches_whole_recompose() {
+        let (width, height) = (300u32, 220u32);
+        let pattern = |seed: u32| -> Vec<u32> {
+            (0..width * height)
+                .map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    let v = (x * 7 + y * 13 + seed).wrapping_mul(2_654_435_761);
+                    0xff00_0000 | (v >> 8 & 0xff_ffff)
+                })
+                .collect()
+        };
+        let region = Rect {
+            x: 23,
+            y: 17,
+            width: 251,
+            height: 177,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let changes = [
+            Rect {
+                x: 140,
+                y: 90,
+                width: 3,
+                height: 2,
+            },
+            Rect {
+                x: 20,
+                y: 15,
+                width: 10,
+                height: 10,
+            },
+            Rect {
+                x: 265,
+                y: 185,
+                width: 20,
+                height: 20,
+            },
+            Rect {
+                x: 60,
+                y: 30,
+                width: 90,
+                height: 4,
+            },
+        ];
+        for radius in [28, 6] {
+            for (step, change) in changes.iter().enumerate() {
+                let mask = || GlassMask::Rounded { top: 12, bottom: 9 };
+                let mut base = pattern(1);
+                let mut frame = base.clone();
+                let mut cache = BlurCache::default();
+                let mut canvas = Canvas::new(&mut frame, width, height);
+                canvas.glass_backdrop(region, radius, mask(), &mut cache);
+                cache.end_frame(&[full]);
+                assert!(cache.holds_glass(region, radius));
+                // Change the pixels beneath the glass.
+                let changed = pattern(step as u32 + 5);
+                for y in change.y..change.y + change.height as i32 {
+                    for x in change.x..change.x + change.width as i32 {
+                        let i = (y as u32 * width + x as u32) as usize;
+                        base[i] = changed[i];
+                    }
+                }
+                let mut expected = base.clone();
+                let mut fresh = BlurCache::default();
+                Canvas::new(&mut expected, width, height).glass_backdrop(
+                    region,
+                    radius,
+                    mask(),
+                    &mut fresh,
+                );
+                let area = BlurCache::live_area(region, radius, *change).unwrap();
+                assert_ne!(area, region, "radius {radius} change {step}");
+                // Redraw the damage: the change and the grown glass area.
+                for redraw in [*change, area] {
+                    for y in redraw.y..redraw.y + redraw.height as i32 {
+                        for x in redraw.x..redraw.x + redraw.width as i32 {
+                            let i = (y as u32 * width + x as u32) as usize;
+                            frame[i] = base[i];
+                        }
+                    }
+                }
+                let mut canvas = Canvas::new(&mut frame, width, height);
+                canvas.set_clip(area);
+                canvas.glass_backdrop(region, radius, mask(), &mut cache);
+                assert_eq!(cache.partial_updates(), 1);
+                assert!(
+                    frame == expected,
+                    "radius {radius} change {step}: partial update differs"
+                );
+            }
+        }
+    }
 
     #[test]
     fn blur_preserves_flat_color_and_softens_edges() {

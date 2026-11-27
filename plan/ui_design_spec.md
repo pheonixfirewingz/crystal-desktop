@@ -229,9 +229,11 @@ and cards `window 2`.
   changes. At 1080p it costs about 0.5 MB.
 - **Live blur only where a window is underneath.** When a glass surface
   overlaps a window (a menu over an app, one window over another), that region
-  is blurred live, also at ¼ resolution, and only inside the damaged
-  rectangles. The rule from `CLAUDE.md` stands: when damage touches a blur
-  region, the whole region is recomposed.
+  is blurred live, also at ¼ resolution. The software renderer keeps each
+  live region's ¼-scale source, so damage inside a region is grown only by
+  the blur's reach (about 44 px at 28 px blur) and re-blurred there; the
+  result is bit-identical to recomposing the region. A region that is new,
+  has moved, or runs on the GPU is recomposed whole.
 - **The taskbar never needs live blur.** Tiled and maximized windows stop
   above it, so in practice it always sits over the wallpaper.
 

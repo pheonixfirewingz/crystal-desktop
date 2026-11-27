@@ -20,8 +20,9 @@ The higher priority wins a trade-off. Say so in the change description.
 - Timers only for real deadlines: clock minute, running animation,
   idle blank, restart backoff, capture delay. Otherwise wait with `None`.
 - Cross-thread wakeups use `crystal_sys::poll::Waker` (eventfd).
-- Draw only damage (`Canvas::set_clip`). A blur region touched by damage is
-  recomposed whole.
+- Draw only damage (`Canvas::set_clip`). Damage touching a live blur region
+  grows by the blur's reach (`BlurCache::live_area`); the region is
+  recomposed whole only when the cache does not hold it (new, moved, GPU).
 - Render only after the previous frame completes, and never while blanked
   or on an inactive VT. Do not commit unchanged content.
 - Sample status at most once a minute. Prefer inotify, D-Bus signals, and
