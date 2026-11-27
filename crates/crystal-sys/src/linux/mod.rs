@@ -113,6 +113,10 @@ pub mod fs {
         metadata.uid() == 0 && metadata.mode() & 0o022 == 0
     }
 
+    pub fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mut permissions = std::fs::metadata(path)?.permissions();

@@ -413,7 +413,11 @@ function topWin(n) {
   if (f && f.ws === n && !f.min) return f;
   return visible(n).sort((a, b) => b.z - a.z)[0] || null;
 }
-const rnd = r => ({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) });
+// Round edges, not sizes, so an odd width never pushes a far edge into a gap.
+const rnd = r => {
+  const x = Math.round(r.x), y = Math.round(r.y);
+  return { x, y, w: Math.max(1, Math.round(r.x + r.w) - x), h: Math.max(1, Math.round(r.y + r.h) - y) };
+};
 
 function dwindle(r, list, flip, G, depth) {
   if (!list.length) return;
@@ -476,6 +480,7 @@ const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'];
 function applyRect(w) {
   const r = w.rect, el = w.el;
   el.classList.toggle('flat', !!(w.fs || (w.max && floats(w))));
+  el.classList.toggle('fullscreen', !!w.fs);
   el.classList.toggle('is-float', !!w.float);
   el.style.zIndex = w.fs ? 500 : floats(w) ? 20 + (w.z % 400) : 1;
   const old = w.applied;

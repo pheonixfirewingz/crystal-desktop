@@ -575,7 +575,8 @@ pub fn rename_note(old_path: &Path, new_name: &str) -> io::Result<PathBuf> {
         return Err(io::Error::other("a file with that name already exists"));
     }
     if fs::symlink_metadata(old_path).is_ok() {
-        fs::rename(old_path, &new_path)?;
+        // Never replace a file that appeared after the check above.
+        fs::rename_noreplace(old_path, &new_path)?;
     }
     Ok(new_path)
 }

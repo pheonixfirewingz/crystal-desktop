@@ -74,6 +74,10 @@ pub mod fs {
         luna_gap!("object owner and POSIX write bits reported through std::fs::Metadata")
     }
 
+    pub fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        luna_gap!("create a symbolic link")
+    }
+
     pub fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
         luna_gap!("set POSIX execute permission bits on a file")
     }
@@ -863,6 +867,9 @@ pub mod route {
     impl Monitor {
         pub fn open() -> io::Result<Self> {
             luna_gap!("network link and address notifications")
+        }
+        pub fn links_only() -> io::Result<Self> {
+            luna_gap!("network link notifications")
         }
         pub fn changed(&mut self) -> io::Result<bool> {
             luna_gap!("draining network notifications")

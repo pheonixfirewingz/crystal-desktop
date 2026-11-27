@@ -997,6 +997,12 @@ pub enum RuntimeEvent {
         depressed: u32,
         locked: u32,
     },
+    /// `wl_keyboard.repeat_info`: repeats per second (zero: none) and the
+    /// delay before the first, in milliseconds.
+    RepeatInfo {
+        rate: i32,
+        delay: i32,
+    },
     Keymap(crate::event::Keymap),
     Frame {
         surface: SurfaceId,
@@ -2718,6 +2724,12 @@ impl WaylandRuntime {
                 let locked = reader.uint()?;
                 let _group = reader.uint()?;
                 return Ok(Some(RuntimeEvent::Modifiers { depressed, locked }));
+            }
+            (KEYBOARD, 5) => {
+                let mut reader = Reader::new(&message.body);
+                let rate = reader.int()?;
+                let delay = reader.int()?;
+                return Ok(Some(RuntimeEvent::RepeatInfo { rate, delay }));
             }
             (DATA_DEVICE, 0) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;

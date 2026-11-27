@@ -51,6 +51,7 @@ Native syscall names refer to `LUNA_SYSCALL_*` in
 | `fs::FileExt` (`read_exact_at`, `write_all_at`) | inner (SHM reads), nested (damage copies) | `pread`/`pwrite` | `IO_SUBMIT` with `IoOpcode::Read`/`Write`, an explicit `offset`, and no `io_flags::CURRENT_OFFSET` | Available natively; libc `pread`/`pwrite` not listed in the profile |
 | `fs::is_socket` | shell, refract (wpa_supplicant discovery) | `FileTypeExt::is_socket` | `object_kind::SOCKET` in `ObjectMetadata` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`) | Metadata kind exists; filesystem-named sockets do not |
 | `fs::is_executable`, `fs::set_executable` | lattice (running programs and AppImages) | `PermissionsExt::mode` (`& 0o111`), `chmod` adding `x` where `r` is set | `ObjectMetadata::mode` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`); no mode update | **Gap:** mode is readable, but no syscall changes it |
+| `fs::symlink` | lattice (copying, and moving across filesystems, trees that hold symbolic links) | `std::os::unix::fs::symlink` (`symlink(2)`) | Filesystem symbolic-link creation | **Gap:** no symbolic-link creation syscall yet |
 | `fs::is_root_owned_and_protected` | refract (trusting `sudo`, `pkexec`, and package managers only from root-owned, non-writable paths) | `MetadataExt::uid() == 0` and `mode() & 0o022 == 0` | Owner and mode in `ObjectMetadata` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`) | **Gap:** not reported through `std::fs::Metadata` yet |
 | `fs::statvfs` | refract (Storage panel capacity and mounted volumes) | `statvfs(2)` | Filesystem capacity query (total, free, and available bytes for a path) | **Gap:** no filesystem capacity query syscall yet |
 | `net::{UnixStream, UnixListener, UnixDatagram}` | wayland, inner, comp, shell, dbus, pulse, refract | `std::os::unix::net` | `SOCKET` syscall: `SocketCreate { domain: address_family::UNIX, socket_type: STREAM / DGRAM }`, `socket_flags::PAIR` for `pair()`, and `SocketControl` `Bind`/`Listen`/`Connect`/`Accept` | **Gap:** family constant exists, but there is no Unix address form or local transport (see below) |
@@ -196,8 +197,10 @@ power-transition syscalls.
 the compositor's built-in lock screen. LunaOS needs a user credential check.
 
 `route::{Monitor, links, hostname}` provides a pollable Linux rtnetlink
-subscription for link and IPv4/IPv6 address changes, a bounded interface
-snapshot via rtnetlink dumps, and the host name via `uname`.
+subscription for link and IPv4/IPv6 address changes (`Monitor::links_only`
+for link changes alone), a bounded interface snapshot via rtnetlink dumps,
+and the host name via `uname`. Wireless-extension events, which carry no
+link state, are dropped by a socket filter so they never wake the process.
 LunaOS needs equivalent snapshots and a network event stream.
 
 `alsa::{cards, set_playback_volume, set_playback_muted, set_capture_volume, set_capture_muted, ControlMonitor}`

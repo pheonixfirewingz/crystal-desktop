@@ -42,7 +42,7 @@ pub use client::{SurfaceId, SurfaceRoleSpec, SurfaceSpec, WireArg};
 use crystal_renderer::{Canvas, GlassRegion, Tokens};
 use crystal_sys::fd::BorrowedFd;
 pub use event::Breakpoint;
-use event::{InputState, Key, KeyEvent, LongPress, Modifiers, PointerButton};
+use event::{InputState, Key, KeyEvent, KeyRepeat, LongPress, Modifiers, PointerButton};
 use geom::{DamageList, Point, Scale, Size};
 use icon::IconCache;
 use layout::{Axis, layout_tree, natural_size, paint_tree};
@@ -1262,6 +1262,7 @@ pub fn run_with_options<A: App>(
     let mut buffer_long_press: Option<(SurfaceId, LongPress)> = None;
     let mut modifiers = Modifiers::default();
     let mut keymap: Option<event::Keymap> = None;
+    let mut key_repeat = KeyRepeat::<SurfaceId>::new();
     {
         let mut pending_actions = Vec::new();
         let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
@@ -1519,6 +1520,7 @@ pub fn run_with_options<A: App>(
                 RuntimeEvent::KeyboardEnter { surface }
                 | RuntimeEvent::KeyboardLeave { surface } => {
                     let focused = matches!(ev, RuntimeEvent::KeyboardEnter { .. });
+                    key_repeat.cancel();
                     let mut cx = UpdateCx::new(surface);
                     let redraw = app.on_keyboard_focus(focused, &mut cx);
                     if let Some(st) = surfaces.get_mut(&surface) {
@@ -1532,6 +1534,7 @@ pub fn run_with_options<A: App>(
                         st.input.set_modifiers(modifiers);
                     }
                 }
+                RuntimeEvent::RepeatInfo { rate, delay } => key_repeat.set_info(rate, delay),
                 RuntimeEvent::Keymap(next) => {
                     keymap = Some(next);
                 }
@@ -1662,25 +1665,11 @@ pub fn run_with_options<A: App>(
                     key,
                     pressed,
                 } => {
-                    let event = KeyEvent::with_keymap(key, pressed, modifiers, keymap.as_ref());
-                    let mut cx = UpdateCx::new(surface);
-                    let consumed = app.on_key(surface, &event, &mut cx);
-                    if let Some(redraw) = consumed
-                        && let Some(st) = surfaces.get_mut(&surface)
-                    {
-                        mark_one(st, redraw);
-                    }
-                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
-                    let msgs = match surfaces.get_mut(&surface) {
-                        Some(st) if consumed.is_none() => {
-                            st.input.key(&mut st.tree, Key::from_evdev(key), pressed)
-                        }
-                        _ => Vec::new(),
-                    };
-                    dispatch_messages(
+                    key_repeat.key(surface, key, pressed, Instant::now());
+                    dispatch_key(
                         &mut app,
                         surface,
-                        msgs,
+                        KeyEvent::with_keymap(key, pressed, modifiers, keymap.as_ref()),
                         &mut surfaces,
                         &mut pending_actions,
                         &mut running,
@@ -1770,6 +1759,21 @@ pub fn run_with_options<A: App>(
             let redraw = app.on_deadline(now, &mut cx);
             app_redraw = app_redraw.max(redraw);
             apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+        }
+
+        if let Some((surface, key)) = key_repeat.due(now) {
+            if surfaces.contains_key(&surface) {
+                dispatch_key(
+                    &mut app,
+                    surface,
+                    KeyEvent::with_keymap(key, true, modifiers, keymap.as_ref()),
+                    &mut surfaces,
+                    &mut pending_actions,
+                    &mut running,
+                );
+            } else {
+                key_repeat.cancel();
+            }
         }
 
         if let Some((surface, press)) = buffer_long_press
@@ -1941,6 +1945,9 @@ pub fn run_with_options<A: App>(
         if let Some((_, press)) = buffer_long_press {
             deadline = Some(deadline.map_or(press.deadline, |d| d.min(press.deadline)));
         }
+        if let Some(next) = key_repeat.deadline() {
+            deadline = Some(deadline.map_or(next, |d| d.min(next)));
+        }
         for st in surfaces.values() {
             if let Some(lp) = st.input.next_deadline() {
                 deadline = Some(deadline.map_or(lp, |d| d.min(lp)));
@@ -1980,6 +1987,31 @@ fn is_disconnect(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
     )
+}
+
+/// Offers a key event to the app, then (unless it consumed it) to the
+/// focused widget, and dispatches what the widget produced.
+fn dispatch_key<A: App>(
+    app: &mut A,
+    surface: SurfaceId,
+    event: KeyEvent,
+    surfaces: &mut BTreeMap<SurfaceId, SurfaceState<A::Msg>>,
+    pending_actions: &mut Vec<SurfaceAction>,
+    running: &mut bool,
+) {
+    let mut cx = UpdateCx::new(surface);
+    let consumed = app.on_key(surface, &event, &mut cx);
+    if let Some(redraw) = consumed
+        && let Some(st) = surfaces.get_mut(&surface)
+    {
+        mark_one(st, redraw);
+    }
+    apply_update_cx(cx, surfaces, pending_actions, running);
+    let msgs = match surfaces.get_mut(&surface) {
+        Some(st) if consumed.is_none() => st.input.key(&mut st.tree, event.key, event.pressed),
+        _ => Vec::new(),
+    };
+    dispatch_messages(app, surface, msgs, surfaces, pending_actions, running);
 }
 
 fn dispatch_messages<A: App>(

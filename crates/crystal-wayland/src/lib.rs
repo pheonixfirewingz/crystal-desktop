@@ -17,6 +17,10 @@ const RECEIVE_CHUNK: usize = 16 * 1024;
 
 pub const HEADER_LEN: usize = 8;
 pub const MAX_MESSAGE_LEN: usize = u16::MAX as usize;
+/// Descriptors a peer may have queued ahead of the messages that consume
+/// them. A peer that attaches descriptors to requests that take none would
+/// otherwise pin them here until the process runs out.
+pub const MAX_QUEUED_FDS: usize = 256;
 static TRACE_OUTER: AtomicBool = AtomicBool::new(false);
 static TRACE_INNER: AtomicBool = AtomicBool::new(false);
 
@@ -71,9 +75,19 @@ impl Decoder {
             max_fds_per_message,
         }
     }
-    pub fn push(&mut self, bytes: &[u8], fds: impl IntoIterator<Item = OwnedFd>) {
+    pub fn push(
+        &mut self,
+        bytes: &[u8],
+        fds: impl IntoIterator<Item = OwnedFd>,
+    ) -> Result<(), WireError> {
         self.bytes.extend_from_slice(bytes);
         self.fds.extend(fds);
+        if self.fds.len() > MAX_QUEUED_FDS {
+            // Close them now; the connection is unusable after this error.
+            self.fds.clear();
+            return Err(WireError::TooManyFds);
+        }
+        Ok(())
     }
 
     pub fn peek_header(&self) -> Result<Option<(u32, u16)>, WireError> {
@@ -418,8 +432,9 @@ impl Connection {
                 "truncated Wayland ancillary data",
             ));
         }
-        self.decoder.push(&self.scratch[..received.bytes], fds);
-        Ok(())
+        self.decoder
+            .push(&self.scratch[..received.bytes], fds)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
 
@@ -457,9 +472,9 @@ mod tests {
     fn fragmented_frame_waits_then_decodes() {
         let wire = encode(42, 3, &[1, 2, 3, 4]).unwrap();
         let mut d = Decoder::new(8);
-        d.push(&wire[..5], []);
+        d.push(&wire[..5], []).unwrap();
         assert!(d.next(0).unwrap().is_none());
-        d.push(&wire[5..], []);
+        d.push(&wire[5..], []).unwrap();
         let msg = d.next(0).unwrap().unwrap();
         assert_eq!(
             (msg.sender_id, msg.opcode, msg.body),
@@ -471,11 +486,11 @@ mod tests {
         let first = encode(7, 2, &[10, 20, 30, 40]).unwrap();
         for split in 0..=first.len() {
             let mut decoder = Decoder::new(1);
-            decoder.push(&first[..split], []);
+            decoder.push(&first[..split], []).unwrap();
             if split < first.len() {
                 assert!(decoder.next(0).unwrap().is_none());
             }
-            decoder.push(&first[split..], []);
+            decoder.push(&first[split..], []).unwrap();
             let message = decoder.next(0).unwrap().unwrap();
             assert_eq!((message.sender_id, message.opcode), (7, 2));
             assert_eq!(message.body, [10, 20, 30, 40]);
@@ -486,7 +501,7 @@ mod tests {
         let descriptor: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         let mut coalesced = first.clone();
         coalesced.extend_from_slice(&second);
-        decoder.push(&coalesced, [descriptor]);
+        decoder.push(&coalesced, [descriptor]).unwrap();
         let first_message = decoder.next(0).unwrap().unwrap();
         assert!(first_message.fds.is_empty());
         let second_message = decoder.next(1).unwrap().unwrap();
@@ -495,9 +510,20 @@ mod tests {
         assert!(decoder.next(0).unwrap().is_none());
     }
     #[test]
+    fn surplus_descriptors_are_bounded() {
+        let mut decoder = Decoder::new(1);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fds = (0..MAX_QUEUED_FDS).map(|_| OwnedFd::from(file.try_clone().unwrap()));
+        decoder.push(&[], fds).unwrap();
+        let extra = OwnedFd::from(file.try_clone().unwrap());
+        assert_eq!(decoder.push(&[], [extra]), Err(WireError::TooManyFds));
+        assert!(decoder.fds.is_empty());
+    }
+
+    #[test]
     fn rejects_bad_alignment() {
         let mut d = Decoder::new(0);
-        d.push(&[1, 0, 0, 0, 0, 0, 9, 0, 0], []);
+        d.push(&[1, 0, 0, 0, 0, 0, 9, 0, 0], []).unwrap();
         assert!(matches!(d.next(0), Err(WireError::UnalignedSize(9))));
     }
     #[test]

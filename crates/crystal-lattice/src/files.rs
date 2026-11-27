@@ -96,10 +96,9 @@ pub fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::Result<
     }
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "symbolic-link copying is not supported",
-        ));
+        // The link itself, never what it points at: a link out of the tree
+        // must not pull in (or loop over) files the user did not pick.
+        return fs::symlink(&fs::read_link(source)?, destination);
     }
     if metadata.is_dir() {
         fs::create_dir(destination)?;
@@ -345,7 +344,9 @@ pub fn delete_forever(path: &Path) -> io::Result<()> {
 
 pub fn copy_item(source: &Path, destination: &Path) -> io::Result<()> {
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if fs::metadata(source)?.is_dir()
+    // A symbolic link is copied as a link, so only a real directory can
+    // end up inside itself.
+    if fs::symlink_metadata(source)?.is_dir()
         && fs::canonicalize(parent)?.starts_with(fs::canonicalize(source)?)
     {
         return Err(io::Error::new(
@@ -429,6 +430,38 @@ mod tests {
         assert_eq!(fs::read(first.join("nested/file.txt")).unwrap(), b"copied");
         assert_ne!(first, second);
         assert_eq!(second.file_name().unwrap(), "source (2)");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copies_symbolic_links_as_links() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("project");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("src/main.rs"), b"fn main() {}").unwrap();
+        fs::symlink(Path::new("src/main.rs"), &source.join("entry")).unwrap();
+        fs::symlink(Path::new("/nonexistent/target"), &source.join("dangling")).unwrap();
+        fs::symlink(Path::new(".."), &source.join("up")).unwrap();
+        let copy = root.join("copy");
+        copy_item(&source, &copy).unwrap();
+        assert_eq!(fs::read(copy.join("entry")).unwrap(), b"fn main() {}");
+        assert_eq!(
+            fs::read_link(copy.join("dangling")).unwrap(),
+            Path::new("/nonexistent/target")
+        );
+        // The link to the parent is copied, not followed.
+        assert!(
+            fs::symlink_metadata(copy.join("up"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A link to a folder can be copied into that folder.
+        let link = root.join("to-src");
+        fs::symlink(&source.join("src"), &link).unwrap();
+        copy_item(&link, &source.join("src/to-src")).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 

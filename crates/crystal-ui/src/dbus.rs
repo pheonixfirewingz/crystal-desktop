@@ -181,68 +181,103 @@ fn serve_notifications(
         {
             continue;
         }
-        let destination = message.text(FIELD_SENDER).unwrap_or("");
-        match message.text(FIELD_MEMBER).unwrap_or("") {
-            "Notify" => {
+        unwoken |=
+            handle_notification_call(stream, &mut serial, &message, sender, filter, &mut next_id)?;
+    }
+}
+
+/// Answers one call on `/org/freedesktop/Notifications`, returning whether
+/// it queued an event for the shell. Malformed arguments from a client get
+/// an `InvalidArgs` error; only bus failures end the service.
+fn handle_notification_call(
+    stream: &UnixStream,
+    serial: &mut u32,
+    message: &WireMessage,
+    sender: &Sender<NotificationEvent>,
+    filter: &NotificationFilter,
+    next_id: &mut u32,
+) -> io::Result<bool> {
+    let destination = message.text(FIELD_SENDER).unwrap_or("");
+    let invalid = |stream, serial: &mut u32, what: &str| {
+        send_error(
+            stream,
+            serial,
+            message,
+            destination,
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            what,
+        )
+    };
+    match message.text(FIELD_MEMBER).unwrap_or("") {
+        "Notify" => {
+            let parsed = (|| -> io::Result<_> {
                 let mut body = BodyReader::new(&message.body);
                 let app = body.string()?.to_owned();
                 let replaces = body.uint()?;
                 let _icon = body.string()?;
                 let summary = body.string()?.to_owned();
                 let notification_body = body.string()?.to_owned();
-                let progress = notification_progress(&message.body);
-                let id = if replaces == 0 {
-                    let id = next_id;
-                    next_id = next_id.wrapping_add(1).max(1);
-                    id
-                } else {
-                    replaces
-                };
-                if filter.allows(&app) {
-                    let _ = sender.send(NotificationEvent::Show {
-                        id,
-                        app,
-                        summary,
-                        body: notification_body,
-                        progress,
-                    });
-                    unwoken = true;
-                }
-                send_return(
-                    stream,
-                    &mut serial,
-                    &message,
-                    destination,
-                    "u",
-                    &u32_body(id),
-                )?;
+                Ok((app, replaces, summary, notification_body))
+            })();
+            let Ok((app, replaces, summary, notification_body)) = parsed else {
+                invalid(stream, serial, "Malformed Notify arguments")?;
+                return Ok(false);
+            };
+            let progress = notification_progress(&message.body);
+            let id = if replaces == 0 {
+                let id = *next_id;
+                *next_id = next_id.wrapping_add(1).max(1);
+                id
+            } else {
+                replaces
+            };
+            let mut queued = false;
+            if filter.allows(&app) {
+                let _ = sender.send(NotificationEvent::Show {
+                    id,
+                    app,
+                    summary,
+                    body: notification_body,
+                    progress,
+                });
+                queued = true;
             }
-            "CloseNotification" => {
-                let id = BodyReader::new(&message.body).uint()?;
-                let _ = sender.send(NotificationEvent::Close { id });
-                unwoken = true;
-                send_return(stream, &mut serial, &message, destination, "", &[])?;
-                send_notification_closed(stream, &mut serial, id, 3)?;
+            send_return(stream, serial, message, destination, "u", &u32_body(id))?;
+            Ok(queued)
+        }
+        "CloseNotification" => {
+            let Ok(id) = BodyReader::new(&message.body).uint() else {
+                invalid(stream, serial, "Malformed CloseNotification arguments")?;
+                return Ok(false);
+            };
+            let _ = sender.send(NotificationEvent::Close { id });
+            send_return(stream, serial, message, destination, "", &[])?;
+            send_notification_closed(stream, serial, id, 3)?;
+            Ok(true)
+        }
+        "GetCapabilities" => {
+            let body = string_array_body(&["body"]);
+            send_return(stream, serial, message, destination, "as", &body)?;
+            Ok(false)
+        }
+        "GetServerInformation" => {
+            let mut body = Vec::new();
+            for value in ["Crystal", "Crystal Desktop", "0.1.0", "1.2"] {
+                put_string(&mut body, value);
             }
-            "GetCapabilities" => {
-                let body = string_array_body(&["body"]);
-                send_return(stream, &mut serial, &message, destination, "as", &body)?;
-            }
-            "GetServerInformation" => {
-                let mut body = Vec::new();
-                for value in ["Crystal", "Crystal Desktop", "0.1.0", "1.2"] {
-                    put_string(&mut body, value);
-                }
-                send_return(stream, &mut serial, &message, destination, "ssss", &body)?;
-            }
-            _ => send_error(
+            send_return(stream, serial, message, destination, "ssss", &body)?;
+            Ok(false)
+        }
+        _ => {
+            send_error(
                 stream,
-                &mut serial,
-                &message,
+                serial,
+                message,
                 destination,
                 "org.freedesktop.DBus.Error.UnknownMethod",
                 "Unknown notification method",
-            )?,
+            )?;
+            Ok(false)
         }
     }
 }
@@ -632,6 +667,87 @@ fn short() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_notify_gets_an_error_and_the_service_keeps_running() {
+        let (service, client) = UnixStream::pair().unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        let filter = NotificationFilter::default();
+        let (mut serial, mut next_id) = (1, 1);
+        let call = |member: &str, body: Vec<u8>| WireMessage {
+            kind: METHOD_CALL,
+            serial: 7,
+            fields: HashMap::from([
+                (FIELD_MEMBER, FieldValue::Text(member.into())),
+                (FIELD_SENDER, FieldValue::Text(":1.42".into())),
+            ]),
+            body,
+        };
+        // A Notify carrying only a uint, and a non-UTF-8 summary.
+        for body in [vec![1, 0, 0, 0], {
+            let mut body = Vec::new();
+            put_string(&mut body, "app");
+            put_u32(&mut body, 4, 0);
+            put_string(&mut body, "");
+            body.extend([2, 0, 0, 0, 0xff, 0xfe, 0]);
+            body
+        }] {
+            let queued = handle_notification_call(
+                &service,
+                &mut serial,
+                &call("Notify", body),
+                &sender,
+                &filter,
+                &mut next_id,
+            )
+            .unwrap();
+            assert!(!queued);
+            let reply = read_message(&mut &client).unwrap();
+            assert_eq!(reply.kind, ERROR);
+            assert_eq!(
+                reply.text(FIELD_ERROR_NAME),
+                Some("org.freedesktop.DBus.Error.InvalidArgs")
+            );
+        }
+        assert!(
+            handle_notification_call(
+                &service,
+                &mut serial,
+                &call("CloseNotification", Vec::new()),
+                &sender,
+                &filter,
+                &mut next_id,
+            )
+            .is_ok()
+        );
+        assert_eq!(read_message(&mut &client).unwrap().kind, ERROR);
+        assert!(events.try_recv().is_err());
+
+        // A well-formed one afterwards still shows.
+        let mut body = Vec::new();
+        for text in ["Onyx", ""] {
+            put_string(&mut body, text);
+            if text == "Onyx" {
+                put_u32(&mut body, 4, 0);
+            }
+        }
+        put_string(&mut body, "Done");
+        put_string(&mut body, "Build finished");
+        let queued = handle_notification_call(
+            &service,
+            &mut serial,
+            &call("Notify", body),
+            &sender,
+            &filter,
+            &mut next_id,
+        )
+        .unwrap();
+        assert!(queued);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(NotificationEvent::Show { id: 1, .. })
+        ));
+    }
 
     #[test]
     fn method_call_header_and_body_round_trip() {

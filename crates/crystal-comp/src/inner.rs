@@ -4528,7 +4528,13 @@ fn dispatch(
                 let stride = reader.int()?;
                 let format = reader.uint()?;
                 ensure_new_id(objects, id)?;
-                if offset < 0 || width <= 0 || height <= 0 || stride < width * 4 || format > 1 {
+                // 64-bit: `width * 4` must not wrap to pass a short stride.
+                if offset < 0
+                    || width <= 0
+                    || height <= 0
+                    || i64::from(stride) < i64::from(width) * 4
+                    || format > 1
+                {
                     return Err(protocol_error("invalid SHM buffer geometry"));
                 }
                 let bytes = (height as usize)
@@ -8235,31 +8241,35 @@ fn centered_position(area: Rect, size: (u32, u32), index: i32) -> (i32, i32) {
     (x.max(area.x), y.max(area.y) + Theme::TITLEBAR_HEIGHT as i32)
 }
 
+/// Popup `(x, y, width, height)` from its positioner. Every value is the
+/// client's, so the sums saturate instead of overflowing.
 fn popup_geometry(positioner: &PositionerState) -> (i32, i32, i32, i32) {
     let (width, height) = positioner.size.unwrap_or((1, 1));
     let (rect_x, rect_y, rect_width, rect_height) = positioner.anchor_rect.unwrap_or((0, 0, 1, 1));
     let anchor_x = match positioner.anchor {
         1 | 4 | 6 => rect_x,
-        2 | 7 => rect_x + rect_width / 2,
-        3 | 5 | 8 => rect_x + rect_width,
+        2 | 7 => rect_x.saturating_add(rect_width / 2),
+        3 | 5 | 8 => rect_x.saturating_add(rect_width),
         _ => rect_x,
     };
     let anchor_y = match positioner.anchor {
         1..=3 => rect_y,
-        4 | 5 => rect_y + rect_height / 2,
-        6..=8 => rect_y + rect_height,
+        4 | 5 => rect_y.saturating_add(rect_height / 2),
+        6..=8 => rect_y.saturating_add(rect_height),
         _ => rect_y,
     };
     let x = match positioner.gravity {
-        1 | 4 | 6 => anchor_x - width,
-        2 | 7 => anchor_x - width / 2,
+        1 | 4 | 6 => anchor_x.saturating_sub(width),
+        2 | 7 => anchor_x.saturating_sub(width / 2),
         _ => anchor_x,
-    } + positioner.offset.0;
+    }
+    .saturating_add(positioner.offset.0);
     let y = match positioner.gravity {
-        1..=3 => anchor_y - height,
-        4 | 5 => anchor_y - height / 2,
+        1..=3 => anchor_y.saturating_sub(height),
+        4 | 5 => anchor_y.saturating_sub(height / 2),
         _ => anchor_y,
-    } + positioner.offset.1;
+    }
+    .saturating_add(positioner.offset.1);
     (x, y, width, height)
 }
 
@@ -11335,6 +11345,61 @@ mod tests {
         // Nothing drawn keeps one transparent pixel.
         let (empty, _, bounds) = read_trimmed(&trim_buffer(&[]), shape, full, None, None).unwrap();
         assert_eq!((&*empty, bounds), (&[0u32][..], rect(0, 0, 1, 1)));
+    }
+
+    #[test]
+    fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let thread = std::thread::spawn(move || {
+            serve_client(
+                server_stream,
+                9,
+                false,
+                ClientShared {
+                    bell: Arc::default(),
+                    surfaces: Arc::default(),
+                    presentation: Arc::default(),
+                    presented_at: Arc::default(),
+                    keymap: Arc::default(),
+                    output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    input: Arc::default(),
+                    clipboard: Arc::default(),
+                    theme: Arc::default(),
+                    gpu: GpuShared::default(),
+                    a11y: Arc::default(),
+                },
+            )
+        });
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        client
+            .send(
+                2,
+                0,
+                Arguments::new().uint(2).string("wl_shm").uint(1).new_id(3),
+            )
+            .unwrap();
+        let file = memfd().unwrap();
+        file.set_len(64).unwrap();
+        client
+            .send_fd(3, 0, Arguments::new().new_id(4).int(64), file.as_fd())
+            .unwrap();
+        // width * 4 wraps to 0 in 32 bits, so a 4-byte stride once passed.
+        client
+            .send(
+                4,
+                0,
+                Arguments::new()
+                    .new_id(5)
+                    .int(0)
+                    .int(0x4000_0000)
+                    .int(1)
+                    .int(4)
+                    .uint(1),
+            )
+            .unwrap();
+        let error = thread.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("SHM buffer geometry"), "{error}");
     }
 
     #[test]

@@ -27,6 +27,17 @@ session at 1280×720 and 1920×1080 with animations off.
 | R4 | Medium | Both | No minimum window size; tiles can be narrower than the sidebar |
 | R5 | Medium | Framework | Breakpoints come only from the output, never the window width |
 
+## Status (2026-11-27)
+
+- Fixed: 1 (titles are clipped to the uncovered part of their title bar),
+  2 (titles are clipped to their column and cut with a measured ellipsis),
+  3 (focused client-decorated tiles get the accent ring; they stay square
+  with no server shadow), 4 (floating a tile glides), 7 (dwindle and snap
+  rectangles round edges, not sizes, in the compositor and the demo),
+  5 (focused demo windows keep the top rim), 6 (demo fullscreen drops the
+  title bar, ring, and shadow).
+- Open: R1–R5 (no minimum window size, output-only breakpoints).
+
 ## 1. High — window titles render above shell overlays
 
 All window title labels are collected and drawn after the scene, including

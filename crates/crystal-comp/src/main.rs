@@ -267,6 +267,13 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// A launched app with its exit descriptor (none if the platform has no
+/// exit notifier; it is then reaped on the next wakeup).
+fn with_exit_notifier(child: Child) -> (Child, Option<OwnedFd>) {
+    let exited = crystal_sys::process::exit_notifier(&child).ok();
+    (child, exited)
+}
+
 /// A session child and a descriptor that becomes readable when it exits.
 struct SessionChild {
     child: Child,
@@ -421,7 +428,7 @@ impl ShellSupervisor {
 
     fn supervise(&mut self, inner: &InnerServer, options: &Options) {
         if let Some(process) = self.process.as_mut()
-            && process.child.try_wait().ok().flatten().is_some()
+            && !matches!(process.child.try_wait(), Ok(None))
         {
             if process.was_stable() {
                 self.backoff = SHELL_BACKOFF_START;
@@ -566,7 +573,7 @@ impl ConsumerSupervisor {
 
     fn supervise(&mut self, inner: &InnerServer) {
         if let Some(process) = self.process.as_mut()
-            && process.child.try_wait().ok().flatten().is_some()
+            && !matches!(process.child.try_wait(), Ok(None))
         {
             if process.was_stable() {
                 self.backoff = SHELL_BACKOFF_START;
@@ -1107,7 +1114,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     } else {
         spawn_debug_apps(&inner, options)?
     };
-    let mut launched = Vec::<Child>::new();
+    // Apps started for shortcuts, each with a descriptor that becomes
+    // readable when it exits, so an idle loop wakes to reap it.
+    let mut launched = Vec::<(Child, Option<OwnedFd>)>::new();
     let mut scenario = Scenario {
         options,
         applied: false,
@@ -1135,6 +1144,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         None => InputScript::default(),
     };
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
+    lock_screen.set_layout(&config.current().keyboard_layout);
     if options.insecure_dev_consumers {
         eprintln!(
             "WARNING: --insecure-dev-consumers: accessibility consumers and Crystal apps are \
@@ -1180,6 +1190,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
+            lock_screen.set_layout(&config.current().keyboard_layout);
             for consumer in &mut consumers {
                 let wanted = consumers_wanted(config.current(), consumer.kind);
                 consumer.set_wanted(&inner, wanted);
@@ -1198,11 +1209,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if desktop_client
             .as_mut()
-            .is_some_and(|process| process.child.try_wait().ok().flatten().is_some())
+            .is_some_and(|process| !matches!(process.child.try_wait(), Ok(None)))
         {
             desktop_client = None;
         }
-        launched.retain_mut(|child| child.try_wait().ok().flatten().is_none());
+        // Kept only while still running: an error (already reaped) drops it
+        // too, or its readable exit descriptor would spin the loop.
+        launched.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
         if let Some(keymap) = backend.take_keymap() {
             inner.set_keymap(keymap.format, keymap.fd, keymap.size);
         }
@@ -1227,7 +1240,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             );
             command.envs(client_env(&inner));
             match crystal_sys::process::spawn(&mut command) {
-                Ok(child) => launched.push(child),
+                Ok(child) => launched.push(with_exit_notifier(child)),
                 Err(error) => eprintln!("failed to launch terminal for Super+Q/T: {error}"),
             }
         }
@@ -1238,7 +1251,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 command.arg("--no-animations");
             }
             match crystal_sys::process::spawn(&mut command) {
-                Ok(child) => launched.push(child),
+                Ok(child) => launched.push(with_exit_notifier(child)),
                 Err(error) => eprintln!("failed to launch Lattice for Super+E: {error}"),
             }
         }
@@ -1246,7 +1259,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             let mut command = browser_command(config.current().preference("default_browser", ""));
             command.envs(client_env(&inner));
             match crystal_sys::process::spawn(&mut command) {
-                Ok(child) => launched.push(child),
+                Ok(child) => launched.push(with_exit_notifier(child)),
                 Err(error) => eprintln!("failed to launch default browser for Super+B: {error}"),
             }
         }
@@ -1545,6 +1558,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             debug_children
                 .iter()
                 .map(|process| PollFd::readable(process.exited.as_fd())),
+        );
+        fds.extend(
+            launched
+                .iter()
+                .filter_map(|(_, exited)| exited.as_ref())
+                .map(|exited| PollFd::readable(exited.as_fd())),
         );
         crystal_sys::poll::wait(&mut fds, timeout)?;
     }

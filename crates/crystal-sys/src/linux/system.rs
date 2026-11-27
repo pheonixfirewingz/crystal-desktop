@@ -135,6 +135,25 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
     Ok(list)
 }
 
+/// A NUL-separated `/proc/PID/cmdline` as one space-separated line of at
+/// most 240 bytes, cut on a character boundary.
+fn format_cmdline(bytes: &[u8]) -> String {
+    const MAX: usize = 240;
+    let mut text = String::with_capacity(bytes.len().min(MAX));
+    for part in bytes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&String::from_utf8_lossy(part));
+        if text.len() >= MAX {
+            // Arguments may be non-ASCII (or lossy U+FFFD): never split one.
+            text.truncate(text.floor_char_boundary(MAX));
+            break;
+        }
+    }
+    text
+}
+
 /// Detailed process table for Quartz (Task Manager). Reuses scratch buffers
 /// across `/proc` entries and only opens `/proc/<pid>/io` for the current
 /// user's processes (avoiding hundreds of guaranteed `EACCES` syscalls).
@@ -199,21 +218,8 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             continue;
         };
 
-        let cmdline = if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok()
-            && !cmd_bytes.is_empty()
-        {
-            let mut text = String::with_capacity(cmd_bytes.len().min(240));
-            for part in cmd_bytes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(&String::from_utf8_lossy(part));
-                if text.len() >= 240 {
-                    text.truncate(240);
-                    break;
-                }
-            }
-            text
+        let cmdline = if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok() {
+            format_cmdline(&cmd_bytes)
         } else {
             String::new()
         };
@@ -607,7 +613,22 @@ pub fn system_summary() -> io::Result<SystemSummary> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_appimage_fuse_helper;
+    use super::{format_cmdline, is_appimage_fuse_helper};
+
+    #[test]
+    fn cmdline_is_joined_and_cut_on_a_char_boundary() {
+        assert_eq!(format_cmdline(b"sleep\0five\0\0"), "sleep five");
+        assert_eq!(format_cmdline(b""), "");
+        // 239 ASCII bytes then a two-byte character straddling byte 240.
+        let mut long = vec![b'a'; 239];
+        long.extend_from_slice("é tail".as_bytes());
+        let text = format_cmdline(&long);
+        assert_eq!(text.len(), 239);
+        // Invalid UTF-8 becomes a three-byte U+FFFD across the limit.
+        let mut lossy = vec![b'b'; 238];
+        lossy.push(0xff);
+        assert_eq!(format_cmdline(&lossy).len(), 238);
+    }
 
     #[test]
     fn detects_appimage_fuse_helpers_without_matching_payloads() {

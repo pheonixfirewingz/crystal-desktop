@@ -630,8 +630,10 @@ impl Shell {
     }
 
     fn reap_children(&mut self) {
+        // An error (already reaped) drops the child too, or its readable
+        // exit descriptor would wake the loop forever.
         self.children
-            .retain_mut(|(child, _)| child.try_wait().ok().flatten().is_none());
+            .retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
     }
 
     fn save_quick(&mut self, change: impl FnOnce(&mut QuickSettings)) {
@@ -3464,8 +3466,10 @@ fn main() -> Result<()> {
         output: (0, 0),
         radios: (!deterministic).then(radios::Radios::open),
         tray: (!deterministic).then(tray::Tray::open),
+        // Only "is a wired link up" is shown, so address events (IPv6
+        // lifetime refreshes every few dozen seconds) must not wake it.
         route_status: (!deterministic)
-            .then(|| crystal_sys::route::Monitor::open().ok())
+            .then(|| crystal_sys::route::Monitor::links_only().ok())
             .flatten(),
         status: Status::read(),
         uevents: (!deterministic)

@@ -879,11 +879,24 @@ impl DesktopState {
         };
         painter.set_clip(full);
         if let Some(font) = self.font.as_mut() {
+            // Fit titles once per frame, not once per damage rectangle.
+            let labels: Vec<_> = labels
+                .into_iter()
+                .map(|(x, y, title, width, color, visible)| {
+                    (
+                        x,
+                        y,
+                        fit_text(font, &title, TITLE_SIZE, width),
+                        color,
+                        visible,
+                    )
+                })
+                .collect();
             for rect in &damage {
                 for (x, y, title, color, visible) in &labels {
                     for piece in visible {
                         if let Some(clip) = rect.intersect(*piece) {
-                            painter.text(font, clip, *x, *y, title, *color, 13);
+                            painter.text(font, clip, *x, *y, title, *color, TITLE_SIZE);
                         }
                     }
                 }
@@ -1251,7 +1264,7 @@ impl DesktopState {
     /// the part of the title bar no higher layer covers. Titles are drawn
     /// after the layers, so without it a lower window's title would show
     /// through the windows above it.
-    fn decoration_labels(&self) -> Vec<(i32, i32, String, u32, Vec<Rect>)> {
+    fn decoration_labels(&self) -> Vec<(i32, i32, String, i32, u32, Vec<Rect>)> {
         if self.switcher.is_some() || self.lock_screen.is_some() {
             return Vec::new();
         }
@@ -1276,15 +1289,25 @@ impl DesktopState {
                     decoration.minimize.x
                 };
                 let available = (controls_left - title_x - 8).max(0);
-                let max_chars = (available / 7) as usize;
-                let visible = uncovered(&self.layers[idx + 1..], decoration.titlebar);
+                // The title never paints past its column into the controls.
+                let column = Rect {
+                    x: title_x,
+                    y: decoration.titlebar.y,
+                    width: available as u32,
+                    height: decoration.titlebar.height,
+                };
+                let visible: Vec<Rect> = uncovered(&self.layers[idx + 1..], decoration.titlebar)
+                    .into_iter()
+                    .filter_map(|piece| piece.intersect(column))
+                    .collect();
                 if visible.is_empty() {
                     return None;
                 }
                 Some((
                     title_x,
                     decoration.titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 14) / 2,
-                    metadata.title.chars().take(max_chars).collect(),
+                    metadata.title.clone(),
+                    available,
                     if metadata.focused {
                         self.tokens.text
                     } else {
@@ -1518,6 +1541,21 @@ impl DesktopState {
                     } else {
                         painter.rounded_border(decoration.frame, radius, 1, tokens.edge);
                     }
+                } else if metadata.focused
+                    && metadata.tiled
+                    && metadata.client_decorated
+                    && !metadata.maximized
+                    && !metadata.fullscreen
+                    && !metadata.flat
+                {
+                    // A client-drawn tile still shows which tile has focus
+                    // (the spec's 1.5 px accent ring), over its own edge.
+                    painter.rounded_border_corners(
+                        rect,
+                        CornerRadii::uniform(radius as f32),
+                        1.5,
+                        tokens.accent,
+                    );
                 }
                 continue;
             }
@@ -2665,10 +2703,62 @@ pub fn render_desktop<B: Backend>(backend: &mut B) -> io::Result<()> {
     DesktopState::new(w, h).render(backend).map(|_| ())
 }
 
+/// Pixel size of server-drawn window titles.
+const TITLE_SIZE: u16 = 13;
+
+/// `text` cut on a character boundary with an ellipsis so it measures at
+/// most `width` pixels at `size`.
+fn fit_text(font: &mut SoftwareFont, text: &str, size: u16, width: i32) -> String {
+    if font.measure(text, size) <= width {
+        return text.to_owned();
+    }
+    let room = width - font.measure("…", size);
+    if room <= 0 {
+        return String::new();
+    }
+    // The longest prefix that fits, by binary search over char boundaries.
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
+    let (mut low, mut high) = (0, ends.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if font.measure(&text[..ends[mid - 1]], size) <= room {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if low == 0 {
+        return String::new();
+    }
+    format!("{}…", text[..ends[low - 1]].trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crystal_renderer::GlassKind;
+
+    #[test]
+    fn titles_fit_their_column_with_an_ellipsis() {
+        let Ok(mut font) = SoftwareFont::open_default() else {
+            return;
+        };
+        let title = "Refract — Settings — Appearance — Wallpaper";
+        let full = font.measure(title, TITLE_SIZE);
+        assert_eq!(fit_text(&mut font, title, TITLE_SIZE, full), title);
+        for width in [0, 4, 30, 90, full / 2, full - 1] {
+            let fitted = fit_text(&mut font, title, TITLE_SIZE, width);
+            assert!(
+                font.measure(&fitted, TITLE_SIZE) <= width,
+                "{width}: {fitted}"
+            );
+            assert!(fitted.is_empty() || fitted.ends_with('…'), "{fitted}");
+        }
+        // Wide glyphs: a per-character width guess would overflow here.
+        let wide = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        let fitted = fit_text(&mut font, wide, TITLE_SIZE, 120);
+        assert!(font.measure(&fitted, TITLE_SIZE) <= 120);
+    }
 
     #[test]
     fn deterministic_headless_frame() {
@@ -3175,6 +3265,46 @@ mod tests {
                 height: 14
             }]
         );
+    }
+
+    #[test]
+    fn focused_client_decorated_tile_gets_the_accent_ring() {
+        let frame = |focused: bool| {
+            let mut desktop = DesktopState::new(200, 200);
+            desktop.set_accent(Some(0x00ff_0000));
+            desktop.set_layers(vec![
+                solid_wallpaper(200, 200, 0xff10_2030),
+                SurfaceLayer {
+                    client_id: 2,
+                    surface_id: 1,
+                    x: 40,
+                    y: 60,
+                    width: 100,
+                    height: 80,
+                    pixels: vec![0xff00_0000; 8000].into(),
+                    kind: LayerKind::Application,
+                    argb: false,
+                    decoration: Some(DecorationMetadata {
+                        buffer_size: Some((100, 80)),
+                        client_decorated: true,
+                        tiled: true,
+                        focused,
+                        ..DecorationMetadata::default()
+                    }),
+                    glass_regions: Arc::from([]),
+                    history: DamageHistory::default(),
+                    dmabuf: None,
+                    source_offset: (0, 0),
+                },
+            ]);
+            let mut backend = HeadlessBackend::new(200, 200).unwrap();
+            desktop.render(&mut backend).unwrap();
+            // The middle of the window's left edge.
+            backend.framebuffer()[100 * 200 + 40]
+        };
+        let red = |pixel: u32| (pixel >> 16) & 0xff;
+        assert!(red(frame(true)) > 0x80, "{:08x}", frame(true));
+        assert_eq!(frame(false), 0xff00_0000);
     }
 
     fn solid_wallpaper(width: u32, height: u32, color: u32) -> SurfaceLayer {

@@ -643,7 +643,7 @@ impl Refract {
                     concat!("Version ", env!("CARGO_PKG_VERSION")),
                 ),
                 group(vec![
-                    shown("System", std::env::consts::OS),
+                    shown("System", system_name(std::env::consts::OS)),
                     shown("Display", self.hardware.display()),
                     shown("Memory", "128 MB ceiling at 1080p"),
                     shown("Licence", "GPL-3.0-or-later"),
@@ -663,5 +663,15 @@ impl Refract {
             ],
             _ => unreachable!("page keys are validated before navigation"),
         }
+    }
+}
+
+/// The operating system's display name (`std::env::consts::OS` is a
+/// lowercase target name such as `linux`).
+fn system_name(os: &str) -> &str {
+    match os {
+        "linux" => "Linux",
+        os if os.contains("luna") => "LunaOS",
+        os => os,
     }
 }

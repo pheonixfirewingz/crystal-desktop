@@ -203,16 +203,19 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// The overlap of two rectangles. Edges are summed in 64 bits, since
+    /// one side is often a client's (`set_window_geometry`, damage).
     pub fn intersect(self, other: Self) -> Option<Self> {
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);
-        let x1 = (self.x + self.width as i32).min(other.x + other.width as i32);
-        let y1 = (self.y + self.height as i32).min(other.y + other.height as i32);
-        (x1 > x0 && y1 > y0).then_some(Self {
+        let far = |origin: i32, extent: u32| i64::from(origin) + i64::from(extent);
+        let x1 = far(self.x, self.width).min(far(other.x, other.width));
+        let y1 = far(self.y, self.height).min(far(other.y, other.height));
+        (x1 > i64::from(x0) && y1 > i64::from(y0)).then(|| Self {
             x: x0,
             y: y0,
-            width: (x1 - x0) as u32,
-            height: (y1 - y0) as u32,
+            width: (x1 - i64::from(x0)) as u32,
+            height: (y1 - i64::from(y0)) as u32,
         })
     }
 }
@@ -1801,6 +1804,38 @@ fn window_span(destination: &mut [u32], source: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_intersection_survives_extreme_client_values() {
+        let buffer = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let far = Rect {
+            x: 2_000_000_000,
+            y: 2_000_000_000,
+            width: 2_000_000_000,
+            height: 2_000_000_000,
+        };
+        assert_eq!(far.intersect(buffer), None);
+        let huge = Rect {
+            x: -10,
+            y: 20,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(
+            huge.intersect(buffer),
+            Some(Rect {
+                x: 0,
+                y: 20,
+                width: 800,
+                height: 580
+            })
+        );
+    }
 
     #[test]
     fn divider_matches_rounded_division() {

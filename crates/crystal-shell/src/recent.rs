@@ -117,12 +117,12 @@ pub fn recent_files() -> Vec<RecentFile> {
     let Ok(file) = std::fs::File::open(&list) else {
         return Vec::new();
     };
-    let mut contents = String::new();
-    if std::io::Read::read_to_string(&mut std::io::Read::take(file, MAX_FILE), &mut contents)
-        .is_err()
-    {
+    // Bytes, then lossy: the size cap may cut a multi-byte character.
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_FILE), &mut bytes).is_err() {
         return Vec::new();
     }
+    let contents = String::from_utf8_lossy(&bytes);
     let entries: Vec<RecentFile> = parse_xbel(&contents)
         .into_iter()
         .filter_map(|path| {
@@ -152,9 +152,11 @@ fn parse_xbel(contents: &str) -> Vec<PathBuf> {
             let end = header[start..].find('"')? + start;
             Some(header[start..end].to_owned())
         };
-        let Some(path) =
-            attribute("href").and_then(|href| href.strip_prefix("file://").map(percent_decode))
-        else {
+        let Some(path) = attribute("href").and_then(|href| {
+            unescape_xml(&href)
+                .strip_prefix("file://")
+                .map(percent_decode)
+        }) else {
             continue;
         };
         let modified = attribute("modified").unwrap_or_default();
@@ -167,6 +169,17 @@ fn parse_xbel(contents: &str) -> Vec<PathBuf> {
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0));
     entries.into_iter().map(|(_, path)| path).collect()
+}
+
+/// An XML attribute value with its predefined entities replaced (`&` and
+/// `'` stay literal in file URIs and are escaped in the file).
+fn unescape_xml(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn percent_decode(value: &str) -> String {
@@ -200,11 +213,13 @@ mod tests {
 <bookmark href="file:///home/a/My%20Notes.md" modified="2026-03-01T00:00:00Z"></bookmark>
 <bookmark href="https://example.org/" modified="2026-04-01T00:00:00Z"></bookmark>
 <bookmark href="file:///home/a/old.txt" modified="2026-02-01T00:00:00Z"></bookmark>
+<bookmark href="file:///home/a/Tom%20&amp;%20Jerry&apos;s.txt" modified="2026-02-15T00:00:00Z"></bookmark>
 </xbel>"#;
         assert_eq!(
             parse_xbel(xbel),
             [
                 PathBuf::from("/home/a/My Notes.md"),
+                PathBuf::from("/home/a/Tom & Jerry's.txt"),
                 PathBuf::from("/home/a/old.txt")
             ]
         );

@@ -29,6 +29,24 @@ pub const F_SEAL_GROW: i32 = 4;
 pub const F_SEAL_WRITE: i32 = 8;
 pub const EINVAL: i32 = 22;
 pub const SOL_SOCKET: i32 = 1;
+pub const SO_ATTACH_FILTER: i32 = 26;
+
+/// One classic BPF instruction (`struct sock_filter`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// A classic BPF program (`struct sock_fprog`).
+#[repr(C)]
+pub struct SockFprog {
+    pub len: u16,
+    pub filter: *const SockFilter,
+}
 pub const SO_PEERCRED: i32 = 17;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
@@ -91,6 +109,7 @@ const SYS_SOCKET: usize = 41;
 const SYS_SENDMSG: usize = 46;
 const SYS_RECVMSG: usize = 47;
 const SYS_BIND: usize = 49;
+const SYS_SETSOCKOPT: usize = 54;
 const SYS_GETSOCKOPT: usize = 55;
 const SYS_WAIT4: usize = 61;
 const SYS_KILL: usize = 62;
@@ -553,6 +572,27 @@ pub unsafe fn sendmsg(fd: i32, message: *const Msghdr, flags: i32) -> io::Result
 pub unsafe fn recvmsg(fd: i32, message: *mut Msghdr, flags: i32) -> io::Result<usize> {
     // SAFETY: forwarded to `SYS_recvmsg`.
     cvt_syscall(unsafe { syscall3(SYS_RECVMSG, fd as usize, message as usize, flags as usize) })
+}
+
+pub unsafe fn setsockopt(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *const c_void,
+    optlen: u32,
+) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_setsockopt`.
+    cvt_syscall(unsafe {
+        syscall5(
+            SYS_SETSOCKOPT,
+            fd as usize,
+            level as usize,
+            optname as usize,
+            optval as usize,
+            optlen as usize,
+        )
+    })
+    .map(|_| ())
 }
 
 pub unsafe fn getsockopt(

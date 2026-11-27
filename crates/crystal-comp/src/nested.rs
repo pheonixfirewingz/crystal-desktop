@@ -43,6 +43,9 @@ pub struct NestedBackend {
     events: VecDeque<InputEvent>,
     started: Instant,
     configured: bool,
+    /// `--fixed-size`: the output keeps its size whatever the host
+    /// configures (a tiling host would otherwise resize captures).
+    fixed_size: bool,
     next_id: u32,
     pointer: Option<u32>,
     keyboard: Option<u32>,
@@ -248,6 +251,7 @@ impl NestedBackend {
             events: VecDeque::new(),
             started: Instant::now(),
             configured: false,
+            fixed_size,
             next_id,
             pointer: None,
             keyboard: None,
@@ -425,7 +429,11 @@ impl NestedBackend {
                 let mut r = Reader::new(&msg.body);
                 let w = r.int()?;
                 let h = r.int()?;
-                if w > 0 && h > 0 && (w as u32, h as u32) != (self.width, self.height) {
+                if !self.fixed_size
+                    && w > 0
+                    && h > 0
+                    && (w as u32, h as u32) != (self.width, self.height)
+                {
                     self.width = w as u32;
                     self.height = h as u32;
                     self.pixels

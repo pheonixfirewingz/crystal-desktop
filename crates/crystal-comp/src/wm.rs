@@ -374,12 +374,15 @@ pub fn dwindle_rects(area: Rect, count: usize, flip_first: bool, gap: u32) -> Ve
     out
 }
 
+/// Rounds the edges, not the size: rounding origin and size separately can
+/// push the far edge a pixel into the neighbouring gap at odd sizes.
 fn round_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    let (left, top) = (x.round(), y.round());
     Rect {
-        x: x.round() as i32,
-        y: y.round() as i32,
-        width: w.round().max(1.0) as u32,
-        height: h.round().max(1.0) as u32,
+        x: left as i32,
+        y: top as i32,
+        width: ((x + w).round() - left).max(1.0) as u32,
+        height: ((y + h).round() - top).max(1.0) as u32,
     }
 }
 
@@ -1151,6 +1154,7 @@ impl WindowManager {
             return false;
         }
         let area = work_area(output, reserved);
+        let from = self.display_frame_at(id, now);
         self.next_z += 1;
         let z = self.next_z;
         let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
@@ -1185,7 +1189,28 @@ impl WindowManager {
             w.snapped = None;
         }
         w.z_order = z;
-        self.relayout_workspace(ws, output, reserved, now, ws == self.active_workspace);
+        let animate = ws == self.active_workspace;
+        self.relayout_workspace(ws, output, reserved, now, animate);
+        // The relayout glides the windows that stay tiled (and one that
+        // returns to its tile); a window lifting out of its tile glides to
+        // its floating frame the same way instead of jumping.
+        if now_floating
+            && animate
+            && self.animations_enabled
+            && let Some(from) = from
+            && let Some(to) = self.window(id).map(|w| w.target_frame)
+            && from != to
+        {
+            self.glides.insert(
+                id,
+                RectGlide {
+                    from,
+                    to,
+                    started_at: now,
+                    duration: TILING_GLIDE_DURATION,
+                },
+            );
+        }
         self.osd_pill = Some(OsdPill {
             kind: if now_floating {
                 OsdKind::Floating
@@ -2041,6 +2066,90 @@ mod tests {
                 height: 1006
             }
         );
+    }
+
+    #[test]
+    fn dwindle_edges_keep_every_gap_at_odd_sizes() {
+        for width in [1279u32, 1281, 1283, 1365, 1919] {
+            for count in 1..=8 {
+                let area = Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height: 657,
+                };
+                let rects = dwindle_rects(area, count, false, TILING_GAP);
+                for rect in &rects {
+                    let right = rect.x + rect.width as i32;
+                    let bottom = rect.y + rect.height as i32;
+                    assert!(rect.x >= TILING_GAP as i32, "{width}/{count}: {rect:?}");
+                    assert!(
+                        right <= (width - TILING_GAP) as i32,
+                        "{width}/{count}: {rect:?}"
+                    );
+                    assert!(bottom <= area.height as i32, "{width}/{count}: {rect:?}");
+                }
+                // Neighbours never overlap and keep a full gap.
+                for (i, a) in rects.iter().enumerate() {
+                    for b in &rects[i + 1..] {
+                        let apart_x = b.x >= a.x + a.width as i32 + TILING_GAP as i32
+                            || a.x >= b.x + b.width as i32 + TILING_GAP as i32;
+                        let apart_y = b.y >= a.y + a.height as i32 + TILING_GAP as i32
+                            || a.y >= b.y + b.height as i32 + TILING_GAP as i32;
+                        assert!(apart_x || apart_y, "{width}/{count}: {a:?} {b:?}");
+                    }
+                }
+            }
+        }
+        let right = snap_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1281,
+                height: 657,
+            },
+            SnapTarget::Right,
+        );
+        assert_eq!(right.x + right.width as i32, 1281 - SNAP_GAP as i32);
+    }
+
+    #[test]
+    fn floating_a_tile_glides_to_its_floating_frame() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        let init = Rect {
+            x: 80,
+            y: 80,
+            width: 500,
+            height: 360,
+        };
+        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
+        let t1 = t0 + Duration::from_secs(1);
+        let tile = wm.display_frame_at((2, 1), t1).unwrap();
+        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t1));
+        let float = wm.window((2, 1)).unwrap().target_frame;
+        assert_ne!(tile, float);
+        assert_eq!(wm.display_frame_at((2, 1), t1), Some(tile));
+        let mid = wm
+            .display_frame_at((2, 1), t1 + TILING_GLIDE_DURATION / 2)
+            .unwrap();
+        assert!(mid != tile && mid != float, "{mid:?}");
+        assert_eq!(
+            wm.display_frame_at((2, 1), t1 + TILING_GLIDE_DURATION),
+            Some(float)
+        );
+
+        // With animations off the window moves at once.
+        let mut wm = WindowManager::new();
+        wm.set_animations_enabled(false);
+        wm.insert_window((1, 1), init, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), init, FHD, RESERVE, t0);
+        assert!(wm.toggle_window_float((2, 1), FHD, RESERVE, t1));
+        let float = wm.window((2, 1)).unwrap().target_frame;
+        assert_eq!(wm.display_frame_at((2, 1), t1), Some(float));
+        wm.tick(t1 + OSD_PILL_DURATION);
+        assert_eq!(wm.wake_timeout(t1 + OSD_PILL_DURATION), None);
     }
 
     #[test]

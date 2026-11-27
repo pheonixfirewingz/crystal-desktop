@@ -1557,6 +1557,9 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
     let mut shell = test_shell("usage-live");
     shell.deterministic = false;
     shell.output = (1920, 1080);
+    // Keep the minute tick out of reach: it re-reads the real battery,
+    // which would replace the power state this test sets.
+    shell.next_minute = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     // On mains power.
     if let Some(battery) = &mut shell.status.battery {
         battery.charging = true;

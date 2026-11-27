@@ -151,39 +151,92 @@ pub fn key_bytes_for_mode(
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
     let shifted = modifiers.shift;
+    // Keypad keys move (Num Lock off, or Shift held) unless they type a
+    // digit; keypad Enter is Enter.
+    let digits = modifiers.num_lock && !shifted;
+    let code = match code {
+        96 => 28,
+        71 if !digits => 102,
+        72 if !digits => 103,
+        73 if !digits => 104,
+        75 if !digits => 105,
+        77 if !digits => 106,
+        79 if !digits => 107,
+        80 if !digits => 108,
+        81 if !digits => 109,
+        82 if !digits => 110,
+        83 if !digits => 111,
+        other => other,
+    };
+    // xterm's modifier parameter: 1 + Shift + 2·Alt + 4·Ctrl, so shells
+    // see Ctrl+Left (`ESC [1;5D`) as a word jump rather than a plain Left.
+    let parameter =
+        1 + u8::from(shifted) + 2 * u8::from(modifiers.alt) + 4 * u8::from(modifiers.ctrl);
+    let cursor = |letter: char| -> Vec<u8> {
+        if parameter > 1 {
+            format!("\x1b[1;{parameter}{letter}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{letter}").into_bytes()
+        } else {
+            format!("\x1b[{letter}").into_bytes()
+        }
+    };
+    let function = |letter: char| -> Vec<u8> {
+        if parameter > 1 {
+            format!("\x1b[1;{parameter}{letter}").into_bytes()
+        } else {
+            format!("\x1bO{letter}").into_bytes()
+        }
+    };
+    let tilde = |number: u8| -> Vec<u8> {
+        if parameter > 1 {
+            format!("\x1b[{number};{parameter}~").into_bytes()
+        } else {
+            format!("\x1b[{number}~").into_bytes()
+        }
+    };
+    // Alt prefixes ESC to keys that send a single control byte.
+    let alt = |byte: u8| {
+        if modifiers.alt {
+            vec![0x1b, byte]
+        } else {
+            vec![byte]
+        }
+    };
     let mut out = match code {
-        1 => return Some(vec![0x1b]),
-        14 => return Some(vec![0x7f]),
+        1 => return Some(alt(0x1b)),
+        // Ctrl+Backspace is ^H (word rubout in many shells), else DEL.
+        14 => return Some(alt(if modifiers.ctrl { 0x08 } else { 0x7f })),
         15 => {
             return Some(if shifted {
                 b"\x1b[Z".to_vec()
             } else {
-                vec![b'\t']
+                alt(b'\t')
             });
         }
-        28 => return Some(vec![b'\r']),
-        59 => return Some(b"\x1bOP".to_vec()),
-        60 => return Some(b"\x1bOQ".to_vec()),
-        61 => return Some(b"\x1bOR".to_vec()),
-        62 => return Some(b"\x1bOS".to_vec()),
-        63 => return Some(b"\x1b[15~".to_vec()),
-        64 => return Some(b"\x1b[17~".to_vec()),
-        65 => return Some(b"\x1b[18~".to_vec()),
-        66 => return Some(b"\x1b[19~".to_vec()),
-        67 => return Some(b"\x1b[20~".to_vec()),
-        68 => return Some(b"\x1b[21~".to_vec()),
-        87 => return Some(b"\x1b[23~".to_vec()),
-        88 => return Some(b"\x1b[24~".to_vec()),
-        102 => return Some(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }.to_vec()),
-        103 => return Some(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }.to_vec()),
-        104 => return Some(b"\x1b[5~".to_vec()),
-        105 => return Some(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }.to_vec()),
-        106 => return Some(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }.to_vec()),
-        107 => return Some(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }.to_vec()),
-        108 => return Some(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }.to_vec()),
-        109 => return Some(b"\x1b[6~".to_vec()),
-        110 => return Some(b"\x1b[2~".to_vec()),
-        111 => return Some(b"\x1b[3~".to_vec()),
+        28 => return Some(alt(b'\r')),
+        59 => return Some(function('P')),
+        60 => return Some(function('Q')),
+        61 => return Some(function('R')),
+        62 => return Some(function('S')),
+        63 => return Some(tilde(15)),
+        64 => return Some(tilde(17)),
+        65 => return Some(tilde(18)),
+        66 => return Some(tilde(19)),
+        67 => return Some(tilde(20)),
+        68 => return Some(tilde(21)),
+        87 => return Some(tilde(23)),
+        88 => return Some(tilde(24)),
+        102 => return Some(cursor('H')),
+        103 => return Some(cursor('A')),
+        104 => return Some(tilde(5)),
+        105 => return Some(cursor('D')),
+        106 => return Some(cursor('C')),
+        107 => return Some(cursor('F')),
+        108 => return Some(cursor('B')),
+        109 => return Some(tilde(6)),
+        110 => return Some(tilde(2)),
+        111 => return Some(tilde(3)),
         _ => {
             if modifiers.ctrl {
                 let raw = mapped.or_else(|| crystal_ui::event::key_text(code, shifted))?;
@@ -285,6 +338,28 @@ mod tests {
             key_bytes_for_mode(68, none, None, true),
             Some(b"\x1b[21~".to_vec())
         );
+        // xterm modifier parameters: word jumps and modified editing keys.
+        assert_eq!(key_bytes(105, ctrl), Some(b"\x1b[1;5D".to_vec()));
+        assert_eq!(
+            key_bytes_for_mode(106, ctrl, None, true),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        assert_eq!(key_bytes(103, shift), Some(b"\x1b[1;2A".to_vec()));
+        assert_eq!(key_bytes(111, ctrl), Some(b"\x1b[3;5~".to_vec()));
+        assert_eq!(key_bytes(59, shift), Some(b"\x1b[1;2P".to_vec()));
+        // Alt+Backspace deletes a word in readline; Ctrl+Backspace is ^H.
+        assert_eq!(key_bytes(14, alt), Some(vec![0x1b, 0x7f]));
+        assert_eq!(key_bytes(14, ctrl), Some(vec![0x08]));
+        assert_eq!(key_bytes(28, alt), Some(vec![0x1b, b'\r']));
+        // The keypad: Enter, navigation without Num Lock, digits with it.
+        let num_lock = Modifiers {
+            num_lock: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(key_bytes(96, none), Some(vec![b'\r']));
+        assert_eq!(key_bytes(72, none), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key_bytes(79, none), Some(b"\x1b[F".to_vec()));
+        assert_eq!(key_bytes_mapped(72, num_lock, Some('8')), Some(vec![b'8']));
     }
 
     #[test]

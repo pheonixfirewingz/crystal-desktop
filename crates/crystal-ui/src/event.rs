@@ -62,6 +62,8 @@ pub struct Modifiers {
     pub alt: bool,
     pub super_key: bool,
     pub caps_lock: bool,
+    /// Num Lock (XKB `Mod2`): keypad keys type digits instead of moving.
+    pub num_lock: bool,
 }
 
 impl Modifiers {
@@ -72,6 +74,7 @@ impl Modifiers {
             alt: (depressed & (1 << 3)) != 0,
             super_key: (depressed & (1 << 6)) != 0,
             caps_lock: (locked & (1 << 1)) != 0,
+            num_lock: (locked & (1 << 4)) != 0,
         }
     }
 }
@@ -165,9 +168,13 @@ impl KeyEvent {
         modifiers: Modifiers,
         keymap: Option<&Keymap>,
     ) -> Self {
+        let digits = modifiers.num_lock && !modifiers.shift;
         let mapped = match keymap {
-            Some(km) if !km.is_empty() => km.lookup(code, modifiers.shift, modifiers.caps_lock),
-            _ => key_text_with_caps(code, modifiers.shift, modifiers.caps_lock),
+            Some(km) if !km.is_empty() => {
+                km.lookup_with(code, modifiers.shift, modifiers.caps_lock, digits)
+            }
+            _ => key_text_with_caps(code, modifiers.shift, modifiers.caps_lock)
+                .or_else(|| keypad_text(code, digits)),
         };
         let text = if modifiers.ctrl || modifiers.alt || modifiers.super_key {
             None
@@ -175,7 +182,7 @@ impl KeyEvent {
             mapped
         };
         Self {
-            key: Key::from_evdev(code),
+            key: keypad_key(code, digits).unwrap_or(Key::from_evdev(code)),
             code,
             pressed,
             modifiers,
@@ -185,11 +192,59 @@ impl KeyEvent {
     }
 }
 
+/// The navigation key a keypad key acts as when it does not type a digit
+/// (Num Lock off, or Shift held), and Enter for keypad Enter.
+const fn keypad_key(code: u32, digits: bool) -> Option<Key> {
+    if code == 96 {
+        return Some(Key::Enter);
+    }
+    if digits {
+        return None;
+    }
+    Some(match code {
+        71 => Key::Home,
+        72 => Key::Up,
+        73 => Key::PageUp,
+        75 => Key::Left,
+        77 => Key::Right,
+        79 => Key::End,
+        80 => Key::Down,
+        81 => Key::PageDown,
+        83 => Key::Delete,
+        _ => return None,
+    })
+}
+
+/// What a keypad key types without a keymap: operators always, digits and
+/// the decimal point only with `digits` (Num Lock on, Shift up).
+const fn keypad_text(code: u32, digits: bool) -> Option<char> {
+    match code {
+        55 => Some('*'),
+        74 => Some('-'),
+        78 => Some('+'),
+        98 => Some('/'),
+        _ if !digits => None,
+        71 => Some('7'),
+        72 => Some('8'),
+        73 => Some('9'),
+        75 => Some('4'),
+        76 => Some('5'),
+        77 => Some('6'),
+        79 => Some('1'),
+        80 => Some('2'),
+        81 => Some('3'),
+        82 => Some('0'),
+        83 => Some('.'),
+        _ => None,
+    }
+}
+
 /// Compact keyboard layout parsed from the compositor's `wl_keyboard.keymap`
-/// XKB text (evdev keycode -> plain and shifted characters).
+/// XKB text (evdev keycode -> plain and shifted characters, and whether the
+/// key is a two-level keypad key whose second level Num Lock selects).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keymap {
-    entries: std::collections::HashMap<u32, (Option<char>, Option<char>)>,
+    entries: std::collections::HashMap<u32, (Option<char>, Option<char>, bool)>,
 }
 
 impl Keymap {
@@ -275,10 +330,14 @@ impl Keymap {
                 };
                 if let Some(levels) = group1_symbols(body) {
                     let mut iter = levels.split(',').map(str::trim);
-                    let plain = iter.next().and_then(xkb_keysym_to_char);
-                    let shifted = iter.next().and_then(xkb_keysym_to_char);
+                    let (first, second) = (iter.next(), iter.next());
+                    let plain = first.and_then(xkb_keysym_to_char);
+                    let shifted = second.and_then(xkb_keysym_to_char);
+                    // `[ KP_Home, KP_7 ]`: the XKB KEYPAD type.
+                    let keypad = first.is_some_and(|sym| sym.starts_with("KP_"))
+                        && second.is_some_and(|sym| sym.starts_with("KP_"));
                     if plain.is_some() || shifted.is_some() {
-                        entries.insert(evdev, (plain, shifted));
+                        entries.insert(evdev, (plain, shifted, keypad));
                     }
                 }
             }
@@ -287,7 +346,23 @@ impl Keymap {
     }
 
     pub fn lookup(&self, code: u32, shift: bool, caps_lock: bool) -> Option<char> {
-        let &(plain, shifted) = self.entries.get(&code)?;
+        self.lookup_with(code, shift, caps_lock, false)
+    }
+
+    /// Like [`Self::lookup`]; a keypad key types its second level (the
+    /// digit) only when `digits` (Num Lock on and Shift up), as XKB's
+    /// KEYPAD type does.
+    pub fn lookup_with(
+        &self,
+        code: u32,
+        shift: bool,
+        caps_lock: bool,
+        digits: bool,
+    ) -> Option<char> {
+        let &(plain, shifted, keypad) = self.entries.get(&code)?;
+        if keypad {
+            return if digits { shifted } else { plain };
+        }
         let alphabetic = plain.is_some_and(char::is_alphabetic);
         let level2 = if alphabetic { shift ^ caps_lock } else { shift };
         if level2 { shifted.or(plain) } else { plain }
@@ -356,6 +431,107 @@ fn group1_symbols(body: &str) -> Option<&str> {
     None
 }
 
+/// Names of the X11 keysyms 0xA0..=0xFF (`keysymdef.h`), in order. Host
+/// keymaps name accented letters this way (`adiaeresis`, `eacute`).
+const LATIN1_KEYSYMS: [&str; 96] = [
+    "nobreakspace",
+    "exclamdown",
+    "cent",
+    "sterling",
+    "currency",
+    "yen",
+    "brokenbar",
+    "section",
+    "diaeresis",
+    "copyright",
+    "ordfeminine",
+    "guillemotleft",
+    "notsign",
+    "hyphen",
+    "registered",
+    "macron",
+    "degree",
+    "plusminus",
+    "twosuperior",
+    "threesuperior",
+    "acute",
+    "mu",
+    "paragraph",
+    "periodcentered",
+    "cedilla",
+    "onesuperior",
+    "masculine",
+    "guillemotright",
+    "onequarter",
+    "onehalf",
+    "threequarters",
+    "questiondown",
+    "Agrave",
+    "Aacute",
+    "Acircumflex",
+    "Atilde",
+    "Adiaeresis",
+    "Aring",
+    "AE",
+    "Ccedilla",
+    "Egrave",
+    "Eacute",
+    "Ecircumflex",
+    "Ediaeresis",
+    "Igrave",
+    "Iacute",
+    "Icircumflex",
+    "Idiaeresis",
+    "ETH",
+    "Ntilde",
+    "Ograve",
+    "Oacute",
+    "Ocircumflex",
+    "Otilde",
+    "Odiaeresis",
+    "multiply",
+    "Oslash",
+    "Ugrave",
+    "Uacute",
+    "Ucircumflex",
+    "Udiaeresis",
+    "Yacute",
+    "THORN",
+    "ssharp",
+    "agrave",
+    "aacute",
+    "acircumflex",
+    "atilde",
+    "adiaeresis",
+    "aring",
+    "ae",
+    "ccedilla",
+    "egrave",
+    "eacute",
+    "ecircumflex",
+    "ediaeresis",
+    "igrave",
+    "iacute",
+    "icircumflex",
+    "idiaeresis",
+    "eth",
+    "ntilde",
+    "ograve",
+    "oacute",
+    "ocircumflex",
+    "otilde",
+    "odiaeresis",
+    "division",
+    "oslash",
+    "ugrave",
+    "uacute",
+    "ucircumflex",
+    "udiaeresis",
+    "yacute",
+    "thorn",
+    "ydiaeresis",
+];
+
 fn xkb_keysym_to_char(sym: &str) -> Option<char> {
     let sym = sym.trim();
     if sym.len() == 1 {
@@ -381,8 +557,32 @@ fn xkb_keysym_to_char(sym: &str) -> Option<char> {
             .and_then(char::from_u32)
             .filter(|c| !c.is_control());
     }
+    // X11 Latin-1 keysyms 0xA0..=0xFF are their Unicode code points.
+    if let Some(index) = LATIN1_KEYSYMS.iter().position(|&name| name == sym) {
+        return char::from_u32(0xa0 + index as u32);
+    }
+    if let Some(alias) = match sym {
+        "guillemetleft" => Some('«'),
+        "guillemetright" => Some('»'),
+        "ordmasculine" => Some('º'),
+        "Ooblique" => Some('Ø'),
+        "ooblique" => Some('ø'),
+        "Eth" => Some('Ð'),
+        "Thorn" => Some('Þ'),
+        _ => None,
+    } {
+        return Some(alias);
+    }
+    if let Some(digit) = sym.strip_prefix("KP_")
+        && let [byte @ b'0'..=b'9'] = digit.as_bytes()
+    {
+        return Some(char::from(*byte));
+    }
     Some(match sym {
-        "space" => ' ',
+        "space" | "KP_Space" => ' ',
+        "KP_Decimal" => '.',
+        "KP_Separator" => ',',
+        "KP_Equal" => '=',
         "exclam" => '!',
         "quotedbl" => '"',
         "numbersign" => '#',
@@ -1013,9 +1213,130 @@ pub fn draw_focus_ring(
     );
 }
 
+/// Client-side key repeat, paced by `wl_keyboard.repeat_info`. The deadline
+/// exists only while a repeating key is held, so an idle app never wakes.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyRepeat<S> {
+    /// Repeats per second; zero disables repeat.
+    rate: u32,
+    delay: Duration,
+    held: Option<HeldKey<S>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeldKey<S> {
+    surface: S,
+    code: u32,
+    next: Instant,
+}
+
+impl<S: Copy + PartialEq> KeyRepeat<S> {
+    /// The compositor's default (25 Hz after 600 ms) until it says otherwise.
+    pub(crate) const fn new() -> Self {
+        Self {
+            rate: 25,
+            delay: Duration::from_millis(600),
+            held: None,
+        }
+    }
+
+    /// Applies `wl_keyboard.repeat_info`: a rate of zero turns repeat off.
+    pub(crate) fn set_info(&mut self, rate: i32, delay: i32) {
+        self.rate = u32::try_from(rate).unwrap_or(0).min(1000);
+        self.delay = Duration::from_millis(u64::try_from(delay).unwrap_or(0));
+        if self.rate == 0 {
+            self.held = None;
+        }
+    }
+
+    /// Tracks one key event. Modifiers never repeat and pressing one keeps
+    /// the held key repeating (so Shift can join a held letter).
+    pub(crate) fn key(&mut self, surface: S, code: u32, pressed: bool, now: Instant) {
+        if is_modifier_code(code) {
+            return;
+        }
+        if pressed {
+            self.held = (self.rate > 0).then_some(HeldKey {
+                surface,
+                code,
+                next: now + self.delay,
+            });
+        } else if self.held.is_some_and(|held| held.code == code) {
+            self.held = None;
+        }
+    }
+
+    /// Stops repeating (focus left, or the surface went away).
+    pub(crate) fn cancel(&mut self) {
+        self.held = None;
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.held.map(|held| held.next)
+    }
+
+    /// The key to press again if its repeat is due. A late wakeup yields one
+    /// repeat and re-paces from `now` rather than replaying a burst.
+    pub(crate) fn due(&mut self, now: Instant) -> Option<(S, u32)> {
+        let held = self.held.as_mut()?;
+        if now < held.next {
+            return None;
+        }
+        let interval = Duration::from_secs(1) / self.rate.max(1);
+        held.next = (held.next + interval).max(now + interval / 2);
+        Some((held.surface, held.code))
+    }
+}
+
+/// Evdev codes of keys that modify others and so never repeat: Ctrl, Shift,
+/// Alt, Super, and the lock keys.
+const fn is_modifier_code(code: u32) -> bool {
+    matches!(
+        code,
+        29 | 97 | 42 | 54 | 56 | 100 | 125 | 126 | 58 | 69 | 70
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_repeat_at_the_compositor_rate_until_released() {
+        let t0 = Instant::now();
+        let mut repeat = KeyRepeat::<u8>::new();
+        repeat.set_info(10, 300);
+        assert_eq!(repeat.deadline(), None);
+        // Backspace held on surface 1.
+        repeat.key(1, 14, true, t0);
+        assert_eq!(repeat.deadline(), Some(t0 + Duration::from_millis(300)));
+        assert_eq!(repeat.due(t0 + Duration::from_millis(299)), None);
+        assert_eq!(repeat.due(t0 + Duration::from_millis(300)), Some((1, 14)));
+        assert_eq!(repeat.deadline(), Some(t0 + Duration::from_millis(400)));
+        // Shift joins without stopping it; releasing another key does not stop it.
+        repeat.key(1, 42, true, t0 + Duration::from_millis(350));
+        repeat.key(1, 30, false, t0 + Duration::from_millis(360));
+        assert_eq!(repeat.due(t0 + Duration::from_millis(400)), Some((1, 14)));
+        // A long stall yields one repeat, then re-paces from now.
+        let late = t0 + Duration::from_secs(5);
+        assert_eq!(repeat.due(late), Some((1, 14)));
+        assert_eq!(repeat.due(late), None);
+        assert!(repeat.deadline().unwrap() > late);
+        repeat.key(1, 14, false, late);
+        assert_eq!(repeat.deadline(), None);
+
+        // Modifiers alone never repeat, a new key replaces the held one,
+        // and a zero rate turns repeat off.
+        repeat.key(2, 29, true, t0);
+        assert_eq!(repeat.deadline(), None);
+        repeat.key(2, 30, true, t0);
+        repeat.key(2, 31, true, t0);
+        assert_eq!(repeat.due(t0 + Duration::from_secs(1)), Some((2, 31)));
+        repeat.set_info(0, 300);
+        assert_eq!(repeat.deadline(), None);
+        repeat.key(2, 30, true, t0);
+        assert_eq!(repeat.deadline(), None);
+    }
     use crate::geom::Size;
     use crate::layout::Column;
     use crate::text::TextEngine;
@@ -1414,5 +1735,84 @@ mod tests {
         assert_eq!(host.lookup(43, true, false), Some('~'));
         assert_eq!(host.lookup(86, false, false), Some('\\'));
         assert_eq!(host.lookup(86, true, false), Some('|'));
+    }
+
+    #[test]
+    fn host_latin1_keysyms_type_accented_letters() {
+        assert_eq!(LATIN1_KEYSYMS.len(), 96);
+        assert_eq!(xkb_keysym_to_char("adiaeresis"), Some('ä'));
+        assert_eq!(xkb_keysym_to_char("Odiaeresis"), Some('Ö'));
+        assert_eq!(xkb_keysym_to_char("ssharp"), Some('ß'));
+        assert_eq!(xkb_keysym_to_char("eacute"), Some('é'));
+        assert_eq!(xkb_keysym_to_char("ntilde"), Some('ñ'));
+        assert_eq!(xkb_keysym_to_char("ydiaeresis"), Some('ÿ'));
+        assert_eq!(xkb_keysym_to_char("multiply"), Some('×'));
+        assert_eq!(xkb_keysym_to_char("guillemetleft"), Some('«'));
+        let de = r#"xkb_keymap {
+    xkb_keycodes "evdev" { <AC10> = 47; <AE11> = 20; };
+    xkb_symbols "pc+de" {
+        key <AC10> { type= "ALPHABETIC", symbols[Group1]= [ odiaeresis, Odiaeresis ] };
+        key <AE11> { [ ssharp, question, backslash, questiondown ] };
+    };
+};"#;
+        let keymap = Keymap::parse_xkb(de);
+        assert_eq!(keymap.lookup(39, false, false), Some('ö'));
+        assert_eq!(keymap.lookup(39, false, true), Some('Ö'));
+        assert_eq!(keymap.lookup(12, false, false), Some('ß'));
+        assert_eq!(keymap.lookup(12, true, false), Some('?'));
+    }
+
+    #[test]
+    fn keypad_types_digits_with_num_lock_and_moves_without() {
+        let text = r#"xkb_keymap {
+    xkb_keycodes "crystal" {
+        <I79> = 79;
+        <I82> = 82;
+        <I91> = 91;
+        <I104> = 104;
+        <I86> = 86;
+    };
+    xkb_symbols "crystal" {
+        key <I79> { type = "KEYPAD", [ KP_Home, KP_7 ] };
+        key <I82> { type = "ONE_LEVEL", [ KP_Subtract ] };
+        key <I91> { type = "KEYPAD", [ KP_Delete, KP_Decimal ] };
+        key <I104> { type = "ONE_LEVEL", [ KP_Enter ] };
+        key <I86> { type = "ONE_LEVEL", [ KP_Add ] };
+    };
+};"#;
+        let keymap = Keymap::parse_xkb(text);
+        let event = |code: u32, num_lock: bool, shift: bool| {
+            let modifiers = Modifiers {
+                num_lock,
+                shift,
+                ..Modifiers::default()
+            };
+            KeyEvent::with_keymap(code, true, modifiers, Some(&keymap))
+        };
+        // Num Lock on: digits and the decimal point; Shift selects movement.
+        assert_eq!(event(71, true, false).text, Some('7'));
+        assert_eq!(event(83, true, false).text, Some('.'));
+        assert_eq!(event(71, true, true).text, None);
+        assert_eq!(event(71, true, true).key, Key::Home);
+        // Num Lock off: Home and Delete, no text.
+        assert_eq!(event(71, false, false).text, None);
+        assert_eq!(event(71, false, false).key, Key::Home);
+        assert_eq!(event(83, false, false).key, Key::Delete);
+        // Operators always type; keypad Enter is Enter.
+        assert_eq!(event(74, false, false).text, Some('-'));
+        assert_eq!(event(78, false, false).text, Some('+'));
+        assert_eq!(event(96, false, false).key, Key::Enter);
+        // Without a keymap the same rules hold.
+        let bare = KeyEvent::new(
+            80,
+            true,
+            Modifiers {
+                num_lock: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(bare.text, Some('2'));
+        assert_eq!(KeyEvent::new(80, true, Modifiers::default()).key, Key::Down);
+        assert!(Modifiers::from_wayland(0, 1 << 4).num_lock);
     }
 }

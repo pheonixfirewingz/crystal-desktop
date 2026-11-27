@@ -317,6 +317,10 @@ fn session(temporary: &Path, size: (u32, u32), wallpaper: &str) -> io::Result<Co
         .env("XDG_DATA_HOME", temporary.join("data"))
         .env("LC_ALL", "C.UTF-8")
         .env("TZ", "UTC")
+        // Account names are shown (Refract's account row): pin them so the
+        // goldens do not depend on who renders them.
+        .env("USER", "crystal")
+        .env("LOGNAME", "crystal")
         .env("CRYSTAL_FONT", font("DejaVuSans.ttf")?)
         .env("CRYSTAL_MONO_FONT", font("DejaVuSansMono.ttf")?)
         .env("XDG_DATA_DIRS", temporary.join("data"))

@@ -67,8 +67,15 @@ pub mod fs {
     pub use crate::platform::fs::FileExt;
     pub use std::fs::{
         File, Metadata, OpenOptions, canonicalize, create_dir, create_dir_all, metadata, read,
-        read_dir, read_to_string, remove_dir_all, remove_file, rename, symlink_metadata, write,
+        read_dir, read_link, read_to_string, remove_dir_all, remove_file, rename, symlink_metadata,
+        write,
     };
+
+    /// Creates a symbolic link at `link` whose target is `target` (stored as
+    /// given, not resolved). Fails if `link` exists.
+    pub fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        crate::platform::fs::symlink(target, link)
+    }
 
     /// Reports whether a directory entry is a socket node.
     pub fn is_socket(kind: &std::fs::FileType) -> bool {
@@ -1932,6 +1939,7 @@ mod parity {
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
+            let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;
             let _: fn(&UnixStream, &[u8]) -> io::Result<usize> = b::net::send;
@@ -1967,6 +1975,7 @@ mod parity {
             let _: fn() -> io::Result<Vec<crate::route::Link>> = b::route::links;
             let _: fn() -> io::Result<String> = b::route::hostname;
             let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::open;
+            let _: fn() -> io::Result<b::route::Monitor> = b::route::Monitor::links_only;
             let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
             let _: fn() -> io::Result<String> = b::auth::current_username;
             let _: fn(&str, &str) -> io::Result<bool> = b::auth::verify_password;

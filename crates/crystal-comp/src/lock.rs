@@ -25,6 +25,9 @@ pub struct LockView {
 
 pub struct LockScreen {
     active: bool,
+    /// The configured keyboard layout (`us` or `gb`), so the password reads
+    /// the characters the keys are labelled with.
+    layout: String,
     username: String,
     password: Vec<u8>,
     shift_left: bool,
@@ -48,6 +51,7 @@ impl LockScreen {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             active: false,
+            layout: "us".to_owned(),
             username: String::new(),
             password: Vec::new(),
             shift_left: false,
@@ -64,6 +68,11 @@ impl LockScreen {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Sets the keyboard layout password keys are read with.
+    pub fn set_layout(&mut self, layout: &str) {
+        layout.clone_into(&mut self.layout);
     }
 
     pub fn wakeup_fd(&self) -> BorrowedFd<'_> {
@@ -131,9 +140,17 @@ impl LockScreen {
                 let changed = !self.password.is_empty() || self.error.is_some();
                 if ctrl {
                     self.clear_password();
-                } else if let Some(last) = self.password.last_mut() {
-                    crystal_sys::secret::zeroize(std::slice::from_mut(last));
-                    self.password.pop();
+                } else {
+                    // One whole character (`£` is two bytes), each byte
+                    // zeroed in place before it leaves the buffer.
+                    while let Some(&last) = self.password.last() {
+                        let end = self.password.len();
+                        crystal_sys::secret::zeroize(&mut self.password[end - 1..]);
+                        self.password.pop();
+                        if last & 0xc0 != 0x80 {
+                            break;
+                        }
+                    }
                 }
                 self.error = None;
                 changed
@@ -152,10 +169,13 @@ impl LockScreen {
                 changed
             }
             _ if !ctrl => {
-                if let Some(ch) = evdev_to_ascii(key, shift, self.caps_lock)
-                    && self.password.len() < MAX_PASSWORD_BYTES
+                if let Some(ch) = password_char(key, shift, self.caps_lock, &self.layout)
+                    && self.password.len() + ch.len_utf8() <= MAX_PASSWORD_BYTES
                 {
-                    self.password.push(ch);
+                    let mut bytes = [0; 4];
+                    self.password
+                        .extend_from_slice(ch.encode_utf8(&mut bytes).as_bytes());
+                    crystal_sys::secret::zeroize(&mut bytes);
                     self.error = None;
                     return true;
                 }
@@ -212,7 +232,12 @@ impl LockScreen {
         Some(LockView {
             username: self.username.clone(),
             time,
-            dots: self.password.len(),
+            // One dot per character, not per UTF-8 byte.
+            dots: self
+                .password
+                .iter()
+                .filter(|&&byte| byte & 0xc0 != 0x80)
+                .count(),
             checking: self.checking,
             error: self.error.clone(),
         })
@@ -245,6 +270,24 @@ impl LockScreen {
 
 fn zeroize(bytes: &mut [u8]) {
     crystal_sys::secret::zeroize(bytes);
+}
+
+/// The character evdev `key` types for password entry under `layout`: the
+/// UK (`gb`) keys that differ from US (matching the DRM keymap), else US.
+fn password_char(key: u32, shift: bool, caps_lock: bool, layout: &str) -> Option<char> {
+    if layout == "gb" {
+        let pair = |normal: char, shifted: char| Some(if shift { shifted } else { normal });
+        match key {
+            3 => return pair('2', '"'),
+            4 => return pair('3', '£'),
+            40 => return pair('\'', '@'),
+            41 => return pair('`', '¬'),
+            43 => return pair('#', '~'),
+            86 => return pair('\\', '|'),
+            _ => {}
+        }
+    }
+    evdev_to_ascii(key, shift, caps_lock).map(char::from)
 }
 
 /// Translates a US-layout evdev keycode to printable ASCII for password entry.
@@ -352,6 +395,36 @@ mod tests {
         assert!(lock.handle_key(1, true)); // Escape
         assert!(lock.password.is_empty());
         assert_eq!(lock.view().unwrap().dots, 0);
+    }
+
+    #[test]
+    fn uk_layout_reads_the_characters_on_the_keys() {
+        let mut lock = LockScreen::new().expect("lock screen");
+        lock.set_layout("gb");
+        lock.lock();
+        // Shift+' is @ and Shift+2 is " on a UK keyboard; Shift+3 is £.
+        for (key, shift) in [(40, true), (3, true), (4, true), (43, false), (86, true)] {
+            if shift {
+                lock.handle_key(42, true);
+            }
+            assert!(lock.handle_key(key, true));
+            lock.handle_key(42, false);
+        }
+        assert_eq!(lock.password, "@\"£#|".as_bytes());
+        assert_eq!(lock.view().unwrap().dots, 5);
+        // Backspace removes the whole `|`, then the whole two-byte `£`.
+        assert!(lock.handle_key(14, true));
+        assert!(lock.handle_key(14, true));
+        assert!(lock.handle_key(14, true));
+        assert_eq!(lock.password, "@\"".as_bytes());
+        assert_eq!(lock.view().unwrap().dots, 2);
+
+        let mut us = LockScreen::new().expect("lock screen");
+        us.lock();
+        us.handle_key(42, true);
+        us.handle_key(40, true);
+        us.handle_key(3, true);
+        assert_eq!(us.password, b"\"@");
     }
 
     #[test]
