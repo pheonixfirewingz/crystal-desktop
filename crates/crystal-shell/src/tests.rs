@@ -131,6 +131,7 @@ fn test_shell(name: &str) -> Shell {
         next_usage: None,
         usage_asleep: false,
         wallpaper_applied: None,
+        scale: crystal_ui::geom::Scale::ONE,
         sent_panel: None,
         pending_open: None,
         pending_desktop_menu: false,

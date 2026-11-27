@@ -19,8 +19,23 @@ impl Scale {
     pub const ONE: Self = Self { quarters: 4 };
     pub const ONE_25: Self = Self { quarters: 5 };
     pub const ONE_5: Self = Self { quarters: 6 };
+    pub const ONE_75: Self = Self { quarters: 7 };
     pub const TWO: Self = Self { quarters: 8 };
     pub const THREE: Self = Self { quarters: 12 };
+
+    /// Constructs a scale from a `wp_fractional_scale_v1` numerator
+    /// (`120` = 1.0×, `150` = 1.25×, `180` = 1.5×, `210` = 1.75×, `240` = 2.0×),
+    /// snapping to the nearest quarter step (`>= 1.0`).
+    pub fn from_scale_120(scale_120: u32) -> Self {
+        Self::from_f32(scale_120 as f32 / 120.0)
+    }
+
+    /// Encodes this quarter-step scale as a `wp_fractional_scale_v1` numerator
+    /// (`120` = 1.0×). Every quarter step maps to an exact multiple of 30.
+    #[inline]
+    pub const fn to_scale_120(self) -> u32 {
+        (self.quarters as u32) * 30
+    }
 
     /// Constructs a scale from quarter increments (`quarters >= 4`).
     pub const fn from_quarters(quarters: u16) -> Self {
@@ -622,6 +637,18 @@ mod tests {
 
         let pt = Scale::THREE.to_logical_point(300.0, 150.0);
         assert_eq!(pt, Point::new(100.0, 50.0));
+
+        for (scale_120, expected) in [
+            (120, Scale::ONE),
+            (150, Scale::ONE_25),
+            (180, Scale::ONE_5),
+            (210, Scale::ONE_75),
+            (240, Scale::TWO),
+            (360, Scale::THREE),
+        ] {
+            assert_eq!(Scale::from_scale_120(scale_120), expected);
+            assert_eq!(expected.to_scale_120(), scale_120);
+        }
     }
 
     #[test]

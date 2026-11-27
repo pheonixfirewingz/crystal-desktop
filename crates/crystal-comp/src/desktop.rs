@@ -141,6 +141,23 @@ pub struct SurfaceLayer {
     /// Where the visible window starts in `dmabuf` (its window geometry:
     /// client-drawn shadows outside it are not shown).
     pub source_offset: (u32, u32),
+    /// Native buffer pixel dimensions when they differ from the physical
+    /// destination `(width, height)` (for example a 1× client on a HiDPI
+    /// output, or a fractional-scale rounding difference).
+    pub buffer_size: Option<(u32, u32)>,
+    /// Bilinearly scale the buffer to `(width, height)` when its dimensions
+    /// differ from the physical layer rectangle (scale mismatch rather than
+    /// interactive resize).
+    pub scale_buffer: bool,
+}
+
+impl SurfaceLayer {
+    /// Pixel dimensions of the attached buffer (`pixels` or `dmabuf`).
+    pub fn buffer_dimensions(&self) -> (u32, u32) {
+        self.buffer_size
+            .or_else(|| self.decoration.as_ref().and_then(|d| d.buffer_size))
+            .unwrap_or((self.width, self.height))
+    }
 }
 
 /// A dma-buf a client attached to a surface (`zwp_linux_dmabuf_v1`).
@@ -264,7 +281,8 @@ pub struct DesktopState {
     deterministic_metrics: bool,
     pending_damage: Vec<Rect>,
     output_size: (u32, u32),
-    output_scale: u32,
+    /// Output scale in 1/120ths (`120` = 1.0×, `150` = 1.25×, `180` = 1.5×, `240` = 2.0×).
+    output_scale_120: u32,
     accent: Option<u32>,
     overall_luma: f32,
     previous_side: Option<Side>,
@@ -331,7 +349,7 @@ impl DesktopState {
                 height,
             }],
             output_size: (width, height),
-            output_scale: 1,
+            output_scale_120: 120,
             accent: None,
             overall_luma: tokens.luma,
             previous_side: None,
@@ -402,14 +420,43 @@ impl DesktopState {
         }
     }
     pub fn set_output_geometry(&mut self, width: u32, height: u32, scale: u32) {
-        let scale = scale.max(1);
-        if self.output_size != (width, height) || self.output_scale != scale {
+        self.set_output_geometry_120(width, height, scale.max(1) * 120);
+    }
+    /// Sets physical scan-out size `(width, height)` and fractional scale
+    /// numerator `scale_120` (`120` = 1.0×).
+    pub fn set_output_geometry_120(&mut self, width: u32, height: u32, scale_120: u32) {
+        let scale_120 = scale_120.max(120);
+        let scale_changed = self.output_scale_120 != scale_120;
+        if self.output_size != (width, height) || scale_changed {
             self.output_size = (width, height);
-            self.output_scale = scale;
+            self.output_scale_120 = scale_120;
+            if scale_changed && self.hardware_cursor == Some(true) {
+                self.cursor_shape_changed = true;
+            }
             self.blur_cache.clear();
             self.glass_cache_dirty = true;
             self.ensure_glass_cache_and_theme();
             self.invalidate_full();
+        }
+    }
+    #[inline]
+    fn scale_factor(&self) -> f32 {
+        self.output_scale_120 as f32 / 120.0
+    }
+    #[inline]
+    fn scale_u32(&self, v: u32) -> u32 {
+        scale_u32_120(v, self.output_scale_120)
+    }
+    #[inline]
+    fn scale_i32(&self, v: i32) -> i32 {
+        scale_i32_120(v, self.output_scale_120)
+    }
+    #[inline]
+    fn effective_blur_radius(&self) -> u32 {
+        if self.blur_enabled {
+            self.scale_u32(self.blur_radius)
+        } else {
+            0
         }
     }
     pub fn tokens(&self) -> Tokens {
@@ -523,10 +570,12 @@ impl DesktopState {
                     continue;
                 }
                 if let Some(layer) = old {
-                    self.pending_damage.push(layer_damage(layer));
+                    self.pending_damage
+                        .push(layer_damage_scaled(layer, self.output_scale_120));
                 }
                 if let Some(layer) = new {
-                    self.pending_damage.push(layer_damage(layer));
+                    self.pending_damage
+                        .push(layer_damage_scaled(layer, self.output_scale_120));
                 }
             }
         }
@@ -549,18 +598,42 @@ impl DesktopState {
     fn ensure_glass_cache_and_theme(&mut self) {
         if self.glass_cache_dirty {
             if let Some(wallpaper) = self.layers.iter().find(|l| l.kind == LayerKind::Wallpaper) {
-                let effective_radius = if self.blur_enabled {
-                    self.blur_radius
+                let effective_radius = self.effective_blur_radius();
+                let (bw, bh) = wallpaper.buffer_dimensions();
+                if (bw, bh) == (wallpaper.width, wallpaper.height)
+                    && wallpaper.pixels.len() == bw as usize * bh as usize
+                {
+                    self.glass_cache.rebuild(
+                        &wallpaper.pixels,
+                        bw,
+                        bh,
+                        effective_radius,
+                        self.output_scale_120,
+                    );
+                } else if bw > 0
+                    && bh > 0
+                    && wallpaper.width > 0
+                    && wallpaper.height > 0
+                    && wallpaper.pixels.len() == bw as usize * bh as usize
+                {
+                    let scaled = crystal_renderer::scale_pixels(
+                        &wallpaper.pixels,
+                        bw,
+                        bh,
+                        wallpaper.width,
+                        wallpaper.height,
+                        wallpaper.argb,
+                    );
+                    self.glass_cache.rebuild(
+                        &scaled,
+                        wallpaper.width,
+                        wallpaper.height,
+                        effective_radius,
+                        self.output_scale_120,
+                    );
                 } else {
-                    0
-                };
-                self.glass_cache.rebuild(
-                    &wallpaper.pixels,
-                    wallpaper.width,
-                    wallpaper.height,
-                    effective_radius,
-                    self.output_scale,
-                );
+                    self.glass_cache.clear();
+                }
                 if self.glass_cache.is_valid() {
                     self.overall_luma =
                         settle_luma(Some(self.overall_luma), self.glass_cache.overall_luma());
@@ -668,7 +741,7 @@ impl DesktopState {
         self.pending_damage.push(icon::pointer_bounds(
             self.pointer_x as i32,
             self.pointer_y as i32,
-            1.0,
+            self.scale_factor(),
             self.cursor_shape,
         ));
     }
@@ -685,7 +758,7 @@ impl DesktopState {
     }
     /// The phone home bar's 24px strip at the bottom edge.
     fn home_bar_strip(&self) -> Rect {
-        let height = Theme::PHONE_HOME_BAR_HEIGHT;
+        let height = self.scale_u32(Theme::PHONE_HOME_BAR_HEIGHT);
         Rect {
             x: 0,
             y: self.output_size.1.saturating_sub(height) as i32,
@@ -748,8 +821,8 @@ impl DesktopState {
     }
     fn osd_pill_rect(&self, text: &str) -> Rect {
         let text_w = (text.chars().count() as u32).saturating_mul(8).max(40);
-        let width = 20 + 20 + 10 + text_w + 20;
-        let height = 48u32;
+        let width = self.scale_u32(20 + 20 + 10 + text_w + 20);
+        let height = self.scale_u32(48);
         let x = (self.output_size.0 as i32 - width as i32) / 2;
         let y = (self.output_size.1 as i32 * 2 / 5) - (height as i32 / 2);
         Rect {
@@ -801,9 +874,8 @@ impl DesktopState {
             self.invalidate_full();
         }
         let (w, h) = backend.size();
-        let scale = backend.scale().max(1);
-        if self.output_size != (w, h) || self.output_scale != scale {
-            self.set_output_geometry(w, h, scale);
+        if self.output_size != (w, h) {
+            self.set_output_geometry_120(w, h, self.output_scale_120);
             self.invalidate_full();
         }
         if self.debug_overlay && self.pending_damage.is_empty() {
@@ -847,7 +919,12 @@ impl DesktopState {
         let lock_labels = self.lock_screen_labels();
         let osd_label = self.osd_pill.as_ref().map(|(_, text)| {
             let pill = self.osd_pill_rect(text);
-            (pill.x + 50, pill.y + 17, text.clone(), self.tokens.text)
+            (
+                pill.x + self.scale_i32(50),
+                pill.y + self.scale_i32(17),
+                text.clone(),
+                self.tokens.text,
+            )
         });
         let compose_started = Instant::now();
         let mut painter = backend.painter();
@@ -864,7 +941,7 @@ impl DesktopState {
         };
         let partial = painter.is_software();
         let blur_cache = &self.blur_cache;
-        let radius = self.blur_radius;
+        let radius = self.effective_blur_radius();
         let damage = expand_for_blur(damage, &live_blur_regions, w, h, radius, |region| {
             partial && blur_cache.holds_glass(region, radius)
         });
@@ -887,6 +964,8 @@ impl DesktopState {
             height: h,
         };
         painter.set_clip(full);
+        let title_size = self.scale_u32(u32::from(TITLE_SIZE)).max(1) as u16;
+        let osd_size = self.scale_u32(14).max(1) as u16;
         if let Some(font) = self.font.as_mut() {
             // Fit titles once per frame, not once per damage rectangle.
             let labels: Vec<_> = labels
@@ -895,7 +974,7 @@ impl DesktopState {
                     (
                         x,
                         y,
-                        fit_text(font, &title, TITLE_SIZE, width),
+                        fit_text(font, &title, title_size, width),
                         color,
                         visible,
                     )
@@ -905,12 +984,12 @@ impl DesktopState {
                 for (x, y, title, color, visible) in &labels {
                     for piece in visible {
                         if let Some(clip) = rect.intersect(*piece) {
-                            painter.text(font, clip, *x, *y, title, *color, TITLE_SIZE);
+                            painter.text(font, clip, *x, *y, title, *color, title_size);
                         }
                     }
                 }
                 if let Some((x, y, ref text, color)) = osd_label {
-                    painter.text(font, *rect, x, y, text, color, 14);
+                    painter.text(font, *rect, x, y, text, color, osd_size);
                 }
                 for (x, y, text, color, size) in &switcher_labels {
                     let x = x.unwrap_or_else(|| (w as i32 - font.measure(text, *size)) / 2);
@@ -1008,8 +1087,9 @@ impl DesktopState {
     /// plane on the pointer. Plane moves need no frame, so they happen even
     /// while a page flip is pending.
     pub fn sync_cursor_plane<B: Backend>(&mut self, backend: &mut B) {
+        let scale = self.scale_factor();
         if self.hardware_cursor.is_none() {
-            let plane = upload_cursor_image(backend, self.cursor_shape);
+            let plane = upload_cursor_image(backend, self.cursor_shape, scale);
             self.hardware_cursor = Some(plane);
             self.cursor_shape_changed = false;
             if plane {
@@ -1018,7 +1098,7 @@ impl DesktopState {
             }
         } else if self.cursor_shape_changed && self.hardware_cursor == Some(true) {
             // A shape that does not fit the plane keeps the old image.
-            upload_cursor_image(backend, self.cursor_shape);
+            upload_cursor_image(backend, self.cursor_shape, scale);
             self.cursor_shape_changed = false;
             // The hotspot moved with the image.
             self.cursor_moved = true;
@@ -1132,7 +1212,7 @@ impl DesktopState {
                 let radius = if metadata.maximized || !metadata.has_chrome() {
                     0
                 } else {
-                    Theme::WINDOW_RADIUS
+                    self.scale_u32(Theme::WINDOW_RADIUS)
                 };
                 // Bottom corners are rounded; rows above them are solid.
                 let band = |r: Rect, bottom: u32| Rect {
@@ -1199,7 +1279,13 @@ impl DesktopState {
                 if chrome {
                     let maximized = layer.decoration.as_ref().is_some_and(|d| d.maximized);
                     let tiled = layer.decoration.as_ref().is_some_and(|d| d.tiled);
-                    let titlebar = DecorationLayout::for_window(bounds, maximized, tiled).titlebar;
+                    let titlebar = DecorationLayout::for_window_scaled(
+                        bounds,
+                        maximized,
+                        tiled,
+                        self.output_scale_120,
+                    )
+                    .titlebar;
                     if !cache_valid || has_non_wallpaper_underneath(&self.layers, idx, titlebar) {
                         regions.push(titlebar);
                     }
@@ -1287,18 +1373,19 @@ impl DesktopState {
                 if !metadata.has_chrome() {
                     return None;
                 }
-                let decoration = DecorationLayout::for_window(
+                let decoration = DecorationLayout::for_window_scaled(
                     layer_rect(layer),
                     metadata.maximized,
                     metadata.tiled,
+                    self.output_scale_120,
                 );
-                let title_x = decoration.titlebar.x + 10 + 16 + 7;
+                let title_x = decoration.titlebar.x + self.scale_i32(10 + 16 + 7);
                 let controls_left = if metadata.tiled {
                     decoration.close.x
                 } else {
                     decoration.minimize.x
                 };
-                let available = (controls_left - title_x - 8).max(0);
+                let available = (controls_left - title_x - self.scale_i32(8)).max(0);
                 // The title never paints past its column into the controls.
                 let column = Rect {
                     x: title_x,
@@ -1313,9 +1400,11 @@ impl DesktopState {
                 if visible.is_empty() {
                     return None;
                 }
+                let title_h = self.scale_i32(Theme::TITLEBAR_HEIGHT as i32);
+                let glyph_h = self.scale_i32(14);
                 Some((
                     title_x,
-                    decoration.titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 14) / 2,
+                    decoration.titlebar.y + (title_h - glyph_h) / 2,
                     metadata.title.clone(),
                     available,
                     if metadata.focused {
@@ -1400,20 +1489,30 @@ impl DesktopState {
                 scrim_pending = false;
             }
             let rect = layer_rect(layer);
-            if layer_damage(layer).intersect(clip).is_none() {
+            if layer_damage_scaled(layer, self.output_scale_120)
+                .intersect(clip)
+                .is_none()
+            {
                 continue;
             }
+            let effective_blur = self.effective_blur_radius();
+            let scale_120 = self.output_scale_120;
+            let scale_f = self.scale_factor();
             if layer.kind == LayerKind::Application {
                 let fallback = DecorationMetadata::default();
                 let metadata = layer.decoration.as_ref().unwrap_or(&fallback);
-                let decoration =
-                    DecorationLayout::for_window(rect, metadata.maximized, metadata.tiled);
+                let decoration = DecorationLayout::for_window_scaled(
+                    rect,
+                    metadata.maximized,
+                    metadata.tiled,
+                    scale_120,
+                );
                 let radius = if metadata.scaled {
-                    Theme::PHONE_CARD_RADIUS
+                    self.scale_u32(Theme::PHONE_CARD_RADIUS)
                 } else if metadata.maximized || !metadata.has_chrome() {
                     0
                 } else {
-                    Theme::WINDOW_RADIUS
+                    self.scale_u32(Theme::WINDOW_RADIUS)
                 };
                 let has_onyx_glass = layer
                     .glass_regions
@@ -1432,9 +1531,9 @@ impl DesktopState {
                         painter,
                         cover,
                         rect,
-                        Theme::WINDOW_RADIUS,
-                        SHADOW_BLUR,
-                        (0, SHADOW_OFFSET),
+                        self.scale_u32(Theme::WINDOW_RADIUS),
+                        self.scale_u32(SHADOW_BLUR),
+                        (0, self.scale_i32(SHADOW_OFFSET)),
                         shadow,
                     );
                 }
@@ -1448,11 +1547,12 @@ impl DesktopState {
                         &decoration,
                         metadata,
                         radius,
-                        blur.then_some(self.blur_radius),
+                        blur.then_some(effective_blur),
                         &mut self.blur_cache,
                         &mut self.glass_cache,
                         titlebar_under,
                         has_onyx_glass,
+                        scale_120,
                     );
                 }
                 if blur && !metadata.scaled {
@@ -1509,7 +1609,7 @@ impl DesktopState {
                             } else {
                                 painter.glass_live(
                                     target,
-                                    self.blur_radius,
+                                    effective_blur,
                                     mask,
                                     &mut self.blur_cache,
                                 );
@@ -1527,7 +1627,13 @@ impl DesktopState {
                             &mut self.glass_cache,
                         );
                     }
-                    painter.shadow(rect, radius, 40, (0, 18), tokens.shadow);
+                    painter.shadow(
+                        rect,
+                        radius,
+                        self.scale_u32(40),
+                        (0, self.scale_i32(18)),
+                        tokens.shadow,
+                    );
                     painter.scaled(
                         rect,
                         (bw, bh),
@@ -1536,7 +1642,7 @@ impl DesktopState {
                         radius,
                         (!blur).then_some(tokens.window),
                     );
-                    painter.rounded_border(rect, radius, 1, tokens.edge);
+                    painter.rounded_border(rect, radius, self.scale_u32(1).max(1), tokens.edge);
                     continue;
                 }
                 painter.window(layer, (bw, bh), radius, tokens.window);
@@ -1545,11 +1651,16 @@ impl DesktopState {
                         painter.rounded_border_corners(
                             decoration.frame,
                             CornerRadii::uniform(radius as f32),
-                            1.5,
+                            1.5 * scale_f,
                             tokens.accent,
                         );
                     } else {
-                        painter.rounded_border(decoration.frame, radius, 1, tokens.edge);
+                        painter.rounded_border(
+                            decoration.frame,
+                            radius,
+                            self.scale_u32(1).max(1),
+                            tokens.edge,
+                        );
                     }
                 } else if metadata.focused
                     && metadata.tiled
@@ -1563,7 +1674,7 @@ impl DesktopState {
                     painter.rounded_border_corners(
                         rect,
                         CornerRadii::uniform(radius as f32),
-                        1.5,
+                        1.5 * scale_f,
                         tokens.accent,
                     );
                 }
@@ -1587,7 +1698,7 @@ impl DesktopState {
                             } else {
                                 painter.glass_live(
                                     target,
-                                    self.blur_radius,
+                                    effective_blur,
                                     mask,
                                     &mut self.blur_cache,
                                 );
@@ -1605,7 +1716,7 @@ impl DesktopState {
                     {
                         painter.glass_from_cache(rect, mask, &mut self.glass_cache);
                     } else {
-                        painter.glass_live(rect, self.blur_radius, mask, &mut self.blur_cache);
+                        painter.glass_live(rect, effective_blur, mask, &mut self.blur_cache);
                     }
                 }
             }
@@ -1701,21 +1812,26 @@ impl DesktopState {
         }
         let (x, y) = (self.pointer_x as i32, self.pointer_y as i32);
         let shape = self.cursor_shape;
-        let bounds = icon::pointer_bounds(x, y, 1.0, shape);
-        painter.patch(bounds, hash(&("cursor", shape)), &mut |canvas, dx, dy| {
-            icon::pointer(canvas, x + dx, y + dy, 1.0, shape);
-        });
+        let scale = self.scale_factor();
+        let bounds = icon::pointer_bounds(x, y, scale, shape);
+        painter.patch(
+            bounds,
+            hash(&("cursor", shape, self.output_scale_120)),
+            &mut |canvas, dx, dy| {
+                icon::pointer(canvas, x + dx, y + dy, scale, shape);
+            },
+        );
     }
 }
 
 /// Draws `shape` into the backend's cursor plane. `false` when the backend
 /// has no plane or the image does not fit it.
-fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape) -> bool {
+fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape, scale: f32) -> bool {
     let Some((width, height)) = backend.cursor_plane() else {
         return false;
     };
-    let (hx, hy) = icon::pointer_hotspot(1.0, shape);
-    let bounds = icon::pointer_bounds(hx, hy, 1.0, shape);
+    let (hx, hy) = icon::pointer_hotspot(scale, shape);
+    let bounds = icon::pointer_bounds(hx, hy, scale, shape);
     if bounds.x < 0
         || bounds.y < 0
         || bounds.x + bounds.width as i32 > width as i32
@@ -1729,7 +1845,7 @@ fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape) -> bool 
         &mut Canvas::new(&mut image, width, height),
         hx,
         hy,
-        1.0,
+        scale,
         shape,
     );
     backend.set_cursor_image(&image, (hx, hy)).is_ok()
@@ -1738,7 +1854,9 @@ fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape) -> bool 
 impl DesktopState {
     fn draw_home_bar(&self, painter: &mut Painter<'_>, tokens: Tokens) {
         let strip = self.home_bar_strip();
-        let (width, height) = Theme::PHONE_HOME_BAR_PILL;
+        let (pw, ph) = Theme::PHONE_HOME_BAR_PILL;
+        let width = self.scale_u32(pw);
+        let height = self.scale_u32(ph);
         let pill = Rect {
             x: strip.x + (strip.width as i32 - width as i32) / 2,
             y: strip.y + (strip.height as i32 - height as i32) / 2,
@@ -1749,15 +1867,16 @@ impl DesktopState {
         let alpha = (tokens.text >> 24) * 70 / 100;
         painter.rounded_fill(
             pill,
-            3,
+            self.scale_u32(3).max(1),
             crystal_renderer::rgba(tokens.text & 0xff_ffff, alpha),
         );
     }
 
     fn lock_card_rect(&self) -> Rect {
         let (w, h) = self.output_size;
-        let width = 360u32.min(w.saturating_sub(32));
-        let height = 240u32.min(h.saturating_sub(32));
+        let margin = self.scale_u32(32);
+        let width = self.scale_u32(360).min(w.saturating_sub(margin));
+        let height = self.scale_u32(240).min(h.saturating_sub(margin));
         Rect {
             x: (w.saturating_sub(width) / 2) as i32,
             y: (h.saturating_sub(height) / 2) as i32,
@@ -1773,14 +1892,32 @@ impl DesktopState {
         let card = self.lock_card_rect();
         let tokens = self.tokens;
         let mut labels = Vec::with_capacity(4);
-        labels.push((None, card.y + 26, lock.time.clone(), tokens.text, 44));
-        labels.push((None, card.y + 84, lock.username.clone(), tokens.text_2, 15));
+        labels.push((
+            None,
+            card.y + self.scale_i32(26),
+            lock.time.clone(),
+            tokens.text,
+            self.scale_u32(44).max(1) as u16,
+        ));
+        labels.push((
+            None,
+            card.y + self.scale_i32(84),
+            lock.username.clone(),
+            tokens.text_2,
+            self.scale_u32(15).max(1) as u16,
+        ));
         let field_text = if lock.dots == 0 {
             ("Password".to_owned(), tokens.text_3)
         } else {
             ("•".repeat(lock.dots.min(28)), tokens.text)
         };
-        labels.push((None, card.y + 136, field_text.0, field_text.1, 15));
+        labels.push((
+            None,
+            card.y + self.scale_i32(136),
+            field_text.0,
+            field_text.1,
+            self.scale_u32(15).max(1) as u16,
+        ));
         let (status, color) = if lock.checking {
             ("Checking…".to_owned(), tokens.text_2)
         } else if let Some(ref error) = lock.error {
@@ -1788,7 +1925,13 @@ impl DesktopState {
         } else {
             ("Press Enter to unlock".to_owned(), tokens.text_3)
         };
-        labels.push((None, card.y + 194, status, color, 13));
+        labels.push((
+            None,
+            card.y + self.scale_i32(194),
+            status,
+            color,
+            self.scale_u32(13).max(1) as u16,
+        ));
         labels
     }
 
@@ -2070,6 +2213,7 @@ fn draw_window_chrome(
     glass_cache: &mut GlassCache,
     titlebar_under: bool,
     has_onyx_glass: bool,
+    scale_120: u32,
 ) {
     if !metadata.maximized {
         // Focused floating windows get the full shadow; tiled or unfocused windows get ambient shadow.
@@ -2083,8 +2227,8 @@ fn draw_window_chrome(
             cover,
             decoration.frame,
             radius,
-            SHADOW_BLUR,
-            (0, SHADOW_OFFSET),
+            scale_u32_120(SHADOW_BLUR, scale_120),
+            (0, scale_i32_120(SHADOW_OFFSET, scale_120)),
             shadow,
         );
     }
@@ -2107,7 +2251,7 @@ fn draw_window_chrome(
     };
     // Everything else in the title bar is drawn once per look and reused.
     let key = hash(&(
-        (titlebar.width, titlebar.height, radius, tint),
+        (titlebar.width, titlebar.height, radius, tint, scale_120),
         (
             tokens.rim,
             tokens.edge,
@@ -2143,6 +2287,7 @@ fn draw_window_chrome(
             radius,
             tint,
             has_onyx_glass,
+            scale_120,
         );
     });
 }
@@ -2159,6 +2304,7 @@ fn draw_titlebar(
     radius: u32,
     tint: u32,
     has_onyx_glass: bool,
+    scale_120: u32,
 ) {
     let shift = |rect: Rect| Rect {
         x: rect.x + dx,
@@ -2180,23 +2326,39 @@ fn draw_titlebar(
         );
     }
     if !has_onyx_glass {
+        let edge_h = scale_u32_120(1, scale_120).max(1);
         canvas.blend(
             Rect {
                 x: titlebar.x,
-                y: titlebar.y + titlebar.height as i32 - 1,
+                y: titlebar.y + titlebar.height as i32 - edge_h as i32,
                 width: titlebar.width,
-                height: 1,
+                height: edge_h,
             },
             tokens.edge,
         );
     }
-    let glyph_x = titlebar.x + 10;
-    let glyph_y = titlebar.y + (Theme::TITLEBAR_HEIGHT as i32 - 16) / 2;
+    let icon_size = scale_u32_120(16, scale_120).max(1);
+    let glyph_x = titlebar.x + scale_i32_120(10, scale_120);
+    let glyph_y = titlebar.y
+        + (scale_i32_120(Theme::TITLEBAR_HEIGHT as i32, scale_120) - icon_size as i32) / 2;
     match &metadata.icon {
         Some(pixels) if pixels.len() == 16 * 16 => {
-            canvas.blit_argb(glyph_x, glyph_y, 16, 16, pixels);
+            if icon_size == 16 {
+                canvas.blit_argb(glyph_x, glyph_y, 16, 16, pixels);
+            } else {
+                canvas.blit_scaled_rounded(
+                    glyph_x, glyph_y, icon_size, icon_size, 16, 16, pixels, true, 0, None,
+                );
+            }
         }
-        _ => icon::app_glyph(canvas, glyph_x, glyph_y, 16, &metadata.app_id, tokens),
+        _ => icon::app_glyph(
+            canvas,
+            glyph_x,
+            glyph_y,
+            icon_size,
+            &metadata.app_id,
+            tokens,
+        ),
     }
 
     let controls: &[(Rect, DecorationControl)] = if metadata.tiled {
@@ -2208,6 +2370,7 @@ fn draw_titlebar(
             (decoration.close, DecorationControl::Close),
         ]
     };
+    let glyph = scale_u32_120(12, scale_120).max(1);
     for &(rect, control) in controls {
         let rect = shift(rect);
         let hovered = metadata.hovered_control == Some(control);
@@ -2234,8 +2397,7 @@ fn draw_titlebar(
         } else {
             tokens.text_2
         };
-        let glyph = 12;
-        let gx = rect.x + (rect.width - glyph) as i32 / 2;
+        let gx = rect.x + (rect.width.saturating_sub(glyph)) as i32 / 2;
         let gy = rect.y + (rect.height as i32 - glyph as i32) / 2;
         match control {
             DecorationControl::Minimize => icon::minimize(canvas, gx, gy, glyph, color),
@@ -2404,6 +2566,9 @@ fn same_placement(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.argb == right.argb
         && left.decoration == right.decoration
         && left.glass_regions == right.glass_regions
+        && left.buffer_size == right.buffer_size
+        && !left.scale_buffer
+        && !right.scale_buffer
         && !left.decoration.as_ref().is_some_and(|d| d.scaled)
         && left
             .decoration
@@ -2422,48 +2587,76 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.argb == right.argb
         && left.decoration == right.decoration
         && left.glass_regions == right.glass_regions
+        && left.buffer_size == right.buffer_size
+        && left.scale_buffer == right.scale_buffer
         && Arc::ptr_eq(&left.pixels, &right.pixels)
         // GPU buffers share empty pixels; a commit changes the history.
         && left.dmabuf.as_ref().map(Arc::as_ptr) == right.dmabuf.as_ref().map(Arc::as_ptr)
         && left.history == right.history
 }
 
+#[inline]
+fn scale_u32_120(v: u32, scale_120: u32) -> u32 {
+    if scale_120 <= 120 {
+        v
+    } else {
+        ((u64::from(v) * u64::from(scale_120) + 60) / 120) as u32
+    }
+}
+
+#[inline]
+fn scale_i32_120(v: i32, scale_120: u32) -> i32 {
+    if scale_120 <= 120 {
+        v
+    } else {
+        let sign = if v < 0 { -1 } else { 1 };
+        let mag = scale_u32_120(v.unsigned_abs(), scale_120) as i32;
+        sign * mag
+    }
+}
+
 /// Everything a layer draws: application layers add the decoration frame
 /// (1px border, title bar) and the soft shadow around it.
 pub fn layer_damage(layer: &SurfaceLayer) -> Rect {
+    layer_damage_scaled(layer, 120)
+}
+
+/// Like [`layer_damage`], scaled for `scale_120` (`120` = 1.0×).
+pub fn layer_damage_scaled(layer: &SurfaceLayer, scale_120: u32) -> Rect {
     if layer.kind == LayerKind::Application {
         if let Some(decoration) = &layer.decoration {
             if decoration.scaled {
-                const BLUR: u32 = 40;
-                const OFFSET_Y: i32 = 18;
+                let blur = scale_u32_120(40, scale_120);
+                let offset_y = scale_i32_120(18, scale_120);
                 return Rect {
-                    x: layer.x - BLUR as i32,
-                    y: layer.y - (BLUR as i32 - OFFSET_Y),
-                    width: layer.width.saturating_add(BLUR * 2),
-                    height: layer.height.saturating_add(BLUR * 2),
+                    x: layer.x - blur as i32,
+                    y: layer.y - (blur as i32 - offset_y),
+                    width: layer.width.saturating_add(blur * 2),
+                    height: layer.height.saturating_add(blur * 2),
                 };
             }
             if decoration.has_bare_shadow() {
-                const SIDE: u32 = 1 + SHADOW_BLUR + 1;
+                let side = scale_u32_120(1 + SHADOW_BLUR + 1, scale_120);
+                let shadow_offset = scale_u32_120(SHADOW_OFFSET as u32, scale_120);
                 return Rect {
-                    x: layer.x - SIDE as i32,
-                    y: layer.y - SIDE as i32,
-                    width: layer.width.saturating_add(SIDE * 2),
-                    height: layer.height.saturating_add(SIDE * 2 + SHADOW_OFFSET as u32),
+                    x: layer.x - side as i32,
+                    y: layer.y - side as i32,
+                    width: layer.width.saturating_add(side * 2),
+                    height: layer.height.saturating_add(side * 2 + shadow_offset),
                 };
             }
             if !decoration.has_chrome() {
                 return layer_rect(layer);
             }
         }
-        const SIDE: u32 = 1 + SHADOW_BLUR + 1;
-        const TOP: u32 = Theme::TITLEBAR_HEIGHT + SIDE;
-        const BOTTOM: u32 = SIDE + SHADOW_OFFSET as u32;
+        let side = scale_u32_120(1 + SHADOW_BLUR + 1, scale_120);
+        let top = scale_u32_120(Theme::TITLEBAR_HEIGHT, scale_120) + side;
+        let bottom = side + scale_u32_120(SHADOW_OFFSET as u32, scale_120);
         Rect {
-            x: layer.x - SIDE as i32,
-            y: layer.y - TOP as i32,
-            width: layer.width.saturating_add(SIDE * 2),
-            height: layer.height.saturating_add(TOP + BOTTOM),
+            x: layer.x - side as i32,
+            y: layer.y - top as i32,
+            width: layer.width.saturating_add(side * 2),
+            height: layer.height.saturating_add(top + bottom),
         }
     } else {
         layer_rect(layer)
@@ -2678,6 +2871,10 @@ pub trait Backend {
     fn scale(&self) -> u32 {
         1
     }
+    /// Fractional output scale in 1/120ths (`120` = 1.0×).
+    fn scale_120(&self) -> u32 {
+        self.scale().max(1) * 120
+    }
     /// The image size of a hardware cursor plane, when the backend shows
     /// the pointer itself. Pointer motion then moves the plane and redraws
     /// nothing; `None` means the compositor draws the cursor into frames.
@@ -2891,6 +3088,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 1,
@@ -2907,6 +3106,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ]);
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
@@ -2974,6 +3175,8 @@ mod tests {
                     history: DamageHistory::default(),
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_size: None,
+                    scale_buffer: false,
                 }
             };
             vec![
@@ -3204,6 +3407,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3223,6 +3428,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 1,
@@ -3239,6 +3446,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ]
     }
@@ -3283,6 +3492,8 @@ mod tests {
                     history,
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_size: None,
+                    scale_buffer: false,
                 },
                 SurfaceLayer {
                     client_id: 2,
@@ -3304,6 +3515,8 @@ mod tests {
                     }),
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_size: None,
+                    scale_buffer: false,
                 },
             ]
         };
@@ -3449,6 +3662,8 @@ mod tests {
             history,
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         let history = DamageHistory::default().after(Rect {
             x: 0,
@@ -3511,6 +3726,8 @@ mod tests {
                     history: DamageHistory::default(),
                     dmabuf: None,
                     source_offset: (0, 0),
+                    buffer_size: None,
+                    scale_buffer: false,
                 },
             ]);
             let mut backend = HeadlessBackend::new(200, 200).unwrap();
@@ -3539,6 +3756,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         }
     }
 
@@ -3586,6 +3805,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ];
         desktop.set_layers(layers.clone());
@@ -3631,6 +3852,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         let bottom_panel = SurfaceLayer {
             client_id: 1,
@@ -3647,6 +3870,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -3664,6 +3889,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             top_panel,
             bottom_panel,
@@ -3726,6 +3953,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3742,6 +3971,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ]);
         let mut backend = HeadlessBackend::new(128, 128).unwrap();
@@ -3771,6 +4002,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 4,
@@ -3787,6 +4020,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3803,6 +4038,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -3827,6 +4064,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 3,
@@ -3843,6 +4082,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3859,6 +4100,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -3892,6 +4135,8 @@ mod tests {
                 history: DamageHistory::default(),
                 dmabuf: None,
                 source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
             },
         ];
         desktop.set_layers(layers.clone());
@@ -3958,6 +4203,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -4022,6 +4269,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         desktop.set_layers(vec![wp, app]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -4131,6 +4380,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: Some(Arc::clone(&buffer)),
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
 
         let mut desktop = DesktopState::new(w, h);
@@ -4186,6 +4437,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         let titlebar = Rect {
             x: 0,
@@ -4232,6 +4485,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         let mut desktop = DesktopState::new(w, h);
         desktop.set_layers(vec![split_wp.clone()]);
@@ -4260,6 +4515,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         };
         desktop.set_layers(vec![split_wp.clone(), app]);
         desktop.set_blur_radius(12);
@@ -4272,5 +4529,54 @@ mod tests {
         let (_, _, updated) = desktop.wallpaper_luma().expect("updated luma grid");
         assert!(!Arc::ptr_eq(&first, &updated));
         assert!(updated.iter().all(|&cell| cell < 25));
+    }
+
+    #[test]
+    fn hidpi_scaled_chrome_and_legacy_buffer_scaling_render_cleanly() {
+        let (w, h) = (360, 240);
+        let mut backend = HeadlessBackend::new(w, h).unwrap();
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_blur_enabled(false);
+        // 150% fractional scale (scale_120 = 180).
+        desktop.set_output_geometry_120(w, h, 180);
+
+        // Legacy 1x application buffer (100x80) scaled to physical 150x120.
+        let red = 0xffff_2233;
+        let app = SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 90,
+            y: 75,
+            width: 150,
+            height: 120,
+            pixels: Arc::from(vec![red; 100 * 80]),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: Some(DecorationMetadata {
+                title: "Scaled".into(),
+                app_id: "test.scaled".into(),
+                focused: true,
+                buffer_size: Some((100, 80)),
+                ..DecorationMetadata::default()
+            }),
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_size: Some((100, 80)),
+            scale_buffer: true,
+        };
+        desktop.set_layers(vec![solid_wallpaper(w, h, 0xff10_141c), app]);
+        assert!(desktop.render(&mut backend).unwrap());
+        // Interior of the scaled 150x120 window (past the old 100x80 extent) must be red.
+        let fb = backend.framebuffer();
+        let sample = fb[(75 + 100) * w as usize + (90 + 130)];
+        assert_eq!(sample, red, "scaled buffer must fill full physical layer");
+        // Titlebar height at 150% is 45px (30 * 1.5), so y = 75 - 40 must be chrome, not wallpaper.
+        let title_sample = fb[(75 - 40) * w as usize + (90 + 20)];
+        assert_ne!(
+            title_sample, 0xff10_141c,
+            "scaled 45px titlebar must draw above content"
+        );
     }
 }

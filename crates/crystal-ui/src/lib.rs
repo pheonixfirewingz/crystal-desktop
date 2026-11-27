@@ -705,6 +705,7 @@ pub struct SurfaceState<Msg> {
     pub animator: Animator,
     pub motion_policy: MotionPolicy,
     pub viewport_px: (u32, u32),
+    pub logical_size: (u32, u32),
     pub scale: Scale,
     output_breakpoint: Option<Breakpoint>,
     pub argb: bool,
@@ -752,6 +753,10 @@ impl<Msg> SurfaceState<Msg> {
             animator: Animator::new(),
             motion_policy: MotionPolicy::default(),
             viewport_px: (w, h),
+            logical_size: (
+                scale.to_logical_f32(w as f32).round().max(1.0) as u32,
+                scale.to_logical_f32(h as f32).round().max(1.0) as u32,
+            ),
             scale,
             output_breakpoint: None,
             argb,
@@ -1226,30 +1231,31 @@ pub fn run_with_options<A: App>(
     let initial_tokens = runtime.tokens();
     let initial_breakpoint = runtime.compact().map(breakpoint_from_compact);
 
+    let mut active_scale = options.scale;
     let mut surfaces: BTreeMap<SurfaceId, SurfaceState<A::Msg>> = BTreeMap::new();
     let mut init_list = vec![(SurfaceId::PRIMARY, primary)];
     init_list.extend(options.extra_surfaces);
     for (id, spec) in init_list {
         runtime.create_surface(id, &spec)?;
-        let phys_w = options
-            .scale
+        runtime.set_surface_logical_size(id, spec.initial_size.0, spec.initial_size.1);
+        let phys_w = active_scale
             .to_physical_u32(spec.initial_size.0 as f32)
             .max(1);
-        let phys_h = options
-            .scale
+        let phys_h = active_scale
             .to_physical_u32(spec.initial_size.1 as f32)
             .max(1);
         // Every runtime surface paints straight into its released SHM buffer:
         // no retained heap copy, and one buffer where the compositor copies
         // on commit (see `WaylandRuntime::paint_shm`).
-        let mut st = SurfaceState::new_surface(id, phys_w, phys_h, options.scale, spec.argb, true);
+        let mut st = SurfaceState::new_surface(id, phys_w, phys_h, active_scale, spec.argb, true);
+        st.logical_size = (spec.initial_size.0.max(1), spec.initial_size.1.max(1));
         st.apply_tokens(initial_tokens);
         st.set_output_breakpoint(initial_breakpoint);
         if matches!(
             spec.role,
             SurfaceRoleSpec::Raw | SurfaceRoleSpec::Shell { .. }
         ) {
-            st.configure(phys_w, phys_h, options.scale);
+            st.configure(phys_w, phys_h, active_scale);
         }
         surfaces.insert(id, st);
     }
@@ -1275,7 +1281,7 @@ pub fn run_with_options<A: App>(
             &mut surfaces,
             &mut buffer_surfaces,
             &mut pending_actions,
-            options.scale,
+            active_scale,
             &mut text,
         )?;
     }
@@ -1313,7 +1319,11 @@ pub fn run_with_options<A: App>(
                     height,
                 } => {
                     if let Some(st) = surfaces.get_mut(&surface) {
-                        st.configure(width, height, options.scale);
+                        st.logical_size = (width.max(1), height.max(1));
+                        let phys_w = st.scale.to_physical_u32(width as f32).max(1);
+                        let phys_h = st.scale.to_physical_u32(height as f32).max(1);
+                        runtime.set_surface_logical_size(surface, width, height);
+                        st.configure(phys_w, phys_h, st.scale);
                         let viewport = st.viewport_logical();
                         let scale = st.scale;
                         let mut cx = UpdateCx::new(surface);
@@ -1325,6 +1335,32 @@ pub fn run_with_options<A: App>(
                         if let Some(st) = surfaces.get_mut(&surface) {
                             mark_one(st, redraw);
                         }
+                        apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                    }
+                }
+                RuntimeEvent::Scale { surface, scale } => {
+                    active_scale = scale;
+                    if let Some(st) = surfaces.get_mut(&surface) {
+                        if st.scale != scale {
+                            let (lw, lh) = st.logical_size;
+                            let phys_w = scale.to_physical_u32(lw as f32).max(1);
+                            let phys_h = scale.to_physical_u32(lh as f32).max(1);
+                            runtime.set_surface_logical_size(surface, lw, lh);
+                            runtime.resize_surface(surface, phys_w, phys_h);
+                            st.configure(phys_w, phys_h, scale);
+                            let viewport = st.viewport_logical();
+                            let mut cx = UpdateCx::new(surface);
+                            cx.breakpoint = Some(st.breakpoint());
+                            let redraw = app.on_configure(surface, viewport, scale, &text, &mut cx);
+                            if let Some(st) = surfaces.get_mut(&surface) {
+                                mark_one(st, redraw);
+                                st.view_dirty = true;
+                            }
+                            apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
+                        }
+                    } else if buffer_surfaces.contains(&surface) {
+                        let mut cx = UpdateCx::new(surface);
+                        let _ = app.on_configure(surface, Size::ZERO, scale, &text, &mut cx);
                         apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                     }
                 }
@@ -1374,7 +1410,7 @@ pub fn run_with_options<A: App>(
                 | RuntimeEvent::PointerMotion { surface, x, y }
                     if buffer_surfaces.contains(&surface) =>
                 {
-                    buffer_pointer = options.scale.to_logical_point(x as f32, y as f32);
+                    buffer_pointer = Point::new(x as f32, y as f32);
                     if buffer_long_press.is_some_and(|(_, press)| press.moved(buffer_pointer)) {
                         buffer_long_press = None;
                     }
@@ -1407,7 +1443,7 @@ pub fn run_with_options<A: App>(
                 }
                 RuntimeEvent::PointerEnter { surface, x, y } => {
                     let msgs = if let Some(st) = surfaces.get_mut(&surface) {
-                        let p = st.scale.to_logical_point(x as f32, y as f32);
+                        let p = Point::new(x as f32, y as f32);
                         st.input.pointer_enter(&mut st.tree, p)
                     } else {
                         Vec::new()
@@ -1437,7 +1473,7 @@ pub fn run_with_options<A: App>(
                 }
                 RuntimeEvent::PointerMotion { surface, x, y } => {
                     let msgs = if let Some(st) = surfaces.get_mut(&surface) {
-                        let p = st.scale.to_logical_point(x as f32, y as f32);
+                        let p = Point::new(x as f32, y as f32);
                         st.input.pointer_motion(&mut st.tree, p)
                     } else {
                         Vec::new()
@@ -1633,8 +1669,7 @@ pub fn run_with_options<A: App>(
                     mime_types,
                     source_actions,
                 } => {
-                    let scale = surfaces.get(&surface).map_or(options.scale, |st| st.scale);
-                    let point = scale.to_logical_point(x as f32, y as f32);
+                    let point = Point::new(x as f32, y as f32);
                     let mut cx = UpdateCx::new(surface);
                     cx.pointer = Some(point);
                     cx.modifiers = modifiers;
@@ -1647,8 +1682,7 @@ pub fn run_with_options<A: App>(
                     apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::DragMotion { surface, x, y } => {
-                    let scale = surfaces.get(&surface).map_or(options.scale, |st| st.scale);
-                    let point = scale.to_logical_point(x as f32, y as f32);
+                    let point = Point::new(x as f32, y as f32);
                     let mut cx = UpdateCx::new(surface);
                     cx.pointer = Some(point);
                     cx.modifiers = modifiers;
@@ -1727,10 +1761,7 @@ pub fn run_with_options<A: App>(
 
         match runtime.take_drop_data() {
             Ok(Some(drop_payload)) => {
-                let scale = surfaces
-                    .get(&drop_payload.surface)
-                    .map_or(options.scale, |st| st.scale);
-                let point = scale.to_logical_point(drop_payload.x as f32, drop_payload.y as f32);
+                let point = Point::new(drop_payload.x as f32, drop_payload.y as f32);
                 let paths = if drop_payload.mime == dnd::MIME_URI_LIST {
                     dnd::decode_uri_list(&drop_payload.bytes)
                 } else {
@@ -1848,7 +1879,7 @@ pub fn run_with_options<A: App>(
             &mut surfaces,
             &mut buffer_surfaces,
             &mut pending_actions,
-            options.scale,
+            active_scale,
             &mut text,
         )?;
 
@@ -1886,14 +1917,16 @@ pub fn run_with_options<A: App>(
             let width = st.viewport_logical().width;
             let size = natural_size(&mut st.tree, width, st.scale, bp, &text, &st.theme);
             let height_px = st.scale.to_physical_ceil_u32(size.height).max(1);
+            let height = st.scale.to_logical_f32(height_px as f32).round().max(1.0) as i32;
             if height_px != st.viewport_px.1 {
                 let width_px = st.viewport_px.0;
+                st.logical_size.1 = height as u32;
+                runtime.set_surface_logical_size(sid, st.logical_size.0, st.logical_size.1);
                 runtime.resize_surface(sid, width_px, height_px);
                 st.configure(width_px, height_px, st.scale);
                 // The size follows the view; it need not be rebuilt for it.
                 st.view_dirty = false;
             }
-            let height = st.scale.to_logical_f32(height_px as f32).round() as i32;
             let y = if fit.from_bottom {
                 fit.y - height
             } else {
@@ -2142,9 +2175,11 @@ fn process_surface_actions<Msg>(
             SurfaceAction::Open(id, spec) => {
                 if let std::collections::btree_map::Entry::Vacant(e) = surfaces.entry(id) {
                     runtime.create_surface(id, &spec)?;
+                    runtime.set_surface_logical_size(id, spec.initial_size.0, spec.initial_size.1);
                     let pw = scale.to_physical_u32(spec.initial_size.0 as f32).max(1);
                     let ph = scale.to_physical_u32(spec.initial_size.1 as f32).max(1);
                     let mut st = SurfaceState::new_surface(id, pw, ph, scale, spec.argb, true);
+                    st.logical_size = (spec.initial_size.0.max(1), spec.initial_size.1.max(1));
                     st.apply_tokens(tokens);
                     st.set_output_breakpoint(output_breakpoint);
                     if matches!(
@@ -2186,10 +2221,15 @@ fn process_surface_actions<Msg>(
             SurfaceAction::Place(id, x, y) => runtime.set_shell_position(id, x, y)?,
             SurfaceAction::Resize(id, width, height) => {
                 if let Some(st) = surfaces.get_mut(&id) {
-                    let pw = scale.to_physical_u32(width as f32).max(1);
-                    let ph = scale.to_physical_u32(height as f32).max(1);
+                    let s = st.scale;
+                    st.logical_size = (width.max(1), height.max(1));
+                    let pw = s.to_physical_u32(width as f32).max(1);
+                    let ph = s.to_physical_u32(height as f32).max(1);
+                    runtime.set_surface_logical_size(id, width, height);
                     runtime.resize_surface(id, pw, ph);
-                    st.configure(pw, ph, scale);
+                    st.configure(pw, ph, s);
+                } else if buffer_surfaces.contains(&id) {
+                    runtime.set_surface_logical_size(id, width, height);
                 }
             }
             SurfaceAction::Title(id, title) => runtime.set_title(id, &title)?,

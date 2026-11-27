@@ -205,36 +205,71 @@ impl Painter<'_> {
 
     /// A window's content: `buffer` pixels of its buffer fill the layer's
     /// rectangle from the top left, `fallback` the rest; the bottom corners
-    /// are rounded by `radius`.
+    /// are rounded by `radius`. When `layer.scale_buffer` is set and the
+    /// buffer size differs from the physical layer rectangle, the buffer is
+    /// bilinearly scaled to fill the layer rectangle.
     pub fn window(&mut self, layer: &SurfaceLayer, buffer: (u32, u32), radius: u32, fallback: u32) {
         match self {
-            Self::Software(canvas) => canvas.blit_window_buffer(
-                layer.x,
-                layer.y,
-                layer.width,
-                layer.height,
-                buffer.0,
-                buffer.1,
-                &layer.pixels,
-                layer.argb,
-                radius,
-                fallback,
-            ),
+            Self::Software(canvas) => {
+                if layer.scale_buffer && buffer != (layer.width, layer.height) {
+                    canvas.blit_scaled_bottom_rounded(
+                        layer.x,
+                        layer.y,
+                        layer.width,
+                        layer.height,
+                        buffer.0,
+                        buffer.1,
+                        &layer.pixels,
+                        layer.argb,
+                        radius,
+                        None,
+                    );
+                } else {
+                    canvas.blit_window_buffer(
+                        layer.x,
+                        layer.y,
+                        layer.width,
+                        layer.height,
+                        buffer.0,
+                        buffer.1,
+                        &layer.pixels,
+                        layer.argb,
+                        radius,
+                        fallback,
+                    );
+                }
+            }
             Self::Gpu(gpu) => gpu.window(layer, buffer, radius, fallback),
         }
     }
 
-    /// A surface drawn as is (panels, popups, the wallpaper).
+    /// A surface drawn as is (panels, popups, the wallpaper), or bilinearly
+    /// scaled when `layer.scale_buffer` is set and the buffer differs from the
+    /// physical layer size.
     pub fn surface(&mut self, layer: &SurfaceLayer) {
+        let buffer = layer.buffer_dimensions();
         match self {
             Self::Software(canvas) => {
-                if layer.argb {
+                if layer.scale_buffer && buffer != (layer.width, layer.height) {
+                    canvas.blit_scaled_rounded(
+                        layer.x,
+                        layer.y,
+                        layer.width,
+                        layer.height,
+                        buffer.0,
+                        buffer.1,
+                        &layer.pixels,
+                        layer.argb,
+                        0,
+                        None,
+                    );
+                } else if layer.argb {
                     canvas.blit_argb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
                 } else {
                     canvas.blit_xrgb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
                 }
             }
-            Self::Gpu(gpu) => gpu.window(layer, (layer.width, layer.height), 0, 0),
+            Self::Gpu(gpu) => gpu.window(layer, buffer, 0, 0),
         }
     }
 

@@ -830,6 +830,7 @@ impl GpuPainter {
                 .client_frames
                 .get(&(layer.client_id, layer.surface_id))
                 .map_or(0, |frame| frame.content);
+            let scaled = layer.scale_buffer && buffer_limit != (rect.width, rect.height);
             self.draw_window_image(
                 rect,
                 (image, content),
@@ -838,6 +839,7 @@ impl GpuPainter {
                 offset,
                 radius,
                 fallback,
+                scaled,
             );
             self.imports.insert(address, import);
             return;
@@ -848,6 +850,7 @@ impl GpuPainter {
             crate::paint::Painter::Gpu(self).missing(rect);
             return;
         };
+        let scaled = layer.scale_buffer && buffer_limit != (rect.width, rect.height);
         self.draw_window_image(
             rect,
             (&surface.image, surface.content),
@@ -856,6 +859,7 @@ impl GpuPainter {
             (0, 0),
             radius,
             fallback,
+            scaled,
         );
         self.surfaces.insert(key, surface);
     }
@@ -870,10 +874,14 @@ impl GpuPainter {
         offset: (u32, u32),
         radius: u32,
         fallback: u32,
+        scaled: bool,
     ) {
         let mut push = self.base(rect);
         let radius = radius.min(rect.width / 2).min(rect.height / 2) as f32;
         let mut flags = if argb { 0 } else { 1 };
+        if scaled {
+            flags |= 4;
+        }
         if radius > 0.0 {
             flags |= 8;
         }
@@ -892,7 +900,7 @@ impl GpuPainter {
         ];
         // Opaque, square, and no fallback colour inside the quad: every
         // pixel is replaced, so blending would only read the target.
-        if flags == 1 && shown.0 >= rect.width && shown.1 >= rect.height {
+        if (flags == 1 && shown.0 >= rect.width && shown.1 >= rect.height) || flags == 5 {
             self.draw(Pipe::Opaque, &[image], &push, content);
         } else {
             self.draw(Pipe::Texture, &[image], &push, content);
@@ -1305,11 +1313,7 @@ fn edge_strips(rect: Rect, reach: u32) -> Vec<Rect> {
 }
 
 fn buffer_size(layer: &SurfaceLayer) -> (u32, u32) {
-    layer
-        .decoration
-        .as_ref()
-        .and_then(|decoration| decoration.buffer_size)
-        .unwrap_or((layer.width, layer.height))
+    layer.buffer_dimensions()
 }
 
 /// A backend that renders through the GPU into an offscreen target, for
@@ -1423,6 +1427,8 @@ mod tests {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         }
     }
 
@@ -2006,6 +2012,8 @@ mod bench {
             history: DamageHistory::default(),
             dmabuf: None,
             source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
         }
     }
 

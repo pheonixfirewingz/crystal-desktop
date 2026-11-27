@@ -476,6 +476,7 @@ pub struct Shell {
     /// Usage polling is paused while the display is off or another VT is active.
     usage_asleep: bool,
     wallpaper_applied: Option<(String, (u32, u32))>,
+    scale: crystal_ui::geom::Scale,
     sent_panel: Option<(u32, bool)>,
     pending_open: Option<String>,
     pending_desktop_menu: bool,
@@ -824,13 +825,16 @@ impl Shell {
             .then(crystal_sys::time::local_time)
             .flatten();
         let effective = self.config.current().effective_wallpaper(now).to_owned();
-        let wanted = (effective, self.output);
+        let (logical_w, logical_h) = self.output;
+        let phys_w = self.scale.to_physical_u32(logical_w as f32).max(1);
+        let phys_h = self.scale.to_physical_u32(logical_h as f32).max(1);
+        let wanted = (effective, (phys_w, phys_h));
         if self.wallpaper_applied.as_ref() == Some(&wanted) {
             return;
         }
-        let (width, height) = self.output;
-        let pixels = wallpaper::pixels(width, height, &wanted.0);
-        cx.commit_buffer(WALLPAPER, width, height, false, pixels);
+        let pixels = wallpaper::pixels(phys_w, phys_h, &wanted.0);
+        cx.resize_surface(WALLPAPER, logical_w, logical_h);
+        cx.commit_buffer(WALLPAPER, phys_w, phys_h, false, pixels);
         self.wallpaper_applied = Some(wanted);
     }
 
@@ -2974,6 +2978,22 @@ impl App for Shell {
         Redraw::View
     }
 
+    fn on_configure(
+        &mut self,
+        _surface: SurfaceId,
+        _viewport: Size,
+        scale: crystal_ui::geom::Scale,
+        _text: &crystal_ui::text::TextEngine,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        if self.scale != scale {
+            self.scale = scale;
+            self.sync_wallpaper(cx);
+            return Redraw::View;
+        }
+        Redraw::None
+    }
+
     fn on_buffer_press(
         &mut self,
         surface: SurfaceId,
@@ -3506,6 +3526,7 @@ fn main() -> Result<()> {
         next_usage: (!deterministic).then(|| Instant::now() + USAGE_REFRESH),
         usage_asleep: false,
         wallpaper_applied: None,
+        scale: crystal_ui::geom::Scale::ONE,
         sent_panel: None,
         pending_open: std::env::var("CRYSTAL_OPEN_PANEL").ok(),
         pending_desktop_menu: std::env::var_os("CRYSTAL_OPEN_DESKTOP_MENU").is_some(),

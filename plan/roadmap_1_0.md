@@ -88,7 +88,7 @@ desktop services.
     extend/mirror/single modes, rotation/transforms, and persistent per-setup
     display profiles in `config.json` + Refract › Displays.
   - Per-output workspaces, floating/tiling bounds, and taskbar placement.
-- [ ] **Real HiDPI & Fractional Scaling**
+- [x] **Real HiDPI & Fractional Scaling**
   - Wire `wp_fractional_scale_manager_v1` (currently fixed at `120` / 1.0× in
     `inner.rs`) to per-output scale factors (100%, 125%, 150%, 175%, 200%).
   - Separate logical desktop coordinates from physical scan-out pixels in both
@@ -113,10 +113,6 @@ desktop services.
     into `crystal-comp`.
   - Unlocks Steam, older Wine/Proton games, and legacy X11 Flatpaks from
     Bazaar.
-- [x] **Full Keyboard Layouts (XKB)**
-  - Replace the hardcoded US/GB table in `crates/crystal-comp/src/drm/keymap.rs`
-    with full XKB keymap support (all international layouts, variants, dead
-    keys, Compose sequences, AltGr, and per-window layout switching).
 - [ ] **Input Method Editors (IME)**
   - Upgrade `zwp_text_input_manager_v3` in `inner.rs` from a compatibility stub
     to a real IME bridge (`zwp_input_method_v2` / IBus / Fcitx5) for CJK and

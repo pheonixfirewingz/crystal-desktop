@@ -114,8 +114,24 @@ impl DecorationLayout {
     }
 
     pub fn for_window(content: Rect, maximized: bool, tiled: bool) -> Self {
-        let border = if maximized { 0 } else { 1 };
-        let title_height = Theme::TITLEBAR_HEIGHT;
+        Self::for_window_scaled(content, maximized, tiled, 120)
+    }
+
+    /// Server-decoration geometry in physical pixels at `scale_120` (where
+    /// `120` is 1.0×, `150` is 1.25×, `180` is 1.5×, `240` is 2.0×).
+    /// At `scale_120 == 120`, this is identical to `for_window`.
+    pub fn for_window_scaled(content: Rect, maximized: bool, tiled: bool, scale_120: u32) -> Self {
+        let s = scale_120.max(120);
+        let scale_u = |v: u32| {
+            if s == 120 {
+                v
+            } else {
+                ((u64::from(v) * u64::from(s) + 60) / 120).max(1) as u32
+            }
+        };
+        let border = if maximized { 0 } else { scale_u(1) as i32 };
+        let title_height = scale_u(Theme::TITLEBAR_HEIGHT);
+        let control_width = scale_u(Theme::CONTROL_WIDTH);
         let frame = Rect {
             x: content.x - border,
             y: content.y - title_height as i32 - border,
@@ -129,10 +145,10 @@ impl DecorationLayout {
             height: title_height + border as u32,
         };
         let zone = |index: i32| Rect {
-            x: frame.x + frame.width as i32 - Theme::CONTROL_WIDTH as i32 * index,
+            x: frame.x + frame.width as i32 - control_width as i32 * index,
             y: frame.y,
-            width: Theme::CONTROL_WIDTH,
-            height: Theme::TITLEBAR_HEIGHT,
+            width: control_width,
+            height: title_height,
         };
         Self {
             frame,
@@ -1322,6 +1338,91 @@ impl<'a> Canvas<'a> {
             return;
         };
         let radius = radius.min(target_width / 2).min(target_height / 2) as i32;
+        let right = x + target_width as i32;
+        let bottom = y + target_height as i32;
+        self.blit_scaled_inner(
+            shape,
+            target,
+            source_width,
+            source_height,
+            source,
+            argb,
+            radius,
+            false,
+            backdrop,
+            right,
+            bottom,
+        );
+    }
+
+    /// Bilinearly scales `source` (`source_width`×`source_height`) into
+    /// `(x, y, target_width, target_height)` with only the bottom corners
+    /// rounded by `radius` (for window buffers scaled to a HiDPI output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_scaled_bottom_rounded(
+        &mut self,
+        x: i32,
+        y: i32,
+        target_width: u32,
+        target_height: u32,
+        source_width: u32,
+        source_height: u32,
+        source: &[u32],
+        argb: bool,
+        radius: u32,
+        backdrop: Option<u32>,
+    ) {
+        if source.len() != source_width as usize * source_height as usize
+            || source_width == 0
+            || source_height == 0
+            || target_width == 0
+            || target_height == 0
+        {
+            return;
+        }
+        let shape = Rect {
+            x,
+            y,
+            width: target_width,
+            height: target_height,
+        };
+        let Some(target) = shape.intersect(self.clip) else {
+            return;
+        };
+        let radius = radius.min(target_width / 2).min(target_height / 2) as i32;
+        let right = x + target_width as i32;
+        let bottom = y + target_height as i32;
+        self.blit_scaled_inner(
+            shape,
+            target,
+            source_width,
+            source_height,
+            source,
+            argb,
+            radius,
+            true,
+            backdrop,
+            right,
+            bottom,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_scaled_inner(
+        &mut self,
+        shape: Rect,
+        target: Rect,
+        source_width: u32,
+        source_height: u32,
+        source: &[u32],
+        argb: bool,
+        radius: i32,
+        bottom_only: bool,
+        backdrop: Option<u32>,
+        right: i32,
+        bottom: i32,
+    ) {
+        let (x, y, target_width, target_height) = (shape.x, shape.y, shape.width, shape.height);
         let step_x = if target_width > 1 {
             (source_width - 1) as f32 / (target_width - 1) as f32
         } else {
@@ -1332,11 +1433,13 @@ impl<'a> Canvas<'a> {
         } else {
             0.0
         };
-        let right = x + target_width as i32;
-        let bottom = y + target_height as i32;
         for row in target.y..target.y + target.height as i32 {
             let local_y = (row - y) as f32 * step_y;
-            let vertical_corner = row < y + radius || row >= bottom - radius;
+            let vertical_corner = if bottom_only {
+                row >= bottom - radius
+            } else {
+                row < y + radius || row >= bottom - radius
+            };
             for column in target.x..target.x + target.width as i32 {
                 let local_x = (column - x) as f32 * step_x;
                 let mut pixel = if step_x == 1.0 && step_y == 1.0 {

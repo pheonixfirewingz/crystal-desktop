@@ -344,6 +344,43 @@ pub fn pointer_speed(percent: u8) -> f64 {
 /// GPU driver and offers no GPU buffers, so apps draw into shared memory.
 pub const RENDERER_CHOICES: [&str; 2] = ["Automatic", "Software"];
 
+/// Refract › Displays › Scale, stored as the `display_scale` preference.
+/// Quarter-step percentages match `plan/ui_design_spec.md` and keep glyph and
+/// icon caches compact and reusable.
+pub const DISPLAY_SCALE_CHOICES: [&str; 6] = ["Auto", "100%", "125%", "150%", "175%", "200%"];
+
+/// Parses a `display_scale` preference into a `wp_fractional_scale_v1`
+/// numerator (120 = 1.0×). Returns `None` for `"Auto"` or unrecognized values.
+pub fn display_scale_120(choice: &str) -> Option<u32> {
+    match choice.trim() {
+        "100%" => Some(120),
+        "125%" => Some(150),
+        "150%" => Some(180),
+        "175%" => Some(210),
+        "200%" => Some(240),
+        "300%" => Some(360),
+        _ => None,
+    }
+}
+
+/// Default scale numerator (in 1/120ths) for a physical display resolution
+/// when `display_scale` is `"Auto"`, matching `plan/ui_design_spec.md`.
+pub const fn default_scale_120_for_resolution(phys_w: u32, _phys_h: u32) -> u32 {
+    if phys_w >= 3840 {
+        240 // 200% for 4K
+    } else if phys_w >= 2560 {
+        150 // 125% for 1440p
+    } else {
+        120 // 100% for 1080p / 720p
+    }
+}
+
+/// Formats a `wp_fractional_scale_v1` numerator (120 = 1.0×) as a percentage.
+pub fn format_scale_120(scale_120: u32) -> String {
+    let pct = (u64::from(scale_120.max(120)) * 100 + 60) / 120;
+    format!("{pct}%")
+}
+
 /// Idle time before the screen turns off for the `screen_off` choice;
 /// `None` for Never.
 pub fn screen_off(choice: &str) -> Option<std::time::Duration> {
@@ -1731,5 +1768,24 @@ mod tests {
         assert_eq!(catalog.layout_description("de"), Some("German"));
         assert_eq!(catalog.variants_for("us").len(), 1);
         assert_eq!(catalog.variants_for("us")[0].code, "intl");
+    }
+
+    #[test]
+    fn display_scale_helpers_cover_spec_quarter_steps_and_defaults() {
+        assert_eq!(display_scale_120("Auto"), None);
+        assert_eq!(display_scale_120("100%"), Some(120));
+        assert_eq!(display_scale_120("125%"), Some(150));
+        assert_eq!(display_scale_120("150%"), Some(180));
+        assert_eq!(display_scale_120("175%"), Some(210));
+        assert_eq!(display_scale_120("200%"), Some(240));
+        assert_eq!(display_scale_120("300%"), Some(360));
+        assert_eq!(format_scale_120(120), "100%");
+        assert_eq!(format_scale_120(150), "125%");
+        assert_eq!(format_scale_120(180), "150%");
+        assert_eq!(format_scale_120(210), "175%");
+        assert_eq!(format_scale_120(240), "200%");
+        assert_eq!(default_scale_120_for_resolution(1920, 1080), 120);
+        assert_eq!(default_scale_120_for_resolution(2560, 1440), 150);
+        assert_eq!(default_scale_120_for_resolution(3840, 2160), 240);
     }
 }

@@ -593,7 +593,16 @@ impl Refract {
             section(
                 vec![
                     shown("Resolution", hw.display()),
-                    shown("Scale", format!("{:.0}%", cx.scale().factor() * 100.0)),
+                    self.choice(
+                        "Scale",
+                        "display_scale",
+                        c.preference("display_scale", crystal_config::DISPLAY_SCALE_CHOICES[0]),
+                        &crystal_config::DISPLAY_SCALE_CHOICES,
+                    ),
+                    shown(
+                        "Active scale",
+                        format!("{:.0}%", cx.scale().factor() * 100.0),
+                    ),
                     self.choice(
                         "Turn off screen",
                         "screen_off",
@@ -601,7 +610,7 @@ impl Refract {
                         SCREEN_OFF,
                     ),
                 ],
-                "Crystal draws only when something changes. The screen turns off after the chosen idle time in a session on its own VT.",
+                "Crystal draws only when something changes. Scale applies immediately without restarting apps; Auto picks 100% at 1080p, 125% at 1440p, and 200% at 4K.",
             ),
             section(
                 vec![self.choice(

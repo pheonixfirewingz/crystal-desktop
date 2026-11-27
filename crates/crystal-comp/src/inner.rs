@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -804,6 +804,8 @@ pub struct InnerServer {
     /// Key repeat for keymaps set later (see `set_repeat_info`).
     repeat: Mutex<(i32, i32)>,
     output_size: Arc<AtomicU64>,
+    physical_output_size: Arc<AtomicU64>,
+    output_scale_120: Arc<AtomicU32>,
     input: Arc<Mutex<InputHub>>,
     clipboard: Arc<Mutex<ClipboardHub>>,
     theme: Arc<Mutex<ThemeHub>>,
@@ -832,6 +834,8 @@ impl InnerServer {
         let presented_at = Arc::new(AtomicU64::new(0));
         let keymap = Arc::new(Mutex::new(None));
         let output_size = Arc::new(AtomicU64::new((1280u64 << 32) | 720));
+        let physical_output_size = Arc::new(AtomicU64::new((1280u64 << 32) | 720));
+        let output_scale_120 = Arc::new(AtomicU32::new(120));
         let input = Arc::new(Mutex::new(InputHub::default()));
         let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
         let theme = Arc::new(Mutex::new(ThemeHub::default()));
@@ -850,6 +854,8 @@ impl InnerServer {
         let thread_presented_at = Arc::clone(&presented_at);
         let thread_keymap = Arc::clone(&keymap);
         let thread_output_size = Arc::clone(&output_size);
+        let thread_physical_output_size = Arc::clone(&physical_output_size);
+        let thread_output_scale_120 = Arc::clone(&output_scale_120);
         let thread_input = Arc::clone(&input);
         let thread_clipboard = Arc::clone(&clipboard);
         let thread_theme = Arc::clone(&theme);
@@ -872,6 +878,8 @@ impl InnerServer {
                             presented_at: Arc::clone(&thread_presented_at),
                             keymap: Arc::clone(&thread_keymap),
                             output_size: Arc::clone(&thread_output_size),
+                            physical_output_size: Arc::clone(&thread_physical_output_size),
+                            output_scale_120: Arc::clone(&thread_output_scale_120),
                             input: Arc::clone(&thread_input),
                             clipboard: Arc::clone(&thread_clipboard),
                             theme: Arc::clone(&thread_theme),
@@ -916,6 +924,8 @@ impl InnerServer {
             keymap,
             repeat: Mutex::new(DEFAULT_REPEAT),
             output_size,
+            physical_output_size,
+            output_scale_120,
             input,
             clipboard,
             theme,
@@ -1080,6 +1090,8 @@ impl InnerServer {
             presented_at: Arc::clone(&self.presented_at),
             keymap: Arc::clone(&self.keymap),
             output_size: Arc::clone(&self.output_size),
+            physical_output_size: Arc::clone(&self.physical_output_size),
+            output_scale_120: Arc::clone(&self.output_scale_120),
             input: Arc::clone(&self.input),
             clipboard: Arc::clone(&self.clipboard),
             theme: Arc::clone(&self.theme),
@@ -1533,9 +1545,42 @@ impl InnerServer {
         // Only clients holding callbacks, feedback, or buffers wake.
         self.bell.ring_frame_waiters();
     }
+    /// Converts physical output pixels to logical desktop coordinates at
+    /// `scale_120` (where `120` = 1.0×, `150` = 1.25×, `180` = 1.5×, `240` = 2.0×).
+    pub fn logical_output_size(phys_w: u32, phys_h: u32, scale_120: u32) -> (u32, u32) {
+        let s = scale_120.max(120);
+        if s == 120 {
+            return (phys_w, phys_h);
+        }
+        let lw = ((u64::from(phys_w) * 120 + u64::from(s) / 2) / u64::from(s)).max(1) as u32;
+        let lh = ((u64::from(phys_h) * 120 + u64::from(s) / 2) / u64::from(s)).max(1) as u32;
+        (lw, lh)
+    }
+
+    pub fn output_scale_120(&self) -> u32 {
+        self.output_scale_120.load(Ordering::Acquire)
+    }
+
     pub fn set_output_size(&self, width: u32, height: u32) {
+        self.set_output_geometry(width, height, 120);
+    }
+
+    /// Sets the physical scan-out size `(phys_w, phys_h)` and fractional scale
+    /// numerator `scale_120` (`120` = 1.0×). Window management, shell layout,
+    /// and client configures use the derived logical size; `wl_output.mode`
+    /// reports the physical size and `wp_fractional_scale_v1` reports `scale_120`.
+    pub fn set_output_geometry(&self, phys_w: u32, phys_h: u32, scale_120: u32) {
+        let scale_120 = scale_120.max(120);
+        let phys_packed = (u64::from(phys_w) << 32) | u64::from(phys_h);
+        let (width, height) = Self::logical_output_size(phys_w, phys_h, scale_120);
         let size = (u64::from(width) << 32) | u64::from(height);
-        if self.output_size.swap(size, Ordering::AcqRel) != size {
+        let phys_changed = self
+            .physical_output_size
+            .swap(phys_packed, Ordering::AcqRel)
+            != phys_packed;
+        let scale_changed = self.output_scale_120.swap(scale_120, Ordering::AcqRel) != scale_120;
+        let size_changed = self.output_size.swap(size, Ordering::AcqRel) != size;
+        if size_changed {
             let phone = wm::is_phone_output((width, height));
             self.theme.lock().unwrap().compact = phone;
             let mut surfaces = self.surfaces.lock().unwrap();
@@ -1557,6 +1602,8 @@ impl InnerServer {
             sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
             drop(hub);
             drop(surfaces);
+        }
+        if size_changed || phys_changed || scale_changed {
             self.bell.ring_clients();
         }
     }
@@ -3452,9 +3499,14 @@ enum Object {
         frame_callbacks: Vec<u32>,
         glass_regions: Vec<GlassRegion>,
         glass_dirty: bool,
-        /// Bounding box of `damage`/`damage_buffer` since the last commit,
-        /// in buffer pixels (Crystal uses buffer scale 1).
+        /// Committed `wl_surface.set_buffer_scale` (>= 1).
+        buffer_scale: u32,
+        /// Pending `wl_surface.set_buffer_scale` applied on commit.
+        pending_buffer_scale: u32,
+        /// Bounding box of `damage_buffer` since the last commit, in buffer pixels.
         damage: Option<Rect>,
+        /// Bounding box of `damage` since the last commit, in surface-local logical pixels.
+        surface_damage: Option<Rect>,
     },
     Pool {
         file: File,
@@ -3884,6 +3936,8 @@ struct ClientShared {
     presented_at: Arc<AtomicU64>,
     keymap: Arc<Mutex<Option<Keymap>>>,
     output_size: Arc<AtomicU64>,
+    physical_output_size: Arc<AtomicU64>,
+    output_scale_120: Arc<AtomicU32>,
     input: Arc<Mutex<InputHub>>,
     clipboard: Arc<Mutex<ClipboardHub>>,
     theme: Arc<Mutex<ThemeHub>>,
@@ -3943,6 +3997,8 @@ struct ClientContext<'a> {
     serial: u32,
     last_pointer_button_serial: Option<u32>,
     last_output_size: u64,
+    last_physical_output_size: u64,
+    last_output_scale_120: u32,
     pending_callbacks: Vec<(u32, u64)>,
     presentation: &'a AtomicU64,
     presented_at: &'a AtomicU64,
@@ -3954,6 +4010,8 @@ struct ClientContext<'a> {
     /// Committed `xdg_toplevel_icon_v1` icons per toplevel surface.
     toplevel_icons: HashMap<u32, Arc<WindowIcon>>,
     output_size: &'a AtomicU64,
+    physical_output_size: &'a AtomicU64,
+    output_scale_120: &'a AtomicU32,
     input: &'a Mutex<InputHub>,
     clipboard: &'a Arc<Mutex<ClipboardHub>>,
     bell: &'a Arc<Bell>,
@@ -4007,6 +4065,8 @@ fn serve_client(
         presented_at,
         keymap,
         output_size,
+        physical_output_size,
+        output_scale_120,
         input,
         clipboard,
         theme,
@@ -4049,6 +4109,8 @@ fn serve_client(
         serial: 1,
         last_pointer_button_serial: None,
         last_output_size: output_size.load(Ordering::Acquire),
+        last_physical_output_size: physical_output_size.load(Ordering::Acquire),
+        last_output_scale_120: output_scale_120.load(Ordering::Acquire),
         pending_callbacks: Vec::new(),
         presentation: &presentation,
         presented_at: &presented_at,
@@ -4056,6 +4118,8 @@ fn serve_client(
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
         output_size: &output_size,
+        physical_output_size: &physical_output_size,
+        output_scale_120: &output_scale_120,
         input: &input,
         clipboard: &clipboard,
         bell: &bell,
@@ -4722,7 +4786,8 @@ fn dispatch(
                 Some(Object::Output { version }) => send_output(
                     connection,
                     id,
-                    context.output_size.load(Ordering::Acquire),
+                    context.physical_output_size.load(Ordering::Acquire),
+                    context.output_scale_120.load(Ordering::Acquire),
                     *version,
                 )?,
                 Some(Object::Presentation) => {
@@ -4770,13 +4835,18 @@ fn dispatch(
                         frame_callbacks: Vec::new(),
                         glass_regions: Vec::new(),
                         glass_dirty: false,
+                        buffer_scale: 1,
+                        pending_buffer_scale: 1,
                         damage: None,
+                        surface_damage: None,
                     },
                 );
                 connection.register_interface(id, "wl_surface");
                 if comp_version >= 6 {
                     // preferred_buffer_scale (op 2, int) + preferred_buffer_transform (op 3, uint)
-                    connection.send(id, 2, Arguments::new().int(1))?;
+                    let int_scale =
+                        integer_output_scale(context.output_scale_120.load(Ordering::Acquire));
+                    connection.send(id, 2, Arguments::new().int(int_scale))?;
                     connection.send(id, 3, Arguments::new().uint(0))?;
                 }
             }
@@ -4880,7 +4950,9 @@ fn dispatch(
         Object::Surface {
             attached,
             frame_callbacks,
+            pending_buffer_scale,
             damage,
+            surface_damage,
             ..
         } => match message.opcode {
             0 => {
@@ -4973,7 +5045,12 @@ fn dispatch(
                         width: (x1 - x0) as u32,
                         height: (y1 - y0) as u32,
                     };
-                    *damage = Some(damage.map_or(rect, |old| union_damage(old, rect)));
+                    let target = if message.opcode == 2 {
+                        surface_damage
+                    } else {
+                        damage
+                    };
+                    *target = Some(target.map_or(rect, |old| union_damage(old, rect)));
                 }
             }
             3 => {
@@ -4999,7 +5076,14 @@ fn dispatch(
                         .insert(message.sender_id, rectangles);
                 }
             }
-            7 | 8 | 10 => {}
+            8 => {
+                let scale = Reader::new(&message.body).int()?;
+                if scale < 1 {
+                    return Err(protocol_error("invalid buffer scale"));
+                }
+                *pending_buffer_scale = scale as u32;
+            }
+            7 | 10 => {}
             6 => {
                 let peers_before = peer_view(context, message.sender_id);
                 commit_surface(connection, objects, message.sender_id, context)?;
@@ -6877,8 +6961,9 @@ fn dispatch_extension(
             }
             objects.insert(new_id, Object::FractionalScale { surface });
             connection.register_interface(new_id, "wp_fractional_scale_v1");
-            // 120 = 1.0x scale (denominator is 120 per spec).
-            connection.send(new_id, 0, Arguments::new().uint(120))?;
+            // Denominator is 120 per wp_fractional_scale_v1 spec (120 = 1.0x).
+            let scale_120 = context.output_scale_120.load(Ordering::Acquire);
+            connection.send(new_id, 0, Arguments::new().uint(scale_120))?;
         }
         (Some(Object::FractionalScale { .. }), 0) => {
             objects.remove(&id);
@@ -8714,13 +8799,19 @@ fn commit_surface(
         frame_callbacks,
         glass_regions,
         glass_dirty,
+        buffer_scale,
+        pending_buffer_scale,
         damage,
+        surface_damage,
     }) = objects.get_mut(&surface_id)
     else {
         return Err(protocol_error("commit of an unknown surface"));
     };
+    *buffer_scale = (*pending_buffer_scale).max(1);
+    let committed_buffer_scale = *buffer_scale;
     let buffer_change = attached.take();
     let committed_damage = damage.take();
+    let committed_surface_damage = surface_damage.take();
     let surface_role = *role;
     let callbacks = std::mem::take(frame_callbacks);
     let regions: Arc<[GlassRegion]> = Arc::from(glass_regions.as_slice());
@@ -8880,7 +8971,9 @@ fn commit_surface(
             objects,
             buffer_id,
             surface_id,
+            committed_buffer_scale,
             committed_damage,
+            committed_surface_damage,
             connection,
             surface_role,
             regions,
@@ -8923,7 +9016,9 @@ fn commit_buffer(
     objects: &HashMap<u32, Object>,
     buffer_id: u32,
     surface_id: u32,
+    buffer_scale: u32,
     damage: Option<Rect>,
+    surface_damage: Option<Rect>,
     connection: &mut Connection,
     role: Option<SurfaceRole>,
     glass_regions: Arc<[GlassRegion]>,
@@ -8966,7 +9061,8 @@ fn commit_buffer(
             return Err(protocol_error("viewport source rectangle out of buffer"));
         }
     }
-    let (width, height) = match (vp_dest, vp_source) {
+    let buffer_scale = buffer_scale.max(1);
+    let (logical_w, logical_h) = match (vp_dest, vp_source) {
         (Some((dw, dh)), _) => {
             let (w, h) = (dw as u32, dh as u32);
             if dmabuf.is_none()
@@ -8980,47 +9076,100 @@ fn commit_buffer(
             (w, h)
         }
         (None, Some((_, _, sw, sh))) => ((sw / 256) as u32, (sh / 256) as u32),
-        (None, None) => (raw_width, raw_height),
+        (None, None) => (
+            raw_width.div_ceil(buffer_scale).max(1),
+            raw_height.div_ceil(buffer_scale).max(1),
+        ),
     };
-    let viewport_active = vp_source.is_some() || vp_dest.is_some();
     // Show only the window geometry: client-drawn shadows and resize
     // borders around it are cropped, and Crystal draws the frame.
-    let buffer_rect = Rect {
+    let logical_rect = Rect {
         x: 0,
         y: 0,
-        width,
-        height,
+        width: logical_w,
+        height: logical_h,
     };
     let crop = match role {
         Some(SurfaceRole::Xdg(xdg)) => context.window_geometry.get(&xdg).copied(),
         _ => None,
     }
-    .and_then(|geometry| geometry.intersect(buffer_rect))
-    .unwrap_or(buffer_rect);
+    .and_then(|geometry| geometry.intersect(logical_rect))
+    .unwrap_or(logical_rect);
     let origin = (crop.x, crop.y);
     let (width, height) = (crop.width, crop.height);
     let same_origin = context
         .surface_offsets
         .insert(surface_id, origin)
         .is_none_or(|previous| previous == origin);
-    let damage = damage.map(|rect| Rect {
-        x: rect.x - origin.0,
-        y: rect.y - origin.1,
+    // Map logical window-geometry crop into native buffer pixels so HiDPI and
+    // fractional-scale buffers keep their full physical resolution.
+    let (buf_x, buf_y, buf_w, buf_h) = if vp_source.is_some() || single_pixel.is_some() {
+        (0u32, 0u32, width, height)
+    } else if crop.x == 0 && crop.y == 0 && crop.width == logical_w && crop.height == logical_h {
+        (0u32, 0u32, raw_width, raw_height)
+    } else {
+        let lw = u64::from(logical_w.max(1));
+        let lh = u64::from(logical_h.max(1));
+        let bx0 = ((u64::from(crop.x.max(0) as u32) * u64::from(raw_width) + lw / 2) / lw)
+            .min(u64::from(raw_width)) as u32;
+        let by0 = ((u64::from(crop.y.max(0) as u32) * u64::from(raw_height) + lh / 2) / lh)
+            .min(u64::from(raw_height)) as u32;
+        let bx1 = ((u64::from((crop.x + crop.width as i32).max(0) as u32) * u64::from(raw_width)
+            + lw / 2)
+            / lw)
+            .min(u64::from(raw_width)) as u32;
+        let by1 = ((u64::from((crop.y + crop.height as i32).max(0) as u32) * u64::from(raw_height)
+            + lh / 2)
+            / lh)
+            .min(u64::from(raw_height)) as u32;
+        (
+            bx0,
+            by0,
+            bx1.saturating_sub(bx0).max(1),
+            by1.saturating_sub(by0).max(1),
+        )
+    };
+    let scaled_surface_damage = surface_damage.map(|rect| {
+        if raw_width == logical_w && raw_height == logical_h {
+            rect
+        } else {
+            let sx = f64::from(raw_width) / f64::from(logical_w.max(1));
+            let sy = f64::from(raw_height) / f64::from(logical_h.max(1));
+            let x0 = (f64::from(rect.x) * sx).floor() as i32;
+            let y0 = (f64::from(rect.y) * sy).floor() as i32;
+            let x1 = (f64::from(rect.x + rect.width as i32) * sx).ceil() as i32;
+            let y1 = (f64::from(rect.y + rect.height as i32) * sy).ceil() as i32;
+            Rect {
+                x: x0,
+                y: y0,
+                width: x1.saturating_sub(x0).max(1) as u32,
+                height: y1.saturating_sub(y0).max(1) as u32,
+            }
+        }
+    });
+    let combined_damage = match (damage, scaled_surface_damage) {
+        (Some(a), Some(b)) => Some(union_damage(a, b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+    .map(|rect| Rect {
+        x: rect.x - buf_x as i32,
+        y: rect.y - buf_y as i32,
         ..rect
     });
     let vp_src_origin = vp_source.map_or((0u32, 0u32), |(sx, sy, _, _)| {
         ((sx / 256) as u32, (sy / 256) as u32)
     });
     let source_offset = (
-        vp_src_origin.0.saturating_add(origin.0 as u32),
-        vp_src_origin.1.saturating_add(origin.1 as u32),
+        vp_src_origin.0.saturating_add(buf_x),
+        vp_src_origin.1.saturating_add(buf_y),
     );
-    let read_shape = (width as usize, (origin.0 as usize, origin.1 as usize));
+    let read_shape = (buf_w as usize, (buf_x as usize, buf_y as usize));
     let full = Rect {
         x: 0,
         y: 0,
-        width,
-        height,
+        width: buf_w,
+        height: buf_h,
     };
     // With the previous contents at the same size, only the damaged rows are
     // read from the client; everything else is copied from the last commit.
@@ -9030,29 +9179,34 @@ fn commit_buffer(
         .unwrap()
         .iter()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
-        .filter(|s| same_origin && s.buffer_size == (width, height))
+        .filter(|s| same_origin && s.buffer_size == (buf_w, buf_h))
         .map(|s| (Arc::clone(&s.pixels), s.history.clone(), s.pixel_bounds));
-    let damaged = damage.and_then(|rect| rect.intersect(full));
+    let damaged = combined_damage.and_then(|rect| rect.intersect(full));
     // The desktop-icon layer covers the output but is almost all
     // transparent: only its drawn part is kept.
-    let trim =
-        !viewport_active && argb && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
+    let trim = vp_source.is_none()
+        && argb
+        && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
     let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
         match (shm, single_pixel, previous) {
             (None, Some((pixel, _)), _) => (
-                Arc::from(vec![pixel; (width as usize) * (height as usize)]),
+                Arc::from(vec![pixel; (buf_w as usize) * (buf_h as usize)]),
                 DamageHistory::default().after(full),
                 None,
             ),
-            (Some(buffer), None, _) if viewport_active => {
+            (Some(buffer), None, _) if vp_source.is_some() => {
                 let src = vp_source.unwrap_or((
                     0,
                     0,
                     (raw_width as i32) * 256,
                     (raw_height as i32) * 256,
                 ));
-                let pixels =
-                    read_viewport_shm(buffer, src, (buffer_rect.width, buffer_rect.height), crop)?;
+                let pixels = read_viewport_shm(
+                    buffer,
+                    src,
+                    (logical_rect.width, logical_rect.height),
+                    crop,
+                )?;
                 (pixels, DamageHistory::default().after(full), None)
             }
             (Some(buffer), None, previous) if trim => {
@@ -9437,7 +9591,7 @@ fn commit_buffer(
         surface_id,
         width,
         height,
-        buffer_size: (width, height),
+        buffer_size: (buf_w, buf_h),
         pixels,
         title,
         app_id,
@@ -10968,9 +11122,20 @@ fn send_theme_state(
     Ok(())
 }
 
-fn send_output(connection: &mut Connection, id: u32, size: u64, version: u32) -> io::Result<()> {
-    let width = (size >> 32) as i32;
-    let height = size as u32 as i32;
+fn integer_output_scale(scale_120: u32) -> i32 {
+    scale_120.max(120).div_ceil(120) as i32
+}
+
+fn send_output(
+    connection: &mut Connection,
+    id: u32,
+    physical_size: u64,
+    scale_120: u32,
+    version: u32,
+) -> io::Result<()> {
+    let width = (physical_size >> 32) as i32;
+    let height = physical_size as u32 as i32;
+    let int_scale = integer_output_scale(scale_120);
     connection.send(
         id,
         0,
@@ -10990,7 +11155,7 @@ fn send_output(connection: &mut Connection, id: u32, size: u64, version: u32) ->
         Arguments::new().uint(3).int(width).int(height).int(60_000),
     )?;
     if version >= 2 {
-        connection.send(id, 3, Arguments::new().int(1))?;
+        connection.send(id, 3, Arguments::new().int(int_scale))?;
     }
     if version >= 4 {
         connection.send(id, 4, Arguments::new().string("Crystal-0"))?;
@@ -11008,7 +11173,12 @@ fn send_pending_output(
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let size = context.output_size.load(Ordering::Acquire);
-    if size == context.last_output_size {
+    let phys_size = context.physical_output_size.load(Ordering::Acquire);
+    let scale_120 = context.output_scale_120.load(Ordering::Acquire);
+    let size_changed = size != context.last_output_size;
+    let phys_changed = phys_size != context.last_physical_output_size;
+    let scale_changed = scale_120 != context.last_output_scale_120;
+    if !size_changed && !phys_changed && !scale_changed {
         return Ok(());
     }
     let outputs = objects
@@ -11019,32 +11189,62 @@ fn send_pending_output(
         })
         .collect::<Vec<_>>();
     for (id, version) in outputs {
-        send_output(connection, id, size, version)?;
+        send_output(connection, id, phys_size, scale_120, version)?;
     }
-    let configured = objects
-        .iter()
-        .filter_map(|(id, object)| match object {
-            Object::XdgToplevel {
+    if scale_changed {
+        let fractional_ids: Vec<u32> = objects
+            .iter()
+            .filter_map(|(id, object)| {
+                matches!(object, Object::FractionalScale { .. }).then_some(*id)
+            })
+            .collect();
+        for id in fractional_ids {
+            connection.send(id, 0, Arguments::new().uint(scale_120))?;
+        }
+        let has_compositor_v6 = objects
+            .values()
+            .any(|object| matches!(object, Object::Compositor { version } if *version >= 6));
+        if has_compositor_v6 {
+            let int_scale = integer_output_scale(scale_120);
+            let surface_ids: Vec<u32> = objects
+                .iter()
+                .filter_map(|(id, object)| matches!(object, Object::Surface { .. }).then_some(*id))
+                .collect();
+            for id in surface_ids {
+                connection.send(id, 2, Arguments::new().int(int_scale))?;
+            }
+        }
+    }
+    if size_changed {
+        let configured = objects
+            .iter()
+            .filter_map(|(id, object)| match object {
+                Object::XdgToplevel {
+                    xdg_surface,
+                    maximized,
+                    fullscreen,
+                    ..
+                } if *maximized || *fullscreen => {
+                    Some((*id, *xdg_surface, *maximized, *fullscreen))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (toplevel, xdg_surface, maximized, fullscreen) in configured {
+            configure_window(
+                connection,
+                objects,
+                toplevel,
                 xdg_surface,
                 maximized,
                 fullscreen,
-                ..
-            } if *maximized || *fullscreen => Some((*id, *xdg_surface, *maximized, *fullscreen)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    for (toplevel, xdg_surface, maximized, fullscreen) in configured {
-        configure_window(
-            connection,
-            objects,
-            toplevel,
-            xdg_surface,
-            maximized,
-            fullscreen,
-            context,
-        )?;
+                context,
+            )?;
+        }
     }
     context.last_output_size = size;
+    context.last_physical_output_size = phys_size;
+    context.last_output_scale_120 = scale_120;
     Ok(())
 }
 
@@ -11677,6 +11877,8 @@ mod tests {
                     presented_at: Arc::default(),
                     keymap: Arc::default(),
                     output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    output_scale_120: Arc::new(AtomicU32::new(120)),
                     input: Arc::default(),
                     clipboard: Arc::default(),
                     theme: Arc::default(),
@@ -11749,6 +11951,8 @@ mod tests {
                     presentation: server_presentation,
                     presented_at: Arc::new(AtomicU64::new(0)),
                     keymap,
+                    physical_output_size: Arc::clone(&output_size),
+                    output_scale_120: Arc::new(AtomicU32::new(120)),
                     output_size,
                     input,
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
@@ -12139,6 +12343,8 @@ mod tests {
             keymap: Arc::new(Mutex::new(None)),
             repeat: Mutex::new(DEFAULT_REPEAT),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
             input: Arc::new(Mutex::new(InputHub::default())),
             clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
             theme: Arc::default(),
@@ -12404,6 +12610,8 @@ mod tests {
             keymap: Arc::new(Mutex::new(None)),
             repeat: Mutex::new(DEFAULT_REPEAT),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
             input: Arc::new(Mutex::new(InputHub::default())),
             clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
             theme: Arc::default(),
@@ -12555,6 +12763,8 @@ mod tests {
                 presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::clone(&keymap),
                 output_size: Arc::clone(&output_size),
+                physical_output_size: Arc::clone(&output_size),
+                output_scale_120: Arc::new(AtomicU32::new(120)),
                 input: Arc::clone(&input),
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
@@ -12678,6 +12888,8 @@ mod tests {
                 presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::clone(&keymap),
                 output_size: Arc::clone(&output_size),
+                physical_output_size: Arc::clone(&output_size),
+                output_scale_120: Arc::new(AtomicU32::new(120)),
                 input: Arc::clone(&input),
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
@@ -12803,6 +13015,8 @@ mod tests {
                 presented_at: Arc::new(AtomicU64::new(0)),
                 keymap: Arc::clone(&keymap),
                 output_size: Arc::clone(&output_size),
+                physical_output_size: Arc::clone(&output_size),
+                output_scale_120: Arc::new(AtomicU32::new(120)),
                 input: Arc::clone(&input),
                 clipboard: Arc::clone(&clipboard),
                 theme: Arc::clone(&theme),
@@ -12876,6 +13090,8 @@ mod tests {
             presented_at: Arc::new(AtomicU64::new(0)),
             keymap,
             repeat: Mutex::new(DEFAULT_REPEAT),
+            physical_output_size: Arc::clone(&output_size),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
             output_size,
             input,
             clipboard,
@@ -13085,7 +13301,10 @@ mod tests {
                     frame_callbacks: Vec::new(),
                     glass_regions: Vec::new(),
                     glass_dirty: false,
+                    buffer_scale: 1,
+                    pending_buffer_scale: 1,
                     damage: None,
+                    surface_damage: None,
                 },
             ),
             (
@@ -13129,6 +13348,8 @@ mod tests {
             serial: 1,
             last_pointer_button_serial: None,
             last_output_size: (640u64 << 32) | 480,
+            last_physical_output_size: (640u64 << 32) | 480,
+            last_output_scale_120: 120,
             pending_callbacks: Vec::new(),
             presentation: &presentation,
             presented_at: &AtomicU64::new(0),
@@ -13136,6 +13357,8 @@ mod tests {
             feedback_queue: Vec::new(),
             toplevel_icons: HashMap::new(),
             output_size: &output_size,
+            physical_output_size: &output_size,
+            output_scale_120: &AtomicU32::new(120),
             input: &input,
             clipboard: &clipboard,
             bell: &bell,
@@ -13240,6 +13463,8 @@ mod tests {
                     presented_at: Arc::new(AtomicU64::new(0)),
                     keymap: Arc::new(Mutex::new(None)),
                     output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    output_scale_120: Arc::new(AtomicU32::new(120)),
                     input,
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
@@ -13395,6 +13620,8 @@ mod tests {
                 presented_at: Arc::clone(&presented_at),
                 keymap: Arc::new(Mutex::new(None)),
                 output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                output_scale_120: Arc::new(AtomicU32::new(120)),
                 input: Arc::clone(&input),
                 clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                 theme: Arc::default(),
@@ -13658,6 +13885,8 @@ mod tests {
             keymap: Arc::new(Mutex::new(None)),
             repeat: Mutex::new(DEFAULT_REPEAT),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
             input: Arc::new(Mutex::new(InputHub {
                 pointer_focus: Some((81, 7)),
                 pointer_x: 10.0,
@@ -13882,7 +14111,10 @@ mod tests {
                     frame_callbacks: Vec::new(),
                     glass_regions: Vec::new(),
                     glass_dirty: false,
+                    buffer_scale: 1,
+                    pending_buffer_scale: 1,
                     damage: None,
+                    surface_damage: None,
                 },
             ),
             (
@@ -13922,6 +14154,8 @@ mod tests {
             keymap: Arc::new(Mutex::new(None)),
             repeat: Mutex::new(DEFAULT_REPEAT),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
             input: Arc::new(Mutex::new(InputHub::default())),
             clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
             theme: Arc::default(),
@@ -14714,6 +14948,8 @@ mod tests {
                     presented_at: Arc::new(AtomicU64::new(0)),
                     keymap: Arc::new(Mutex::new(None)),
                     output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    output_scale_120: Arc::new(AtomicU32::new(120)),
                     input: Arc::new(Mutex::new(InputHub::default())),
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: server_theme,
@@ -14847,6 +15083,8 @@ mod tests {
                     presented_at: Arc::new(AtomicU64::new(0)),
                     keymap: Arc::new(Mutex::new(None)),
                     output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    output_scale_120: Arc::new(AtomicU32::new(120)),
                     input: Arc::new(Mutex::new(InputHub::default())),
                     clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
                     theme: Arc::default(),
@@ -15540,7 +15778,10 @@ mod tests {
                     frame_callbacks: Vec::new(),
                     glass_regions: Vec::new(),
                     glass_dirty: false,
+                    buffer_scale: 1,
+                    pending_buffer_scale: 1,
                     damage: None,
+                    surface_damage: None,
                 },
             ),
         ]);
@@ -15567,6 +15808,8 @@ mod tests {
             serial: 1,
             last_pointer_button_serial: None,
             last_output_size: (800u64 << 32) | 600,
+            last_physical_output_size: (800u64 << 32) | 600,
+            last_output_scale_120: 120,
             pending_callbacks: Vec::new(),
             presentation: &presentation,
             presented_at: &AtomicU64::new(0),
@@ -15574,6 +15817,8 @@ mod tests {
             feedback_queue: Vec::new(),
             toplevel_icons: HashMap::new(),
             output_size: &output_size,
+            physical_output_size: &output_size,
+            output_scale_120: &AtomicU32::new(120),
             input: &input,
             clipboard: &clipboard,
             bell: &bell,
@@ -15645,6 +15890,8 @@ mod tests {
             serial: 1,
             last_pointer_button_serial: None,
             last_output_size: (800u64 << 32) | 600,
+            last_physical_output_size: (800u64 << 32) | 600,
+            last_output_scale_120: 120,
             pending_callbacks: Vec::new(),
             presentation: &presentation,
             presented_at: &AtomicU64::new(0),
@@ -15652,6 +15899,8 @@ mod tests {
             feedback_queue: Vec::new(),
             toplevel_icons: HashMap::new(),
             output_size: &output_size,
+            physical_output_size: &output_size,
+            output_scale_120: &AtomicU32::new(120),
             input: &input,
             clipboard: &clipboard,
             bell: &bell,
@@ -16103,5 +16352,192 @@ mod tests {
             q.iter()
                 .any(|ev| matches!(ev, RoutedInput::Modifiers { group: 1, .. }))
         }));
+    }
+
+    #[test]
+    fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_live() {
+        assert_eq!(
+            InnerServer::logical_output_size(1920, 1080, 120),
+            (1920, 1080)
+        );
+        assert_eq!(
+            InnerServer::logical_output_size(2560, 1440, 150),
+            (2048, 1152)
+        );
+        assert_eq!(
+            InnerServer::logical_output_size(1920, 1080, 180),
+            (1280, 720)
+        );
+        assert_eq!(
+            InnerServer::logical_output_size(3840, 2160, 240),
+            (1920, 1080)
+        );
+        assert_eq!(
+            InnerServer::logical_output_size(1170, 2532, 360),
+            (390, 844)
+        );
+
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let output_size = Arc::new(AtomicU64::new((2048u64 << 32) | 1152));
+        let physical_output_size = Arc::new(AtomicU64::new((2560u64 << 32) | 1440));
+        let output_scale_120 = Arc::new(AtomicU32::new(150)); // 125%
+        let bell = Arc::new(Bell::default());
+        let shared = ClientShared {
+            bell: Arc::clone(&bell),
+            surfaces: Arc::clone(&surfaces),
+            presentation: Arc::new(AtomicU64::new(0)),
+            presented_at: Arc::new(AtomicU64::new(0)),
+            keymap: Arc::new(Mutex::new(None)),
+            output_size: Arc::clone(&output_size),
+            physical_output_size: Arc::clone(&physical_output_size),
+            output_scale_120: Arc::clone(&output_scale_120),
+            input: Arc::new(Mutex::new(InputHub::default())),
+            clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+            theme: Arc::default(),
+            gpu: GpuShared::default(),
+            a11y: Arc::default(),
+        };
+        let thread = std::thread::spawn(move || serve_client(server_stream, 42, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+
+        // Discover globals.
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS {
+            let msg = client.receive().unwrap();
+            let mut r = Reader::new(&msg.body);
+            let name = r.uint().unwrap();
+            let iface = r.string().unwrap().to_owned();
+            let ver = r.uint().unwrap();
+            globals.insert(iface, (name, ver));
+        }
+        let bind = |c: &mut Connection, iface: &str, ver: u32, id: u32| {
+            let &(name, _) = globals.get(iface).unwrap();
+            c.send(
+                2,
+                0,
+                Arguments::new().uint(name).string(iface).uint(ver).uint(id),
+            )
+            .unwrap();
+        };
+
+        // Bind wl_compositor v6, wl_shm, wl_output v4, wp_viewporter, wp_fractional_scale_manager_v1.
+        bind(&mut client, "wl_compositor", 6, 3);
+        bind(&mut client, "wl_shm", 1, 4);
+        bind(&mut client, "wl_output", 4, 5);
+        bind(&mut client, "wp_viewporter", 1, 6);
+        bind(&mut client, "wp_fractional_scale_manager_v1", 1, 7);
+
+        // Drain shm formats (2) + wl_output (geometry, mode, scale, name, description, done).
+        let mut output_mode = None;
+        let mut output_scale = None;
+        for _ in 0..8 {
+            let msg = client.receive().unwrap();
+            if msg.sender_id == 5 && msg.opcode == 1 {
+                let mut r = Reader::new(&msg.body);
+                let _flags = r.uint().unwrap();
+                output_mode = Some((r.int().unwrap(), r.int().unwrap()));
+            } else if msg.sender_id == 5 && msg.opcode == 3 {
+                output_scale = Some(Reader::new(&msg.body).int().unwrap());
+            }
+        }
+        assert_eq!(output_mode, Some((2560, 1440)));
+        assert_eq!(output_scale, Some(2));
+
+        // Create surface 8 -> expects preferred_buffer_scale(2) + preferred_buffer_transform(0).
+        client.send(3, 0, Arguments::new().new_id(8)).unwrap();
+        let pref_scale = client.receive().unwrap();
+        assert_eq!((pref_scale.sender_id, pref_scale.opcode), (8, 2));
+        assert_eq!(Reader::new(&pref_scale.body).int().unwrap(), 2);
+        let pref_transform = client.receive().unwrap();
+        assert_eq!((pref_transform.sender_id, pref_transform.opcode), (8, 3));
+
+        // Attach wp_viewport (9) and wp_fractional_scale_v1 (10) -> expects preferred_scale(150).
+        client
+            .send(6, 1, Arguments::new().new_id(9).object(8))
+            .unwrap();
+        client
+            .send(7, 1, Arguments::new().new_id(10).object(8))
+            .unwrap();
+        let fs_msg = client.receive().unwrap();
+        assert_eq!((fs_msg.sender_id, fs_msg.opcode), (10, 0));
+        assert_eq!(Reader::new(&fs_msg.body).uint().unwrap(), 150);
+
+        // Commit a 25x15 HiDPI SHM buffer with viewport destination 20x12 (1.25x):
+        // compositor must keep full 25x15 physical pixels while logical size is 20x12.
+        let mut file = memfd().unwrap();
+        let bytes = vec![0xaa_u8; 25 * 15 * 4];
+        file.write_all(&bytes).unwrap();
+        client
+            .send_fd(
+                4,
+                0,
+                Arguments::new().new_id(11).int(bytes.len() as i32),
+                file.as_fd(),
+            )
+            .unwrap();
+        client
+            .send(
+                11,
+                0,
+                Arguments::new()
+                    .new_id(12)
+                    .int(0)
+                    .int(25)
+                    .int(15)
+                    .int(25 * 4)
+                    .uint(0),
+            )
+            .unwrap();
+        client.send(9, 2, Arguments::new().int(20).int(12)).unwrap();
+        client
+            .send(8, 1, Arguments::new().object(12).int(0).int(0))
+            .unwrap();
+        client.send(8, 6, Arguments::new()).unwrap();
+        // Sync to ensure commit processed.
+        client.send(1, 0, Arguments::new().new_id(13)).unwrap();
+        loop {
+            let msg = client.receive().unwrap();
+            if msg.sender_id == 13 && msg.opcode == 0 {
+                break;
+            }
+        }
+        {
+            let snaps = surfaces.lock().unwrap();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!((snaps[0].width, snaps[0].height), (20, 12));
+            assert_eq!(snaps[0].buffer_size, (25, 15));
+            assert_eq!(snaps[0].pixels.len(), 25 * 15);
+        }
+
+        // Live-update scale to 150% (180) and verify wp_fractional_scale_v1 receives 180.
+        output_size.store((1707u64 << 32) | 960, Ordering::Release);
+        output_scale_120.store(180, Ordering::Release);
+        bell.ring_clients();
+        client.send(1, 0, Arguments::new().new_id(14)).unwrap();
+        let mut got_fs_180 = false;
+        let mut got_pref_2 = false;
+        let mut got_sync = false;
+        while !(got_fs_180 && got_pref_2 && got_sync) {
+            let msg = client.receive().unwrap();
+            if msg.sender_id == 10 && msg.opcode == 0 {
+                assert_eq!(Reader::new(&msg.body).uint().unwrap(), 180);
+                got_fs_180 = true;
+            } else if msg.sender_id == 8 && msg.opcode == 2 {
+                assert_eq!(Reader::new(&msg.body).int().unwrap(), 2);
+                got_pref_2 = true;
+            } else if msg.sender_id == 14 && msg.opcode == 0 {
+                got_sync = true;
+            }
+        }
+        assert!(
+            got_fs_180,
+            "expected wp_fractional_scale_v1.preferred_scale(180)"
+        );
+        assert!(got_pref_2, "expected wl_surface.preferred_buffer_scale(2)");
+
+        drop(client);
+        let _ = thread.join();
     }
 }

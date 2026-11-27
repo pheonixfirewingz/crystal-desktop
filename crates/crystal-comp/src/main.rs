@@ -23,7 +23,7 @@ const POWER_SAVER_FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
 const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 
 const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen] [--size WIDTHxHEIGHT] \
-[--fixed-size WIDTHxHEIGHT] [--drm-device PATH] [--idle-blank SECONDS] \
+[--fixed-size WIDTHxHEIGHT] [--scale PERCENT|FACTOR] [--drm-device PATH] [--idle-blank SECONDS] \
 [--renderer auto|vulkan|software] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
 [--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
@@ -38,6 +38,8 @@ struct Options {
     size: (u32, u32),
     size_explicit: bool,
     fixed_size: bool,
+    /// Explicit `--scale` in 1/120ths (`120` = 1.0×, `150` = 1.25×, `180` = 1.5×, `240` = 2.0×).
+    scale_120: Option<u32>,
     drm: DrmOptions,
     /// `--renderer` was given; otherwise Refract's choice applies.
     renderer_explicit: bool,
@@ -78,6 +80,74 @@ fn parse_size(value: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     Ok((w.parse()?, h.parse()?))
 }
 
+fn parse_scale_120(value: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    let trimmed = value.trim();
+    if let Some(s) = crystal_config::display_scale_120(trimmed) {
+        return Ok(s);
+    }
+    let stripped = trimmed.trim_end_matches('%');
+    let parsed: f64 = stripped
+        .parse()
+        .map_err(|_| format!("invalid --scale value: {value}"))?;
+    let factor = if trimmed.ends_with('%') || parsed >= 10.0 {
+        parsed / 100.0
+    } else {
+        parsed
+    };
+    if !factor.is_finite() || !(1.0..=4.0).contains(&factor) {
+        return Err(format!("--scale must be between 100% (1.0) and 400% (4.0): {value}").into());
+    }
+    // Snap to quarter steps (multiples of 30 in 1/120ths) per spec.
+    let quarters = (factor * 4.0).round().clamp(4.0, 16.0) as u32;
+    Ok(quarters * 30)
+}
+
+fn resolve_scale_120(
+    options: &Options,
+    config: &crystal_config::Config,
+    backend_scale_120: u32,
+    phys_w: u32,
+    phys_h: u32,
+) -> u32 {
+    if let Some(scale) = options.scale_120 {
+        return scale;
+    }
+    if options.deterministic {
+        return 120;
+    }
+    if let Some(choice) = config.preferences.get("display_scale")
+        && let Some(scale) = crystal_config::display_scale_120(choice)
+    {
+        return scale;
+    }
+    if options.backend == "drm" {
+        return crystal_config::default_scale_120_for_resolution(phys_w, phys_h);
+    }
+    backend_scale_120.max(120)
+}
+
+fn to_phys_rect(x: i32, y: i32, w: u32, h: u32, scale_120: u32) -> crystal_renderer::Rect {
+    if scale_120 <= 120 {
+        return crystal_renderer::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+    }
+    let s = f64::from(scale_120) / 120.0;
+    let x0 = (f64::from(x) * s).round() as i32;
+    let y0 = (f64::from(y) * s).round() as i32;
+    let x1 = (f64::from(x + w as i32) * s).round() as i32;
+    let y1 = (f64::from(y + h as i32) * s).round() as i32;
+    crystal_renderer::Rect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0).max(1) as u32,
+        height: y1.saturating_sub(y0).max(1) as u32,
+    }
+}
+
 /// Parses arguments; `None` means `--help` was printed.
 fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
     let mut options = Options {
@@ -99,6 +169,7 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 options.size_explicit = true;
                 options.fixed_size = true;
             }
+            "--scale" => options.scale_120 = Some(parse_scale_120(&value("--scale")?)?),
             "--drm-device" => options.drm.device = Some(value("--drm-device")?.into()),
             "--renderer" => {
                 options.drm.renderer = value("--renderer")?.parse()?;
@@ -782,7 +853,14 @@ impl Scenario<'_> {
     }
 }
 
-fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
+fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
+    let phys = to_phys_rect(
+        surface.x,
+        surface.y,
+        surface.width,
+        surface.height,
+        scale_120,
+    );
     let decoration = (surface.kind == SurfaceKind::Application).then_some(
         crystal_comp::desktop::DecorationMetadata {
             app_id: surface.app_id,
@@ -799,20 +877,39 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
             icon: surface.icon.as_ref().and_then(|icon| icon.titlebar.clone()),
         },
     );
-    // A trimmed surface is drawn as just the part its pixels hold.
-    let bounds = surface.pixel_bounds.unwrap_or(crystal_renderer::Rect {
-        x: 0,
-        y: 0,
-        width: surface.width,
-        height: surface.height,
-    });
+    // A trimmed surface is drawn as just the part its pixels hold (in buffer pixels).
+    let (x, y, width, height, buffer_size, scale_buffer) =
+        if let Some(bounds) = surface.pixel_bounds {
+            (
+                phys.x + bounds.x,
+                phys.y + bounds.y,
+                bounds.width,
+                bounds.height,
+                Some((bounds.width, bounds.height)),
+                false,
+            )
+        } else {
+            let needs_scale = if surface.kind == SurfaceKind::Application {
+                scale_120 != 120 && surface.buffer_size != (phys.width, phys.height)
+            } else {
+                surface.buffer_size != (phys.width, phys.height)
+            };
+            (
+                phys.x,
+                phys.y,
+                phys.width,
+                phys.height,
+                Some(surface.buffer_size),
+                needs_scale,
+            )
+        };
     SurfaceLayer {
         client_id: surface.client_id,
         surface_id: surface.surface_id,
-        x: surface.x + bounds.x,
-        y: surface.y + bounds.y,
-        width: bounds.width,
-        height: bounds.height,
+        x,
+        y,
+        width,
+        height,
         pixels: surface.pixels,
         kind: match surface.kind {
             SurfaceKind::Wallpaper => LayerKind::Wallpaper,
@@ -830,6 +927,8 @@ fn layer(surface: SurfaceSnapshot) -> SurfaceLayer {
         history: surface.history,
         dmabuf: surface.dmabuf,
         source_offset: surface.source_offset,
+        buffer_size,
+        scale_buffer,
     }
 }
 
@@ -1052,10 +1151,20 @@ fn apply_input_config<B: Backend>(
 fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
     let inner = InnerServer::start(std::path::Path::new(&runtime))?;
-    // Publish the real output size before any client can create a toplevel;
-    // initial window placement is derived from it.
+    let (mut config, _) =
+        crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
+    let mut config_watcher = crystal_config::ConfigWatcher::new(config.path())?;
+    // Publish the real output size and scale before any client can create a
+    // toplevel; initial window placement and fractional scale derive from it.
     let (width, height) = backend.size();
-    inner.set_output_size(width, height);
+    let mut active_scale_120 = resolve_scale_120(
+        options,
+        config.current(),
+        backend.scale_120(),
+        width,
+        height,
+    );
+    inner.set_output_geometry(width, height, active_scale_120);
     sync_client_buffers(&inner, &backend)?;
     if options.floating
         || options.maximize_debug_app
@@ -1076,10 +1185,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     desktop.set_debug_overlay(options.debug_overlay);
     desktop.set_deterministic_metrics(options.deterministic);
     desktop.set_blur_enabled(!options.no_blur);
-    desktop.set_output_geometry(width, height, backend.scale().max(1));
-    let (mut config, _) =
-        crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
-    let mut config_watcher = crystal_config::ConfigWatcher::new(config.path())?;
+    desktop.set_output_geometry_120(width, height, active_scale_120);
     let apply_config = |desktop: &mut DesktopState,
                         inner: &InnerServer,
                         config: &crystal_config::Config| {
@@ -1332,6 +1438,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     key: KEY_F12,
                     pressed: true,
                 } => {}
+                InputEvent::PointerMotion { x, y } if active_scale_120 != 120 => {
+                    let inv = 120.0 / f64::from(active_scale_120);
+                    inner.forward_input(InputEvent::PointerMotion {
+                        x: x * inv,
+                        y: y * inv,
+                    });
+                }
                 event => inner.forward_input(event),
             }
             running &= desktop.handle_input(event);
@@ -1349,9 +1462,21 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             apply_input_config(&mut backend, config.current(), options, idle_inhibited);
         }
         let (output_width, output_height) = backend.size();
-        let output_scale = backend.scale().max(1);
-        inner.set_output_size(output_width, output_height);
-        desktop.set_output_geometry(output_width, output_height, output_scale);
+        let next_scale_120 = resolve_scale_120(
+            options,
+            config.current(),
+            backend.scale_120(),
+            output_width,
+            output_height,
+        );
+        if next_scale_120 != active_scale_120 {
+            active_scale_120 = next_scale_120;
+            surfaces_changed = true;
+        }
+        inner.set_output_geometry(output_width, output_height, active_scale_120);
+        desktop.set_output_geometry_120(output_width, output_height, active_scale_120);
+        let (_, logical_output_height) =
+            InnerServer::logical_output_size(output_width, output_height, active_scale_120);
         if options.acceptance_drag
             && scenario.capture == Capture::Done
             && !desktop.has_pending_damage()
@@ -1384,9 +1509,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 return Err("scripted drag did not move horizontally".into());
             }
             print!("drag");
-            for rect in
-                [old, new].map(|surface| crystal_comp::desktop::layer_damage(&layer(surface)))
-            {
+            for rect in [old, new].map(|surface| {
+                crystal_comp::desktop::layer_damage_scaled(
+                    &layer(surface, active_scale_120),
+                    active_scale_120,
+                )
+            }) {
                 print!(" {} {} {} {}", rect.x, rect.y, rect.width, rect.height);
             }
             println!();
@@ -1427,13 +1555,20 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
             if scenario.capture == Capture::Waiting
                 && options.capture.is_some()
-                && scenario.ready(&inner, &surfaces, shell.enabled, output_height)
+                && scenario.ready(&inner, &surfaces, shell.enabled, logical_output_height)
             {
                 scenario.capture = Capture::Ready;
             }
             let debug = inner.debug_state();
-            desktop.set_layers(surfaces.into_iter().map(layer).collect());
-            desktop.set_snap_preview(inner.snap_preview());
+            desktop.set_layers(
+                surfaces
+                    .into_iter()
+                    .map(|surface| layer(surface, active_scale_120))
+                    .collect(),
+            );
+            desktop.set_snap_preview(inner.snap_preview().map(|rect| {
+                to_phys_rect(rect.x, rect.y, rect.width, rect.height, active_scale_120)
+            }));
             desktop.set_osd_pill(inner.osd_pill());
             desktop.set_scrim(inner.scrim());
             desktop.set_home_bar(inner.home_bar_visible());

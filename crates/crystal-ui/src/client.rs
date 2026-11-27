@@ -82,6 +82,9 @@ const DMABUF_FEEDBACK: u32 = 19;
 const DMABUF_SYNC: u32 = 20;
 const DECORATION_MANAGER: u32 = 21;
 const CRYSTAL_A11Y: u32 = 22;
+const VIEWPORTER: u32 = 23;
+const FRACTIONAL_SCALE_MANAGER: u32 = 24;
+const OUTPUT: u32 = 25;
 const FIRST_DYNAMIC_ID: u32 = 32;
 
 /// `crystal_shell_v1` (trusted shell only) version and the requests the
@@ -956,6 +959,11 @@ pub enum RuntimeEvent {
         width: u32,
         height: u32,
     },
+    /// Preferred fractional scale (`wp_fractional_scale_v1`) or output scale changed.
+    Scale {
+        surface: SurfaceId,
+        scale: crate::geom::Scale,
+    },
     Theme {
         surface: Option<SurfaceId>,
         tokens: Tokens,
@@ -1199,6 +1207,12 @@ struct RuntimeSurface {
     xdg_popup: Option<u32>,
     pending_size: (u32, u32),
     size: (u32, u32),
+    logical_size: (u32, u32),
+    scale: crate::geom::Scale,
+    viewport: Option<u32>,
+    fractional_scale: Option<u32>,
+    viewport_dest_sent: Option<(i32, i32)>,
+    buffer_scale_sent: u32,
     configured: bool,
     /// The toplevel's `zxdg_toplevel_decoration_v1` (Crystal's frame).
     decoration: Option<u32>,
@@ -1216,6 +1230,7 @@ pub struct WaylandRuntime {
     xdg_surface_to_id: HashMap<u32, SurfaceId>,
     toplevel_to_id: HashMap<u32, SurfaceId>,
     popup_to_id: HashMap<u32, SurfaceId>,
+    fractional_scale_to_id: HashMap<u32, SurfaceId>,
     callbacks: HashMap<u32, SurfaceId>,
     buffer_to_slot: HashMap<u32, (SurfaceId, usize)>,
     ephemeral_buffers: HashSet<u32>,
@@ -1245,6 +1260,12 @@ pub struct WaylandRuntime {
     decorations: bool,
     /// `crystal_a11y_provider_v1` is bound.
     a11y: bool,
+    /// `wp_viewporter` is bound.
+    viewporter: bool,
+    /// `wp_fractional_scale_manager_v1` is bound.
+    fractional_scale_manager: bool,
+    /// Most recent scale reported by `wp_fractional_scale_v1` or `wl_output`.
+    output_scale: crate::geom::Scale,
 }
 
 /// Where an app's GPU rendering goes: the compositor's render node
@@ -1431,6 +1452,23 @@ impl WaylandRuntime {
                 CRYSTAL_A11Y,
             )?;
         }
+        let viewporter = globals.contains_key("wp_viewporter");
+        if viewporter {
+            bind(&mut connection, &globals, "wp_viewporter", 1, VIEWPORTER)?;
+        }
+        let fractional_scale_manager = globals.contains_key("wp_fractional_scale_manager_v1");
+        if fractional_scale_manager {
+            bind(
+                &mut connection,
+                &globals,
+                "wp_fractional_scale_manager_v1",
+                1,
+                FRACTIONAL_SCALE_MANAGER,
+            )?;
+        }
+        if globals.contains_key("wl_output") {
+            bind(&mut connection, &globals, "wl_output", 4, OUTPUT)?;
+        }
         connection.set_nonblocking(true)?;
         Ok(Self {
             connection,
@@ -1440,6 +1478,7 @@ impl WaylandRuntime {
             xdg_surface_to_id: HashMap::new(),
             toplevel_to_id: HashMap::new(),
             popup_to_id: HashMap::new(),
+            fractional_scale_to_id: HashMap::new(),
             callbacks: HashMap::new(),
             buffer_to_slot: HashMap::new(),
             ephemeral_buffers: HashSet::new(),
@@ -1464,6 +1503,9 @@ impl WaylandRuntime {
             gpu_buffers: HashSet::new(),
             decorations,
             a11y,
+            viewporter,
+            fractional_scale_manager,
+            output_scale: crate::geom::Scale::ONE,
         })
     }
 
@@ -1653,6 +1695,51 @@ impl WaylandRuntime {
         }
     }
 
+    /// Records the logical size of a surface so `wp_viewport.set_destination`
+    /// maps its HiDPI physical buffer cleanly onto logical desktop coordinates.
+    pub fn set_surface_logical_size(&mut self, id: SurfaceId, width: u32, height: u32) {
+        if let Some(surface) = self.surfaces.get_mut(&id) {
+            surface.logical_size = (width.max(1), height.max(1));
+        }
+    }
+
+    /// Most recent scale reported by `wp_fractional_scale_v1` or `wl_output`.
+    pub fn output_scale(&self) -> crate::geom::Scale {
+        self.output_scale
+    }
+
+    /// Applies `wp_viewport.set_destination` (for fractional/HiDPI scaling) or
+    /// `wl_surface.set_buffer_scale` (integer fallback) before committing a
+    /// buffer of size `(buf_w, buf_h)`.
+    fn apply_surface_scale(&mut self, id: SurfaceId, buf_w: u32, buf_h: u32) -> io::Result<()> {
+        let Some(surf) = self.surfaces.get_mut(&id) else {
+            return Ok(());
+        };
+        let (lw, lh) = surf.logical_size;
+        if let Some(vp_id) = surf.viewport {
+            if (buf_w, buf_h) != (lw, lh) && lw > 0 && lh > 0 {
+                let target = (lw as i32, lh as i32);
+                if surf.viewport_dest_sent != Some(target) {
+                    self.connection
+                        .send(vp_id, 2, Arguments::new().int(target.0).int(target.1))?;
+                    surf.viewport_dest_sent = Some(target);
+                }
+            } else if surf.viewport_dest_sent.is_some() {
+                self.connection
+                    .send(vp_id, 2, Arguments::new().int(-1).int(-1))?;
+                surf.viewport_dest_sent = None;
+            }
+        } else if surf.scale.quarters().is_multiple_of(4) {
+            let int_scale = u32::from(surf.scale.quarters() / 4).max(1);
+            if surf.buffer_scale_sent != int_scale {
+                self.connection
+                    .send(surf.wl_surface, 8, Arguments::new().int(int_scale as i32))?;
+                surf.buffer_scale_sent = int_scale;
+            }
+        }
+        Ok(())
+    }
+
     /// Commits `pixels` to a surface through a one-shot pool that is freed
     /// as soon as the compositor releases it, so nothing stays resident
     /// (the wallpaper, drawn once per change).
@@ -1711,6 +1798,7 @@ impl WaylandRuntime {
                 .int(width as i32)
                 .int(height as i32),
         )?;
+        self.apply_surface_scale(id, width, height)?;
         self.connection.send(wl_surface, 6, Arguments::new())
     }
 
@@ -1728,6 +1816,30 @@ impl WaylandRuntime {
         let wl_surface = self.allocate_id();
         self.connection
             .send(COMPOSITOR, 0, Arguments::new().new_id(wl_surface))?;
+
+        let viewport = if self.viewporter {
+            let vp_id = self.allocate_id();
+            self.connection.send(
+                VIEWPORTER,
+                1,
+                Arguments::new().new_id(vp_id).object(wl_surface),
+            )?;
+            Some(vp_id)
+        } else {
+            None
+        };
+        let fractional_scale = if self.fractional_scale_manager {
+            let fs_id = self.allocate_id();
+            self.connection.send(
+                FRACTIONAL_SCALE_MANAGER,
+                1,
+                Arguments::new().new_id(fs_id).object(wl_surface),
+            )?;
+            self.fractional_scale_to_id.insert(fs_id, id);
+            Some(fs_id)
+        } else {
+            None
+        };
 
         let mut decoration = None;
         let (xdg_surface, xdg_toplevel, xdg_popup, configured) = match &spec.role {
@@ -1853,6 +1965,12 @@ impl WaylandRuntime {
                 xdg_popup,
                 pending_size: spec.initial_size,
                 size: spec.initial_size,
+                logical_size: spec.initial_size,
+                scale: self.output_scale,
+                viewport,
+                fractional_scale,
+                viewport_dest_sent: None,
+                buffer_scale_sent: 1,
                 configured,
                 decoration,
                 slots: [None, None],
@@ -1875,6 +1993,13 @@ impl WaylandRuntime {
             self.buffer_to_slot.remove(&slot.buffer_id);
             let _ = self.connection.send(slot.buffer_id, 0, Arguments::new());
             let _ = self.connection.send(slot.pool_id, 1, Arguments::new());
+        }
+        if let Some(viewport) = surf.viewport {
+            let _ = self.connection.send(viewport, 0, Arguments::new());
+        }
+        if let Some(fs) = surf.fractional_scale {
+            self.fractional_scale_to_id.remove(&fs);
+            let _ = self.connection.send(fs, 0, Arguments::new());
         }
         // The decoration object goes before its toplevel.
         if let Some(decoration) = surf.decoration {
@@ -2043,6 +2168,7 @@ impl WaylandRuntime {
             buf_id
         };
 
+        self.apply_surface_scale(id, width, height)?;
         self.commit_slot(id, wl_surface, buffer_id, damage)
     }
 
@@ -2156,14 +2282,19 @@ impl WaylandRuntime {
         index: usize,
         damage: &[Rect],
     ) -> io::Result<()> {
-        let surface = self.surfaces.get_mut(&id).unwrap();
-        let wl_surface = surface.wl_surface;
-        let slot = surface.slots[index].as_mut().unwrap();
-        slot.busy = true;
-        let buffer = slot.buffer_id;
-        if let Some(other) = &mut surface.slots[1 - index] {
-            other.pending_sync.extend(damage.iter().copied());
-        }
+        let (wl_surface, buffer, buf_w, buf_h) = {
+            let surface = self.surfaces.get_mut(&id).unwrap();
+            let wl_surface = surface.wl_surface;
+            let slot = surface.slots[index].as_mut().unwrap();
+            slot.busy = true;
+            let buffer = slot.buffer_id;
+            let (buf_w, buf_h) = (slot.width, slot.height);
+            if let Some(other) = &mut surface.slots[1 - index] {
+                other.pending_sync.extend(damage.iter().copied());
+            }
+            (wl_surface, buffer, buf_w, buf_h)
+        };
+        self.apply_surface_scale(id, buf_w, buf_h)?;
         self.commit_slot(id, wl_surface, buffer, damage)
     }
 
@@ -2539,6 +2670,21 @@ impl WaylandRuntime {
         &mut self,
         mut message: crystal_wayland::Message,
     ) -> io::Result<Option<RuntimeEvent>> {
+        if let Some(&sid) = self.fractional_scale_to_id.get(&message.sender_id) {
+            if message.opcode == 0 {
+                let scale_120 = Reader::new(&message.body).uint()?;
+                let scale = crate::geom::Scale::from_scale_120(scale_120);
+                self.output_scale = scale;
+                if let Some(surf) = self.surfaces.get_mut(&sid) {
+                    surf.scale = scale;
+                }
+                return Ok(Some(RuntimeEvent::Scale {
+                    surface: sid,
+                    scale,
+                }));
+            }
+            return Ok(None);
+        }
         if let Some(&sid) = self.popup_to_id.get(&message.sender_id) {
             match message.opcode {
                 0 => {
@@ -2593,6 +2739,19 @@ impl WaylandRuntime {
         }
 
         match (message.sender_id, message.opcode) {
+            (OUTPUT, 3) if !self.fractional_scale_manager => {
+                let factor = Reader::new(&message.body).int()?.max(1) as u32;
+                let scale = crate::geom::Scale::from_integer(factor);
+                if scale != self.output_scale {
+                    self.output_scale = scale;
+                    for surf in self.surfaces.values_mut() {
+                        surf.scale = scale;
+                    }
+                    if let Some(surface) = self.default_surface() {
+                        return Ok(Some(RuntimeEvent::Scale { surface, scale }));
+                    }
+                }
+            }
             (WM_BASE, 0) => {
                 let serial = Reader::new(&message.body).uint()?;
                 self.connection

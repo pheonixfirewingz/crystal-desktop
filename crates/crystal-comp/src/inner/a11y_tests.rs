@@ -29,6 +29,8 @@ impl Session {
             presented_at: Arc::new(AtomicU64::new(0)),
             keymap: Arc::new(Mutex::new(None)),
             output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
             input: Arc::new(Mutex::new(InputHub::default())),
             clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
             theme: Arc::default(),
