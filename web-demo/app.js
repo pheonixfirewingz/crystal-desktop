@@ -1846,7 +1846,7 @@ S.cfg = {
   airplane: false, vpn: false, metered: false, ethernet: false,
   mute: false, balance: 50, out: 'speakers', inp: 'mic', inVol: 70, micMute: false, appMusic: 80, appBrowser: 100, profile: 'duplex', alert: 'crystal', volFeedback: true, monoAudio: false,
   previews: 'always', dndSched: false, dndFrom: '22:00', dndTo: '07:00', appNotif: { onyx: true, lattice: true, refract: true, beryl: true, system: true },
-  night: false, nightTemp: 40, nightSched: 'sunset', refresh: '60',
+  night: false, nightTemp: 40, nightSched: 'sunset', refresh: '60', renderer: 'auto',
   textSize: '100', contrast: false, bold: false, pointer: 'normal', sticky: false,
   chargeLimit: true, autoSaver: '15',
   layout: 'us', repeat: 60, delay: 40, capsAs: 'caps', rightAltSuper: true,
@@ -1927,6 +1927,8 @@ function morePages(id) {
         + row('Refresh rate', cfgSel(id, 'refresh', 'Refresh rate', [['60', '60 Hz'], ['120', '120 Hz']]))
         + row('Turn off screen', val('After 5 minutes')),
         'Crystal draws a frame only when something changes, so a higher refresh rate costs energy only while things move.')
+      + group(row('Rendering', cfgSel(id, 'renderer', 'Rendering', [['auto', 'Automatic'], ['software', 'Software']])),
+        'Automatic draws with the GPU when it supports Vulkan. Software draws the whole desktop on the CPU, apps included: use it if the GPU shows glitches. Applies the next time you sign in.')
       + group(row('Screens', `<select class="ref-select" id="rs-${id}" data-set="screens" aria-label="Screens">${[1, 2, 3].map(v => `<option value="${v}" ${S.screens === v ? 'selected' : ''}>${v}${v > 1 ? ' (v3)' : ''}</option>`).join('')}</select>`)
         + row('Scanout memory', val(`${mb(scanoutBytes(r) * S.screens)} MB`))
         + row('Memory ceiling', val(`${mb(ceilingBytes())} MB`)),
@@ -2049,6 +2051,8 @@ APP_INIT.refract = (w, opts) => {
         + row('Scale', val(`${r.scale * 100}% · looks like ${r.w}×${r.h}`))
         + row('Turn off screen', val('After 5 minutes')),
         'In the demo, resolution changes the simulated screen.')
+      + group(row('Rendering', cfgSel(id, 'renderer', 'Rendering', [['auto', 'Automatic'], ['software', 'Software']])),
+        'Software draws the whole desktop on the CPU, apps included. Applies the next time you sign in.')
       + group(row('Screens', `<select class="ref-select" id="rs-${id}" data-set="screens" aria-label="Screens">${[1, 2, 3].map(v => `<option value="${v}" ${S.screens === v ? 'selected' : ''}>${v}${v > 1 ? ' (v3)' : ''}</option>`).join('')}</select>`)
         + row('Scanout memory', val(`${mb(scanoutBytes(r) * S.screens)} MB`))
         + row('Memory ceiling', val(`${mb(ceilingBytes())} MB`)),

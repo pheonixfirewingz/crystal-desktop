@@ -330,6 +330,11 @@ pub fn pointer_speed(percent: u8) -> f64 {
     2f64.powf((f64::from(percent.min(100)) - 50.0) / 50.0)
 }
 
+/// Refract › Displays › Rendering, stored as the `renderer` preference.
+/// Software composes the whole desktop on the CPU: the compositor loads no
+/// GPU driver and offers no GPU buffers, so apps draw into shared memory.
+pub const RENDERER_CHOICES: [&str; 2] = ["Automatic", "Software"];
+
 /// Idle time before the screen turns off for the `screen_off` choice;
 /// `None` for Never.
 pub fn screen_off(choice: &str) -> Option<std::time::Duration> {
@@ -807,6 +812,12 @@ impl Config {
         self.preferences.get(key).map_or(default, String::as_str)
     }
 
+    /// Whether the desktop renders in software (Refract › Displays ›
+    /// Rendering). Read by the compositor when the session starts.
+    pub fn software_rendering(&self) -> bool {
+        self.preference("renderer", RENDERER_CHOICES[0]) == RENDERER_CHOICES[1]
+    }
+
     /// Whether Lattice shows hidden dotfiles and dot-directories.
     pub fn show_hidden_files(&self) -> bool {
         self.preference("show_hidden_files", "off") == "on"
@@ -1035,6 +1046,17 @@ impl crystal_sys::fd::AsFd for ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_rendering_round_trips_through_preferences() {
+        let mut config = Config::default();
+        assert!(!config.software_rendering());
+        config
+            .preferences
+            .insert("renderer".into(), RENDERER_CHOICES[1].into());
+        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
+        assert!(parsed.software_rendering());
+    }
 
     fn test_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("crystal-config-{}-{name}", std::process::id()))

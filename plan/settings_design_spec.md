@@ -150,6 +150,12 @@ and where it matters, how the setting saves energy.
 - **Resolution**, **Scale**, **Refresh rate** (60 or 120 Hz), **Turn off
   screen**. Footnote: Crystal draws only when something changes, so a high
   refresh rate costs energy only while things move.
+- **Rendering** (Automatic, Software), stored as the `renderer` preference
+  and read by the compositor when the session starts. Automatic composes
+  with Vulkan when the GPU supports it. Software composes on the CPU and
+  offers no GPU buffers, so the whole desktop renders in software: Crystal
+  apps draw into SHM and GL apps get `LIBGL_ALWAYS_SOFTWARE=1`. Footnote:
+  applies the next time you sign in.
 - **Screens** (v3), **Scanout memory**, **Memory ceiling**.
 
 ### Accessibility

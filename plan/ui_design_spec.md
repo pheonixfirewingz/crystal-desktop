@@ -956,8 +956,9 @@ which renderer runs them (`crystal-comp/src/paint.rs`).
 - **Software (fallback and golden reference).** The same calls run on the
   software canvas. Goldens are always rendered this way, so they stay
   deterministic. A Vulkan error at runtime switches the session to
-  software and redraws everything. `--renderer software` (or the file
-  `~/.local/state/crystal/renderer`) forces it.
+  software and redraws everything. Refract › Displays › Rendering ›
+  Software forces it for the next session; `--renderer` (or the file
+  `~/.local/state/crystal/renderer`) overrides that choice.
 - **Energy rules hold for both.** No frame while blanked, on an inactive VT,
   or before the previous one has completed: the GPU frame's completion
   fence is polled with the other descriptors, never waited on. An idle

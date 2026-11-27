@@ -604,6 +604,15 @@ impl Refract {
                 "Crystal draws only when something changes. The screen turns off after the chosen idle time in a session on its own VT.",
             ),
             section(
+                vec![self.choice(
+                    "Rendering",
+                    "renderer",
+                    c.preference("renderer", crystal_config::RENDERER_CHOICES[0]),
+                    &crystal_config::RENDERER_CHOICES,
+                )],
+                "Automatic draws with the GPU when it supports Vulkan. Software draws the whole desktop on the CPU, apps included: use it if the GPU shows glitches. Applies the next time you sign in.",
+            ),
+            section(
                 vec![
                     shown("Screens", "1"),
                     shown("Scanout memory", "Depends on output resolution"),

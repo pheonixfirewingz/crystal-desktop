@@ -3,7 +3,7 @@ use crystal_comp::desktop::{
     Backend, DebugSnapshot, DesktopState, HeadlessBackend, InputEvent, LayerKind, SurfaceLayer,
     render_desktop, write_ppm,
 };
-use crystal_comp::drm::{DrmBackend, DrmOptions};
+use crystal_comp::drm::{DrmBackend, DrmOptions, RendererChoice};
 use crystal_comp::inner::{InnerServer, SurfaceKind, SurfaceSnapshot};
 use crystal_comp::nested::NestedBackend;
 use crystal_sys::fd::{AsFd, OwnedFd};
@@ -39,6 +39,8 @@ struct Options {
     size_explicit: bool,
     fixed_size: bool,
     drm: DrmOptions,
+    /// `--renderer` was given; otherwise Refract's choice applies.
+    renderer_explicit: bool,
     capture: Option<PathBuf>,
     capture_delay: Duration,
     exit_after_capture: bool,
@@ -98,7 +100,10 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 options.fixed_size = true;
             }
             "--drm-device" => options.drm.device = Some(value("--drm-device")?.into()),
-            "--renderer" => options.drm.renderer = value("--renderer")?.parse()?,
+            "--renderer" => {
+                options.drm.renderer = value("--renderer")?.parse()?;
+                options.renderer_explicit = true;
+            }
             "--idle-blank" => {
                 let seconds: u64 = value("--idle-blank")?.parse()?;
                 options.drm.idle_blank = (seconds > 0).then(|| Duration::from_secs(seconds));
@@ -253,7 +258,13 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             run(backend, &options)
         }
         // Opened before any thread exists: it blocks the session signals.
-        "drm" => run(DrmBackend::open(&options.drm)?, &options),
+        "drm" => {
+            let mut drm = options.drm.clone();
+            if !options.renderer_explicit && !options.deterministic && configured_software()? {
+                drm.renderer = RendererChoice::Software;
+            }
+            run(DrmBackend::open(&drm)?, &options)
+        }
         // The full session composed by Vulkan into an image nobody sees:
         // tests the GPU renderer and client dma-bufs without a display.
         "offscreen" => {
@@ -265,6 +276,14 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => Err(format!("unsupported backend: {other}").into()),
     }
+}
+
+/// Refract › Displays › Rendering is Software. Read once at start: the
+/// renderer, and the GPU buffers and environment every client gets from it,
+/// are fixed for the session.
+fn configured_software() -> Result<bool, Box<dyn std::error::Error>> {
+    let (store, _) = crystal_config::ConfigStore::open_resilient(crystal_config::config_path()?)?;
+    Ok(store.current().software_rendering())
 }
 
 /// A launched app with its exit descriptor (none if the platform has no

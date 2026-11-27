@@ -206,6 +206,8 @@ games) share GPU buffers without copies. The pointer uses the hardware
 cursor plane. A Vulkan failure switches the running session to software.
 
 ```sh
+# Refract › Displays › Rendering › Software, applied at the next sign-in.
+# Overrides, e.g. from a text console when the GPU shows no picture:
 echo software > ~/.local/state/crystal/renderer   # or CRYSTAL_RENDERER=software
 cargo run --release -p crystal-comp --example frame_profile -- --gpu
 cargo run -p crystal-comp -- --backend offscreen --debug-app vkcube \
