@@ -67,6 +67,21 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 bin="${CRYSTAL_HOME:-$HOME/.local/lib/crystal}"
+# An install built for x86-64-v3 (session/install.sh) would crash with an
+# illegal instruction on an older CPU.
+if [ "$(cat "$bin/cpu-level" 2>/dev/null)" = x86-64-v3 ]; then
+    flags=" $(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null) "
+    for flag in avx avx2 bmi1 bmi2 f16c fma movbe abm xsave; do
+        case "$flags" in
+            *" $flag "*) ;;
+            *)
+                echo "crystal-session: $bin is built for x86-64-v3, but this CPU lacks $flag;" \
+                    "reinstall with CRYSTAL_CPU_LEVEL=baseline session/install.sh" >&2
+                exit 1
+                ;;
+        esac
+    done
+fi
 state="${XDG_STATE_HOME:-$HOME/.local/state}/crystal"
 # Do not log unless debug mode is enabled (CRYSTAL_DEBUG=1 or ~/.local/state/crystal/debug).
 # In debug mode, live output goes to RAM (tmpfs in XDG_RUNTIME_DIR) and is

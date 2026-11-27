@@ -185,6 +185,14 @@ backend and logs to `~/.local/state/crystal/session.log` (the previous run is
 kept as `session.log.old`). Log out from Start › Power to return to the
 greeter. Re-run `session/install.sh` after changes and log in again.
 
+On a CPU with x86-64-v3 (AVX2, FMA, BMI2; Intel Haswell, AMD Excavator and
+later) `install.sh` builds for it into `target/x86-64-v3`. Software
+rendering frames take about a third less time and the pixels are identical.
+The level is saved as `~/.local/lib/crystal/cpu-level`, and
+`crystal-session` refuses to start that install on a CPU without these
+instructions. `CRYSTAL_CPU_LEVEL=baseline session/install.sh` builds for any
+x86-64 CPU.
+
 **Accessibility consumers need a root-owned install.** The screen reader
 and the agent are spawned, and executables next to the compositor count as
 Crystal's own apps, only when the binaries and every directory above them
