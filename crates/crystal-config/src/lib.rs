@@ -84,7 +84,16 @@ pub struct Config {
     pub blur: u8,
     pub animations: bool,
     pub desktop_snap_to_grid: bool,
+    /// Comma-separated XKB layout names (1 to 4 layouts, e.g. `"us"`, `"de"`, `"us,ru"`).
     pub keyboard_layout: String,
+    /// Comma-separated XKB layout variants aligned with `keyboard_layout` (e.g. `""`, `"intl"`, `",phonetic"`).
+    pub keyboard_variant: String,
+    /// Comma-separated XKB options (e.g. `"compose:ralt,grp:alt_shift_toggle"`).
+    pub keyboard_options: String,
+    /// Optional XKB keyboard model (empty means default `pc105`).
+    pub keyboard_model: String,
+    /// Remember and restore the active XKB layout group per focused window.
+    pub keyboard_per_window: bool,
     /// Quick-control state shared by the shell's Quick Settings and Refract.
     pub quick: QuickSettings,
     /// Refract › Notifications: banner time and per-app Allow switches.
@@ -360,6 +369,10 @@ impl Default for Config {
             animations: true,
             desktop_snap_to_grid: false,
             keyboard_layout: "gb".into(),
+            keyboard_variant: String::new(),
+            keyboard_options: String::new(),
+            keyboard_model: String::new(),
+            keyboard_per_window: false,
             quick: QuickSettings::default(),
             notifications: NotificationSettings::default(),
             taskbar_pins: DEFAULT_TASKBAR_PINS.map(str::to_owned).to_vec(),
@@ -443,9 +456,46 @@ impl Config {
             .and_then(Value::as_str)
             .unwrap_or("gb")
             .to_owned();
-        if !matches!(keyboard_layout.as_str(), "us" | "gb") {
-            return Err(ConfigError::Invalid("keyboard_layout must be us or gb"));
-        }
+        validate_xkb_layouts(&keyboard_layout)?;
+        let keyboard_variant = match object.get("keyboard_variant") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(value)) => {
+                validate_xkb_variants(value)?;
+                value.clone()
+            }
+            Some(_) => {
+                return Err(ConfigError::Invalid("keyboard_variant must be a string"));
+            }
+        };
+        let keyboard_options = match object.get("keyboard_options") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(value)) => {
+                validate_xkb_options(value)?;
+                value.clone()
+            }
+            Some(_) => {
+                return Err(ConfigError::Invalid("keyboard_options must be a string"));
+            }
+        };
+        let keyboard_model = match object.get("keyboard_model") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(value)) => {
+                validate_xkb_model(value)?;
+                value.clone()
+            }
+            Some(_) => {
+                return Err(ConfigError::Invalid("keyboard_model must be a string"));
+            }
+        };
+        let keyboard_per_window = match object.get("keyboard_per_window") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err(ConfigError::Invalid(
+                    "keyboard_per_window must be true or false",
+                ));
+            }
+        };
         let quick = parse_quick(object)?;
         let notifications = parse_notifications(object)?;
         let taskbar_pins = parse_taskbar_pins(object)?;
@@ -483,6 +533,10 @@ impl Config {
             animations,
             desktop_snap_to_grid,
             keyboard_layout,
+            keyboard_variant,
+            keyboard_options,
+            keyboard_model,
+            keyboard_per_window,
             quick,
             notifications,
             taskbar_pins,
@@ -503,6 +557,10 @@ impl Config {
             "animations": self.animations,
             "desktop_snap_to_grid": self.desktop_snap_to_grid,
             "keyboard_layout": self.keyboard_layout,
+            "keyboard_variant": self.keyboard_variant,
+            "keyboard_options": self.keyboard_options,
+            "keyboard_model": self.keyboard_model,
+            "keyboard_per_window": self.keyboard_per_window,
             "wifi": self.quick.wifi,
             "bluetooth": self.quick.bluetooth,
             "do_not_disturb": self.quick.do_not_disturb,
@@ -804,6 +862,274 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
         Err(ConfigError::Invalid(
             "wallpaper must be aurora, midnight, dusk, ember, snow, nebula, or a .png path",
         ))
+    }
+}
+
+/// Validates a comma-separated list of 1–4 XKB layout codes (e.g. `"us"`, `"de"`, `"us,ru"`).
+pub fn validate_xkb_layouts(layouts: &str) -> Result<(), ConfigError> {
+    if layouts.is_empty() || layouts.len() > 128 {
+        return Err(ConfigError::Invalid(
+            "keyboard_layout must be 1–4 comma-separated XKB layout names",
+        ));
+    }
+    let parts: Vec<&str> = layouts.split(',').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return Err(ConfigError::Invalid(
+            "keyboard_layout must list 1–4 XKB layouts",
+        ));
+    }
+    for part in parts {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ConfigError::Invalid(
+                "keyboard_layout entries must be ASCII XKB layout names",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates comma-separated XKB variants aligned with `keyboard_layout`
+/// (empty entries like `",phonetic"` are valid).
+pub fn validate_xkb_variants(variants: &str) -> Result<(), ConfigError> {
+    if variants.len() > 128 {
+        return Err(ConfigError::Invalid(
+            "keyboard_variant must be at most 128 bytes",
+        ));
+    }
+    if variants.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<&str> = variants.split(',').collect();
+    if parts.len() > 4 {
+        return Err(ConfigError::Invalid(
+            "keyboard_variant may list at most 4 variants",
+        ));
+    }
+    for part in parts {
+        if !part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ConfigError::Invalid(
+                "keyboard_variant entries must be ASCII XKB variant names",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates comma-separated XKB options (e.g. `"compose:ralt,grp:alt_shift_toggle"`).
+pub fn validate_xkb_options(options: &str) -> Result<(), ConfigError> {
+    if options.len() > 256 {
+        return Err(ConfigError::Invalid(
+            "keyboard_options must be at most 256 bytes",
+        ));
+    }
+    if options.is_empty() {
+        return Ok(());
+    }
+    for part in options.split(',') {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        {
+            return Err(ConfigError::Invalid(
+                "keyboard_options entries must be ASCII XKB option names",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an optional XKB keyboard model name.
+pub fn validate_xkb_model(model: &str) -> Result<(), ConfigError> {
+    if model.len() > 64 {
+        return Err(ConfigError::Invalid(
+            "keyboard_model must be at most 64 bytes",
+        ));
+    }
+    if !model
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ConfigError::Invalid(
+            "keyboard_model must be an ASCII XKB model name",
+        ));
+    }
+    Ok(())
+}
+
+/// One XKB layout entry discovered from `evdev.lst` or built-in defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XkbLayoutInfo {
+    pub code: String,
+    pub description: String,
+}
+
+/// One XKB variant entry belonging to `layout`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XkbVariantInfo {
+    pub layout: String,
+    pub code: String,
+    pub description: String,
+}
+
+/// Catalog of available XKB layouts and variants parsed from the system's
+/// `evdev.lst` rules table (with a compact built-in fallback).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XkbCatalog {
+    pub layouts: Vec<XkbLayoutInfo>,
+    pub variants: Vec<XkbVariantInfo>,
+}
+
+impl XkbCatalog {
+    /// Loads the system XKB catalog from `/usr/share/X11/xkb/rules/evdev.lst`
+    /// (falling back to `/usr/share/xkeyboard-config-2/rules/evdev.lst` or
+    /// built-in common international layouts).
+    pub fn load() -> Self {
+        for path in [
+            "/usr/share/X11/xkb/rules/evdev.lst",
+            "/usr/share/xkeyboard-config-2/rules/evdev.lst",
+        ] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let catalog = Self::parse_evdev_lst(&text);
+                if !catalog.layouts.is_empty() {
+                    return catalog;
+                }
+            }
+        }
+        Self::fallback()
+    }
+
+    pub fn parse_evdev_lst(text: &str) -> Self {
+        enum Section {
+            Other,
+            Layout,
+            Variant,
+        }
+        let mut section = Section::Other;
+        let mut layouts = Vec::new();
+        let mut variants = Vec::new();
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(name) = trimmed.strip_prefix('!') {
+                section = match name.trim() {
+                    "layout" => Section::Layout,
+                    "variant" => Section::Variant,
+                    _ => Section::Other,
+                };
+                continue;
+            }
+            match section {
+                Section::Layout => {
+                    let mut parts = trimmed.splitn(2, char::is_whitespace);
+                    if let (Some(code), Some(desc)) = (parts.next(), parts.next()) {
+                        let desc = desc.trim();
+                        if !code.is_empty() && !desc.is_empty() {
+                            layouts.push(XkbLayoutInfo {
+                                code: code.to_owned(),
+                                description: desc.to_owned(),
+                            });
+                        }
+                    }
+                }
+                Section::Variant => {
+                    let mut parts = trimmed.splitn(2, char::is_whitespace);
+                    if let (Some(code), Some(rest)) = (parts.next(), parts.next()) {
+                        let rest = rest.trim();
+                        if let Some((layout, desc)) = rest.split_once(':') {
+                            let layout = layout.trim();
+                            let desc = desc.trim();
+                            if !code.is_empty() && !layout.is_empty() && !desc.is_empty() {
+                                variants.push(XkbVariantInfo {
+                                    layout: layout.to_owned(),
+                                    code: code.to_owned(),
+                                    description: desc.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Section::Other => {}
+            }
+        }
+        Self { layouts, variants }
+    }
+
+    pub fn fallback() -> Self {
+        const FALLBACK: &[(&str, &str)] = &[
+            ("us", "English (US)"),
+            ("gb", "English (UK)"),
+            ("de", "German"),
+            ("fr", "French"),
+            ("es", "Spanish"),
+            ("it", "Italian"),
+            ("pt", "Portuguese"),
+            ("nl", "Dutch"),
+            ("pl", "Polish"),
+            ("se", "Swedish"),
+            ("no", "Norwegian"),
+            ("dk", "Danish"),
+            ("fi", "Finnish"),
+            ("cz", "Czech"),
+            ("ch", "Swiss"),
+            ("ru", "Russian"),
+            ("ua", "Ukrainian"),
+            ("gr", "Greek"),
+            ("tr", "Turkish"),
+            ("jp", "Japanese"),
+            ("kr", "Korean"),
+            ("ara", "Arabic"),
+            ("il", "Hebrew"),
+        ];
+        Self {
+            layouts: FALLBACK
+                .iter()
+                .map(|(code, desc)| XkbLayoutInfo {
+                    code: (*code).to_owned(),
+                    description: (*desc).to_owned(),
+                })
+                .collect(),
+            variants: vec![
+                XkbVariantInfo {
+                    layout: "us".into(),
+                    code: "intl".into(),
+                    description: "English (US, intl., with dead keys)".into(),
+                },
+                XkbVariantInfo {
+                    layout: "us".into(),
+                    code: "dvorak".into(),
+                    description: "English (Dvorak)".into(),
+                },
+                XkbVariantInfo {
+                    layout: "us".into(),
+                    code: "colemak".into(),
+                    description: "English (Colemak)".into(),
+                },
+            ],
+        }
+    }
+
+    pub fn layout_description(&self, code: &str) -> Option<&str> {
+        self.layouts
+            .iter()
+            .find(|l| l.code == code)
+            .map(|l| l.description.as_str())
+    }
+
+    pub fn variants_for<'a>(&'a self, layout: &'a str) -> Vec<&'a XkbVariantInfo> {
+        self.variants
+            .iter()
+            .filter(|v| v.layout == layout)
+            .collect()
     }
 }
 
@@ -1372,5 +1698,38 @@ mod tests {
             Config::defaults_for_locale(Some("en_GB.UTF-8")).keyboard_layout,
             "gb"
         );
+    }
+
+    #[test]
+    fn xkb_keyboard_settings_round_trip_and_validate() {
+        let config = Config {
+            keyboard_layout: "us,de".into(),
+            keyboard_variant: "intl,nodeadkeys".into(),
+            keyboard_options: "compose:ralt,grp:alt_shift_toggle".into(),
+            keyboard_model: "pc105".into(),
+            keyboard_per_window: true,
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(parsed.keyboard_layout, "us,de");
+        assert_eq!(parsed.keyboard_variant, "intl,nodeadkeys");
+        assert_eq!(parsed.keyboard_options, "compose:ralt,grp:alt_shift_toggle");
+        assert_eq!(parsed.keyboard_model, "pc105");
+        assert!(parsed.keyboard_per_window);
+
+        // Reject invalid layouts (empty, >4, bad characters).
+        assert!(validate_xkb_layouts("").is_err());
+        assert!(validate_xkb_layouts("us,gb,de,fr,es").is_err());
+        assert!(validate_xkb_layouts("us;rm -rf").is_err());
+        assert!(validate_xkb_options("compose:ralt").is_ok());
+        assert!(validate_xkb_options("bad option").is_err());
+
+        // Catalog parses evdev.lst format.
+        let sample = "! layout\n  us   English (US)\n  de   German\n! variant\n  intl   us: English (US, intl.)\n";
+        let catalog = XkbCatalog::parse_evdev_lst(sample);
+        assert_eq!(catalog.layout_description("de"), Some("German"));
+        assert_eq!(catalog.variants_for("us").len(), 1);
+        assert_eq!(catalog.variants_for("us")[0].code, "intl");
     }
 }

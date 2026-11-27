@@ -9,6 +9,7 @@ pub mod net;
 pub mod pty;
 mod vk;
 pub mod vt;
+pub mod xkb;
 
 pub mod fd {
     pub use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};

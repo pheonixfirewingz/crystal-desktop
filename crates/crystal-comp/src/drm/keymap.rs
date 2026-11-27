@@ -1,303 +1,160 @@
-//! The built-in US XKB keymap sent to clients in direct (DRM) sessions.
+//! Full XKB keymap compilation and state tracking for direct (DRM) sessions.
 //!
-//! Nested sessions forward the host's keymap. On bare hardware there is no
-//! host and Crystal does not link libxkbcommon, so it serves this compact
-//! keymap text instead. Keycodes are evdev codes plus 8, named `<Inn>`.
+//! Compiles any RMLVO specification (international layouts, variants, dead keys,
+//! Compose options, AltGr, multi-layout groups) through `crystal_sys::xkb`
+//! (`libxkbcommon.so.0` on Linux).
 
-use std::fmt::Write;
+use crystal_sys::input::KeyboardLeds;
+use crystal_sys::xkb::{Keymap as XkbKeymap, RuleNames, State as XkbState};
+use std::io;
 
-/// Real-modifier masks as clients decode them from `wl_keyboard.modifiers`.
-pub const SHIFT: u32 = 1 << 0;
-pub const LOCK: u32 = 1 << 1;
-pub const CONTROL: u32 = 1 << 2;
-pub const MOD1: u32 = 1 << 3;
-pub const MOD2: u32 = 1 << 4;
-pub const MOD4: u32 = 1 << 6;
-
-/// `(evdev code, type, symbols)`. An empty type picks one from the symbol
-/// count; letters use `ALPHABETIC` so Caps Lock applies.
-const KEYS: &[(u16, &str, &[&str])] = &[
-    (1, "", &["Escape"]),
-    (2, "", &["1", "exclam"]),
-    (3, "", &["2", "at"]),
-    (4, "", &["3", "numbersign"]),
-    (5, "", &["4", "dollar"]),
-    (6, "", &["5", "percent"]),
-    (7, "", &["6", "asciicircum"]),
-    (8, "", &["7", "ampersand"]),
-    (9, "", &["8", "asterisk"]),
-    (10, "", &["9", "parenleft"]),
-    (11, "", &["0", "parenright"]),
-    (12, "", &["minus", "underscore"]),
-    (13, "", &["equal", "plus"]),
-    (14, "", &["BackSpace"]),
-    (15, "", &["Tab", "ISO_Left_Tab"]),
-    (16, "ALPHABETIC", &["q", "Q"]),
-    (17, "ALPHABETIC", &["w", "W"]),
-    (18, "ALPHABETIC", &["e", "E"]),
-    (19, "ALPHABETIC", &["r", "R"]),
-    (20, "ALPHABETIC", &["t", "T"]),
-    (21, "ALPHABETIC", &["y", "Y"]),
-    (22, "ALPHABETIC", &["u", "U"]),
-    (23, "ALPHABETIC", &["i", "I"]),
-    (24, "ALPHABETIC", &["o", "O"]),
-    (25, "ALPHABETIC", &["p", "P"]),
-    (26, "", &["bracketleft", "braceleft"]),
-    (27, "", &["bracketright", "braceright"]),
-    (28, "", &["Return"]),
-    (29, "", &["Control_L"]),
-    (30, "ALPHABETIC", &["a", "A"]),
-    (31, "ALPHABETIC", &["s", "S"]),
-    (32, "ALPHABETIC", &["d", "D"]),
-    (33, "ALPHABETIC", &["f", "F"]),
-    (34, "ALPHABETIC", &["g", "G"]),
-    (35, "ALPHABETIC", &["h", "H"]),
-    (36, "ALPHABETIC", &["j", "J"]),
-    (37, "ALPHABETIC", &["k", "K"]),
-    (38, "ALPHABETIC", &["l", "L"]),
-    (39, "", &["semicolon", "colon"]),
-    (40, "", &["apostrophe", "quotedbl"]),
-    (41, "", &["grave", "asciitilde"]),
-    (42, "", &["Shift_L"]),
-    (43, "", &["backslash", "bar"]),
-    (44, "ALPHABETIC", &["z", "Z"]),
-    (45, "ALPHABETIC", &["x", "X"]),
-    (46, "ALPHABETIC", &["c", "C"]),
-    (47, "ALPHABETIC", &["v", "V"]),
-    (48, "ALPHABETIC", &["b", "B"]),
-    (49, "ALPHABETIC", &["n", "N"]),
-    (50, "ALPHABETIC", &["m", "M"]),
-    (51, "", &["comma", "less"]),
-    (52, "", &["period", "greater"]),
-    (53, "", &["slash", "question"]),
-    (54, "", &["Shift_R"]),
-    (55, "", &["KP_Multiply"]),
-    (56, "", &["Alt_L"]),
-    (57, "", &["space"]),
-    (58, "", &["Caps_Lock"]),
-    (59, "", &["F1"]),
-    (60, "", &["F2"]),
-    (61, "", &["F3"]),
-    (62, "", &["F4"]),
-    (63, "", &["F5"]),
-    (64, "", &["F6"]),
-    (65, "", &["F7"]),
-    (66, "", &["F8"]),
-    (67, "", &["F9"]),
-    (68, "", &["F10"]),
-    (69, "", &["Num_Lock"]),
-    (70, "", &["Scroll_Lock"]),
-    (71, "KEYPAD", &["KP_Home", "KP_7"]),
-    (72, "KEYPAD", &["KP_Up", "KP_8"]),
-    (73, "KEYPAD", &["KP_Prior", "KP_9"]),
-    (74, "", &["KP_Subtract"]),
-    (75, "KEYPAD", &["KP_Left", "KP_4"]),
-    (76, "KEYPAD", &["KP_Begin", "KP_5"]),
-    (77, "KEYPAD", &["KP_Right", "KP_6"]),
-    (78, "", &["KP_Add"]),
-    (79, "KEYPAD", &["KP_End", "KP_1"]),
-    (80, "KEYPAD", &["KP_Down", "KP_2"]),
-    (81, "KEYPAD", &["KP_Next", "KP_3"]),
-    (82, "KEYPAD", &["KP_Insert", "KP_0"]),
-    (83, "KEYPAD", &["KP_Delete", "KP_Decimal"]),
-    (86, "", &["less", "greater"]),
-    (87, "", &["F11"]),
-    (88, "", &["F12"]),
-    (96, "", &["KP_Enter"]),
-    (97, "", &["Control_R"]),
-    (98, "", &["KP_Divide"]),
-    (99, "", &["Print"]),
-    (100, "", &["Alt_R"]),
-    (102, "", &["Home"]),
-    (103, "", &["Up"]),
-    (104, "", &["Prior"]),
-    (105, "", &["Left"]),
-    (106, "", &["Right"]),
-    (107, "", &["End"]),
-    (108, "", &["Down"]),
-    (109, "", &["Next"]),
-    (110, "", &["Insert"]),
-    (111, "", &["Delete"]),
-    (113, "", &["XF86AudioMute"]),
-    (114, "", &["XF86AudioLowerVolume"]),
-    (115, "", &["XF86AudioRaiseVolume"]),
-    (119, "", &["Pause"]),
-    (125, "", &["Super_L"]),
-    (126, "", &["Super_R"]),
-    (127, "", &["Menu"]),
-    (224, "", &["XF86MonBrightnessDown"]),
-    (225, "", &["XF86MonBrightnessUp"]),
-];
-
-const TYPES: &str = r#"
-    xkb_types "crystal" {
-        virtual_modifiers NumLock,Alt,Super;
-        type "ONE_LEVEL" {
-            modifiers = none;
-            level_name[Level1] = "Any";
-        };
-        type "TWO_LEVEL" {
-            modifiers = Shift;
-            map[Shift] = Level2;
-            level_name[Level1] = "Base";
-            level_name[Level2] = "Shift";
-        };
-        type "ALPHABETIC" {
-            modifiers = Shift+Lock;
-            map[Shift] = Level2;
-            map[Lock] = Level2;
-            level_name[Level1] = "Base";
-            level_name[Level2] = "Caps";
-        };
-        type "KEYPAD" {
-            modifiers = Shift+NumLock;
-            map[NumLock] = Level2;
-            map[Shift] = Level1;
-            map[Shift+NumLock] = Level1;
-            level_name[Level1] = "Base";
-            level_name[Level2] = "Number";
-        };
-    };
-"#;
-
-const COMPAT: &str = r#"
-    xkb_compat "crystal" {
-        virtual_modifiers NumLock,Alt,Super;
-        interpret Shift_L { action = SetMods(modifiers=Shift); };
-        interpret Shift_R { action = SetMods(modifiers=Shift); };
-        interpret Control_L { action = SetMods(modifiers=Control); };
-        interpret Control_R { action = SetMods(modifiers=Control); };
-        interpret Caps_Lock { action = LockMods(modifiers=Lock); };
-        interpret Alt_L { virtualModifier = Alt; action = SetMods(modifiers=modMapMods); };
-        interpret Alt_R { virtualModifier = Alt; action = SetMods(modifiers=modMapMods); };
-        interpret Super_L { virtualModifier = Super; action = SetMods(modifiers=modMapMods); };
-        interpret Super_R { virtualModifier = Super; action = SetMods(modifiers=modMapMods); };
-        interpret Num_Lock { virtualModifier = NumLock; action = LockMods(modifiers=NumLock); };
-    };
-"#;
-
-const MODIFIER_MAPS: &str = r#"
-        modifier_map Shift { <I50>, <I62> };
-        modifier_map Lock { <I66> };
-        modifier_map Control { <I37>, <I105> };
-        modifier_map Mod1 { <I64>, <I108> };
-        modifier_map Mod2 { <I77> };
-        modifier_map Mod4 { <I133>, <I134> };
-"#;
-
-/// Keys that differ from the US layout in the UK (`gb`) layout.
-const GB: &[(u16, &[&str])] = &[
-    (3, &["2", "quotedbl"]),
-    (4, &["3", "sterling"]),
-    (40, &["apostrophe", "at"]),
-    (41, &["grave", "notsign"]),
-    (43, &["numbersign", "asciitilde"]),
-    (86, &["backslash", "bar"]),
-];
-
-/// The complete US keymap text, NUL-terminated as `wl_keyboard.keymap`
-/// requires.
-pub fn us_keymap() -> String {
-    keymap("us")
+/// RMLVO specification for compiling an XKB keymap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeymapSpec<'a> {
+    pub layout: &'a str,
+    pub variant: &'a str,
+    pub options: &'a str,
+    pub model: &'a str,
 }
 
-/// The keymap for `layout` (`us` or `gb`; anything else is US).
-pub fn keymap(layout: &str) -> String {
-    let mut text = String::from("xkb_keymap {\n    xkb_keycodes \"crystal\" {\n");
-    text.push_str("        minimum = 8;\n        maximum = 255;\n");
-    for (code, _, _) in KEYS {
-        let _ = writeln!(text, "        <I{0}> = {0};", code + 8);
+impl<'a> KeymapSpec<'a> {
+    pub const fn us() -> Self {
+        Self {
+            layout: "us",
+            variant: "",
+            options: "",
+            model: "",
+        }
     }
-    text.push_str("    };\n");
-    text.push_str(TYPES);
-    text.push_str(COMPAT);
-    text.push_str("    xkb_symbols \"crystal\" {\n");
-    let overrides: &[(u16, &[&str])] = if layout == "gb" { GB } else { &[] };
-    for (code, kind, symbols) in KEYS {
-        let symbols = overrides
-            .iter()
-            .find(|(key, _)| key == code)
-            .map_or(*symbols, |(_, symbols)| *symbols);
-        let kind = match (*kind, symbols.len()) {
-            ("", 1) => "ONE_LEVEL",
-            ("", _) => "TWO_LEVEL",
-            (kind, _) => kind,
-        };
-        let _ = writeln!(
-            text,
-            "        key <I{}> {{ type = \"{kind}\", [ {} ] }};",
-            code + 8,
-            symbols.join(", ")
-        );
-    }
-    text.push_str(MODIFIER_MAPS);
-    text.push_str("    };\n};\n\0");
-    text
 }
 
-/// Tracks modifier state from raw key transitions, mirroring what the
-/// keymap's actions do so clients can be sent `wl_keyboard.modifiers`.
-#[derive(Default)]
+/// A compiled XKB keymap (NUL-terminated `XKB_KEYMAP_FORMAT_TEXT_V1` text for
+/// `wl_keyboard.keymap`) together with its live compositor state.
+pub struct CompiledKeymap {
+    pub text: String,
+    pub num_layouts: u32,
+    pub state: XkbState,
+}
+
+/// Compiles `spec` via `crystal_sys::xkb`.
+pub fn compile(spec: &KeymapSpec<'_>) -> io::Result<CompiledKeymap> {
+    let layout = if spec.layout.is_empty() {
+        "us"
+    } else {
+        spec.layout
+    };
+    let names = RuleNames {
+        rules: None,
+        model: (!spec.model.is_empty()).then_some(spec.model),
+        layout: Some(layout),
+        variant: (!spec.variant.is_empty()).then_some(spec.variant),
+        options: (!spec.options.is_empty()).then_some(spec.options),
+    };
+    let xkb = XkbKeymap::from_names(&names)?;
+    let text = xkb.to_string()?;
+    let num_layouts = xkb.num_layouts().max(1);
+    let state = xkb.new_state()?;
+    Ok(CompiledKeymap {
+        text,
+        num_layouts,
+        state,
+    })
+}
+
+/// The XKB keymap text for `layout` (NUL-terminated).
+pub fn keymap(layout: &str) -> io::Result<String> {
+    Ok(compile(&KeymapSpec {
+        layout,
+        ..KeymapSpec::default()
+    })?
+    .text)
+}
+
+/// Tracks modifier, layout group, and LED state from raw evdev key transitions
+/// through `crystal_sys::xkb::State`.
 pub struct Modifiers {
+    xkb: XkbState,
+    num_layouts: u32,
     held: u32,
+    latched: u32,
     locked: u32,
-    shift_keys: u8,
-    control_keys: u8,
-    alt_keys: u8,
-    super_keys: u8,
+    group: u32,
 }
 
 impl Modifiers {
-    /// Applies one key transition; returns `true` when the state changed.
-    pub fn update(&mut self, key: u16, pressed: bool) -> bool {
-        let before = (self.held, self.locked);
-        let count = |slot: &mut u8| {
-            *slot = if pressed {
-                slot.saturating_add(1)
-            } else {
-                slot.saturating_sub(1)
-            };
+    pub fn new(state: XkbState, num_layouts: u32) -> Self {
+        let mut this = Self {
+            xkb: state,
+            num_layouts: num_layouts.max(1),
+            held: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
         };
-        match key {
-            42 | 54 => count(&mut self.shift_keys),
-            29 | 97 => count(&mut self.control_keys),
-            56 | 100 => count(&mut self.alt_keys),
-            125 | 126 => count(&mut self.super_keys),
-            58 if pressed => self.locked ^= LOCK,
-            69 if pressed => self.locked ^= MOD2,
-            _ => {}
-        }
-        self.held = [
-            (self.shift_keys, SHIFT),
-            (self.control_keys, CONTROL),
-            (self.alt_keys, MOD1),
-            (self.super_keys, MOD4),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .fold(0, |mask, (_, bit)| mask | bit);
-        before != (self.held, self.locked)
+        this.sync();
+        this
     }
 
-    /// Releases every held modifier (locks persist), e.g. on VT switch.
+    fn sync(&mut self) {
+        let state = self.xkb.modifiers();
+        self.held = state.depressed;
+        self.latched = state.latched;
+        self.locked = state.locked;
+        self.group = state.group;
+    }
+
+    /// Applies one evdev key transition; returns `true` when the serialized
+    /// modifier/group/LED state changed.
+    pub fn update(&mut self, key: u16, pressed: bool) -> bool {
+        let before = (self.held, self.latched, self.locked, self.group);
+        let changed = self.xkb.update_key(u32::from(key), pressed);
+        self.sync();
+        changed || before != (self.held, self.latched, self.locked, self.group)
+    }
+
+    /// Switches the active locked layout group (modulo `num_layouts`).
+    /// Returns `true` if the active group changed.
+    pub fn set_group(&mut self, group: u32) -> bool {
+        let target = group % self.num_layouts.max(1);
+        let before = self.group;
+        self.xkb.set_locked_layout(target);
+        self.sync();
+        self.group != before
+    }
+
+    /// Releases every held modifier (locks and active layout group persist),
+    /// e.g. on VT switch.
     pub fn release_all(&mut self) {
-        self.held = 0;
-        self.shift_keys = 0;
-        self.control_keys = 0;
-        self.alt_keys = 0;
-        self.super_keys = 0;
+        self.xkb.update_mask(0, 0, self.locked, 0, 0, self.group);
+        self.sync();
     }
 
     pub fn depressed(&self) -> u32 {
         self.held
     }
 
+    pub fn latched(&self) -> u32 {
+        self.latched
+    }
+
     pub fn locked(&self) -> u32 {
         self.locked
     }
 
+    pub fn group(&self) -> u32 {
+        self.group
+    }
+
+    pub fn num_layouts(&self) -> u32 {
+        self.num_layouts
+    }
+
+    pub fn leds(&self) -> KeyboardLeds {
+        self.xkb.leds()
+    }
+
     pub fn control_alt(&self) -> bool {
-        self.held & (CONTROL | MOD1) == CONTROL | MOD1
+        self.xkb.mod_active("Control") && self.xkb.mod_active("Mod1")
     }
 }
 
@@ -306,44 +163,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uk_layout_moves_the_punctuation_keys() {
-        let uk = keymap("gb");
-        assert!(uk.contains("key <I12> { type = \"TWO_LEVEL\", [ 3, sterling ] };"));
-        assert!(uk.contains("key <I48> { type = \"TWO_LEVEL\", [ apostrophe, at ] };"));
-        assert!(uk.contains("key <I51> { type = \"TWO_LEVEL\", [ numbersign, asciitilde ] };"));
-        assert!(!us_keymap().contains("sterling"));
-        assert_eq!(keymap("fr"), us_keymap());
+    fn compiles_international_layouts_and_variants() {
+        let uk = compile(&KeymapSpec {
+            layout: "gb",
+            ..KeymapSpec::default()
+        })
+        .expect("compile gb");
+        assert!(uk.text.ends_with('\0'));
+        let mut uk_state = uk.state;
+        uk_state.update_key(42, true); // Shift_L
+        assert_eq!(uk_state.key_utf8(4).as_deref(), Some("£")); // Shift+3 = £
+        assert_eq!(uk_state.key_utf8(3).as_deref(), Some("\"")); // Shift+2 = "
+
+        // German layout: Y/Z swapped and AltGr+E = '€'.
+        let de = compile(&KeymapSpec {
+            layout: "de",
+            ..KeymapSpec::default()
+        })
+        .expect("compile de");
+        assert_eq!(de.num_layouts, 1);
+        let mut de_state = de.state;
+        assert_eq!(de_state.key_utf8(21).as_deref(), Some("z"));
+        de_state.update_key(100, true); // Right Alt (AltGr)
+        assert_eq!(de_state.key_utf8(18).as_deref(), Some("€"));
+
+        // French AZERTY layout: key 16 (Q on US) -> 'a'.
+        let fr = compile(&KeymapSpec {
+            layout: "fr",
+            ..KeymapSpec::default()
+        })
+        .expect("compile fr");
+        assert_eq!(fr.state.key_utf8(16).as_deref(), Some("a"));
+        assert_ne!(fr.text, keymap("us").expect("compile us"));
     }
 
     #[test]
-    fn keymap_is_terminated_and_names_every_modifier_key() {
-        let text = us_keymap();
-        assert!(text.ends_with("};\n\0"));
-        for name in ["<I50>", "<I66>", "<I37>", "<I64>", "<I77>", "<I133>"] {
-            assert!(
-                text.contains(&format!("{name} = ")),
-                "{name} lacks a keycode"
-            );
-        }
-        assert!(text.contains("key <I38> { type = \"ALPHABETIC\", [ a, A ] };"));
-        assert_eq!(text.matches('{').count(), text.matches('}').count());
-    }
+    fn multi_layout_and_xkb_modifiers_track_groups_and_locks() {
+        let compiled = compile(&KeymapSpec {
+            layout: "us,de",
+            ..KeymapSpec::default()
+        })
+        .expect("compile us,de");
+        assert_eq!(compiled.num_layouts, 2);
+        let mut state = Modifiers::new(compiled.state, compiled.num_layouts);
+        assert_eq!(state.group(), 0);
+        assert!(state.set_group(1));
+        assert_eq!(state.group(), 1);
+        assert!(!state.set_group(1));
+        assert!(state.set_group(2)); // wraps modulo 2 -> 0
+        assert_eq!(state.group(), 0);
 
-    #[test]
-    fn modifiers_count_both_sides_and_toggle_locks() {
-        let mut state = Modifiers::default();
+        // Shift, Caps Lock, Ctrl+Alt, and release_all.
         assert!(state.update(42, true));
-        assert!(!state.update(54, true));
-        assert!(!state.update(42, false));
-        assert_eq!(state.depressed(), SHIFT);
-        assert!(state.update(54, false));
+        assert_ne!(state.depressed() & 1, 0);
+        assert!(state.update(42, false));
         assert!(state.update(58, true));
-        assert!(!state.update(58, false));
-        assert_eq!(state.locked(), LOCK);
+        assert!(state.update(58, false));
+        assert!(state.leds().caps_lock);
         state.update(29, true);
         state.update(56, true);
         assert!(state.control_alt());
         state.release_all();
-        assert_eq!((state.depressed(), state.locked()), (0, LOCK));
+        assert_eq!(state.depressed(), 0);
+        assert!(state.leds().caps_lock);
     }
 }

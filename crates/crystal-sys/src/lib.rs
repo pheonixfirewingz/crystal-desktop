@@ -2144,6 +2144,27 @@ mod parity {
             let _: fn(u32) -> io::Result<b::alsa::ControlMonitor> = b::alsa::ControlMonitor::open;
             let _: fn(&mut b::alsa::ControlMonitor) -> io::Result<bool> =
                 b::alsa::ControlMonitor::drain;
+            let _: fn(&crate::xkb::RuleNames<'_>) -> io::Result<b::xkb::Keymap> =
+                b::xkb::Keymap::from_names;
+            let _: fn(&str) -> io::Result<b::xkb::Keymap> = b::xkb::Keymap::from_string;
+            let _: fn(&b::xkb::Keymap) -> io::Result<String> = b::xkb::Keymap::to_string;
+            let _: fn(&b::xkb::Keymap) -> u32 = b::xkb::Keymap::num_layouts;
+            let _: fn(&b::xkb::Keymap, u32) -> Option<String> = b::xkb::Keymap::layout_name;
+            let _: fn(&b::xkb::Keymap) -> io::Result<b::xkb::State> = b::xkb::Keymap::new_state;
+            let _: fn(&b::xkb::Keymap, &str) -> io::Result<b::xkb::ComposeState> =
+                b::xkb::Keymap::new_compose;
+            let _: fn(&mut b::xkb::State, u32, bool) -> bool = b::xkb::State::update_key;
+            let _: fn(&mut b::xkb::State, u32, u32, u32, u32, u32, u32) =
+                b::xkb::State::update_mask;
+            let _: fn(&mut b::xkb::State, u32) = b::xkb::State::set_locked_layout;
+            let _: fn(&b::xkb::State) -> crate::xkb::ModifiersState = b::xkb::State::modifiers;
+            let _: fn(&b::xkb::State) -> crate::input::KeyboardLeds = b::xkb::State::leds;
+            let _: fn(&b::xkb::State, &str) -> bool = b::xkb::State::mod_active;
+            let _: fn(&b::xkb::State, u32) -> u32 = b::xkb::State::key_sym;
+            let _: fn(&b::xkb::State, u32) -> Option<String> = b::xkb::State::key_utf8;
+            let _: fn(&mut b::xkb::ComposeState, u32) -> crate::xkb::ComposeStatus =
+                b::xkb::ComposeState::feed;
+            let _: fn(&mut b::xkb::ComposeState) = b::xkb::ComposeState::reset;
         })+};
     }
 
@@ -2189,5 +2210,39 @@ pub mod alsa {
 
     pub fn set_capture_muted(card: u32, muted: bool) -> std::io::Result<()> {
         crate::platform::alsa::set_capture_muted(card, muted)
+    }
+}
+
+/// Full XKB keymap compilation, modifier/group/LED tracking, and Compose
+/// sequences (backed by runtime-loaded `libxkbcommon.so.0` on Linux).
+pub mod xkb {
+    pub use crate::platform::xkb::{ComposeState, Keymap, State};
+
+    /// RMLVO (rules, model, layout, variant, options) names for keymap compilation.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct RuleNames<'a> {
+        pub rules: Option<&'a str>,
+        pub model: Option<&'a str>,
+        pub layout: Option<&'a str>,
+        pub variant: Option<&'a str>,
+        pub options: Option<&'a str>,
+    }
+
+    /// Serialized Wayland `wl_keyboard.modifiers` state.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ModifiersState {
+        pub depressed: u32,
+        pub latched: u32,
+        pub locked: u32,
+        pub group: u32,
+    }
+
+    /// Result of feeding one keysym into an XKB Compose state machine.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum ComposeStatus {
+        Nothing,
+        Composing,
+        Composed(String),
+        Cancelled,
     }
 }

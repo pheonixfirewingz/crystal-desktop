@@ -2549,8 +2549,14 @@ pub enum CapsLockKey {
 /// input devices themselves. Backends fed by a host (nested) ignore them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputSettings {
-    /// XKB layout: `us` or `gb`.
+    /// Comma-separated XKB layouts (e.g. `"us"`, `"gb"`, `"de"`, `"us,ru"`).
     pub layout: String,
+    /// Comma-separated XKB variants aligned with `layout` (e.g. `"intl"`, `"dvorak"`).
+    pub variant: String,
+    /// Comma-separated XKB options (e.g. `"compose:ralt,grp:alt_shift_toggle"`).
+    pub options: String,
+    /// Optional XKB keyboard model (empty = default `pc105`).
+    pub model: String,
     pub caps_lock: CapsLockKey,
     /// Pointer motion multiplier (1.0 is the built-in speed).
     pub pointer_speed: f64,
@@ -2568,6 +2574,9 @@ impl Default for InputSettings {
     fn default() -> Self {
         Self {
             layout: "us".into(),
+            variant: String::new(),
+            options: String::new(),
+            model: String::new(),
             caps_lock: CapsLockKey::CapsLock,
             pointer_speed: 1.0,
             natural_scroll: false,
@@ -2655,6 +2664,12 @@ pub trait Backend {
     /// Applies keyboard and pointer preferences (a new layout arrives
     /// through [`Self::take_keymap`]).
     fn configure_input(&mut self, _settings: &InputSettings) {}
+    /// Switches the active XKB layout group on direct backends.
+    fn set_keyboard_group(&mut self, _group: u32) {}
+    /// Number of layout groups compiled into the active XKB keymap.
+    fn num_keyboard_layouts(&self) -> u32 {
+        1
+    }
     /// Turns the output off after `timeout` without input; `None` never.
     fn set_idle_blank(&mut self, _timeout: Option<Duration>) {}
     fn toggle_fullscreen(&mut self) -> io::Result<()> {

@@ -1019,6 +1019,9 @@ fn apply_input_config<B: Backend>(
     let flag = |key: &str, default: &str| config.preference(key, default) == "on";
     backend.configure_input(&crystal_comp::desktop::InputSettings {
         layout: config.keyboard_layout.clone(),
+        variant: config.keyboard_variant.clone(),
+        options: config.keyboard_options.clone(),
+        model: config.keyboard_model.clone(),
         caps_lock: match config.preference("caps_key", "Caps Lock") {
             "Escape" => crystal_comp::desktop::CapsLockKey::Escape,
             "Control" => crystal_comp::desktop::CapsLockKey::Control,
@@ -1110,6 +1113,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     apply_config(&mut desktop, &inner, config.current());
     let mut last_idle_inhibited = false;
     apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
+    inner.set_keyboard_layout_config(
+        backend.num_keyboard_layouts(),
+        config.current().keyboard_per_window,
+    );
     let mut power_saver = config.current().quick.power_saver && !options.deterministic;
     if options.backend == "drm" && !options.deterministic {
         let _ = crystal_sys::power::set_platform_profile(power_saver);
@@ -1163,7 +1170,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         None => InputScript::default(),
     };
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
-    lock_screen.set_layout(&config.current().keyboard_layout);
+    lock_screen.set_xkb_config(
+        &config.current().keyboard_layout,
+        &config.current().keyboard_variant,
+        &config.current().keyboard_options,
+        &config.current().keyboard_model,
+    );
     if options.insecure_dev_consumers {
         eprintln!(
             "WARNING: --insecure-dev-consumers: accessibility consumers and Crystal apps are \
@@ -1209,7 +1221,16 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
-            lock_screen.set_layout(&config.current().keyboard_layout);
+            inner.set_keyboard_layout_config(
+                backend.num_keyboard_layouts(),
+                config.current().keyboard_per_window,
+            );
+            lock_screen.set_xkb_config(
+                &config.current().keyboard_layout,
+                &config.current().keyboard_variant,
+                &config.current().keyboard_options,
+                &config.current().keyboard_model,
+            );
             for consumer in &mut consumers {
                 let wanted = consumers_wanted(config.current(), consumer.kind);
                 consumer.set_wanted(&inner, wanted);
@@ -1237,6 +1258,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         launched.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
         if let Some(keymap) = backend.take_keymap() {
             inner.set_keymap(keymap.format, keymap.fd, keymap.size);
+        }
+        if let Some(group) = inner.take_keyboard_group_request() {
+            backend.set_keyboard_group(group);
         }
         if inner.take_logout_request() {
             break;

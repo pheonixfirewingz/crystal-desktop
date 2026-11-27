@@ -7,6 +7,10 @@
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
+use crystal_sys::xkb::{
+    ComposeState as XkbComposeState, ComposeStatus, Keymap as XkbKeymap, RuleNames,
+    State as XkbState,
+};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,16 +29,16 @@ pub struct LockView {
 
 pub struct LockScreen {
     active: bool,
-    /// The configured keyboard layout (`us` or `gb`), so the password reads
-    /// the characters the keys are labelled with.
+    /// The configured keyboard layout (`us`, `gb`, `de`, ...), so the password
+    /// reads the characters the keys are labelled with.
     layout: String,
+    variant: String,
+    options: String,
+    model: String,
+    xkb_state: Option<XkbState>,
+    xkb_compose: Option<XkbComposeState>,
     username: String,
     password: Vec<u8>,
-    shift_left: bool,
-    shift_right: bool,
-    ctrl_left: bool,
-    ctrl_right: bool,
-    caps_lock: bool,
     checking: bool,
     error: Option<String>,
     waker: Arc<Waker>,
@@ -49,21 +53,23 @@ impl Drop for LockScreen {
 
 impl LockScreen {
     pub fn new() -> io::Result<Self> {
-        Ok(Self {
+        let mut this = Self {
             active: false,
             layout: "us".to_owned(),
+            variant: String::new(),
+            options: String::new(),
+            model: String::new(),
+            xkb_state: None,
+            xkb_compose: None,
             username: String::new(),
             password: Vec::new(),
-            shift_left: false,
-            shift_right: false,
-            ctrl_left: false,
-            ctrl_right: false,
-            caps_lock: false,
             checking: false,
             error: None,
             waker: Arc::new(Waker::new()?),
             pending_result: Arc::new(Mutex::new(None)),
-        })
+        };
+        this.rebuild_xkb();
+        Ok(this)
     }
 
     pub fn is_active(&self) -> bool {
@@ -72,7 +78,50 @@ impl LockScreen {
 
     /// Sets the keyboard layout password keys are read with.
     pub fn set_layout(&mut self, layout: &str) {
+        self.set_xkb_config(layout, "", "", "");
+    }
+
+    /// Sets the full XKB layout, variant, options, and model for password entry.
+    pub fn set_xkb_config(&mut self, layout: &str, variant: &str, options: &str, model: &str) {
+        if self.layout == layout
+            && self.variant == variant
+            && self.options == options
+            && self.model == model
+        {
+            return;
+        }
         layout.clone_into(&mut self.layout);
+        variant.clone_into(&mut self.variant);
+        options.clone_into(&mut self.options);
+        model.clone_into(&mut self.model);
+        self.rebuild_xkb();
+    }
+
+    fn rebuild_xkb(&mut self) {
+        let names = RuleNames {
+            rules: None,
+            model: (!self.model.is_empty()).then_some(self.model.as_str()),
+            layout: (!self.layout.is_empty()).then_some(self.layout.as_str()),
+            variant: (!self.variant.is_empty()).then_some(self.variant.as_str()),
+            options: (!self.options.is_empty()).then_some(self.options.as_str()),
+        };
+        if let Ok(keymap) = XkbKeymap::from_names(&names) {
+            self.xkb_state = keymap.new_state().ok();
+            let locale = std::env::var("LC_ALL")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var("LC_CTYPE").ok().filter(|v| !v.is_empty()))
+                .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "C.UTF-8".to_owned());
+            self.xkb_compose = keymap
+                .new_compose(&locale)
+                .or_else(|_| keymap.new_compose("en_US.UTF-8"))
+                .or_else(|_| keymap.new_compose("C.UTF-8"))
+                .ok();
+        } else {
+            self.xkb_state = None;
+            self.xkb_compose = None;
+        }
     }
 
     pub fn wakeup_fd(&self) -> BorrowedFd<'_> {
@@ -82,12 +131,16 @@ impl LockScreen {
     /// Activates the lock screen, clearing any prior input state.
     pub fn lock(&mut self) {
         self.clear_password();
-        self.shift_left = false;
-        self.shift_right = false;
-        self.ctrl_left = false;
-        self.ctrl_right = false;
         self.checking = false;
         self.error = None;
+        if let Some(state) = &mut self.xkb_state {
+            let locked = state.modifiers().locked;
+            let group = state.modifiers().group;
+            state.update_mask(0, 0, locked, 0, 0, group);
+        }
+        if let Some(compose) = &mut self.xkb_compose {
+            compose.reset();
+        }
         self.username = crystal_sys::auth::current_username().unwrap_or_else(|_| "User".to_owned());
         self.active = true;
     }
@@ -98,34 +151,16 @@ impl LockScreen {
         if !self.active {
             return false;
         }
-        match key {
-            42 => {
-                self.shift_left = pressed;
-                return false;
-            }
-            54 => {
-                self.shift_right = pressed;
-                return false;
-            }
-            29 => {
-                self.ctrl_left = pressed;
-                return false;
-            }
-            97 => {
-                self.ctrl_right = pressed;
-                return false;
-            }
-            58 if pressed => {
-                self.caps_lock = !self.caps_lock;
-                return false;
-            }
-            _ => {}
+        if let Some(state) = &mut self.xkb_state {
+            state.update_key(key, pressed);
         }
         if !pressed || self.checking {
             return false;
         }
-        let ctrl = self.ctrl_left || self.ctrl_right;
-        let shift = self.shift_left || self.shift_right;
+        let ctrl = self
+            .xkb_state
+            .as_ref()
+            .is_some_and(|state| state.mod_active("Control"));
         match key {
             // Enter / Keypad Enter
             28 | 96 => {
@@ -137,6 +172,9 @@ impl LockScreen {
             }
             // BackSpace
             14 => {
+                if let Some(compose) = &mut self.xkb_compose {
+                    compose.reset();
+                }
                 let changed = !self.password.is_empty() || self.error.is_some();
                 if ctrl {
                     self.clear_password();
@@ -157,32 +195,54 @@ impl LockScreen {
             }
             // Escape or Ctrl+U clears the entry.
             1 => {
+                if let Some(compose) = &mut self.xkb_compose {
+                    compose.reset();
+                }
                 let changed = !self.password.is_empty() || self.error.is_some();
                 self.clear_password();
                 self.error = None;
                 changed
             }
             22 if ctrl => {
+                if let Some(compose) = &mut self.xkb_compose {
+                    compose.reset();
+                }
                 let changed = !self.password.is_empty() || self.error.is_some();
                 self.clear_password();
                 self.error = None;
                 changed
             }
             _ if !ctrl => {
-                if let Some(ch) = password_char(key, shift, self.caps_lock, &self.layout)
-                    && self.password.len() + ch.len_utf8() <= MAX_PASSWORD_BYTES
-                {
-                    let mut bytes = [0; 4];
-                    self.password
-                        .extend_from_slice(ch.encode_utf8(&mut bytes).as_bytes());
+                let text = self.translate_password_text(key);
+                if let Some(text) = text {
+                    let appended = !text.is_empty()
+                        && !text.chars().any(char::is_control)
+                        && self.password.len() + text.len() <= MAX_PASSWORD_BYTES;
+                    if appended {
+                        self.password.extend_from_slice(text.as_bytes());
+                        self.error = None;
+                    }
+                    let mut bytes = text.into_bytes();
                     crystal_sys::secret::zeroize(&mut bytes);
-                    self.error = None;
-                    return true;
+                    return appended;
                 }
                 false
             }
             _ => false,
         }
+    }
+
+    fn translate_password_text(&mut self, key: u32) -> Option<String> {
+        let state = self.xkb_state.as_ref()?;
+        let sym = state.key_sym(key);
+        if let Some(compose) = &mut self.xkb_compose {
+            match compose.feed(sym) {
+                ComposeStatus::Composing | ComposeStatus::Cancelled => return None,
+                ComposeStatus::Composed(text) => return Some(text),
+                ComposeStatus::Nothing => {}
+            }
+        }
+        state.key_utf8(key)
     }
 
     /// Consumes a completed background PAM check, if any. Returns `true` if
@@ -272,103 +332,6 @@ fn zeroize(bytes: &mut [u8]) {
     crystal_sys::secret::zeroize(bytes);
 }
 
-/// The character evdev `key` types for password entry under `layout`: the
-/// UK (`gb`) keys that differ from US (matching the DRM keymap), else US.
-fn password_char(key: u32, shift: bool, caps_lock: bool, layout: &str) -> Option<char> {
-    if layout == "gb" {
-        let pair = |normal: char, shifted: char| Some(if shift { shifted } else { normal });
-        match key {
-            3 => return pair('2', '"'),
-            4 => return pair('3', '£'),
-            40 => return pair('\'', '@'),
-            41 => return pair('`', '¬'),
-            43 => return pair('#', '~'),
-            86 => return pair('\\', '|'),
-            _ => {}
-        }
-    }
-    evdev_to_ascii(key, shift, caps_lock).map(char::from)
-}
-
-/// Translates a US-layout evdev keycode to printable ASCII for password entry.
-fn evdev_to_ascii(key: u32, shift: bool, caps_lock: bool) -> Option<u8> {
-    let letter = |lower: u8| -> u8 {
-        if shift ^ caps_lock {
-            lower.to_ascii_uppercase()
-        } else {
-            lower
-        }
-    };
-    let pair = |normal: u8, shifted: u8| -> u8 { if shift { shifted } else { normal } };
-    Some(match key {
-        2 => pair(b'1', b'!'),
-        3 => pair(b'2', b'@'),
-        4 => pair(b'3', b'#'),
-        5 => pair(b'4', b'$'),
-        6 => pair(b'5', b'%'),
-        7 => pair(b'6', b'^'),
-        8 => pair(b'7', b'&'),
-        9 => pair(b'8', b'*'),
-        10 => pair(b'9', b'('),
-        11 => pair(b'0', b')'),
-        12 => pair(b'-', b'_'),
-        13 => pair(b'=', b'+'),
-        16 => letter(b'q'),
-        17 => letter(b'w'),
-        18 => letter(b'e'),
-        19 => letter(b'r'),
-        20 => letter(b't'),
-        21 => letter(b'y'),
-        22 => letter(b'u'),
-        23 => letter(b'i'),
-        24 => letter(b'o'),
-        25 => letter(b'p'),
-        26 => pair(b'[', b'{'),
-        27 => pair(b']', b'}'),
-        30 => letter(b'a'),
-        31 => letter(b's'),
-        32 => letter(b'd'),
-        33 => letter(b'f'),
-        34 => letter(b'g'),
-        35 => letter(b'h'),
-        36 => letter(b'j'),
-        37 => letter(b'k'),
-        38 => letter(b'l'),
-        39 => pair(b';', b':'),
-        40 => pair(b'\'', b'"'),
-        41 => pair(b'`', b'~'),
-        43 => pair(b'\\', b'|'),
-        44 => letter(b'z'),
-        45 => letter(b'x'),
-        46 => letter(b'c'),
-        47 => letter(b'v'),
-        48 => letter(b'b'),
-        49 => letter(b'n'),
-        50 => letter(b'm'),
-        51 => pair(b',', b'<'),
-        52 => pair(b'.', b'>'),
-        53 => pair(b'/', b'?'),
-        55 => b'*',
-        57 => b' ',
-        71 => b'7',
-        72 => b'8',
-        73 => b'9',
-        74 => b'-',
-        75 => b'4',
-        76 => b'5',
-        77 => b'6',
-        78 => b'+',
-        79 => b'1',
-        80 => b'2',
-        81 => b'3',
-        82 => b'0',
-        83 => b'.',
-        86 => pair(b'<', b'>'),
-        98 => b'/',
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,12 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn evdev_to_ascii_handles_shift_and_caps_lock() {
-        assert_eq!(evdev_to_ascii(30, false, false), Some(b'a'));
-        assert_eq!(evdev_to_ascii(30, true, false), Some(b'A'));
-        assert_eq!(evdev_to_ascii(30, false, true), Some(b'A'));
-        assert_eq!(evdev_to_ascii(30, true, true), Some(b'a'));
-        assert_eq!(evdev_to_ascii(2, false, true), Some(b'1'));
-        assert_eq!(evdev_to_ascii(2, true, true), Some(b'!'));
+    fn dead_keys_work_on_lock_screen() {
+        let mut lock = LockScreen::new().expect("lock screen");
+        lock.set_xkb_config("us", "intl", "", "");
+        lock.lock();
+        // Dead acute (evdev 40) + e (evdev 18) -> "é".
+        assert!(!lock.handle_key(40, true));
+        assert!(lock.handle_key(18, true));
+        assert_eq!(lock.password, "é".as_bytes());
+        assert_eq!(lock.view().unwrap().dots, 1);
     }
 }

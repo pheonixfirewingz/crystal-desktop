@@ -268,6 +268,7 @@ impl DrmBackend {
                 }
             }
         };
+        let initial = keymap::compile(&keymap::KeymapSpec::us())?;
         let mut backend = Self {
             pixels: if gpu.is_some() {
                 Vec::new()
@@ -303,8 +304,8 @@ impl DrmBackend {
             signals,
             input,
             events: VecDeque::new(),
-            keymap: Some(builtin_keymap()?),
-            modifiers: keymap::Modifiers::default(),
+            keymap: Some(keymap_from_text(&initial.text)?),
+            modifiers: keymap::Modifiers::new(initial.state, initial.num_layouts),
             pressed_keys: BTreeSet::new(),
             last_typing: None,
             last_media_repeat: None,
@@ -494,19 +495,14 @@ impl DrmBackend {
     fn push_modifiers(&mut self) {
         self.events.push_back(InputEvent::Modifiers {
             depressed: self.modifiers.depressed(),
-            latched: 0,
+            latched: self.modifiers.latched(),
             locked: self.modifiers.locked(),
-            group: 0,
+            group: self.modifiers.group(),
         });
     }
 
     fn keyboard_leds(&self) -> KeyboardLeds {
-        let locked = self.modifiers.locked();
-        KeyboardLeds {
-            num_lock: (locked & keymap::MOD2) != 0,
-            caps_lock: (locked & keymap::LOCK) != 0,
-            scroll_lock: false,
-        }
+        self.modifiers.leds()
     }
 
     fn sync_leds(&mut self) {
@@ -1060,10 +1056,28 @@ impl Backend for DrmBackend {
     }
 
     fn configure_input(&mut self, settings: &crate::desktop::InputSettings) {
-        if settings.layout != self.input_settings.layout {
-            match keymap_for(&settings.layout) {
-                Ok(keymap) => self.keymap = Some(keymap),
-                Err(error) => eprintln!("crystal-drm: cannot build the keymap: {error}"),
+        let xkb_changed = settings.layout != self.input_settings.layout
+            || settings.variant != self.input_settings.variant
+            || settings.options != self.input_settings.options
+            || settings.model != self.input_settings.model;
+        if xkb_changed {
+            match keymap::compile(&keymap::KeymapSpec {
+                layout: &settings.layout,
+                variant: &settings.variant,
+                options: &settings.options,
+                model: &settings.model,
+            }) {
+                Ok(compiled) => {
+                    self.modifiers = keymap::Modifiers::new(compiled.state, compiled.num_layouts);
+                    match keymap_from_text(&compiled.text) {
+                        Ok(keymap) => {
+                            self.keymap = Some(keymap);
+                            self.push_modifiers();
+                        }
+                        Err(error) => eprintln!("crystal-drm: cannot build the keymap: {error}"),
+                    }
+                }
+                Err(error) => eprintln!("crystal-drm: cannot compile XKB keymap: {error}"),
             }
         }
         match &mut self.input {
@@ -1075,6 +1089,16 @@ impl Backend for DrmBackend {
             }
         }
         self.input_settings = settings.clone();
+    }
+
+    fn set_keyboard_group(&mut self, group: u32) {
+        if self.modifiers.set_group(group) {
+            self.push_modifiers();
+        }
+    }
+
+    fn num_keyboard_layouts(&self) -> u32 {
+        self.modifiers.num_layouts()
     }
 
     fn set_idle_blank(&mut self, timeout: Option<Duration>) {
@@ -1200,9 +1224,13 @@ pub fn builtin_keymap() -> io::Result<Keymap> {
     keymap_for("us")
 }
 
-/// The built-in keymap for an XKB layout name (`us`, `gb`).
+/// The XKB keymap for a layout name (`us`, `gb`, `de`, `us,ru`, ...).
 pub fn keymap_for(layout: &str) -> io::Result<Keymap> {
-    let text = keymap::keymap(layout);
+    let text = keymap::keymap(layout)?;
+    keymap_from_text(&text)
+}
+
+fn keymap_from_text(text: &str) -> io::Result<Keymap> {
     let mut file = crystal_sys::shm::memfd("crystal-keymap")?;
     file.write_all(text.as_bytes())?;
     Ok(Keymap {

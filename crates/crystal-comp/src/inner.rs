@@ -415,6 +415,20 @@ struct InputHub {
     home_swipe: Option<(f64, f64)>,
     /// Last locked modifiers (Caps Lock / Num Lock) for synthetic paste.
     locked_modifiers: u32,
+    /// Last depressed and latched modifiers (re-sent on per-window layout switches).
+    depressed_modifiers: u32,
+    latched_modifiers: u32,
+    /// Number of layout groups compiled into the active XKB keymap (`>= 1`).
+    num_layouts: u32,
+    /// Currently active XKB layout group.
+    current_group: u32,
+    /// Remember and restore the active XKB layout group per focused window.
+    per_window_layout: bool,
+    /// Saved XKB layout group per `(client_id, surface_id)`.
+    window_layouts: HashMap<(u64, u32), u32>,
+    /// Layout group switch requested by `Super+Space` or per-window focus change,
+    /// consumed by the compositor main loop and applied to the backend.
+    pending_group_change: Option<u32>,
     /// Client-requested cursor shape (`wp_cursor_shape_device_v1.set_shape`).
     client_cursor_shape: Option<(u64, CursorShape)>,
     /// Active `zwp_idle_inhibitor_v1` objects: `(client_id, inhibitor_id, surface_id)`.
@@ -1566,6 +1580,33 @@ impl InnerServer {
         self.input.lock().unwrap().right_alt_plain = !on;
     }
 
+    /// Configures the number of active XKB layout groups and whether layout
+    /// groups are tracked per focused window.
+    pub fn set_keyboard_layout_config(&self, num_layouts: u32, per_window: bool) {
+        let mut hub = self.input.lock().unwrap();
+        let num_layouts = num_layouts.max(1);
+        hub.num_layouts = num_layouts;
+        hub.per_window_layout = per_window;
+        if hub.current_group >= num_layouts {
+            hub.current_group = 0;
+        }
+        if !per_window {
+            hub.window_layouts.clear();
+        } else {
+            for group in hub.window_layouts.values_mut() {
+                if *group >= num_layouts {
+                    *group = 0;
+                }
+            }
+        }
+    }
+
+    /// Returns a pending layout group switch requested by `Super+Space` or
+    /// per-window focus restoration.
+    pub fn take_keyboard_group_request(&self) -> Option<u32> {
+        self.input.lock().unwrap().pending_group_change.take()
+    }
+
     /// Sets the key repeat every keyboard is told about. It takes effect
     /// once a keymap exists, and clients already connected are updated.
     pub fn set_repeat_info(&self, rate: i32, delay_ms: i32) {
@@ -2461,6 +2502,32 @@ impl InnerServer {
                         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
                         return;
                     }
+                    if key == 57 && !hub.shift_down && hub.num_layouts > 1 {
+                        let next_group = (hub.current_group + 1) % hub.num_layouts;
+                        hub.current_group = next_group;
+                        if hub.per_window_layout
+                            && let Some(win) = hub.keyboard_focus
+                        {
+                            hub.window_layouts.insert(win, next_group);
+                        }
+                        hub.pending_group_change = Some(next_group);
+                        if let Some((client, _)) = hub.keyboard_grab.or(hub.keyboard_focus) {
+                            let depressed = hub.depressed_modifiers;
+                            let latched = hub.latched_modifiers;
+                            let locked = hub.locked_modifiers;
+                            queue_input(
+                                &mut hub,
+                                client,
+                                RoutedInput::Modifiers {
+                                    depressed,
+                                    latched,
+                                    locked,
+                                    group: next_group,
+                                },
+                            );
+                        }
+                        return;
+                    }
                     if key == 30 {
                         hub.active_panel = (hub.active_panel
                             != Some(protocol::PANEL_QUICK_SETTINGS))
@@ -2552,7 +2619,15 @@ impl InnerServer {
                 group,
             } => {
                 hub.shift_down = (depressed & 1) != 0;
+                hub.depressed_modifiers = depressed;
+                hub.latched_modifiers = latched;
                 hub.locked_modifiers = locked;
+                hub.current_group = group;
+                if hub.per_window_layout
+                    && let Some(win) = hub.keyboard_focus
+                {
+                    hub.window_layouts.insert(win, group);
+                }
                 if let Some((client, _)) = hub.keyboard_grab.or(hub.keyboard_focus) {
                     queue_input(
                         &mut hub,
@@ -3301,10 +3376,39 @@ fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
         return;
     }
     if let Some((client, surface)) = hub.keyboard_focus {
+        if hub.per_window_layout && hub.num_layouts > 1 {
+            let group = hub.current_group;
+            hub.window_layouts.insert((client, surface), group);
+        }
         queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
     }
     if let Some((client, surface)) = focus {
         queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
+        if hub.per_window_layout && hub.num_layouts > 1 {
+            let target = hub
+                .window_layouts
+                .get(&(client, surface))
+                .copied()
+                .unwrap_or(0)
+                % hub.num_layouts;
+            if target != hub.current_group {
+                hub.current_group = target;
+                hub.pending_group_change = Some(target);
+                let depressed = hub.depressed_modifiers;
+                let latched = hub.latched_modifiers;
+                let locked = hub.locked_modifiers;
+                queue_input(
+                    hub,
+                    client,
+                    RoutedInput::Modifiers {
+                        depressed,
+                        latched,
+                        locked,
+                        group: target,
+                    },
+                );
+            }
+        }
     }
     hub.keyboard_focus = focus;
 }
@@ -4119,6 +4223,7 @@ fn serve_client(
         }
         hub.idle_inhibitors.retain(|&(c, _, _)| c != client_id);
         hub.shortcut_inhibitors.retain(|&(c, _)| c != client_id);
+        hub.window_layouts.retain(|&(c, _), _| c != client_id);
         if hub.pointer_lock.is_some_and(|(c, _)| c == client_id) {
             hub.pointer_lock = None;
         }
@@ -15962,5 +16067,41 @@ mod tests {
 
         drop(client);
         let _ = thread.join();
+    }
+
+    #[test]
+    fn per_window_layout_switching_saves_and_restores_groups_on_focus() {
+        let mut hub = InputHub {
+            num_layouts: 2,
+            per_window_layout: true,
+            ..InputHub::default()
+        };
+
+        // Focus window A (client 1, surface 10) -> starts at group 0.
+        set_keyboard_focus(&mut hub, Some((1, 10)));
+        assert_eq!(hub.current_group, 0);
+        assert_eq!(hub.pending_group_change.take(), None);
+
+        // Switch window A to group 1.
+        hub.current_group = 1;
+        hub.window_layouts.insert((1, 10), 1);
+
+        // Switch focus to window B (client 2, surface 20) -> restores group 0.
+        set_keyboard_focus(&mut hub, Some((2, 20)));
+        assert_eq!(hub.current_group, 0);
+        assert_eq!(hub.pending_group_change.take(), Some(0));
+        assert!(hub.queues.get(&2).is_some_and(|q| {
+            q.iter()
+                .any(|ev| matches!(ev, RoutedInput::Modifiers { group: 0, .. }))
+        }));
+
+        // Switch focus back to window A -> restores group 1.
+        set_keyboard_focus(&mut hub, Some((1, 10)));
+        assert_eq!(hub.current_group, 1);
+        assert_eq!(hub.pending_group_change.take(), Some(1));
+        assert!(hub.queues.get(&1).is_some_and(|q| {
+            q.iter()
+                .any(|ev| matches!(ev, RoutedInput::Modifiers { group: 1, .. }))
+        }));
     }
 }

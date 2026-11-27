@@ -1505,7 +1505,25 @@ fn apply(c: &mut Config, key: &str, value: String) {
         }
         "motion" => c.animations = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
-        "keyboard" => c.keyboard_layout = if value == "English (US)" { "us" } else { "gb" }.into(),
+        "keyboard" => {
+            if c.keyboard_layout != value {
+                c.keyboard_layout = value;
+                c.keyboard_variant.clear();
+            }
+        }
+        "keyboard_variant" => c.keyboard_variant = value,
+        "keyboard_compose" => {
+            let mut opts: Vec<&str> = c
+                .keyboard_options
+                .split(',')
+                .filter(|opt| !opt.is_empty() && !opt.starts_with("compose:"))
+                .collect();
+            if !value.is_empty() {
+                opts.push(value.as_str());
+            }
+            c.keyboard_options = opts.join(",");
+        }
+        "keyboard_per_window" => c.keyboard_per_window = on,
         app if app.starts_with("allow:") => c.notifications.set_allowed(&app[6..], on),
         _ => {
             if key == "airplane" && on {

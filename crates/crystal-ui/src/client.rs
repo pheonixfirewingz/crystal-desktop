@@ -125,7 +125,9 @@ pub enum Event {
     },
     Modifiers {
         depressed: u32,
+        latched: u32,
         locked: u32,
+        group: u32,
     },
     Frame,
     PopupConfigure {
@@ -476,10 +478,15 @@ impl Window {
                 let mut reader = Reader::new(&message.body);
                 let _serial = reader.uint()?;
                 let depressed = reader.uint()?;
-                let _latched = reader.uint()?;
+                let latched = reader.uint()?;
                 let locked = reader.uint()?;
-                let _group = reader.uint()?;
-                return Ok(Some(Event::Modifiers { depressed, locked }));
+                let group = reader.uint()?;
+                return Ok(Some(Event::Modifiers {
+                    depressed,
+                    latched,
+                    locked,
+                    group,
+                }));
             }
             (DATA_DEVICE, 0) if self.data_device => {
                 let offer = Reader::new(&message.body).uint()?;
@@ -995,7 +1002,9 @@ pub enum RuntimeEvent {
     },
     Modifiers {
         depressed: u32,
+        latched: u32,
         locked: u32,
+        group: u32,
     },
     /// `wl_keyboard.repeat_info`: repeats per second (zero: none) and the
     /// delay before the first, in milliseconds.
@@ -1003,7 +1012,7 @@ pub enum RuntimeEvent {
         rate: i32,
         delay: i32,
     },
-    Keymap(crate::event::Keymap),
+    Keymap(String),
     Frame {
         surface: SurfaceId,
     },
@@ -2670,11 +2679,10 @@ impl WaylandRuntime {
                         if let Some(nul) = bytes.iter().position(|&b| b == 0) {
                             bytes.truncate(nul);
                         }
-                        if let Ok(text) = std::str::from_utf8(&bytes) {
-                            let keymap = crate::event::Keymap::parse_xkb(text);
-                            if !keymap.is_empty() {
-                                return Ok(Some(RuntimeEvent::Keymap(keymap)));
-                            }
+                        if let Ok(text) = std::str::from_utf8(&bytes)
+                            && !text.is_empty()
+                        {
+                            return Ok(Some(RuntimeEvent::Keymap(text.to_owned())));
                         }
                     }
                 }
@@ -2720,10 +2728,15 @@ impl WaylandRuntime {
                 let mut reader = Reader::new(&message.body);
                 let _serial = reader.uint()?;
                 let depressed = reader.uint()?;
-                let _latched = reader.uint()?;
+                let latched = reader.uint()?;
                 let locked = reader.uint()?;
-                let _group = reader.uint()?;
-                return Ok(Some(RuntimeEvent::Modifiers { depressed, locked }));
+                let group = reader.uint()?;
+                return Ok(Some(RuntimeEvent::Modifiers {
+                    depressed,
+                    latched,
+                    locked,
+                    group,
+                }));
             }
             (KEYBOARD, 5) => {
                 let mut reader = Reader::new(&message.body);

@@ -144,8 +144,35 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 changed = true;
             }
             "--keyboard-layout" => {
-                config.keyboard_layout =
-                    args.next().ok_or("--keyboard-layout requires us or gb")?;
+                config.keyboard_layout = args
+                    .next()
+                    .ok_or("--keyboard-layout requires 1–4 comma-separated XKB layouts (e.g. us, gb, de, us,ru)")?;
+                changed = true;
+            }
+            "--keyboard-variant" => {
+                config.keyboard_variant = args
+                    .next()
+                    .ok_or("--keyboard-variant requires an XKB variant list (e.g. intl, dvorak)")?;
+                changed = true;
+            }
+            "--keyboard-options" => {
+                config.keyboard_options = args.next().ok_or(
+                    "--keyboard-options requires comma-separated XKB options (e.g. compose:ralt)",
+                )?;
+                changed = true;
+            }
+            "--keyboard-model" => {
+                config.keyboard_model = args
+                    .next()
+                    .ok_or("--keyboard-model requires an XKB model (e.g. pc105)")?;
+                changed = true;
+            }
+            "--keyboard-per-window" => {
+                config.keyboard_per_window = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err("--keyboard-per-window requires on or off".into()),
+                };
                 changed = true;
             }
             "--wifi" | "--bluetooth" | "--do-not-disturb" | "--power-saver" => {
@@ -199,7 +226,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--keyboard-layout us|gb] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
+                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--keyboard-layout LAYOUTS] [--keyboard-variant VARIANTS] [--keyboard-options OPTIONS] [--keyboard-model MODEL] [--keyboard-per-window on|off] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
                 );
                 return Ok(());
             }

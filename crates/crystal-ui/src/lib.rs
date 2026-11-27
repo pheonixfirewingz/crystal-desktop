@@ -1261,7 +1261,8 @@ pub fn run_with_options<A: App>(
     let mut buffer_pointer = Point::ZERO;
     let mut buffer_long_press: Option<(SurfaceId, LongPress)> = None;
     let mut modifiers = Modifiers::default();
-    let mut keymap: Option<event::Keymap> = None;
+    let mut raw_modifiers = (0u32, 0u32, 0u32, 0u32);
+    let mut keymap: Option<event::XkbInput> = None;
     let mut key_repeat = KeyRepeat::<SurfaceId>::new();
     {
         let mut pending_actions = Vec::new();
@@ -1521,6 +1522,9 @@ pub fn run_with_options<A: App>(
                 | RuntimeEvent::KeyboardLeave { surface } => {
                     let focused = matches!(ev, RuntimeEvent::KeyboardEnter { .. });
                     key_repeat.cancel();
+                    if !focused && let Some(xkb) = &mut keymap {
+                        xkb.reset_compose();
+                    }
                     let mut cx = UpdateCx::new(surface);
                     let redraw = app.on_keyboard_focus(focused, &mut cx);
                     if let Some(st) = surfaces.get_mut(&surface) {
@@ -1528,15 +1532,27 @@ pub fn run_with_options<A: App>(
                     }
                     apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
-                RuntimeEvent::Modifiers { depressed, locked } => {
-                    modifiers = Modifiers::from_wayland(depressed, locked);
+                RuntimeEvent::Modifiers {
+                    depressed,
+                    latched,
+                    locked,
+                    group,
+                } => {
+                    raw_modifiers = (depressed, latched, locked, group);
+                    modifiers = Modifiers::from_wayland_full(depressed, latched, locked, group);
+                    if let Some(xkb) = &mut keymap {
+                        xkb.update_modifiers(depressed, latched, locked, group);
+                    }
                     for st in surfaces.values_mut() {
                         st.input.set_modifiers(modifiers);
                     }
                 }
                 RuntimeEvent::RepeatInfo { rate, delay } => key_repeat.set_info(rate, delay),
-                RuntimeEvent::Keymap(next) => {
-                    keymap = Some(next);
+                RuntimeEvent::Keymap(text) => {
+                    let mut xkb = event::XkbInput::from_xkb_text(&text);
+                    let (depressed, latched, locked, group) = raw_modifiers;
+                    xkb.update_modifiers(depressed, latched, locked, group);
+                    keymap = Some(xkb);
                 }
                 RuntimeEvent::A11ySubscribe { surface, on } => {
                     if let Some(st) = surfaces.get_mut(&surface) {
@@ -1666,14 +1682,20 @@ pub fn run_with_options<A: App>(
                     pressed,
                 } => {
                     key_repeat.key(surface, key, pressed, Instant::now());
-                    dispatch_key(
-                        &mut app,
-                        surface,
-                        KeyEvent::with_keymap(key, pressed, modifiers, keymap.as_ref()),
-                        &mut surfaces,
-                        &mut pending_actions,
-                        &mut running,
-                    );
+                    let events = match &mut keymap {
+                        Some(xkb) => xkb.translate(key, pressed, modifiers),
+                        None => vec![KeyEvent::new(key, pressed, modifiers)],
+                    };
+                    for key_event in events {
+                        dispatch_key(
+                            &mut app,
+                            surface,
+                            key_event,
+                            &mut surfaces,
+                            &mut pending_actions,
+                            &mut running,
+                        );
+                    }
                 }
             }
         }
@@ -1763,14 +1785,20 @@ pub fn run_with_options<A: App>(
 
         if let Some((surface, key)) = key_repeat.due(now) {
             if surfaces.contains_key(&surface) {
-                dispatch_key(
-                    &mut app,
-                    surface,
-                    KeyEvent::with_keymap(key, true, modifiers, keymap.as_ref()),
-                    &mut surfaces,
-                    &mut pending_actions,
-                    &mut running,
-                );
+                let events = match &mut keymap {
+                    Some(xkb) => xkb.translate(key, true, modifiers),
+                    None => vec![KeyEvent::new(key, true, modifiers)],
+                };
+                for key_event in events {
+                    dispatch_key(
+                        &mut app,
+                        surface,
+                        key_event,
+                        &mut surfaces,
+                        &mut pending_actions,
+                        &mut running,
+                    );
+                }
             } else {
                 key_repeat.cancel();
             }

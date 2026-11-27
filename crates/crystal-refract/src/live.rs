@@ -1318,33 +1318,103 @@ impl Refract {
         let pref = |key, default| c.preference(key, default).parse().unwrap_or(0);
         let rate = pref("repeat_rate", crystal_config::DEFAULT_REPEAT_RATE);
         let delay = pref("repeat_delay", crystal_config::DEFAULT_REPEAT_DELAY);
+        let catalog = crystal_config::XkbCatalog::load();
+        let primary_layout = c.keyboard_layout.split(',').next().unwrap_or("us");
+        let layout_label = if c.keyboard_layout.contains(',') {
+            c.keyboard_layout.clone()
+        } else {
+            catalog
+                .layout_description(primary_layout)
+                .unwrap_or(primary_layout)
+                .to_owned()
+        };
+        let layout_options: Vec<(&str, &str)> = catalog
+            .layouts
+            .iter()
+            .map(|l| (l.description.as_str(), l.code.as_str()))
+            .collect();
+        let primary_variant = c.keyboard_variant.split(',').next().unwrap_or("");
+        let variants = catalog.variants_for(primary_layout);
+        let variant_label = if primary_variant.is_empty() {
+            "Default"
+        } else {
+            variants
+                .iter()
+                .find(|v| v.code == primary_variant)
+                .map_or(primary_variant, |v| v.description.as_str())
+        };
+        let mut variant_options: Vec<(&str, &str)> = vec![("Default", "")];
+        variant_options.extend(
+            variants
+                .iter()
+                .map(|v| (v.description.as_str(), v.code.as_str())),
+        );
+        let compose_opt = c
+            .keyboard_options
+            .split(',')
+            .find(|opt| opt.starts_with("compose:"))
+            .unwrap_or("");
+        let compose_label = match compose_opt {
+            "compose:ralt" => "Right Alt",
+            "compose:menu" => "Menu",
+            "compose:rctrl" => "Right Ctrl",
+            "compose:caps" => "Caps Lock",
+            "compose:sclk" => "Scroll Lock",
+            "" => "None",
+            other => other,
+        };
+        let mut group_items = vec![
+            self.choices(
+                "Layout",
+                "keyboard",
+                &layout_label,
+                layout_options.into_iter(),
+            ),
+            self.choices(
+                "Variant",
+                "keyboard_variant",
+                variant_label,
+                variant_options.into_iter(),
+            ),
+            self.choices(
+                "Compose key",
+                "keyboard_compose",
+                compose_label,
+                [
+                    ("None", ""),
+                    ("Right Alt", "compose:ralt"),
+                    ("Menu", "compose:menu"),
+                    ("Right Ctrl", "compose:rctrl"),
+                    ("Caps Lock", "compose:caps"),
+                    ("Scroll Lock", "compose:sclk"),
+                ]
+                .into_iter(),
+            ),
+            self.toggle_row(
+                "Per-window layout",
+                "keyboard_per_window",
+                c.keyboard_per_window,
+            ),
+            self.slider("Key repeat rate", "repeat_rate", rate, |v| {
+                percent("repeat_rate", v)
+            }),
+            self.slider("Delay until repeat", "repeat_delay", delay, |v| {
+                percent("repeat_delay", v)
+            }),
+            shown(
+                "Repeat",
+                format!(
+                    "{} per second after {} ms",
+                    crystal_config::repeat_rate_hz(rate),
+                    crystal_config::repeat_delay_ms(delay)
+                ),
+            ),
+        ];
+        if c.keyboard_layout.contains(',') {
+            group_items.insert(1, shown("Active layouts", c.keyboard_layout.clone()));
+        }
         vec![
-            group(vec![
-                self.choice(
-                    "Layout",
-                    "keyboard",
-                    if c.keyboard_layout == "us" {
-                        "English (US)"
-                    } else {
-                        "English (UK)"
-                    },
-                    &["English (US)", "English (UK)"],
-                ),
-                self.slider("Key repeat rate", "repeat_rate", rate, |v| {
-                    percent("repeat_rate", v)
-                }),
-                self.slider("Delay until repeat", "repeat_delay", delay, |v| {
-                    percent("repeat_delay", v)
-                }),
-                shown(
-                    "Repeat",
-                    format!(
-                        "{} per second after {} ms",
-                        crystal_config::repeat_rate_hz(rate),
-                        crystal_config::repeat_delay_ms(delay)
-                    ),
-                ),
-            ]),
+            group(group_items),
             section(
                 vec![
                     self.choice(
@@ -1355,19 +1425,19 @@ impl Refract {
                     ),
                     self.flag(c, "Right Alt acts as Super", "right_alt_super", true),
                 ],
-                "Repeat applies to every app at once. The layout and key changes apply when Crystal runs on its own VT; a nested session follows its host.",
+                "Repeat applies to every app at once. Full XKB layouts, variants, dead keys, Compose, AltGr, and Super+Space switching apply when Crystal runs on its own VT; a nested session follows its host.",
             ),
             group(vec![
                 shown(
                     "Super+Q / T · E · B · C",
                     "Terminal · Files · Browser · Close",
                 ),
-                shown("Super+1…9", "Go to workspace"),
+                shown("Super+1…9 · Super+Space", "Workspace · Switch layout"),
                 action(
                     "All shortcuts",
                     "View",
                     Msg::Info(
-                        "Super+R Search · Super+A Quick Settings · Super+N Notifications · Super+Shift+Space Window layout",
+                        "Super+R Search · Super+A Quick Settings · Super+N Notifications · Super+Space Switch layout · Super+Shift+Space Window layout",
                     ),
                 ),
             ]),

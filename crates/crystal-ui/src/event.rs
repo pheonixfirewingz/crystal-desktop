@@ -64,10 +64,18 @@ pub struct Modifiers {
     pub caps_lock: bool,
     /// Num Lock (XKB `Mod2`): keypad keys type digits instead of moving.
     pub num_lock: bool,
+    /// AltGr / ISO Level 3 Shift (XKB `Mod5`).
+    pub alt_gr: bool,
+    /// Active XKB layout group index (`0..4`).
+    pub group: u32,
 }
 
 impl Modifiers {
     pub const fn from_wayland(depressed: u32, locked: u32) -> Self {
+        Self::from_wayland_full(depressed, 0, locked, 0)
+    }
+
+    pub const fn from_wayland_full(depressed: u32, _latched: u32, locked: u32, group: u32) -> Self {
         Self {
             shift: (depressed & (1 << 0)) != 0,
             ctrl: (depressed & (1 << 2)) != 0,
@@ -75,6 +83,8 @@ impl Modifiers {
             super_key: (depressed & (1 << 6)) != 0,
             caps_lock: (locked & (1 << 1)) != 0,
             num_lock: (locked & (1 << 4)) != 0,
+            alt_gr: (depressed & (1 << 7)) != 0,
+            group,
         }
     }
 }
@@ -159,23 +169,9 @@ pub struct KeyEvent {
 
 impl KeyEvent {
     pub fn new(code: u32, pressed: bool, modifiers: Modifiers) -> Self {
-        Self::with_keymap(code, pressed, modifiers, None)
-    }
-
-    pub fn with_keymap(
-        code: u32,
-        pressed: bool,
-        modifiers: Modifiers,
-        keymap: Option<&Keymap>,
-    ) -> Self {
         let digits = modifiers.num_lock && !modifiers.shift;
-        let mapped = match keymap {
-            Some(km) if !km.is_empty() => {
-                km.lookup_with(code, modifiers.shift, modifiers.caps_lock, digits)
-            }
-            _ => key_text_with_caps(code, modifiers.shift, modifiers.caps_lock)
-                .or_else(|| keypad_text(code, digits)),
-        };
+        let mapped = key_text_with_caps(code, modifiers.shift, modifiers.caps_lock)
+            .or_else(|| keypad_text(code, digits));
         let text = if modifiers.ctrl || modifiers.alt || modifiers.super_key {
             None
         } else {
@@ -239,405 +235,134 @@ const fn keypad_text(code: u32, digits: bool) -> Option<char> {
     }
 }
 
-/// Compact keyboard layout parsed from the compositor's `wl_keyboard.keymap`
-/// XKB text (evdev keycode -> plain and shifted characters, and whether the
-/// key is a two-level keypad key whose second level Num Lock selects).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Keymap {
-    entries: std::collections::HashMap<u32, (Option<char>, Option<char>, bool)>,
+/// Stateful client-side XKB translator with AltGr, multi-layout groups,
+/// dead keys, and Compose sequences (`crystal_sys::xkb`).
+pub struct XkbInput {
+    state: Option<crystal_sys::xkb::State>,
+    compose: Option<crystal_sys::xkb::ComposeState>,
 }
 
-impl Keymap {
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Parses the `xkb_keycodes` and `xkb_symbols` blocks of a Wayland XKB
-    /// keymap. Works with both Crystal's built-in keymaps (`<Inn>`) and host
-    /// `libxkbcommon` keymaps (`<AE02>`, `<AC11>`, aliases, etc.).
-    pub fn parse_xkb(text: &str) -> Self {
-        use std::collections::HashMap;
-
-        let mut name_to_evdev: HashMap<&str, u32> = HashMap::new();
-        let mut aliases: Vec<(&str, &str)> = Vec::new();
-        if let Some(block) = xkb_section(text, "xkb_keycodes") {
-            for stmt in block.split(';') {
-                let stmt = stmt.trim();
-                if let Some(rest) = stmt.strip_prefix("alias") {
-                    let rest = rest.trim();
-                    if let Some((lhs, rhs)) = rest.split_once('=')
-                        && let (Some(a), Some(b)) = (angle_name(lhs), angle_name(rhs))
-                    {
-                        aliases.push((a, b));
-                    }
-                } else if let Some((lhs, rhs)) = stmt.split_once('=')
-                    && let Some(name) = angle_name(lhs)
-                    && let Ok(code) = rhs.trim().parse::<u32>()
-                    && code >= 8
-                {
-                    name_to_evdev.insert(name, code - 8);
-                }
+impl XkbInput {
+    /// Compiles a Wayland `wl_keyboard.keymap` XKB text string into a live
+    /// state machine with Compose support for the current locale.
+    pub fn from_xkb_text(text: &str) -> Self {
+        if let Ok(keymap) = crystal_sys::xkb::Keymap::from_string(text) {
+            let state = keymap.new_state().ok();
+            let locale = std::env::var("LC_ALL")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var("LC_CTYPE").ok().filter(|v| !v.is_empty()))
+                .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "C.UTF-8".to_owned());
+            let compose = keymap
+                .new_compose(&locale)
+                .or_else(|_| keymap.new_compose("en_US.UTF-8"))
+                .or_else(|_| keymap.new_compose("C.UTF-8"))
+                .ok();
+            Self { state, compose }
+        } else {
+            Self {
+                state: None,
+                compose: None,
             }
         }
-        // Resolve aliases (up to 4 hops to avoid cycles).
-        for _ in 0..4 {
-            let mut progress = false;
-            for &(a, b) in &aliases {
-                if !name_to_evdev.contains_key(a)
-                    && let Some(&code) = name_to_evdev.get(b)
-                {
-                    name_to_evdev.insert(a, code);
-                    progress = true;
+    }
+
+    pub fn update_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        if let Some(state) = &mut self.state {
+            state.update_mask(depressed, latched, locked, 0, 0, group);
+        }
+    }
+
+    pub fn reset_compose(&mut self) {
+        if let Some(compose) = &mut self.compose {
+            compose.reset();
+        }
+    }
+
+    /// Translates one evdev key press or release into one or more [`KeyEvent`]s.
+    /// Multi-character Compose outputs emit one event per character so all
+    /// `crystal-ui` widgets handle them without API changes.
+    pub fn translate(&mut self, code: u32, pressed: bool, modifiers: Modifiers) -> Vec<KeyEvent> {
+        let Some(state) = &self.state else {
+            return vec![KeyEvent::new(code, pressed, modifiers)];
+        };
+        let digits = modifiers.num_lock && !modifiers.shift;
+        let nav_keypad = code != 96 && keypad_key(code, digits).is_some();
+        let key = keypad_key(code, digits).unwrap_or(Key::from_evdev(code));
+        if !pressed || nav_keypad {
+            return vec![KeyEvent {
+                key,
+                code,
+                pressed,
+                modifiers,
+                text: None,
+                mapped: None,
+            }];
+        }
+
+        let shortcut_mod = modifiers.ctrl || modifiers.alt || modifiers.super_key;
+        if shortcut_mod {
+            let mapped = key_text_with_caps(code, modifiers.shift, modifiers.caps_lock)
+                .or_else(|| keypad_text(code, digits));
+            return vec![KeyEvent {
+                key,
+                code,
+                pressed: true,
+                modifiers,
+                text: None,
+                mapped,
+            }];
+        }
+
+        let sym = state.key_sym(code);
+        let composed = if let Some(compose) = &mut self.compose {
+            match compose.feed(sym) {
+                crystal_sys::xkb::ComposeStatus::Composing
+                | crystal_sys::xkb::ComposeStatus::Cancelled => {
+                    return vec![KeyEvent {
+                        key,
+                        code,
+                        pressed: true,
+                        modifiers,
+                        text: None,
+                        mapped: None,
+                    }];
                 }
+                crystal_sys::xkb::ComposeStatus::Composed(text) => Some(text),
+                crystal_sys::xkb::ComposeStatus::Nothing => None,
             }
-            if !progress {
-                break;
+        } else {
+            None
+        };
+
+        let utf8 = composed.or_else(|| state.key_utf8(code));
+        if let Some(text) = utf8 {
+            let chars: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+            if !chars.is_empty() {
+                return chars
+                    .into_iter()
+                    .map(|ch| KeyEvent {
+                        key,
+                        code,
+                        pressed: true,
+                        modifiers,
+                        text: Some(ch),
+                        mapped: Some(ch),
+                    })
+                    .collect();
             }
         }
 
-        let mut entries = HashMap::new();
-        if let Some(block) = xkb_section(text, "xkb_symbols") {
-            let mut rest = block;
-            while let Some(pos) = rest.find("key") {
-                let before_ok = pos == 0
-                    || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                        && rest.as_bytes()[pos - 1] != b'_';
-                rest = &rest[pos + 3..];
-                if !before_ok {
-                    continue;
-                }
-                let trimmed = rest.trim_start();
-                if !trimmed.starts_with('<') {
-                    continue;
-                }
-                let Some(end_name) = trimmed.find('>') else {
-                    break;
-                };
-                let key_name = &trimmed[1..end_name];
-                let after_name = &trimmed[end_name + 1..];
-                let Some(open_brace) = after_name.find('{') else {
-                    break;
-                };
-                let body_start = &after_name[open_brace + 1..];
-                let Some(close_brace) = matching_brace(body_start) else {
-                    break;
-                };
-                let body = &body_start[..close_brace];
-                rest = &body_start[close_brace + 1..];
-
-                let Some(&evdev) = name_to_evdev.get(key_name) else {
-                    continue;
-                };
-                if let Some(levels) = group1_symbols(body) {
-                    let mut iter = levels.split(',').map(str::trim);
-                    let (first, second) = (iter.next(), iter.next());
-                    let plain = first.and_then(xkb_keysym_to_char);
-                    let shifted = second.and_then(xkb_keysym_to_char);
-                    // `[ KP_Home, KP_7 ]`: the XKB KEYPAD type.
-                    let keypad = first.is_some_and(|sym| sym.starts_with("KP_"))
-                        && second.is_some_and(|sym| sym.starts_with("KP_"));
-                    if plain.is_some() || shifted.is_some() {
-                        entries.insert(evdev, (plain, shifted, keypad));
-                    }
-                }
-            }
-        }
-        Self { entries }
+        vec![KeyEvent {
+            key,
+            code,
+            pressed: true,
+            modifiers,
+            text: None,
+            mapped: None,
+        }]
     }
-
-    pub fn lookup(&self, code: u32, shift: bool, caps_lock: bool) -> Option<char> {
-        self.lookup_with(code, shift, caps_lock, false)
-    }
-
-    /// Like [`Self::lookup`]; a keypad key types its second level (the
-    /// digit) only when `digits` (Num Lock on and Shift up), as XKB's
-    /// KEYPAD type does.
-    pub fn lookup_with(
-        &self,
-        code: u32,
-        shift: bool,
-        caps_lock: bool,
-        digits: bool,
-    ) -> Option<char> {
-        let &(plain, shifted, keypad) = self.entries.get(&code)?;
-        if keypad {
-            return if digits { shifted } else { plain };
-        }
-        let alphabetic = plain.is_some_and(char::is_alphabetic);
-        let level2 = if alphabetic { shift ^ caps_lock } else { shift };
-        if level2 { shifted.or(plain) } else { plain }
-    }
-}
-
-fn xkb_section<'a>(text: &'a str, header: &str) -> Option<&'a str> {
-    let start = text.find(header)?;
-    let after = &text[start + header.len()..];
-    let open = after.find('{')?;
-    let body = &after[open + 1..];
-    let close = matching_brace(body)?;
-    Some(&body[..close])
-}
-
-fn matching_brace(s: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    for (idx, b) in s.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn angle_name(s: &str) -> Option<&str> {
-    let s = s.trim();
-    let open = s.find('<')?;
-    let rest = &s[open + 1..];
-    let close = rest.find('>')?;
-    Some(&rest[..close])
-}
-
-fn group1_symbols(body: &str) -> Option<&str> {
-    // Prefer explicit `symbols[Group1]= [ ... ]` when present (host xkbcommon),
-    // otherwise fall back to the first `[ ... ]` list that isn't an index like `[Group1]`.
-    if let Some(pos) = body.find("symbols[Group1]") {
-        let after = &body[pos + "symbols[Group1]".len()..];
-        let open = after.find('[')?;
-        let inner = &after[open + 1..];
-        let close = inner.find(']')?;
-        return Some(&inner[..close]);
-    }
-    let mut rest = body;
-    while let Some(open) = rest.find('[') {
-        let inner = &rest[open + 1..];
-        let close = inner.find(']')?;
-        let candidate = inner[..close].trim();
-        let before = rest[..open].trim_end();
-        let is_attr_index = before.ends_with("type")
-            || before.ends_with("symbols")
-            || before.ends_with("actions")
-            || candidate.starts_with("Group");
-        if !is_attr_index {
-            return Some(candidate);
-        }
-        rest = &inner[close + 1..];
-    }
-    None
-}
-
-/// Names of the X11 keysyms 0xA0..=0xFF (`keysymdef.h`), in order. Host
-/// keymaps name accented letters this way (`adiaeresis`, `eacute`).
-const LATIN1_KEYSYMS: [&str; 96] = [
-    "nobreakspace",
-    "exclamdown",
-    "cent",
-    "sterling",
-    "currency",
-    "yen",
-    "brokenbar",
-    "section",
-    "diaeresis",
-    "copyright",
-    "ordfeminine",
-    "guillemotleft",
-    "notsign",
-    "hyphen",
-    "registered",
-    "macron",
-    "degree",
-    "plusminus",
-    "twosuperior",
-    "threesuperior",
-    "acute",
-    "mu",
-    "paragraph",
-    "periodcentered",
-    "cedilla",
-    "onesuperior",
-    "masculine",
-    "guillemotright",
-    "onequarter",
-    "onehalf",
-    "threequarters",
-    "questiondown",
-    "Agrave",
-    "Aacute",
-    "Acircumflex",
-    "Atilde",
-    "Adiaeresis",
-    "Aring",
-    "AE",
-    "Ccedilla",
-    "Egrave",
-    "Eacute",
-    "Ecircumflex",
-    "Ediaeresis",
-    "Igrave",
-    "Iacute",
-    "Icircumflex",
-    "Idiaeresis",
-    "ETH",
-    "Ntilde",
-    "Ograve",
-    "Oacute",
-    "Ocircumflex",
-    "Otilde",
-    "Odiaeresis",
-    "multiply",
-    "Oslash",
-    "Ugrave",
-    "Uacute",
-    "Ucircumflex",
-    "Udiaeresis",
-    "Yacute",
-    "THORN",
-    "ssharp",
-    "agrave",
-    "aacute",
-    "acircumflex",
-    "atilde",
-    "adiaeresis",
-    "aring",
-    "ae",
-    "ccedilla",
-    "egrave",
-    "eacute",
-    "ecircumflex",
-    "ediaeresis",
-    "igrave",
-    "iacute",
-    "icircumflex",
-    "idiaeresis",
-    "eth",
-    "ntilde",
-    "ograve",
-    "oacute",
-    "ocircumflex",
-    "otilde",
-    "odiaeresis",
-    "division",
-    "oslash",
-    "ugrave",
-    "uacute",
-    "ucircumflex",
-    "udiaeresis",
-    "yacute",
-    "thorn",
-    "ydiaeresis",
-];
-
-fn xkb_keysym_to_char(sym: &str) -> Option<char> {
-    let sym = sym.trim();
-    if sym.len() == 1 {
-        let ch = sym.chars().next()?;
-        return ch.is_ascii_alphanumeric().then_some(ch);
-    }
-    if let Some(hex) = sym.strip_prefix('U')
-        && (4..=6).contains(&hex.len())
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return u32::from_str_radix(hex, 16)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|c| !c.is_control());
-    }
-    if let Some(hex) = sym
-        .strip_prefix("0x0100")
-        .or_else(|| sym.strip_prefix("0x100"))
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return u32::from_str_radix(hex, 16)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|c| !c.is_control());
-    }
-    // X11 Latin-1 keysyms 0xA0..=0xFF are their Unicode code points.
-    if let Some(index) = LATIN1_KEYSYMS.iter().position(|&name| name == sym) {
-        return char::from_u32(0xa0 + index as u32);
-    }
-    if let Some(alias) = match sym {
-        "guillemetleft" => Some('«'),
-        "guillemetright" => Some('»'),
-        "ordmasculine" => Some('º'),
-        "Ooblique" => Some('Ø'),
-        "ooblique" => Some('ø'),
-        "Eth" => Some('Ð'),
-        "Thorn" => Some('Þ'),
-        _ => None,
-    } {
-        return Some(alias);
-    }
-    if let Some(digit) = sym.strip_prefix("KP_")
-        && let [byte @ b'0'..=b'9'] = digit.as_bytes()
-    {
-        return Some(char::from(*byte));
-    }
-    Some(match sym {
-        "space" | "KP_Space" => ' ',
-        "KP_Decimal" => '.',
-        "KP_Separator" => ',',
-        "KP_Equal" => '=',
-        "exclam" => '!',
-        "quotedbl" => '"',
-        "numbersign" => '#',
-        "dollar" => '$',
-        "percent" => '%',
-        "ampersand" => '&',
-        "apostrophe" | "quoteright" => '\'',
-        "parenleft" => '(',
-        "parenright" => ')',
-        "asterisk" | "KP_Multiply" => '*',
-        "plus" | "KP_Add" => '+',
-        "comma" => ',',
-        "minus" | "KP_Subtract" => '-',
-        "period" => '.',
-        "slash" | "KP_Divide" => '/',
-        "colon" => ':',
-        "semicolon" => ';',
-        "less" => '<',
-        "equal" => '=',
-        "greater" => '>',
-        "question" => '?',
-        "at" => '@',
-        "bracketleft" => '[',
-        "backslash" => '\\',
-        "bracketright" => ']',
-        "asciicircum" => '^',
-        "underscore" => '_',
-        "grave" | "quoteleft" => '`',
-        "braceleft" => '{',
-        "bar" => '|',
-        "braceright" => '}',
-        "asciitilde" => '~',
-        "sterling" => '£',
-        "notsign" => '¬',
-        "brokenbar" => '¦',
-        "EuroSign" => '€',
-        "section" => '§',
-        "degree" => '°',
-        "plusminus" => '±',
-        "mu" => 'µ',
-        "currency" => '¤',
-        "cent" => '¢',
-        "yen" => '¥',
-        "cedilla" => '¸',
-        "diaeresis" => '¨',
-        "acute" => '´',
-        "masculine" => 'º',
-        "ordfeminine" => 'ª',
-        "guillemotleft" => '«',
-        "guillemotright" => '»',
-        "questiondown" => '¿',
-        "exclamdown" => '¡',
-        "nobreakspace" => '\u{00A0}',
-        _ => return None,
-    })
 }
 
 fn key_text_with_caps(code: u32, shift: bool, caps_lock: bool) -> Option<char> {
@@ -1674,145 +1399,67 @@ mod tests {
     }
 
     #[test]
-    fn xkb_keymap_maps_uk_symbols_aliases_and_caps_lock_only_on_letters() {
-        let uk_crystal = r#"xkb_keymap {
-    xkb_keycodes "crystal" {
-        minimum = 8;
-        maximum = 255;
-        <I11> = 11;
-        <I12> = 12;
-        <I38> = 38;
-        <I48> = 48;
-        <I49> = 49;
-        <I51> = 51;
-        <I94> = 94;
-    };
-    xkb_symbols "crystal" {
-        key <I11> { type = "TWO_LEVEL", [ 2, quotedbl ] };
-        key <I12> { type = "TWO_LEVEL", [ 3, sterling ] };
-        key <I38> { type = "ALPHABETIC", [ a, A ] };
-        key <I48> { type = "TWO_LEVEL", [ apostrophe, at ] };
-        key <I49> { type = "TWO_LEVEL", [ grave, notsign ] };
-        key <I51> { type = "TWO_LEVEL", [ numbersign, asciitilde ] };
-        key <I94> { type = "TWO_LEVEL", [ backslash, bar ] };
-    };
-};"#;
-        let km = Keymap::parse_xkb(uk_crystal);
-        assert_eq!(km.lookup(3, false, false), Some('2'));
-        assert_eq!(km.lookup(3, true, false), Some('"'));
-        assert_eq!(km.lookup(3, false, true), Some('2')); // Caps Lock must not shift digits
-        assert_eq!(km.lookup(4, true, false), Some('£'));
-        assert_eq!(km.lookup(40, false, false), Some('\''));
-        assert_eq!(km.lookup(40, true, false), Some('@'));
-        assert_eq!(km.lookup(41, true, false), Some('¬'));
-        assert_eq!(km.lookup(43, false, false), Some('#'));
-        assert_eq!(km.lookup(43, true, false), Some('~'));
-        assert_eq!(km.lookup(86, false, false), Some('\\'));
-        assert_eq!(km.lookup(86, true, false), Some('|'));
-        assert_eq!(km.lookup(30, false, true), Some('A')); // Caps Lock shifts letters
-        assert_eq!(km.lookup(30, true, true), Some('a'));
+    fn xkb_input_handles_uk_german_keypad_altgr_dead_keys_and_groups() {
+        // UK layout: Shift+2 = ", Shift+3 = £, Caps Lock shifts letters but not digits.
+        let uk_km = crystal_sys::xkb::Keymap::from_names(&crystal_sys::xkb::RuleNames {
+            layout: Some("gb"),
+            ..crystal_sys::xkb::RuleNames::default()
+        })
+        .expect("compile gb");
+        let mut uk = XkbInput::from_xkb_text(&uk_km.to_string().expect("serialize gb"));
+        let shift = Modifiers::from_wayland(1 << 0, 0);
+        let caps = Modifiers::from_wayland(0, 1 << 1);
+        uk.update_modifiers(1 << 0, 0, 0, 0);
+        assert_eq!(uk.translate(3, true, shift)[0].text, Some('"'));
+        assert_eq!(uk.translate(4, true, shift)[0].text, Some('£'));
+        assert_eq!(uk.translate(40, true, shift)[0].text, Some('@'));
+        uk.update_modifiers(0, 0, 1 << 1, 0);
+        assert_eq!(uk.translate(3, true, caps)[0].text, Some('2'));
+        assert_eq!(uk.translate(30, true, caps)[0].text, Some('A'));
 
-        // Also test standard host xkbcommon format with named keys and aliases.
-        let uk_host = r#"xkb_keymap {
-    xkb_keycodes "evdev" {
-        <AE02> = 11;
-        <AE03> = 12;
-        <BKSL> = 51;
-        alias <AC12> = <BKSL>;
-        <LSGT> = 94;
-    };
-    xkb_symbols "pc+gb" {
-        key <AE02> { type= "TWO_LEVEL", symbols[Group1]= [ 2, quotedbl ] };
-        key <AE03> { [ 3, sterling, sterling, sterling ] };
-        key <AC12> { [ numbersign, asciitilde ] };
-        key <LSGT> { [ backslash, bar ] };
-    };
-};"#;
-        let host = Keymap::parse_xkb(uk_host);
-        assert_eq!(host.lookup(3, true, false), Some('"'));
-        assert_eq!(host.lookup(4, true, false), Some('£'));
-        assert_eq!(host.lookup(43, false, false), Some('#'));
-        assert_eq!(host.lookup(43, true, false), Some('~'));
-        assert_eq!(host.lookup(86, false, false), Some('\\'));
-        assert_eq!(host.lookup(86, true, false), Some('|'));
-    }
-
-    #[test]
-    fn host_latin1_keysyms_type_accented_letters() {
-        assert_eq!(LATIN1_KEYSYMS.len(), 96);
-        assert_eq!(xkb_keysym_to_char("adiaeresis"), Some('ä'));
-        assert_eq!(xkb_keysym_to_char("Odiaeresis"), Some('Ö'));
-        assert_eq!(xkb_keysym_to_char("ssharp"), Some('ß'));
-        assert_eq!(xkb_keysym_to_char("eacute"), Some('é'));
-        assert_eq!(xkb_keysym_to_char("ntilde"), Some('ñ'));
-        assert_eq!(xkb_keysym_to_char("ydiaeresis"), Some('ÿ'));
-        assert_eq!(xkb_keysym_to_char("multiply"), Some('×'));
-        assert_eq!(xkb_keysym_to_char("guillemetleft"), Some('«'));
-        let de = r#"xkb_keymap {
-    xkb_keycodes "evdev" { <AC10> = 47; <AE11> = 20; };
-    xkb_symbols "pc+de" {
-        key <AC10> { type= "ALPHABETIC", symbols[Group1]= [ odiaeresis, Odiaeresis ] };
-        key <AE11> { [ ssharp, question, backslash, questiondown ] };
-    };
-};"#;
-        let keymap = Keymap::parse_xkb(de);
-        assert_eq!(keymap.lookup(39, false, false), Some('ö'));
-        assert_eq!(keymap.lookup(39, false, true), Some('Ö'));
-        assert_eq!(keymap.lookup(12, false, false), Some('ß'));
-        assert_eq!(keymap.lookup(12, true, false), Some('?'));
-    }
-
-    #[test]
-    fn keypad_types_digits_with_num_lock_and_moves_without() {
-        let text = r#"xkb_keymap {
-    xkb_keycodes "crystal" {
-        <I79> = 79;
-        <I82> = 82;
-        <I91> = 91;
-        <I104> = 104;
-        <I86> = 86;
-    };
-    xkb_symbols "crystal" {
-        key <I79> { type = "KEYPAD", [ KP_Home, KP_7 ] };
-        key <I82> { type = "ONE_LEVEL", [ KP_Subtract ] };
-        key <I91> { type = "KEYPAD", [ KP_Delete, KP_Decimal ] };
-        key <I104> { type = "ONE_LEVEL", [ KP_Enter ] };
-        key <I86> { type = "ONE_LEVEL", [ KP_Add ] };
-    };
-};"#;
-        let keymap = Keymap::parse_xkb(text);
-        let event = |code: u32, num_lock: bool, shift: bool| {
-            let modifiers = Modifiers {
-                num_lock,
-                shift,
-                ..Modifiers::default()
-            };
-            KeyEvent::with_keymap(code, true, modifiers, Some(&keymap))
-        };
-        // Num Lock on: digits and the decimal point; Shift selects movement.
-        assert_eq!(event(71, true, false).text, Some('7'));
-        assert_eq!(event(83, true, false).text, Some('.'));
-        assert_eq!(event(71, true, true).text, None);
-        assert_eq!(event(71, true, true).key, Key::Home);
-        // Num Lock off: Home and Delete, no text.
-        assert_eq!(event(71, false, false).text, None);
-        assert_eq!(event(71, false, false).key, Key::Home);
-        assert_eq!(event(83, false, false).key, Key::Delete);
-        // Operators always type; keypad Enter is Enter.
-        assert_eq!(event(74, false, false).text, Some('-'));
-        assert_eq!(event(78, false, false).text, Some('+'));
-        assert_eq!(event(96, false, false).key, Key::Enter);
-        // Without a keymap the same rules hold.
-        let bare = KeyEvent::new(
-            80,
-            true,
-            Modifiers {
-                num_lock: true,
-                ..Modifiers::default()
-            },
+        // Keypad with Num Lock on vs off vs Shift.
+        let num = Modifiers::from_wayland(0, 1 << 4);
+        uk.update_modifiers(0, 0, 1 << 4, 0);
+        assert_eq!(uk.translate(71, true, num)[0].text, Some('7'));
+        assert_eq!(uk.translate(83, true, num)[0].text, Some('.'));
+        let num_shift = Modifiers::from_wayland(1 << 0, 1 << 4);
+        uk.update_modifiers(1 << 0, 0, 1 << 4, 0);
+        assert_eq!(uk.translate(71, true, num_shift)[0].text, None);
+        assert_eq!(uk.translate(71, true, num_shift)[0].key, Key::Home);
+        uk.update_modifiers(0, 0, 0, 0);
+        assert_eq!(
+            uk.translate(71, true, Modifiers::default())[0].key,
+            Key::Home
         );
-        assert_eq!(bare.text, Some('2'));
-        assert_eq!(KeyEvent::new(80, true, Modifiers::default()).key, Key::Down);
-        assert!(Modifiers::from_wayland(0, 1 << 4).num_lock);
+        assert_eq!(
+            uk.translate(96, true, Modifiers::default())[0].key,
+            Key::Enter
+        );
+
+        // Multi-layout: us(intl) + de (dead keys, accented letters, AltGr, group switching).
+        let km = crystal_sys::xkb::Keymap::from_names(&crystal_sys::xkb::RuleNames {
+            layout: Some("us,de"),
+            variant: Some("intl,"),
+            ..crystal_sys::xkb::RuleNames::default()
+        })
+        .expect("compile us(intl),de");
+        let mut input = XkbInput::from_xkb_text(&km.to_string().expect("serialize"));
+
+        // Group 0: us(intl) dead_acute (evdev 40) + e (evdev 18) -> 'é'.
+        let mods = Modifiers::default();
+        assert_eq!(input.translate(40, true, mods)[0].text, None);
+        assert_eq!(input.translate(18, true, mods)[0].text, Some('é'));
+
+        // Group 1 (de): ö, ß, Y/Z swap, and AltGr (Mod5 = 1<<7) + E (18) -> '€'.
+        input.update_modifiers(0, 0, 0, 1);
+        let mods_de = Modifiers::from_wayland_full(0, 0, 0, 1);
+        assert_eq!(input.translate(39, true, mods_de)[0].text, Some('ö'));
+        assert_eq!(input.translate(12, true, mods_de)[0].text, Some('ß'));
+        assert_eq!(input.translate(21, true, mods_de)[0].text, Some('z'));
+
+        input.update_modifiers(1 << 7, 0, 0, 1);
+        let mods_altgr = Modifiers::from_wayland_full(1 << 7, 0, 0, 1);
+        assert!(mods_altgr.alt_gr);
+        assert_eq!(input.translate(18, true, mods_altgr)[0].text, Some('€'));
     }
 }

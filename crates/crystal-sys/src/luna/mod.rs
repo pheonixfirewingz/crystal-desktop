@@ -1086,3 +1086,95 @@ pub mod gpu {
         luna_gap!("attaching a completion fence to a shared GPU buffer object")
     }
 }
+
+pub mod xkb {
+    use crate::input::KeyboardLeds;
+    use crate::xkb::{ComposeStatus, ModifiersState, RuleNames};
+    use std::io;
+
+    pub struct Keymap;
+    pub struct State;
+    pub struct ComposeState;
+
+    impl Keymap {
+        pub fn from_names(_names: &RuleNames<'_>) -> io::Result<Self> {
+            luna_gap!("XKB keymap compilation via libxkbcommon")
+        }
+
+        pub fn from_string(_text: &str) -> io::Result<Self> {
+            luna_gap!("XKB keymap parsing via libxkbcommon")
+        }
+
+        pub fn to_string(&self) -> io::Result<String> {
+            luna_gap!("XKB keymap serialization via libxkbcommon")
+        }
+
+        pub fn num_layouts(&self) -> u32 {
+            luna_gap!("XKB keymap layout count")
+        }
+
+        pub fn layout_name(&self, _index: u32) -> Option<String> {
+            luna_gap!("XKB keymap layout names")
+        }
+
+        pub fn new_state(&self) -> io::Result<State> {
+            luna_gap!("XKB keyboard state via libxkbcommon")
+        }
+
+        pub fn new_compose(&self, _locale: &str) -> io::Result<ComposeState> {
+            luna_gap!("XKB Compose table via libxkbcommon")
+        }
+    }
+
+    impl State {
+        pub fn update_key(&mut self, _evdev_key: u32, _pressed: bool) -> bool {
+            luna_gap!("XKB key state update")
+        }
+
+        pub fn update_mask(
+            &mut self,
+            _depressed: u32,
+            _latched: u32,
+            _locked: u32,
+            _depressed_layout: u32,
+            _latched_layout: u32,
+            _locked_layout: u32,
+        ) {
+            luna_gap!("XKB modifier mask update")
+        }
+
+        pub fn set_locked_layout(&mut self, _group: u32) {
+            luna_gap!("XKB layout group switch")
+        }
+
+        pub fn modifiers(&self) -> ModifiersState {
+            luna_gap!("XKB modifier serialization")
+        }
+
+        pub fn leds(&self) -> KeyboardLeds {
+            luna_gap!("XKB LED state")
+        }
+
+        pub fn mod_active(&self, _name: &str) -> bool {
+            luna_gap!("XKB modifier query")
+        }
+
+        pub fn key_sym(&self, _evdev_key: u32) -> u32 {
+            luna_gap!("XKB keysym lookup")
+        }
+
+        pub fn key_utf8(&self, _evdev_key: u32) -> Option<String> {
+            luna_gap!("XKB UTF-8 key lookup")
+        }
+    }
+
+    impl ComposeState {
+        pub fn feed(&mut self, _keysym: u32) -> ComposeStatus {
+            luna_gap!("XKB Compose feed")
+        }
+
+        pub fn reset(&mut self) {
+            luna_gap!("XKB Compose reset")
+        }
+    }
+}

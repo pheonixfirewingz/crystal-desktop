@@ -167,7 +167,9 @@ API is used.
   accelerated motion, two-finger scrolling, tap-to-click (one finger left,
   two right, three middle), clickfinger buttons on clickpads, and
   disable-while-typing.
-- Clients receive a built-in US XKB keymap. Crystal tracks modifier state
+- Clients receive a full XKB keymap compiled via runtime-loaded `libxkbcommon`
+  (`crystal_sys::xkb`), supporting all international layouts, variants, dead
+  keys, Compose sequences, AltGr, and per-window layout switching (`Super+Space`).
   itself.
 - `Ctrl+Alt+F1..F12` switches VTs. A VT switch releases DRM master and input
   and sends key releases, so no key sticks. Exiting, `SIGTERM`, `SIGINT`, or
@@ -595,8 +597,9 @@ Next: the Crystal Glass design migration, in the order of
   touch and tablet input, fractional scaling, screen capture, and remote
   desktop are out of scope. DRM drives one display and prefers the built-in
   panel. Multiple screens arrive in v3.
-- The direct session ships a built-in US keymap. Other layouts are not yet
-  available on DRM. Nested sessions use the host keymap.
+- Direct sessions compile full XKB keymaps (international layouts, variants,
+  dead keys, Compose, AltGr, and per-window layout switching) via runtime-loaded
+  `libxkbcommon.so.0`. Nested sessions use the host keymap.
 
 ## Licence
 
