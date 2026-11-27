@@ -861,6 +861,12 @@ impl A11yHub {
         self.consumers.get(&client).map(|consumer| consumer.kind)
     }
 
+    /// A screen reader or agent is connected. Peers are then woken on every
+    /// change, since consumers follow window state closely.
+    pub(crate) fn has_consumers(&self) -> bool {
+        !self.consumers.is_empty()
+    }
+
     /// The consumer was switched off or disconnected.
     pub(crate) fn consumer_closed(&self, client: u64) -> bool {
         !self.consumers.contains_key(&client)

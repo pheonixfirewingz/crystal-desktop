@@ -2470,15 +2470,12 @@ impl Shell {
         (power, backlight)
     }
 
-    /// Whether the usage figures refresh every [`USAGE_REFRESH`]: while the
-    /// usage panel is open, and for the tray on mains power without Power
-    /// saver. On battery or in Power saver the tray waits for the minute, and
-    /// phones show no usage applet at all.
+    /// Whether the usage figures refresh every [`USAGE_REFRESH`]: only while
+    /// the usage panel is open. The closed tray updates on the minute, on
+    /// mains power too, so an idle desktop keeps the CPU in deep sleep.
+    /// Phones show no usage applet at all.
     fn usage_live(&self) -> bool {
-        let on_battery = self.status.battery.is_some_and(|battery| !battery.charging);
-        !self.deterministic
-            && !self.compact()
-            && (self.panel() == Some(Panel::Usage) || (!on_battery && !self.quick().power_saver))
+        !self.deterministic && !self.compact() && self.panel() == Some(Panel::Usage)
     }
 
     fn refresh_device_status(&mut self, power: bool, backlight: bool, cx: &mut UpdateCx) -> bool {
@@ -2487,7 +2484,7 @@ impl Shell {
             changed |= self.status.refresh_power();
             self.check_auto_saver(cx);
             self.sync_wallpaper(cx);
-            // Plugging in resumes the live tray.
+            // Plugging in resumes the open usage panel's refresh.
             if self.next_usage.is_none() && self.usage_live() {
                 self.next_usage = Some(Instant::now() + USAGE_REFRESH);
             }

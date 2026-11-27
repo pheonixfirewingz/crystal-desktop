@@ -951,7 +951,7 @@ impl InnerServer {
     /// Returns to their clients the dma-bufs replaced up to `generation`.
     pub fn release_buffers(&self, generation: u64) {
         if self.gpu.released.fetch_max(generation, Ordering::AcqRel) < generation {
-            self.bell.ring_clients();
+            self.bell.ring_frame_waiters();
         }
     }
 
@@ -1301,6 +1301,7 @@ impl InnerServer {
             .map(|pill| (pill.kind, pill.text.to_owned()))
     }
     pub fn tick_animations(&self, now: Instant) -> bool {
+        let before = self.motion_view();
         let mut hub = self.input.lock().unwrap();
         let mut changed = hub.wm.tick(now);
         let InputHub { switcher, wm, .. } = &mut *hub;
@@ -1315,9 +1316,11 @@ impl InnerServer {
                 changed = true;
             }
         }
+        drop(hub);
         if changed {
-            drop(hub);
-            self.bell.ring_clients();
+            // A glide or slide frame moves windows, which only the
+            // compositor draws; peers wake when it changed what they read.
+            self.ring_affected(before, false);
         }
         changed
     }
@@ -1513,7 +1516,8 @@ impl InnerServer {
         let now = crystal_sys::time::monotonic().as_nanos() as u64;
         self.presented_at.store(now, Ordering::Release);
         self.presentation.fetch_add(1, Ordering::Release);
-        self.bell.ring_clients();
+        // Only clients holding callbacks, feedback, or buffers wake.
+        self.bell.ring_frame_waiters();
     }
     pub fn set_output_size(&self, width: u32, height: u32) {
         let size = (u64::from(width) << 32) | u64::from(height);
@@ -1635,8 +1639,64 @@ impl InnerServer {
         self.input.lock().unwrap().shell_ready
     }
     pub fn forward_input(&self, event: InputEvent) {
+        if !matches!(event, InputEvent::PointerMotion { .. }) {
+            self.route_input(event);
+            self.bell.ring_clients();
+            return;
+        }
+        // Motion is the most frequent event and usually concerns the client
+        // under the pointer alone: wake every client only when it changed
+        // shared state (a drag, focus, a window's state).
+        let before = self.motion_view();
         self.route_input(event);
-        self.bell.ring_clients();
+        let dragging = self.clipboard.lock().unwrap().drag.is_some();
+        self.ring_affected(before, dragging);
+    }
+    /// Wakes every client when [`Self::motion_view`] moved from `before`
+    /// (or `always`), otherwise only clients with queued events.
+    fn ring_affected(&self, before: u64, always: bool) {
+        if always || self.motion_view() != before || self.a11y.lock().unwrap().has_consumers() {
+            self.bell.ring_clients();
+            return;
+        }
+        let queued: Vec<u64> = {
+            let hub = self.input.lock().unwrap();
+            hub.queues
+                .iter()
+                .filter(|(_, queue)| !queue.is_empty())
+                .map(|(&client, _)| client)
+                .collect()
+        };
+        for client in queued {
+            self.bell.ring(client);
+        }
+    }
+    /// What pointer motion or an animation frame may change that clients
+    /// other than the ones receiving events read, hashed.
+    fn motion_view(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let surfaces = self.surfaces.lock().unwrap();
+        let hub = self.input.lock().unwrap();
+        for surface in surfaces.iter() {
+            (surface.client_id, surface.surface_id).hash(&mut hasher);
+            (surface.maximized, surface.fullscreen, surface.minimized).hash(&mut hasher);
+            (surface.workspace, surface.floating, surface.tiled).hash(&mut hasher);
+        }
+        hub.keyboard_focus.hash(&mut hasher);
+        hub.active_workspace.hash(&mut hasher);
+        hub.active_panel.hash(&mut hasher);
+        hub.switcher.is_some().hash(&mut hasher);
+        (
+            hub.panel_requests.len(),
+            hub.window_menu_requests.len(),
+            hub.media_keys.len(),
+        )
+            .hash(&mut hasher);
+        (hub.wm.layout_mode() == LayoutMode::Tiling).hash(&mut hasher);
+        hub.wm.phone_front().hash(&mut hasher);
+        hub.wm.workspace_occupancy().hash(&mut hasher);
+        hasher.finish()
     }
     fn route_input(&self, event: InputEvent) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
@@ -3630,6 +3690,10 @@ struct Bell {
     frame_wanted: AtomicBool,
     /// The surfaces whose commits asked for those callbacks (bounded).
     frame_surfaces: Mutex<HashSet<(u64, u32)>>,
+    /// Clients waiting on a presented frame or a released dma-buf. Only
+    /// they are woken by [`Self::ring_frame_waiters`], so a frame does not
+    /// wake every idle client thread.
+    frame_waiters: Mutex<HashSet<u64>>,
 }
 
 impl Bell {
@@ -3639,6 +3703,7 @@ impl Bell {
             compositor: Some(Waker::new()?),
             frame_wanted: AtomicBool::new(false),
             frame_surfaces: Mutex::default(),
+            frame_waiters: Mutex::default(),
         })
     }
 
@@ -3653,6 +3718,7 @@ impl Bell {
 
     fn unregister(&self, client: u64) {
         self.clients.lock().unwrap().remove(&client);
+        self.frame_waiters.lock().unwrap().remove(&client);
         self.ring_compositor();
     }
 
@@ -3660,6 +3726,26 @@ impl Bell {
     fn ring(&self, client: u64) {
         if let Some(waker) = self.clients.lock().unwrap().get(&client) {
             waker.wake();
+        }
+    }
+
+    /// `client` sleeps until the next presented frame or buffer release.
+    fn wait_for_frame(&self, client: u64) {
+        self.frame_waiters.lock().unwrap().insert(client);
+    }
+
+    /// Wakes the clients registered with [`Self::wait_for_frame`]; each
+    /// registers again while it still waits.
+    fn ring_frame_waiters(&self) {
+        let waiters = std::mem::take(&mut *self.frame_waiters.lock().unwrap());
+        if waiters.is_empty() {
+            return;
+        }
+        let clients = self.clients.lock().unwrap();
+        for client in waiters {
+            if let Some(waker) = clients.get(&client) {
+                waker.wake();
+            }
         }
     }
 
@@ -3799,6 +3885,9 @@ struct ClientContext<'a> {
     /// their own (`zxdg_decoration_manager_v1` semantics).
     server_decorated: HashSet<u32>,
     a11y: A11yConn,
+    /// A request in this batch may have changed what other clients see
+    /// (see [`content_only_request`]); otherwise only the compositor wakes.
+    wake_peers: bool,
 }
 
 fn serve_client(
@@ -3881,6 +3970,7 @@ fn serve_client(
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
         a11y: a11y_conn,
+        wake_peers: false,
     };
     let waker = bell.register(client_id)?;
     // Unregister on every exit path, then wake peers for the cleanup below.
@@ -3922,6 +4012,9 @@ fn serve_client(
             if objects.len() >= MAX_OBJECTS {
                 break Some(protocol_error("client object limit exceeded"));
             }
+            if !content_only_request(&objects, &message) {
+                context.wake_peers = true;
+            }
             if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
                 break Some(error);
             }
@@ -3940,11 +4033,24 @@ fn serve_client(
         };
         if dispatched {
             // Requests may have queued events for peers, the shell, or the
-            // compositor; this thread re-runs its own send step next.
-            bell.ring_others(client_id);
+            // compositor; this thread re-runs its own send step next. A
+            // batch that only drew new content concerns the compositor
+            // alone, so an animating app does not wake every other client.
+            if std::mem::take(&mut context.wake_peers) || a11y_hub.lock().unwrap().has_consumers() {
+                bell.ring_others(client_id);
+            } else {
+                bell.ring_compositor();
+            }
         }
         if let Some(error) = failure {
             break Err(error);
+        }
+        if waits_for_frame(&context) {
+            bell.wait_for_frame(client_id);
+            // A frame presented before the registration rang nobody.
+            if frame_ready(&context) {
+                continue;
+            }
         }
         let mut fds = [
             PollFd::readable(connection.as_fd()),
@@ -4045,6 +4151,97 @@ fn serve_client(
             });
     }
     result
+}
+
+/// The client holds frame callbacks, presentation feedback, or dma-bufs the
+/// compositor still reads, all released by a presented frame.
+fn waits_for_frame(context: &ClientContext<'_>) -> bool {
+    !context.pending_callbacks.is_empty()
+        || !context.feedback_queue.is_empty()
+        || !context.pending_releases.is_empty()
+}
+
+/// Something [`waits_for_frame`] covers can be released now.
+fn frame_ready(context: &ClientContext<'_>) -> bool {
+    let presented = context.presentation.load(Ordering::Acquire);
+    let released = context.gpu.released.load(Ordering::Acquire);
+    context
+        .pending_callbacks
+        .iter()
+        .any(|&(_, target)| target <= presented)
+        || context
+            .feedback_queue
+            .iter()
+            .any(|&(_, _, target)| target <= presented)
+        || context
+            .pending_releases
+            .iter()
+            .any(|&(_, generation, _)| generation <= released)
+}
+
+/// Requests that only change a surface's next content, which nothing but
+/// the compositor reads. `wl_surface.commit` is one too: the handler sets
+/// `wake_peers` itself when the commit changes what peers see.
+fn content_only_request(objects: &HashMap<u32, Object>, message: &Message) -> bool {
+    match objects.get(&message.sender_id) {
+        // attach, damage, frame, opaque and input region, commit,
+        // transform, scale, damage_buffer, offset. Not destroy.
+        Some(Object::Surface { .. }) => message.opcode != 0,
+        // wl_display.sync
+        Some(Object::Display) => message.opcode == 0,
+        Some(
+            Object::Region { .. }
+            | Object::Pool { .. }
+            | Object::Buffer(_)
+            | Object::SinglePixelBuffer { .. }
+            | Object::DmabufParams { .. }
+            | Object::DmabufBuffer(_)
+            | Object::Viewport { .. }
+            | Object::Presentation
+            | Object::PresentationFeedback
+            | Object::SyncobjSurface { .. }
+            | Object::SyncobjTimeline(_)
+            | Object::CursorShapeDevice { .. },
+        ) => true,
+        // wl_shm.create_pool
+        Some(Object::Shm { .. }) => message.opcode == 0,
+        // wl_pointer.set_cursor
+        Some(Object::Pointer { .. }) => message.opcode == 0,
+        _ => false,
+    }
+}
+
+/// What peers (the shell's window list, other apps' state) read from one
+/// surface and the hub, hashed. A commit that leaves it unchanged wakes
+/// only the compositor.
+fn peer_view(context: &ClientContext<'_>, surface_id: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    {
+        let surfaces = context.shared.lock().unwrap();
+        if let Some(surface) = surfaces
+            .iter()
+            .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
+        {
+            true.hash(&mut hasher);
+            surface.title.hash(&mut hasher);
+            surface.app_id.hash(&mut hasher);
+            (surface.kind as u8).hash(&mut hasher);
+            (surface.maximized, surface.fullscreen, surface.minimized).hash(&mut hasher);
+            (surface.workspace, surface.floating, surface.tiled).hash(&mut hasher);
+            surface
+                .icon
+                .as_ref()
+                .map(|icon| Arc::as_ptr(icon) as usize)
+                .hash(&mut hasher);
+        }
+    }
+    let hub = context.input.lock().unwrap();
+    hub.keyboard_focus.hash(&mut hasher);
+    hub.active_workspace.hash(&mut hasher);
+    hub.active_panel.hash(&mut hasher);
+    hub.wm.workspace_occupancy().hash(&mut hasher);
+    hasher.finish()
 }
 
 fn send_pending_state(
@@ -4577,11 +4774,9 @@ fn dispatch(
         },
         Object::Surface {
             attached,
-            role,
             frame_callbacks,
-            glass_regions,
-            glass_dirty,
             damage,
+            ..
         } => match message.opcode {
             0 => {
                 let id = message.sender_id;
@@ -4701,215 +4896,11 @@ fn dispatch(
             }
             7 | 8 | 10 => {}
             6 => {
-                // A new frame: the app may report one more tree change.
-                context.a11y.changed.remove(&message.sender_id);
-                let buffer_change = attached.take();
-                let committed_damage = damage.take();
-                let surface_role = *role;
-                let callbacks = std::mem::take(frame_callbacks);
-                let regions: Arc<[GlassRegion]> = Arc::from(glass_regions.as_slice());
-                let dirty_glass = std::mem::take(glass_dirty);
-                if let Some(SurfaceRole::Xdg(xdg)) = surface_role
-                    && !matches!(objects.get(&xdg), Some(Object::XdgSurface { .. }))
-                {
-                    return Err(protocol_error("invalid surface role"));
+                let peers_before = peer_view(context, message.sender_id);
+                commit_surface(connection, objects, message.sender_id, context)?;
+                if peer_view(context, message.sender_id) != peers_before {
+                    context.wake_peers = true;
                 }
-                let surface_id = message.sender_id;
-                let mut syncobj_acquire = None;
-                let mut syncobj_release = None;
-                for object in objects.values_mut() {
-                    if let Object::SyncobjSurface {
-                        surface,
-                        acquire,
-                        release,
-                    } = object
-                        && *surface == surface_id
-                    {
-                        syncobj_acquire = acquire.take();
-                        syncobj_release = release.take();
-                    }
-                }
-                let explicit_sync = match (syncobj_acquire, syncobj_release) {
-                    (None, None) => None,
-                    (Some(_), None) => {
-                        return Err(protocol_error(
-                            "syncobj acquire point without release point",
-                        ));
-                    }
-                    (None, Some(_)) => {
-                        return Err(protocol_error(
-                            "syncobj release point without acquire point",
-                        ));
-                    }
-                    (Some((acq_id, acq_tl, acq_pt)), Some((rel_id, rel_tl, rel_pt))) => {
-                        if acq_id == rel_id && acq_pt == rel_pt {
-                            return Err(protocol_error(
-                                "syncobj acquire and release points conflict",
-                            ));
-                        }
-                        match buffer_change {
-                            Some(Some(buf_id)) => match objects.get(&buf_id) {
-                                Some(Object::DmabufBuffer(dmabuf)) => {
-                                    let fence = acq_tl.export_sync_file(acq_pt).ok().flatten();
-                                    dmabuf.set_acquire_fence(fence);
-                                    Some((rel_tl, rel_pt))
-                                }
-                                _ => {
-                                    return Err(protocol_error(
-                                        "syncobj requires a dma-buf buffer",
-                                    ));
-                                }
-                            },
-                            _ => {
-                                return Err(protocol_error(
-                                    "syncobj points committed without a buffer",
-                                ));
-                            }
-                        }
-                    }
-                };
-                if let Some(region) = context.pending_input_regions.remove(&surface_id) {
-                    match region {
-                        Some(region) => context.input_regions.insert(surface_id, region),
-                        None => context.input_regions.remove(&surface_id),
-                    };
-                    let shown = shown_input_region(context, surface_id);
-                    if let Some(snapshot) =
-                        context.shared.lock().unwrap().iter_mut().find(|snapshot| {
-                            snapshot.client_id == context.client_id
-                                && snapshot.surface_id == surface_id
-                        })
-                    {
-                        snapshot.input_region = shown;
-                    }
-                }
-                if let Some(requested) = context.feedback_requests.remove(&surface_id) {
-                    // Updates not yet shown are superseded by this one.
-                    let mut superseded = Vec::new();
-                    context.feedback_queue.retain(|&(feedback, surface, _)| {
-                        if surface == surface_id {
-                            superseded.push(feedback);
-                        }
-                        surface != surface_id
-                    });
-                    for feedback in superseded {
-                        discard_feedback(connection, objects, feedback)?;
-                    }
-                    let target = context.presentation.load(Ordering::Acquire) + 1;
-                    context.feedback_queue.extend(
-                        requested
-                            .into_iter()
-                            .map(|feedback| (feedback, surface_id, target)),
-                    );
-                }
-                if let Some(SurfaceRole::Xdg(xdg)) = surface_role
-                    && let Some(toplevel) = xdg_toplevel_of(objects, xdg)
-                    && let Some(Object::XdgToplevel { icon, .. }) = objects.get_mut(&toplevel)
-                    && let Some(icon) = icon.take()
-                {
-                    apply_toplevel_icon(context, surface_id, icon);
-                }
-                if let Some(SurfaceRole::Xdg(xdg)) = surface_role
-                    && let Some((toplevel, _)) = context.initial_configures.get(&xdg).copied()
-                    && let Some(&Object::XdgToplevel {
-                        maximized,
-                        fullscreen,
-                        ..
-                    }) = objects.get(&toplevel)
-                    && (maximized || fullscreen)
-                {
-                    context.initial_configures.remove(&xdg);
-                    configure_window(
-                        connection, objects, toplevel, xdg, maximized, fullscreen, context,
-                    )?;
-                }
-                if let Some(SurfaceRole::Xdg(xdg)) = surface_role
-                    && let Some((toplevel, serial)) = context.initial_configures.remove(&xdg)
-                {
-                    let transient = transient_of(objects, toplevel).0.is_some();
-                    let (width, height, tiled) = {
-                        let input = context.input.lock().unwrap();
-                        if transient && !input.wm.is_phone() {
-                            // Dialogs float at the size they choose.
-                            (0, 0, false)
-                        } else {
-                            let (w, h) = configured_size_for_new_window(
-                                &input.wm,
-                                unpack_size(context.output_size.load(Ordering::Acquire)),
-                                (input.reserved_top, input.reserved_bottom),
-                                !context.server_decorated.contains(&toplevel),
-                            );
-                            let tiled = !input.wm.is_phone()
-                                && input.wm.layout_mode() == LayoutMode::Tiling;
-                            (w, h, tiled)
-                        }
-                    };
-                    let toplevel_version = match objects.get(&toplevel) {
-                        Some(Object::XdgToplevel { version, .. }) => *version,
-                        _ => 1,
-                    };
-                    let mut states = Vec::new();
-                    if tiled && toplevel_version >= 2 {
-                        for state in 5u32..=8 {
-                            states.extend(state.to_ne_bytes());
-                        }
-                    }
-                    connection.send(
-                        toplevel,
-                        0,
-                        Arguments::new()
-                            .int(width as i32)
-                            .int(height as i32)
-                            .array(&states),
-                    )?;
-                    connection.send(xdg, 0, Arguments::new().uint(serial))?;
-                }
-                match buffer_change {
-                    // Pointer images are not shown; hand the buffer back.
-                    Some(Some(buffer_id)) if surface_role == Some(SurfaceRole::Cursor) => {
-                        connection.send(buffer_id, 0, Arguments::new())?;
-                    }
-                    Some(Some(buffer_id)) => commit_buffer(
-                        objects,
-                        buffer_id,
-                        message.sender_id,
-                        committed_damage,
-                        connection,
-                        surface_role,
-                        regions,
-                        explicit_sync,
-                        context,
-                    )?,
-                    Some(None) => unmap_surface(context, message.sender_id),
-                    None => {
-                        if dirty_glass
-                            && let Some(snapshot) =
-                                context.shared.lock().unwrap().iter_mut().find(|surface| {
-                                    surface.client_id == context.client_id
-                                        && surface.surface_id == message.sender_id
-                                })
-                        {
-                            snapshot.glass_regions = regions;
-                        }
-                    }
-                }
-                let target = context.presentation.load(Ordering::Acquire) + 1;
-                // A commit that changes nothing on screen still gets its
-                // callbacks: the compositor ticks a frame for them.
-                if !callbacks.is_empty() {
-                    const MAX_FRAME_SURFACES: usize = 256;
-                    let mut wanted = context.bell.frame_surfaces.lock().unwrap();
-                    if wanted.len() < MAX_FRAME_SURFACES {
-                        wanted.insert((context.client_id, surface_id));
-                    }
-                    drop(wanted);
-                    if !context.bell.frame_wanted.swap(true, Ordering::AcqRel) {
-                        context.bell.ring_compositor();
-                    }
-                }
-                context
-                    .pending_callbacks
-                    .extend(callbacks.into_iter().map(|id| (id, target)));
             }
             _ => return Err(protocol_error("invalid wl_surface opcode")),
         },
@@ -8601,6 +8592,225 @@ fn read_viewport_shm(
         }
     }
     Ok(Arc::from(out))
+}
+
+/// `wl_surface.commit`: applies the pending state of `surface_id`.
+fn commit_surface(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    surface_id: u32,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    // A new frame: the app may report one more tree change.
+    context.a11y.changed.remove(&surface_id);
+    let Some(Object::Surface {
+        attached,
+        role,
+        frame_callbacks,
+        glass_regions,
+        glass_dirty,
+        damage,
+    }) = objects.get_mut(&surface_id)
+    else {
+        return Err(protocol_error("commit of an unknown surface"));
+    };
+    let buffer_change = attached.take();
+    let committed_damage = damage.take();
+    let surface_role = *role;
+    let callbacks = std::mem::take(frame_callbacks);
+    let regions: Arc<[GlassRegion]> = Arc::from(glass_regions.as_slice());
+    let dirty_glass = std::mem::take(glass_dirty);
+    if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+        && !matches!(objects.get(&xdg), Some(Object::XdgSurface { .. }))
+    {
+        return Err(protocol_error("invalid surface role"));
+    }
+    let mut syncobj_acquire = None;
+    let mut syncobj_release = None;
+    for object in objects.values_mut() {
+        if let Object::SyncobjSurface {
+            surface,
+            acquire,
+            release,
+        } = object
+            && *surface == surface_id
+        {
+            syncobj_acquire = acquire.take();
+            syncobj_release = release.take();
+        }
+    }
+    let explicit_sync = match (syncobj_acquire, syncobj_release) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(protocol_error(
+                "syncobj acquire point without release point",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(protocol_error(
+                "syncobj release point without acquire point",
+            ));
+        }
+        (Some((acq_id, acq_tl, acq_pt)), Some((rel_id, rel_tl, rel_pt))) => {
+            if acq_id == rel_id && acq_pt == rel_pt {
+                return Err(protocol_error(
+                    "syncobj acquire and release points conflict",
+                ));
+            }
+            match buffer_change {
+                Some(Some(buf_id)) => match objects.get(&buf_id) {
+                    Some(Object::DmabufBuffer(dmabuf)) => {
+                        let fence = acq_tl.export_sync_file(acq_pt).ok().flatten();
+                        dmabuf.set_acquire_fence(fence);
+                        Some((rel_tl, rel_pt))
+                    }
+                    _ => {
+                        return Err(protocol_error("syncobj requires a dma-buf buffer"));
+                    }
+                },
+                _ => {
+                    return Err(protocol_error("syncobj points committed without a buffer"));
+                }
+            }
+        }
+    };
+    if let Some(region) = context.pending_input_regions.remove(&surface_id) {
+        match region {
+            Some(region) => context.input_regions.insert(surface_id, region),
+            None => context.input_regions.remove(&surface_id),
+        };
+        let shown = shown_input_region(context, surface_id);
+        if let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+            snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
+        }) {
+            snapshot.input_region = shown;
+        }
+    }
+    if let Some(requested) = context.feedback_requests.remove(&surface_id) {
+        // Updates not yet shown are superseded by this one.
+        let mut superseded = Vec::new();
+        context.feedback_queue.retain(|&(feedback, surface, _)| {
+            if surface == surface_id {
+                superseded.push(feedback);
+            }
+            surface != surface_id
+        });
+        for feedback in superseded {
+            discard_feedback(connection, objects, feedback)?;
+        }
+        let target = context.presentation.load(Ordering::Acquire) + 1;
+        context.feedback_queue.extend(
+            requested
+                .into_iter()
+                .map(|feedback| (feedback, surface_id, target)),
+        );
+    }
+    if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+        && let Some(toplevel) = xdg_toplevel_of(objects, xdg)
+        && let Some(Object::XdgToplevel { icon, .. }) = objects.get_mut(&toplevel)
+        && let Some(icon) = icon.take()
+    {
+        apply_toplevel_icon(context, surface_id, icon);
+    }
+    if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+        && let Some((toplevel, _)) = context.initial_configures.get(&xdg).copied()
+        && let Some(&Object::XdgToplevel {
+            maximized,
+            fullscreen,
+            ..
+        }) = objects.get(&toplevel)
+        && (maximized || fullscreen)
+    {
+        context.initial_configures.remove(&xdg);
+        configure_window(
+            connection, objects, toplevel, xdg, maximized, fullscreen, context,
+        )?;
+    }
+    if let Some(SurfaceRole::Xdg(xdg)) = surface_role
+        && let Some((toplevel, serial)) = context.initial_configures.remove(&xdg)
+    {
+        let transient = transient_of(objects, toplevel).0.is_some();
+        let (width, height, tiled) = {
+            let input = context.input.lock().unwrap();
+            if transient && !input.wm.is_phone() {
+                // Dialogs float at the size they choose.
+                (0, 0, false)
+            } else {
+                let (w, h) = configured_size_for_new_window(
+                    &input.wm,
+                    unpack_size(context.output_size.load(Ordering::Acquire)),
+                    (input.reserved_top, input.reserved_bottom),
+                    !context.server_decorated.contains(&toplevel),
+                );
+                let tiled = !input.wm.is_phone() && input.wm.layout_mode() == LayoutMode::Tiling;
+                (w, h, tiled)
+            }
+        };
+        let toplevel_version = match objects.get(&toplevel) {
+            Some(Object::XdgToplevel { version, .. }) => *version,
+            _ => 1,
+        };
+        let mut states = Vec::new();
+        if tiled && toplevel_version >= 2 {
+            for state in 5u32..=8 {
+                states.extend(state.to_ne_bytes());
+            }
+        }
+        connection.send(
+            toplevel,
+            0,
+            Arguments::new()
+                .int(width as i32)
+                .int(height as i32)
+                .array(&states),
+        )?;
+        connection.send(xdg, 0, Arguments::new().uint(serial))?;
+    }
+    match buffer_change {
+        // Pointer images are not shown; hand the buffer back.
+        Some(Some(buffer_id)) if surface_role == Some(SurfaceRole::Cursor) => {
+            connection.send(buffer_id, 0, Arguments::new())?;
+        }
+        Some(Some(buffer_id)) => commit_buffer(
+            objects,
+            buffer_id,
+            surface_id,
+            committed_damage,
+            connection,
+            surface_role,
+            regions,
+            explicit_sync,
+            context,
+        )?,
+        Some(None) => unmap_surface(context, surface_id),
+        None => {
+            if dirty_glass
+                && let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|surface| {
+                    surface.client_id == context.client_id && surface.surface_id == surface_id
+                })
+            {
+                snapshot.glass_regions = regions;
+            }
+        }
+    }
+    let target = context.presentation.load(Ordering::Acquire) + 1;
+    // A commit that changes nothing on screen still gets its
+    // callbacks: the compositor ticks a frame for them.
+    if !callbacks.is_empty() {
+        const MAX_FRAME_SURFACES: usize = 256;
+        let mut wanted = context.bell.frame_surfaces.lock().unwrap();
+        if wanted.len() < MAX_FRAME_SURFACES {
+            wanted.insert((context.client_id, surface_id));
+        }
+        drop(wanted);
+        if !context.bell.frame_wanted.swap(true, Ordering::AcqRel) {
+            context.bell.ring_compositor();
+        }
+    }
+    context
+        .pending_callbacks
+        .extend(callbacks.into_iter().map(|id| (id, target)));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12830,6 +13040,7 @@ mod tests {
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
+            wake_peers: false,
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
             initial_configures: HashMap::new(),
@@ -13513,6 +13724,83 @@ mod tests {
             })
             .collect();
         assert_eq!(keys, [30]);
+    }
+
+    #[test]
+    fn frames_and_pointer_motion_wake_only_the_clients_involved() {
+        let panel = Rect {
+            x: 0,
+            y: 560,
+            width: 800,
+            height: 40,
+        };
+        let server = test_server(vec![shell_surface(
+            1,
+            SurfaceKind::Panel,
+            panel,
+            vec![0xff00_0000; 800 * 40],
+        )]);
+        let app = server.bell.register(7).unwrap();
+        let shell = server.bell.register(SHELL_CLIENT).unwrap();
+        // A frame wakes the client waiting on it, once, and no one else.
+        server.bell.wait_for_frame(7);
+        server.presented();
+        assert!(app.drain());
+        assert!(!shell.drain());
+        server.presented();
+        assert!(!app.drain());
+        // Motion over the taskbar concerns the shell alone.
+        for x in [100.0, 120.0] {
+            server.forward_input(InputEvent::PointerMotion { x, y: 580.0 });
+            assert!(shell.drain());
+            server.input.lock().unwrap().queues.clear();
+        }
+        assert!(!app.drain());
+        // Other input still reaches everyone.
+        server.forward_input(InputEvent::Key {
+            key: 30,
+            pressed: true,
+        });
+        assert!(app.drain());
+        assert!(shell.drain());
+    }
+
+    #[test]
+    fn only_content_requests_skip_waking_peers() {
+        let objects = HashMap::from([
+            (1, Object::Display),
+            (
+                4,
+                Object::Surface {
+                    attached: None,
+                    role: None,
+                    frame_callbacks: Vec::new(),
+                    glass_regions: Vec::new(),
+                    glass_dirty: false,
+                    damage: None,
+                },
+            ),
+            (
+                15,
+                Object::Region {
+                    rectangles: Vec::new(),
+                },
+            ),
+        ]);
+        let request = |sender_id, opcode| Message {
+            sender_id,
+            opcode,
+            body: Vec::new(),
+            fds: Default::default(),
+        };
+        // attach, damage, frame, commit, damage_buffer; a region; sync.
+        for (sender, opcode) in [(4, 1), (4, 2), (4, 3), (4, 6), (4, 9), (15, 1), (1, 0)] {
+            assert!(content_only_request(&objects, &request(sender, opcode)));
+        }
+        // wl_surface.destroy, wl_display.get_registry, an unknown object.
+        for (sender, opcode) in [(4, 0), (1, 1), (99, 0)] {
+            assert!(!content_only_request(&objects, &request(sender, opcode)));
+        }
     }
 
     fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
@@ -15190,6 +15478,7 @@ mod tests {
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
+            wake_peers: false,
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
             initial_configures: HashMap::new(),
@@ -15267,6 +15556,7 @@ mod tests {
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
+            wake_peers: false,
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
             initial_configures: HashMap::new(),

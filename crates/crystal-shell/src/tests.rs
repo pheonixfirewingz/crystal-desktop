@@ -1581,24 +1581,18 @@ fn usage_panel_and_tray_auto_update_on_desktop() {
         .expect("open usage panel must reschedule refresh");
     assert_eq!(second, first + USAGE_REFRESH);
 
-    // Closing the panel keeps the 2-second tray refresh running on desktop.
+    // Closing the panel stops the 2-second refresh, on mains power too: the
+    // closed tray waits for the minute.
     let mut cx = UpdateCx::detached(TASKBAR);
     shell.update(Msg::UsageButton, &mut cx);
-    let closed_due = shell
-        .next_usage
-        .expect("desktop tray must keep refreshing when panel closes");
-    let mut cx = UpdateCx::detached(TASKBAR);
-    shell.on_deadline(closed_due, &mut cx);
-    assert_eq!(shell.next_usage, Some(closed_due + USAGE_REFRESH));
-
-    // On battery the closed tray waits for the minute instead.
-    if let Some(battery) = &mut shell.status.battery {
-        battery.charging = false;
-    }
     let due = shell.next_usage.unwrap();
     let mut cx = UpdateCx::detached(TASKBAR);
     shell.on_deadline(due, &mut cx);
     assert!(shell.next_usage.is_none());
+
+    if let Some(battery) = &mut shell.status.battery {
+        battery.charging = false;
+    }
     // The open panel stays live on battery.
     let mut cx = UpdateCx::detached(TASKBAR);
     shell.update(Msg::UsageButton, &mut cx);
