@@ -1,0 +1,18 @@
+[Unit]
+Description=Crystal login manager
+Documentation=file:///usr/share/doc/crystal/README.md
+After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/crystal/crystal-greeter
+Restart=always
+RestartSec=1
+RuntimeDirectory=crystal-greeter
+RuntimeDirectoryMode=0755
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+
+[Install]
+Alias=display-manager.service

@@ -42,7 +42,7 @@ still being migrated (`plan/build_prompts.md`).
   home bar, a card switcher, an iOS-style Settings, a Files drawer, and
   long-press action sheets. No workspaces and no floating windows.
 - **Apps:** Onyx (terminal), Lattice (files, with Windows 11-style groups
-  and full context menus), Refract (21 settings pages, laid out like macOS
+  and full context menus), Refract (22 settings pages, laid out like macOS
   System Settings), and Beryl (notes). Icons are simple Font Awesome Free
   glyphs.
 - **Budget:** at most 128 MB for Crystal itself on one 1080p screen, growing
@@ -59,7 +59,7 @@ Read more in `plan/`:
 | Document | Covers |
 |---|---|
 | `ui_design_spec.md` | Look, adaptive colors, glass, icons, taskbar, windows, notifications, phone layout, context menus, efficiency budget |
-| `settings_design_spec.md` | Refract: layout and all 21 pages |
+| `settings_design_spec.md` | Refract: layout and all 22 pages |
 | `lattice_design_spec.md` | Lattice: groups, menus, clipboard, drawer, desktop mode |
 | `tray_widgets_design_spec.md` | Quick Settings |
 | `onyx_design_spec.md` | Onyx |
@@ -222,7 +222,8 @@ session/install.sh            # release build into ~/.local/lib/crystal
 session/install.sh --system   # also add "Crystal" to the greeter (sudo)
 ```
 
-The greeter starts `~/.local/bin/crystal-session`, which runs the DRM
+The login manager (greetd, or Crystal's own below) starts
+`~/.local/bin/crystal-session`, which runs the DRM
 backend and logs to `~/.local/state/crystal/session.log` (the previous run is
 kept as `session.log.old`). Log out from Start › Power to return to the
 greeter. Re-run `session/install.sh` after changes and log in again.
@@ -234,6 +235,38 @@ The level is saved as `~/.local/lib/crystal/cpu-level`, and
 `crystal-session` refuses to start that install on a CPU without these
 instructions. `CRYSTAL_CPU_LEVEL=baseline session/install.sh` builds for any
 x86-64 CPU.
+
+### Login manager (crystal-greeter)
+
+`crystal-greeter` replaces greetd. It is a small root daemon
+(`crystal-greeter.service`, aliased to `display-manager.service`) that shows
+the login screen as an unprivileged system user (`crystal-greeter`, in a
+logind greeter session) running `crystal-comp --kiosk crystal-greeter --ui`
+on VT 1. It checks passwords through PAM (service `crystal-greeter`, with
+expired-password changes and any other prompts PAM asks), opens the session
+through `pam_systemd`, and starts the chosen `wayland-sessions` entry
+through the person's login shell. It remembers the last person and each
+person's session in `/var/lib/crystal-greeter/state`.
+
+- **Switching users:** Start › Power › Switch user locks the session and
+  opens the login screen on a free VT. Logging in as someone already logged
+  in returns to their VT; Back returns to the session that asked.
+- **Automatic login:** `autologin = USER` in `/etc/crystal/greeter.conf`,
+  set by Refract › Users & Accounts › Log in automatically (`sudo
+  crystal-greeter --set autologin USER|none`). It applies once per boot.
+- The daemon sleeps in `poll`; the only timer is the restart back-off of a
+  login screen that keeps crashing.
+
+```sh
+session/install.sh --greeter   # root-owned install in /usr/lib/crystal, PAM,
+                               # sysusers, the unit; prints how to switch
+sudo systemctl disable greetd.service && sudo systemctl enable crystal-greeter.service
+```
+
+Go back with `sudo systemctl disable crystal-greeter.service && sudo
+systemctl enable greetd.service`. The personal install
+(`~/.local/lib/crystal`) still wins over `/usr/lib/crystal` in
+`crystal-session`, so development builds keep working under it.
 
 **Accessibility consumers need a root-owned install.** The screen reader
 and the agent are spawned, and executables next to the compositor count as

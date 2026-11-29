@@ -139,33 +139,10 @@ pub enum Activity {
     Uninstalling,
 }
 
-/// A password buffer that overwrites its memory with zeroes when dropped and
-/// never formats its contents in `Debug`.
-pub struct SecretString(String);
-
-impl SecretString {
-    pub fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SecretString([redacted])")
-    }
-}
-
-impl Drop for SecretString {
-    fn drop(&mut self) {
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.iter_mut().for_each(|byte| *byte = 0);
-        std::hint::black_box(&bytes);
-    }
-}
+#[cfg(test)]
+use crate::admin::is_trusted_executable;
+pub use crate::admin::{SecretString, has_sudo};
+use crate::admin::{is_sudo_auth_error, resolve_trusted_binary};
 
 /// Returned when an operation needs an administrator password (either because
 /// the entered password was rejected or a system Flatpak needed elevation).
@@ -535,50 +512,6 @@ enum Job {
 enum ExecOutcome {
     Done(String),
     NeedsAuth(AuthRetry),
-}
-
-const TRUSTED_BIN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-
-/// Resolves a privileged executable strictly from root-owned, non-writable
-/// system binary directories so a user-controlled `$PATH` cannot hijack `sudo`,
-/// `pkexec`, or package managers.
-fn resolve_trusted_binary(name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.contains('/') {
-        return None;
-    }
-    for dir in TRUSTED_BIN_DIRS {
-        let candidate = PathBuf::from(dir).join(name);
-        if is_trusted_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_trusted_executable(path: &std::path::Path) -> bool {
-    let Ok(canonical) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    let Ok(meta) = std::fs::metadata(&canonical) else {
-        return false;
-    };
-    if !meta.is_file() || !crystal_sys::fs::is_executable(&meta) {
-        return false;
-    }
-    // The binary and its directory: a writable directory lets anyone swap
-    // the file.
-    canonical
-        .parent()
-        .and_then(|parent| std::fs::metadata(parent).ok())
-        .is_some_and(|parent| {
-            crystal_sys::fs::is_root_owned_and_protected(&meta)
-                && crystal_sys::fs::is_root_owned_and_protected(&parent)
-        })
-}
-
-/// Returns `true` when a trusted, root-owned `sudo` binary is available.
-pub fn has_sudo() -> bool {
-    resolve_trusted_binary("sudo").is_some()
 }
 
 fn now_unix_secs() -> u64 {
@@ -1062,16 +995,6 @@ fn run_streaming(
     let mut cmd = Command::new(program);
     cmd.args(args);
     run_command_streaming(&mut cmd, None, progress, waker)
-}
-
-fn is_sudo_auth_error(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    !lower.contains("sudoers")
-        && (lower.contains("incorrect password")
-            || lower.contains("sorry, try again")
-            || lower.contains("a password is required")
-            || lower.contains("no password was provided")
-            || lower.contains("authentication failure"))
 }
 
 fn is_polkit_auth_error(stderr: &str) -> bool {

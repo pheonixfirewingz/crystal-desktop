@@ -1,0 +1,124 @@
+//! The greeter's messages: a little-endian `u32` length, then UTF-8 fields
+//! separated by `\x1f` (unit separator), which no user name, prompt, or
+//! password typed at a login screen contains.
+
+use std::io::{self, Read, Write};
+
+/// Largest message accepted.
+pub const MAX_MESSAGE: usize = 16 * 1024;
+const SEPARATOR: char = '\u{1f}';
+
+pub fn encode(fields: &[&str]) -> io::Result<Vec<u8>> {
+    if fields.iter().any(|field| field.contains(SEPARATOR)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "separator in a field",
+        ));
+    }
+    let body = fields.join(&SEPARATOR.to_string());
+    if body.len() > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "message too long",
+        ));
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body.as_bytes());
+    Ok(out)
+}
+
+pub fn send(stream: &mut impl Write, fields: &[&str]) -> io::Result<()> {
+    let mut bytes = encode(fields)?;
+    let result = stream.write_all(&bytes);
+    // Answers may carry a password.
+    bytes.fill(0);
+    result
+}
+
+/// Collects messages from a non-blocking stream as bytes arrive.
+#[derive(Default)]
+pub struct Reader {
+    buffer: Vec<u8>,
+}
+
+impl Reader {
+    /// Reads what is available; returns the whole messages and whether the
+    /// peer closed. Malformed input is an error.
+    pub fn read(&mut self, stream: &mut impl Read) -> io::Result<(Vec<Vec<String>>, bool)> {
+        let mut chunk = [0u8; 4096];
+        let mut closed = false;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.buffer.extend_from_slice(&chunk[..n]);
+                    if self.oversized() {
+                        return Err(too_long());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut messages = Vec::new();
+        while let Some(len) = self.complete() {
+            let body: Vec<u8> = self.buffer.drain(..4 + len).skip(4).collect();
+            let text = String::from_utf8(body)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message is not UTF-8"))?;
+            messages.push(text.split(SEPARATOR).map(str::to_owned).collect());
+        }
+        if self.oversized() {
+            return Err(too_long());
+        }
+        Ok((messages, closed))
+    }
+
+    fn length(&self) -> Option<usize> {
+        Some(u32::from_le_bytes(self.buffer.get(..4)?.try_into().ok()?) as usize)
+    }
+
+    fn oversized(&self) -> bool {
+        self.length().is_some_and(|len| len > MAX_MESSAGE)
+    }
+
+    fn complete(&self) -> Option<usize> {
+        let len = self.length()?;
+        (len <= MAX_MESSAGE && self.buffer.len() >= 4 + len).then_some(len)
+    }
+}
+
+fn too_long() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "message too long")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_messages() {
+        let mut bytes = Vec::new();
+        send(&mut bytes, &["login", "ada", "crystal"]).unwrap();
+        send(&mut bytes, &["answer", "pass word"]).unwrap();
+        assert!(encode(&["a\u{1f}b"]).is_err());
+        let mut collect = Reader::default();
+        let mut half = &bytes[..6];
+        let (messages, closed) = collect.read(&mut half).unwrap();
+        assert!(messages.is_empty() && closed);
+        let mut collect = Reader::default();
+        let mut whole = &bytes[..];
+        let (messages, closed) = collect.read(&mut whole).unwrap();
+        assert_eq!(
+            messages,
+            [vec!["login", "ada", "crystal"], vec!["answer", "pass word"]]
+        );
+        assert!(closed);
+        let mut huge = &u32::MAX.to_le_bytes()[..];
+        assert!(Reader::default().read(&mut huge).is_err());
+    }
+}

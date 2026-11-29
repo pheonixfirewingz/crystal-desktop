@@ -61,16 +61,21 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn entry(path: PathBuf, directory: bool) -> RecentFile {
+/// The folder name shown under a file ("Home", "Documents").
+pub fn folder_label(path: &Path) -> String {
     let home = home();
-    let folder = match path.parent() {
+    match path.parent() {
         Some(parent) if Some(parent) == home.as_deref() => "Home".to_owned(),
         Some(parent) => parent.file_name().map_or_else(
             || "/".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         ),
         None => String::new(),
-    };
+    }
+}
+
+fn entry(path: PathBuf, directory: bool) -> RecentFile {
+    let folder = folder_label(&path);
     RecentFile {
         name: path
             .file_name()

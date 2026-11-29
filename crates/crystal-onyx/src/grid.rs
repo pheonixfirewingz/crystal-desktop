@@ -3,7 +3,8 @@
 //! per-row damage tracking.
 
 use crate::terminal::{
-    ATTR_BOLD, ATTR_DIM, ATTR_INVERSE, DEFAULT_COLOR, SearchMatch, Terminal, VisibleRow,
+    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_INVERSE, ATTR_STRIKE, ATTR_UNDERLINE, CursorShape,
+    DEFAULT_COLOR, SearchMatch, Terminal, VisibleRow, WIDE_SPACER,
 };
 use crystal_renderer::{Canvas, FontFace, Rect as RendererRect};
 use crystal_ui::event::Breakpoint;
@@ -33,6 +34,7 @@ pub struct TerminalGrid {
     pub cell_size: Size,
     pub visible_rows: Vec<VisibleRow>,
     pub cursor: Option<(usize, usize)>,
+    pub cursor_shape: CursorShape,
     pub selection: Option<((u64, usize), (u64, usize))>,
     pub search_query: Option<Arc<str>>,
     pub active_match: Option<SearchMatch>,
@@ -55,6 +57,7 @@ impl TerminalGrid {
             cell_size,
             visible_rows,
             cursor: terminal.visible_cursor(),
+            cursor_shape: terminal.cursor_shape,
             selection,
             search_query,
             active_match,
@@ -87,7 +90,7 @@ impl CustomWidget for TerminalGrid {
         if row_count == 0 {
             return CustomDiff::None;
         }
-        let cursor_changed = self.cursor != other.cursor;
+        let cursor_changed = self.cursor != other.cursor || self.cursor_shape != other.cursor_shape;
         let query_changed = self.search_query != other.search_query;
         let active_changed = self.active_match != other.active_match;
         let old_query_lc = self
@@ -211,6 +214,12 @@ impl CustomWidget for TerminalGrid {
             .line_height
             .max((f32::from(pixel_size) * TERM_LINE_HEIGHT_MULT).round() as i32)
             .max(1);
+        // Decoration lines sit on the glyphs' baseline, matching draw_run.
+        let line_px = (i32::from(pixel_size) / 12).max(1);
+        let baseline_px = (cell_h_px - metrics.line_height) / 2 + metrics.baseline;
+        let underline_px = (baseline_px + line_px).min(cell_h_px - line_px);
+        let strike_px = baseline_px - metrics.ascender * 3 / 10;
+        let block_cursor = self.cursor_shape == CursorShape::Block;
 
         let origin_x_px = scale.to_physical_f32(rect.x + GRID_PADDING.left).round() as i32;
         let origin_y_px = scale.to_physical_f32(rect.y + GRID_PADDING.top).round() as i32;
@@ -280,7 +289,7 @@ impl CustomWidget for TerminalGrid {
             for col in 0..=self.columns {
                 let cell_bg = if col < self.columns {
                     let cell = vrow.cells.cell_at(col);
-                    let is_cursor = self.cursor == Some((col, r));
+                    let is_cursor = block_cursor && self.cursor == Some((col, r));
                     let inverse = (cell.attrs & ATTR_INVERSE) != 0;
                     let bg_idx = if inverse { cell.fg } else { cell.bg };
                     if is_cursor {
@@ -313,6 +322,26 @@ impl CustomWidget for TerminalGrid {
                     bg_span_start = col;
                     bg_span_color = cell_bg;
                 }
+            }
+
+            if !block_cursor
+                && let Some((col, cursor_row)) = self.cursor
+                && cursor_row == r
+            {
+                let thickness = (line_px * 2).max(2);
+                let (y, width, height) = match self.cursor_shape {
+                    CursorShape::Bar => (row_y_px, thickness, cell_h_px),
+                    _ => (row_y_px + cell_h_px - thickness, cell_w_px, thickness),
+                };
+                canvas.blend(
+                    RendererRect {
+                        x: origin_x_px + col as i32 * cell_w_px,
+                        y,
+                        width: width as u32,
+                        height: height as u32,
+                    },
+                    tokens.accent,
+                );
             }
 
             if let Some((s0, s1)) = sel_span {
@@ -350,10 +379,14 @@ impl CustomWidget for TerminalGrid {
             glyph_runs.clear();
             for col in 0..self.columns {
                 let cell = vrow.cells.cell_at(col);
-                if cell.character == ' ' || cell.character == '\0' {
+                if cell.attrs & ATTR_HIDDEN != 0 {
                     continue;
                 }
-                let is_cursor = self.cursor == Some((col, r));
+                let decorated = cell.attrs & (ATTR_UNDERLINE | ATTR_STRIKE) != 0;
+                if !decorated && (cell.character == ' ' || cell.character == WIDE_SPACER) {
+                    continue;
+                }
+                let is_cursor = block_cursor && self.cursor == Some((col, r));
                 let inverse = (cell.attrs & ATTR_INVERSE) != 0;
                 let bold = (cell.attrs & ATTR_BOLD) != 0;
                 let dim = (cell.attrs & ATTR_DIM) != 0;
@@ -367,6 +400,22 @@ impl CustomWidget for TerminalGrid {
                 };
                 if dim && !is_cursor {
                     color = with_alpha_factor(color, 0.65);
+                }
+                for (flag, offset) in [(ATTR_UNDERLINE, underline_px), (ATTR_STRIKE, strike_px)] {
+                    if cell.attrs & flag != 0 {
+                        canvas.blend(
+                            RendererRect {
+                                x: origin_x_px + col as i32 * cell_w_px,
+                                y: row_y_px + offset,
+                                width: cell_w_px as u32,
+                                height: line_px as u32,
+                            },
+                            color,
+                        );
+                    }
+                }
+                if cell.character == ' ' || cell.character == WIDE_SPACER {
+                    continue;
                 }
                 glyph_runs
                     .entry((color, bold))

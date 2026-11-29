@@ -810,6 +810,7 @@ mod tests {
 pub mod bluez;
 mod bus;
 pub mod nm;
+pub mod power_profiles;
 pub mod system;
 mod value;
 pub use bluez::{Bluetooth, BluetoothDevice};

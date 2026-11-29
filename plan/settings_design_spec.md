@@ -33,6 +33,7 @@ The sidebar sits on the full window glass with no fill of its own. A 1px
 | Power | Storage | hard drive, `text 2` |
 | Input | Keyboard | keyboard, `text 2` |
 | Input | Mouse & Touchpad | mouse, `text 2` |
+| Input | Printers & Scanners | printer, `text 2` |
 | People | Users & Accounts | two people, violet |
 | People | Privacy & Security | shield, blue |
 | System | Date & Time | clock, `text 2` |
@@ -79,8 +80,12 @@ and where it matters, how the setting saves energy.
 - **Wi-Fi** switch (shared with Quick Settings), then the current network:
   name, "Connected · Wi-Fi 6 · Secured", and a check.
 - **Networks** in range: signal bars (four steps), name, "Saved" or band,
-  and a lock for secured networks. Clicking one joins it. Then **Other
-  network…** with a Join button.
+  and a lock for secured networks. Clicking one joins it: a password
+  dialog for WPA2/WPA3 personal, a sign-in form (user name, password, and an
+  optional server domain that turns on certificate checks, PEAP or TTLS)
+  for WPA-Enterprise. Then **Other network…** with a Join button: the
+  name and its security (WPA2, WPA3, Enterprise, None), then the password
+  or sign-in.
 - **Ask to join new networks** (switch) and **Known networks** (count).
 - Footnote: Crystal scans only while this page or Quick Settings is open,
   never in the background.
@@ -181,6 +186,13 @@ and where it matters, how the setting saves energy.
 - **Usage by app** over 24 hours: glyph, name, a usage bar, and a
   percentage. "Crystal desktop" is listed too, with the Crystal logo.
 - **Wakeups when idle** and **Clock**.
+- **Power mode** (power-profiles-daemon or TuneD, when installed). Power
+  saver switches it to the saving mode and back.
+- **Lid closed on battery** and **Lid closed when plugged in** (Sleep,
+  Sleep then hibernate, Hibernate, Lock the screen, Shut down, Do nothing;
+  only what the machine can do), and **Hibernate after** (30 minutes to 3
+  hours) while Sleep then hibernate is chosen. They write logind and
+  sleep drop-ins and ask for an administrator password.
 
 ### Storage
 - Hero: used and free space with a segmented bar (Apps, Documents,
@@ -199,15 +211,27 @@ and where it matters, how the setting saves energy.
   between workspaces**.
 
 ### Users & Accounts
-- Hero: avatar, name, role. **Password** (Change…), **Log in
-  automatically**.
-- **Guest user** (wiped at log out) and **Other users** (Add user…).
+- Hero: avatar (the account picture, else the initial), name, role
+  (Administrator or Standard account).
+- **Picture** (Change…, a PNG, also shown on the login screen),
+  **Password** (Change…: current, new, and again), **Log in
+  automatically** (needs Crystal's login manager).
+- **Guest user** (wiped at log out).
+- **Other users**: each with its picture, name, role and user name,
+  Password…, Make admin/Make standard, and a remove button; then Add
+  user… (full name, user name, password twice, Administrator). Footnote:
+  changing other accounts asks for an administrator password, and a
+  removed account's files stay.
 
 ### Privacy & Security
 - **Screen lock** delay, **Require password after sleep**, **Firewall**,
-  **Disk encryption**.
+  **Disk encryption** (On · LUKS2, Off) for the system, home, and swap
+  volumes, and **Disk password** (Change…: your password, the current disk
+  password, the new one twice).
 - **Location services**, **Camera**, and **Microphone**, each listing which
-  apps have asked. Footnote: apps must ask first.
+  apps have asked, with a switch to allow or deny and Forget (ask again).
+  Footnote: apps must ask first.
+- **Search files in Start** (File names, Names and contents, Off).
 - **Share diagnostics** (off). Footnote: Crystal sends nothing unless you
   turn this on.
 
@@ -224,6 +248,19 @@ and where it matters, how the setting saves energy.
 ### Default Apps
 - **Terminal**, **Files**, **Text editor**, **Web browser**, each with its
   glyph and a select of installed apps that can handle it.
+- **Images**, **PDF documents**, **Video**, **Music**, **Mail**,
+  **Calendar**, and **Calculator**: a select of installed apps, or Get
+  *App* for Crystal's recommendation from Flathub (Loupe, Papers, Showtime,
+  Decibels, Thunderbird, GNOME Calendar, GNOME Calculator), installed for
+  this user and made the default. Defaults go to `mimeapps.list`.
+
+### Printers & Scanners
+- **Printers** from CUPS: name, state (Ready, Printing, Paused), Default,
+  model; Make default, Test page, Pause/Resume, and remove. Refresh and
+  **Add printer…** (printers CUPS finds on the network and USB, or an
+  address), set up driverless (IPP Everywhere).
+- **Print queue**: each waiting document with Cancel.
+- **Scanners** (SANE) with Scan, saved to Pictures as PNG.
 
 ### Software Update
 - Hero: update glyph, "Crystal 0.1.1 is ready", size. **Restart now** and

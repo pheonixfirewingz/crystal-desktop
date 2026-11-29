@@ -212,6 +212,19 @@ impl<M: Clone> Prompt<M> {
     /// Renders the modal prompt at entrance progress `0.0..=1.0` (ramping scrim
     /// opacity and gliding the card 14px into place).
     pub fn view_animated(self, viewport: Size, breakpoint: Breakpoint, progress: f32) -> Node<M> {
+        self.view_with(viewport, breakpoint, progress, Vec::new())
+    }
+
+    /// [`Self::view_animated`] with `extra` rows below the field, such as
+    /// more labelled fields ([`prompt_field`]) or a switch row, for a form
+    /// that needs several answers at once.
+    pub fn view_with(
+        self,
+        viewport: Size,
+        breakpoint: Breakpoint,
+        progress: f32,
+        extra: Vec<Node<M>>,
+    ) -> Node<M> {
         let progress = progress.clamp(0.0, 1.0);
         let width = (viewport.width - 16.0).max(0.0);
         let (width, y) = if breakpoint == Breakpoint::Compact {
@@ -229,17 +242,9 @@ impl<M: Clone> Prompt<M> {
             ));
         }
         if let Some(field) = self.field {
-            children.push(
-                Node::panel_box(
-                    PanelBox::new(field.glass(WidgetGlass::None).fill_width().fill_height())
-                        .with_background(ColorToken::Window2)
-                        .with_border(ColorToken::Accent)
-                        .with_radii(Radii::uniform(8.0)),
-                )
-                .height_px(36.0)
-                .fill_width(),
-            );
+            children.push(field_box(field, true));
         }
+        children.extend(extra);
         let mut buttons = vec![Node::button(
             Button::new(self.cancel.0.as_str()).on_click(self.cancel.1.clone()),
         )];
@@ -269,6 +274,38 @@ impl<M: Clone> Prompt<M> {
             .with_align(Align::Stretch, Align::Stretch),
         )
     }
+}
+
+fn field_box<M: Clone>(field: Node<M>, focused: bool) -> Node<M> {
+    Node::panel_box(
+        PanelBox::new(field.glass(WidgetGlass::None).fill_width().fill_height())
+            .with_background(ColorToken::Window2)
+            .with_border(if focused {
+                ColorToken::Accent
+            } else {
+                ColorToken::Edge
+            })
+            .with_radii(Radii::uniform(8.0)),
+    )
+    .height_px(36.0)
+    .fill_width()
+}
+
+/// A labelled text field for [`Prompt::view_with`]. Only the focused field
+/// gets the accent border.
+pub fn prompt_field<M: Clone>(label: &str, field: Node<M>, focused: bool) -> Node<M> {
+    Node::column(
+        Column::new(vec![
+            Node::label(
+                Label::new(label)
+                    .secondary()
+                    .with_style(TextStyle::body().with_size(12.0)),
+            ),
+            field_box(field, focused),
+        ])
+        .with_gap(4.0),
+    )
+    .fill_width()
 }
 
 pub const OSD_DURATION: Duration = Duration::from_millis(1100);

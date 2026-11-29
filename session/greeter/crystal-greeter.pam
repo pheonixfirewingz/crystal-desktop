@@ -1,0 +1,6 @@
+#%PAM-1.0
+# Logging in at the Crystal login screen.
+auth       include      login
+account    include      login
+password   include      login
+session    include      login

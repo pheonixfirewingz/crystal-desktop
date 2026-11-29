@@ -50,7 +50,9 @@ pub use notification::{
     CardStyle, NotificationContent, empty_state, empty_state_with_hint, notification_card,
     notification_stack, pill_button, text_button,
 };
-pub use overlays::{Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip};
+pub use overlays::{
+    Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field,
+};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
 pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabStyle, Tabs};
 

@@ -118,6 +118,10 @@ const SYS_FCNTL: usize = 72;
 const SYS_GETUID: usize = 102;
 const SYS_GETGID: usize = 104;
 const SYS_SETSID: usize = 112;
+const SYS_SETRESUID: usize = 117;
+const SYS_SETRESGID: usize = 119;
+const SYS_SETGROUPS: usize = 116;
+const SYS_CHDIR: usize = 80;
 const SYS_STATFS: usize = 137;
 const SYS_PRCTL: usize = 157;
 const SYS_SCHED_SETAFFINITY: usize = 203;
@@ -647,6 +651,31 @@ pub unsafe fn fcntl(fd: i32, command: i32, arg: usize) -> io::Result<i32> {
 pub unsafe fn setsid() -> io::Result<i32> {
     // SAFETY: forwarded to `SYS_setsid`.
     cvt_i32(unsafe { syscall0(SYS_SETSID) })
+}
+
+/// Raw `setgroups`: affects only the calling thread, which is all a
+/// freshly forked child has.
+pub unsafe fn setgroups(groups: &[u32]) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_setgroups` with the slice's length and pointer.
+    cvt_syscall(unsafe { syscall2(SYS_SETGROUPS, groups.len(), groups.as_ptr() as usize) })
+        .map(|_| ())
+}
+
+pub unsafe fn setresgid(gid: u32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_setresgid` (real, effective, saved).
+    cvt_syscall(unsafe { syscall3(SYS_SETRESGID, gid as usize, gid as usize, gid as usize) })
+        .map(|_| ())
+}
+
+pub unsafe fn setresuid(uid: u32) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_setresuid` (real, effective, saved).
+    cvt_syscall(unsafe { syscall3(SYS_SETRESUID, uid as usize, uid as usize, uid as usize) })
+        .map(|_| ())
+}
+
+pub unsafe fn chdir(path: *const c_char) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_chdir`.
+    cvt_syscall(unsafe { syscall1(SYS_CHDIR, path as usize) }).map(|_| ())
 }
 
 pub unsafe fn statfs(path: *const c_char, buf: *mut Statfs) -> io::Result<()> {

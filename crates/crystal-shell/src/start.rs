@@ -103,6 +103,8 @@ pub enum Item {
     Action(Action),
     /// A recent file, by index into [`StartState::recent`].
     Recent(usize),
+    /// A file search hit, by index into the search's hits.
+    File(usize),
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +115,8 @@ pub struct StartState {
     pub recent: Vec<RecentFile>,
     /// Whether Start is showing the scrollable "All apps" list.
     pub all_apps: bool,
+    /// File search, when `desktop_search` is on.
+    pub files: Option<crate::search::Search>,
 }
 
 impl StartState {
@@ -122,6 +126,16 @@ impl StartState {
         self.selection = None;
         self.all_apps = false;
         self.recent = recent::recent_files();
+        if let Some(files) = &mut self.files {
+            files.clear();
+        }
+    }
+
+    /// Asks the file search for the current query.
+    fn search_files(&mut self) {
+        if let Some(files) = &mut self.files {
+            files.start(&self.query);
+        }
     }
 
     fn searching(&self) -> bool {
@@ -186,6 +200,16 @@ impl StartState {
                     .filter(|(_, file)| file.name.to_lowercase().contains(&query))
                     .map(|(index, _)| Item::Recent(index)),
             );
+            if let Some(files) = &self.files {
+                items.extend(
+                    files
+                        .hits
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, hit)| !self.recent.iter().any(|r| r.path == hit.path))
+                        .map(|(index, _)| Item::File(index)),
+                );
+            }
             return items;
         }
         if self.all_apps {
@@ -246,12 +270,14 @@ impl StartState {
             self.all_apps = false;
             self.query.push(character);
             self.selection = Some(0);
+            self.search_files();
         }
     }
 
     pub fn backspace(&mut self) {
         self.query.pop();
         self.selection = self.searching().then_some(0);
+        self.search_files();
     }
 }
 
@@ -345,6 +371,25 @@ fn result_row(shell: &Shell, item: Item, selected: bool) -> Node<Msg> {
                 selected,
                 msg,
             )
+        }
+        Item::File(index) => {
+            let Some(hit) = shell.start.files.as_ref().and_then(|f| f.hits.get(index)) else {
+                return Node::column(Column::new(Vec::new()));
+            };
+            let file = RecentFile {
+                name: hit.name.clone(),
+                folder: recent::folder_label(&hit.path),
+                path: hit.path.clone(),
+                directory: hit.directory,
+            };
+            let detail = if hit.by_contents {
+                format!("Contains the words · {}", file.folder)
+            } else if hit.directory {
+                format!("Folder · {}", file.folder)
+            } else {
+                format!("File · {}", file.folder)
+            };
+            list_row(file_icon(file.icon()), &file.name, &detail, selected, msg)
         }
     }
 }

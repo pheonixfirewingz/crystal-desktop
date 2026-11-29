@@ -271,6 +271,28 @@ pub fn iso_utc(timestamp: u64) -> String {
     )
 }
 
+/// Total size of the files under `path` (links are not followed).
+pub fn directory_size(path: &Path) -> u64 {
+    fn walk(path: &Path, depth: usize) -> u64 {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if meta.is_file() {
+            return meta.len();
+        }
+        if !meta.is_dir() || depth > 64 {
+            return 0;
+        }
+        fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| walk(&entry.path(), depth + 1))
+            .sum()
+    }
+    walk(path, 0)
+}
+
 pub fn format_size(size: u64) -> String {
     if size >= 1024 * 1024 * 1024 {
         format!("{} GB", size / (1024 * 1024 * 1024))

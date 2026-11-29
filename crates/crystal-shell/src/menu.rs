@@ -31,31 +31,50 @@ fn item(icon: IconName, label: &str, action: Action) -> MenuAction<Action> {
     MenuAction::new(label, Some(icon), action)
 }
 
-pub fn power() -> MenuSpec<Action> {
-    MenuSpec::new(vec![
+/// The power menu; `switch_user` adds Switch user when Crystal's login
+/// manager runs.
+pub fn power(switch_user: bool) -> MenuSpec<Action> {
+    let mut items = vec![
         item(IconName::Lock, "Lock", Action::Power(Power::Lock)).into(),
         item(IconName::Moon, "Sleep", Action::Power(Power::Sleep)).into(),
         MenuItem::Separator,
-        item(
-            IconName::RightFromBracket,
-            "Log out",
-            Action::Power(Power::LogOut),
-        )
-        .into(),
-        item(
-            IconName::RotateLeft,
-            "Restart",
-            Action::Power(Power::Restart),
-        )
-        .into(),
-        item(
-            IconName::PowerOff,
-            "Shut down",
-            Action::Power(Power::ShutDown),
-        )
-        .destructive()
-        .into(),
-    ])
+    ];
+    if switch_user {
+        items.push(
+            item(
+                IconName::UserGroup,
+                "Switch user",
+                Action::Power(Power::SwitchUser),
+            )
+            .into(),
+        );
+    }
+    MenuSpec::new(
+        items
+            .into_iter()
+            .chain([
+                item(
+                    IconName::RightFromBracket,
+                    "Log out",
+                    Action::Power(Power::LogOut),
+                )
+                .into(),
+                item(
+                    IconName::RotateLeft,
+                    "Restart",
+                    Action::Power(Power::Restart),
+                )
+                .into(),
+                item(
+                    IconName::PowerOff,
+                    "Shut down",
+                    Action::Power(Power::ShutDown),
+                )
+                .destructive()
+                .into(),
+            ])
+            .collect(),
+    )
     .with_header("Power", IconName::PowerOff)
 }
 

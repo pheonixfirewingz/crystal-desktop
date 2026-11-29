@@ -51,6 +51,7 @@ Native syscall names refer to `LUNA_SYSCALL_*` in
 | `fs::FileExt` (`read_exact_at`, `write_all_at`) | inner (SHM reads), nested (damage copies) | `pread`/`pwrite` | `IO_SUBMIT` with `IoOpcode::Read`/`Write`, an explicit `offset`, and no `io_flags::CURRENT_OFFSET` | Available natively; libc `pread`/`pwrite` not listed in the profile |
 | `fs::is_socket` | shell, refract (wpa_supplicant discovery) | `FileTypeExt::is_socket` | `object_kind::SOCKET` in `ObjectMetadata` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`) | Metadata kind exists; filesystem-named sockets do not |
 | `fs::is_executable`, `fs::set_executable` | lattice (running programs and AppImages) | `PermissionsExt::mode` (`& 0o111`), `chmod` adding `x` where `r` is set | `ObjectMetadata::mode` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`); no mode update | **Gap:** mode is readable, but no syscall changes it |
+| `fs::set_mode`, `fs::chown` | greeter (its socket, and the login screen's config) | `chmod`, `chown` | Mode and owner updates on filesystem objects | **Gap:** no syscall changes mode or owner |
 | `fs::symlink` | lattice (copying, and moving across filesystems, trees that hold symbolic links) | `std::os::unix::fs::symlink` (`symlink(2)`) | Filesystem symbolic-link creation | **Gap:** no symbolic-link creation syscall yet |
 | `fs::is_root_owned_and_protected` | refract (trusting `sudo`, `pkexec`, and package managers only from root-owned, non-writable paths) | `MetadataExt::uid() == 0` and `mode() & 0o022 == 0` | Owner and mode in `ObjectMetadata` (`OBJECT_QUERY`, `object_property::BASIC_METADATA`) | **Gap:** not reported through `std::fs::Metadata` yet |
 | `fs::statvfs` | refract (Storage panel capacity and mounted volumes) | `statvfs(2)` | Filesystem capacity query (total, free, and available bytes for a path) | **Gap:** no filesystem capacity query syscall yet |
@@ -64,7 +65,7 @@ Native syscall names refer to `LUNA_SYSCALL_*` in
 | `pipe::nonblocking_read_pipe` | client (clipboard/DnD transfers) | `pipe2(O_CLOEXEC)` + `fcntl(F_SETFL, O_NONBLOCK)` on the read end | `OBJECT_CREATE(create_kind::PIPE)` → `ObjectCreateResult`, `DESCRIPTOR_INSTALL` with `CLOSE_ON_EXEC`. Nonblocking mode needs a `FILE_STATUS` flag | Pipes available; **gap:** `file_status_flags` defines only `APPEND`, so there is no nonblocking flag |
 | `process::spawn`, `process::spawn_with_fd` | comp (children with unblocked signal mask; shell socket inherited as fd 3) | `Command::pre_exec` + `pthread_sigmask(SIG_SETMASK)` (+ `dup2`) | `TASK_CREATE(task_operation::SPAWN_PROCESS, task_flags::INHERIT_HANDLES)` after `DESCRIPTOR_CONTROL(DUPLICATE_TO)` places the handle at descriptor 3 | Primitives available; CPL3 routing is still Bash-specific (see the profile's `remaining_gaps`) |
 | `process::user_id` | dbus (`AUTH EXTERNAL`) | `getuid` | `OBJECT_QUERY(Handle::SELF, object_property::TASK_CREDENTIALS)` → `TaskCredentials` | Available (v1 reports the single root subject) |
-| `pty::Pty::{spawn, master, resize}` + `Drop` | onyx | `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`, `fork`, `setsid`, `TIOCSCTTY`, `dup2`, `execvp`, `TIOCSWINSZ`, `kill(SIGHUP)`, `waitpid(WNOHANG)` | A PTY object pair over the kernel line discipline (`luna-kernel/src/term/pty.rs`); `TASK_CREATE` (`FORK_PROCESS` + `REPLACE_IMAGE`, or `SPAWN_PROCESS`); session and controlling-terminal assignment (`TASK_SESSION`, `TERMINAL_FOREGROUND_GROUP`); `OBJECT_QUERY(SET, TERMINAL_WINDOW_SIZE)`; `SIGNAL_CONTROL` to send `SIGHUP`; and a `WAIT_SET` `WAIT_ONE` on the task handle with `wait_flags::NONBLOCK` to reap it | **Gap:** the line discipline exists, but there is no user-visible PTY allocation (`posix_openpt`/`ptsname`) or `TIOCSCTTY` equivalent |
+| `pty::Pty::{spawn, master, resize, wait, exit_notifier}` + `Drop` | onyx, refract and lattice (password prompts) | `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`, `fork`, `setsid`, `TIOCSCTTY`, `dup2`, `execvp`, `TIOCSWINSZ`, `kill(SIGHUP)`, `waitpid(WNOHANG)`, blocking `wait4` for `wait`, `pidfd_open` for `exit_notifier` | A PTY object pair over the kernel line discipline (`luna-kernel/src/term/pty.rs`); `TASK_CREATE` (`FORK_PROCESS` + `REPLACE_IMAGE`, or `SPAWN_PROCESS`); session and controlling-terminal assignment (`TASK_SESSION`, `TERMINAL_FOREGROUND_GROUP`); `OBJECT_QUERY(SET, TERMINAL_WINDOW_SIZE)`; `SIGNAL_CONTROL` to send `SIGHUP`; and a `WAIT_SET` `WAIT_ONE` on the task handle with `wait_flags::NONBLOCK` to reap it | **Gap:** the line discipline exists, but there is no user-visible PTY allocation (`posix_openpt`/`ptsname`) or `TIOCSCTTY` equivalent |
 | `watch::DirectoryWatcher::{new, changed}` | config (live `config.json` reload) | `inotify_init1(IN_NONBLOCK \| IN_CLOEXEC)` watching `IN_CLOSE_WRITE \| IN_MOVED_TO \| IN_CREATE` | A directory change-notification object that reports `wait_events::READABLE` in a `WAIT_SET` | **Gap:** no change notification. Interim fallback: poll `OBJECT_TIMESTAMPS`/`BASIC_METADATA` |
 | `uevent::UeventSocket::{open, read}`, `uevent::parse` | shell (battery and backlight changes for the taskbar and Quick Settings) | `socket(AF_NETLINK, SOCK_DGRAM \| SOCK_NONBLOCK \| SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT)` bound to group 1, nonblocking datagram reads | A device event stream (power-supply and backlight changes) that reports `wait_events::READABLE` in a `WAIT_SET` | **Gap:** no device event stream. Interim fallback: the shell samples battery and backlight once a minute on the clock boundary |
 | `time::local_time` | shell (panel clock and date) | `time` + `localtime_r` | `OBJECT_QUERY(Handle::SYSTEM_CLOCK, CLOCK_SAMPLE)` with `clock_kind::REALTIME`, then libc `localtime_r` | Available, but libc v1 provides UTC only (no timezone database) |
@@ -197,6 +198,22 @@ power-transition syscalls.
 `auth::{current_username, verify_password}` resolves the active user via
 `getpwuid_r` and verifies passwords through runtime-loaded `libpam.so.0` for
 the compositor's built-in lock screen. LunaOS needs a user credential check.
+
+`session::{Pam, user, spawn, release_tty, free_vt, activate_vt, active_vt}`
+serves `crystal-greeter`, the display manager. `Pam` is a whole Linux-PAM
+transaction (authenticate, account, expired-password change, credentials,
+and the session `pam_systemd` registers with logind) over runtime-loaded
+`libpam.so.0`. `user` resolves a user and their supplementary groups through
+glibc NSS (`getpwnam_r`, `getgrouplist`) in the parent. `spawn` forks a
+session process that only makes direct system calls before `exec`: `setsid`,
+the VT as controlling terminal (`TIOCSCTTY`), raw `setgroups`/`setresgid`/
+`setresuid` (one thread after fork, so no glibc set*id broadcast is needed),
+and `chdir`; the VT is `chown`ed to the user meanwhile. VTs are found and
+switched with `VT_OPENQRY`, `VT_ACTIVATE`/`VT_WAITACTIVE`, and `VT_GETSTATE`
+on `/dev/tty0`. LunaOS needs a login authority, a user database, task
+creation with credentials and a controlling terminal, and VT control; every
+stub is a `luna_gap!`. `net::peer_uid` (`SO_PEERCRED`) lets the greeter
+daemon check who connects; the stub answers `None`, which refuses the peer.
 
 `route::{Monitor, links, hostname}` provides a pollable Linux rtnetlink
 subscription for link and IPv4/IPv6 address changes (`Monitor::links_only`

@@ -738,13 +738,13 @@ impl DesktopState {
 
         let mut present = Vec::new();
         for layer in &self.layers {
-            if !matches!(
-                layer.kind,
-                LayerKind::Panel
-                    | LayerKind::Overlay
-                    | LayerKind::Notification
-                    | LayerKind::Desktop
-            ) {
+            // Only edge panels (taskbar, status strip) adapt to their local
+            // wallpaper strip. Popovers (notification centre, Start, Quick
+            // Settings) and notification banners follow the global desktop
+            // theme so a split-brightness wallpaper (e.g. bright sky over a
+            // dark foreground) does not flip them opposite to the rest of the
+            // desktop.
+            if !matches!(layer.kind, LayerKind::Panel | LayerKind::Desktop) {
                 continue;
             }
             let key = (layer.client_id, layer.surface_id);
@@ -4019,6 +4019,64 @@ mod tests {
         // 0xa0 (~0.627) -> > 0.55 -> flips back to Bright.
         h.set_layers(vec![solid_wallpaper(32, 32, 0xffa0_a0a0)]);
         assert_eq!(h.tokens().side, Side::Bright);
+    }
+
+    #[test]
+    fn overlay_and_notification_follow_global_theme_on_split_wallpaper() {
+        let mut desktop = DesktopState::new(100, 100);
+        // Bright sky in top 30%, dark foreground in bottom 70% -> overall Dim.
+        let mut wp_pixels = vec![0xff18_1820; 100 * 100];
+        for pixel in &mut wp_pixels[..100 * 30] {
+            *pixel = 0xffe8_f0ff;
+        }
+        let make_layer = |surface_id: u32, kind: LayerKind, y: i32| SurfaceLayer {
+            client_id: 1,
+            surface_id,
+            x: 20,
+            y,
+            width: 60,
+            height: 24,
+            pixels: vec![0x6000_0000; 60 * 24].into(),
+            kind,
+            argb: true,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
+            color: None,
+        };
+        desktop.set_layers(vec![
+            SurfaceLayer {
+                client_id: 1,
+                surface_id: 1,
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                pixels: wp_pixels.into(),
+                kind: LayerKind::Wallpaper,
+                argb: false,
+                decoration: None,
+                glass_regions: Arc::from([]),
+                history: DamageHistory::default(),
+                dmabuf: None,
+                source_offset: (0, 0),
+                buffer_size: None,
+                scale_buffer: false,
+                color: None,
+            },
+            make_layer(10, LayerKind::Overlay, 4),
+            make_layer(11, LayerKind::Notification, 4),
+            make_layer(12, LayerKind::Panel, 76),
+        ]);
+        assert_eq!(desktop.tokens().side, Side::Dim);
+        let wires = desktop.surface_theme_wires();
+        assert!(!wires.contains_key(&(1, 10)));
+        assert!(!wires.contains_key(&(1, 11)));
+        assert_eq!(wires[&(1, 12)].to_tokens().unwrap().side, Side::Dim);
     }
 
     #[test]

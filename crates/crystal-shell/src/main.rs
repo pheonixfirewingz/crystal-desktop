@@ -17,9 +17,11 @@ mod osd;
 mod quick;
 mod radios;
 mod recent;
+mod search;
 mod start;
 mod status;
 mod taskbar;
+mod theme_export;
 mod tray;
 mod usage;
 use crystal_ui::runner::{self, Launch};
@@ -213,6 +215,7 @@ const SOURCE_NOTIFY: u32 = 4;
 const SOURCE_RADIOS: u32 = 5;
 const SOURCE_ROUTE: u32 = 6;
 const SOURCE_TRAY: u32 = 7;
+const SOURCE_SEARCH: u32 = 8;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -258,6 +261,9 @@ pub enum Power {
     Sleep,
     /// Ends the Crystal session and returns to the login screen.
     LogOut,
+    /// Locks this session and shows the login screen on another VT, so
+    /// someone else can log in (Crystal's login manager only).
+    SwitchUser,
     Restart,
     ShutDown,
 }
@@ -393,6 +399,11 @@ impl Popover {
 }
 
 pub struct Shell {
+    /// The settings portal backend that tells apps Crystal's look.
+    portal: Option<theme_export::Portal>,
+    /// The last theme the compositor sent, and the look exported from it.
+    theme_tokens: Option<crystal_renderer::Tokens>,
+    exported_look: Option<theme_export::Look>,
     config: ConfigStore,
     config_watcher: ConfigWatcher,
     config_error: Option<String>,
@@ -645,8 +656,21 @@ impl Shell {
                 eprintln!("crystal-shell: cannot save the configuration: {error}");
             }
             self.apply_wifi_from_config();
+            self.apply_power_mode();
             self.applied_quick = self.config.current().quick;
         }
+    }
+
+    /// Switches the power mode daemon (power-profiles-daemon or TuneD) with
+    /// Power saver. The call runs on a short-lived thread so a slow daemon
+    /// never stalls the shell; without a daemon the compositor sets the
+    /// firmware profile instead.
+    fn apply_power_mode(&self) {
+        let on = self.quick().power_saver;
+        if on == self.applied_quick.power_saver || self.deterministic {
+            return;
+        }
+        follow_power_saver(on);
     }
 
     /// Switches the radios that another program (Refract, the CLI) changed
@@ -704,6 +728,7 @@ impl Shell {
     /// to the configuration.
     fn apply_quick_from_config(&mut self) {
         self.apply_wifi_from_config();
+        self.apply_power_mode();
         let quick = *self.quick();
         if quick.volume != self.applied_quick.volume
             && let Some(sink) = self.status.sink.clone()
@@ -719,7 +744,34 @@ impl Shell {
         self.applied_quick = quick;
     }
 
+    /// Exports Crystal's look to other toolkits when it changed. Files are
+    /// written on a short-lived thread so the shell never waits on disk.
+    fn export_look(&mut self) {
+        let Some(tokens) = &self.theme_tokens else {
+            return;
+        };
+        if self.deterministic {
+            return;
+        }
+        let look = theme_export::Look::new(tokens, self.config.current());
+        if self.exported_look.as_ref() == Some(&look) {
+            return;
+        }
+        if let Some(portal) = &self.portal {
+            portal.update(&look);
+        }
+        self.exported_look = Some(look.clone());
+        let _ = std::thread::Builder::new()
+            .name("shell-theme-export".into())
+            .spawn(move || {
+                if let Err(error) = theme_export::export_files(&look) {
+                    eprintln!("crystal-shell: cannot export the theme: {error}");
+                }
+            });
+    }
+
     fn reload_config(&mut self, cx: &mut UpdateCx) {
+        self.export_look();
         let layout_before = self
             .config
             .current()
@@ -938,6 +990,15 @@ impl Shell {
             if open && which == Panel::Start {
                 if !self.deterministic {
                     self.apps = apps::discover_apps();
+                }
+                let mode = search::Mode::from_config(self.config.current());
+                if !self.deterministic {
+                    search::refresh(mode);
+                }
+                if mode == search::Mode::Off {
+                    self.start.files = None;
+                } else if self.start.files.is_none() && !self.deterministic {
+                    self.start.files = search::Search::new();
                 }
                 self.start.open(self.compact());
                 self.load_start_logos();
@@ -2220,13 +2281,31 @@ impl Shell {
             self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
             return;
         }
+        if action == Power::SwitchUser {
+            self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
+            let program = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("crystal-greeter"))
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| "/usr/lib/crystal/crystal-greeter".into());
+            let mut command = std::process::Command::new(program);
+            command.arg("--switch");
+            match crystal_sys::process::spawn(&mut command) {
+                Ok(child) => {
+                    let notifier = crystal_sys::process::exit_notifier(&child).ok();
+                    self.children.push((child, notifier));
+                }
+                Err(error) => eprintln!("crystal-shell: cannot switch users: {error}"),
+            }
+            return;
+        }
         if !self.system_session {
             // A nested or headless session never acts on the machine.
             match action {
                 Power::Restart | Power::ShutDown => {
                     self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
                 }
-                Power::Lock | Power::Sleep | Power::LogOut => {
+                Power::Lock | Power::Sleep | Power::LogOut | Power::SwitchUser => {
                     eprintln!("crystal-shell: sleep needs a system session");
                 }
             }
@@ -2236,7 +2315,7 @@ impl Shell {
             Power::Sleep => crystal_sys::power::SystemAction::Suspend,
             Power::Restart => crystal_sys::power::SystemAction::Reboot,
             Power::ShutDown => crystal_sys::power::SystemAction::PowerOff,
-            Power::Lock | Power::LogOut => return,
+            Power::Lock | Power::LogOut | Power::SwitchUser => return,
         };
         match crystal_sys::power::perform(system_action) {
             Ok(Some(child)) => {
@@ -2271,6 +2350,16 @@ impl Shell {
             start::Item::Recent(index) => {
                 if let Some(file) = self.start.recent.get(index) {
                     let folder = file.folder_path().as_os_str().to_owned();
+                    self.launch_id("crystal.lattice", &[folder.as_os_str()]);
+                }
+            }
+            start::Item::File(index) => {
+                if let Some(hit) = self.start.files.as_ref().and_then(|f| f.hits.get(index)) {
+                    let folder = if hit.directory {
+                        hit.path.clone()
+                    } else {
+                        hit.path.parent().unwrap_or(&hit.path).to_path_buf()
+                    };
                     self.launch_id("crystal.lattice", &[folder.as_os_str()]);
                 }
             }
@@ -2320,7 +2409,11 @@ impl Shell {
                 (base.y + 8) as f32,
             ))
         };
-        self.open_menu(menu::power(), anchor, cx);
+        self.open_menu(
+            menu::power(std::path::Path::new("/run/crystal-greeter/socket").exists()),
+            anchor,
+            cx,
+        );
     }
 
     /// Enable Power saver and show a low-battery warning popup once per
@@ -2602,6 +2695,11 @@ impl Shell {
 }
 
 impl App for Shell {
+    fn on_theme(&mut self, tokens: &crystal_renderer::Tokens, _: &mut UpdateCx) {
+        self.theme_tokens = Some(*tokens);
+        self.export_look();
+    }
+
     type Msg = Msg;
 
     fn view(&self, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
@@ -2632,6 +2730,12 @@ impl App for Shell {
     }
 
     fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
+        // The compositor sends a theme only when it differs from the
+        // default; export the default meanwhile so apps are never left
+        // without one.
+        self.theme_tokens
+            .get_or_insert_with(crystal_renderer::Tokens::default);
+        self.export_look();
         cx.open_buffer_surface(
             WALLPAPER,
             SurfaceSpec {
@@ -3144,6 +3248,9 @@ impl App for Shell {
         if let Some(pulse) = &self.pulse {
             sources.push(Source::new(SOURCE_PULSE, pulse.as_fd()));
         }
+        if let Some(files) = &self.start.files {
+            sources.push(Source::new(SOURCE_SEARCH, files.as_fd()));
+        }
         for (index, (_, notifier)) in self.children.iter().enumerate() {
             if let Some(notifier) = notifier {
                 sources.push(Source::new(SOURCE_CHILD + index as u32, notifier.as_fd()));
@@ -3154,6 +3261,14 @@ impl App for Shell {
 
     fn on_source(&mut self, source_id: u32, cx: &mut UpdateCx) -> Redraw {
         match source_id {
+            SOURCE_SEARCH => {
+                if self.start.files.as_mut().is_some_and(search::Search::ready)
+                    && self.panel() == Some(Panel::Start)
+                {
+                    cx.invalidate_surface(START, Redraw::View);
+                }
+                Redraw::None
+            }
             SOURCE_CONFIG => {
                 match self.config_watcher.changed() {
                     Ok(true) => self.reload_config(cx),
@@ -3457,7 +3572,14 @@ fn main() -> Result<()> {
         )
     });
     let applied_quick = config.current().quick;
+    if applied_quick.power_saver && !deterministic {
+        follow_power_saver(true);
+    }
+    let portal = (!deterministic).then(theme_export::Portal::start).flatten();
     let shell = Shell {
+        portal,
+        theme_tokens: None,
+        exported_look: None,
         config,
         config_watcher,
         config_error,
@@ -3550,3 +3672,16 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+fn follow_power_saver(on: bool) {
+    if !crystal_config::power_profiles_daemon_installed() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("shell-power-mode".into())
+        .spawn(move || {
+            if let Err(error) = crystal_ui::dbus::power_profiles::follow_power_saver(on) {
+                eprintln!("crystal-shell: cannot switch the power mode: {error}");
+            }
+        });
+}

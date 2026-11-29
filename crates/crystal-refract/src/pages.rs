@@ -5,9 +5,7 @@ use crystal_ui::layout::{Column, Grid, Row};
 use crystal_ui::theme::Side;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::*;
-use crystal_ui::widgets::{
-    Avatar, Button, DiagramKind, Icon, IconButton, Logo, Slider, radio_cards,
-};
+use crystal_ui::widgets::{Button, DiagramKind, Icon, IconButton, Logo, Slider, radio_cards};
 
 pub(crate) type Item = Node<Msg>;
 const APPS_PER_PAGE: usize = 24;
@@ -108,6 +106,29 @@ impl Refract {
         .fill_width()
     }
 
+    /// A dropdown whose options each send their own message, for settings
+    /// the system keeps (not `config.json`).
+    pub(crate) fn picker<'a>(
+        &self,
+        label: &str,
+        key: &'static str,
+        current: &str,
+        options: impl Iterator<Item = (&'a str, Msg)>,
+    ) -> Item {
+        let field = row(label, select(current, Msg::Select(key)));
+        if self.selected != Some(key) {
+            return field;
+        }
+        let buttons = options
+            .map(|(text, msg)| Node::button(Button::new(text).on_click(msg)).fill_width())
+            .collect();
+        Node::column(Column::new(vec![
+            field,
+            Node::column(Column::new(buttons).with_gap(4.0)).padding(self.dropdown_insets()),
+        ]))
+        .fill_width()
+    }
+
     fn default_app(&self, label: &str, key: &'static str, category: &str, default: &str) -> Item {
         let config = self.store.current();
         let choices = self.hardware.apps.iter().filter(|app| {
@@ -143,7 +164,6 @@ impl Refract {
         let choice = |label, key, choices: &[&str]| {
             self.choice(label, key, c.preference(key, choices[0]), choices)
         };
-        let unavailable = "Unavailable on this system";
         match self.page() {
             "wifi" => self.wifi_page(c),
             "bluetooth" => self.bluetooth_page(),
@@ -536,59 +556,9 @@ impl Refract {
             "storage" => self.storage_page(),
             "keyboard" => self.keyboard_page(c),
             "mouse" => self.mouse_page(c),
-            "users" => vec![
-                hero(
-                    Node::avatar(Avatar::new(&self.name, 56.0)),
-                    &self.name,
-                    "Local account",
-                ),
-                group(vec![
-                    action(
-                        "Password",
-                        "Change…",
-                        Msg::Info("Password management is unavailable."),
-                    ),
-                    flag("Log in automatically", "auto_login", false),
-                ]),
-                group(vec![
-                    flag("Guest user", "guest", false),
-                    action(
-                        "Other users",
-                        "Add user…",
-                        Msg::Info("Account creation is unavailable."),
-                    ),
-                ]),
-            ],
-            "privacy" => vec![
-                group(vec![
-                    self.choice(
-                        "Screen lock",
-                        "screen_lock",
-                        p("screen_lock", "After 5 minutes"),
-                        &[
-                            "After 1 minute",
-                            "After 5 minutes",
-                            "After 15 minutes",
-                            "Never",
-                        ],
-                    ),
-                    flag("Require password after sleep", "password_after_sleep", true),
-                    flag("Firewall", "firewall", true),
-                    shown("Disk encryption", unavailable),
-                ]),
-                section(
-                    vec![
-                        flag("Location services", "location", false),
-                        shown("Camera", "No permission records"),
-                        shown("Microphone", "No permission records"),
-                    ],
-                    "Apps must ask before using location, the camera, or the microphone.",
-                ),
-                section(
-                    vec![flag("Share diagnostics", "diagnostics", false)],
-                    "Crystal currently sends no diagnostics.",
-                ),
-            ],
+            "printers" => self.printers_page(),
+            "users" => self.users_page(),
+            "privacy" => self.privacy_page(),
             "datetime" => self.datetime_page(c),
             "language" => vec![group(vec![
                 choice(
@@ -624,17 +594,21 @@ impl Refract {
                 ),
                 flag("Check spelling", "spellcheck", true),
             ])],
-            "defaults" => vec![group(vec![
-                self.default_app("Terminal", "default_terminal", "Terminal", "crystal.onyx"),
-                self.default_app("Files", "default_files", "Files", "crystal.lattice"),
-                self.default_app(
-                    "Text editor",
-                    "default_editor",
-                    "Text Editor",
-                    "crystal.beryl",
-                ),
-                self.default_app("Web browser", "default_browser", "Web Browser", ""),
-            ])],
+            "defaults" => {
+                let mut content = vec![group(vec![
+                    self.default_app("Terminal", "default_terminal", "Terminal", "crystal.onyx"),
+                    self.default_app("Files", "default_files", "Files", "crystal.lattice"),
+                    self.default_app(
+                        "Text editor",
+                        "default_editor",
+                        "Text Editor",
+                        "crystal.beryl",
+                    ),
+                    self.default_app("Web browser", "default_browser", "Web Browser", ""),
+                ])];
+                content.extend(self.viewer_defaults());
+                content
+            }
             "updates" => self.updates_page(c),
             "about" => vec![
                 hero(

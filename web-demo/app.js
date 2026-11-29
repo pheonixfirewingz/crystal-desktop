@@ -60,6 +60,7 @@ const FA = {
   chip: 'fa-microchip', memory: 'fa-memory', view: 'fa-table-cells-large', list: 'fa-list', paste: 'fa-paste', star: 'fa-star', newfile: 'fa-file-circle-plus',
   newfolder: 'fa-folder-plus', eye: 'fa-eye',
   globe: 'fa-globe', access: 'fa-universal-access', drive: 'fa-hard-drive', mouse: 'fa-computer-mouse', users: 'fa-user-group',
+  printer: 'fa-print', usb: 'fa-brands fa-usb', server: 'fa-server', eject: 'fa-eject', phone: 'fa-mobile-screen',
   shield: 'fa-shield-halved', clock: 'fa-clock', lang: 'fa-language', grid: 'fa-grip', update: 'fa-arrows-rotate', lock: 'fa-lock',
   headphones: 'fa-headphones', mic: 'fa-microphone', camera: 'fa-camera', location: 'fa-location-dot', volume2: 'fa-volume-low', max: 'fa-up-right-and-down-left-from-center',
 };
@@ -1625,6 +1626,10 @@ APP_INIT.lattice = (w, opts) => {
     </nav>` : ''}<div class="lat ${w.drawer ? 'drawer-open' : ''}">
       <nav class="lat-side" aria-label="Places"><div class="head">Places</div>
         ${places.map(([n, ic]) => `<button class="nav-item ${here() === n ? 'on' : ''}" type="button" data-place="${esc(n)}">${svg(ic)}${esc(n)}</button>`).join('')}
+        <div class="head">Devices</div>
+        <button class="nav-item" type="button" data-volume="usb">${svg('usb')}PHOTOS</button>
+        <div class="head">Network</div>
+        <button class="nav-item" type="button" data-volume="server">${svg('plus')}Connect to server…</button>
       </nav>
       <div class="lat-scrim" data-drawer-close></div>
       <div class="lat-main">
@@ -1671,6 +1676,8 @@ APP_INIT.lattice = (w, opts) => {
     if (t.closest('[data-lat-new]')) return newTab();
     const pl = t.closest('[data-place]');
     if (pl) { w.path = pl.dataset.place === 'Home' ? ['Home'] : ['Home', pl.dataset.place]; w.sel = null; w.drawer = false; return render(); }
+    const vol = t.closest('[data-volume]');
+    if (vol) return showOSD('info', vol.dataset.volume === 'usb' ? 'Drives mount through UDisks2 in the real Lattice' : 'sftp://, smb://, dav://, and ftp:// shares are not part of the demo');
     // Phone: the Places sidebar is a drawer.
     const setDrawer = open => { w.drawer = open; const root = $('.lat', w.body); root.classList.toggle('drawer-open', open); $('[data-drawer]', w.body).setAttribute('aria-expanded', open); dmg(w.body); };
     if (t.closest('[data-drawer]')) return setDrawer(!w.drawer);
@@ -1810,6 +1817,7 @@ const PAGES = [
   '-',
   ['keyboard', 'Keyboard', 'keyboard', 'var(--text-2)', '', 'layout repeat caps lock super shortcuts'],
   ['mouse', 'Mouse & Touchpad', 'mouse', 'var(--text-2)', '', 'pointer speed scrolling tap click gestures trackpad'],
+  ['printers', 'Printers & Scanners', 'printer', 'var(--text-2)', '', 'printer scanner print queue cups sane scan'],
   '-',
   ['users', 'Users & Accounts', 'users', '#7b5cff', '', 'account password login guest'],
   ['privacy', 'Privacy & Security', 'shield', '#2f7cf0', '', 'lock screen password firewall encryption location camera microphone diagnostics'],
@@ -1848,11 +1856,11 @@ S.cfg = {
   previews: 'always', dndSched: false, dndFrom: '22:00', dndTo: '07:00', appNotif: { onyx: true, lattice: true, refract: true, beryl: true, system: true },
   night: false, nightTemp: 50, nightSched: 'sunset', nightFrom: '20:00', nightTo: '07:00', hdr: false, sdrWhite: '203', iccProfile: 'none', refresh: '60', renderer: 'auto',
   textSize: '100', contrast: false, bold: false, pointer: 'normal', sticky: false,
-  chargeLimit: true, autoSaver: '15',
+  chargeLimit: true, autoSaver: '15', powerMode: 'balanced', lidBattery: 'suspend-then-hibernate', lidPlugged: 'suspend', hibernateAfter: '2h',
   layout: 'us', repeat: 60, delay: 40, capsAs: 'caps', rightAltSuper: true,
   pointerSpeed: 50, natural: false, tapClick: true, twoFinger: true, swipeWs: true,
   autoLogin: false, guest: false,
-  location: false, camera: { beryl: false, onyx: false }, mic: { onyx: false }, lockAfter: '5', pwSleep: true, firewall: true, diag: false,
+  location: false, camera: { beryl: false, onyx: false }, mic: { onyx: false }, micFirefox: true, search: 'names', lockAfter: '5', pwSleep: true, firewall: true, diag: false,
   autoTime: true, tz: 'Europe/London', h24: true, weekStart: 'mon',
   lang: 'en-GB', region: 'GB', spell: true,
   deskSnap: false, showHidden: false, defTerm: 'onyx', defFiles: 'lattice', defText: 'beryl',
@@ -1956,7 +1964,20 @@ function morePages(id) {
       + group([['Onyx', 'terminal', 9], ['Lattice', 'folder', 4], ['Beryl', 'pen', 2], ['Crystal desktop', 'crystal', 1]].map(([n, ic, p]) =>
           `<div class="prow use-row">${ic === 'crystal' ? CRYSTAL_SVG('row-crystal') : `<span class="row-ico">${svg(ic)}</span>`}<div class="meta"><span class="lbl">${n}</span><span class="usebar"><i style="width:${p * 8}%"></i></span></div>${val(p + '%')}</div>`).join(''),
         'Battery use by app over the last 24 hours. Crystal itself does no work while nothing on screen changes.')
-      + group(row('Wakeups when idle', val('0 per second')) + row('Clock', val('Once a minute'))),
+      + group(row('Wakeups when idle', val('0 per second')) + row('Clock', val('Once a minute')))
+      + group(row('Power mode', cfgSel(id, 'powerMode', 'Power mode', [['balanced', 'Balanced'], ['power-saver', 'Power saver'], ['performance', 'Performance']])),
+        'Power saver switches this to its saving mode and back.')
+      + group(row('Lid closed on battery', cfgSel(id, 'lidBattery', 'When the lid closes on battery', [['suspend-then-hibernate', 'Sleep, then hibernate'], ['suspend', 'Sleep'], ['lock', 'Lock the screen'], ['ignore', 'Do nothing']]))
+        + row('Lid closed when plugged in', cfgSel(id, 'lidPlugged', 'When the lid closes when plugged in', [['suspend', 'Sleep'], ['lock', 'Lock the screen'], ['ignore', 'Do nothing']]))
+        + row('Hibernate after', cfgSel(id, 'hibernateAfter', 'Hibernate after', [['1h', '1 hour'], ['2h', '2 hours'], ['3h', '3 hours']])),
+        'Sleep, then hibernate saves the session to disk after a while asleep. Changing these asks for an administrator password.'),
+    printers: () => group(
+        row(`<span class="row-ico">${svg('printer')}</span>Office laser`, `${act('test-page', 'Test page')} ${act('pause-printer', 'Pause')}`, 'Ready · Default · HP LaserJet')
+        + row('', `${act('refresh-printers', 'Refresh')} ${act('add-printer', 'Add printer…')}`),
+        'New printers use driverless printing (IPP Everywhere), which works with most printers made since 2010.')
+      + group(row('Print queue', val('Empty')), 'Documents waiting to print.')
+      + group(row(`<span class="row-ico">${svg('image')}</span>HP OfficeJet 8010`, act('scan', 'Scan'), 'airscan'),
+        'Scans are saved as PNG images in your Pictures folder.'),
     storage: () => {
       const seg = [['Apps', 18.4, '#3d8bf2'], ['Documents', 6.1, '#f0a01c'], ['Pictures', 12.9, '#17a2e6'], ['System', 10.8, '#7e8596']];
       const used = seg.reduce((a, [, v]) => a + v, 0), total = 256;
@@ -1978,16 +1999,22 @@ function morePages(id) {
         + row('Natural scrolling', cfgSw(id, 'natural', 'Natural scrolling'), 'Content follows your fingers'))
       + group(row('Tap to click', cfgSw(id, 'tapClick', 'Tap to click')) + row('Two-finger click for menus', cfgSw(id, 'twoFinger', 'Two-finger click')) + row('Three-finger swipe between workspaces', cfgSw(id, 'swipeWs', 'Three-finger swipe'))),
     users: () => `<div class="about-hero"><span class="avatar big">C</span><b>Crystal user</b><small>Administrator</small></div>`
-      + group(row('Password', act('password', 'Change…')) + row('Log in automatically', cfgSw(id, 'autoLogin', 'Log in automatically')))
-      + group(row('Guest user', cfgSw(id, 'guest', 'Guest user'), 'A temporary account that is wiped at log out') + row('Other users', act('add-user', 'Add user…'))),
+      + group(row('Picture', act('avatar', 'Change…')) + row('Password', act('password', 'Change…')) + row('Log in automatically', cfgSw(id, 'autoLogin', 'Log in automatically')))
+      + group(row('Guest user', cfgSw(id, 'guest', 'Guest user'), 'A temporary account that is wiped at log out'))
+      + group(row(`<span class="avatar">S</span>Sam`, `${act('password', 'Password…')} ${act('make-admin', 'Make admin')}`, 'Standard account · sam')
+        + row('Other users', act('add-user', 'Add user…')),
+        'Adding, removing, and changing other accounts asks for an administrator password. A removed account’s files stay in its home folder.'),
     privacy: () => group(
         row('Screen lock', cfgSel(id, 'lockAfter', 'Lock the screen after', [['1', 'After 1 minute'], ['5', 'After 5 minutes'], ['15', 'After 15 minutes'], ['never', 'Never']]))
         + row('Require password after sleep', cfgSw(id, 'pwSleep', 'Require password after sleep'))
-        + row('Firewall', cfgSw(id, 'firewall', 'Firewall')) + row('Disk encryption', val('On')))
+        + row('Firewall', cfgSw(id, 'firewall', 'Firewall')) + row('Disk encryption', val('On · LUKS2')) + row('Disk password', act('disk-password', 'Change…')),
+        'The disk password unlocks your encrypted disk when the computer starts.')
       + group(row(`<span class="row-ico">${svg('location')}</span>Location services`, cfgSw(id, 'location', 'Location services'))
         + row(`<span class="row-ico">${svg('camera')}</span>Camera`, val('No apps have asked'))
-        + row(`<span class="row-ico">${svg('mic')}</span>Microphone`, val('No apps have asked')),
-        'Apps must ask before using location, the camera, or the microphone.')
+        + row(`<span class="row-ico">${svg('mic')}</span>Firefox`, `${act('forget', 'Forget')} ${cfgSw(id, 'micFirefox', 'Firefox may use the microphone')}`, 'Microphone · Allowed'),
+        'Apps must ask before using location, the camera, or the microphone. Forget an answer to be asked again.')
+      + group(row('Search files in Start', cfgSel(id, 'search', 'Search files in Start', [['names', 'File names'], ['contents', 'Names and contents'], ['off', 'Off']])),
+        'The index stays on this computer. It is refreshed only when you open Start, at most every 30 minutes.')
       + group(row('Share diagnostics', cfgSw(id, 'diag', 'Share diagnostics')), 'Crystal sends nothing unless you turn this on.'),
     datetime: () => group(
         row('Set time automatically', cfgSw(id, 'autoTime', 'Set time automatically'))
@@ -2005,7 +2032,10 @@ function morePages(id) {
         + row(`<span class="row-ico">${svg('folder')}</span>Files`, cfgSel(id, 'defFiles', 'Default file manager', [['lattice', 'Lattice']]))
         + row(`<span class="row-ico">${svg('pen')}</span>Text editor`, cfgSel(id, 'defText', 'Default text editor', [['beryl', 'Beryl']]))
         + row(`<span class="row-ico">${svg('globe')}</span>Web browser`, val('None installed')),
-        'Apps you install that can open these types appear here.'),
+        'Apps you install that can open these types appear here.')
+      + group([['Images', 'Loupe'], ['PDF documents', 'Papers'], ['Video', 'Showtime'], ['Music', 'Decibels'], ['Mail', 'Thunderbird'], ['Calendar', 'Calendar'], ['Calculator', 'Calculator']]
+          .map(([label, app]) => row(label, act('get-app', `Get ${app}`))).join(''),
+        'Crystal recommends these apps from Flathub for jobs it leaves to other apps. They use nothing until opened, and Software Update keeps them current.'),
     updates: () => `<div class="about-hero">${svg('update', 'upd-ico')}<b>Crystal 0.1.1 is ready</b><small>Installs when you restart · 18 MB</small></div>`
       + group(row('Update', act('restart', 'Restart now')) + row('Last checked', val('Today, 08:12')))
       + group(row('Automatic updates', cfgSw(id, 'autoUpd', 'Automatic updates')) + row('Download on metered connections', cfgSw(id, 'updMetered', 'Download updates on metered connections')),
@@ -2167,6 +2197,11 @@ APP_INIT.refract = (w, opts) => {
       ({ test: sendDemoNotif, keys: openKeys, 'empty-trash': () => { FILES.emptyTrash(); render(); },
          clean: () => demo('Cleaned 1.2 GB of temporary files'), 'other-net': () => demo('Joining hidden networks is not part of the demo'),
          password: () => demo('Changing the password is not part of the demo'), 'add-user': () => demo('Adding users is not part of the demo'),
+         avatar: () => demo('Choosing a picture is not part of the demo'), 'make-admin': () => demo('Account types are not part of the demo'),
+         'disk-password': () => demo('The disk password is not part of the demo'), forget: () => demo('Firefox will ask again'),
+         'test-page': () => demo('Printing is not part of the demo'), 'pause-printer': () => demo('Printing is not part of the demo'),
+         'refresh-printers': () => demo('Printing is not part of the demo'), 'add-printer': () => demo('Finding printers is not part of the demo'),
+         scan: () => demo('Scanning is not part of the demo'), 'get-app': () => demo('Installing apps is not part of the demo'),
          restart: () => showOSD('update', 'Restart is not part of the demo'),
          'mic-test': () => showOSD('mic', 'The level meter needs a real microphone') })[a.dataset.act]?.();
     }

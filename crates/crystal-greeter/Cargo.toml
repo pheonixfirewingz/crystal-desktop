@@ -1,0 +1,15 @@
+[package]
+name = "crystal-greeter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-ui = { path = "../crystal-ui" }
+crystal-config = { path = "../crystal-config" }
+crystal-renderer = { path = "../crystal-renderer" }
+
+[lints]
+workspace = true

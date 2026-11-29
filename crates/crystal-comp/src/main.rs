@@ -26,6 +26,7 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen]
 [--fixed-size WIDTHxHEIGHT] [--scale PERCENT|FACTOR] [--drm-device PATH] [--idle-blank SECONDS] \
 [--renderer auto|vulkan|software] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
+[--kiosk EXECUTABLE] [--kiosk-arg ARG] \
 [--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
 [--open start|quick-settings|centre|usage|switcher|home] [--open-desktop-menu] \
@@ -59,6 +60,9 @@ struct Options {
     startup_notifications: Vec<String>,
     wait_for_notification: bool,
     debug_apps: Vec<(PathBuf, Vec<String>)>,
+    /// `--kiosk`: run this one program full screen with no shell or desktop,
+    /// and exit when it does (the login screen).
+    kiosk: Option<(PathBuf, Vec<String>)>,
     floating: bool,
     acceptance_drag: bool,
     /// Pointer steps to replay (`--input-script`), for testing apps.
@@ -216,6 +220,13 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 .ok_or("--debug-app-arg requires a preceding --debug-app")?
                 .1
                 .push(value("--debug-app-arg")?),
+            "--kiosk" => options.kiosk = Some((value("--kiosk")?.into(), Vec::new())),
+            "--kiosk-arg" => options
+                .kiosk
+                .as_mut()
+                .ok_or("--kiosk-arg requires a preceding --kiosk")?
+                .1
+                .push(value("--kiosk-arg")?),
             "--acceptance-drag" => options.acceptance_drag = true,
             "--input-script" => {
                 options.input_script = Some(PathBuf::from(value("--input-script")?))
@@ -497,6 +508,16 @@ struct ShellSupervisor {
 }
 
 impl ShellSupervisor {
+    /// No shell (`--kiosk`).
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            process: None,
+            restart_at: None,
+            backoff: SHELL_BACKOFF_START,
+        }
+    }
+
     fn start(inner: &InnerServer, options: &Options) -> std::io::Result<Self> {
         let process = match spawn_shell(inner, options) {
             Ok(process) => Some(process),
@@ -834,10 +855,15 @@ impl Scenario<'_> {
             || inner.switcher_scene().is_some();
         let home_ready =
             self.options.open_panel.as_deref() != Some("home") || !inner.home_bar_visible();
+        let kiosk_ready = self.options.kiosk.is_none()
+            || surfaces
+                .iter()
+                .any(|surface| surface.kind == SurfaceKind::Application && surface.fullscreen);
         self.applied
             && shell_ready
             && switcher_ready
             && home_ready
+            && kiosk_ready
             && self.started.elapsed() >= self.options.capture_delay
     }
 
@@ -1236,11 +1262,32 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         config.current().keyboard_per_window,
     );
     let mut power_saver = config.current().quick.power_saver && !options.deterministic;
-    if options.backend == "drm" && !options.deterministic {
+    // With a power-mode daemon the shell switches modes through it instead.
+    let firmware_profile = options.backend == "drm"
+        && !options.deterministic
+        && !crystal_config::power_profiles_daemon_installed();
+    if firmware_profile {
         let _ = crystal_sys::power::set_platform_profile(power_saver);
     }
-    let mut shell = ShellSupervisor::start(&inner, options)?;
-    let mut desktop_client = if options.deterministic {
+    let mut shell = if options.kiosk.is_some() {
+        ShellSupervisor::disabled()
+    } else {
+        ShellSupervisor::start(&inner, options)?
+    };
+    let mut kiosk = match &options.kiosk {
+        Some((program, args)) => {
+            let mut command = Command::new(program);
+            command.args(args).envs(client_env(&inner));
+            if options.no_animations {
+                command.env("CRYSTAL_DISABLE_ANIMATIONS", "1");
+            }
+            Some(SessionChild::new(crystal_sys::process::spawn(
+                &mut command,
+            )?)?)
+        }
+        None => None,
+    };
+    let mut desktop_client = if options.deterministic || options.kiosk.is_some() {
         None
     } else {
         match spawn_desktop(&inner, options) {
@@ -1329,6 +1376,14 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if script.finished_exit() {
             break;
         }
+        if let Some(process) = &mut kiosk
+            && let Some(status) = process.child.try_wait()?
+        {
+            if !status.success() {
+                eprintln!("crystal-comp: kiosk program exited with {status}");
+            }
+            break;
+        }
         for process in &mut debug_children {
             if let Some(status) = process.child.try_wait()? {
                 return Err(
@@ -1357,7 +1412,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             let next_power_saver = config.current().quick.power_saver && !options.deterministic;
             if next_power_saver != power_saver {
                 power_saver = next_power_saver;
-                if options.backend == "drm" && !options.deterministic {
+                if firmware_profile {
                     let _ = crystal_sys::power::set_platform_profile(power_saver);
                 }
             }
@@ -1545,6 +1600,18 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             // in them.
             layers_generation = inner.buffer_generation();
             let mut surfaces = inner.surfaces();
+            // The kiosk program owns the whole screen.
+            if kiosk.is_some() {
+                for surface in surfaces.iter().filter(|surface| {
+                    surface.kind == SurfaceKind::Application && !surface.fullscreen
+                }) {
+                    inner.window_action(
+                        surface.client_id,
+                        surface.surface_id,
+                        crystal_comp::inner::WindowAction::Fullscreen(true),
+                    );
+                }
+            }
             // The shell reserves the work area before mapping its panel. Launch
             // fixture apps after that reservation so their initial configure is stable.
             let launch_debug_apps = debug_apps_pending
@@ -1606,6 +1673,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             });
         } else {
             inner.set_theme(desktop.theme_wire());
+            inner.set_surface_themes(desktop.surface_theme_wires());
         }
         if !backend.frame_pending() {
             // The last presented frame reached the display: client dma-bufs
@@ -1751,10 +1819,14 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         fds.push(PollFd::readable(inner.wakeup_fd()));
         fds.push(PollFd::readable(lock_screen.wakeup_fd()));
         fds.push(PollFd::readable(config_watcher.as_fd()));
-        for process in [shell.process.as_ref(), desktop_client.as_ref()]
-            .into_iter()
-            .chain(consumers.iter().map(|consumer| consumer.process.as_ref()))
-            .flatten()
+        for process in [
+            shell.process.as_ref(),
+            desktop_client.as_ref(),
+            kiosk.as_ref(),
+        ]
+        .into_iter()
+        .chain(consumers.iter().map(|consumer| consumer.process.as_ref()))
+        .flatten()
         {
             fds.push(PollFd::readable(process.exited.as_fd()));
         }

@@ -5,7 +5,7 @@ use crystal_sys::fd::AsFd;
 use crystal_ui::event::Modifiers;
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 /// Child shell attached to a Linux/LunaOS PTY master descriptor.
 pub struct Pty {
@@ -121,6 +121,12 @@ impl Session {
                     }
                 }
             }
+        }
+        let replies = self.terminal.take_responses();
+        if !replies.is_empty()
+            && let Some(pty) = self.pty.as_ref()
+        {
+            let _ = pty.master().write_all(&replies);
         }
         if exited {
             self.pty = None;

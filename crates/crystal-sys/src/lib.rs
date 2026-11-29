@@ -98,6 +98,16 @@ pub mod fs {
         crate::platform::fs::set_executable(path)
     }
 
+    /// Sets a file's permission bits (`0o666` and the like).
+    pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+        crate::platform::fs::set_mode(path, mode)
+    }
+
+    /// Changes a file's owner and group (root only, in practice).
+    pub fn chown(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
+        crate::platform::fs::chown(path, uid, gid)
+    }
+
     /// Checks that `path` is a root-owned install: an absolute path whose
     /// last component is not a symbolic link, that resolves to a regular
     /// file owned by root (uid 0) and not writable by group or others, and
@@ -208,6 +218,12 @@ pub mod net {
     /// Linux), or `None` when unavailable.
     pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
         crate::platform::net::peer_pid(stream)
+    }
+
+    /// The user ID of the process that connected `stream`, as the kernel
+    /// recorded it at connect time, or `None` when unavailable.
+    pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+        crate::platform::net::peer_uid(stream)
     }
 
     /// The resolved executable of the process that connected `stream`, as
@@ -963,6 +979,39 @@ pub mod route {
 
 pub mod auth {
     pub use crate::platform::auth::{current_username, verify_password};
+}
+
+/// Login sessions, for the greeter: PAM transactions, user records,
+/// starting a session process on a VT with a user's credentials, and
+/// virtual terminal allocation. Only a root process can use most of it.
+pub mod session {
+    pub use crate::platform::session::{
+        Pam, activate_vt, active_vt, free_vt, release_tty, spawn, user,
+    };
+
+    /// A user record from NSS, with supplementary groups.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct User {
+        pub name: String,
+        pub uid: u32,
+        pub gid: u32,
+        pub gecos: String,
+        pub home: std::path::PathBuf,
+        pub shell: std::path::PathBuf,
+        pub groups: Vec<u32>,
+    }
+
+    /// Something PAM says or asks during a conversation. Prompts are
+    /// answered with `Some(text)`; `None` cancels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Message<'a> {
+        /// A prompt whose answer is hidden (a password).
+        Secret(&'a str),
+        /// A prompt whose answer is shown (a user name, an OTP code).
+        Visible(&'a str),
+        Info(&'a str),
+        Error(&'a str),
+    }
 }
 
 pub mod power {
@@ -1989,6 +2038,8 @@ mod parity {
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_executable;
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
+            let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
+            let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;
@@ -2002,6 +2053,7 @@ mod parity {
                 &mut Vec<OwnedFd>,
             ) -> io::Result<crate::net::Received> = b::net::recv_with_fds;
             let _: fn(&UnixStream) -> Option<u32> = b::net::peer_pid;
+            let _: fn(&UnixStream) -> Option<u32> = b::net::peer_uid;
             let _: fn(&UnixStream) -> Option<String> = b::net::peer_executable;
             let _: fn(&Path) -> io::Result<std::path::PathBuf> = b::fs::root_owned_file;
             let _: fn(u32) -> crate::process::ProcessOrigin = b::process::launch_origin;
@@ -2018,6 +2070,8 @@ mod parity {
                 b::pty::Pty::spawn;
             let _: fn(&b::pty::Pty) -> &File = b::pty::Pty::master;
             let _: fn(&b::pty::Pty, u16, u16, u16, u16) -> io::Result<()> = b::pty::Pty::resize;
+            let _: fn(b::pty::Pty) -> io::Result<i32> = b::pty::Pty::wait;
+            let _: fn(&b::pty::Pty) -> io::Result<OwnedFd> = b::pty::Pty::exit_notifier;
             let _: fn(&Path) -> io::Result<b::watch::DirectoryWatcher> =
                 b::watch::DirectoryWatcher::new;
             let _: fn(&mut b::watch::DirectoryWatcher) -> io::Result<bool> =
@@ -2029,6 +2083,18 @@ mod parity {
             let _: fn(&mut b::route::Monitor) -> io::Result<bool> = b::route::Monitor::changed;
             let _: fn() -> io::Result<String> = b::auth::current_username;
             let _: fn(&str, &str) -> io::Result<bool> = b::auth::verify_password;
+            let _: fn(&str, &str) -> io::Result<b::session::Pam> = b::session::Pam::start;
+            let _: fn(&mut b::session::Pam, &str) -> io::Result<()> = b::session::Pam::set_tty;
+            let _: fn(&mut b::session::Pam, &str, &str) -> io::Result<()> =
+                b::session::Pam::set_env;
+            let _: fn(&b::session::Pam) -> Vec<(String, String)> = b::session::Pam::env;
+            let _: fn(&str) -> io::Result<crate::session::User> = b::session::user;
+            let _: fn(&crate::session::User, &Path, &[(String, String)], &[String]) -> io::Result<Child> =
+                b::session::spawn;
+            let _: fn(&Path) -> io::Result<()> = b::session::release_tty;
+            let _: fn() -> io::Result<u16> = b::session::free_vt;
+            let _: fn(u16) -> io::Result<()> = b::session::activate_vt;
+            let _: fn() -> io::Result<u16> = b::session::active_vt;
             let _: fn() -> Option<crate::power::Battery> = b::power::battery;
             let _: fn(crate::power::SystemAction) -> io::Result<Option<Child>> = b::power::perform;
             let _: fn() -> io::Result<crate::system::CpuTimes> = b::system::cpu_times;

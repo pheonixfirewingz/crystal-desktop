@@ -66,10 +66,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crystal-greeter"
+version = "0.1.0"
+dependencies = [
+ "crystal-config",
+ "crystal-renderer",
+ "crystal-sys",
+ "crystal-ui",
+]
+
+[[package]]
 name = "crystal-lattice"
 version = "0.1.0"
 dependencies = [
  "crystal-config",
+ "crystal-renderer",
  "crystal-sys",
  "crystal-ui",
  "crystal-wayland",

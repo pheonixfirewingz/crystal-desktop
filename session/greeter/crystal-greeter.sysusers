@@ -1,0 +1,3 @@
+u crystal-greeter - "Crystal login screen" /var/lib/crystal-greeter /usr/bin/nologin
+m crystal-greeter video
+m crystal-greeter input

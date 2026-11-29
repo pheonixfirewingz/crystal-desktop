@@ -86,8 +86,15 @@ impl Lattice {
                         ),
                     ],
                 ));
+                if !directory && super::archive::kind_of(&path).is_some() {
+                    rows.push(row(
+                        "Extract here",
+                        I::FileZipper,
+                        action(Extract(path.clone())),
+                    ));
+                }
                 rows.extend([
-                    row("Compress to ZIP", I::FileZipper, action(Zip(path.clone()))),
+                    row("Compress…", I::FileZipper, action(Zip(path.clone()))),
                     row("Copy path", I::Link, action(CopyPath(path.clone()))),
                 ]);
                 if directory {

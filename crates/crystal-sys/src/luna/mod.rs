@@ -82,6 +82,14 @@ pub mod fs {
         luna_gap!("set POSIX execute permission bits on a file")
     }
 
+    pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+        luna_gap!("set POSIX permission bits on a file")
+    }
+
+    pub fn chown(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
+        luna_gap!("change a file's owner")
+    }
+
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
         luna_gap!("filesystem capacity query (statvfs)")
     }
@@ -141,6 +149,11 @@ pub mod net {
     }
 
     pub fn peer_pid(_stream: &UnixStream) -> Option<u32> {
+        None
+    }
+
+    /// Unknown, so a caller checking it refuses the peer.
+    pub fn peer_uid(_stream: &UnixStream) -> Option<u32> {
         None
     }
 
@@ -292,6 +305,14 @@ pub mod pty {
             pixel_height: u16,
         ) -> io::Result<()> {
             luna_gap!("OBJECT_QUERY(SET, TERMINAL_WINDOW_SIZE) on the PTY master")
+        }
+
+        pub fn exit_notifier(&self) -> io::Result<std::os::fd::OwnedFd> {
+            luna_gap!("a WAIT_SET-registrable handle for the PTY session's child task")
+        }
+
+        pub fn wait(self) -> io::Result<i32> {
+            luna_gap!("TASK_WAIT for the PTY session's child and its exit status")
         }
     }
 }
@@ -1210,5 +1231,83 @@ pub mod xkb {
         pub fn reset(&mut self) {
             luna_gap!("XKB Compose reset")
         }
+    }
+}
+
+pub mod session {
+    use crate::session::{Message, User};
+    use std::io;
+    use std::path::Path;
+    use std::process::Child;
+
+    type Callback<'a> = dyn FnMut(Message<'_>) -> Option<String> + 'a;
+
+    /// Requires a LunaOS login authority (the PAM equivalent): credential
+    /// verification, account checks, and session registration.
+    pub struct Pam {
+        _private: (),
+    }
+
+    impl Pam {
+        pub fn start(service: &str, user: &str) -> io::Result<Self> {
+            luna_gap!("a login authority transaction (PAM pam_start)")
+        }
+
+        pub fn authenticate(&mut self, callback: &mut Callback<'_>) -> Result<(), String> {
+            luna_gap!("login authority credential verification")
+        }
+
+        pub fn account(&mut self, callback: &mut Callback<'_>) -> Result<bool, String> {
+            luna_gap!("login authority account checks")
+        }
+
+        pub fn change_token(&mut self, callback: &mut Callback<'_>) -> Result<(), String> {
+            luna_gap!("login authority password change")
+        }
+
+        pub fn set_tty(&mut self, tty: &str) -> io::Result<()> {
+            luna_gap!("login authority terminal item")
+        }
+
+        pub fn set_env(&mut self, name: &str, value: &str) -> io::Result<()> {
+            luna_gap!("login authority session environment")
+        }
+
+        pub fn open_session(&mut self, callback: &mut Callback<'_>) -> Result<(), String> {
+            luna_gap!("session registration with a seat manager")
+        }
+
+        pub fn env(&self) -> Vec<(String, String)> {
+            luna_gap!("login authority session environment")
+        }
+    }
+
+    pub fn user(name: &str) -> io::Result<User> {
+        luna_gap!("a user database lookup")
+    }
+
+    pub fn spawn(
+        user: &User,
+        tty: &Path,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> io::Result<Child> {
+        luna_gap!("TASK_CREATE with credentials, a session, and a controlling terminal")
+    }
+
+    pub fn release_tty(tty: &Path) -> io::Result<()> {
+        luna_gap!("terminal ownership changes")
+    }
+
+    pub fn free_vt() -> io::Result<u16> {
+        luna_gap!("virtual terminal allocation")
+    }
+
+    pub fn activate_vt(number: u16) -> io::Result<()> {
+        luna_gap!("virtual terminal switching")
+    }
+
+    pub fn active_vt() -> io::Result<u16> {
+        luna_gap!("the active virtual terminal query")
     }
 }

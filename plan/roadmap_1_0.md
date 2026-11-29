@@ -29,7 +29,8 @@ Already implemented in this workspace:
   (`Super+V`), OSD, pure-Rust PipeWire/PulseAudio mixer, and NetworkManager /
   BlueZ D-Bus clients.
 - **Apps:** Onyx (terminal), Lattice (file manager + desktop icons), Refract
-  (21-page settings), Beryl (notes), and Quartz (task manager).
+  (22-page settings), Beryl (notes), and Quartz (task manager).
+- **Login:** `crystal-greeter` (display manager with fast user switching).
 - **App discovery:** `crystal-ui/src/apps.rs` already scans
   `~/.local/share/flatpak/exports/share/applications` and
   `/var/lib/flatpak/exports/share/applications`.
@@ -44,17 +45,18 @@ desktop services.
 - [ ] **Session service policy (`session/crystal-session`)**
   - Remove `GTK_USE_PORTAL=0` and stop masking `flatpak-portal.service`,
     `flatpak-session-helper.service`, `flatpak-oci-authenticator.service`,
-    `xdg-desktop-portal*.service`, `xdg-document-portal.service`,
-    `xdg-permission-store.service`, and `gnome-keyring-daemon.{service,socket}`
-    for sessions using Bazaar/Flatpak.
+    `xdg-document-portal.service`, and `gnome-keyring-daemon.{service,socket}`
+    for sessions using Bazaar/Flatpak (`xdg-desktop-portal`,
+    `xdg-desktop-portal-gtk`, `xdg-permission-store`, and `gvfs-daemon` are
+    already allowed).
   - Keep them **socket-/D-Bus-activated on demand** so idle sessions still
     maintain zero wakeups.
 - [ ] **XDG Desktop Portals (`xdg-desktop-portal`)**
   - Implement `xdg-desktop-portal-crystal` (or bridge to `crystal-shell` /
     `crystal-comp`) covering:
-    - `org.freedesktop.portal.Settings` — publish `color-scheme` (derived from
-      Crystal's adaptive wallpaper brightness) and `accent-color` so Bazaar and
-      other GTK4/libadwaita/Qt/Electron apps match Crystal automatically.
+    - ~~`org.freedesktop.portal.Settings`~~ — done: `crystal-shell` serves
+      `color-scheme`, `accent-color`, and `contrast`
+      (`session/crystal.portal`, `crystal-portals.conf`).
     - `FileChooser` — wire to Crystal's native `FileChooser` widget / Lattice.
     - `OpenURI`, `Notification`, `Inhibit`, `GlobalShortcuts`.
     - `Screenshot` and `ScreenCast` (PipeWire video stream) for browser screen
@@ -150,39 +152,24 @@ desktop services.
 
 ---
 
-## System Administration, Hardware & App Ecosystem
+## System Administration Follow-ups
 
-- [ ] **Finish Refract Settings Backends (`crates/crystal-refract`)**
-  - User account creation, avatar, and password management (currently
-    unavailable in `pages.rs`).
-  - Wi-Fi new-network credential entry and hidden networks (beyond saved
-    profiles).
-  - Disk encryption status/management and per-app camera/microphone/location
-    permission records (tied to `xdg-permission-store`).
-  - Printing (CUPS discovery, printer setup, job queue) and scanning (SANE).
-  - Power policies: lid-close action, suspend-then-hibernate, and
-    `power-profiles-daemon` / `tuned` integration.
-- [ ] **Lattice File Manager Upgrades (`crates/crystal-lattice`)**
-  - Removable drive mounting/ejecting (`udisks2`) and phone MTP access.
-  - Network shares (SMB, SFTP, WebDAV).
-  - Async thumbnail generation (images, video frames, PDFs) with bounded cache.
-  - Full archive support (compressed ZIP, tar.gz, tar.zst, 7z) beyond stored
-    ZIP.
-- [ ] **Core Consumer Apps (Native vs. Default Bazaar Flatpaks)**
-  - Decide for each whether to ship a lightweight `crystal-ui` app or a curated
-    Flathub/Bazaar default:
-    - Image viewer, PDF/document viewer, media player (video/audio),
-      calculator, and calendar/contacts/mail.
-- [ ] **Desktop Search**
-  - Optional low-power file/content indexer for Start search (beyond apps,
-    settings, and `recently-used.xbel`).
-- [ ] **Third-Party Visual Cohesion**
-  - Sync Crystal's adaptive theme, accent color, font, and cursor theme to
-    GTK3/GTK4, Qt5/Qt6, and Electron apps via `org.freedesktop.portal.Settings`
-    and XDG config exports.
-- [ ] **Login Experience & Multi-User**
-  - Polished Crystal-themed greeter (or `greetd` theme) and fast user switching
-    via `logind`.
+The section is done (Refract accounts, enterprise and hidden Wi-Fi, disk
+encryption, permission records, printing and scanning, power policy;
+Lattice drives, phones, network shares, thumbnails, and archives;
+recommended Flathub apps; Start file search; theme export; and
+`crystal-greeter` replacing greetd, with fast user switching). Left over:
+
+- [ ] **Guest sessions:** Refract's Guest user switch is stored, but the
+  greeter offers no guest account (a throwaway user with a tmpfs home).
+- [ ] **Live print queue:** the Printers page reads CUPS when it opens and
+  after each change; a CUPS D-Bus notifier subscription would update it
+  while a document prints.
+- [ ] **SMB and WebDAV without GVFS:** they mount through `gio mount` and
+  need the GVFS backends (`gvfs-smb`, `gvfs-dav`); SFTP uses sshfs.
+- [ ] **Administrator prompts:** account, printer, power, and disk-password
+  changes ask for the password through `sudo -S`; they move to the Polkit
+  agent once it exists (Flatpak & Bazaar Readiness).
 
 ---
 

@@ -1,8 +1,11 @@
+mod archive;
 mod desktop;
 mod files;
+mod flate;
 mod menus;
+mod thumbs;
 mod view;
-mod zip;
+mod volumes;
 
 use crystal_sys::{
     fd::{AsFd, OwnedFd},
@@ -18,7 +21,10 @@ use crystal_ui::{
     runner::{self, Launch},
     tree::Node,
     userdirs::{self, UserDir},
-    widgets::{Dialog, Drawer, InlineRename, MenuAnchor, MenuEvent, MenuResult, MenuState},
+    widgets::{
+        Dialog, Drawer, EditorPointer, InlineRename, MenuAnchor, MenuEvent, MenuResult, MenuState,
+        TextField,
+    },
 };
 use files::{Entry, data_home, unique_destination};
 use std::{
@@ -33,6 +39,7 @@ const MAX_PINS: usize = 32;
 const MAX_CHILDREN: usize = 16;
 const COMPRESS_SOURCE: u32 = u32::MAX - 1;
 const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
+const THUMB_SOURCE: u32 = u32::MAX - 3;
 
 enum CompressDialog {
     Setup {
@@ -40,19 +47,23 @@ enum CompressDialog {
         parent: PathBuf,
         edit: InlineRename,
         error: Option<String>,
+        format: archive::Format,
+        formats: Vec<archive::Format>,
     },
     Running {
-        job: zip::Job,
-        snapshot: zip::Snapshot,
+        job: archive::Job,
+        snapshot: archive::Snapshot,
     },
     Finished {
         destination: PathBuf,
         size: u64,
         skipped: usize,
+        extracted: bool,
     },
     Failed {
         name: String,
         error: String,
+        extracting: bool,
     },
 }
 
@@ -83,14 +94,53 @@ enum DropTarget {
     Tab(usize),
 }
 
+/// A question about a drive or server: its address, or a password.
+enum ServerPrompt {
+    Connect {
+        field: TextField,
+        error: Option<String>,
+    },
+    Password {
+        job: volumes::Job,
+        title: String,
+        field: TextField,
+        error: Option<String>,
+    },
+}
+
+impl ServerPrompt {
+    fn field(&self) -> &TextField {
+        match self {
+            Self::Connect { field, .. } | Self::Password { field, .. } => field,
+        }
+    }
+}
+
+/// Things done to drives, phones, and shares from the sidebar.
+#[derive(Clone, Debug, PartialEq)]
+enum VolumeMsg {
+    Open(volumes::Drive),
+    Eject(volumes::Drive),
+    OpenPhone(volumes::Phone),
+    ClosePhone(PathBuf),
+    Disconnect(volumes::Share),
+    Connect,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
+    Volume(VolumeMsg),
+    PromptPress(Point),
+    PromptDrag(Point),
+    PromptConfirm,
+    PromptCancel,
     Go(PathBuf),
     Open(PathBuf),
     /// Confirms the first run of the program in `confirm_run`.
     Run,
     CompressStart,
     CompressCancel,
+    CompressFormat(archive::Format),
     Select(Option<PathBuf>),
     NewTab(Option<PathBuf>),
     Tab(usize),
@@ -135,6 +185,7 @@ enum Action {
     Delete(PathBuf),
     EmptyTrash,
     Zip(PathBuf),
+    Extract(PathBuf),
     CopyPath(PathBuf),
     Pin(PathBuf),
     PinTaskbar(PathBuf),
@@ -188,6 +239,13 @@ struct Lattice {
     desktop: Option<desktop::Desktop>,
     config: crystal_config::ConfigStore,
     config_watch: crystal_config::ConfigWatcher,
+    /// Drives, phones, and shares (Files windows only).
+    volumes: Option<volumes::Volumes>,
+    server: Option<ServerPrompt>,
+    /// A passing message that is not an error.
+    notice: Option<String>,
+    /// Grid thumbnails for the folder on screen (Files windows only).
+    thumbs: Option<thumbs::Thumbs>,
 }
 
 impl Lattice {
@@ -244,7 +302,25 @@ impl Lattice {
             self.selected = None;
         }
         self.refresh_desktop_programs(false);
+        self.queue_thumbnails();
         Ok(())
+    }
+
+    /// Asks for thumbnails of this folder's files while the grid shows.
+    fn queue_thumbnails(&mut self) {
+        if !self.grid {
+            return;
+        }
+        let folder = self.tabs[self.active].path.clone();
+        if let Some(thumbs) = &mut self.thumbs {
+            thumbs.show(
+                &folder,
+                self.entries
+                    .iter()
+                    .filter(|entry| !entry.directory)
+                    .map(|entry| entry.path.clone()),
+            );
+        }
     }
 
     fn navigate(&mut self, path: PathBuf, tab: bool) -> io::Result<()> {
@@ -431,6 +507,144 @@ impl Lattice {
         Ok(())
     }
 
+    fn volume(&mut self, action: VolumeMsg) {
+        self.drawer.set_open(false, self.now, self.motion);
+        if self.volumes.is_none() {
+            return;
+        }
+        let job = match action {
+            VolumeMsg::Open(drive) => match &drive.mount {
+                Some(mount) => {
+                    let mount = mount.clone();
+                    let _ = self.navigate(mount, false);
+                    return;
+                }
+                None if drive.locked => {
+                    self.server = Some(ServerPrompt::Password {
+                        title: format!("Unlock {}", drive.label),
+                        job: volumes::Job::Unlock {
+                            object: drive.object,
+                            password: String::new(),
+                        },
+                        field: TextField::password(),
+                        error: None,
+                    });
+                    return;
+                }
+                None => volumes::Job::Mount(drive.object),
+            },
+            VolumeMsg::Eject(drive) => {
+                self.leave(drive.mount.as_deref());
+                if drive.ejectable {
+                    volumes::Job::Eject(drive)
+                } else {
+                    volumes::Job::Unmount(drive)
+                }
+            }
+            VolumeMsg::OpenPhone(phone) => match &phone.mount {
+                Some(mount) => {
+                    let mount = mount.clone();
+                    let _ = self.navigate(mount, false);
+                    return;
+                }
+                None => volumes::Job::OpenPhone(phone),
+            },
+            VolumeMsg::ClosePhone(mount) => {
+                self.leave(Some(&mount));
+                volumes::Job::ClosePhone(mount)
+            }
+            VolumeMsg::Disconnect(share) => {
+                self.leave(Some(&share.mount));
+                volumes::Job::Disconnect(share)
+            }
+            VolumeMsg::Connect => {
+                self.server = Some(ServerPrompt::Connect {
+                    field: TextField::new(String::new()),
+                    error: None,
+                });
+                return;
+            }
+        };
+        if let Some(volumes) = &mut self.volumes {
+            volumes.start(job);
+        }
+    }
+
+    /// Leaves a folder on a drive about to go away, so the window does not
+    /// hold it busy.
+    fn leave(&mut self, mount: Option<&Path>) {
+        if let Some(mount) = mount
+            && self.path().starts_with(mount)
+        {
+            let home = self.home.clone();
+            let _ = self.navigate(home, false);
+        }
+        self.watch = None;
+        self.arm_watch();
+    }
+
+    fn confirm_server(&mut self) {
+        let Some(prompt) = self.server.take() else {
+            return;
+        };
+        let text = prompt.field().take_text();
+        let job = match prompt {
+            ServerPrompt::Connect { .. } => {
+                if let Err(error) = volumes::Server::parse(&text) {
+                    self.server = Some(ServerPrompt::Connect {
+                        field: TextField::new(text),
+                        error: Some(error.into()),
+                    });
+                    return;
+                }
+                volumes::Job::Connect {
+                    address: text,
+                    password: String::new(),
+                }
+            }
+            ServerPrompt::Password { job, .. } => match job {
+                volumes::Job::Unlock { object, .. } => volumes::Job::Unlock {
+                    object,
+                    password: text,
+                },
+                volumes::Job::Connect { address, .. } => volumes::Job::Connect {
+                    address,
+                    password: text,
+                },
+                other => other,
+            },
+        };
+        self.notice = Some("Connecting…".into());
+        if let Some(volumes) = &mut self.volumes {
+            volumes.start(job);
+        }
+    }
+
+    fn volume_done(&mut self, result: volumes::JobResult) {
+        self.notice = None;
+        match result {
+            volumes::JobResult::Opened(path) => {
+                if let Err(error) = self.navigate(path, false) {
+                    self.status = Some(error.to_string());
+                }
+            }
+            volumes::JobResult::Done(message) => self.notice = Some(message),
+            volumes::JobResult::NeedsPassword(job, error) => {
+                let title = match &job {
+                    volumes::Job::Connect { address, .. } => format!("Connect to {address}"),
+                    _ => "Unlock the drive".to_owned(),
+                };
+                self.server = Some(ServerPrompt::Password {
+                    job,
+                    title,
+                    field: TextField::password(),
+                    error,
+                });
+            }
+            volumes::JobResult::Failed(message) => self.status = Some(message),
+        }
+    }
+
     fn action(&mut self, action: Action, cx: &mut UpdateCx) -> io::Result<()> {
         match action {
             Action::Open(path) => self.open(path),
@@ -478,6 +692,7 @@ impl Lattice {
                 self.reload()
             }
             Action::Zip(path) => self.begin_compress(path),
+            Action::Extract(path) => self.begin_extract(path),
             Action::CopyPath(path) => {
                 cx.set_clipboard(path.to_string_lossy());
                 Ok(())
@@ -506,8 +721,9 @@ impl Lattice {
             .parent()
             .ok_or(io::ErrorKind::InvalidInput)?
             .to_path_buf();
-        let name = zip::default_archive_name(&path)?;
-        let stem = name.strip_suffix(".zip").map_or(name.len(), str::len);
+        let format = archive::Format::Zip;
+        let name = archive::default_archive_name(&path, format)?;
+        let stem = name.len() - format.extension().len();
         self.menu = None;
         self.dialog = None;
         self.confirm_run = None;
@@ -517,8 +733,39 @@ impl Lattice {
             parent,
             edit: InlineRename::new(name, stem),
             error: None,
+            format,
+            formats: archive::Format::available(),
         });
         Ok(())
+    }
+
+    fn begin_extract(&mut self, path: PathBuf) -> io::Result<()> {
+        if matches!(self.compress, Some(CompressDialog::Running { .. })) {
+            return Ok(());
+        }
+        self.menu = None;
+        self.rename = None;
+        let job = archive::start_extract(path)?;
+        let snapshot = job.snapshot();
+        self.compress = Some(CompressDialog::Running { job, snapshot });
+        Ok(())
+    }
+
+    /// Switches the archive format, keeping the typed name.
+    fn set_compress_format(&mut self, chosen: archive::Format) {
+        if let Some(CompressDialog::Setup {
+            edit,
+            format,
+            error,
+            ..
+        }) = &mut self.compress
+        {
+            let name = archive::with_extension(&edit.text, chosen);
+            let stem = name.len() - chosen.extension().len();
+            *edit = InlineRename::new(name, stem);
+            *format = chosen;
+            *error = None;
+        }
     }
 
     fn start_compress(&mut self) -> io::Result<()> {
@@ -527,6 +774,8 @@ impl Lattice {
             parent,
             edit,
             error,
+            format,
+            ..
         }) = &mut self.compress
         else {
             return Ok(());
@@ -536,8 +785,8 @@ impl Lattice {
             return Ok(());
         }
         let mut filename = edit.text.clone();
-        if !filename.to_ascii_lowercase().ends_with(".zip") {
-            filename.push_str(".zip");
+        if !filename.to_ascii_lowercase().ends_with(format.extension()) {
+            filename.push_str(format.extension());
         }
         if filename.len() > 255 {
             *error = Some("Archive name is too long".into());
@@ -548,7 +797,7 @@ impl Lattice {
             *error = Some("An item with that name already exists".into());
             return Ok(());
         }
-        match zip::start(source.clone(), destination) {
+        match archive::start(source.clone(), destination, *format) {
             Ok(job) => {
                 let snapshot = job.snapshot();
                 self.compress = Some(CompressDialog::Running { job, snapshot });
@@ -584,11 +833,25 @@ impl Lattice {
             self.finish_rename()?;
         }
         match msg {
+            Msg::Volume(action) => self.volume(action),
+            Msg::PromptPress(point) | Msg::PromptDrag(point) => {
+                if let Some(prompt) = &self.server {
+                    let event = if matches!(msg, Msg::PromptPress(_)) {
+                        EditorPointer::Press(point)
+                    } else {
+                        EditorPointer::Drag(point)
+                    };
+                    prompt.field().pointer(event, cx.modifiers().shift);
+                }
+            }
+            Msg::PromptConfirm => self.confirm_server(),
+            Msg::PromptCancel => self.server = None,
             Msg::Go(path) => self.navigate(path, false)?,
             Msg::Open(path) => self.open(path)?,
             Msg::Run => self.confirm_run()?,
             Msg::CompressStart => self.start_compress()?,
             Msg::CompressCancel => self.cancel_compress(),
+            Msg::CompressFormat(format) => self.set_compress_format(format),
             Msg::Select(path) => self.selected = path.filter(|p| p.parent() == Some(self.path())),
             Msg::NewTab(path) => self.navigate(path.unwrap_or_else(|| self.path().into()), true)?,
             Msg::Tab(index) if index < self.tabs.len() && index != self.active => {
@@ -677,6 +940,7 @@ impl Lattice {
                 self.grid = grid;
                 self.scroll = 0.0;
                 self.reveal = None;
+                self.queue_thumbnails();
             }
             Msg::Sort(date) => {
                 self.sort_date = date;
@@ -956,6 +1220,14 @@ impl App for Lattice {
 
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
+        if let Some(volumes) = &self.volumes {
+            for (id, fd) in volumes.sources() {
+                sources.push(Source::new(id, fd));
+            }
+        }
+        if let Some(fd) = self.thumbs.as_ref().and_then(thumbs::Thumbs::as_fd) {
+            sources.push(Source::new(THUMB_SOURCE, fd));
+        }
         sources.push(Source::new(u32::MAX, self.config_watch.as_fd()));
         if let Some(CompressDialog::Running { job, .. }) = &self.compress {
             sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
@@ -973,21 +1245,44 @@ impl App for Lattice {
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
+        if id == THUMB_SOURCE {
+            return if self.thumbs.as_mut().is_some_and(thumbs::Thumbs::ready) {
+                Redraw::View
+            } else {
+                Redraw::None
+            };
+        }
+        if matches!(
+            id,
+            volumes::BUS_SOURCE | volumes::UEVENT_SOURCE | volumes::JOB_SOURCE
+        ) {
+            let Some(volumes) = &mut self.volumes else {
+                return Redraw::None;
+            };
+            let (changed, result) = volumes.ready(id);
+            if let Some(result) = result {
+                self.volume_done(result);
+                return Redraw::View;
+            }
+            return if changed { Redraw::View } else { Redraw::None };
+        }
         if id == COMPRESS_SOURCE {
             if let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress {
                 job.drain();
                 let next = job.snapshot();
                 match next.phase {
-                    zip::Phase::Scanning | zip::Phase::Writing => {
+                    archive::Phase::Scanning | archive::Phase::Writing => {
                         *snapshot = next;
                         return Redraw::View;
                     }
-                    zip::Phase::Done { size, skipped } => {
+                    archive::Phase::Done { size, skipped } => {
                         let destination = job.destination().to_path_buf();
+                        let extracted = job.extracting();
                         self.compress = Some(CompressDialog::Finished {
                             destination: destination.clone(),
                             size,
                             skipped,
+                            extracted,
                         });
                         if self.desktop.is_none() || files::is_directory(self.path()) {
                             let _ = self.reload();
@@ -998,13 +1293,18 @@ impl App for Lattice {
                         }
                         return Redraw::View;
                     }
-                    zip::Phase::Cancelled => {
+                    archive::Phase::Cancelled => {
                         self.compress = None;
                         return Redraw::View;
                     }
-                    zip::Phase::Error(error) => {
+                    archive::Phase::Error(error) => {
                         let name = view::basename(job.destination());
-                        self.compress = Some(CompressDialog::Failed { name, error });
+                        let extracting = job.extracting();
+                        self.compress = Some(CompressDialog::Failed {
+                            name,
+                            error,
+                            extracting,
+                        });
                         return Redraw::View;
                     }
                 }
@@ -1088,6 +1388,7 @@ impl App for Lattice {
         self.drawer
             .next_deadline(self.now, self.motion)
             .into_iter()
+            .chain(self.server.as_ref().and_then(|p| p.field().deadline()))
             .chain(
                 self.menu
                     .as_ref()
@@ -1098,6 +1399,9 @@ impl App for Lattice {
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
         self.now = now;
+        if let Some(prompt) = &self.server {
+            prompt.field().tick(now);
+        }
         if let Some(menu) = &mut self.menu {
             menu.advance(now, self.motion);
         }
@@ -1110,6 +1414,13 @@ impl App for Lattice {
             return None;
         }
         self.now = Instant::now();
+        if let Some(prompt) = &self.server {
+            return Some(match key.key {
+                Key::Escape => self.update(Msg::PromptCancel, cx),
+                Key::Enter => self.update(Msg::PromptConfirm, cx),
+                _ => prompt.field().key(key, cx).redraw(),
+            });
+        }
         if let Some(menu) = &mut self.menu {
             let event = menu.key(key, self.now, self.motion);
             let result = self.menu_result(event, cx);
@@ -1399,6 +1710,10 @@ fn main() -> io::Result<()> {
         desktop: desktop.then(desktop::Desktop::default),
         config,
         config_watch,
+        volumes: (!desktop).then(volumes::Volumes::open),
+        server: None,
+        notice: None,
+        thumbs: (!desktop).then(thumbs::Thumbs::default),
     };
     if desktop {
         if let Err(error) = app.enter_tab()
@@ -1473,6 +1788,10 @@ mod tests {
             desktop: None,
             config,
             config_watch,
+            volumes: None,
+            server: None,
+            notice: None,
+            thumbs: None,
         };
         app.enter_tab().unwrap();
         app

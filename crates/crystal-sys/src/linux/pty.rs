@@ -90,6 +90,42 @@ impl Pty {
         &self.master
     }
 
+    /// A descriptor that becomes readable when the child exits (a pidfd),
+    /// so a caller can stop reading when daemons the child left behind
+    /// still hold the terminal open.
+    pub fn exit_notifier(&self) -> io::Result<std::os::fd::OwnedFd> {
+        // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+        let fd = unsafe { ffi::pidfd_open(self.child as u32, 0) }?;
+        // SAFETY: a successful pidfd_open returns a uniquely owned descriptor.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Waits for the child to exit and returns its exit code (128 plus the
+    /// signal number when a signal ended it). The master closes afterwards.
+    pub fn wait(self) -> io::Result<i32> {
+        let this = std::mem::ManuallyDrop::new(self);
+        let child = this.child;
+        // SAFETY: `master` is read out exactly once; `this` is never dropped.
+        let master = unsafe { std::ptr::read(&this.master) };
+        let mut status = 0;
+        let result = loop {
+            // SAFETY: `child` is the process created and owned by this session.
+            match unsafe { ffi::wait4(child, &mut status, 0) } {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+                Ok(_) => {
+                    break Ok(if status & 0x7f == 0 {
+                        (status >> 8) & 0xff
+                    } else {
+                        128 + (status & 0x7f)
+                    });
+                }
+            }
+        };
+        drop(master);
+        result
+    }
+
     /// Updates the terminal dimensions (`TIOCSWINSZ`).
     pub fn resize(
         &self,
@@ -135,6 +171,12 @@ impl Drop for Pty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_returns_the_exit_code() {
+        let pty = Pty::spawn(c"sh", &[c"sh", c"-c", c"exit 3"], &[]).unwrap();
+        assert_eq!(pty.wait().unwrap(), 3);
+    }
 
     #[test]
     fn dropping_a_live_session_reaps_its_shell() {

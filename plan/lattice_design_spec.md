@@ -22,6 +22,8 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 - **Style**: Flush Left Panel (attached to the left edge of the window, sitting underneath the toolbar).
 - **Background**: Completely transparent: it shows the full window glass. Separated from the main grid only by a subtle 1px right border.
 - **Content**: Home, then the XDG user directories that exist (Desktop, Documents, Downloads, Music, Pictures, Videos, Projects, Templates, Public, read from `~/.config/user-dirs.dirs`; an entry set to home itself is unset), Trash, and starred pinned folders.
+- **Devices** (a caption, shown when there are any): removable and non-system drives from UDisks2 (label, or model and size; "(locked)" for an encrypted one), then phones over MTP. Clicking one mounts it (asking for the password of a LUKS drive) and opens it; an eject button unmounts it, locks it again, and powers it off or ejects it. Drives follow UDisks2's signals, phones follow USB hot-plug events; nothing is polled. Phones open through an MTP FUSE helper (jmtpfs, simple-mtpfs, or Android File Transfer).
+- **Network**: the shares that are connected, each with an eject (disconnect) button, then **Connect to server…**: an address (`sftp://name@host/folder`, `smb://server/share`, `davs://host/path`, `ftp://host`, or a bare host for SFTP) and, when the server asks, a password typed into the mount program's own prompt. SFTP mounts with sshfs when it is installed; everything else through GVFS (`gio mount`).
 - **User directory glyphs**: each user directory has its own glyph (display, file lines, download, music, image, film, code, layer group, share nodes). Places and list rows show it in place of the folder; the grid and desktop icons draw it at 40% size on the folder's body (`on accent` on the accent folder, `window` on the desktop's `text` folder).
 - **Items**: Flat and clean. No background at rest, subtle fill on hover, distinct highlight on selection. Sections include small collapsible chevrons.
 
@@ -43,6 +45,7 @@ File and folder representation mimics the taskbar logic for consistency.
 - **Grouping**: All files and folders share one bubble: a `window panel` card with a 14px radius, a 1px `edge` ring, and 6–8px padding. Inside it are two sub-groups, Folders first, then Files, each sorted by name. Files are never split by extension: `.txt`, `.md`, images, and everything else share the Files group. A sub-group with no items is hidden.
 - **Sub-group header**: A 30px row with a 12px chevron, the group name in semibold, the count in `text 2` ("Folders (4)"), and a 1px `edge` rule filling the rest of the row. Clicking the header collapses or expands that sub-group. The chevron points down when the group is open and right when it is closed. Each window remembers its collapsed groups.
 - **Default (Rest)**: Items inside a group are flat: an icon with its label below, on no fill of their own, in a grid with a 4px gap.
+- **Thumbnails**: in the grid, images, videos, documents, and audio with cover art show a 48px thumbnail with 6px corners in place of the glyph. They come from the shared freedesktop.org cache (`~/.cache/thumbnails`); missing ones are made on one background thread, at most 256 per folder (PNGs scaled by Lattice, everything else by the installed thumbnailers, each given 10 seconds). Failures are remembered, and at most 128 decoded thumbnails stay in memory, only for the folder on screen.
 - **Hover**: A `hover` fill with a 12px radius. There is no scale animation, so hovering costs one small repaint.
 - **Selected**: A faint `accent` fill with a 1px `accent` ring at 50% opacity.
 
@@ -58,7 +61,7 @@ The desktop surface (Lattice desktop mode) uses the same menus.
 ### File and folder menu
 Strip (icons): Cut, Copy, Rename, Delete. These are not repeated as rows.
 Rows: Open · Open in new window (folders) · Open in new tab (folders in a Lattice window) · Open with ▸ (Beryl or Onyx for
-files, Lattice or Onyx for folders) · Compress to ZIP · Copy path · Add to Places / Remove from Places (folders) · Pin to taskbar / Unpin from taskbar (programs) · Properties.
+files, Lattice or Onyx for folders) · Extract here (archives) · Compress… · Copy path · Add to Places / Remove from Places (folders) · Pin to taskbar / Unpin from taskbar (programs) · Properties.
 In Trash: Restore · Delete forever · Properties.
 
 ### Background menu
@@ -75,6 +78,15 @@ here · Properties.
   cancels. New folders and files start in rename.
 - **Trash** remembers where each item came from, so Restore puts it back.
 - **Add to Places** pins a folder to the sidebar with a star glyph.
+- **Compress…** asks for the archive name and its format: ZIP
+  (DEFLATE-compressed, already-compressed files stored) or tar.gz, written
+  by Lattice itself, and tar.zst, tar.xz, or 7z through libarchive's
+  `bsdtar` when it is installed. Progress shows with Cancel.
+- **Extract here** unpacks an archive into a new folder named after it.
+  ZIP, tar, and tar.gz are read by Lattice (checking every CRC); tar.zst,
+  tar.xz, tar.bz2, 7z, RAR, ISO, ZIP64, and encrypted ZIPs go through
+  `bsdtar` or 7-Zip. Absolute paths, `..`, links, and devices are never
+  extracted, and extraction stops before it outgrows the free space.
 - **Programs** open by running. `crystal_ui::runner` picks the runner, the
   same one the taskbar uses: a configured runner by extension first
   (`config.json` `runners`, for example Wine for `.exe`), then an AppImage

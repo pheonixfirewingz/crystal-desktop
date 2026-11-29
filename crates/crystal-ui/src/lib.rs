@@ -29,6 +29,7 @@ pub mod pipewire;
 pub mod pulse;
 pub mod runner;
 pub mod sound;
+pub mod task;
 pub mod text;
 pub mod theme;
 pub mod tree;
@@ -676,6 +677,11 @@ pub trait App {
     fn on_deadline(&mut self, _now: Instant, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
     }
+
+    /// The desktop's adaptive theme changed (a new wallpaper, accent, or
+    /// glass setting). Surfaces repaint by themselves; this is for apps
+    /// that pass the look on, such as the shell's theme export.
+    fn on_theme(&mut self, _tokens: &Tokens, _cx: &mut UpdateCx) {}
 
     fn on_surface_close(&mut self, surface: SurfaceId, cx: &mut UpdateCx) {
         if surface == SurfaceId::PRIMARY {
@@ -1371,6 +1377,9 @@ pub fn run_with_options<A: App>(
                     for st in surfaces.values_mut() {
                         st.apply_tokens(tokens);
                     }
+                    let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
+                    app.on_theme(&tokens, &mut cx);
+                    apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Theme {
                     surface: Some(sid),

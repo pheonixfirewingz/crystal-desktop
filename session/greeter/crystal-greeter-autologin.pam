@@ -1,0 +1,6 @@
+#%PAM-1.0
+# Automatic login (autologin in /etc/crystal/greeter.conf): no password.
+auth       required     pam_permit.so
+account    include      login
+password   required     pam_deny.so
+session    include      login

@@ -1,8 +1,10 @@
+use crate::admin::SecretString;
 use crystal_config::{Config, ConfigStore, ConfigWatcher, config_path};
 use crystal_sys::fd::AsFd;
 use crystal_sys::poll::Waker;
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
+use crystal_ui::dbus::nm::{EapMethod, Join, Secret, Security, SignIn};
 use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point};
 use crystal_ui::icon::IconName;
@@ -12,8 +14,8 @@ use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::settings::*;
 use crystal_ui::widgets::{
-    Avatar, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, IconButton,
-    Label, Prompt, SearchField, TextField, Thumbnail,
+    Avatar, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter,
+    IconButton, Label, Prompt, SearchField, TextField, Thumbnail, prompt_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::collections::HashMap;
@@ -28,6 +30,76 @@ const PHONE_PUSH_DURATION: Duration = Duration::from_millis(200);
 const DROPDOWN_DURATION: Duration = Duration::from_millis(140);
 const STORAGE_BAR_DURATION: Duration = Duration::from_millis(220);
 const MAX_SWITCH_TWEENS: usize = 16;
+
+/// Fields a form dialog has at most.
+const MAX_FORM_FIELDS: usize = 4;
+
+/// The security choices for a hidden network.
+const HIDDEN_SECURITY: [(Security, &str); 4] = [
+    (Security::Psk, "WPA2"),
+    (Security::Sae, "WPA3"),
+    (Security::Enterprise, "Enterprise"),
+    (Security::Open, "None"),
+];
+
+/// A printer URI from what was typed: a full `ipp://`, `ipps://`,
+/// `socket://`, or `lpd://` URI, or a bare host (IPP Everywhere's
+/// `/ipp/print`).
+fn printer_address(text: &str) -> Option<String> {
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let known = [
+        "ipp://",
+        "ipps://",
+        "socket://",
+        "lpd://",
+        "http://",
+        "https://",
+    ];
+    if known.iter().any(|scheme| text.starts_with(scheme)) {
+        return Some(text.to_owned());
+    }
+    if text.contains("://") || text.is_empty() {
+        return None;
+    }
+    Some(format!("ipp://{text}/ipp/print"))
+}
+
+/// A labelled row of option buttons inside a form; the chosen one is
+/// highlighted and each sends [`Msg::FormChoice`].
+fn choice_row<'a>(label: &str, options: impl Iterator<Item = (&'a str, bool, usize)>) -> Node<Msg> {
+    let buttons = options
+        .map(|(text, chosen, index)| {
+            let button = Button::new(text).on_click(Msg::FormChoice(index));
+            Node::button(if chosen { button.primary() } else { button })
+        })
+        .collect();
+    Node::column(
+        Column::new(vec![
+            Node::label(
+                Label::new(label)
+                    .secondary()
+                    .with_style(TextStyle::body().with_size(12.0)),
+            ),
+            Node::row(Row::new(buttons).with_gap(6.0)),
+        ])
+        .with_gap(4.0),
+    )
+    .fill_width()
+}
+const FORM_PRESS: [fn(Point) -> Msg; MAX_FORM_FIELDS] = [
+    |p| Msg::FormPress(0, p),
+    |p| Msg::FormPress(1, p),
+    |p| Msg::FormPress(2, p),
+    |p| Msg::FormPress(3, p),
+];
+const FORM_DRAG: [fn(Point) -> Msg; MAX_FORM_FIELDS] = [
+    |p| Msg::FormDrag(0, p),
+    |p| Msg::FormDrag(1, p),
+    |p| Msg::FormDrag(2, p),
+    |p| Msg::FormDrag(3, p),
+];
 
 const ID_SIDEBAR: WidgetId = WidgetId::from_str("refract.sidebar");
 const ID_TOOLBAR: WidgetId = WidgetId::from_str("refract.toolbar");
@@ -242,6 +314,13 @@ pub const PAGES: &[&[Category]] = {
                 Text2,
                 "pointer speed scrolling tap click gestures",
             ),
+            (
+                "printers",
+                "Printers & Scanners",
+                Print,
+                Text2,
+                "printer scanner print queue cups sane scan",
+            ),
         ],
         &[
             (
@@ -334,6 +413,9 @@ pub enum Msg {
     Cancel,
     FieldPress(Point),
     FieldDrag(Point),
+    /// A press or drag in form field `0`, `1`, …
+    FormPress(usize, Point),
+    FormDrag(usize, Point),
     FieldFocus,
     Noop,
     TestNotification,
@@ -353,6 +435,27 @@ pub enum Msg {
     UpdatesPage(usize),
     InstalledPage(usize),
     InstalledFilter(&'static str),
+    ChangeOwnPassword,
+    ChangeAvatar,
+    SetUserPassword(String),
+    AddUser,
+    RemoveUser(String),
+    SetUserAdmin(String, bool),
+    SetAutoLogin(bool),
+    /// Flips the switch inside the open form (Administrator for a new user).
+    FormSwitch,
+    /// Picks option `n` of the open form's choice row.
+    FormChoice(usize),
+    SetPermission(crate::privacy::Record, bool),
+    ForgetPermission(crate::privacy::Record),
+    ChangeDiskPassword,
+    Printing(crate::printing::Action),
+    Power(crate::power::Job),
+    /// Makes app `1` (a desktop file ID) the default for role `0`.
+    SetDefaultApp(usize, String),
+    InstallApp(usize),
+    AddPrinter,
+    RefreshPrinters,
 }
 
 impl From<FileChooserMsg> for Msg {
@@ -366,14 +469,27 @@ pub const WALLPAPER_PREVIEW: (f32, f32) = (192.0, 90.0);
 
 /// A modal question over the page.
 enum Dialog {
-    /// The password for `ssid`; `hidden` networks are joined by name.
+    /// The password for `ssid`; `hidden` networks are joined by name, with
+    /// the security chosen for them.
     WifiPassword {
         ssid: String,
         hidden: bool,
+        hint: Option<Security>,
         error: Option<String>,
     },
-    /// The name of a network that does not broadcast it.
-    HiddenNetwork,
+    /// A WPA-Enterprise sign-in: user name, password, and the optional
+    /// server domain that turns on certificate checks.
+    WifiSignIn {
+        ssid: String,
+        hidden: bool,
+        method: EapMethod,
+        error: Option<String>,
+    },
+    /// The name and security of a network that does not broadcast it.
+    HiddenNetwork {
+        security: Security,
+        error: Option<String>,
+    },
     /// A question from BlueZ's pairing agent (the request lives in
     /// `Hardware::bluetooth`).
     Pairing,
@@ -399,6 +515,34 @@ enum Dialog {
         needs_password: bool,
         error: Option<String>,
     },
+    /// Change your own password: current, new, and again.
+    OwnPassword { error: Option<String> },
+    /// Set another account's password: new and again.
+    SetPassword { user: String, error: Option<String> },
+    /// A new account: full name, user name, password, and again.
+    AddUser { admin: bool, error: Option<String> },
+    /// Confirm removing an account (its files stay).
+    RemoveUser(String),
+    /// The administrator password for an account change.
+    AdminPassword {
+        job: crate::accounts::Job,
+        error: Option<String>,
+    },
+    /// Find printers on the network and USB, or type an address.
+    AddPrinter { error: Option<String> },
+    /// The administrator password for a power policy change.
+    PowerPassword {
+        job: crate::power::Job,
+        error: Option<String>,
+    },
+    /// The administrator password for a printer change.
+    PrinterPassword {
+        action: crate::printing::Action,
+        error: Option<String>,
+    },
+    /// Change the disk password: the administrator's, the current disk
+    /// password, and the new one twice.
+    DiskPassword { error: Option<String> },
     /// Enter a custom date range rule (e.g. "Holiday, 12-01 to 12-26").
     AddDateRule { error: Option<String> },
     /// Enter a custom time-of-day rule (e.g. "Night, 20:00 to 06:00").
@@ -408,6 +552,7 @@ enum Dialog {
 /// Which setting the open wallpaper [`FileChooser`] is picking a PNG for.
 enum ChooserTarget {
     DefaultWallpaper,
+    Avatar,
     ScheduleRule(usize),
     NewRule {
         name: String,
@@ -441,6 +586,10 @@ pub struct Refract {
     dialog: Option<Dialog>,
     /// The dialog's text field (a password field for Wi-Fi).
     field: Option<TextField>,
+    /// A form's labelled fields, used instead of `field` when a dialog
+    /// needs several answers, and which of them has the keyboard.
+    form: Vec<(&'static str, TextField)>,
+    form_focus: usize,
     window_focused: bool,
     status: Option<String>,
     offset: f32,
@@ -516,6 +665,8 @@ impl Refract {
             preview_loader: None,
             dialog: None,
             field: None,
+            form: Vec::new(),
+            form_focus: 0,
             window_focused: true,
             status,
             offset: 0.0,
@@ -683,6 +834,208 @@ impl Refract {
         self.dialog_motion = Tween::start(0.0, 1.0, now, POPOVER_DURATION, self.motion_policy());
         self.dialog = Some(dialog);
         self.field = field;
+        self.form.clear();
+        self.form_focus = 0;
+    }
+
+    /// Opens a dialog with several labelled fields; the first has focus.
+    fn open_form(&mut self, dialog: Dialog, fields: Vec<(&'static str, TextField)>) {
+        self.open_dialog(dialog, None);
+        for (index, (_, field)) in fields.iter().enumerate() {
+            field.set_focus(index == 0 && self.window_focused);
+        }
+        self.form = fields;
+    }
+
+    /// The field that receives typing: the focused form field, else the
+    /// dialog's single field.
+    fn active_field(&self) -> Option<&TextField> {
+        self.form
+            .get(self.form_focus)
+            .map(|(_, field)| field)
+            .or(self.field.as_ref())
+    }
+
+    fn focus_form(&mut self, index: usize) {
+        if index >= self.form.len() {
+            return;
+        }
+        self.form_focus = index;
+        for (i, (_, field)) in self.form.iter().enumerate() {
+            field.set_focus(i == index && self.window_focused);
+        }
+    }
+
+    fn open_own_password(&mut self, error: Option<String>) {
+        self.open_form(
+            Dialog::OwnPassword { error },
+            vec![
+                ("Current password", TextField::password()),
+                ("New password", TextField::password()),
+                ("New password again", TextField::password()),
+            ],
+        );
+    }
+
+    fn open_set_password(&mut self, user: String, error: Option<String>) {
+        self.open_form(
+            Dialog::SetPassword { user, error },
+            vec![
+                ("New password", TextField::password()),
+                ("New password again", TextField::password()),
+            ],
+        );
+    }
+
+    /// The Add user form; `kept` refills the name fields after an error.
+    fn open_add_user(&mut self, admin: bool, error: Option<String>, kept: [String; 2]) {
+        let [full_name, user] = kept;
+        self.open_form(
+            Dialog::AddUser { admin, error },
+            vec![
+                ("Full name", TextField::new(full_name)),
+                (
+                    "User name (from the first name if empty)",
+                    TextField::new(user),
+                ),
+                ("Password", TextField::password()),
+                ("Password again", TextField::password()),
+            ],
+        );
+    }
+
+    /// Runs an account change, first asking for the administrator password
+    /// when it needs one.
+    fn start_account_job(&mut self, job: crate::accounts::Job) {
+        if self.hardware.accounts.as_ref().is_none_or(|a| a.busy()) {
+            return;
+        }
+        if job.needs_admin() {
+            self.open_dialog(
+                Dialog::AdminPassword { job, error: None },
+                Some(TextField::password()),
+            );
+        } else if let Some(accounts) = &mut self.hardware.accounts {
+            accounts.start(job, None);
+        }
+    }
+
+    /// Asks again when `sudo` refused the administrator password.
+    fn sync_accounts(&mut self) {
+        let Some(accounts) = &mut self.hardware.accounts else {
+            return;
+        };
+        if let Some(status) = accounts.status.take() {
+            self.status = Some(status);
+        }
+        if self.dialog.is_none()
+            && let Some(job) = accounts.retry.take()
+        {
+            self.open_dialog(
+                Dialog::AdminPassword {
+                    job,
+                    error: Some("That password is not right. Try again.".into()),
+                },
+                Some(TextField::password()),
+            );
+        }
+    }
+
+    fn open_add_printer(&mut self, error: Option<String>) {
+        self.open_form(
+            Dialog::AddPrinter { error },
+            vec![("Printer address", TextField::new(String::new()))],
+        );
+    }
+
+    /// Runs a printer action; adding one closes the Add dialog.
+    fn start_printing(&mut self, action: crate::printing::Action) {
+        if matches!(action, crate::printing::Action::Add { .. })
+            && matches!(self.dialog, Some(Dialog::AddPrinter { .. }))
+        {
+            self.close_dialog();
+        }
+        if let Some(printing) = &mut self.hardware.printing {
+            printing.start(action, None);
+        }
+    }
+
+    /// Runs a power change, asking first for the administrator password
+    /// when it writes system files.
+    fn start_power(&mut self, job: crate::power::Job) {
+        self.selected = None;
+        if job.needs_admin() {
+            self.open_dialog(
+                Dialog::PowerPassword { job, error: None },
+                Some(TextField::password()),
+            );
+        } else if let Some(power) = &mut self.hardware.power {
+            power.start(job, None);
+        }
+    }
+
+    fn sync_power(&mut self) {
+        let Some(power) = &mut self.hardware.power else {
+            return;
+        };
+        if let Some(status) = power.status.take() {
+            self.status = Some(status);
+        }
+        if self.dialog.is_none()
+            && let Some(job) = power.retry.take()
+        {
+            self.open_dialog(
+                Dialog::PowerPassword {
+                    job,
+                    error: Some("That password is not right. Try again.".into()),
+                },
+                Some(TextField::password()),
+            );
+        }
+    }
+
+    /// Asks for the administrator password when CUPS wants it.
+    fn sync_printing(&mut self) {
+        let Some(printing) = &mut self.hardware.printing else {
+            return;
+        };
+        if let Some(status) = printing.status.take() {
+            self.status = Some(status);
+        }
+        let retry = if matches!(self.dialog, None | Some(Dialog::AddPrinter { .. })) {
+            printing.retry.take()
+        } else {
+            None
+        };
+        if let Some((action, refused)) = retry {
+            self.open_dialog(
+                Dialog::PrinterPassword {
+                    action,
+                    error: refused.then(|| "That password is not right. Try again.".into()),
+                },
+                Some(TextField::password()),
+            );
+        }
+    }
+
+    fn open_disk_password(&mut self, error: Option<String>) {
+        self.open_form(
+            Dialog::DiskPassword { error },
+            vec![
+                ("Your password (administrator)", TextField::password()),
+                ("Current disk password", TextField::password()),
+                ("New disk password", TextField::password()),
+                ("New disk password again", TextField::password()),
+            ],
+        );
+    }
+
+    /// Takes every form field's text, in order.
+    fn take_form(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.form)
+            .into_iter()
+            .map(|(_, field)| field.take_text())
+            .collect()
     }
 
     fn close_dialog(&mut self) {
@@ -691,6 +1044,7 @@ impl Refract {
         }
         self.dialog = None;
         self.field = None;
+        self.form.clear();
         self.dialog_motion = Tween::settled(1.0);
     }
 
@@ -731,11 +1085,15 @@ impl Refract {
         } = nm.activity.clone()
         {
             nm.clear_failure();
-            if needs_password && self.dialog.is_none() {
+            let enterprise = nm.security_of(&ssid) == Some(Security::Enterprise);
+            if needs_password && self.dialog.is_none() && enterprise {
+                self.open_sign_in(ssid, false, EapMethod::Peap, Some(message));
+            } else if needs_password && self.dialog.is_none() {
                 self.open_dialog(
                     Dialog::WifiPassword {
                         ssid,
                         hidden: false,
+                        hint: None,
                         error: Some(message),
                     },
                     Some(TextField::password()),
@@ -787,28 +1145,71 @@ impl Refract {
         }
     }
 
-    fn join(&mut self, ssid: String, password: Option<String>, hidden: bool) {
+    fn join(&mut self, ssid: String, secret: Secret<'_>, hidden: bool, hint: Option<Security>) {
         self.status = None;
-        match self.hardware.join(&ssid, password.as_deref(), hidden) {
-            Ok(crystal_ui::dbus::nm::Join::Started) => {}
-            Ok(crystal_ui::dbus::nm::Join::NeedsPassword) => self.open_dialog(
-                Dialog::WifiPassword {
-                    ssid,
-                    hidden,
-                    error: None,
-                },
-                Some(TextField::password()),
-            ),
-            Err(error) if password.is_some() => self.open_dialog(
-                Dialog::WifiPassword {
-                    ssid,
-                    hidden,
-                    error: Some(error.to_string()),
-                },
-                Some(TextField::password()),
-            ),
-            Err(error) => self.status = Some(error.to_string()),
+        let password_dialog = |error: Option<String>| Dialog::WifiPassword {
+            ssid: ssid.clone(),
+            hidden,
+            hint,
+            error,
+        };
+        match self.hardware.join(&ssid, secret, hidden, hint) {
+            Ok(Join::Started) => {}
+            Ok(Join::NeedsPassword) => {
+                self.open_dialog(password_dialog(None), Some(TextField::password()));
+            }
+            Ok(Join::NeedsSignIn) => {
+                let method = match secret {
+                    Secret::Enterprise(sign_in) => sign_in.method,
+                    _ => EapMethod::Peap,
+                };
+                let error = matches!(secret, Secret::Enterprise(_))
+                    .then(|| "Enter your user name and password".to_owned());
+                self.open_sign_in(ssid, hidden, method, error);
+            }
+            Err(error) => match secret {
+                Secret::Password(_) => self.open_dialog(
+                    password_dialog(Some(error.to_string())),
+                    Some(TextField::password()),
+                ),
+                Secret::Enterprise(sign_in) => {
+                    self.open_sign_in(ssid, hidden, sign_in.method, Some(error.to_string()));
+                }
+                Secret::None => self.status = Some(error.to_string()),
+            },
         }
+    }
+
+    fn open_sign_in(
+        &mut self,
+        ssid: String,
+        hidden: bool,
+        method: EapMethod,
+        error: Option<String>,
+    ) {
+        self.open_form(
+            Dialog::WifiSignIn {
+                ssid,
+                hidden,
+                method,
+                error,
+            },
+            vec![
+                ("User name", TextField::new(String::new())),
+                ("Password", TextField::password()),
+                (
+                    "Server domain (optional, checks the certificate)",
+                    TextField::new(String::new()),
+                ),
+            ],
+        );
+    }
+
+    fn open_hidden_network(&mut self, security: Security, error: Option<String>, name: String) {
+        self.open_form(
+            Dialog::HiddenNetwork { security, error },
+            vec![("Network name", TextField::new(name))],
+        );
     }
 
     fn confirm_dialog(&mut self, cx: &mut UpdateCx) {
@@ -818,35 +1219,84 @@ impl Refract {
         };
         self.field = None;
         match dialog {
-            Dialog::WifiPassword { ssid, hidden, .. } => {
-                let password = text.filter(|text| !text.is_empty());
-                if password.is_none() && !hidden {
+            Dialog::WifiPassword {
+                ssid, hidden, hint, ..
+            } => {
+                let password = SecretString::new(text.unwrap_or_default());
+                if password.as_str().is_empty() {
                     self.open_dialog(
                         Dialog::WifiPassword {
                             ssid,
                             hidden,
+                            hint,
                             error: Some("Enter the network's password".into()),
                         },
                         Some(TextField::password()),
                     );
                     return;
                 }
-                self.join(ssid, password, hidden);
+                self.join(ssid, Secret::Password(password.as_str()), hidden, hint);
             }
-            Dialog::HiddenNetwork => {
-                let ssid = text.unwrap_or_default().trim().to_owned();
-                if ssid.is_empty() || ssid.len() > 32 {
-                    self.open_dialog(Dialog::HiddenNetwork, Some(TextField::new(ssid)));
+            Dialog::WifiSignIn {
+                ssid,
+                hidden,
+                method,
+                ..
+            } => {
+                let mut texts = self.take_form().into_iter();
+                let identity = texts.next().unwrap_or_default().trim().to_owned();
+                let password = SecretString::new(texts.next().unwrap_or_default());
+                let domain = texts.next().unwrap_or_default();
+                if identity.is_empty() || password.as_str().is_empty() {
+                    self.open_sign_in(
+                        ssid,
+                        hidden,
+                        method,
+                        Some("Enter your user name and password".into()),
+                    );
                     return;
                 }
-                self.open_dialog(
-                    Dialog::WifiPassword {
-                        ssid,
-                        hidden: true,
-                        error: None,
-                    },
-                    Some(TextField::password()),
-                );
+                let sign_in = SignIn {
+                    method,
+                    identity: &identity,
+                    password: password.as_str(),
+                    domain: &domain,
+                };
+                let hint = hidden.then_some(Security::Enterprise);
+                self.join(ssid, Secret::Enterprise(sign_in), hidden, hint);
+            }
+            Dialog::HiddenNetwork { security, .. } => {
+                let ssid = self
+                    .take_form()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if ssid.is_empty() || ssid.len() > 32 {
+                    let error = if ssid.is_empty() {
+                        "Enter the network's name"
+                    } else {
+                        "Network names have at most 32 bytes"
+                    };
+                    self.open_hidden_network(security, Some(error.into()), ssid);
+                    return;
+                }
+                match security {
+                    Security::Open => self.join(ssid, Secret::None, true, Some(security)),
+                    Security::Enterprise => {
+                        self.open_sign_in(ssid, true, EapMethod::Peap, None);
+                    }
+                    _ => self.open_dialog(
+                        Dialog::WifiPassword {
+                            ssid,
+                            hidden: true,
+                            hint: Some(security),
+                            error: None,
+                        },
+                        Some(TextField::password()),
+                    ),
+                }
             }
             Dialog::Pairing => {
                 self.status = self
@@ -903,6 +1353,157 @@ impl Refract {
                     updates.uninstall_package(name, id, source, password);
                 }
             }
+            Dialog::OwnPassword { .. } => {
+                let mut texts = self.take_form().into_iter();
+                let (current, new, again) = (
+                    texts.next().unwrap_or_default(),
+                    texts.next().unwrap_or_default(),
+                    texts.next().unwrap_or_default(),
+                );
+                if let Err(error) = crate::accounts::validate_new_password(&new, &again) {
+                    self.open_own_password(Some(error.into()));
+                    return;
+                }
+                self.start_account_job(crate::accounts::Job::OwnPassword {
+                    current: SecretString::new(current),
+                    new: SecretString::new(new),
+                });
+            }
+            Dialog::SetPassword { user, .. } => {
+                let mut texts = self.take_form().into_iter();
+                let (new, again) = (
+                    texts.next().unwrap_or_default(),
+                    texts.next().unwrap_or_default(),
+                );
+                if let Err(error) = crate::accounts::validate_new_password(&new, &again) {
+                    self.open_set_password(user, Some(error.into()));
+                    return;
+                }
+                self.start_account_job(crate::accounts::Job::SetPassword {
+                    user,
+                    new: SecretString::new(new),
+                });
+            }
+            Dialog::AddUser { admin, .. } => {
+                let texts = self.take_form();
+                let [full_name, user, password, again] =
+                    <[String; 4]>::try_from(texts).unwrap_or_else(|_| Default::default());
+                let full_name = full_name.trim().to_owned();
+                let user = if user.trim().is_empty() {
+                    crate::accounts::suggest_username(&full_name)
+                } else {
+                    user.trim().to_owned()
+                };
+                let taken = self
+                    .hardware
+                    .accounts
+                    .as_ref()
+                    .and_then(|a| a.snapshot.as_ref())
+                    .is_some_and(|s| s.accounts.iter().any(|a| a.user == user));
+                let check = crate::accounts::validate_full_name(&full_name)
+                    .and_then(|()| crate::accounts::validate_username(&user))
+                    .and(if taken {
+                        Err("That user name is taken")
+                    } else {
+                        Ok(())
+                    })
+                    .and_then(|()| crate::accounts::validate_new_password(&password, &again));
+                if let Err(error) = check {
+                    self.open_add_user(admin, Some(error.into()), [full_name, user]);
+                    return;
+                }
+                self.start_account_job(crate::accounts::Job::Create {
+                    full_name,
+                    user,
+                    password: SecretString::new(password),
+                    admin,
+                });
+            }
+            Dialog::RemoveUser(user) => {
+                self.start_account_job(crate::accounts::Job::Remove { user });
+            }
+            Dialog::DiskPassword { .. } => {
+                let texts = self.take_form();
+                let [admin, current, new, again] =
+                    <[String; 4]>::try_from(texts).unwrap_or_else(|_| Default::default());
+                let error = if admin.is_empty() || current.is_empty() {
+                    Some("Enter your password and the current disk password")
+                } else if new.is_empty() {
+                    Some("Enter a new disk password")
+                } else if new != again {
+                    Some("The new disk passwords do not match")
+                } else {
+                    None
+                };
+                if let Some(error) = error {
+                    self.open_disk_password(Some(error.into()));
+                    return;
+                }
+                let device = self
+                    .hardware
+                    .privacy
+                    .as_ref()
+                    .and_then(|p| p.snapshot.as_ref())
+                    .and_then(|s| s.luks_device())
+                    .map(std::path::Path::to_path_buf);
+                if let (Some(privacy), Some(device)) = (&mut self.hardware.privacy, device) {
+                    privacy.start(crate::privacy::Job::DiskPassword {
+                        device,
+                        admin: SecretString::new(admin),
+                        current: SecretString::new(current),
+                        new: SecretString::new(new),
+                    });
+                }
+            }
+            Dialog::AddPrinter { .. } => {
+                let address = self
+                    .take_form()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if address.is_empty() {
+                    self.open_add_printer(Some("Choose a printer, or enter its address".into()));
+                    return;
+                }
+                let Some(uri) = printer_address(&address) else {
+                    self.open_add_printer(Some(
+                        "Enter an address such as 192.168.1.20 or ipp://printer.local/ipp/print"
+                            .into(),
+                    ));
+                    return;
+                };
+                let host = uri
+                    .split("://")
+                    .nth(1)
+                    .and_then(|rest| rest.split(['/', ':']).next())
+                    .unwrap_or("Printer")
+                    .to_owned();
+                self.start_printing(crate::printing::Action::Add {
+                    name: crate::printing::queue_name(&host),
+                    uri,
+                    info: host,
+                });
+            }
+            Dialog::PowerPassword { job, .. } => {
+                let password = text.unwrap_or_default();
+                if let Some(power) = &mut self.hardware.power {
+                    power.start(job, Some(SecretString::new(password)));
+                }
+            }
+            Dialog::PrinterPassword { action, .. } => {
+                let password = text.unwrap_or_default();
+                if let Some(printing) = &mut self.hardware.printing {
+                    printing.start(action, Some(SecretString::new(password)));
+                }
+            }
+            Dialog::AdminPassword { job, .. } => {
+                let password = text.unwrap_or_default();
+                if let Some(accounts) = &mut self.hardware.accounts {
+                    accounts.start(job, Some(SecretString::new(password)));
+                }
+            }
             Dialog::AddDateRule { .. } => {
                 let raw = text.unwrap_or_default();
                 match crystal_config::WallpaperWindow::parse_date_dialog(&raw) {
@@ -949,21 +1550,29 @@ impl Refract {
         let cancel = ("Cancel".to_owned(), Msg::Cancel);
         let (title, message, icon, confirm): (String, Option<String>, IconName, Option<&str>) =
             match dialog {
-                Dialog::WifiPassword { ssid, hidden, error } => (
+                Dialog::WifiPassword { ssid, error, .. } => (
                     format!("Join “{ssid}”"),
+                    Some(
+                        error
+                            .clone()
+                            .unwrap_or_else(|| "Enter the network's password.".into()),
+                    ),
+                    IconName::Lock,
+                    Some("Join"),
+                ),
+                Dialog::WifiSignIn { ssid, error, .. } => (
+                    format!("Sign in to “{ssid}”"),
                     Some(error.clone().unwrap_or_else(|| {
-                        if *hidden {
-                            "Enter the password, or leave it empty for an open network.".into()
-                        } else {
-                            "Enter the network's password.".into()
-                        }
+                        "This network asks for the account your organisation gave you.".into()
                     })),
                     IconName::Lock,
                     Some("Join"),
                 ),
-                Dialog::HiddenNetwork => (
+                Dialog::HiddenNetwork { error, .. } => (
                     "Other network".into(),
-                    Some("Enter the name of a network that does not broadcast it.".into()),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Enter the name of a network that does not broadcast it.".into()
+                    })),
                     IconName::Wifi,
                     Some("Next"),
                 ),
@@ -1106,6 +1715,83 @@ impl Refract {
                     },
                     Some("Uninstall"),
                 ),
+                Dialog::OwnPassword { error } => (
+                    "Change your password".into(),
+                    error.clone(),
+                    IconName::Lock,
+                    Some("Change"),
+                ),
+                Dialog::SetPassword { user, error } => (
+                    format!("New password for {user}"),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "They use it the next time they log in.".into()
+                    })),
+                    IconName::Lock,
+                    Some("Set"),
+                ),
+                Dialog::AddUser { error, .. } => (
+                    "Add a user".into(),
+                    error.clone(),
+                    IconName::UserGroup,
+                    Some("Add"),
+                ),
+                Dialog::RemoveUser(user) => (
+                    format!("Remove {user}?"),
+                    Some(
+                        "They can no longer log in. Their home folder and files are kept.".into(),
+                    ),
+                    IconName::UserGroup,
+                    Some("Remove"),
+                ),
+                Dialog::AddPrinter { error } => {
+                    let searching = self.hardware.printing.as_ref().is_some_and(|p| p.searching);
+                    (
+                        "Add a printer".into(),
+                        Some(error.clone().unwrap_or_else(|| {
+                            if searching {
+                                "Looking for printers on the network and USB…".into()
+                            } else {
+                                "Choose a printer below, or enter its network address.".into()
+                            }
+                        })),
+                        IconName::Print,
+                        Some("Add"),
+                    )
+                }
+                Dialog::PowerPassword { error, .. } => (
+                    "Administrator password".into(),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Enter your password to change the power settings of this computer."
+                            .into()
+                    })),
+                    IconName::ShieldHalved,
+                    Some("Continue"),
+                ),
+                Dialog::PrinterPassword { error, .. } => (
+                    "Administrator password".into(),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Enter your password to change printers on this computer.".into()
+                    })),
+                    IconName::ShieldHalved,
+                    Some("Continue"),
+                ),
+                Dialog::DiskPassword { error } => (
+                    "Change the disk password".into(),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Keep the new password safe: without it the disk cannot be unlocked."
+                            .into()
+                    })),
+                    IconName::HardDrive,
+                    Some("Change"),
+                ),
+                Dialog::AdminPassword { error, .. } => (
+                    "Administrator password".into(),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Enter your password to change accounts on this computer.".into()
+                    })),
+                    IconName::ShieldHalved,
+                    Some("Continue"),
+                ),
                 Dialog::AddDateRule { error } => (
                     "Custom date range".into(),
                     Some(error.clone().unwrap_or_else(|| {
@@ -1123,6 +1809,77 @@ impl Refract {
                     Some("Choose Wallpaper…"),
                 ),
             };
+        let mut extra: Vec<Node<Msg>> = self
+            .form
+            .iter()
+            .take(MAX_FORM_FIELDS)
+            .enumerate()
+            .map(|(index, (label, field))| {
+                prompt_field(
+                    label,
+                    field.node(FORM_PRESS[index], FORM_DRAG[index], Msg::Noop, Msg::Noop),
+                    index == self.form_focus,
+                )
+            })
+            .collect();
+        match dialog {
+            Dialog::HiddenNetwork { security, .. } => {
+                extra.push(choice_row(
+                    "Security",
+                    HIDDEN_SECURITY
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (option, label))| (*label, *option == *security, i)),
+                ));
+            }
+            Dialog::AddPrinter { .. } => {
+                let devices = self
+                    .hardware
+                    .printing
+                    .as_ref()
+                    .and_then(|p| p.devices.as_ref());
+                for device in devices.into_iter().flatten().take(6) {
+                    let label = if device.info.is_empty() {
+                        &device.model
+                    } else {
+                        &device.info
+                    };
+                    extra.push(
+                        Node::button(Button::new(label.as_str()).on_click(Msg::Printing(
+                            crate::printing::Action::Add {
+                                name: device.queue_name(),
+                                uri: device.uri.clone(),
+                                info: label.clone(),
+                            },
+                        )))
+                        .fill_width(),
+                    );
+                }
+                if devices.is_some_and(Vec::is_empty) {
+                    extra.push(Node::label(
+                        Label::new("No printers were found.")
+                            .secondary()
+                            .with_style(TextStyle::body().with_size(12.0)),
+                    ));
+                }
+            }
+            Dialog::WifiSignIn { method, .. } => {
+                extra.push(choice_row(
+                    "Method",
+                    EapMethod::ALL
+                        .iter()
+                        .enumerate()
+                        .map(|(i, option)| (option.label(), option == method, i)),
+                ));
+            }
+            _ => {}
+        }
+        if let Dialog::AddUser { admin, .. } = dialog {
+            extra.push(row(
+                "Administrator",
+                self.switch("form_admin", *admin, Msg::FormSwitch),
+            ));
+        }
         Some(
             Prompt {
                 title,
@@ -1133,10 +1890,11 @@ impl Refract {
                 cancel,
                 inside: Msg::FieldFocus,
             }
-            .view_animated(
+            .view_with(
                 cx.viewport(),
                 cx.breakpoint(),
                 self.dialog_motion.value(self.anim_now),
+                extra,
             ),
         )
     }
@@ -1295,6 +2053,7 @@ impl Refract {
         let start = current.or_else(Self::pictures_wallpapers_dir);
         let title = match &target {
             ChooserTarget::DefaultWallpaper => "Choose a wallpaper".to_owned(),
+            ChooserTarget::Avatar => "Choose your picture".to_owned(),
             ChooserTarget::ScheduleRule(index) => self
                 .store
                 .current()
@@ -1307,10 +2066,15 @@ impl Refract {
                 ),
             ChooserTarget::NewRule { name, .. } => format!("Choose wallpaper for {name}"),
         };
+        let confirm = if matches!(target, ChooserTarget::Avatar) {
+            "Set Picture"
+        } else {
+            "Set Wallpaper"
+        };
         self.chooser_target = target;
         self.chooser = Some(FileChooser::new(
             &title,
-            "Set Wallpaper",
+            confirm,
             FileFilter::PNG,
             start.as_deref(),
         ));
@@ -1327,6 +2091,12 @@ impl Refract {
                 let target =
                     std::mem::replace(&mut self.chooser_target, ChooserTarget::DefaultWallpaper);
                 match target {
+                    ChooserTarget::Avatar => {
+                        if let Some(accounts) = &mut self.hardware.accounts {
+                            accounts.start(crate::accounts::Job::Avatar(path), None);
+                        }
+                        return Redraw::View;
+                    }
                     ChooserTarget::DefaultWallpaper => {
                         self.save("wallpaper", value.clone(), cx);
                     }
@@ -1789,9 +2559,7 @@ impl App for Refract {
                 let event = chooser.update(msg);
                 return self.chooser_event(event, cx);
             }
-            Msg::OtherNetwork => {
-                self.open_dialog(Dialog::HiddenNetwork, Some(TextField::new(String::new())));
-            }
+            Msg::OtherNetwork => self.open_hidden_network(Security::Psk, None, String::new()),
             Msg::Slide(key, value) => {
                 if self.slider == Some((key, value)) {
                     return Redraw::None;
@@ -1857,7 +2625,7 @@ impl App for Refract {
                 return Redraw::None;
             }
             Msg::Info(info) => self.status = Some(info.into()),
-            Msg::Join(ssid) => self.join(ssid, None, false),
+            Msg::Join(ssid) => self.join(ssid, Secret::None, false, None),
             Msg::Disconnect => {
                 self.status = self.hardware.disconnect_wifi().err().map(|e| e.to_string())
             }
@@ -1872,6 +2640,21 @@ impl App for Refract {
             Msg::RemoveDevice(path) => self.open_dialog(Dialog::RemoveDevice(path), None),
             Msg::Confirm => self.confirm_dialog(cx),
             Msg::Cancel => self.close_dialog(),
+            Msg::FormPress(index, point) | Msg::FormDrag(index, point) => {
+                if index != self.form_focus {
+                    self.focus_form(index);
+                }
+                let Some((_, field)) = self.form.get(index) else {
+                    return Redraw::None;
+                };
+                let event = if matches!(msg, Msg::FormPress(..)) {
+                    EditorPointer::Press(point)
+                } else {
+                    EditorPointer::Drag(point)
+                };
+                field.pointer(event, cx.modifiers().shift);
+                return Redraw::View;
+            }
             Msg::FieldPress(point) | Msg::FieldDrag(point) => {
                 let Some(field) = &self.field else {
                     return Redraw::None;
@@ -1979,6 +2762,83 @@ impl App for Refract {
                     );
                 }
             }
+            Msg::ChangeOwnPassword => self.open_own_password(None),
+            Msg::ChangeDiskPassword => self.open_disk_password(None),
+            Msg::Printing(action) => self.start_printing(action),
+            Msg::Power(job) => self.start_power(job),
+            Msg::SetDefaultApp(role, app) => {
+                self.selected = None;
+                if let Some(defaults) = &mut self.hardware.defaults {
+                    defaults.set(role, &app);
+                }
+            }
+            Msg::InstallApp(role) => {
+                if let Some(defaults) = &mut self.hardware.defaults {
+                    defaults.install(role);
+                }
+            }
+            Msg::AddPrinter => {
+                self.open_add_printer(None);
+                if let Some(printing) = &mut self.hardware.printing {
+                    printing.start(crate::printing::Action::FindDevices, None);
+                }
+            }
+            Msg::RefreshPrinters => {
+                if let Some(printing) = &mut self.hardware.printing {
+                    printing.reload();
+                }
+            }
+            Msg::SetPermission(record, allowed) => {
+                let key = format!("perm:{}:{}", record.resource.label(), record.app);
+                self.animate_switch(&key, allowed);
+                if let Some(privacy) = &mut self.hardware.privacy {
+                    privacy.start(crate::privacy::Job::Set(record, allowed));
+                }
+            }
+            Msg::ForgetPermission(record) => {
+                if let Some(privacy) = &mut self.hardware.privacy {
+                    privacy.start(crate::privacy::Job::Forget(record));
+                }
+            }
+            Msg::ChangeAvatar => self.open_chooser(ChooserTarget::Avatar, None),
+            Msg::SetUserPassword(user) => self.open_set_password(user, None),
+            Msg::AddUser => self.open_add_user(false, None, Default::default()),
+            Msg::RemoveUser(user) => self.open_dialog(Dialog::RemoveUser(user), None),
+            Msg::SetAutoLogin(on) => {
+                self.animate_switch("auto_login", on);
+                let user = on.then(|| {
+                    self.hardware
+                        .accounts
+                        .as_ref()
+                        .and_then(|a| a.snapshot.as_ref())
+                        .and_then(|s| s.current())
+                        .map_or_else(|| self.name.clone(), |me| me.user.clone())
+                });
+                self.start_account_job(crate::accounts::Job::AutoLogin(user));
+            }
+            Msg::SetUserAdmin(user, admin) => {
+                self.start_account_job(crate::accounts::Job::SetAdmin { user, admin });
+            }
+            Msg::FormChoice(index) => match &mut self.dialog {
+                Some(Dialog::HiddenNetwork { security, .. }) => {
+                    if let Some((option, _)) = HIDDEN_SECURITY.get(index) {
+                        *security = *option;
+                    }
+                }
+                Some(Dialog::WifiSignIn { method, .. }) => {
+                    if let Some(option) = EapMethod::ALL.get(index) {
+                        *method = *option;
+                    }
+                }
+                _ => {}
+            },
+            Msg::FormSwitch => {
+                if let Some(Dialog::AddUser { admin, .. }) = &mut self.dialog {
+                    *admin = !*admin;
+                    let on = *admin;
+                    self.animate_switch("form_admin", on);
+                }
+            }
             Msg::UpdatesPage(page) => self.updates_page = page,
             Msg::InstalledPage(page) => self.installed_page = page,
             Msg::InstalledFilter(filter) => {
@@ -2016,6 +2876,7 @@ impl App for Refract {
             .into_iter()
             .chain(self.next_animation_deadline())
             .chain(self.field.as_ref().and_then(|field| field.deadline()))
+            .chain(self.form.iter().filter_map(|(_, field)| field.deadline()))
             .chain(
                 self.hardware
                     .storage
@@ -2030,6 +2891,11 @@ impl App for Refract {
             .field
             .as_ref()
             .map_or(Redraw::None, |field| field.tick(now));
+        for (_, field) in &self.form {
+            if field.tick(now) != Redraw::None {
+                redraw = Redraw::View;
+            }
+        }
         if self.has_active_animations() {
             self.anim_now = now;
             self.switches.retain(|_, tween| tween.is_active(now));
@@ -2055,12 +2921,15 @@ impl App for Refract {
             field.set_focus(focused);
             return Redraw::View;
         }
+        if !self.form.is_empty() {
+            self.focus_form(self.form_focus);
+            return Redraw::View;
+        }
         Redraw::None
     }
 
     fn on_clipboard(&mut self, text: String, _: &mut UpdateCx) -> Redraw {
-        self.field
-            .as_ref()
+        self.active_field()
             .map_or(Redraw::None, |field| field.paste(&text).redraw())
     }
 
@@ -2081,8 +2950,18 @@ impl App for Refract {
             match key.key {
                 Key::Escape => return Some(self.update(Msg::Cancel, cx)),
                 Key::Enter => return Some(self.update(Msg::Confirm, cx)),
+                Key::Tab if !self.form.is_empty() => {
+                    let count = self.form.len();
+                    let next = if key.modifiers.shift {
+                        (self.form_focus + count - 1) % count
+                    } else {
+                        (self.form_focus + 1) % count
+                    };
+                    self.focus_form(next);
+                    return Some(Redraw::View);
+                }
                 _ => {
-                    let field = self.field.as_ref()?;
+                    let field = self.active_field()?;
                     // Keep typing out of focus navigation even when it is a no-op.
                     return Some(field.key(key, cx).redraw());
                 }
@@ -2159,6 +3038,25 @@ impl App for Refract {
                 self.sync_pairing();
                 self.sync_wifi_failure();
                 self.sync_updates_auth();
+                self.sync_accounts();
+                self.sync_printing();
+                self.sync_power();
+                if let Some(status) = self
+                    .hardware
+                    .defaults
+                    .as_mut()
+                    .and_then(|defaults| defaults.status.take())
+                {
+                    self.status = Some(status);
+                }
+                if let Some(status) = self
+                    .hardware
+                    .privacy
+                    .as_mut()
+                    .and_then(|privacy| privacy.status.take())
+                {
+                    self.status = Some(status);
+                }
                 if let Some(status) = self.hardware.storage_status.take() {
                     self.status = Some(status);
                 }
@@ -2191,13 +3089,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn printer_addresses_become_uris() {
+        assert_eq!(
+            printer_address("192.168.1.20").as_deref(),
+            Some("ipp://192.168.1.20/ipp/print")
+        );
+        assert_eq!(
+            printer_address("ipps://p.local:631/ipp/print").as_deref(),
+            Some("ipps://p.local:631/ipp/print")
+        );
+        assert_eq!(printer_address("file:///dev/null"), None);
+        assert_eq!(printer_address("a b"), None);
+    }
+
+    #[test]
     fn settings_pages_reconcile_at_both_breakpoints() {
         let path =
             std::env::temp_dir().join(format!("crystal-refract-test-{}", std::process::id()));
         let store = ConfigStore::open(path.join("config.json")).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
         let mut app = Refract::new(store, watch, "appearance", false, None);
-        assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 21);
+        assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 22);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
             let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {

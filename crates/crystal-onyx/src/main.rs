@@ -29,7 +29,12 @@ use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hi
 use pty::{Session, key_bytes_for_mode};
 use std::io::Write;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use terminal::SearchMatch;
+
+/// Longest an application may hold a synchronized update (`?2026h`)
+/// before the screen is drawn anyway.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 const CONTEXT_MENU_SURFACE: SurfaceId = SurfaceId(2);
 const SOURCE_CONFIG: u32 = 0;
@@ -60,6 +65,21 @@ enum Msg {
     FindPrev,
     FindNext,
     FindClose,
+}
+
+/// Paste text as a terminal sends it: newlines become CR, and in bracketed
+/// mode the text is wrapped with every ESC removed so it cannot end the
+/// bracket early.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return normalized.into_bytes();
+    }
+    let mut out = Vec::with_capacity(normalized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend(normalized.bytes().filter(|&b| b != 0x1b));
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -107,6 +127,12 @@ struct OnyxApp {
     cell_size: Size,
     selection: Option<((u64, usize), (u64, usize))>,
     selecting: bool,
+    /// The primary button went down while the application had the mouse.
+    mouse_button_down: bool,
+    /// Last cell reported to the application; wheel events reuse it.
+    last_mouse_cell: Option<(usize, usize)>,
+    /// Redraw deadline while the active tab holds a synchronized update.
+    sync_deadline: Option<Instant>,
     searching: bool,
     search: String,
     search_matches: Vec<SearchMatch>,
@@ -153,6 +179,9 @@ impl OnyxApp {
             cell_size: Size::new(7.5, 19.0),
             selection: None,
             selecting: false,
+            mouse_button_down: false,
+            last_mouse_cell: None,
+            sync_deadline: None,
             searching: false,
             search: String::new(),
             search_matches: Vec::new(),
@@ -297,14 +326,18 @@ impl OnyxApp {
         }
     }
 
-    fn open_menu(&mut self, pos: Point, cx: &mut UpdateCx) {
-        self.close_menu(cx);
-        self.selecting = false;
-        let tab_offset = if self.sessions.len() > 1 {
+    fn tab_bar_offset(&self) -> f32 {
+        if self.sessions.len() > 1 {
             Tabs::<Msg>::bar_height(Breakpoint::from_logical_width(self.viewport.width))
         } else {
             0.0
-        };
+        }
+    }
+
+    fn open_menu(&mut self, pos: Point, cx: &mut UpdateCx) {
+        self.close_menu(cx);
+        self.selecting = false;
+        let tab_offset = self.tab_bar_offset();
         let max_x = (self.viewport.width - MENU_WIDTH - 8.0).max(8.0);
         let max_y = (self.viewport.height - MENU_HEIGHT - 8.0).max(8.0);
         let menu_x = pos.x.clamp(8.0, max_x).round() as i32;
@@ -559,9 +592,11 @@ impl App for OnyxApp {
     }
 
     fn on_clipboard(&mut self, text: String, _cx: &mut UpdateCx) -> Redraw {
-        let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
+        let terminal = &mut self.sessions[self.active].terminal;
+        let scrolled = terminal.scroll_to_bottom();
+        let bytes = paste_bytes(&text, terminal.bracketed_paste);
         if let Some(pty) = self.sessions[self.active].pty.as_ref() {
-            let _ = pty.master().write_all(text.as_bytes());
+            let _ = pty.master().write_all(&bytes);
         }
         if scrolled {
             self.scroll_activity = self.scroll_activity.wrapping_add(1);
@@ -611,8 +646,18 @@ impl App for OnyxApp {
         let received = session.pump().unwrap_or(false);
         let title_changed = session.terminal.title_changed;
         session.terminal.title_changed = false;
+        if let Some(text) = session.terminal.clipboard_request.take() {
+            cx.set_clipboard(text);
+        }
+        let synchronized = session.terminal.synchronized;
         let tab_bar_visible = self.sessions.len() > 1;
-        if idx == self.active && received {
+        if idx == self.active && received && synchronized {
+            // Mid-update: draw once the application ends it or the timeout passes.
+            self.sync_deadline
+                .get_or_insert_with(|| Instant::now() + SYNC_TIMEOUT);
+            Redraw::None
+        } else if idx == self.active && received {
+            self.sync_deadline = None;
             if self.searching && !self.search.is_empty() {
                 self.refresh_search(false);
             }
@@ -622,6 +667,31 @@ impl App for OnyxApp {
         } else {
             Redraw::None
         }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.sync_deadline
+    }
+
+    fn on_deadline(&mut self, now: Instant, _cx: &mut UpdateCx) -> Redraw {
+        match self.sync_deadline {
+            Some(deadline) if deadline <= now => {
+                self.sync_deadline = None;
+                Redraw::View
+            }
+            _ => Redraw::None,
+        }
+    }
+
+    fn on_keyboard_focus(&mut self, focused: bool, _cx: &mut UpdateCx) -> Redraw {
+        let session = &self.sessions[self.active];
+        if session.terminal.focus_events
+            && let Some(pty) = session.pty.as_ref()
+        {
+            let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            let _ = pty.master().write_all(report);
+        }
+        Redraw::None
     }
 
     fn on_key(&mut self, surface: SurfaceId, key: &KeyEvent, cx: &mut UpdateCx) -> Option<Redraw> {
@@ -945,7 +1015,8 @@ impl App for OnyxApp {
             Msg::ScrollUp => {
                 self.close_menu(cx);
                 let session = &mut self.sessions[self.active];
-                if let Some(bytes) = session.terminal.encode_mouse(64, 0, 0, true) {
+                let (col, row) = self.last_mouse_cell.unwrap_or((0, 0));
+                if let Some(bytes) = session.terminal.encode_mouse(64, col, row, true) {
                     if let Some(pty) = session.pty.as_ref() {
                         let _ = pty.master().write_all(&bytes);
                     }
@@ -970,7 +1041,8 @@ impl App for OnyxApp {
             Msg::ScrollDown => {
                 self.close_menu(cx);
                 let session = &mut self.sessions[self.active];
-                if let Some(bytes) = session.terminal.encode_mouse(65, 0, 0, true) {
+                let (col, row) = self.last_mouse_cell.unwrap_or((0, 0));
+                if let Some(bytes) = session.terminal.encode_mouse(65, col, row, true) {
                     if let Some(pty) = session.pty.as_ref() {
                         let _ = pty.master().write_all(&bytes);
                     }
@@ -1015,6 +1087,8 @@ impl App for OnyxApp {
                             let _ = pty.master().write_all(&bytes);
                         }
                         self.selecting = false;
+                        self.mouse_button_down = true;
+                        self.last_mouse_cell = Some((col, row));
                         return Redraw::None;
                     }
                     let abs_line = term.top_abs_line() + row as u64;
@@ -1029,6 +1103,22 @@ impl App for OnyxApp {
                 }
             }
             Msg::PointerDrag(local) => {
+                if self.mouse_button_down {
+                    let session = &self.sessions[self.active];
+                    let term = &session.terminal;
+                    if term.mouse_motion
+                        && let Some(cell) =
+                            hit_test_cell(local, self.cell_size, term.columns, term.rows)
+                        && self.last_mouse_cell != Some(cell)
+                        && let Some(bytes) = term.encode_mouse(32, cell.0, cell.1, true)
+                    {
+                        self.last_mouse_cell = Some(cell);
+                        if let Some(pty) = session.pty.as_ref() {
+                            let _ = pty.master().write_all(&bytes);
+                        }
+                    }
+                    return Redraw::None;
+                }
                 if !self.selecting {
                     return Redraw::None;
                 }
@@ -1049,6 +1139,7 @@ impl App for OnyxApp {
             Msg::PointerUp(local) => {
                 let was_selecting = self.selecting;
                 self.selecting = false;
+                self.mouse_button_down = false;
                 if !was_selecting {
                     let session = &self.sessions[self.active];
                     let term = &session.terminal;
@@ -1072,6 +1163,22 @@ impl App for OnyxApp {
                 }
             }
             Msg::OpenMenu(pos) => {
+                // An application that tracks the mouse gets the right button.
+                let session = &self.sessions[self.active];
+                let term = &session.terminal;
+                let local = Point::new(pos.x, pos.y - self.tab_bar_offset());
+                if term.mouse_reporting
+                    && let Some((col, row)) =
+                        hit_test_cell(local, self.cell_size, term.columns, term.rows)
+                    && let Some(mut bytes) = term.encode_mouse(2, col, row, true)
+                {
+                    bytes.extend(term.encode_mouse(2, col, row, false).unwrap_or_default());
+                    if let Some(pty) = session.pty.as_ref() {
+                        let _ = pty.master().write_all(&bytes);
+                    }
+                    self.last_mouse_cell = Some((col, row));
+                    return Redraw::None;
+                }
                 self.open_menu(pos, cx);
                 Redraw::None
             }
@@ -1124,6 +1231,15 @@ impl App for OnyxApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_normalizes_newlines_and_brackets_without_escapes() {
+        assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc".to_vec());
+        assert_eq!(
+            paste_bytes("x\x1b[201~y", true),
+            b"\x1b[200~x[201~y\x1b[201~".to_vec()
+        );
+    }
     use crystal_renderer::{GlassKind, SoftwareFont, Tokens};
     use crystal_ui::HeadlessSurface;
     use crystal_ui::anim::{SCROLLBAR_FADE_DURATION, SCROLLBAR_HOLD_DURATION};

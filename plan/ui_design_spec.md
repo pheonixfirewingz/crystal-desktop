@@ -488,7 +488,13 @@ choices don't block it.
 - **Search** field at the top (40px, 12px radius, `hover` fill). It has
   focus when the menu opens. Typing replaces the body with results in three
   groups: apps, settings actions ("Use tiling layout", "Change wallpaper",
-  "Do not disturb", "Power saver"…), and recent files. Arrow keys move the
+  "Do not disturb", "Power saver"…), and files: recent ones, then up to six
+  found in the home folder by name ("File · Documents", "Folder · …"), or by
+  the words inside small text files ("Contains the words · …") when
+  Privacy & Security turns on contents. The index
+  (`~/.cache/crystal/search-index`) is rebuilt at idle priority only when
+  Start opens and it is more than 30 minutes old; each search streams it on
+  a worker thread, so the shell holds none of it. Arrow keys move the
   selection and Enter runs it. The body keeps the height of the idle
   layout and the results scroll inside it, so typing never resizes Start
   (a resize would reallocate the surface's buffers on every keystroke).
@@ -497,8 +503,11 @@ choices don't block it.
   type icon, the file name, and its folder.
 - **Footer:** the user's avatar (an `accent` disc with the initial in
   `on accent`) and name on the left, and a power button on the right
-  (Lock, Sleep, Log out, Restart, Shut down). Log out ends the Crystal
-  session and returns to the login screen. Sleep, Restart, and Shut down
+  (Lock, Sleep, Switch user, Log out, Restart, Shut down; Switch user only
+  under Crystal's login manager). Log out ends the Crystal session and
+  returns to the login screen. Switch user locks the session and shows the
+  login screen on another VT; logging in as someone already logged in goes
+  back to their session. Sleep, Restart, and Shut down
   act on the machine only in a real (DRM) session; a nested or headless
   session ends the Crystal session instead.
 - Escape, a click outside, or the Start button closes it.
@@ -506,6 +515,30 @@ choices don't block it.
 ## Quick Settings
 
 Replaces the separate tray popups. See `tray_widgets_design_spec.md`.
+
+## Login screen
+
+`crystal-greeter`, Crystal's display manager, shows it on the boot VT
+(and on a free one to switch users) as `crystal-comp --kiosk`: one
+full-screen surface, no shell. Over the default wallpaper: the clock (64px)
+and the date, then a glass card (380px, 20px radius) with the people who
+can log in (36px avatars with names when there are several, Tab cycles),
+the chosen person's 72px avatar and name ("Logged in" under someone with a
+session), a **Password** field (or whatever PAM asks next: a code, a new
+password), messages in `text 2` or `error`, the session to start when
+more than one is installed, and **Log in**. Bottom right: Sleep, Restart,
+and Shut down; bottom left: **Back** while switching users. Enter logs in,
+Escape clears. The screen never sees anyone's session; the root daemon
+checks passwords through PAM and starts the session.
+
+## Other apps' look
+
+Crystal has no light or dark mode, so apps that only know those are told
+the side the wallpaper put Crystal on (smoked glass is dark) and the
+accent: live through `org.freedesktop.portal.Settings` (`color-scheme`,
+`accent-color`, `contrast`), served by the shell, and at start-up through
+GTK 3/4 `settings.ini` and a `crystal-colors.css` imported from
+`gtk.css`, `kdeglobals`, and the X cursor theme (`~/.icons/default`).
 
 ## Window management
 

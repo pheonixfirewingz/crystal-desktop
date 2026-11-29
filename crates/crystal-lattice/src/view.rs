@@ -1,4 +1,7 @@
-use super::{CompressDialog, DropTarget, Entry, Lattice, Msg, Target, files, zip};
+use super::{
+    CompressDialog, DropTarget, Entry, Lattice, Msg, ServerPrompt, Target, VolumeMsg, archive,
+    files,
+};
 use crystal_sys::fs;
 use crystal_ui::{
     ViewCx,
@@ -247,11 +250,167 @@ impl Lattice {
             }
             rows.push(row);
         }
+        rows.extend(self.volume_rows(compact));
         Node::scroll(Scroll::vertical(Node::column(
             Column::new(rows).with_padding(Insets::new(12.0, 8.0, 8.0, 8.0)),
         )))
         .fill_width()
         .fill_height()
+    }
+
+    /// A sidebar row for a drive, phone, or share, with an eject button
+    /// when it can be taken away.
+    fn device_row(
+        &self,
+        glyph: I,
+        name: &str,
+        selected: bool,
+        open: Msg,
+        eject: Option<Msg>,
+        compact: bool,
+    ) -> Node<Msg> {
+        let color = if selected { C::OnAccent } else { C::Text };
+        let mut items = vec![
+            icon(glyph, 16.0, color),
+            Node::label(Label::new(name).with_color(color).ellipsis(true)).grow(1.0),
+        ];
+        if let Some(eject) = eject {
+            items.push(
+                Node::icon_button(IconButton::new(I::Eject, "Eject").with_size(24.0))
+                    .on_click(eject),
+            );
+        }
+        Node::panel_box(
+            PanelBox::new(Node::row(
+                Row::new(items).with_gap(10.0).with_align(Align::Center),
+            ))
+            .with_padding(Insets::xy(8.0, 0.0))
+            .with_radii(Radii::uniform(8.0))
+            .pressable(if selected {
+                PressStyle::Accent
+            } else {
+                PressStyle::Hover
+            }),
+        )
+        .fill_width()
+        .height_px(if compact { 44.0 } else { 32.0 })
+        .on_click(open)
+    }
+
+    fn volume_rows(&self, compact: bool) -> Vec<Node<Msg>> {
+        let Some(volumes) = &self.volumes else {
+            return Vec::new();
+        };
+        let caption = |text: &str| {
+            Node::label(
+                Label::new(text)
+                    .secondary()
+                    .with_style(TextStyle::caption()),
+            )
+            .padding(Insets::new(10.0, 0.0, 0.0, 0.0))
+        };
+        let here = |mount: Option<&Path>| mount.is_some_and(|m| self.path().starts_with(m));
+        let mut rows = Vec::new();
+        if !volumes.drives.is_empty() || !volumes.phones.is_empty() {
+            rows.push(caption("Devices"));
+        }
+        for drive in &volumes.drives {
+            let name = if drive.locked {
+                format!("{} (locked)", drive.label)
+            } else {
+                drive.label.clone()
+            };
+            let eject = (drive.mount.is_some() || drive.ejectable)
+                .then(|| Msg::Volume(VolumeMsg::Eject(drive.clone())));
+            rows.push(self.device_row(
+                if drive.ejectable {
+                    I::Usb
+                } else {
+                    I::HardDrive
+                },
+                &name,
+                here(drive.mount.as_deref()),
+                Msg::Volume(VolumeMsg::Open(drive.clone())),
+                eject,
+                compact,
+            ));
+        }
+        for phone in &volumes.phones {
+            rows.push(
+                self.device_row(
+                    I::MobileScreen,
+                    &phone.name,
+                    here(phone.mount.as_deref()),
+                    Msg::Volume(VolumeMsg::OpenPhone(phone.clone())),
+                    phone
+                        .mount
+                        .clone()
+                        .map(|mount| Msg::Volume(VolumeMsg::ClosePhone(mount))),
+                    compact,
+                ),
+            );
+        }
+        rows.push(caption("Network"));
+        for share in &volumes.shares {
+            rows.push(self.device_row(
+                I::Server,
+                &share.name,
+                here(Some(&share.mount)),
+                Msg::Go(share.mount.clone()),
+                Some(Msg::Volume(VolumeMsg::Disconnect(share.clone()))),
+                compact,
+            ));
+        }
+        rows.push(self.device_row(
+            I::Plus,
+            "Connect to server…",
+            false,
+            Msg::Volume(VolumeMsg::Connect),
+            None,
+            compact,
+        ));
+        rows
+    }
+
+    /// The server address or password question.
+    pub fn server_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let prompt = self.server.as_ref()?;
+        let (title, message, icon, confirm) = match prompt {
+            ServerPrompt::Connect { error, .. } => (
+                "Connect to server".to_owned(),
+                error.clone().unwrap_or_else(|| {
+                    "sftp://name@host/folder, smb://server/share, davs://host/path, or ftp://host"
+                        .into()
+                }),
+                I::Server,
+                "Connect",
+            ),
+            ServerPrompt::Password { title, error, .. } => (
+                title.clone(),
+                error
+                    .clone()
+                    .unwrap_or_else(|| "Enter the password.".into()),
+                I::Lock,
+                "Continue",
+            ),
+        };
+        Some(
+            Prompt {
+                title,
+                message: Some(message),
+                icon: Some(icon),
+                field: Some(prompt.field().node(
+                    Msg::PromptPress,
+                    Msg::PromptDrag,
+                    Msg::Inside,
+                    Msg::Inside,
+                )),
+                confirm: Some((confirm.into(), Msg::PromptConfirm)),
+                cancel: ("Cancel".into(), Msg::PromptCancel),
+                inside: Msg::Inside,
+            }
+            .view(cx.viewport(), cx.breakpoint()),
+        )
     }
 
     fn crumbs(&self) -> Node<Msg> {
@@ -277,7 +436,12 @@ impl Lattice {
             .as_ref()
             .is_some_and(|(p, cut)| *cut && p == &entry.path);
         let opacity = if cut { 0.5 } else { 1.0 };
-        let image = if entry.directory && self.grid {
+        let thumbnail = (self.grid && !entry.directory)
+            .then(|| self.thumbs.as_ref()?.get(&entry.path))
+            .flatten();
+        let image = if let Some(thumbnail) = thumbnail {
+            thumbnail.node(6.0).width_px(48.0).height_px(48.0)
+        } else if entry.directory && self.grid {
             folder_icon(
                 self.emblem(&entry.path),
                 36.0,
@@ -508,6 +672,8 @@ impl Lattice {
             page.push(Node::label(
                 Label::new(status).with_color(C::Error).ellipsis(true),
             ));
+        } else if let Some(notice) = &self.notice {
+            page.push(Node::label(Label::new(notice).secondary().ellipsis(true)));
         }
         Node::panel_box(
             PanelBox::new(Node::column(Column::new(page).with_gap(8.0)))
@@ -613,6 +779,7 @@ impl Lattice {
             ));
         }
         layers.extend(self.run_prompt(cx));
+        layers.extend(self.server_prompt(cx));
         layers.extend(self.compress_prompt(cx));
         Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start))
             .fill_width()
@@ -663,6 +830,8 @@ impl Lattice {
                 source,
                 edit,
                 error,
+                format,
+                formats,
                 ..
             } => {
                 let mut body = vec![
@@ -685,6 +854,21 @@ impl Lattice {
                     .height_px(36.0)
                     .fill_width(),
                 ];
+                if formats.len() > 1 {
+                    let chips = formats
+                        .iter()
+                        .map(|&option| {
+                            let button =
+                                Button::new(option.label()).on_click(Msg::CompressFormat(option));
+                            Node::button(if option == *format {
+                                button.primary()
+                            } else {
+                                button
+                            })
+                        })
+                        .collect();
+                    body.push(Node::row(Row::new(chips).with_gap(6.0)));
+                }
                 if let Some(err) = error {
                     body.push(Node::label(
                         Label::new(err.as_str())
@@ -701,14 +885,14 @@ impl Lattice {
                             .on_click(Msg::CompressStart),
                     ),
                 ];
-                ("Compress to ZIP", C::Accent, body, buttons, Msg::Dismiss)
+                ("Compress", C::Accent, body, buttons, Msg::Dismiss)
             }
             CompressDialog::Running { job, snapshot } => {
                 let dest_name = basename(job.destination());
                 let fraction = snapshot.fraction();
                 let percent = (fraction * 100.0).round() as u32;
                 let detail = match snapshot.phase {
-                    zip::Phase::Scanning => "Scanning files\u{2026}".to_owned(),
+                    archive::Phase::Scanning => "Scanning files\u{2026}".to_owned(),
                     _ if !snapshot.current.is_empty() && snapshot.total_files > 1 => {
                         format!(
                             "Adding {} ({} of {})",
@@ -720,7 +904,7 @@ impl Lattice {
                     _ if !snapshot.current.is_empty() => format!("Adding {}", snapshot.current),
                     _ => "Writing archive\u{2026}".to_owned(),
                 };
-                let metrics = if snapshot.phase == zip::Phase::Scanning {
+                let metrics = if snapshot.phase == archive::Phase::Scanning {
                     String::new()
                 } else if snapshot.total_bytes > 0 {
                     format!(
@@ -771,16 +955,27 @@ impl Lattice {
                 let buttons = vec![Node::button(
                     Button::new("Cancel").on_click(Msg::CompressCancel),
                 )];
-                ("Compressing\u{2026}", C::Accent, body, buttons, Msg::Inside)
+                let title = if job.extracting() {
+                    "Extracting\u{2026}"
+                } else {
+                    "Compressing\u{2026}"
+                };
+                (title, C::Accent, body, buttons, Msg::Inside)
             }
             CompressDialog::Finished {
                 destination,
                 size,
                 skipped,
+                extracted,
             } => {
                 let mut body = vec![Node::label(
                     Label::new(format!(
-                        "Created \u{201c}{}\u{201d} ({})",
+                        "{} \u{201c}{}\u{201d} ({})",
+                        if *extracted {
+                            "Extracted to"
+                        } else {
+                            "Created"
+                        },
                         basename(destination),
                         files::format_size(*size)
                     ))
@@ -802,15 +997,28 @@ impl Lattice {
                 let buttons = vec![Node::button(
                     Button::new("Done").primary().on_click(Msg::Dismiss),
                 )];
-                ("Archive created", C::Accent, body, buttons, Msg::Dismiss)
+                let title = if *extracted {
+                    "Archive extracted"
+                } else {
+                    "Archive created"
+                };
+                (title, C::Accent, body, buttons, Msg::Dismiss)
             }
-            CompressDialog::Failed { name, error } => {
+            CompressDialog::Failed {
+                name,
+                error,
+                extracting,
+            } => {
                 let body = vec![
                     Node::label(
-                        Label::new(format!("Could not create \u{201c}{name}\u{201d}"))
-                            .secondary()
-                            .with_style(TextStyle::body().with_size(13.0))
-                            .ellipsis(true),
+                        Label::new(if *extracting {
+                            format!("Could not extract into \u{201c}{name}\u{201d}")
+                        } else {
+                            format!("Could not create \u{201c}{name}\u{201d}")
+                        })
+                        .secondary()
+                        .with_style(TextStyle::body().with_size(13.0))
+                        .ellipsis(true),
                     ),
                     Node::label(
                         Label::new(error.as_str())
@@ -820,7 +1028,12 @@ impl Lattice {
                     ),
                 ];
                 let buttons = vec![Node::button(Button::new("Close").on_click(Msg::Dismiss))];
-                ("Compression failed", C::Error, body, buttons, Msg::Dismiss)
+                let title = if *extracting {
+                    "Extraction failed"
+                } else {
+                    "Compression failed"
+                };
+                (title, C::Error, body, buttons, Msg::Dismiss)
             }
         };
 

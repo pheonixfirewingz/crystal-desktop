@@ -825,7 +825,7 @@ impl Refract {
         if let Some(profile) = &hw.platform_profile {
             efficiency.push(shown("Platform profile", profile.active.as_str()));
         }
-        vec![
+        let mut content = vec![
             hero(graphic(hero_icon), &charge, &detail),
             section(
                 vec![
@@ -845,7 +845,9 @@ impl Refract {
                 section(health, health_note)
             },
             group(efficiency),
-        ]
+        ];
+        content.extend(self.power_policy());
+        content
     }
 
     pub(crate) fn storage_page(&self) -> Vec<Item> {

@@ -22,7 +22,7 @@ is added to `crystal-ui`, not to the app.
 | 8 | Onyx on crystal-ui | crystal-onyx, crystal-ui |
 | 9 | Menus and overlays | crystal-ui, crystal-shell |
 | 10 | Lattice on crystal-ui (files, tabs, desktop mode) | crystal-lattice, crystal-ui, crystal-sys |
-| 11 | Refract on crystal-ui (21 pages, iOS phone layout) | crystal-refract, crystal-ui, crystal-sys |
+| 11 | Refract on crystal-ui (22 pages, iOS phone layout) | crystal-refract, crystal-ui, crystal-sys |
 | 12 | Beryl, the notes app | crystal-beryl (new), crystal-ui, crystal-shell |
 | 13 | Acceptance: idle, memory, goldens, contrast, damage | crystal-acceptance, crystal-comp |
 

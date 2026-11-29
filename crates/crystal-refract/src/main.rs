@@ -3,11 +3,18 @@ use crystal_config::{
     ConfigStore, MAX_BLUR, WallpaperPreset, WallpaperRule, WallpaperWindow, config_path,
     discover_wallpapers_in_dir,
 };
+mod accounts;
+mod admin;
+mod defaults;
 mod gui;
 mod hardware;
 mod live;
 mod pages;
+mod power;
+mod printing;
+mod privacy;
 mod storage;
+mod system_pages;
 mod updates;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -25,6 +25,16 @@ const STORAGE: u32 = 7;
 const UPDATES: u32 = 8;
 const APPS: u32 = 9;
 const METER: u32 = 10;
+const ACCOUNTS: u32 = 11;
+const ACCOUNT_JOB: u32 = 12;
+const PRIVACY: u32 = 13;
+const PRIVACY_JOB: u32 = 14;
+const PRINTING: u32 = 15;
+const PRINTING_JOB: u32 = 16;
+const POWER_POLICY: u32 = 17;
+const POWER_JOB: u32 = 18;
+const DEFAULTS: u32 = 19;
+const DEFAULTS_JOB: u32 = 20;
 
 /// App volume sliders and card profile choices the Sound page shows at
 /// most. Their keys name a position in [`pulse::Mixer::streams`] and
@@ -125,6 +135,11 @@ pub struct Hardware {
     pub storage_status: Option<String>,
     pub updates: Option<crate::updates::Updates>,
     pub updates_status: Option<String>,
+    pub accounts: Option<crate::accounts::Accounts>,
+    pub privacy: Option<crate::privacy::Privacy>,
+    pub printing: Option<crate::printing::Printing>,
+    pub power: Option<crate::power::Power>,
+    pub defaults: Option<crate::defaults::Defaults>,
 }
 
 fn deterministic() -> bool {
@@ -141,7 +156,7 @@ impl Hardware {
         fresh.page = page;
         fresh.viewport = self.viewport;
         *self = fresh;
-        if matches!(page, "notifications" | "defaults") {
+        if matches!(page, "notifications" | "defaults" | "privacy") {
             if deterministic() {
                 self.apps = crystal_ui::apps::discover_apps();
             } else {
@@ -183,6 +198,7 @@ impl Hardware {
                 });
             }
             "battery" => {
+                self.power = Some(crate::power::Power::open());
                 self.power_events = uevent::UeventSocket::open().ok();
                 self.read_power();
             }
@@ -214,6 +230,10 @@ impl Hardware {
             "language" => self.read_clock(),
             "storage" => self.storage = crate::storage::Storage::open(),
             "updates" => self.updates = crate::updates::Updates::open(),
+            "users" => self.accounts = Some(crate::accounts::Accounts::open()),
+            "privacy" => self.privacy = Some(crate::privacy::Privacy::open()),
+            "printers" => self.printing = Some(crate::printing::Printing::open()),
+            "defaults" => self.defaults = Some(crate::defaults::Defaults::open()),
             _ => {}
         }
     }
@@ -517,9 +537,15 @@ impl Hardware {
         })
     }
 
-    pub fn join(&mut self, ssid: &str, password: Option<&str>, hidden: bool) -> io::Result<Join> {
+    pub fn join(
+        &mut self,
+        ssid: &str,
+        secret: crystal_ui::dbus::nm::Secret<'_>,
+        hidden: bool,
+        hint: Option<crystal_ui::dbus::nm::Security>,
+    ) -> io::Result<Join> {
         self.with_bus(|bus, hardware| match &mut hardware.wifi {
-            Some(nm) => nm.join(bus, ssid, password, hidden),
+            Some(nm) => nm.join(bus, ssid, secret, hidden, hint),
             None => Err(io::Error::other("NetworkManager is unavailable")),
         })
     }
@@ -696,11 +722,73 @@ impl Hardware {
         if let Some(meter) = &self.meter {
             sources.push(Source::new(METER, meter.as_fd()));
         }
+        if let Some(defaults) = &self.defaults {
+            let (loader, job) = defaults.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(DEFAULTS, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(DEFAULTS_JOB, fd));
+            }
+        }
+        if let Some(power) = &self.power {
+            let (loader, job) = power.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(POWER_POLICY, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(POWER_JOB, fd));
+            }
+        }
+        if let Some(printing) = &self.printing {
+            let (loader, job) = printing.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(PRINTING, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(PRINTING_JOB, fd));
+            }
+        }
+        if let Some(privacy) = &self.privacy {
+            let (loader, job) = privacy.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(PRIVACY, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(PRIVACY_JOB, fd));
+            }
+        }
+        if let Some(accounts) = &self.accounts {
+            let (loader, job) = accounts.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(ACCOUNTS, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(ACCOUNT_JOB, fd));
+            }
+        }
     }
 
     pub fn ready(&mut self, id: u32) -> Redraw {
         let changed = match id {
             BUS => self.bus_ready(),
+            DEFAULTS | DEFAULTS_JOB => self
+                .defaults
+                .as_mut()
+                .is_some_and(crate::defaults::Defaults::ready),
+            POWER_POLICY | POWER_JOB => self.power.as_mut().is_some_and(crate::power::Power::ready),
+            PRINTING | PRINTING_JOB => self
+                .printing
+                .as_mut()
+                .is_some_and(crate::printing::Printing::ready),
+            PRIVACY | PRIVACY_JOB => self
+                .privacy
+                .as_mut()
+                .is_some_and(crate::privacy::Privacy::ready),
+            ACCOUNTS | ACCOUNT_JOB => self
+                .accounts
+                .as_mut()
+                .is_some_and(crate::accounts::Accounts::ready),
             RFKILL => match self.rfkill.as_mut().map(Rfkill::read) {
                 Some(Ok(changed)) => changed,
                 Some(Err(_)) => {

@@ -1791,3 +1791,99 @@ mod tests {
         assert_eq!(default_scale_120_for_resolution(3840, 2160), 240);
     }
 }
+
+/// Whether a power-mode daemon (`power-profiles-daemon`, `tuned-ppd`, or
+/// TuneD) is installed. Crystal then switches modes through it (the shell,
+/// over D-Bus) and leaves the firmware's platform profile alone, so the two
+/// never fight.
+pub fn power_profiles_daemon_installed() -> bool {
+    [
+        "/usr/share/dbus-1/system-services",
+        "/etc/dbus-1/system-services",
+    ]
+    .iter()
+    .flat_map(|dir| {
+        [
+            "org.freedesktop.UPower.PowerProfiles.service",
+            "net.hadess.PowerProfiles.service",
+            "com.redhat.tuned.service",
+        ]
+        .map(|name| std::path::Path::new(dir).join(name))
+    })
+    .any(|path| path.exists())
+}
+
+/// The system keyboard layout `localectl` set, for the login screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemKeyboard {
+    pub layout: String,
+    pub variant: String,
+    pub options: String,
+    pub model: String,
+}
+
+/// Reads the X11 keymap from `xorg.conf.d/00-keyboard.conf` text
+/// (`Option "XkbLayout" "gb"`) or `vconsole.conf` text (`XKBLAYOUT=gb`).
+pub fn parse_system_keyboard(xorg: &str, vconsole: &str) -> Option<SystemKeyboard> {
+    let mut keyboard = SystemKeyboard::default();
+    for line in xorg.lines() {
+        let words: Vec<&str> = line.split('"').map(str::trim).collect();
+        if let [option, key, _, value, ..] = words.as_slice()
+            && *option == "Option"
+        {
+            let value = (*value).to_owned();
+            match *key {
+                "XkbLayout" => keyboard.layout = value,
+                "XkbVariant" => keyboard.variant = value,
+                "XkbOptions" => keyboard.options = value,
+                "XkbModel" => keyboard.model = value,
+                _ => {}
+            }
+        }
+    }
+    if keyboard.layout.is_empty() {
+        for line in vconsole.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"').to_owned();
+            match key.trim() {
+                "XKBLAYOUT" => keyboard.layout = value,
+                "XKBVARIANT" => keyboard.variant = value,
+                "XKBOPTIONS" => keyboard.options = value,
+                "XKBMODEL" => keyboard.model = value,
+                _ => {}
+            }
+        }
+    }
+    (!keyboard.layout.is_empty()).then_some(keyboard)
+}
+
+pub fn system_keyboard() -> Option<SystemKeyboard> {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    parse_system_keyboard(
+        &read("/etc/X11/xorg.conf.d/00-keyboard.conf"),
+        &read("/etc/vconsole.conf"),
+    )
+}
+
+#[cfg(test)]
+mod system_keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn reads_localectl_files() {
+        let xorg = "Section \"InputClass\"\n        Identifier \"system-keyboard\"\n        \
+            Option \"XkbLayout\" \"gb\"\n        Option \"XkbOptions\" \"compose:ralt\"\nEndSection\n";
+        let keyboard = parse_system_keyboard(xorg, "").unwrap();
+        assert_eq!(keyboard.layout, "gb");
+        assert_eq!(keyboard.options, "compose:ralt");
+        let vconsole =
+            parse_system_keyboard("", "KEYMAP=de\nXKBLAYOUT=de\nXKBVARIANT=nodeadkeys\n").unwrap();
+        assert_eq!(
+            (vconsole.layout.as_str(), vconsole.variant.as_str()),
+            ("de", "nodeadkeys")
+        );
+        assert_eq!(parse_system_keyboard("", "KEYMAP=us\n"), None);
+    }
+}

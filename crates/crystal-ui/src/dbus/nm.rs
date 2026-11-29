@@ -122,6 +122,140 @@ pub enum Activity {
 pub enum Join {
     Started,
     NeedsPassword,
+    /// A WPA-Enterprise network: ask for a user name and password.
+    NeedsSignIn,
+}
+
+/// What a new connection profile is created with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Secret<'a> {
+    None,
+    Password(&'a str),
+    Enterprise(SignIn<'a>),
+}
+
+/// The inner method of a WPA-Enterprise (802.1X) sign-in. Both carry the
+/// password with MSCHAPv2 inside a TLS tunnel, which covers eduroam and
+/// almost every company network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EapMethod {
+    Peap,
+    Ttls,
+}
+
+impl EapMethod {
+    pub const ALL: [Self; 2] = [Self::Peap, Self::Ttls];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Peap => "PEAP",
+            Self::Ttls => "TTLS",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Peap => "peap",
+            Self::Ttls => "ttls",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignIn<'a> {
+    pub method: EapMethod,
+    pub identity: &'a str,
+    pub password: &'a str,
+    /// The authentication server's domain. Given, the server's certificate
+    /// must chain to a system CA and match it; empty, it is not checked.
+    pub domain: &'a str,
+}
+
+type Sections = Vec<(&'static str, Value)>;
+
+/// The settings of a new profile for `ssid`, or what is still needed
+/// before one can be made.
+pub fn connection_settings(
+    ssid: &str,
+    hidden: bool,
+    security: Security,
+    secret: &Secret<'_>,
+) -> io::Result<Result<Sections, Join>> {
+    let mut wireless = vec![
+        ("ssid", Value::bytes(ssid.as_bytes())),
+        ("mode", Value::str("infrastructure")),
+    ];
+    if hidden {
+        wireless.push(("hidden", Value::Bool(true)));
+    }
+    let mut sections: Sections = vec![
+        (
+            "connection",
+            Value::properties([
+                ("id", Value::str(ssid)),
+                ("type", Value::str("802-11-wireless")),
+            ]),
+        ),
+        ("802-11-wireless", Value::properties(wireless)),
+    ];
+    match (security, secret) {
+        (Security::Open, _) => {}
+        (Security::Wep, _) => {
+            return Err(io::Error::other("WEP networks are not supported"));
+        }
+        (Security::Enterprise, Secret::Enterprise(sign_in)) => {
+            if sign_in.identity.is_empty() || sign_in.password.is_empty() {
+                return Ok(Err(Join::NeedsSignIn));
+            }
+            let mut eap = vec![
+                (
+                    "eap",
+                    Value::Array {
+                        item: "s".into(),
+                        items: vec![Value::str(sign_in.method.id())],
+                    },
+                ),
+                ("identity", Value::str(sign_in.identity)),
+                ("password", Value::str(sign_in.password)),
+                ("phase2-auth", Value::str("mschapv2")),
+            ];
+            let domain = sign_in.domain.trim();
+            if !domain.is_empty() {
+                eap.push(("system-ca-certs", Value::Bool(true)));
+                eap.push(("domain-suffix-match", Value::str(domain)));
+            }
+            sections.push((
+                "802-11-wireless-security",
+                Value::properties([("key-mgmt", Value::str("wpa-eap"))]),
+            ));
+            sections.push(("802-1x", Value::properties(eap)));
+        }
+        (Security::Enterprise, _) => return Ok(Err(Join::NeedsSignIn)),
+        (_, Secret::Password(password)) => {
+            if !(8..=63).contains(&password.len()) && password.len() != 64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Wi-Fi passwords have 8 to 63 characters",
+                ));
+            }
+            sections.push((
+                "802-11-wireless-security",
+                Value::properties([
+                    (
+                        "key-mgmt",
+                        Value::str(if security == Security::Sae {
+                            "sae"
+                        } else {
+                            "wpa-psk"
+                        }),
+                    ),
+                    ("psk", Value::str(*password)),
+                ]),
+            ));
+        }
+        (_, _) => return Ok(Err(Join::NeedsPassword)),
+    }
+    Ok(Ok(sections))
 }
 
 #[derive(Clone, Debug)]
@@ -313,15 +447,28 @@ impl NetworkManager {
         Ok(())
     }
 
-    /// Joins `ssid`: a saved profile is activated as is; otherwise a new
-    /// profile is created from `password`. A secured network without a
-    /// saved profile or password reports [`Join::NeedsPassword`].
+    /// The security of the strongest access point named `ssid`, if one is
+    /// in range.
+    pub fn security_of(&self, ssid: &str) -> Option<Security> {
+        self.access_points
+            .values()
+            .filter(|ap| ap.ssid == ssid.as_bytes())
+            .max_by_key(|ap| ap.strength)
+            .map(|ap| ap.security)
+    }
+
+    /// Joins `ssid`: a saved profile is activated as is when no new secret
+    /// is given; otherwise a new profile is created from `secret`. A secured
+    /// network without a saved profile or secret reports what it needs.
+    /// `hint` is the security of a hidden network, which is not in range
+    /// to ask.
     pub fn join(
         &mut self,
         bus: &mut Bus,
         ssid: &str,
-        password: Option<&str>,
+        secret: Secret<'_>,
         hidden: bool,
+        hint: Option<Security>,
     ) -> io::Result<Join> {
         let device = self
             .device
@@ -339,7 +486,7 @@ impl NetworkManager {
             .find(|saved| saved.ssid == ssid.as_bytes())
             .map(|saved| saved.path.clone());
         self.error = None;
-        if let (Some(profile), None) = (&saved, password) {
+        if let (Some(profile), Secret::None) = (&saved, &secret) {
             let specific = ap.as_ref().map_or("/", |(path, _)| path.as_str());
             let serial = bus.call(
                 SERVICE,
@@ -356,69 +503,22 @@ impl NetworkManager {
             self.activity = Activity::Connecting(ssid.into());
             return Ok(Join::Started);
         }
-        let security = ap.as_ref().map_or(
-            if password.is_some() {
-                Security::Psk
-            } else {
-                Security::Open
-            },
-            |(_, security)| *security,
-        );
-        let password = match (security, password) {
-            (Security::Open, _) => None,
-            (Security::Enterprise, _) => {
-                return Err(io::Error::other(
-                    "This network needs enterprise sign-in, which Crystal does not support yet",
-                ));
-            }
-            (Security::Wep, _) => {
-                return Err(io::Error::other("WEP networks are not supported"));
-            }
-            (_, None) => return Ok(Join::NeedsPassword),
-            (_, Some(password)) if !(8..=63).contains(&password.len()) && password.len() != 64 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Wi-Fi passwords have 8 to 63 characters",
-                ));
-            }
-            (_, Some(password)) => Some(password),
+        let security = ap
+            .as_ref()
+            .map(|(_, security)| *security)
+            .or(hint)
+            .unwrap_or(match secret {
+                Secret::None => Security::Open,
+                Secret::Password(_) => Security::Psk,
+                Secret::Enterprise(_) => Security::Enterprise,
+            });
+        let sections = match connection_settings(ssid, hidden, security, &secret)? {
+            Ok(sections) => sections,
+            Err(needed) => return Ok(needed),
         };
         if let Some(profile) = saved {
-            // Replace the profile that holds the old password.
+            // Replace the profile that holds the old secret.
             bus.call_no_reply(SERVICE, &profile, CONNECTION, "Delete", &[])?;
-        }
-        let mut wireless = vec![
-            ("ssid", Value::bytes(ssid.as_bytes())),
-            ("mode", Value::str("infrastructure")),
-        ];
-        if hidden {
-            wireless.push(("hidden", Value::Bool(true)));
-        }
-        let mut sections = vec![
-            (
-                "connection",
-                Value::properties([
-                    ("id", Value::str(ssid)),
-                    ("type", Value::str("802-11-wireless")),
-                ]),
-            ),
-            ("802-11-wireless", Value::properties(wireless)),
-        ];
-        if let Some(password) = password {
-            sections.push((
-                "802-11-wireless-security",
-                Value::properties([
-                    (
-                        "key-mgmt",
-                        Value::str(if security == Security::Sae {
-                            "sae"
-                        } else {
-                            "wpa-psk"
-                        }),
-                    ),
-                    ("psk", Value::str(password)),
-                ]),
-            ));
         }
         let specific = ap.map_or_else(|| "/".to_owned(), |(path, _)| path);
         let serial = bus.call(
@@ -936,6 +1036,93 @@ mod tests {
         assert_eq!(security(1, 0, 0x500), Security::Psk);
         assert_eq!(security(1, 0, 0x400), Security::Sae);
         assert_eq!(security(1, 0, 0x200), Security::Enterprise);
+    }
+
+    #[test]
+    fn builds_profiles_for_each_kind_of_network() {
+        let section = |sections: &Sections, name: &str| {
+            sections
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        };
+        let open = connection_settings("Cafe", false, Security::Open, &Secret::None)
+            .unwrap()
+            .unwrap();
+        assert!(section(&open, "802-11-wireless-security").is_none());
+        assert_eq!(
+            connection_settings("Home", false, Security::Psk, &Secret::None).unwrap(),
+            Err(Join::NeedsPassword)
+        );
+        assert!(
+            connection_settings("Home", false, Security::Psk, &Secret::Password("short")).is_err()
+        );
+        let sae = connection_settings(
+            "Home",
+            true,
+            Security::Sae,
+            &Secret::Password("long enough"),
+        )
+        .unwrap()
+        .unwrap();
+        let security = section(&sae, "802-11-wireless-security").unwrap();
+        assert_eq!(
+            security.get("key-mgmt").and_then(Value::as_str),
+            Some("sae")
+        );
+        let wireless = section(&sae, "802-11-wireless").unwrap();
+        assert_eq!(wireless.get("hidden").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            connection_settings("Work", false, Security::Enterprise, &Secret::Password("x"))
+                .unwrap(),
+            Err(Join::NeedsSignIn)
+        );
+        let sign_in = SignIn {
+            method: EapMethod::Ttls,
+            identity: "ada@example.org",
+            password: "secret",
+            domain: "radius.example.org",
+        };
+        let work = connection_settings(
+            "Work",
+            false,
+            Security::Enterprise,
+            &Secret::Enterprise(sign_in),
+        )
+        .unwrap()
+        .unwrap();
+        let eap = section(&work, "802-1x").unwrap();
+        assert_eq!(
+            eap.get("identity").and_then(Value::as_str),
+            Some("ada@example.org")
+        );
+        assert_eq!(
+            eap.get("phase2-auth").and_then(Value::as_str),
+            Some("mschapv2")
+        );
+        assert_eq!(
+            eap.get("domain-suffix-match").and_then(Value::as_str),
+            Some("radius.example.org")
+        );
+        assert_eq!(eap.get("eap").map(|v| v.items().len()), Some(1));
+        let unchecked = SignIn {
+            domain: " ",
+            ..sign_in
+        };
+        let work = connection_settings(
+            "Work",
+            false,
+            Security::Enterprise,
+            &Secret::Enterprise(unchecked),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            section(&work, "802-1x")
+                .unwrap()
+                .get("system-ca-certs")
+                .is_none()
+        );
     }
 
     #[test]

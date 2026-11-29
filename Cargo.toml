@@ -13,6 +13,7 @@ members = [
     "crates/crystal-lattice",
     "crates/crystal-quartz",
     "crates/crystal-comp",
+    "crates/crystal-greeter",
     "crates/crystal-acceptance",
 ]
 resolver = "3"

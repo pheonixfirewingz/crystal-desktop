@@ -126,6 +126,15 @@ pub mod fs {
         std::fs::set_permissions(path, permissions)
     }
 
+    pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+
+    pub fn chown(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))
+    }
+
     pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         use std::io::{Error, ErrorKind};
         use std::os::unix::fs::MetadataExt;
@@ -1622,4 +1631,5 @@ pub mod auth;
 pub mod power;
 pub mod rfkill;
 pub mod route;
+pub mod session;
 pub mod system;

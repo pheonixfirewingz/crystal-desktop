@@ -1,5 +1,5 @@
 #!/bin/sh
-# Crystal desktop session. The display manager (greetd/tuigreet here) starts
+# Crystal desktop session. The display manager (crystal-greeter, or greetd) starts
 # this on its VT after login; logind has already set XDG_RUNTIME_DIR and
 # given the seat's DRM and input devices to the user.
 set -u
@@ -25,19 +25,24 @@ flatpak-portal.service
 flatpak-session-helper.service
 glib-pacrunner.service
 gnome-keyring-daemon.service
-gvfs-daemon.service
 gvfs-metadata.service
 gvfs-udisks2-volume-monitor.service
 libinput-gestures.service
 mako.service
 p11-kit-server.service
 tinysparql-xdg-portal-3.service
-xdg-desktop-portal-gtk.service
 xdg-desktop-portal-hyprland.service
-xdg-desktop-portal.service
 xdg-document-portal.service
-xdg-permission-store.service
 xfconfd.service
+"
+# D-Bus activated only when an app asks, so they cost nothing while idle:
+# the settings portal (crystal-shell's look for GTK/Qt/Electron), the
+# permission store (Refract › Privacy), and GVFS (network shares in Lattice).
+CRYSTAL_ALLOW_UNITS="
+gvfs-daemon.service
+xdg-desktop-portal-gtk.service
+xdg-desktop-portal.service
+xdg-permission-store.service
 "
 CRYSTAL_STOP_SOCKETS="
 gnome-keyring-daemon.socket
@@ -54,6 +59,11 @@ if command -v systemctl >/dev/null 2>&1; then
                 >"$dropin/not-in-crystal.conf"
         fi
     done
+    # Undo the drop-ins of units an earlier Crystal kept from starting.
+    for unit in $CRYSTAL_ALLOW_UNITS; do
+        rm -f "$user_dir/$unit.d/not-in-crystal.conf"
+        rmdir "$user_dir/$unit.d" 2>/dev/null || true
+    done
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     systemctl --user set-environment \
         XDG_CURRENT_DESKTOP=Crystal \
@@ -66,7 +76,10 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop $CRYSTAL_STOP_SOCKETS $CRYSTAL_STOP_UNITS $a11y_units >/dev/null 2>&1 || true
 fi
 
+# A personal install (session/install.sh) wins over the system one
+# (session/install.sh --greeter, /usr/lib/crystal).
 bin="${CRYSTAL_HOME:-$HOME/.local/lib/crystal}"
+[ -z "${CRYSTAL_HOME:-}" ] && [ ! -x "$bin/crystal-comp" ] && bin=/usr/lib/crystal
 # An install built for x86-64-v3 (session/install.sh) would crash with an
 # illegal instruction on an older CPU.
 if [ "$(cat "$bin/cpu-level" 2>/dev/null)" = x86-64-v3 ]; then

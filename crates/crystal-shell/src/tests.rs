@@ -32,6 +32,9 @@ fn test_shell(name: &str) -> Shell {
     status.clock = "09:41".into();
     status.date = "Thu 19 Nov".into();
     Shell {
+        portal: None,
+        theme_tokens: None,
+        exported_look: None,
         config,
         config_watcher,
         config_error: None,
@@ -689,7 +692,7 @@ fn start_and_quick_settings_render_and_take_input() {
 fn power_actions_never_touch_the_machine_outside_a_system_session() {
     let shell = test_shell("power");
     assert!(!shell.system_session);
-    let menu = menu::power();
+    let menu = menu::power(false);
     let labels: Vec<&str> = menu
         .items
         .iter()
