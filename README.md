@@ -218,8 +218,9 @@ crystal-refract --hdr on --color-profile ~/.local/share/icc/display.icc
 ### Login session (dogfooding)
 
 ```sh
-session/install.sh            # release build into ~/.local/lib/crystal
-session/install.sh --system   # also add "Crystal" to the greeter (sudo)
+session/install.sh                  # release build into ~/.local/lib/crystal
+session/install.sh --system         # also register wayland-sessions, portal, and power udev rules (sudo)
+session/debug_install.sh            # debug build with session logging (accepts the same flags)
 ```
 
 The login manager (greetd, or Crystal's own below) starts
@@ -258,9 +259,10 @@ person's session in `/var/lib/crystal-greeter/state`.
   login screen that keeps crashing.
 
 ```sh
-session/install.sh --greeter   # root-owned install in /usr/lib/crystal, PAM,
-                               # sysusers, the unit; prints how to switch
-sudo systemctl disable greetd.service && sudo systemctl enable crystal-greeter.service
+session/install.sh --greeter          # root-owned install in /usr/lib/crystal, PAM,
+                                      # sysusers, tmpfiles, portal, udev rules, unit
+session/install.sh --enable-greeter   # same, plus disable the current DM and enable
+                                      # crystal-greeter.service (reboot to switch)
 ```
 
 Go back with `sudo systemctl disable crystal-greeter.service && sudo

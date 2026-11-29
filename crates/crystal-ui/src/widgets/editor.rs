@@ -1086,6 +1086,20 @@ impl TextField {
         field
     }
 
+    /// Toggles bullet masking (for a password show/hide button).
+    pub fn set_masked(&self, masked: bool) {
+        let mut state = self.0.0.lock().unwrap();
+        if state.masked != masked {
+            state.masked = masked;
+            state.revision = state.revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether the field currently masks characters as bullets.
+    pub fn is_masked(&self) -> bool {
+        self.0.0.lock().unwrap().masked
+    }
+
     /// Takes the text out, leaving the field empty.
     pub fn take_text(&self) -> String {
         let mut guard = self.0.0.lock().unwrap();

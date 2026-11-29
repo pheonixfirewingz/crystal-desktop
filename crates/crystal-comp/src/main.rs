@@ -1127,6 +1127,45 @@ fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io:
     }
 }
 
+/// Mean Rec. 709 luma of the configured wallpaper (preset or custom PNG),
+/// used before a wallpaper surface is mapped and in `--kiosk` mode where no
+/// wallpaper layer exists.
+fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
+    if let Some(preset) = crystal_config::WallpaperPreset::parse(configured) {
+        return Some(preset.nominal_luma());
+    }
+    let path = if let Some(relative) = configured.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        PathBuf::from(home).join(relative)
+    } else {
+        PathBuf::from(configured)
+    };
+    let Ok(image) = crystal_renderer::open_png(&path) else {
+        return Some(crystal_config::WallpaperPreset::Aurora.nominal_luma());
+    };
+    if image.pixels.is_empty() {
+        return Some(crystal_config::WallpaperPreset::Aurora.nominal_luma());
+    }
+    let step = (image.pixels.len() / 4096).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for &pixel in image.pixels.iter().step_by(step) {
+        let opaque = if (pixel >> 24) < 255 {
+            crystal_renderer::over(0xff05_070c, pixel)
+        } else {
+            pixel
+        };
+        sum += f64::from(crystal_renderer::rgb_luma([
+            ((opaque >> 16) & 255) as u8,
+            ((opaque >> 8) & 255) as u8,
+            (opaque & 255) as u8,
+        ]));
+        count += 1;
+    }
+    Some((sum / count.max(1) as f64) as f32)
+}
+
 /// Runs the desktop on `backend` until it closes. The loop sleeps in one
 /// `poll` on the backend, the inner server, config changes, and the shell;
 /// it never wakes on a timer unless a deadline (capture, shell restart,
@@ -1221,10 +1260,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let now = (!options.deterministic)
             .then(crystal_sys::time::local_time)
             .flatten();
-        desktop.set_provisional_luma(
-            crystal_config::WallpaperPreset::parse(config.effective_wallpaper(now))
-                .map(crystal_config::WallpaperPreset::nominal_luma),
-        );
+        if !desktop.has_measured_wallpaper() {
+            desktop
+                .set_provisional_luma(provisional_wallpaper_luma(config.effective_wallpaper(now)));
+        }
         inner.set_animations_enabled(config.motion_enabled() && !options.no_animations);
         let percent =
             |key: &str, default: &str| config.preference(key, default).parse::<u8>().unwrap_or(50);

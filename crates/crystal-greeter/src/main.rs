@@ -10,6 +10,7 @@ mod config;
 mod daemon;
 mod ui;
 mod wire;
+mod worker;
 
 use std::process::ExitCode;
 
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
             }
         }
         ["--ui"] => ui::run(),
+        ["--worker"] => worker::run(),
         ["--switch"] => switch_user(),
         ["--set", key, value] => set(key, value),
         ["--help" | "-h"] => {

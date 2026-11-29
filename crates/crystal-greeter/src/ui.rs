@@ -16,14 +16,15 @@ use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Avatar, Button, EditorPointer, IconButton, Label, TextField, Thumbnail, prompt_field,
+    Avatar, Button, Divider, EditorPointer, Icon, IconButton, Label, TextField, Thumbnail,
+    prompt_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DAEMON: u32 = 1;
-const CARD_WIDTH: f32 = 380.0;
+const CARD_WIDTH: f32 = 400.0;
 const AVATAR: f32 = 72.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,9 +34,95 @@ pub enum Msg {
     Submit,
     Back,
     Power(&'static str),
+    ToggleReveal,
+    CycleLayout,
+    ToggleA11yMenu,
+    ToggleA11y(&'static str),
+    ToggleWifi,
     FieldPress(Point),
     FieldDrag(Point),
     Noop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetState {
+    Wifi,
+    Wired,
+    Offline,
+}
+
+fn read_network() -> NetState {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return NetState::Offline;
+    };
+    let mut wired = false;
+    let mut wifi = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "lo" {
+            continue;
+        }
+        let path = entry.path();
+        let up = std::fs::read_to_string(path.join("operstate"))
+            .map(|s| s.trim() == "up")
+            .unwrap_or(false);
+        if !up {
+            continue;
+        }
+        if path.join("wireless").is_dir() {
+            wifi = true;
+        } else {
+            wired = true;
+        }
+    }
+    if wired {
+        NetState::Wired
+    } else if wifi {
+        NetState::Wifi
+    } else {
+        NetState::Offline
+    }
+}
+
+fn battery_icon(percent: u8, charging: bool) -> IconName {
+    if charging {
+        IconName::Bolt
+    } else if percent >= 85 {
+        IconName::BatteryFull
+    } else if percent >= 60 {
+        IconName::BatteryThreeQuarters
+    } else if percent >= 35 {
+        IconName::BatteryHalf
+    } else if percent >= 15 {
+        IconName::BatteryQuarter
+    } else {
+        IconName::BatteryEmpty
+    }
+}
+
+fn next_layout(current: &str, configured: &[String]) -> String {
+    if configured.len() > 1 {
+        let idx = configured
+            .iter()
+            .position(|l| l.eq_ignore_ascii_case(current))
+            .unwrap_or(0);
+        return configured[(idx + 1) % configured.len()].clone();
+    }
+    let primary = configured
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("us");
+    let alt = if primary.eq_ignore_ascii_case("us") {
+        "gb"
+    } else {
+        "us"
+    };
+    if current.eq_ignore_ascii_case(primary) {
+        alt.to_owned()
+    } else {
+        primary.to_owned()
+    }
 }
 
 /// Where the login stands.
@@ -66,13 +153,37 @@ pub struct Greeter {
     pending: Option<String>,
     message: Option<(String, bool)>,
     switching: bool,
+    wallpaper: String,
+    clock_24h: bool,
+    layout: String,
+    layouts: Vec<String>,
+    a11y_open: bool,
+    high_contrast: bool,
+    bold_text: bool,
+    screen_reader: bool,
+    caps_lock: bool,
+    network: NetState,
+    battery: Option<(u8, bool)>,
+    viewport_size: Option<Size>,
     background: Option<(Size, Arc<Thumbnail>)>,
     clock: (String, String),
     next_minute: Option<Instant>,
     focused: bool,
 }
 
-fn read_clock() -> ((String, String), Option<Instant>) {
+fn format_time(hour: u32, minute: u32, clock_24h: bool) -> String {
+    if clock_24h {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        format!(
+            "{}:{minute:02} {}",
+            (hour + 11) % 12 + 1,
+            if hour < 12 { "AM" } else { "PM" }
+        )
+    }
+}
+
+fn read_clock(clock_24h: bool) -> ((String, String), Option<Instant>) {
     let Some(time) = crystal_sys::time::local_time() else {
         return ((String::new(), String::new()), None);
     };
@@ -104,7 +215,7 @@ fn read_clock() -> ((String, String), Option<Instant>) {
     let next = Instant::now() + Duration::from_secs(u64::from(60 - time.second.min(59)));
     (
         (
-            format!("{:02}:{:02}", time.hour, time.minute),
+            format_time(time.hour, time.minute, clock_24h),
             format!("{weekday} {} {month}", time.day),
         ),
         Some(next),
@@ -157,7 +268,28 @@ impl Greeter {
             let _ = wire::send(stream, &["hello"]);
             let _ = stream.set_nonblocking(true);
         }
-        let (clock, next_minute) = read_clock();
+        let initial_cfg = crystal_config::config_path()
+            .ok()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
+            .unwrap_or_default();
+        let wallpaper = initial_cfg
+            .effective_wallpaper(crystal_sys::time::local_time())
+            .to_owned();
+        let clock_24h = initial_cfg.preference("clock_24h", "on") == "on";
+        let layouts: Vec<String> = initial_cfg
+            .keyboard_layout
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let layout = layouts.first().cloned().unwrap_or_else(|| "us".into());
+        let high_contrast = initial_cfg.preference("contrast", "off") == "on";
+        let bold_text = initial_cfg.preference("bold_text", "off") == "on";
+        let screen_reader = initial_cfg.accessibility.screen_reader;
+        let battery = crystal_sys::power::battery().map(|b| (b.percent, b.charging));
+        let (clock, next_minute) = read_clock(clock_24h);
         Self {
             daemon,
             reader: wire::Reader::default(),
@@ -172,11 +304,39 @@ impl Greeter {
             pending: None,
             message: None,
             switching: false,
+            wallpaper,
+            clock_24h,
+            layout,
+            layouts,
+            a11y_open: false,
+            high_contrast,
+            bold_text,
+            screen_reader,
+            caps_lock: false,
+            network: read_network(),
+            battery,
+            viewport_size: None,
             background: None,
             clock,
             next_minute,
             focused: true,
         }
+    }
+
+    fn render_background(&mut self, size: Size) {
+        let is_preset = crystal_config::WallpaperPreset::parse(&self.wallpaper).is_some();
+        let divisor = if is_preset { 2.0 } else { 1.0 };
+        let (width, height) = (
+            ((size.width / divisor) as u32).max(1),
+            ((size.height / divisor) as u32).max(1),
+        );
+        let pixels = crystal_ui::wallpaper::pixels(width, height, &self.wallpaper);
+        let image = crystal_renderer::ArgbImage {
+            width,
+            height,
+            pixels,
+        };
+        self.background = Some((size, Arc::new(Thumbnail::from_image(&image, width, height))));
     }
 
     fn send(&mut self, fields: &[&str]) {
@@ -210,6 +370,10 @@ impl Greeter {
             self.message = None;
             self.pending = None;
             self.reset_field(true);
+            if let Some(person) = self.people.get(index) {
+                let user = person.user.clone();
+                self.send(&["select", &user]);
+            }
         }
     }
 
@@ -256,6 +420,36 @@ impl Greeter {
                 if !self.active.iter().any(|u| u == user) {
                     self.active.push((*user).to_owned());
                 }
+            }
+            ["theme", wallpaper, clock_24h] => {
+                let h24 = *clock_24h == "1";
+                if self.clock_24h != h24 {
+                    self.clock_24h = h24;
+                    (self.clock, self.next_minute) = read_clock(self.clock_24h);
+                }
+                if self.wallpaper != *wallpaper {
+                    self.wallpaper = (*wallpaper).to_owned();
+                    if let Some(size) = self.viewport_size {
+                        self.render_background(size);
+                    }
+                }
+            }
+            ["prefs", layout, contrast, bold, reader] => {
+                let parsed: Vec<String> = layout
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if parsed.len() > 1 || (self.layouts.is_empty() && !parsed.is_empty()) {
+                    self.layouts = parsed.clone();
+                }
+                if let Some(first) = parsed.first() {
+                    self.layout = first.clone();
+                }
+                self.high_contrast = *contrast == "1";
+                self.bold_text = *bold == "1";
+                self.screen_reader = *reader == "1";
             }
             ["prompt", kind, text] => {
                 let secret = *kind == "secret";
@@ -370,12 +564,68 @@ impl Greeter {
             Step::Prompt { text, .. } => text.trim_end_matches(':').trim().to_owned(),
             _ => "Password".to_owned(),
         };
+        let is_secret = matches!(
+            self.step,
+            Step::Password | Step::Prompt { secret: true, .. }
+        );
         if !self.people.is_empty() && self.step != Step::Starting {
-            rows.push(prompt_field(
-                &field_label,
-                self.field
-                    .node(Msg::FieldPress, Msg::FieldDrag, Msg::Noop, Msg::Noop),
-                true,
+            let input_node = self
+                .field
+                .node(Msg::FieldPress, Msg::FieldDrag, Msg::Noop, Msg::Noop)
+                .glass(WidgetGlass::None)
+                .fill_height();
+            let field_inner = if is_secret {
+                let revealed = !self.field.is_masked();
+                Node::row(
+                    Row::new(vec![
+                        input_node.grow(1.0),
+                        Node::icon_button(
+                            IconButton::new(
+                                IconName::Eye,
+                                if revealed {
+                                    "Hide password"
+                                } else {
+                                    "Show password"
+                                },
+                            )
+                            .active(revealed)
+                            .with_size(28.0)
+                            .with_icon_size(14.0)
+                            .on_click(Msg::ToggleReveal),
+                        ),
+                    ])
+                    .with_gap(4.0)
+                    .with_align(Align::Center)
+                    .with_padding(Insets::new(0.0, 4.0, 0.0, 0.0)),
+                )
+                .fill_width()
+                .fill_height()
+            } else {
+                input_node
+            };
+            rows.push(
+                Node::row(
+                    Row::new(vec![
+                        prompt_field(&field_label, field_inner, true).grow(1.0),
+                        Node::icon_button(
+                            IconButton::new(IconName::ChevronRight, "Log in")
+                                .disabled(matches!(self.step, Step::Checking | Step::Starting))
+                                .with_size(36.0)
+                                .with_icon_size(16.0)
+                                .on_click(Msg::Submit),
+                        ),
+                    ])
+                    .with_gap(4.0)
+                    .with_align(Align::End),
+                )
+                .fill_width(),
+            );
+        }
+        if self.caps_lock && !self.people.is_empty() && self.step != Step::Starting {
+            rows.push(Node::label(
+                Label::new("Caps Lock is on")
+                    .with_color(ColorToken::Warn)
+                    .with_style(TextStyle::caption()),
             ));
         }
         if let Some((text, error)) = &self.message {
@@ -385,44 +635,123 @@ impl Greeter {
             } else {
                 label.secondary()
             }));
+        } else if matches!(self.step, Step::Checking | Step::Starting) {
+            let status = if self.step == Step::Checking {
+                "Checking…"
+            } else {
+                "Starting…"
+            };
+            rows.push(
+                Node::label(
+                    Label::new(status)
+                        .secondary()
+                        .with_style(TextStyle::caption().with_align(TextAlign::Center)),
+                )
+                .fill_width(),
+            );
         }
-        if self.sessions.len() > 1 && self.step == Step::Password {
-            let chips = self
-                .sessions
-                .iter()
-                .enumerate()
-                .take(4)
-                .map(|(index, session)| {
-                    let button = Button::new(session.name.as_str()).on_click(Msg::Session(index));
-                    Node::button(if index == self.session {
-                        button.primary()
-                    } else {
-                        button
-                    })
-                })
-                .collect();
-            rows.push(Node::row(Row::new(chips).with_gap(6.0)));
-        }
-        let action = match self.step {
-            Step::Checking => "Checking…",
-            Step::Starting => "Starting…",
-            _ => "Log in",
+        rows.push(Node::divider(Divider::horizontal()));
+        // Single sleek icon-first bar inside the panel below the password area:
+        // utility/status on the left, power icons on the right.
+        let layout_label = self.layout.to_ascii_uppercase();
+        let (net_icon, net_label) = match self.network {
+            NetState::Wifi => (IconName::Wifi, "Wi-Fi"),
+            NetState::Wired => (IconName::Globe, "Wired"),
+            NetState::Offline => (IconName::Wifi, "Offline"),
         };
+        let mut left_controls = vec![
+            Node::button(Button::new(layout_label).on_click(Msg::CycleLayout)),
+            Node::icon_button(
+                IconButton::new(IconName::UniversalAccess, "Accessibility")
+                    .surface()
+                    .active(self.a11y_open)
+                    .with_size(36.0)
+                    .on_click(Msg::ToggleA11yMenu),
+            ),
+            Node::icon_button(
+                IconButton::new(net_icon, net_label)
+                    .surface()
+                    .active(self.network != NetState::Offline)
+                    .with_size(36.0)
+                    .on_click(Msg::ToggleWifi),
+            ),
+        ];
+        if let Some((percent, charging)) = self.battery {
+            left_controls.push(Node::row(
+                Row::new(vec![
+                    Node::icon(
+                        Icon::new(battery_icon(percent, charging))
+                            .with_size(14.0)
+                            .with_color(ColorToken::Text2),
+                    ),
+                    Node::label(
+                        Label::new(format!("{percent}%"))
+                            .secondary()
+                            .with_style(TextStyle::caption()),
+                    ),
+                ])
+                .with_gap(3.0)
+                .with_align(Align::Center),
+            ));
+        }
+        let power = |icon: IconName, label: &'static str, action: &'static str| {
+            Node::icon_button(
+                IconButton::new(icon, label)
+                    .surface()
+                    .with_size(36.0)
+                    .on_click(Msg::Power(action)),
+            )
+        };
+        let mut right_controls = Vec::new();
+        if self.switching {
+            right_controls.push(Node::icon_button(
+                IconButton::new(IconName::ChevronLeft, "Back")
+                    .surface()
+                    .with_size(36.0)
+                    .on_click(Msg::Back),
+            ));
+        }
+        right_controls.push(power(IconName::Moon, "Sleep", "suspend"));
+        right_controls.push(power(IconName::ArrowsRotate, "Restart", "reboot"));
+        right_controls.push(power(IconName::PowerOff, "Shut down", "poweroff"));
         rows.push(
             Node::row(
-                Row::new(vec![Node::button(
-                    Button::new(action)
-                        .primary()
-                        .disabled(
-                            matches!(self.step, Step::Checking | Step::Starting)
-                                || self.people.is_empty(),
-                        )
-                        .on_click(Msg::Submit),
-                )])
-                .with_justify(Justify::End),
+                Row::new(vec![
+                    Node::row(
+                        Row::new(left_controls)
+                            .with_gap(6.0)
+                            .with_align(Align::Center),
+                    )
+                    .grow(1.0),
+                    Node::row(
+                        Row::new(right_controls)
+                            .with_gap(6.0)
+                            .with_align(Align::Center),
+                    ),
+                ])
+                .with_gap(8.0)
+                .with_align(Align::Center),
             )
             .fill_width(),
         );
+        if self.a11y_open {
+            let toggle = |label: &'static str, active: bool, key: &'static str| {
+                let button = Button::new(label).on_click(Msg::ToggleA11y(key));
+                Node::button(if active { button.primary() } else { button })
+            };
+            rows.push(
+                Node::row(
+                    Row::new(vec![
+                        toggle("Contrast", self.high_contrast, "contrast"),
+                        toggle("Bold", self.bold_text, "bold"),
+                        toggle("Reader", self.screen_reader, "screen_reader"),
+                    ])
+                    .with_gap(6.0)
+                    .with_justify(Justify::Center),
+                )
+                .fill_width(),
+            );
+        }
         Node::panel_box(
             PanelBox::new(Node::column(Column::new(rows).with_gap(12.0)))
                 .with_glass(WidgetGlass::Glass { floating: true })
@@ -444,54 +773,41 @@ impl App for Greeter {
 
     fn view(&self, cx: &mut ViewCx<'_, Msg>) -> Node<Msg> {
         let viewport = cx.viewport();
-        let clock = Node::column(
-            Column::new(vec![
-                Node::label(
-                    Label::new(&self.clock.0).with_style(
-                        TextStyle::clock()
-                            .with_size(64.0)
-                            .with_weight(FontWeight::Semibold)
-                            .with_align(TextAlign::Center),
+        let clock = Node::panel_box(
+            PanelBox::new(Node::column(
+                Column::new(vec![
+                    Node::label(
+                        Label::new(&self.clock.0).with_style(
+                            TextStyle::clock()
+                                .with_size(64.0)
+                                .with_weight(FontWeight::Semibold)
+                                .with_align(TextAlign::Center),
+                        ),
                     ),
-                ),
-                Node::label(
-                    Label::new(&self.clock.1).with_style(
-                        TextStyle::body()
-                            .with_size(17.0)
-                            .with_align(TextAlign::Center),
+                    Node::label(
+                        Label::new(&self.clock.1).with_style(
+                            TextStyle::body()
+                                .with_size(17.0)
+                                .with_weight(FontWeight::Medium)
+                                .with_align(TextAlign::Center),
+                        ),
                     ),
-                ),
-            ])
-            .with_align(Align::Center),
+                ])
+                .with_gap(4.0)
+                .with_align(Align::Center),
+            ))
+            .with_glass(WidgetGlass::Glass { floating: true })
+            .with_radii(Radii::uniform(20.0))
+            .with_padding(Insets::xy(28.0, 14.0)),
         );
         let middle = Node::column(
             Column::new(vec![clock, self.card()])
-                .with_gap(28.0)
+                .with_gap(24.0)
                 .with_align(Align::Center)
                 .with_justify(Justify::Center),
         )
         .fill_width()
         .fill_height();
-        let mut left = Vec::new();
-        if self.switching {
-            left.push(Node::button(Button::new("Back").on_click(Msg::Back)));
-        }
-        let power = |icon: IconName, label: &'static str, action: &'static str| {
-            Node::icon_button(IconButton::new(icon, label).with_size(36.0))
-                .on_click(Msg::Power(action))
-        };
-        let bar = Node::row(
-            Row::new(vec![
-                Node::row(Row::new(left)).grow(1.0),
-                power(IconName::Moon, "Sleep", "suspend"),
-                power(IconName::ArrowsRotate, "Restart", "reboot"),
-                power(IconName::PowerOff, "Shut down", "poweroff"),
-            ])
-            .with_gap(10.0)
-            .with_align(Align::Center)
-            .with_padding(Insets::all(16.0)),
-        )
-        .fill_width();
         let mut layers = Vec::new();
         if let Some((_, background)) = &self.background {
             layers.push(
@@ -501,17 +817,48 @@ impl App for Greeter {
                     .height_px(viewport.height),
             );
         }
-        layers.push(
-            Node::column(Column::new(vec![middle.grow(1.0), bar]))
-                .fill_width()
-                .fill_height(),
-        );
+        let mut body = vec![middle.grow(1.0)];
+        // When multiple sessions are installed, show the session picker in the
+        // bottom-right corner where the power bar used to sit.
+        if self.sessions.len() > 1 && self.step == Step::Password {
+            let chips = self
+                .sessions
+                .iter()
+                .enumerate()
+                .take(4)
+                .map(|(index, session)| {
+                    let button = Button::new(session.name.as_str()).on_click(Msg::Session(index));
+                    Node::button(if index == self.session {
+                        button.primary()
+                    } else {
+                        button
+                    })
+                })
+                .collect();
+            let session_pill = Node::panel_box(
+                PanelBox::new(Node::row(
+                    Row::new(chips).with_gap(6.0).with_align(Align::Center),
+                ))
+                .with_glass(WidgetGlass::Glass { floating: true })
+                .with_radii(Radii::uniform(14.0))
+                .with_padding(Insets::all(6.0)),
+            );
+            let bar = Node::row(
+                Row::new(vec![Node::row(Row::new(vec![])).grow(1.0), session_pill])
+                    .with_align(Align::Center)
+                    .with_padding(Insets::all(16.0)),
+            )
+            .fill_width();
+            body.push(bar);
+        }
+        layers.push(Node::column(Column::new(body)).fill_width().fill_height());
         Node::stack(Stack::new(layers).with_align(Align::Stretch, Align::Stretch))
             .fill_width()
             .fill_height()
     }
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
+        self.caps_lock = cx.modifiers().caps_lock;
         match msg {
             Msg::Person(index) => self.select(index),
             Msg::Session(index) => {
@@ -522,6 +869,40 @@ impl App for Greeter {
             Msg::Submit => self.submit(),
             Msg::Back => self.send(&["back"]),
             Msg::Power(action) => self.send(&["power", action]),
+            Msg::ToggleReveal => {
+                let masked = self.field.is_masked();
+                self.field.set_masked(!masked);
+            }
+            Msg::CycleLayout => {
+                let next = next_layout(&self.layout, &self.layouts);
+                self.layout = next.clone();
+                self.send(&["layout", &next]);
+            }
+            Msg::ToggleA11yMenu => {
+                self.a11y_open = !self.a11y_open;
+            }
+            Msg::ToggleA11y(key) => {
+                let next = match key {
+                    "contrast" => {
+                        self.high_contrast = !self.high_contrast;
+                        self.high_contrast
+                    }
+                    "bold" => {
+                        self.bold_text = !self.bold_text;
+                        self.bold_text
+                    }
+                    "screen_reader" => {
+                        self.screen_reader = !self.screen_reader;
+                        self.screen_reader
+                    }
+                    _ => return Redraw::None,
+                };
+                self.send(&["a11y", key, if next { "on" } else { "off" }]);
+            }
+            Msg::ToggleWifi => {
+                self.send(&["wifi", "toggle"]);
+                self.network = read_network();
+            }
             Msg::FieldPress(point) | Msg::FieldDrag(point) => {
                 let event = if matches!(msg, Msg::FieldPress(_)) {
                     EditorPointer::Press(point)
@@ -543,22 +924,11 @@ impl App for Greeter {
         _: &crystal_ui::text::TextEngine,
         _: &mut UpdateCx,
     ) -> Redraw {
+        self.viewport_size = Some(size);
         if self.background.as_ref().is_some_and(|(s, _)| *s == size) {
             return Redraw::None;
         }
-        // Half resolution is plenty for a soft gradient.
-        let (width, height) = (
-            ((size.width / 2.0) as u32).max(1),
-            ((size.height / 2.0) as u32).max(1),
-        );
-        let preset = crystal_config::Config::default().wallpaper;
-        let pixels = crystal_ui::wallpaper::pixels(width, height, &preset);
-        let image = crystal_renderer::ArgbImage {
-            width,
-            height,
-            pixels,
-        };
-        self.background = Some((size, Arc::new(Thumbnail::from_image(&image, width, height))));
+        self.render_background(size);
         Redraw::View
     }
 
@@ -572,7 +942,9 @@ impl App for Greeter {
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
         let mut redraw = self.field.tick(now);
         if self.next_minute.is_some_and(|at| at <= now) {
-            (self.clock, self.next_minute) = read_clock();
+            (self.clock, self.next_minute) = read_clock(self.clock_24h);
+            self.network = read_network();
+            self.battery = crystal_sys::power::battery().map(|b| (b.percent, b.charging));
             redraw = Redraw::View;
         }
         redraw
@@ -585,8 +957,10 @@ impl App for Greeter {
     }
 
     fn on_key(&mut self, _: SurfaceId, key: &KeyEvent, cx: &mut UpdateCx) -> Option<Redraw> {
+        let caps_changed = self.caps_lock != key.modifiers.caps_lock;
+        self.caps_lock = key.modifiers.caps_lock;
         if !key.pressed {
-            return None;
+            return caps_changed.then_some(Redraw::View);
         }
         match key.key {
             Key::Enter => Some(self.update(Msg::Submit, cx)),
@@ -666,6 +1040,28 @@ mod tests {
         assert_eq!(weekday(2026, 11, 29), 0); // a Sunday
         assert_eq!(weekday(2000, 1, 1), 6);
         assert_eq!(weekday(2024, 2, 29), 4);
+    }
+
+    #[test]
+    fn formats_12h_and_24h_clock() {
+        assert_eq!(format_time(0, 5, true), "00:05");
+        assert_eq!(format_time(0, 5, false), "12:05 AM");
+        assert_eq!(format_time(12, 30, false), "12:30 PM");
+        assert_eq!(format_time(22, 45, false), "10:45 PM");
+        assert_eq!(format_time(22, 45, true), "22:45");
+    }
+
+    #[test]
+    fn cycles_keyboard_layouts_and_picks_battery_icons() {
+        let multi = vec!["gb".into(), "us".into(), "de".into()];
+        assert_eq!(next_layout("gb", &multi), "us");
+        assert_eq!(next_layout("us", &multi), "de");
+        assert_eq!(next_layout("de", &multi), "gb");
+        assert_eq!(next_layout("gb", &["gb".into()]), "us");
+        assert_eq!(next_layout("us", &["gb".into()]), "gb");
+        assert_eq!(battery_icon(50, true), IconName::Bolt);
+        assert_eq!(battery_icon(95, false), IconName::BatteryFull);
+        assert_eq!(battery_icon(10, false), IconName::BatteryEmpty);
     }
 
     #[test]

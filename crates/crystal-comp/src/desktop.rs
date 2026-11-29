@@ -543,9 +543,13 @@ impl DesktopState {
     pub fn theme_wire(&self) -> ThemeWire {
         ThemeWire::from_tokens(&self.tokens)
     }
-    /// Themes the desktop from `luma` (the configured preset's nominal
-    /// brightness) until the wallpaper surface is mapped and measured, so the
-    /// first frames clients paint are already on the right side.
+    pub fn has_measured_wallpaper(&self) -> bool {
+        self.glass_cache.is_valid()
+    }
+    /// Themes the desktop from `luma` (the configured wallpaper's brightness)
+    /// until the wallpaper surface is mapped and measured, so the first frames
+    /// clients paint — and kiosk clients with no wallpaper layer — are already
+    /// on the right side.
     pub fn set_provisional_luma(&mut self, luma: Option<f32>) {
         if let Some(luma) = luma
             && !self.glass_cache.is_valid()

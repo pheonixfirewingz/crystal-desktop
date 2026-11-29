@@ -1,43 +1,42 @@
 //! The display manager: owns the login screen and the sessions on the
 //! seat's virtual terminals.
 //!
+//! - Every PAM session (the login screen and each user session) runs inside
+//!   its own root worker process (`crystal-greeter --worker`). `pam_systemd`
+//!   moves the process that calls `pam_open_session` into `session-X.scope`;
+//!   keeping PAM inside per-session workers leaves this daemon in
+//!   `crystal-greeter.service` so each session gets its own logind scope,
+//!   `XDG_RUNTIME_DIR`, and seat ACLs, and releases its VT cleanly on exit.
 //! - The login screen runs as an unprivileged system user in a logind
-//!   greeter session (PAM service `crystal-greeter-greeter`, through
-//!   `pam_systemd`), as `crystal-comp --kiosk crystal-greeter --ui` on its VT.
+//!   greeter session (PAM service `crystal-greeter-greeter`), as
+//!   `crystal-comp --kiosk crystal-greeter --ui` on its VT.
 //! - It authenticates people by talking to this daemon over
 //!   `/run/crystal-greeter/socket` (only the greeter user may): the daemon
-//!   runs the PAM service `crystal-greeter` on a worker thread and passes
-//!   each prompt to the screen and each answer back.
-//! - A person who is authenticated gets a PAM session (logind registers it on
-//!   the VT, which hands them the seat's devices) and their chosen
-//!   `wayland-sessions` entry, run through a login shell as them.
+//!   spawns a login worker that runs the PAM service `crystal-greeter` and
+//!   relays each prompt and answer over a private socketpair.
+//! - Selecting a person on the login screen applies their Crystal theme
+//!   (wallpaper, adaptive light/dark side, accent, blur, night light,
+//!   keyboard layout, and 12h/24h clock) to the greeter.
 //! - **Switching users**: a logged-in person asks for the login screen
 //!   (`crystal-greeter --switch`, from Start). It opens on a free VT; picking
 //!   someone already logged in returns to their VT after their password.
-//!
-//! The daemon sleeps in `poll` on its socket, its clients, the children's
-//! exit descriptors, and the login worker's waker. Its only timer is the
-//! restart back-off of a login screen that keeps crashing.
 
 use crate::config::{self, Config, Session, State};
 use crate::wire;
+use crate::worker;
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::net::{UnixListener, UnixStream};
-use crystal_sys::poll::{PollFd, Waker};
-use crystal_sys::process::{ProcessSignal, signal_process};
-use crystal_sys::session::{self, Message, Pam, User};
+use crystal_sys::poll::PollFd;
+use crystal_sys::session::{self, User};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-const SERVICE: &str = "crystal-greeter";
-const GREETER_SERVICE: &str = "crystal-greeter-greeter";
-const AUTOLOGIN_SERVICE: &str = "crystal-greeter-autologin";
 const MAX_CLIENTS: usize = 16;
 const RESTART_DELAYS: [u64; 4] = [0, 1, 5, 30];
+const MAX_WALLPAPER_BYTES: u64 = 64 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 fn tty(vt: u16) -> PathBuf {
     PathBuf::from(format!("/dev/tty{vt}"))
@@ -47,69 +46,20 @@ fn log(message: impl std::fmt::Display) {
     eprintln!("crystal-greeter: {message}");
 }
 
-/// Something the login worker says to the daemon.
-enum Event {
-    Prompt { secret: bool, text: String },
-    Info(String),
-    Error(String),
-    Done(Result<Box<(Pam, User)>, String>),
-}
-
 struct Login {
     user: String,
     session: String,
-    answers: Sender<Option<String>>,
-    events: Receiver<Event>,
-    waker: Arc<Waker>,
-}
-
-/// Authenticates `user` with the PAM service, asking through `events`.
-fn authenticate(
-    user: &str,
-    events: &Sender<Event>,
-    answers: &Receiver<Option<String>>,
-    waker: &Waker,
-) -> Result<Box<(Pam, User)>, String> {
-    let record = session::user(user).map_err(|_| "Unknown user".to_owned())?;
-    let mut pam = Pam::start(SERVICE, user).map_err(|e| e.to_string())?;
-    let mut converse = |message: Message<'_>| {
-        let event = match message {
-            Message::Secret(text) => Event::Prompt {
-                secret: true,
-                text: text.to_owned(),
-            },
-            Message::Visible(text) => Event::Prompt {
-                secret: false,
-                text: text.to_owned(),
-            },
-            Message::Info(text) => Event::Info(text.to_owned()),
-            Message::Error(text) => Event::Error(text.to_owned()),
-        };
-        let prompt = matches!(event, Event::Prompt { .. });
-        events.send(event).ok()?;
-        waker.wake();
-        if prompt {
-            answers.recv().ok().flatten()
-        } else {
-            None
-        }
-    };
-    pam.authenticate(&mut converse)?;
-    if pam.account(&mut converse)? {
-        let _ = events.send(Event::Info(
-            "Your password has expired. Choose a new one.".into(),
-        ));
-        waker.wake();
-        pam.change_token(&mut converse)?;
-    }
-    Ok(Box::new((pam, record)))
+    child: Child,
+    exit: OwnedFd,
+    stream: UnixStream,
+    reader: wire::Reader,
 }
 
 struct Greeter {
     vt: u16,
     child: Child,
     exit: OwnedFd,
-    _pam: Pam,
+    worker: UnixStream,
     /// The VT to return to when the screen is dismissed (user switching).
     back_to: Option<u16>,
     client: Option<Client>,
@@ -121,7 +71,8 @@ struct Running {
     vt: u16,
     child: Child,
     exit: OwnedFd,
-    _pam: Pam,
+    /// Kept open while the session runs; dropping it asks the worker to stop.
+    _worker: UnixStream,
 }
 
 struct Client {
@@ -143,6 +94,10 @@ pub struct Daemon {
     restarts: usize,
     restart_at: Option<(Instant, u16, Option<u16>)>,
     power: Vec<Child>,
+    staged_wallpaper: Option<PathBuf>,
+    wallpaper_gen: u64,
+    current_theme: (String, bool),
+    greeter_config: crystal_config::Config,
 }
 
 impl Daemon {
@@ -172,6 +127,10 @@ impl Daemon {
             restarts: 0,
             restart_at: None,
             power: Vec::new(),
+            staged_wallpaper: None,
+            wallpaper_gen: 0,
+            current_theme: (crystal_config::Config::default().wallpaper, true),
+            greeter_config: crystal_config::Config::default(),
         })
     }
 
@@ -184,6 +143,26 @@ impl Daemon {
         })
     }
 
+    fn worker_exe(&self) -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .unwrap_or_else(|| self.crystal_home().join("crystal-greeter"))
+    }
+
+    fn spawn_worker(&self) -> io::Result<(Child, OwnedFd, UnixStream)> {
+        let (parent, child_end) = UnixStream::pair()?;
+        let mut command = std::process::Command::new(self.worker_exe());
+        command.arg("--worker");
+        let child = crystal_sys::process::spawn_with_fd(
+            &mut command,
+            child_end.as_fd(),
+            worker::WORKER_FD,
+        )?;
+        drop(child_end);
+        let exit = crystal_sys::process::exit_notifier(&child)?;
+        Ok((child, exit, parent))
+    }
+
     fn find_session(&self, id: &str) -> Option<Session> {
         let sessions = config::sessions();
         sessions
@@ -193,186 +172,224 @@ impl Daemon {
             .cloned()
     }
 
-    /// Copies the system keyboard layout into the login screen's settings,
-    /// so passwords read the characters the keys are labelled with.
-    fn prepare_greeter_home(&self, user: &User) {
-        let Some(layout) = crystal_config::system_keyboard() else {
-            return;
+    fn initial_selected_user(&self) -> Option<String> {
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        if let Some(last) = &self.state.last_user
+            && people.iter().any(|person| &person.user == last)
+        {
+            return Some(last.clone());
+        }
+        people.first().map(|person| person.user.clone())
+    }
+
+    fn remove_staged_wallpaper(&mut self) {
+        if let Some(path) = self.staged_wallpaper.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Stages a user's custom PNG wallpaper into `/run/crystal-greeter` owned
+    /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
+    /// compositor can read it even when the user's home directory is `0700`.
+    fn stage_wallpaper(&mut self, source: &Path, greeter: &User) -> Option<String> {
+        let meta = std::fs::metadata(source).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(source).ok()?;
+        if !bytes.starts_with(PNG_SIGNATURE) {
+            return None;
+        }
+        self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
+        let dest =
+            Path::new(config::SOCKET_DIR).join(format!("wallpaper-{}.png", self.wallpaper_gen));
+        let temp =
+            Path::new(config::SOCKET_DIR).join(format!(".wallpaper-{}.tmp", self.wallpaper_gen));
+        if std::fs::write(&temp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        }
+        if crystal_sys::fs::chown(&temp, greeter.uid, greeter.gid).is_err()
+            || crystal_sys::fs::set_mode(&temp, 0o600).is_err()
+            || std::fs::rename(&temp, &dest).is_err()
+        {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        }
+        if let Some(previous) = self.staged_wallpaper.replace(dest.clone()) {
+            let _ = std::fs::remove_file(previous);
+        }
+        Some(dest.to_string_lossy().into_owned())
+    }
+
+    /// Applies `selected_user`'s Crystal theme (wallpaper, accent, blur,
+    /// night light, keyboard layout, and clock format) to the login screen's
+    /// config so `crystal-comp` and `crystal-greeter --ui` match that user.
+    fn apply_user_theme(&mut self, selected_user: Option<&str>) -> (String, bool) {
+        let Ok(greeter) = session::user(&self.config.greeter_user) else {
+            return self.current_theme.clone();
         };
-        let dir = user.home.join(".config/crystal");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let path = dir.join("config.json");
-        if let Ok((mut store, _)) = crystal_config::ConfigStore::open_resilient(path.clone()) {
-            let mut config = store.current().clone();
-            config.keyboard_layout = layout.layout;
-            config.keyboard_variant = layout.variant;
-            config.keyboard_options = layout.options;
-            config.keyboard_model = layout.model;
-            config.animations = false;
-            let _ = store.save(config);
-        }
-        for path in [user.home.join(".config"), dir.clone(), path] {
-            let _ = crystal_sys::fs::chown(&path, user.uid, user.gid);
-        }
+        let (user_config, user_home) = selected_user
+            .and_then(|name| session::user(name).ok())
+            .map(|record| {
+                let path = record.home.join(".config/crystal/config.json");
+                let loaded = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
+                    .unwrap_or_default();
+                (loaded, Some(record.home))
+            })
+            .unwrap_or_else(|| (crystal_config::Config::default(), None));
+
+        let now = crystal_sys::time::local_time();
+        let effective = user_config.effective_wallpaper(now);
+        let wallpaper = if crystal_config::WallpaperPreset::parse(effective).is_some() {
+            self.remove_staged_wallpaper();
+            effective.to_owned()
+        } else {
+            let source = expand_user_path(effective, user_home.as_deref());
+            match self.stage_wallpaper(&source, &greeter) {
+                Some(staged) => staged,
+                None => {
+                    self.remove_staged_wallpaper();
+                    crystal_config::Config::default().wallpaper
+                }
+            }
+        };
+
+        let greeter_cfg = greeter_config_for_user(
+            &user_config,
+            wallpaper.clone(),
+            crystal_config::system_keyboard(),
+        );
+        let clock_24h = greeter_cfg.preference("clock_24h", "on") == "on";
+        write_greeter_config(&greeter, &greeter_cfg);
+        self.greeter_config = greeter_cfg;
+        self.current_theme = (wallpaper, clock_24h);
+        self.current_theme.clone()
     }
 
     fn start_greeter(&mut self, vt: u16, back_to: Option<u16>) -> io::Result<()> {
-        let user = session::user(&self.config.greeter_user)?;
-        let tty = tty(vt);
-        let mut pam = Pam::start(GREETER_SERVICE, &user.name)?;
-        pam.set_tty(&tty.to_string_lossy())?;
+        let initial = self.initial_selected_user();
+        self.apply_user_theme(initial.as_deref());
+        let (mut child, exit, mut worker_stream) = self.spawn_worker()?;
         let vtnr = vt.to_string();
-        let base = [
-            ("XDG_SESSION_CLASS", "greeter"),
-            ("XDG_SESSION_TYPE", "wayland"),
-            ("XDG_SEAT", "seat0"),
-            ("XDG_VTNR", vtnr.as_str()),
-        ];
-        for (name, value) in base {
-            pam.set_env(name, value)?;
+        let home_dir = self.crystal_home().to_string_lossy().into_owned();
+        if let Err(error) = wire::send(
+            &mut worker_stream,
+            &["greeter", &self.config.greeter_user, &vtnr, &home_dir],
+        ) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
         }
-        pam.open_session(&mut |_| None).map_err(io::Error::other)?;
-        self.prepare_greeter_home(&user);
-        let mut env = pam.env();
-        let home = user.home.to_string_lossy().into_owned();
-        env.extend(
-            [
-                ("HOME", home.as_str()),
-                ("USER", user.name.as_str()),
-                ("LOGNAME", user.name.as_str()),
-                ("SHELL", "/bin/sh"),
-                ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                ("CRYSTAL_GREETER_SOCKET", config::SOCKET),
-            ]
-            .iter()
-            .chain(base.iter())
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
-        );
-        if let Ok(lang) = std::fs::read_to_string("/etc/locale.conf")
-            && let Some((_, value)) = config::values(&lang).find(|(k, _)| *k == "LANG")
-        {
-            env.push(("LANG".into(), value.trim_matches('"').into()));
+        let mut reader = wire::Reader::default();
+        let reply = reader.read_one(&mut worker_stream);
+        match reply {
+            Ok(Some(fields)) if fields.first().map(String::as_str) == Some("started") => {
+                log(format_args!("login screen on VT {vt}"));
+                self.greeter = Some(Greeter {
+                    vt,
+                    child,
+                    exit,
+                    worker: worker_stream,
+                    back_to,
+                    client: None,
+                });
+                Ok(())
+            }
+            Ok(Some(fields)) if fields.first().map(String::as_str) == Some("error") => {
+                let reason = fields
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "greeter worker failed".into());
+                let _ = child.wait();
+                Err(io::Error::other(reason))
+            }
+            Ok(_) => {
+                let _ = child.wait();
+                Err(io::Error::other("greeter worker exited before starting"))
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
         }
-        let home_dir = self.crystal_home();
-        let argv: Vec<String> = [
-            home_dir.join("crystal-comp").to_string_lossy().into_owned(),
-            "--backend".into(),
-            "drm".into(),
-            "--kiosk".into(),
-            home_dir
-                .join("crystal-greeter")
-                .to_string_lossy()
-                .into_owned(),
-            "--kiosk-arg".into(),
-            "--ui".into(),
-        ]
-        .into();
-        let _ = session::activate_vt(vt);
-        let child = session::spawn(&user, &tty, &env, &argv)?;
-        let exit = crystal_sys::process::exit_notifier(&child)?;
-        log(format_args!("login screen on VT {vt}"));
-        self.greeter = Some(Greeter {
-            vt,
-            child,
-            exit,
-            _pam: pam,
-            back_to,
-            client: None,
-        });
-        Ok(())
     }
 
     fn stop_greeter(&mut self) {
-        self.login = None;
+        self.cancel_login();
         if let Some(mut greeter) = self.greeter.take() {
-            let _ = signal_process(greeter.child.id(), ProcessSignal::Terminate);
+            let _ = wire::send(&mut greeter.worker, &["stop"]);
+            drop(greeter.worker);
             let _ = greeter.child.wait();
             let _ = session::release_tty(&tty(greeter.vt));
         }
+        self.remove_staged_wallpaper();
     }
 
-    fn start_session(
+    fn cancel_login(&mut self) {
+        if let Some(mut login) = self.login.take() {
+            let _ = wire::send(&mut login.stream, &["cancel"]);
+            drop(login.stream);
+            let _ = login.child.wait();
+        }
+    }
+
+    fn start_autologin_session(
         &mut self,
-        mut pam: Pam,
-        user: User,
+        user: &User,
         session: &Session,
         vt: u16,
     ) -> Result<(), String> {
-        let tty = tty(vt);
-        pam.set_tty(&tty.to_string_lossy())
-            .map_err(|e| e.to_string())?;
+        let (mut child, exit, mut worker_stream) =
+            self.spawn_worker().map_err(|e| e.to_string())?;
         let vtnr = vt.to_string();
-        let base = [
-            ("XDG_SESSION_CLASS", "user"),
-            ("XDG_SESSION_TYPE", "wayland"),
-            ("XDG_SEAT", "seat0"),
-            ("XDG_VTNR", vtnr.as_str()),
-            ("XDG_SESSION_DESKTOP", session.id.as_str()),
-            ("XDG_CURRENT_DESKTOP", session.desktop_names.as_str()),
+        let mut fields: Vec<&str> = vec![
+            "autologin",
+            &user.name,
+            &vtnr,
+            &session.id,
+            &session.desktop_names,
         ];
-        for (name, value) in base {
-            if !value.is_empty() {
-                pam.set_env(name, value).map_err(|e| e.to_string())?;
+        fields.extend(session.exec.iter().map(String::as_str));
+        wire::send(&mut worker_stream, &fields).map_err(|e| e.to_string())?;
+        let mut reader = wire::Reader::default();
+        match reader.read_one(&mut worker_stream) {
+            Ok(Some(reply)) if reply.first().map(String::as_str) == Some("started") => {
+                log(format_args!(
+                    "{} logged in on VT {vt} ({})",
+                    user.name, session.id
+                ));
+                self.sessions.push(Running {
+                    user: user.name.clone(),
+                    uid: user.uid,
+                    vt,
+                    child,
+                    exit,
+                    _worker: worker_stream,
+                });
+                Ok(())
+            }
+            Ok(Some(reply)) if reply.first().map(String::as_str) == Some("error") => {
+                let _ = child.wait();
+                Err(reply
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "session worker failed".into()))
+            }
+            Ok(_) => {
+                let _ = child.wait();
+                Err("session worker exited before starting".into())
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error.to_string())
             }
         }
-        pam.open_session(&mut |_| None)?;
-        let mut env = pam.env();
-        let home = user.home.to_string_lossy().into_owned();
-        let shell = user.shell.to_string_lossy().into_owned();
-        env.extend(
-            [
-                ("HOME", home.as_str()),
-                ("USER", user.name.as_str()),
-                ("LOGNAME", user.name.as_str()),
-                ("SHELL", shell.as_str()),
-                ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            ]
-            .iter()
-            .chain(base.iter().filter(|(_, v)| !v.is_empty()))
-            .filter(|(name, _)| !env.iter().any(|(k, _)| k == name))
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect::<Vec<_>>(),
-        );
-        // A login shell, so the profile sets up the environment; shells
-        // that do not take `"$@"` go through sh.
-        let posix = ["bash", "zsh", "sh", "dash", "ksh", "mksh"].contains(
-            &user
-                .shell
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("sh"),
-        );
-        let runner = if posix {
-            shell.clone()
-        } else {
-            "/bin/sh".into()
-        };
-        let mut argv = vec![
-            runner,
-            "-l".into(),
-            "-c".into(),
-            "exec \"$@\"".into(),
-            session.id.clone(),
-        ];
-        argv.extend(session.exec.iter().cloned());
-        let _ = session::activate_vt(vt);
-        let child = session::spawn(&user, &tty, &env, &argv).map_err(|e| e.to_string())?;
-        let exit = crystal_sys::process::exit_notifier(&child).map_err(|e| e.to_string())?;
-        log(format_args!(
-            "{} logged in on VT {vt} ({})",
-            user.name, session.id
-        ));
-        self.sessions.push(Running {
-            user: user.name,
-            uid: user.uid,
-            vt,
-            child,
-            exit,
-            _pam: pam,
-        });
-        Ok(())
     }
 
     fn autologin(&mut self) -> bool {
@@ -390,10 +407,7 @@ impl Daemon {
         };
         let result = (|| {
             let record = session::user(&user).map_err(|e| e.to_string())?;
-            let mut pam = Pam::start(AUTOLOGIN_SERVICE, &user).map_err(|e| e.to_string())?;
-            pam.authenticate(&mut |_| None)?;
-            pam.account(&mut |_| None)?;
-            self.start_session(pam, record, &session, self.config.vt)
+            self.start_autologin_session(&record, &session, self.config.vt)
         })();
         match result {
             Ok(()) => true,
@@ -413,6 +427,49 @@ impl Daemon {
         }
     }
 
+    fn send_theme(&mut self, wallpaper: &str, clock_24h: bool) {
+        self.send(&["theme", wallpaper, if clock_24h { "1" } else { "0" }]);
+    }
+
+    fn send_prefs(&mut self) {
+        let layout = self.greeter_config.keyboard_layout.clone();
+        let contrast = if self.greeter_config.preference("contrast", "off") == "on" {
+            "1"
+        } else {
+            "0"
+        };
+        let bold = if self.greeter_config.preference("bold_text", "off") == "on" {
+            "1"
+        } else {
+            "0"
+        };
+        let reader = if self.greeter_config.accessibility.screen_reader {
+            "1"
+        } else {
+            "0"
+        };
+        self.send(&["prefs", &layout, contrast, bold, reader]);
+    }
+
+    fn save_greeter_config(&self) {
+        if let Ok(greeter) = session::user(&self.config.greeter_user) {
+            write_greeter_config(&greeter, &self.greeter_config);
+        }
+    }
+
+    fn toggle_wifi(&self) {
+        use crystal_sys::rfkill::{RadioKind, Rfkill};
+        if let Ok(mut rfkill) = Rfkill::open() {
+            let _ = rfkill.read();
+            let blocked = rfkill
+                .radios()
+                .iter()
+                .filter(|r| r.kind == RadioKind::Wlan)
+                .any(|r| r.soft_blocked);
+            let _ = rfkill.set_blocked(Some(RadioKind::Wlan), !blocked);
+        }
+    }
+
     fn hello(&mut self) {
         let switching = self.greeter.as_ref().is_some_and(|g| g.back_to.is_some());
         self.send(&["mode", if switching { "switch" } else { "login" }]);
@@ -424,46 +481,82 @@ impl Daemon {
         for user in active {
             self.send(&["active", &user]);
         }
+        let (wallpaper, clock_24h) = self.current_theme.clone();
+        self.send_theme(&wallpaper, clock_24h);
+        self.send_prefs();
     }
 
     fn greeter_message(&mut self, message: Vec<String>) {
         let fields: Vec<&str> = message.iter().map(String::as_str).collect();
         match fields.as_slice() {
             ["hello"] => self.hello(),
+            ["select", user] if config::valid_user(user) => {
+                let (wallpaper, clock_24h) = self.apply_user_theme(Some(user));
+                self.send_theme(&wallpaper, clock_24h);
+                self.send_prefs();
+            }
+            ["layout", layout]
+                if !layout.is_empty()
+                    && layout.len() <= 32
+                    && layout
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ',')) =>
+            {
+                self.greeter_config.keyboard_layout = (*layout).to_owned();
+                self.greeter_config.keyboard_variant.clear();
+                self.save_greeter_config();
+                self.send_prefs();
+            }
+            ["a11y", key, value @ ("on" | "off")] => {
+                match *key {
+                    "contrast" => {
+                        self.greeter_config
+                            .preferences
+                            .insert("contrast".into(), (*value).to_owned());
+                    }
+                    "bold" => {
+                        self.greeter_config
+                            .preferences
+                            .insert("bold_text".into(), (*value).to_owned());
+                    }
+                    "screen_reader" => {
+                        self.greeter_config.accessibility.screen_reader = *value == "on";
+                    }
+                    _ => return,
+                }
+                self.save_greeter_config();
+                self.send_prefs();
+            }
+            ["wifi", "toggle"] => self.toggle_wifi(),
             ["login", user, session] if config::valid_user(user) => {
-                let (answers_tx, answers_rx) = channel();
-                let (events_tx, events_rx) = channel();
-                let Ok(waker) = Waker::new().map(Arc::new) else {
+                self.cancel_login();
+                let Ok((mut child, exit, mut stream)) = self.spawn_worker() else {
+                    self.send(&["failed", "Cannot start the login worker"]);
                     return;
                 };
-                let (name, wake) = ((*user).to_owned(), Arc::clone(&waker));
-                let spawned = std::thread::Builder::new()
-                    .name("greeter-login".into())
-                    .spawn(move || {
-                        let result = authenticate(&name, &events_tx, &answers_rx, &wake);
-                        let _ = events_tx.send(Event::Done(result));
-                        wake.wake();
-                    });
-                if spawned.is_ok() {
-                    self.login = Some(Login {
-                        user: (*user).to_owned(),
-                        session: (*session).to_owned(),
-                        answers: answers_tx,
-                        events: events_rx,
-                        waker,
-                    });
+                if wire::send(&mut stream, &["auth", user]).is_err()
+                    || stream.set_nonblocking(true).is_err()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.send(&["failed", "Cannot reach the login worker"]);
+                    return;
                 }
+                self.login = Some(Login {
+                    user: (*user).to_owned(),
+                    session: (*session).to_owned(),
+                    child,
+                    exit,
+                    stream,
+                    reader: wire::Reader::default(),
+                });
             }
             ["answer", text] => {
-                if let Some(login) = &self.login {
-                    let _ = login.answers.send(Some((*text).to_owned()));
+                if let Some(login) = &mut self.login {
+                    let _ = wire::send(&mut login.stream, &["answer", text]);
                 }
             }
-            ["cancel"] => {
-                if let Some(login) = self.login.take() {
-                    let _ = login.answers.send(None);
-                }
-            }
+            ["cancel"] => self.cancel_login(),
             ["back"] => {
                 if let Some(vt) = self.greeter.as_ref().and_then(|g| g.back_to) {
                     self.stop_greeter();
@@ -482,57 +575,121 @@ impl Daemon {
     }
 
     fn login_events(&mut self) {
-        let Some(login) = &self.login else {
-            return;
-        };
-        let _ = login.waker.drain();
-        let mut events = Vec::new();
-        while let Ok(event) = login.events.try_recv() {
-            events.push(event);
-        }
-        for event in events {
-            match event {
-                Event::Prompt { secret, text } => {
-                    self.send(&["prompt", if secret { "secret" } else { "visible" }, &text]);
-                }
-                Event::Info(text) => self.send(&["info", &text]),
-                Event::Error(text) => self.send(&["error", &text]),
-                Event::Done(Err(reason)) => {
-                    self.login = None;
-                    self.send(&["failed", &reason]);
-                }
-                Event::Done(Ok(done)) => {
-                    let Some(login) = self.login.take() else {
-                        return;
-                    };
-                    let (pam, user) = *done;
-                    self.finish_login(pam, user, &login.user, &login.session);
-                }
+        let read = self
+            .login
+            .as_mut()
+            .map(|login| login.reader.read(&mut login.stream));
+        let (messages, closed) = match read {
+            Some(Ok(pair)) => pair,
+            Some(Err(_)) => {
+                self.cancel_login();
+                self.send(&["failed", "Login worker failed"]);
+                return;
             }
+            None => return,
+        };
+        for message in messages {
+            let fields: Vec<&str> = message.iter().map(String::as_str).collect();
+            match fields.as_slice() {
+                ["prompt", kind, text] => self.send(&["prompt", kind, text]),
+                ["info", text] => self.send(&["info", text]),
+                ["error", text] => self.send(&["error", text]),
+                ["failed", reason] => {
+                    if let Some(mut login) = self.login.take() {
+                        let _ = login.child.wait();
+                    }
+                    self.send(&["failed", reason]);
+                    return;
+                }
+                ["authenticated"] => {
+                    if let Some(login) = self.login.take() {
+                        self.finish_login(login);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if closed && let Some(mut login) = self.login.take() {
+            let _ = login.child.wait();
+            self.send(&["failed", "Login worker exited unexpectedly"]);
         }
     }
 
-    fn finish_login(&mut self, pam: Pam, user: User, name: &str, session_id: &str) {
-        self.state.remember(name, session_id);
+    fn finish_login(&mut self, mut login: Login) {
+        self.state.remember(&login.user, &login.session);
         self.state.save();
-        if let Some(vt) = self.sessions.iter().find(|s| s.user == name).map(|s| s.vt) {
-            // Already logged in: go back to that session.
-            drop(pam);
+        if let Some(vt) = self
+            .sessions
+            .iter()
+            .find(|s| s.user == login.user)
+            .map(|s| s.vt)
+        {
+            // Already logged in: cancel the new PAM handle and return to that VT.
+            let _ = wire::send(&mut login.stream, &["cancel"]);
+            drop(login.stream);
+            let _ = login.child.wait();
             self.send(&["success"]);
             self.stop_greeter();
             let _ = session::activate_vt(vt);
             return;
         }
-        let Some(session) = self.find_session(session_id) else {
+        let Some(session) = self.find_session(&login.session) else {
+            let _ = wire::send(&mut login.stream, &["cancel"]);
+            drop(login.stream);
+            let _ = login.child.wait();
             self.send(&["failed", "No session is installed to start"]);
+            return;
+        };
+        let Ok(record) = session::user(&login.user) else {
+            let _ = wire::send(&mut login.stream, &["cancel"]);
+            drop(login.stream);
+            let _ = login.child.wait();
+            self.send(&["failed", "Unknown user"]);
             return;
         };
         self.send(&["success"]);
         let vt = self.greeter.as_ref().map_or(self.config.vt, |g| g.vt);
         self.stop_greeter();
-        if let Err(error) = self.start_session(pam, user, &session, vt) {
-            log(format_args!("cannot start {name}'s session: {error}"));
-            let _ = self.start_greeter(vt, None);
+        let _ = login.stream.set_nonblocking(false);
+        let vtnr = vt.to_string();
+        let mut fields: Vec<&str> = vec!["start", &vtnr, &session.id, &session.desktop_names];
+        fields.extend(session.exec.iter().map(String::as_str));
+        let started = wire::send(&mut login.stream, &fields)
+            .map_err(|e| e.to_string())
+            .and_then(|()| match login.reader.read_one(&mut login.stream) {
+                Ok(Some(reply)) if reply.first().map(String::as_str) == Some("started") => Ok(()),
+                Ok(Some(reply)) if reply.first().map(String::as_str) == Some("error") => Err(reply
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "session worker failed".into())),
+                Ok(_) => Err("session worker exited before starting".into()),
+                Err(error) => Err(error.to_string()),
+            });
+        match started {
+            Ok(()) => {
+                log(format_args!(
+                    "{} logged in on VT {vt} ({})",
+                    login.user, session.id
+                ));
+                self.sessions.push(Running {
+                    user: login.user,
+                    uid: record.uid,
+                    vt,
+                    child: login.child,
+                    exit: login.exit,
+                    _worker: login.stream,
+                });
+            }
+            Err(error) => {
+                drop(login.stream);
+                let _ = login.child.wait();
+                log(format_args!(
+                    "cannot start {}'s session: {error}",
+                    login.user
+                ));
+                let _ = self.start_greeter(vt, None);
+            }
         }
     }
 
@@ -592,14 +749,22 @@ impl Daemon {
         });
         if let Some(vt) = greeter_vt {
             let back_to = self.greeter.as_ref().and_then(|g| g.back_to);
-            self.login = None;
+            self.cancel_login();
             if let Some(greeter) = self.greeter.take() {
                 let _ = session::release_tty(&tty(greeter.vt));
             }
+            self.remove_staged_wallpaper();
             log("the login screen exited");
             let delay = RESTART_DELAYS[self.restarts.min(RESTART_DELAYS.len() - 1)];
             self.restarts += 1;
             self.restart_at = Some((Instant::now() + Duration::from_secs(delay), vt, back_to));
+        }
+        // In-flight login worker exited unexpectedly.
+        if let Some(login) = &mut self.login
+            && !matches!(login.child.try_wait(), Ok(None))
+        {
+            self.login = None;
+            self.send(&["failed", "Login worker exited unexpectedly"]);
         }
         // Sessions.
         let mut ended = Vec::new();
@@ -648,8 +813,10 @@ impl Daemon {
                 }
             }
             if let Some(login) = &self.login {
-                fds.push(PollFd::readable(login.waker.as_fd()));
+                fds.push(PollFd::readable(login.stream.as_fd()));
                 kinds.push(3);
+                fds.push(PollFd::readable(login.exit.as_fd()));
+                kinds.push(1);
             }
             for running in &self.sessions {
                 fds.push(PollFd::readable(running.exit.as_fd()));
@@ -726,5 +893,127 @@ impl Daemon {
                 self.reap();
             }
         }
+    }
+}
+
+fn expand_user_path(value: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(relative) = value.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return home.join(relative);
+    }
+    PathBuf::from(value)
+}
+
+/// Builds the greeter's Crystal config from the selected user's visual,
+/// color, and keyboard preferences, falling back to the system keyboard.
+fn greeter_config_for_user(
+    user_config: &crystal_config::Config,
+    wallpaper: String,
+    system_keyboard: Option<crystal_config::SystemKeyboard>,
+) -> crystal_config::Config {
+    let mut cfg = crystal_config::Config {
+        wallpaper,
+        accent: user_config.accent.clone(),
+        blur: user_config.blur,
+        animations: false,
+        accessibility: user_config.accessibility,
+        ..crystal_config::Config::default()
+    };
+    if !user_config.keyboard_layout.is_empty() {
+        cfg.keyboard_layout = user_config.keyboard_layout.clone();
+        cfg.keyboard_variant = user_config.keyboard_variant.clone();
+        cfg.keyboard_options = user_config.keyboard_options.clone();
+        cfg.keyboard_model = user_config.keyboard_model.clone();
+    } else if let Some(layout) = system_keyboard {
+        cfg.keyboard_layout = layout.layout;
+        cfg.keyboard_variant = layout.variant;
+        cfg.keyboard_options = layout.options;
+        cfg.keyboard_model = layout.model;
+    }
+    for key in [
+        "clock_24h",
+        "contrast",
+        "bold_text",
+        "display_scale",
+        "night_light",
+        "night_light_warmth",
+        "night_light_schedule",
+        "night_light_from",
+        "night_light_until",
+    ] {
+        if let Some(value) = user_config.preferences.get(key) {
+            cfg.preferences.insert(key.to_owned(), value.clone());
+        }
+    }
+    cfg
+}
+
+/// Atomically writes `config` to `greeter`'s `~/.config/crystal/config.json`,
+/// setting ownership before rename so `crystal-comp`'s watcher never sees a
+/// root-only file.
+fn write_greeter_config(greeter: &User, config: &crystal_config::Config) {
+    let dot_config = greeter.home.join(".config");
+    let dir = dot_config.join("crystal");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for folder in [&dot_config, &dir] {
+        let _ = crystal_sys::fs::chown(folder, greeter.uid, greeter.gid);
+    }
+    let Ok(bytes) = config.to_pretty_json() else {
+        return;
+    };
+    let path = dir.join("config.json");
+    let temp = dir.join(format!(".config.json.{}.tmp", std::process::id()));
+    if std::fs::write(&temp, bytes).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    let _ = crystal_sys::fs::chown(&temp, greeter.uid, greeter.gid);
+    let _ = crystal_sys::fs::set_mode(&temp, 0o644);
+    if std::fs::rename(&temp, &path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_user_theme_and_preferences_into_greeter_config() {
+        let mut user = crystal_config::Config {
+            accent: "#7b5cff".into(),
+            blur: 42,
+            keyboard_layout: "gb".into(),
+            ..crystal_config::Config::default()
+        };
+        user.preferences.insert("clock_24h".into(), "off".into());
+        user.preferences.insert("night_light".into(), "on".into());
+        user.preferences
+            .insert("default_browser".into(), "brave-origin".into());
+
+        let greeter = greeter_config_for_user(&user, "midnight".into(), None);
+        assert_eq!(greeter.wallpaper, "midnight");
+        assert_eq!(greeter.accent, "#7b5cff");
+        assert_eq!(greeter.blur, 42);
+        assert!(!greeter.animations);
+        assert_eq!(greeter.keyboard_layout, "gb");
+        assert_eq!(greeter.preference("clock_24h", "on"), "off");
+        assert_eq!(greeter.preference("night_light", "off"), "on");
+        assert!(!greeter.preferences.contains_key("default_browser"));
+    }
+
+    #[test]
+    fn expands_tilde_against_selected_user_home() {
+        assert_eq!(
+            expand_user_path("~/Pictures/wall.png", Some(Path::new("/home/ada"))),
+            PathBuf::from("/home/ada/Pictures/wall.png")
+        );
+        assert_eq!(
+            expand_user_path("/usr/share/wall.png", Some(Path::new("/home/ada"))),
+            PathBuf::from("/usr/share/wall.png")
+        );
     }
 }

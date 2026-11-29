@@ -66,16 +66,42 @@ impl Reader {
             }
         }
         let mut messages = Vec::new();
-        while let Some(len) = self.complete() {
-            let body: Vec<u8> = self.buffer.drain(..4 + len).skip(4).collect();
-            let text = String::from_utf8(body)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message is not UTF-8"))?;
-            messages.push(text.split(SEPARATOR).map(str::to_owned).collect());
+        while let Some(message) = self.take_next()? {
+            messages.push(message);
         }
         if self.oversized() {
             return Err(too_long());
         }
         Ok((messages, closed))
+    }
+
+    /// Reads one complete message from a blocking stream, or `None` on EOF.
+    pub fn read_one(&mut self, stream: &mut impl Read) -> io::Result<Option<Vec<String>>> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(message) = self.take_next()? {
+                return Ok(Some(message));
+            }
+            if self.oversized() {
+                return Err(too_long());
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn take_next(&mut self) -> io::Result<Option<Vec<String>>> {
+        let Some(len) = self.complete() else {
+            return Ok(None);
+        };
+        let body: Vec<u8> = self.buffer.drain(..4 + len).skip(4).collect();
+        let text = String::from_utf8(body)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message is not UTF-8"))?;
+        Ok(Some(text.split(SEPARATOR).map(str::to_owned).collect()))
     }
 
     fn length(&self) -> Option<usize> {
@@ -120,5 +146,23 @@ mod tests {
         assert!(closed);
         let mut huge = &u32::MAX.to_le_bytes()[..];
         assert!(Reader::default().read(&mut huge).is_err());
+    }
+
+    #[test]
+    fn reads_one_message_at_a_time_from_blocking_stream() {
+        let mut bytes = Vec::new();
+        send(&mut bytes, &["prompt", "secret", "Password:"]).unwrap();
+        send(&mut bytes, &["authenticated"]).unwrap();
+        let mut slice = &bytes[..];
+        let mut reader = Reader::default();
+        assert_eq!(
+            reader.read_one(&mut slice).unwrap(),
+            Some(vec!["prompt".into(), "secret".into(), "Password:".into()])
+        );
+        assert_eq!(
+            reader.read_one(&mut slice).unwrap(),
+            Some(vec!["authenticated".into()])
+        );
+        assert_eq!(reader.read_one(&mut slice).unwrap(), None);
     }
 }
