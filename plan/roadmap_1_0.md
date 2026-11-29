@@ -88,11 +88,6 @@ desktop services.
     extend/mirror/single modes, rotation/transforms, and persistent per-setup
     display profiles in `config.json` + Refract › Displays.
   - Per-output workspaces, floating/tiling bounds, and taskbar placement.
-- [x] **Color Management, Night Light & HDR**
-  - Night Light / color-temperature adjustment (CRTC gamma/CTM or shader pass)
-    with sunrise/sunset or manual schedule in Refract.
-  - ICC profile loading and `wp_color_management_v1`.
-  - 10-bit / HDR scan-out and tone mapping on Vulkan DRM.
 - [ ] **Gaming & Multi-GPU**
   - Variable Refresh Rate (VRR / FreeSync / G-Sync) per output.
   - `wp_tearing_control_v1` (async page flips for fullscreen games).
