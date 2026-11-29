@@ -382,6 +382,11 @@ pub struct DesktopState {
     switcher: Option<SwitcherScene>,
     /// The built-in lock screen, drawn over everything while locked.
     lock_screen: Option<LockView>,
+    /// Running a single kiosk app with no shell or wallpaper.
+    kiosk_mode: bool,
+    /// Full-screen black fade veil (`0` = transparent, `255` = opaque black)
+    /// used for smooth greeter/session entrance and exit transitions.
+    transition_veil: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -441,9 +446,25 @@ impl DesktopState {
             home_bar: false,
             switcher: None,
             lock_screen: None,
+            kiosk_mode: false,
+            transition_veil: 0,
             osd_pill: None,
             scrim: false,
         }
+    }
+    pub fn set_kiosk_mode(&mut self, kiosk: bool) {
+        self.kiosk_mode = kiosk;
+    }
+
+    pub fn set_transition_veil(&mut self, alpha: u8) {
+        if self.transition_veil != alpha {
+            self.transition_veil = alpha;
+            self.invalidate_full();
+        }
+    }
+
+    pub fn transition_veil(&self) -> u8 {
+        self.transition_veil
     }
     pub fn set_damage_overlay(&mut self, enabled: bool) {
         if self.damage_overlay != enabled {
@@ -1083,6 +1104,18 @@ impl DesktopState {
                 }
             }
         }
+        if self.transition_veil > 0 {
+            let color = u32::from(self.transition_veil) << 24;
+            for rect in &damage {
+                painter.set_clip(*rect);
+                if self.transition_veil == 255 {
+                    painter.fill(*rect, 0xff00_0000);
+                } else {
+                    painter.blend(*rect, color);
+                }
+            }
+            painter.set_clip(full);
+        }
         if self.debug_overlay
             && let Some(font) = self.font.as_mut()
         {
@@ -1204,6 +1237,7 @@ impl DesktopState {
             || self.home_bar
             || self.debug_overlay
             || self.damage_overlay
+            || self.transition_veil > 0
         {
             return None;
         }
@@ -1526,8 +1560,11 @@ impl DesktopState {
                 height: h,
             };
             // Clients but no wallpaper: the shell failed to draw. Say so
-            // instead of showing a plain dark screen.
-            if !self.layers.is_empty()
+            // instead of showing a plain dark screen. In kiosk mode there is
+            // no shell or wallpaper layer, so use a clean black backdrop.
+            if self.kiosk_mode {
+                painter.fill(screen, 0xff00_0000);
+            } else if !self.layers.is_empty()
                 && !self.layers.iter().any(|l| l.kind == LayerKind::Wallpaper)
             {
                 painter.missing(screen);
@@ -4758,5 +4795,57 @@ mod tests {
             title_sample, 0xff10_141c,
             "scaled 45px titlebar must draw above content"
         );
+    }
+
+    #[test]
+    fn transition_veil_fades_scene_to_black_and_back() {
+        let mut backend = HeadlessBackend::new(64, 64).unwrap();
+        let mut desktop = DesktopState::new(64, 64);
+        desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff80_a0c0);
+
+        desktop.set_transition_veil(128);
+        assert!(desktop.render(&mut backend).unwrap());
+        let mid = backend.framebuffer()[0];
+        let red = (mid >> 16) & 0xff;
+        assert!(red > 0x20 && red < 0x60, "mid veil should dim: {mid:08x}");
+
+        desktop.set_transition_veil(255);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff00_0000);
+
+        desktop.set_transition_veil(0);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff80_a0c0);
+    }
+
+    #[test]
+    fn kiosk_mode_uses_black_backdrop_instead_of_missing_checkerboard() {
+        let mut backend = HeadlessBackend::new(64, 64).unwrap();
+        let mut desktop = DesktopState::new(64, 64);
+        desktop.set_kiosk_mode(true);
+        desktop.set_layers(vec![SurfaceLayer {
+            client_id: 2,
+            surface_id: 1,
+            x: 16,
+            y: 16,
+            width: 16,
+            height: 16,
+            pixels: vec![0xff44_6688; 16 * 16].into(),
+            kind: LayerKind::Application,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
+            color: None,
+        }]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff00_0000);
+        assert_ne!(backend.framebuffer()[40], crate::paint::MISSING_PURPLE);
     }
 }

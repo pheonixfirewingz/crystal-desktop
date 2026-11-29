@@ -94,6 +94,9 @@ pub struct DrmOptions {
     /// Switch the display off after this much inactivity.
     pub idle_blank: Option<Duration>,
     pub renderer: RendererChoice,
+    /// Leave the VT in graphics mode and skip restoring the text console CRTC
+    /// on exit, for a flicker-free handoff between the greeter and a session.
+    pub seamless_exit: bool,
 }
 
 impl Default for DrmOptions {
@@ -102,6 +105,7 @@ impl Default for DrmOptions {
             device: None,
             idle_blank: Some(Duration::from_secs(300)),
             renderer: RendererChoice::Auto,
+            seamless_exit: false,
         }
     }
 }
@@ -197,6 +201,11 @@ pub struct DrmBackend {
     last_media_repeat: Option<Instant>,
     session_active: bool,
     blanked: bool,
+    /// Whether `set_crtc` has been called with a rendered framebuffer yet.
+    /// Deferred until the first rendered frame so an uninitialized buffer is
+    /// never scanned out on startup.
+    crtc_set: bool,
+    seamless_exit: bool,
     idle_blank: Option<Duration>,
     last_activity: Instant,
     started: Instant,
@@ -400,13 +409,14 @@ impl DrmBackend {
             last_media_repeat: None,
             session_active: true,
             blanked: false,
+            crtc_set: false,
+            seamless_exit: options.seamless_exit,
             idle_blank: options.idle_blank.filter(|timeout| !timeout.is_zero()),
             last_activity: Instant::now(),
             started: Instant::now(),
             input_settings,
             color,
         };
-        backend.show_front()?;
         backend.rescan_devices();
         backend.sync_leds();
         let no_devices = match &backend.input {
@@ -434,6 +444,7 @@ impl DrmBackend {
     fn show_front(&mut self) -> io::Result<()> {
         let framebuffer = self.framebuffers[self.front].as_ref();
         self.card.set_crtc(&self.output, framebuffer)?;
+        self.crtc_set = true;
         // A mode set (or another VT) may have reset the gamma table.
         self.color.applied_gamma = None;
         self.apply_gamma();
@@ -582,7 +593,10 @@ impl DrmBackend {
         {
             eprintln!("crystal-drm: HDR could not be restored ({error})");
         }
-        self.show_front()
+        if self.crtc_set {
+            self.show_front()?;
+        }
+        Ok(())
     }
 
     /// Programs the gamma table: calibration and Night Light in SDR; in
@@ -696,7 +710,7 @@ impl DrmBackend {
         self.front = 0;
         self.previous_damage.clear();
         self.full_redraw = true;
-        if !self.blanked {
+        if !self.blanked && self.crtc_set {
             self.show_front()?;
         }
         eprintln!(
@@ -919,8 +933,13 @@ impl DrmBackend {
         self.flip_to(back)
     }
 
-    /// Queues the back framebuffer for the next vblank.
+    /// Queues the back framebuffer for the next vblank, or performs the
+    /// initial mode set on the first rendered frame.
     fn flip_to(&mut self, back: usize) -> io::Result<()> {
+        if !self.crtc_set {
+            self.front = back;
+            return self.show_front();
+        }
         let Some(framebuffer) = self.framebuffers[back].as_ref() else {
             return Ok(());
         };
@@ -988,7 +1007,7 @@ impl DrmBackend {
         self.previous_damage.clear();
         self.front = 0;
         self.full_redraw = true;
-        if self.session_active && !self.blanked {
+        if self.session_active && !self.blanked && self.crtc_set {
             self.show_front()?;
         }
         Ok(())
@@ -1087,12 +1106,17 @@ impl Drop for DrmBackend {
                 self.card.destroy_framebuffer(framebuffer);
             }
         }
-        if self.session_active
+        if self.seamless_exit {
+            // Keep the VT in graphics mode and skip restoring fbcon so the
+            // handoff to the next compositor never flashes the text console.
+            self.console.keep_graphics_on_drop();
+        } else if self.session_active
             && let Some(saved) = self.saved_crtc.as_ref()
         {
             let _ = self.card.restore_crtc(saved);
         }
-        // `console` drops after this, returning the VT to text mode.
+        // `console` drops after this, returning the VT to text mode unless
+        // `keep_graphics_on_drop` was set.
     }
 }
 
@@ -1157,6 +1181,7 @@ impl Backend for DrmBackend {
         // client's dma-buf carries its own implicit render fence for the kernel.
         if !self.session_active
             || self.blanked
+            || !self.crtc_set
             || self.gpu.is_none()
             || self.color.hdr_active
             || buffer.dmabuf.format != Format::Xrgb8888
@@ -1434,7 +1459,7 @@ impl Backend for DrmBackend {
         }
         self.cursor_hotspot = hotspot;
         self.cursor_visible = true;
-        if self.session_active && !self.blanked {
+        if self.session_active && !self.blanked && self.crtc_set {
             self.card.show_cursor(&self.output, self.cursor.as_ref())?;
         }
         Ok(())
@@ -1442,7 +1467,7 @@ impl Backend for DrmBackend {
 
     fn move_cursor(&mut self, x: i32, y: i32) {
         self.cursor_position = (x - self.cursor_hotspot.0, y - self.cursor_hotspot.1);
-        if self.session_active && !self.blanked {
+        if self.session_active && !self.blanked && self.crtc_set {
             let (x, y) = self.cursor_position;
             let _ = self.card.move_cursor(&self.output, x, y);
         }

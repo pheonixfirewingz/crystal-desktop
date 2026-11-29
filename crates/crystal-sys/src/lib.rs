@@ -2263,6 +2263,7 @@ mod parity {
             let _: fn(&b::vt::Console) -> io::Result<()> = b::vt::Console::acknowledge_release;
             let _: fn(&b::vt::Console) -> io::Result<()> = b::vt::Console::acknowledge_acquire;
             let _: fn(&b::vt::Console, u16) -> io::Result<()> = b::vt::Console::switch_to;
+            let _: fn(&mut b::vt::Console) = b::vt::Console::keep_graphics_on_drop;
             let _: fn(&mut b::vt::Console) = b::vt::Console::restore;
             let _: fn() -> io::Result<Vec<crate::alsa::MixerCard>> = b::alsa::cards;
             let _: fn(u32, u32) -> io::Result<()> = b::alsa::set_playback_volume;

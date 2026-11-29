@@ -781,6 +781,10 @@ pub mod vt {
             luna_gap!("session switching")
         }
 
+        pub fn keep_graphics_on_drop(&mut self) {
+            luna_gap!("seamless graphics handoff on exit")
+        }
+
         pub fn restore(&mut self) {
             luna_gap!("console text-mode restore")
         }

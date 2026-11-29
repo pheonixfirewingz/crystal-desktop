@@ -127,6 +127,7 @@ fn run_greeter(
             .into_owned(),
         "--backend".into(),
         "drm".into(),
+        "--seamless-exit".into(),
         "--kiosk".into(),
         crystal_home
             .join("crystal-greeter")
@@ -279,6 +280,7 @@ fn open_and_run_user_session(
             ("LOGNAME", user.name.as_str()),
             ("SHELL", shell.as_str()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("CRYSTAL_SEAMLESS_EXIT", "1"),
         ]
         .iter()
         .chain(base.iter().filter(|(_, v)| !v.is_empty()))

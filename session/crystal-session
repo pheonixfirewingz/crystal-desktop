@@ -51,29 +51,39 @@ p11-kit-server.socket
 
 if command -v systemctl >/dev/null 2>&1; then
     user_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    dropins_changed=0
     for unit in $CRYSTAL_STOP_UNITS; do
         dropin="$user_dir/$unit.d"
         if [ ! -f "$dropin/not-in-crystal.conf" ]; then
             mkdir -p "$dropin"
             printf '[Unit]\nConditionEnvironment=!XDG_CURRENT_DESKTOP=Crystal\n' \
                 >"$dropin/not-in-crystal.conf"
+            dropins_changed=1
         fi
     done
     # Undo the drop-ins of units an earlier Crystal kept from starting.
     for unit in $CRYSTAL_ALLOW_UNITS; do
-        rm -f "$user_dir/$unit.d/not-in-crystal.conf"
-        rmdir "$user_dir/$unit.d" 2>/dev/null || true
+        if [ -f "$user_dir/$unit.d/not-in-crystal.conf" ]; then
+            rm -f "$user_dir/$unit.d/not-in-crystal.conf"
+            rmdir "$user_dir/$unit.d" 2>/dev/null || true
+            dropins_changed=1
+        fi
     done
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    if [ "$dropins_changed" -eq 1 ]; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
     systemctl --user set-environment \
         XDG_CURRENT_DESKTOP=Crystal \
         XDG_SESSION_DESKTOP=crystal \
         NO_AT_BRIDGE=1 \
         GTK_USE_PORTAL=0 >/dev/null 2>&1 || true
-    # Stop active non-Crystal user services, sockets, and any transient a11y bus units.
-    a11y_units="$(systemctl --user list-units --plain --no-legend 'dbus-*org.a11y*' 2>/dev/null | awk '{print $1}')"
-    # shellcheck disable=SC2086
-    systemctl --user stop $CRYSTAL_STOP_SOCKETS $CRYSTAL_STOP_UNITS $a11y_units >/dev/null 2>&1 || true
+    # Stop active non-Crystal user services in the background so crystal-comp
+    # takes the display immediately instead of stalling the login transition.
+    (
+        a11y_units="$(systemctl --user list-units --plain --no-legend 'dbus-*org.a11y*' 2>/dev/null | awk '{print $1}')"
+        # shellcheck disable=SC2086
+        systemctl --user stop $CRYSTAL_STOP_SOCKETS $CRYSTAL_STOP_UNITS $a11y_units >/dev/null 2>&1 || true
+    ) </dev/null >/dev/null 2>&1 &
 fi
 
 # A personal install (session/install.sh) wins over the system one
@@ -134,6 +144,7 @@ trap cleanup_session EXIT INT TERM HUP
 renderer="${CRYSTAL_RENDERER:-}"
 [ -z "$renderer" ] && [ -f "$state/renderer" ] && renderer="$(head -n 1 "$state/renderer")"
 [ -n "$renderer" ] && set -- --renderer "$renderer" "$@"
+[ "${CRYSTAL_SEAMLESS_EXIT:-}" = "1" ] && set -- --seamless-exit "$@"
 
 # Leaving the session (Start › Power › Log out, or a crash) returns to the
 # greeter. Ctrl+Alt+F1..F12 switches VTs at any time.

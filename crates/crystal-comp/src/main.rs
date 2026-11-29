@@ -21,12 +21,59 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// 30 Hz frame pacing when Power saver is enabled.
 const POWER_SAVER_FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
 const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
+/// Fallback deadline for waiting on the initial shell or kiosk frame so a
+/// broken child can never leave the display permanently blank.
+const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Duration of the entrance reveal fade from black once the first frame is ready.
+const FADE_IN_DURATION: Duration = Duration::from_millis(340);
+/// Duration of the exit fade to black before a `--seamless-exit` handoff.
+const FADE_OUT_DURATION: Duration = Duration::from_millis(220);
+/// Hard cap on waiting for the final fade-out flip to finish.
+const FADE_OUT_HARD_CAP: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenTransition {
+    WaitingForStartup {
+        deadline: Instant,
+    },
+    FadeIn {
+        started: Instant,
+    },
+    Idle,
+    FadeOut {
+        started: Instant,
+        final_presented: bool,
+    },
+}
+
+impl ScreenTransition {
+    fn fade_in_alpha(elapsed: Duration) -> u8 {
+        let t = (elapsed.as_secs_f32() / FADE_IN_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        (inv * inv * inv * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    fn fade_out_alpha(elapsed: Duration) -> u8 {
+        let t = (elapsed.as_secs_f32() / FADE_OUT_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            let u = -2.0 * t + 2.0;
+            1.0 - (u * u * u) / 2.0
+        };
+        (eased * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    fn is_fading(self) -> bool {
+        matches!(self, Self::FadeIn { .. } | Self::FadeOut { .. })
+    }
+}
 
 const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen] [--size WIDTHxHEIGHT] \
 [--fixed-size WIDTHxHEIGHT] [--scale PERCENT|FACTOR] [--drm-device PATH] [--idle-blank SECONDS] \
 [--renderer auto|vulkan|software] [--capture FILE.ppm] \
 [--capture-delay-ms N] [--exit-after-capture] [--debug-app EXECUTABLE] [--debug-app-arg ARG] \
-[--kiosk EXECUTABLE] [--kiosk-arg ARG] \
+[--kiosk EXECUTABLE] [--kiosk-arg ARG] [--seamless-exit] \
 [--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
 [--open start|quick-settings|centre|usage|switcher|home] [--open-desktop-menu] \
@@ -63,6 +110,9 @@ struct Options {
     /// `--kiosk`: run this one program full screen with no shell or desktop,
     /// and exit when it does (the login screen).
     kiosk: Option<(PathBuf, Vec<String>)>,
+    /// Fade to black on exit and keep the VT in graphics mode for a flicker-free
+    /// handoff between the greeter and a desktop session.
+    seamless_exit: bool,
     floating: bool,
     acceptance_drag: bool,
     /// Pointer steps to replay (`--input-script`), for testing apps.
@@ -227,6 +277,10 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 .ok_or("--kiosk-arg requires a preceding --kiosk")?
                 .1
                 .push(value("--kiosk-arg")?),
+            "--seamless-exit" => {
+                options.seamless_exit = true;
+                options.drm.seamless_exit = true;
+            }
             "--acceptance-drag" => options.acceptance_drag = true,
             "--input-script" => {
                 options.input_script = Some(PathBuf::from(value("--input-script")?))
@@ -1251,6 +1305,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     desktop.set_debug_overlay(options.debug_overlay);
     desktop.set_deterministic_metrics(options.deterministic);
     desktop.set_blur_enabled(!options.no_blur);
+    desktop.set_kiosk_mode(options.kiosk.is_some());
     desktop.set_output_geometry_120(width, height, active_scale_120);
     let apply_config = |desktop: &mut DesktopState,
                         inner: &InnerServer,
@@ -1405,6 +1460,17 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let wanted = consumers_wanted(config.current(), consumer.kind);
         consumer.set_wanted(&inner, wanted);
     }
+    let mut transition = if !options.deterministic
+        && options.capture.is_none()
+        && (shell.enabled || kiosk.is_some())
+    {
+        ScreenTransition::WaitingForStartup {
+            deadline: Instant::now() + STARTUP_READY_TIMEOUT,
+        }
+    } else {
+        ScreenTransition::Idle
+    };
+    let mut startup_surfaces_ready = matches!(transition, ScreenTransition::Idle);
     loop {
         if exit_at.is_some_and(|at| Instant::now() >= at) {
             break;
@@ -1480,9 +1546,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if let Some(group) = inner.take_keyboard_group_request() {
             backend.set_keyboard_group(group);
         }
-        if inner.take_logout_request() {
-            break;
-        }
+        let animations_enabled = config.current().motion_enabled() && !options.no_animations;
+        let mut exit_requested = inner.take_logout_request();
         if inner.take_lock_request() && !options.deterministic {
             lock_screen.lock();
             inner.set_a11y_gate(true, backend.output_active());
@@ -1563,7 +1628,24 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_cursor_shape(inner.cursor_shape());
         }
         if !running {
-            break;
+            exit_requested = true;
+        }
+        if exit_requested {
+            if options.seamless_exit
+                && animations_enabled
+                && backend.output_active()
+                && matches!(
+                    transition,
+                    ScreenTransition::Idle | ScreenTransition::FadeIn { .. }
+                )
+            {
+                transition = ScreenTransition::FadeOut {
+                    started: Instant::now(),
+                    final_presented: false,
+                };
+            } else {
+                break;
+            }
         }
         if inner.tick_animations(Instant::now()) {
             surfaces_changed = true;
@@ -1677,6 +1759,19 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 }
                 surfaces = inner.surfaces();
             }
+            if !startup_surfaces_ready {
+                startup_surfaces_ready = if kiosk.is_some() {
+                    surfaces
+                        .iter()
+                        .any(|s| s.kind == SurfaceKind::Application && s.fullscreen)
+                } else if shell.enabled {
+                    inner.shell_ready()
+                        && surfaces.iter().any(|s| s.kind == SurfaceKind::Wallpaper)
+                        && surfaces.iter().any(|s| s.kind == SurfaceKind::Panel)
+                } else {
+                    true
+                };
+            }
             if scenario.capture == Capture::Waiting
                 && options.capture.is_some()
                 && scenario.ready(&inner, &surfaces, shell.enabled, logical_output_height)
@@ -1724,46 +1819,113 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         } else {
             FRAME_INTERVAL
         };
-        // Keep the hardware cursor instantaneous even when Power saver caps
-        // full frame composition to 30 Hz.
-        desktop.sync_cursor_plane(&mut backend);
+        let now = Instant::now();
+        match transition {
+            ScreenTransition::WaitingForStartup { deadline } => {
+                if startup_surfaces_ready || now >= deadline {
+                    if animations_enabled {
+                        transition = ScreenTransition::FadeIn { started: now };
+                        desktop
+                            .set_transition_veil(ScreenTransition::fade_in_alpha(Duration::ZERO));
+                    } else {
+                        transition = ScreenTransition::Idle;
+                        desktop.set_transition_veil(0);
+                    }
+                }
+            }
+            ScreenTransition::FadeIn { started } => {
+                if !animations_enabled {
+                    desktop.set_transition_veil(0);
+                    transition = ScreenTransition::Idle;
+                } else {
+                    let elapsed = now.saturating_duration_since(started);
+                    let alpha = ScreenTransition::fade_in_alpha(elapsed);
+                    desktop.set_transition_veil(alpha);
+                    if elapsed >= FADE_IN_DURATION {
+                        transition = ScreenTransition::Idle;
+                    }
+                }
+            }
+            ScreenTransition::Idle => {}
+            ScreenTransition::FadeOut {
+                started,
+                final_presented,
+            } => {
+                let elapsed = now.saturating_duration_since(started);
+                if (final_presented && !backend.frame_pending())
+                    || elapsed >= FADE_OUT_HARD_CAP
+                    || !backend.output_active()
+                {
+                    break;
+                }
+                let alpha =
+                    ScreenTransition::fade_out_alpha(elapsed).max(desktop.transition_veil());
+                desktop.set_transition_veil(alpha);
+            }
+        }
+        let waiting_for_startup = matches!(transition, ScreenTransition::WaitingForStartup { .. });
         let mut render_pace_at = None;
-        let render_paced = if power_saver
-            && !backend.frame_pending()
-            && backend.output_active()
-            && desktop.has_pending_damage()
-        {
-            let next_at = last_presented + POWER_SAVER_FRAME_INTERVAL;
-            if Instant::now() < next_at {
-                render_pace_at = Some(next_at);
-                true
+        let mut transition_tick_at = None;
+        if !waiting_for_startup {
+            // Keep the hardware cursor instantaneous even when Power saver caps
+            // full frame composition to 30 Hz.
+            desktop.sync_cursor_plane(&mut backend);
+            let render_paced = if power_saver
+                && !transition.is_fading()
+                && !backend.frame_pending()
+                && backend.output_active()
+                && desktop.has_pending_damage()
+            {
+                let next_at = last_presented + POWER_SAVER_FRAME_INTERVAL;
+                if Instant::now() < next_at {
+                    render_pace_at = Some(next_at);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
-        };
-        if !render_paced && desktop.render(&mut backend)? {
-            presented_generation = layers_generation;
-            if !backend.frame_pending() {
+            };
+            if !render_paced && desktop.render(&mut backend)? {
+                presented_generation = layers_generation;
+                if !backend.frame_pending() {
+                    inner.release_buffers(presented_generation);
+                }
+                inner.presented();
+                last_presented = Instant::now();
+                frame_tick_wanted = false;
+                if let ScreenTransition::FadeOut {
+                    ref mut final_presented,
+                    ..
+                } = transition
+                    && desktop.transition_veil() == 255
+                {
+                    *final_presented = true;
+                    if !backend.frame_pending() {
+                        break;
+                    }
+                }
+                if options.deterministic
+                    && options.capture.is_some()
+                    && scenario.capture != Capture::Done
+                {
+                    // Let configure, theme, and frame events settle before recording
+                    // a deterministic screenshot. Any new damage moves this deadline.
+                    capture_quiet_until = Some(Instant::now() + CAPTURE_SETTLE);
+                }
+            } else if !render_paced && !backend.frame_pending() && !desktop.has_pending_damage() {
+                // A hidden or unchanged surface replaced its buffer without
+                // producing a frame: release it once no flip is in flight.
+                presented_generation = layers_generation;
                 inner.release_buffers(presented_generation);
             }
-            inner.presented();
-            last_presented = Instant::now();
-            frame_tick_wanted = false;
-            if options.deterministic
-                && options.capture.is_some()
-                && scenario.capture != Capture::Done
-            {
-                // Let configure, theme, and frame events settle before recording
-                // a deterministic screenshot. Any new damage moves this deadline.
-                capture_quiet_until = Some(Instant::now() + CAPTURE_SETTLE);
+            if transition.is_fading() && !backend.frame_pending() && backend.output_active() {
+                transition_tick_at = Some(last_presented + frame_interval);
+            } else if let ScreenTransition::FadeOut { started, .. } = transition {
+                transition_tick_at = Some(started + FADE_OUT_HARD_CAP);
             }
-        } else if !render_paced && !backend.frame_pending() && !desktop.has_pending_damage() {
-            // A hidden or unchanged surface replaced its buffer without
-            // producing a frame: release it once no flip is in flight.
-            presented_generation = layers_generation;
-            inner.release_buffers(presented_generation);
+        } else if let ScreenTransition::WaitingForStartup { deadline } = transition {
+            transition_tick_at = Some(deadline);
         }
         // Commits that changed nothing on screen still wait for their
         // frame callbacks (Firefox paces its refresh driver on them): release
@@ -1844,6 +2006,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             exit_at.map(|at| at.saturating_duration_since(Instant::now())),
             script.timeout(),
             render_pace_at.map(|at| at.saturating_duration_since(Instant::now())),
+            transition_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
             frame_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
             color.timeout(),
         ]

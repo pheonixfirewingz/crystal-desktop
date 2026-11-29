@@ -42,6 +42,7 @@ pub struct Console {
     file: File,
     number: u16,
     saved_keyboard_mode: Option<i32>,
+    keep_graphics: bool,
 }
 
 impl Console {
@@ -67,6 +68,7 @@ impl Console {
             file,
             number: minor as u16,
             saved_keyboard_mode: None,
+            keep_graphics: false,
         })
     }
 
@@ -104,7 +106,15 @@ impl Console {
         ffi::ioctl_int(self.file.as_raw_fd(), VT_ACTIVATE, usize::from(number))
     }
 
-    /// Returns the VT to automatic switching, text mode, and its original
+    /// Leaves the VT in `KD_GRAPHICS` when dropped (while still restoring
+    /// `VT_AUTO` and the keyboard mode) so handing off to another compositor
+    /// on the same VT does not flash the text console.
+    pub fn keep_graphics_on_drop(&mut self) {
+        self.keep_graphics = true;
+    }
+
+    /// Returns the VT to automatic switching, text mode (unless
+    /// [`Self::keep_graphics_on_drop`] was called), and its original
     /// keyboard mode. Safe to call more than once.
     pub fn restore(&mut self) {
         let fd = self.file.as_raw_fd();
@@ -113,7 +123,9 @@ impl Console {
             ..VtMode::default()
         };
         let _ = ffi::ioctl_ptr(fd, VT_SETMODE, &mut mode);
-        let _ = ffi::ioctl_int(fd, KDSETMODE, KD_TEXT);
+        if !self.keep_graphics {
+            let _ = ffi::ioctl_int(fd, KDSETMODE, KD_TEXT);
+        }
         if let Some(saved) = self.saved_keyboard_mode.take() {
             let _ = ffi::ioctl_int(fd, KDSKBMODE, saved as usize);
         }
