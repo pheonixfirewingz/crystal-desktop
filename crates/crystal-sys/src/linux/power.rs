@@ -73,11 +73,15 @@ fn battery_from_dir(dir: &Path) -> Option<Battery> {
             .or_else(|| number("charge_full").zip(number("charge_full_design")))
             .and_then(|(full, design)| full.saturating_mul(100).checked_div(design))
             .map(|percent| percent.min(100) as u8);
+        let cycle_count = number("cycle_count")
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|&count| count > 0);
         Some(Battery {
             percent,
             charging,
             minutes_left,
             health_percent,
+            cycle_count,
         })
     })
 }
@@ -134,9 +138,9 @@ pub fn set_brightness(percent: u8) -> std::io::Result<()> {
     std::fs::write(path.join("brightness"), value.to_string())
 }
 
-/// The first system battery's directory.
-fn battery_directory() -> Option<PathBuf> {
-    sorted_entries(Path::new("/sys/class/power_supply"))?
+/// The first system battery's directory inside `dir`.
+fn battery_directory_in(dir: &Path) -> Option<PathBuf> {
+    sorted_entries(dir)?
         .into_iter()
         .find(|path| is_system_battery(path))
 }
@@ -145,10 +149,8 @@ fn writable(path: &std::path::Path) -> bool {
     std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
-/// The charge limit through `charge_types` (`Long_Life`) or
-/// `charge_control_end_threshold`, whichever the battery offers.
-pub fn charge_limit() -> Option<crate::power::ChargeLimit> {
-    let directory = battery_directory()?;
+fn charge_limit_from_dir(dir: &Path) -> Option<crate::power::ChargeLimit> {
+    let directory = battery_directory_in(dir)?;
     let types = directory.join("charge_types");
     if let Ok(text) = std::fs::read_to_string(&types)
         && text.contains("Long_Life")
@@ -170,8 +172,8 @@ pub fn charge_limit() -> Option<crate::power::ChargeLimit> {
     })
 }
 
-pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
-    let directory = battery_directory()
+fn set_charge_limit_in_dir(dir: &Path, enabled: bool) -> std::io::Result<()> {
+    let directory = battery_directory_in(dir)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no battery"))?;
     let types = directory.join("charge_types");
     if std::fs::read_to_string(&types).is_ok_and(|text| text.contains("Long_Life")) {
@@ -181,6 +183,16 @@ pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
         directory.join("charge_control_end_threshold"),
         if enabled { "80" } else { "100" },
     )
+}
+
+/// The charge limit through `charge_types` (`Long_Life`) or
+/// `charge_control_end_threshold`, whichever the battery offers.
+pub fn charge_limit() -> Option<crate::power::ChargeLimit> {
+    charge_limit_from_dir(Path::new("/sys/class/power_supply"))
+}
+
+pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
+    set_charge_limit_in_dir(Path::new("/sys/class/power_supply"), enabled)
 }
 
 fn platform_profile_from_dir(dir: &Path) -> Option<crate::power::PlatformProfile> {
@@ -368,6 +380,92 @@ mod tests {
         set_platform_profile_in_dir(&dir, false).unwrap();
         assert_eq!(platform_profile_from_dir(&dir).unwrap().active, "balanced");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn battery_health_and_cycle_count_parse() {
+        let dir = temp_power_dir("health-cycles");
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery\n"),
+                ("capacity", "90\n"),
+                ("status", "Discharging\n"),
+                ("energy_full", "45880000\n"),
+                ("energy_full_design", "45000000\n"),
+                ("cycle_count", "283\n"),
+            ],
+        );
+        let battery = battery_from_dir(&dir).unwrap();
+        assert_eq!(battery.health_percent, Some(100));
+        assert_eq!(battery.cycle_count, Some(283));
+
+        // Zero cycle count means unsupported by firmware.
+        std::fs::write(dir.join("BAT0/cycle_count"), "0\n").unwrap();
+        let battery = battery_from_dir(&dir).unwrap();
+        assert_eq!(battery.cycle_count, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn charge_limit_supports_charge_types_and_end_threshold() {
+        let dir = temp_power_dir("charge-types");
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery\n"),
+                ("charge_types", "Fast [Standard] Long_Life\n"),
+            ],
+        );
+        let limit = charge_limit_from_dir(&dir).unwrap();
+        assert!(!limit.enabled);
+        assert!(limit.writable);
+
+        set_charge_limit_in_dir(&dir, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("BAT0/charge_types")).unwrap(),
+            "Long_Life"
+        );
+        std::fs::write(dir.join("BAT0/charge_types"), "Fast Standard [Long_Life]\n").unwrap();
+        assert!(charge_limit_from_dir(&dir).unwrap().enabled);
+
+        set_charge_limit_in_dir(&dir, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("BAT0/charge_types")).unwrap(),
+            "Standard"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_power_dir("charge-threshold");
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery\n"),
+                ("charge_control_end_threshold", "100\n"),
+            ],
+        );
+        let limit = charge_limit_from_dir(&dir).unwrap();
+        assert!(!limit.enabled);
+        assert!(limit.writable);
+
+        set_charge_limit_in_dir(&dir, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("BAT0/charge_control_end_threshold")).unwrap(),
+            "80"
+        );
+        assert!(charge_limit_from_dir(&dir).unwrap().enabled);
+
+        set_charge_limit_in_dir(&dir, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("BAT0/charge_control_end_threshold")).unwrap(),
+            "100"
+        );
+        assert!(!charge_limit_from_dir(&dir).unwrap().enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -786,13 +786,18 @@ impl Refract {
                 (format!("{}%", b.percent), detail)
             },
         );
-        let mut health = vec![shown(
-            "Battery health",
-            hw.battery.and_then(|b| b.health_percent).map_or_else(
-                || "Unavailable".to_owned(),
-                |percent| format!("{percent}% of design capacity"),
-            ),
-        )];
+        let health_value = hw.battery.map_or_else(
+            || "Unavailable".to_owned(),
+            |b| match (b.health_percent, b.cycle_count) {
+                (Some(percent), Some(cycles)) => {
+                    format!("{percent}% of design capacity · {cycles} cycles")
+                }
+                (Some(percent), None) => format!("{percent}% of design capacity"),
+                (None, Some(cycles)) => format!("{cycles} cycles"),
+                (None, None) => "Unavailable".to_owned(),
+            },
+        );
+        let mut health = vec![shown("Battery health", health_value)];
         let mut health_note = "";
         match hw.charge_limit {
             Some(limit) if limit.writable => {
@@ -803,7 +808,7 @@ impl Refract {
                     "Limit charging",
                     if limit.enabled { "On" } else { "Off" },
                 ));
-                health_note = "Changing the charge limit needs write access to the battery's charge_types file (a udev rule).";
+                health_note = "Changing the charge limit needs write access to the battery's charge control file (a udev rule).";
             }
             None => {}
         }

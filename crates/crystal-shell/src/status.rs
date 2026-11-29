@@ -66,6 +66,7 @@ impl Status {
                 charging: false,
                 minutes_left: Some(370),
                 health_percent: Some(96),
+                cycle_count: Some(142),
             })
         } else {
             battery()
@@ -265,6 +266,7 @@ mod tests {
                 charging: false,
                 minutes_left: Some(370),
                 health_percent: Some(96),
+                cycle_count: None,
             }),
             brightness: None,
             clock: String::new(),
@@ -279,6 +281,7 @@ mod tests {
             charging: true,
             minutes_left: None,
             health_percent: None,
+            cycle_count: None,
         });
         assert_eq!(status.battery_line().as_deref(), Some("40% · charging"));
     }

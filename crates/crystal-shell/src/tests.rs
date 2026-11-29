@@ -24,6 +24,7 @@ fn test_shell(name: &str) -> Shell {
             charging: false,
             minutes_left: Some(370),
             health_percent: Some(96),
+            cycle_count: None,
         }),
         brightness: Some(80),
         clock: String::new(),
@@ -1624,6 +1625,7 @@ fn low_battery_at_30_warns_enables_power_saver_and_clears_when_charging() {
         charging: true,
         minutes_left: None,
         health_percent: Some(95),
+        cycle_count: None,
     };
     assert_eq!(
         crate::taskbar::battery_icon_for(charging, false),
@@ -1640,6 +1642,7 @@ fn low_battery_at_30_warns_enables_power_saver_and_clears_when_charging() {
         charging: false,
         minutes_left: Some(45),
         health_percent: Some(95),
+        cycle_count: None,
     };
     shell.status.battery = Some(low);
     assert!(!shell.quick().power_saver);
@@ -1676,6 +1679,7 @@ fn low_battery_at_30_warns_enables_power_saver_and_clears_when_charging() {
         charging: true,
         minutes_left: None,
         health_percent: Some(95),
+        cycle_count: None,
     });
     shell.check_auto_saver(&mut cx);
     assert!(!shell.quick().power_saver);
@@ -1693,6 +1697,7 @@ fn critical_battery_at_10_schedules_safe_shutdown_and_cancels_on_charge() {
         charging: false,
         minutes_left: Some(12),
         health_percent: Some(95),
+        cycle_count: None,
     });
     shell.check_auto_saver(&mut cx);
     let due = shell
@@ -1713,6 +1718,7 @@ fn critical_battery_at_10_schedules_safe_shutdown_and_cancels_on_charge() {
         charging: true,
         minutes_left: None,
         health_percent: Some(95),
+        cycle_count: None,
     });
     shell.check_auto_saver(&mut cx);
     assert!(shell.critical_shutdown_at.is_none());
@@ -1725,6 +1731,7 @@ fn critical_battery_at_10_schedules_safe_shutdown_and_cancels_on_charge() {
         charging: false,
         minutes_left: Some(12),
         health_percent: Some(95),
+        cycle_count: None,
     });
     shell.check_auto_saver(&mut cx);
     let due = shell.critical_shutdown_at.unwrap();

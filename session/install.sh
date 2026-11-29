@@ -69,7 +69,7 @@ if [ "${1:-}" = "--system" ]; then
     echo "installed the Crystal settings portal backend"
     sudo install -m 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true
-    sudo udevadm trigger --subsystem-match=backlight >/dev/null 2>&1 || true
+    sudo udevadm trigger --subsystem-match=backlight --subsystem-match=power_supply >/dev/null 2>&1 || true
     if [ -e /sys/power/state ]; then
         sudo chgrp video /sys/power/state && sudo chmod g+w /sys/power/state
     fi
@@ -99,6 +99,12 @@ if [ "${1:-}" = "--greeter" ]; then
     sudo install -Dm 644 session/greeter/crystal-greeter.service /usr/lib/systemd/system/crystal-greeter.service
     sudo install -Dm 644 session/crystal.portal /usr/share/xdg-desktop-portal/portals/crystal.portal
     sudo install -Dm 644 session/crystal-portals.conf /usr/share/xdg-desktop-portal/crystal-portals.conf
+    sudo install -m 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
+    sudo udevadm control --reload-rules >/dev/null 2>&1 || true
+    sudo udevadm trigger --subsystem-match=backlight --subsystem-match=power_supply >/dev/null 2>&1 || true
+    if [ -e /sys/power/state ]; then
+        sudo chgrp video /sys/power/state && sudo chmod g+w /sys/power/state
+    fi
     sudo systemctl daemon-reload
     echo "installed Crystal to /usr/lib/crystal with crystal-greeter.service"
     echo "switch to it (replaces greetd):"

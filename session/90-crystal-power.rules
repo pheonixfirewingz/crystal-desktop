@@ -1,5 +1,7 @@
-# Grant members of the `video` group direct sysfs access to display backlights
-# and system suspend (/sys/power/state) so Crystal Desktop does not need
-# systemd-logind or D-Bus for brightness or sleep.
+# Grant members of the `video` group direct sysfs access to display backlights,
+# battery charge limits, and system suspend (/sys/power/state) so Crystal Desktop
+# does not need systemd-logind or D-Bus for brightness, charge limits, or sleep.
 ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
+ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_types", RUN+="/bin/chgrp video /sys/class/power_supply/%k/charge_types", RUN+="/bin/chmod g+w /sys/class/power_supply/%k/charge_types"
+ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_control_end_threshold", RUN+="/bin/chgrp video /sys/class/power_supply/%k/charge_control_end_threshold", RUN+="/bin/chmod g+w /sys/class/power_supply/%k/charge_control_end_threshold"
 ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rtc0", RUN+="/bin/chgrp video /sys/power/state", RUN+="/bin/chmod g+w /sys/power/state"

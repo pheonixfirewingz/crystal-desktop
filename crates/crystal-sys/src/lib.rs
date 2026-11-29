@@ -1071,6 +1071,8 @@ pub mod power {
         pub minutes_left: Option<u32>,
         /// Full charge as a percentage of the design capacity, when reported.
         pub health_percent: Option<u8>,
+        /// Charge cycle count, when reported and positive.
+        pub cycle_count: Option<u32>,
     }
 }
 
