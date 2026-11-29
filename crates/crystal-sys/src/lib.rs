@@ -623,6 +623,20 @@ pub mod drm {
     pub use crate::platform::drm::{
         Card, CrtcState, Cursor, Framebuffer, Output, SyncobjDevice, SyncobjTimeline,
     };
+
+    /// HDR static metadata sent to the display with an HDR signal
+    /// (`HDR_OUTPUT_METADATA`); the primaries are always BT.2020.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct HdrMetadata {
+        /// Mastering display maximum luminance, cd/m².
+        pub max_luminance: u16,
+        /// Mastering display minimum luminance, 0.0001 cd/m².
+        pub min_luminance: u16,
+        /// Maximum content light level, cd/m².
+        pub max_cll: u16,
+        /// Maximum frame-average light level, cd/m².
+        pub max_fall: u16,
+    }
 }
 
 /// GPU rendering through Vulkan, loaded at run time (no link-time
@@ -640,22 +654,34 @@ pub mod gpu {
     /// `DRM_FORMAT_MOD_INVALID`: the producer chose a layout implicitly.
     pub const MODIFIER_INVALID: u64 = (1 << 56) - 1;
 
-    /// The 32-bit pixel formats Crystal renders, samples, and accepts from
-    /// clients, named after their DRM fourcc codes.
+    /// The pixel formats Crystal renders, samples, and accepts from
+    /// clients, named after their DRM fourcc codes. The 10-bit formats are
+    /// GPU-only (client dma-bufs and HDR scan-out); the half-float one is
+    /// the HDR composition buffer and never leaves the compositor.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Format {
         Argb8888,
         Xrgb8888,
         Abgr8888,
         Xbgr8888,
+        Argb2101010,
+        Xrgb2101010,
+        Abgr2101010,
+        Xbgr2101010,
+        Abgr16161616f,
     }
 
     impl Format {
-        pub const ALL: [Self; 4] = [
+        /// Formats clients may share as dma-bufs.
+        pub const ALL: [Self; 8] = [
             Self::Argb8888,
             Self::Xrgb8888,
             Self::Abgr8888,
             Self::Xbgr8888,
+            Self::Argb2101010,
+            Self::Xrgb2101010,
+            Self::Abgr2101010,
+            Self::Xbgr2101010,
         ];
 
         /// The DRM fourcc code.
@@ -665,6 +691,11 @@ pub mod gpu {
                 Self::Xrgb8888 => *b"XR24",
                 Self::Abgr8888 => *b"AB24",
                 Self::Xbgr8888 => *b"XB24",
+                Self::Argb2101010 => *b"AR30",
+                Self::Xrgb2101010 => *b"XR30",
+                Self::Abgr2101010 => *b"AB30",
+                Self::Xbgr2101010 => *b"XB30",
+                Self::Abgr16161616f => *b"AB4H",
             };
             u32::from_le_bytes(code)
         }
@@ -675,9 +706,28 @@ pub mod gpu {
                 .find(|format| format.fourcc() == fourcc)
         }
 
+        /// Bytes per pixel.
+        pub const fn bytes_per_pixel(self) -> usize {
+            match self {
+                Self::Abgr16161616f => 8,
+                _ => 4,
+            }
+        }
+
+        /// 8 bits per channel: what the software renderer reads and writes.
+        pub const fn eight_bit(self) -> bool {
+            matches!(
+                self,
+                Self::Argb8888 | Self::Xrgb8888 | Self::Abgr8888 | Self::Xbgr8888
+            )
+        }
+
         /// The alpha channel is padding and must be read as opaque.
         pub const fn opaque(self) -> bool {
-            matches!(self, Self::Xrgb8888 | Self::Xbgr8888)
+            matches!(
+                self,
+                Self::Xrgb8888 | Self::Xbgr8888 | Self::Xrgb2101010 | Self::Xbgr2101010
+            )
         }
 
         /// Red and blue are swapped relative to Crystal's ARGB words.
@@ -2057,6 +2107,16 @@ mod parity {
             let _: fn(&b::drm::Card, &crate::gpu::DmabufRef<'_>) -> io::Result<b::drm::Framebuffer> =
                 b::drm::Card::import_framebuffer;
             let _: fn(&b::drm::Card) -> io::Result<u64> = b::drm::Card::device_number;
+            let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<u32> = b::drm::Card::gamma_size;
+            let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<[Vec<u16>; 3]> =
+                b::drm::Card::gamma;
+            let _: fn(&b::drm::Card, &b::drm::Output, &[u16], &[u16], &[u16]) -> io::Result<()> =
+                b::drm::Card::set_gamma;
+            let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<Option<Vec<u8>>> =
+                b::drm::Card::edid;
+            let _: fn(&b::drm::Card, &b::drm::Output) -> bool = b::drm::Card::hdr_capable;
+            let _: fn(&b::drm::Card, &b::drm::Output, Option<&crate::drm::HdrMetadata>) -> io::Result<()> =
+                b::drm::Card::set_hdr;
             let _: fn(&b::drm::Card, b::drm::Cursor) = b::drm::Card::destroy_cursor;
             let _: fn(&b::drm::Card, &b::drm::Output, Option<&b::drm::Cursor>) -> io::Result<()> =
                 b::drm::Card::show_cursor;

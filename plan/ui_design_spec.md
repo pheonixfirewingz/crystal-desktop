@@ -1013,8 +1013,9 @@ depend on the screen). The other half scales with pixels.
 | Glyph cache (two faces, bounded) | fixed | 2 MB |
 | Icon cache (bounded) | fixed | 1 MB |
 | Notification history (50, text only) | fixed | 0.1 MB |
-| Scanout buffers (two XRGB8888) | pixels, per screen | 16.6 MB |
+| Scanout buffers (two XRGB8888, or XRGB2101010 in HDR) | pixels, per screen | 16.6 MB |
 | Shadow framebuffer (software renderer only) | pixels, per screen | 8.3 MB |
+| HDR composition buffer (half-float, only while HDR is on) | pixels, per screen | (16.6 MB) |
 | Wallpaper buffer | pixels, per screen | 8.3 MB |
 | Glass cache (wallpaper blur at ¼ scale) | pixels, per screen | 0.5 MB |
 | Shell surfaces (taskbar plus one open panel, double-buffered) | pixels, per screen | 4.3 MB |
@@ -1031,6 +1032,11 @@ depend on the screen). The other half scales with pixels.
 | Phone, 1170×2532 | 95 MB | 155 MB |
 | 1 × 4K | 167 MB | 320 MB |
 | 2 × 4K (v3) | 319 MB | 576 MB |
+
+The estimate is for SDR. HDR adds its composition buffer (16.6 MB at
+1080p, 66 MB at 4K), which still fits the ceiling; it is the price of
+blending SDR content exactly as on an SDR display while carrying HDR
+highlights, and it is freed when HDR is switched off.
 
 The gap between the estimate and the ceiling is headroom for real-world
 overhead (allocator slack, the shell's per-window state, transient blur

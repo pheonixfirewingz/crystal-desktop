@@ -19,14 +19,22 @@
 //! - after an idle timeout the CRTC is switched off (panel and backlight
 //!   power down) and no frames are produced until input arrives;
 //! - while another VT is active the backend releases the display and drops
-//!   all input, so Crystal and its clients stop drawing entirely.
+//!   all input, so Crystal and its clients stop drawing entirely;
+//! - Night Light and ICC calibration live in the CRTC's gamma table, which
+//!   the display applies for free: no frame is drawn to change them.
+//!
+//! HDR switches the connector to BT.2100 PQ (`HDR_OUTPUT_METADATA`,
+//! `Colorspace`, `max bpc`) and scans out 10-bit images that the GPU
+//! renderer encodes from a half-float composition buffer; the switch
+//! happens live, between flips, and is undone for other VTs.
 
 mod input;
 pub mod keymap;
 
-use crate::desktop::{Backend, ClientBuffer, InputEvent, Keymap};
-use crate::gpu::GpuPainter;
+use crate::desktop::{Backend, ClientBuffer, InputEvent, Keymap, OutputColor, OutputColorInfo};
+use crate::gpu::{GpuPainter, HdrEncoding};
 use crate::paint::Painter;
+use crystal_renderer::color::{EdidInfo, GammaRamp};
 use crystal_renderer::{Canvas, Rect};
 use crystal_sys::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -193,6 +201,86 @@ pub struct DrmBackend {
     last_activity: Instant,
     started: Instant,
     input_settings: crate::desktop::InputSettings,
+    color: ColorState,
+}
+
+/// The output's colour: what Settings asked for, what the hardware can
+/// do, and what is programmed.
+struct ColorState {
+    wanted: OutputColor,
+    /// CRTC gamma table entries (0: none).
+    gamma_size: u32,
+    /// The table found at start, restored for other VTs and on exit.
+    saved_gamma: Option<[Vec<u16>; 3]>,
+    /// The ramp last programmed, to skip identical ioctls.
+    applied_gamma: Option<GammaRamp>,
+    edid: Option<EdidInfo>,
+    /// The connector and display accept HDR (the renderer is checked
+    /// separately: HDR needs Vulkan).
+    hdr_capable: bool,
+    hdr_active: bool,
+    /// HDR must be switched on or off once the display is idle.
+    hdr_switch_pending: bool,
+}
+
+impl ColorState {
+    fn probe(card: &Card, output: &Output) -> Self {
+        let gamma_size = card.gamma_size(output).unwrap_or(0);
+        let saved_gamma = (gamma_size > 0).then(|| card.gamma(output).ok()).flatten();
+        let edid = card
+            .edid(output)
+            .ok()
+            .flatten()
+            .and_then(|bytes| crystal_renderer::color::parse_edid(&bytes));
+        let hdr_capable =
+            edid.as_ref().is_some_and(EdidInfo::supports_pq) && card.hdr_capable(output);
+        if let Some(edid) = &edid {
+            eprintln!(
+                "crystal-drm: display {} ({}, gamma table {gamma_size})",
+                edid.name.as_deref().unwrap_or("unnamed"),
+                if hdr_capable { "HDR" } else { "SDR" },
+            );
+        }
+        Self {
+            wanted: OutputColor::default(),
+            gamma_size,
+            saved_gamma,
+            applied_gamma: None,
+            edid,
+            hdr_capable,
+            hdr_active: false,
+            hdr_switch_pending: false,
+        }
+    }
+
+    fn hdr_metadata(&self) -> crystal_sys::drm::HdrMetadata {
+        let hdr = self.edid.as_ref().and_then(|edid| edid.hdr);
+        let nits =
+            |value: Option<f64>| value.map_or(0, |nits| nits.round().clamp(0.0, 65535.0) as u16);
+        let max = hdr.and_then(|hdr| hdr.max_nits);
+        crystal_sys::drm::HdrMetadata {
+            max_luminance: nits(max),
+            min_luminance: hdr.and_then(|hdr| hdr.min_nits).map_or(0, |nits| {
+                (nits * 10_000.0).round().clamp(0.0, 65535.0) as u16
+            }),
+            max_cll: nits(max),
+            max_fall: nits(hdr.and_then(|hdr| hdr.max_frame_average_nits)),
+        }
+    }
+
+    fn encoding(&self) -> Option<HdrEncoding> {
+        let white = self.wanted.hdr_sdr_white?;
+        Some(HdrEncoding {
+            sdr_white_nits: white as f32,
+            peak_nits: self
+                .edid
+                .as_ref()
+                .and_then(|edid| edid.hdr)
+                .and_then(|hdr| hdr.max_nits)
+                .map(|nits| nits as f32),
+            gains: self.wanted.gains.map(|gain| gain as f32),
+        })
+    }
 }
 
 impl DrmBackend {
@@ -214,6 +302,7 @@ impl DrmBackend {
         })?;
         let (card, output) = open_card(options.device.as_deref())?;
         let saved_crtc = card.save_crtc(&output).ok();
+        let color = ColorState::probe(&card, &output);
         let (gpu, framebuffers, scanout) = match options.renderer {
             RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?, Vec::new()),
             // Runs before any other thread starts, so only the GPU's own
@@ -315,6 +404,7 @@ impl DrmBackend {
             last_activity: Instant::now(),
             started: Instant::now(),
             input_settings,
+            color,
         };
         backend.show_front()?;
         backend.rescan_devices();
@@ -344,6 +434,9 @@ impl DrmBackend {
     fn show_front(&mut self) -> io::Result<()> {
         let framebuffer = self.framebuffers[self.front].as_ref();
         self.card.set_crtc(&self.output, framebuffer)?;
+        // A mode set (or another VT) may have reset the gamma table.
+        self.color.applied_gamma = None;
+        self.apply_gamma();
         self.direct_front = None;
         self.direct_pending = None;
         self.prune_direct_fbs();
@@ -450,6 +543,11 @@ impl DrmBackend {
         if let InputSource::Session(session) = &mut self.input {
             session.suspend();
         }
+        // The next VT gets an SDR signal and the console's own gamma.
+        if self.color.hdr_active {
+            let _ = self.card.set_hdr(&self.output, None);
+        }
+        self.restore_gamma();
         let _ = self.card.set_master(false);
         self.console.acknowledge_release()
     }
@@ -477,7 +575,139 @@ impl DrmBackend {
             }
         }
         self.sync_leds();
+        if self.color.hdr_active
+            && let Err(error) = self
+                .card
+                .set_hdr(&self.output, Some(&self.color.hdr_metadata()))
+        {
+            eprintln!("crystal-drm: HDR could not be restored ({error})");
+        }
         self.show_front()
+    }
+
+    /// Programs the gamma table: calibration and Night Light in SDR; in
+    /// HDR the renderer applies Night Light and the table stays linear.
+    fn apply_gamma(&mut self) {
+        let size = self.color.gamma_size as usize;
+        // Unblanking and VT switches show the front buffer again, which
+        // programs the table then.
+        if size == 0 || !self.session_active || self.blanked {
+            return;
+        }
+        let ramp = if self.color.hdr_active {
+            GammaRamp::new(size, None, [1.0; 3])
+        } else {
+            GammaRamp::new(
+                size,
+                self.color.wanted.calibration.as_deref(),
+                self.color.wanted.gains,
+            )
+        };
+        if self.color.applied_gamma.as_ref() == Some(&ramp) {
+            return;
+        }
+        match self
+            .card
+            .set_gamma(&self.output, &ramp.red, &ramp.green, &ramp.blue)
+        {
+            Ok(()) => self.color.applied_gamma = Some(ramp),
+            Err(error) => {
+                eprintln!("crystal-drm: gamma table update failed ({error})");
+            }
+        }
+    }
+
+    fn restore_gamma(&mut self) {
+        if let Some([red, green, blue]) = &self.color.saved_gamma
+            && self.color.applied_gamma.is_some()
+        {
+            let _ = self.card.set_gamma(&self.output, red, green, blue);
+        }
+        self.color.applied_gamma = None;
+    }
+
+    /// HDR is wanted, possible, and not yet on (or the reverse).
+    fn hdr_switch_wanted(&self) -> bool {
+        let wanted = self.color.wanted.hdr_sdr_white.is_some()
+            && self.color.hdr_capable
+            && self.gpu.is_some();
+        wanted != self.color.hdr_active
+    }
+
+    /// Switches between SDR and HDR scan-out once no frame is in flight:
+    /// new scan-out images in the other format, the connector's HDR
+    /// properties, and a mode set. Falls back to SDR on any failure.
+    fn switch_hdr(&mut self) -> io::Result<()> {
+        if !self.hdr_switch_wanted() {
+            self.color.hdr_switch_pending = false;
+            return Ok(());
+        }
+        if !self.session_active || self.flip_pending || self.render_fence.is_some() {
+            self.color.hdr_switch_pending = true;
+            return Ok(());
+        }
+        self.color.hdr_switch_pending = false;
+        let on = !self.color.hdr_active;
+        let result = self.rebuild_scanout(on);
+        if let Err(error) = result {
+            eprintln!("crystal-drm: HDR unavailable ({error}); staying in SDR");
+            self.color.hdr_capable = false;
+            if on {
+                let _ = self.card.set_hdr(&self.output, None);
+                if let Err(error) = self.rebuild_scanout(false) {
+                    return self.fall_back_to_software(&error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_scanout(&mut self, hdr: bool) -> io::Result<()> {
+        if self.gpu.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HDR needs the Vulkan renderer",
+            ));
+        }
+        let format = if hdr {
+            Format::Xrgb2101010
+        } else {
+            Format::Xrgb8888
+        };
+        self.clear_direct_fbs();
+        for framebuffer in &mut self.framebuffers {
+            if let Some(framebuffer) = framebuffer.take() {
+                self.card.destroy_framebuffer(framebuffer);
+            }
+        }
+        self.scanout.clear();
+        let gpu = self.gpu.as_mut().expect("checked above");
+        let (framebuffers, scanout) = scanout_targets(&self.card, gpu, format)?;
+        let encoding = if hdr { self.color.encoding() } else { None };
+        gpu.set_hdr(encoding, format)?;
+        gpu.clear_to_black()?;
+        self.framebuffers = framebuffers;
+        self.scanout = scanout;
+        self.card.set_hdr(
+            &self.output,
+            hdr.then(|| self.color.hdr_metadata()).as_ref(),
+        )?;
+        self.color.hdr_active = hdr;
+        self.front = 0;
+        self.previous_damage.clear();
+        self.full_redraw = true;
+        if !self.blanked {
+            self.show_front()?;
+        }
+        eprintln!(
+            "crystal-drm: {} output",
+            if hdr {
+                "HDR (BT.2100 PQ, 10-bit)"
+            } else {
+                "SDR"
+            }
+        );
+        Ok(())
     }
 
     /// Sends releases for every held key so clients never see stuck keys.
@@ -739,6 +969,10 @@ impl DrmBackend {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.abandon();
         }
+        if std::mem::take(&mut self.color.hdr_active) {
+            let _ = self.card.set_hdr(&self.output, None);
+            self.color.applied_gamma = None;
+        }
         self.render_fence = None;
         self.flip_pending = false;
         for framebuffer in &mut self.framebuffers {
@@ -785,8 +1019,19 @@ fn open_gpu(card: &Card, output: &Output) -> io::Result<GpuOutput> {
 /// Registers two scan-out images of `device` as framebuffers, trying
 /// layouts in [`SCANOUT_MODIFIERS`] order.
 fn open_gpu_with(card: &Card, device: GpuDevice, output: &Output) -> io::Result<GpuOutput> {
-    let supported = device.scanout_modifiers(Format::Xrgb8888);
     let mut gpu = GpuPainter::new(device, output.width, output.height)?;
+    let (framebuffers, dmabufs) = scanout_targets(card, &mut gpu, Format::Xrgb8888)?;
+    gpu.clear_to_black()?;
+    Ok((gpu, framebuffers, dmabufs))
+}
+
+/// Two scan-out targets of `format` in the first layout the display takes.
+fn scanout_targets(
+    card: &Card,
+    gpu: &mut GpuPainter,
+    format: Format,
+) -> io::Result<([Option<Framebuffer>; 2], Vec<Dmabuf>)> {
+    let supported = gpu.device().scanout_modifiers(format);
     let mut last_error = io::Error::new(
         io::ErrorKind::Unsupported,
         "no scan-out layout in common with the display",
@@ -799,17 +1044,15 @@ fn open_gpu_with(card: &Card, device: GpuDevice, output: &Output) -> io::Result<
         let mut framebuffers: Vec<Framebuffer> = Vec::new();
         let mut dmabufs = Vec::new();
         let attempt = (0..2).try_for_each(|_| {
-            let dmabuf = gpu.add_scanout_target(Format::Xrgb8888, modifier)?;
+            let dmabuf = gpu.add_scanout_target(format, modifier)?;
             framebuffers.push(card.import_framebuffer(&dmabuf.borrow())?);
             dmabufs.push(dmabuf);
             Ok::<(), io::Error>(())
         });
         match attempt {
             Ok(()) => {
-                gpu.clear_to_black()?;
                 let mut framebuffers = framebuffers.into_iter().map(Some);
                 return Ok((
-                    gpu,
                     [framebuffers.next().flatten(), framebuffers.next().flatten()],
                     dmabufs,
                 ));
@@ -822,6 +1065,7 @@ fn open_gpu_with(card: &Card, device: GpuDevice, output: &Output) -> io::Result<
             }
         }
     }
+    gpu.clear_targets();
     Err(last_error)
 }
 
@@ -832,6 +1076,12 @@ impl Drop for DrmBackend {
             self.card.destroy_cursor(cursor);
         }
         self.clear_direct_fbs();
+        if self.session_active {
+            if self.color.hdr_active {
+                let _ = self.card.set_hdr(&self.output, None);
+            }
+            self.restore_gamma();
+        }
         for framebuffer in &mut self.framebuffers {
             if let Some(framebuffer) = framebuffer.take() {
                 self.card.destroy_framebuffer(framebuffer);
@@ -908,6 +1158,7 @@ impl Backend for DrmBackend {
         if !self.session_active
             || self.blanked
             || self.gpu.is_none()
+            || self.color.hdr_active
             || buffer.dmabuf.format != Format::Xrgb8888
         {
             return Ok(false);
@@ -994,6 +1245,9 @@ impl Backend for DrmBackend {
                 self.prune_direct_fbs();
             }
             self.flip_rendered_frame()?;
+            if self.color.hdr_switch_pending {
+                self.switch_hdr()?;
+            }
             if let InputSource::Evdev {
                 watcher: Some(watcher),
                 ..
@@ -1104,6 +1358,44 @@ impl Backend for DrmBackend {
     fn set_idle_blank(&mut self, timeout: Option<Duration>) {
         self.idle_blank = timeout.filter(|timeout| !timeout.is_zero());
         self.last_activity = Instant::now();
+    }
+
+    fn set_color(&mut self, color: &OutputColor) {
+        if self.color.wanted == *color {
+            return;
+        }
+        let encoding_changed = self.color.wanted.hdr_sdr_white != color.hdr_sdr_white
+            || self.color.wanted.gains != color.gains;
+        self.color.wanted = color.clone();
+        if self.hdr_switch_wanted() {
+            if let Err(error) = self.switch_hdr() {
+                eprintln!("crystal-drm: HDR switch failed ({error})");
+            }
+        } else if self.color.hdr_active
+            && encoding_changed
+            && let Some(gpu) = self.gpu.as_mut()
+        {
+            // The scan-out images are encoded again from the HDR buffer.
+            match gpu.set_hdr(self.color.encoding(), Format::Xrgb2101010) {
+                Ok(()) => self.full_redraw = true,
+                Err(error) => eprintln!("crystal-drm: HDR update failed ({error})"),
+            }
+        }
+        self.apply_gamma();
+    }
+
+    fn color_info(&self) -> OutputColorInfo {
+        OutputColorInfo {
+            edid: self.color.edid.clone(),
+            hdr_capable: self.color.hdr_capable && self.gpu.is_some(),
+            hdr_active: self.color.hdr_active,
+            sdr_white_nits: self
+                .color
+                .wanted
+                .hdr_sdr_white
+                .unwrap_or(crystal_renderer::color::DEFAULT_SDR_WHITE_NITS),
+            gamma: self.color.gamma_size > 0,
+        }
     }
 
     fn monotonic(&self) -> Duration {

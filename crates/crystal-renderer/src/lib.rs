@@ -1,5 +1,6 @@
 //! Deterministic premultiplied-ARGB software rendering.
 
+pub mod color;
 mod font;
 mod glass;
 mod image;

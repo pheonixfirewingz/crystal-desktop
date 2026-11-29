@@ -16,9 +16,19 @@
 //! - The frame renders straight into a scan-out image, repainting only this
 //!   frame's damage plus what the image missed since it was last shown.
 //!
+//! - HDR (BT.2100 PQ) output composes into one half-float buffer in
+//!   extended sRGB, so SDR content blends exactly as on an SDR display,
+//!   then encodes the damaged part into 10-bit scan-out images. The
+//!   buffer exists only while HDR is on.
+//! - Colour-managed client surfaces (`wp_color_management_v1`) are
+//!   converted into the composition space as they are sampled, with HDR
+//!   highlights compressed into what the output can show.
+//!
 //! Every cache is bounded and evicted by age.
 
-use crate::desktop::{ClientBuffer, DamageHistory, SurfaceLayer};
+use crate::desktop::{
+    ClientBuffer, ColorPrimaries, DamageHistory, SurfaceColor, SurfaceLayer, Transfer,
+};
 use crate::paint::Mask;
 use crystal_renderer::{Canvas, CornerRadii, GlassCache, Rect};
 use crystal_sys::fd::{AsFd, OwnedFd};
@@ -33,6 +43,11 @@ const TEXTURE: &[u8] = include_bytes!("../shaders/texture.frag.spv");
 const GLASS: &[u8] = include_bytes!("../shaders/glass.frag.spv");
 const DOWNSAMPLE: &[u8] = include_bytes!("../shaders/downsample.frag.spv");
 const BLUR: &[u8] = include_bytes!("../shaders/blur.frag.spv");
+const ENCODE: &[u8] = include_bytes!("../shaders/encode.frag.spv");
+/// A display that reports no peak luminance is assumed to reach this.
+const DEFAULT_PEAK_NITS: f32 = 1000.0;
+/// White of an SDR output, for converting HDR surfaces to it (BT.2408).
+const SDR_WHITE_NITS: f32 = 203.0;
 
 /// Patches kept at most, by count and bytes; the least recently used go.
 const MAX_PATCHES: usize = 192;
@@ -58,6 +73,54 @@ struct Pipelines {
     glass: Pipeline,
     downsample: Pipeline,
     blur: Pipeline,
+}
+
+/// The composition pipelines for the HDR buffer and the encode pass.
+struct HdrPipelines {
+    solid: Pipeline,
+    texture: Pipeline,
+    opaque: Pipeline,
+    glass: Pipeline,
+    encode: Pipeline,
+}
+
+impl HdrPipelines {
+    fn new(device: &Device, scanout: Format) -> io::Result<Self> {
+        let quad = words(QUAD);
+        let pipeline = |fragment: &[u8], blend, target| {
+            device.create_pipeline_for(&quad, &words(fragment), blend, target)
+        };
+        let compose = Format::Abgr16161616f;
+        Ok(Self {
+            solid: pipeline(SOLID, Blend::Over, compose)?,
+            texture: pipeline(TEXTURE, Blend::Over, compose)?,
+            opaque: pipeline(TEXTURE, Blend::Replace, compose)?,
+            glass: pipeline(GLASS, Blend::Over, compose)?,
+            encode: pipeline(ENCODE, Blend::Replace, scanout)?,
+        })
+    }
+}
+
+/// How the output shows HDR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrEncoding {
+    /// Luminance of SDR white (the desktop), cd/m².
+    pub sdr_white_nits: f32,
+    /// The display's peak luminance, cd/m²; `None` when it does not say.
+    pub peak_nits: Option<f32>,
+    /// Night Light's linear-light channel gains.
+    pub gains: [f32; 3],
+}
+
+/// HDR composition state: the half-float buffer every draw goes to, and
+/// what the encode pass must copy into the scan-out image this frame.
+struct Hdr {
+    encoding: HdrEncoding,
+    compose: Target,
+    pipelines: HdrPipelines,
+    /// The scan-out format the encode pipeline writes.
+    scanout: Format,
+    encode: Vec<Rect>,
 }
 
 impl Pipelines {
@@ -243,6 +306,8 @@ pub struct GpuPainter {
     error: Option<io::Error>,
     /// The (fourcc, modifier) pairs clients may share as dma-bufs.
     client_formats: Vec<(u32, u64)>,
+    /// Set while the output shows HDR.
+    hdr: Option<Hdr>,
 }
 
 impl GpuPainter {
@@ -285,7 +350,61 @@ impl GpuPainter {
             scratch: Vec::new(),
             error: None,
             client_formats,
+            hdr: None,
         })
+    }
+
+    /// Switches HDR output on (frames compose into a half-float buffer and
+    /// are encoded as PQ into scan-out targets of `scanout` format, which
+    /// the caller creates) or off. Changing only the encoding re-encodes
+    /// the whole frame.
+    pub fn set_hdr(&mut self, encoding: Option<HdrEncoding>, scanout: Format) -> io::Result<()> {
+        let Some(encoding) = encoding else {
+            if self.hdr.take().is_some() {
+                self.invalidate_targets();
+            }
+            return Ok(());
+        };
+        if let Some(hdr) = self.hdr.as_mut()
+            && hdr.scanout == scanout
+        {
+            if hdr.encoding != encoding {
+                hdr.encoding = encoding;
+                // The scan-out images must be encoded again; the composed
+                // frame itself is unchanged unless colour-managed surfaces
+                // depend on the new white or peak.
+                hdr.compose.fresh = true;
+                for target in &mut self.targets {
+                    target.fresh = true;
+                }
+            }
+            return Ok(());
+        }
+        let image = self
+            .device
+            .create_image(self.size.0, self.size.1, Format::Abgr16161616f)?;
+        let pipelines = HdrPipelines::new(&self.device, scanout)?;
+        self.hdr = Some(Hdr {
+            encoding,
+            compose: Target { image, fresh: true },
+            pipelines,
+            scanout,
+            encode: Vec::new(),
+        });
+        self.invalidate_targets();
+        Ok(())
+    }
+
+    pub fn hdr_active(&self) -> bool {
+        self.hdr.is_some()
+    }
+
+    /// Where draws go this frame: the HDR buffer, or the selected target.
+    fn compose_image(&self) -> &Image {
+        match &self.hdr {
+            Some(hdr) => &hdr.compose.image,
+            None => &self.targets[self.current].image,
+        }
     }
 
     pub fn device(&self) -> &Device {
@@ -321,9 +440,12 @@ impl GpuPainter {
 
     /// Adds a target that is only read back (tests, captures).
     pub fn add_offscreen_target(&mut self) -> io::Result<()> {
-        let image = self
-            .device
-            .create_image(self.size.0, self.size.1, Format::Argb8888)?;
+        self.add_offscreen_target_in(Format::Argb8888)
+    }
+
+    /// [`Self::add_offscreen_target`] in `format` (10-bit for HDR tests).
+    pub fn add_offscreen_target_in(&mut self, format: Format) -> io::Result<()> {
+        let image = self.device.create_image(self.size.0, self.size.1, format)?;
         self.targets.push(Target { image, fresh: true });
         Ok(())
     }
@@ -339,6 +461,9 @@ impl GpuPainter {
         for target in &mut self.targets {
             target.fresh = true;
         }
+        if let Some(hdr) = self.hdr.as_mut() {
+            hdr.compose.fresh = true;
+        }
         self.history.clear();
     }
 
@@ -352,8 +477,13 @@ impl GpuPainter {
     }
 
     /// Reads a target back (blocking): for tests and diagnostics.
+    /// An HDR target is converted back to sRGB.
     pub fn read_target(&self, index: usize) -> io::Result<Vec<u32>> {
-        self.device.read_pixels(&self.targets[index].image)
+        let mut pixels = self.device.read_pixels(&self.targets[index].image)?;
+        if let Some(hdr) = &self.hdr {
+            decode_pq_pixels(&mut pixels, hdr.encoding.sdr_white_nits);
+        }
+        Ok(pixels)
     }
 
     /// Starts a frame: uploads changed surfaces and the glass cache, and
@@ -395,8 +525,20 @@ impl GpuPainter {
                 }
             }
         }
-        self.history.push_front(damage);
+        self.history.push_front(damage.clone());
         self.history.truncate(self.targets.len());
+        // With HDR the buffer drawn into is always current (it is the only
+        // one), so only this frame's damage is drawn; the scan-out image
+        // catches up in the encode pass.
+        if let Some(hdr) = self.hdr.as_mut() {
+            hdr.encode = composed;
+            composed = if std::mem::take(&mut hdr.compose.fresh) {
+                hdr.encode = vec![full];
+                vec![full]
+            } else {
+                damage
+            };
+        }
         // Acquire foreign client dma-bufs that intersect this frame's damage
         // before opening the rendering pass, avoiding a mid-pass suspend.
         for layer in layers {
@@ -421,11 +563,7 @@ impl GpuPainter {
                 frame.prepare_sample(image);
             }
         }
-        frame.render(
-            &self.targets[self.current].image,
-            (0, 0, self.size.0, self.size.1),
-            None,
-        );
+        frame.render(self.compose_image(), (0, 0, self.size.0, self.size.1), None);
         self.frame = Some(frame);
         self.clip = full;
         Ok(composed)
@@ -441,6 +579,23 @@ impl GpuPainter {
         if let Some(error) = self.error.take() {
             drop(frame);
             return Err(error);
+        }
+        let mut frame = frame;
+        if let Some(hdr) = &self.hdr {
+            let (width, height) = self.size;
+            frame.render(
+                &self.targets[self.current].image,
+                (0, 0, width, height),
+                None,
+            );
+            frame.scissor(0, 0, width, height);
+            let encoding = hdr.encoding;
+            for rect in &hdr.encode {
+                let mut push = self.base(*rect);
+                push.params = [encoding.sdr_white_nits, 0.0, 0.0, 0.0];
+                push.extra = [encoding.gains[0], encoding.gains[1], encoding.gains[2], 0.0];
+                frame.draw(&hdr.pipelines.encode, &[&hdr.compose.image], &push.bytes());
+            }
         }
         let fence = frame.submit()?;
         self.evict();
@@ -471,6 +626,9 @@ impl GpuPainter {
         self.frame = None;
         for target in &mut self.targets {
             target.fresh = true;
+        }
+        if let Some(hdr) = self.hdr.as_mut() {
+            hdr.compose.fresh = true;
         }
         // Its uploads never ran, so no cached texture can be trusted.
         self.surfaces.clear();
@@ -690,11 +848,15 @@ impl GpuPainter {
         let Some(frame) = self.frame.as_mut() else {
             return;
         };
-        let pipeline = match pipe {
-            Pipe::Solid => &self.pipelines.solid,
-            Pipe::Texture => &self.pipelines.texture,
-            Pipe::Opaque => &self.pipelines.opaque,
-            Pipe::Glass => &self.pipelines.glass,
+        let pipeline = match (&self.hdr, pipe) {
+            (None, Pipe::Solid) => &self.pipelines.solid,
+            (None, Pipe::Texture) => &self.pipelines.texture,
+            (None, Pipe::Opaque) => &self.pipelines.opaque,
+            (None, Pipe::Glass) => &self.pipelines.glass,
+            (Some(hdr), Pipe::Solid) => &hdr.pipelines.solid,
+            (Some(hdr), Pipe::Texture) => &hdr.pipelines.texture,
+            (Some(hdr), Pipe::Opaque) => &hdr.pipelines.opaque,
+            (Some(hdr), Pipe::Glass) => &hdr.pipelines.glass,
         };
         let bytes = push.bytes();
         frame.draw(pipeline, textures, &bytes);
@@ -840,6 +1002,7 @@ impl GpuPainter {
                 radius,
                 fallback,
                 scaled,
+                layer.color.filter(|color| !color.is_srgb()),
             );
             self.imports.insert(address, import);
             return;
@@ -860,6 +1023,7 @@ impl GpuPainter {
             radius,
             fallback,
             scaled,
+            layer.color.filter(|color| !color.is_srgb()),
         );
         self.surfaces.insert(key, surface);
     }
@@ -875,10 +1039,40 @@ impl GpuPainter {
         radius: u32,
         fallback: u32,
         scaled: bool,
+        color: Option<SurfaceColor>,
     ) {
         let mut push = self.base(rect);
         let radius = radius.min(rect.width / 2).min(rect.height / 2) as f32;
         let mut flags = if argb { 0 } else { 1 };
+        if let Some(color) = color {
+            flags |= 16;
+            let (white, headroom) = match &self.hdr {
+                Some(hdr) => {
+                    let white = hdr.encoding.sdr_white_nits;
+                    let peak = hdr.encoding.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
+                    (white, (peak / white).max(1.0))
+                }
+                None => (SDR_WHITE_NITS, 1.0),
+            };
+            push.extra2 = [
+                match color.transfer {
+                    Transfer::Srgb => 0.0,
+                    Transfer::Pq => 1.0,
+                    Transfer::Linear => 2.0,
+                    Transfer::Gamma22 => 3.0,
+                    Transfer::Bt1886 => 4.0,
+                },
+                match color.primaries {
+                    ColorPrimaries::Srgb => 0.0,
+                    ColorPrimaries::Bt2020 => 1.0,
+                    ColorPrimaries::DisplayP3 => 2.0,
+                },
+                white,
+                0.0,
+            ];
+            // Set below with the flags; the content's peak and headroom.
+            push.params = [0.0, color.max_nits as f32, headroom, 0.0];
+        }
         if scaled {
             flags |= 4;
         }
@@ -887,7 +1081,7 @@ impl GpuPainter {
         }
         push.radii = [0.0, 0.0, radius, radius];
         push.color = color4(fallback);
-        push.params = [flags as f32, 0.0, 0.0, 0.0];
+        push.params[0] = flags as f32;
         let shown = (
             buffer.0.min(image.width().saturating_sub(offset.0)),
             buffer.1.min(image.height().saturating_sub(offset.1)),
@@ -1124,7 +1318,10 @@ impl GpuPainter {
         let Some(frame) = self.frame.as_mut() else {
             return;
         };
-        let target = &self.targets[self.current].image;
+        let target = match &self.hdr {
+            Some(hdr) => &hdr.compose.image,
+            None => &self.targets[self.current].image,
+        };
         let first = &self.blur[pair].image;
         let second = self.blur_scratch.as_ref().expect("ensured by the caller");
         // Down to the small image, straight from what is drawn so far.
@@ -1389,6 +1586,26 @@ impl crate::desktop::Backend for OffscreenBackend {
     }
 }
 
+/// Converts 10-bit PQ scan-out words (`XRGB2101010`, BT.2020) back to
+/// sRGB `XRGB8888` with `sdr_white_nits` as white: for captures only.
+fn decode_pq_pixels(pixels: &mut [u32], sdr_white_nits: f32) {
+    use crystal_renderer::color::{Primaries, linear_to_srgb, pq_to_nits};
+    let to_srgb = Primaries::BT2020.conversion_to(&Primaries::SRGB);
+    // 1024 entries per channel: the PQ curve is costly, the matrix is not.
+    let nits: Vec<f64> = (0..1024)
+        .map(|code| pq_to_nits(f64::from(code) / 1023.0) / f64::from(sdr_white_nits))
+        .collect();
+    for pixel in pixels {
+        let channel = |shift: u32| nits[((*pixel >> shift) & 1023) as usize];
+        let rgb = [channel(20), channel(10), channel(0)];
+        let out = to_srgb.map(|row| {
+            let value = row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2];
+            (linear_to_srgb(value.clamp(0.0, 1.0)) * 255.0).round() as u32
+        });
+        *pixel = 0xff00_0000 | (out[0] << 16) | (out[1] << 8) | out[2];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1429,6 +1646,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         }
     }
 
@@ -1716,6 +1934,140 @@ mod tests {
         assert_eq!(gpu_backend.gpu.imports.len(), 1);
     }
 
+    /// HDR output shows the desktop as SDR would: the frame decoded from
+    /// its 10-bit PQ target matches the software renderer, on a full frame
+    /// and on a partial one.
+    #[test]
+    fn hdr_output_encodes_the_desktop_as_pq() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (480, 320);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
+        gpu.set_hdr(
+            Some(HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: Some(600.0),
+                gains: [1.0; 3],
+            }),
+            Format::Xrgb2101010,
+        )
+        .unwrap();
+        assert!(gpu.hdr_active());
+        let mut gpu_backend = OffscreenBackend::new(gpu);
+        let mut software_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut on_gpu = DesktopState::new(w, h);
+        let mut on_cpu = DesktopState::new(w, h);
+        for window_x in [100, 140] {
+            on_cpu.set_layers(scene(w, h, window_x));
+            on_gpu.set_layers(scene(w, h, window_x));
+            on_cpu.render(&mut software_backend).unwrap();
+            on_gpu.render(&mut gpu_backend).unwrap();
+            let (mean, far, worst) = compare(
+                software_backend.framebuffer(),
+                &gpu_backend.gpu.read_target(0).unwrap(),
+            );
+            eprintln!(
+                "window at {window_x}: mean {mean:.3}, {:.3}% far, worst {worst}",
+                far * 100.0
+            );
+            assert!(mean < 1.5, "mean difference {mean}");
+            assert!(far < 0.01, "{:.2}% far", far * 100.0);
+        }
+        // Night Light in HDR warms the encoded frame, not the composed one.
+        gpu_backend
+            .gpu
+            .set_hdr(
+                Some(HdrEncoding {
+                    sdr_white_nits: 203.0,
+                    peak_nits: Some(600.0),
+                    gains: [1.0, 0.8, 0.5],
+                }),
+                Format::Xrgb2101010,
+            )
+            .unwrap();
+        on_gpu.set_layers(scene(w, h, 140));
+        on_gpu.render(&mut gpu_backend).unwrap();
+        let warm = gpu_backend.gpu.read_target(0).unwrap();
+        let neutral = software_backend.framebuffer();
+        let blue = |pixels: &[u32]| pixels.iter().map(|p| u64::from(p & 0xff)).sum::<u64>();
+        let red = |pixels: &[u32]| {
+            pixels
+                .iter()
+                .map(|p| u64::from((p >> 16) & 0xff))
+                .sum::<u64>()
+        };
+        assert!(blue(&warm) * 10 < blue(neutral) * 9, "blue is reduced");
+        assert!(red(&warm) * 100 > red(neutral) * 97, "red is kept");
+    }
+
+    /// A PQ surface on an SDR output: reference white maps to white,
+    /// darker levels follow sRGB, and highlights above it compress.
+    #[test]
+    fn pq_surfaces_are_converted_on_sdr_outputs() {
+        use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
+        use crystal_renderer::color::{linear_to_srgb, nits_to_pq};
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (4, 1);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let level = |nits: f64| (nits_to_pq(nits) * 255.0).round() as u32;
+        let grey = |code: u32| 0xff00_0000 | (code << 16) | (code << 8) | code;
+        let pixels = [50.0, 100.0, 203.0, 4000.0].map(|nits| grey(level(nits)));
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let mut window = layer(
+            1,
+            LayerKind::Wallpaper,
+            full,
+            pixels.to_vec(),
+            false,
+            vec![],
+        );
+        window.color = Some(SurfaceColor {
+            transfer: Transfer::Pq,
+            primaries: ColorPrimaries::Srgb,
+            max_nits: 4000,
+        });
+        let glass = GlassCache::default();
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass)
+            .unwrap();
+        gpu.set_clip(full);
+        gpu.window(&window, (w, h), 0, 0);
+        gpu.finish().unwrap();
+        let out = gpu.read_target(0).unwrap();
+        let channel = |index: usize| out[index] & 0xff;
+        let expect = |nits: f64| (linear_to_srgb(nits / 203.0) * 255.0).round() as i64;
+        for (index, nits) in [(0, 50.0), (1, 100.0)] {
+            let got = i64::from(channel(index));
+            assert!(
+                (got - expect(nits)).abs() <= 6,
+                "{nits} cd/m² became {got}, expected about {}",
+                expect(nits)
+            );
+        }
+        assert!(channel(2) >= 230, "reference white stays near white");
+        assert!(
+            channel(3) >= channel(2),
+            "highlights are not darker than white"
+        );
+    }
+
     /// A draw whose texture changed this frame closes and reopens the
     /// rendering pass for its layout transition; the damage clip must
     /// survive that. Otherwise a translucent window outside the damage is
@@ -1949,6 +2301,7 @@ mod shader_tests {
             "glass.frag",
             "downsample.frag",
             "blur.frag",
+            "encode.frag",
         ] {
             let status = std::process::Command::new("glslc")
                 .args(["--target-env=vulkan1.3", "-O", "-o"])
@@ -2014,6 +2367,7 @@ mod bench {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         }
     }
 

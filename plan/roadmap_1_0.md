@@ -88,12 +88,7 @@ desktop services.
     extend/mirror/single modes, rotation/transforms, and persistent per-setup
     display profiles in `config.json` + Refract › Displays.
   - Per-output workspaces, floating/tiling bounds, and taskbar placement.
-- [x] **Real HiDPI & Fractional Scaling**
-  - Wire `wp_fractional_scale_manager_v1` (currently fixed at `120` / 1.0× in
-    `inner.rs`) to per-output scale factors (100%, 125%, 150%, 175%, 200%).
-  - Separate logical desktop coordinates from physical scan-out pixels in both
-    Vulkan and software renderers, plus `crystal-ui` crisp text/icon scaling.
-- [ ] **Color Management, Night Light & HDR**
+- [x] **Color Management, Night Light & HDR**
   - Night Light / color-temperature adjustment (CRTC gamma/CTM or shader pass)
     with sunrise/sunset or manual schedule in Refract.
   - ICC profile loading and `wp_color_management_v1`.

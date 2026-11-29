@@ -146,7 +146,15 @@ and where it matters, how the setting saves energy.
 
 ### Displays
 - **Brightness** slider (shared with Quick Settings), **Night light** with
-  **Warmth** and **Schedule** (Sunset to sunrise, custom, manual) when on.
+  **Warmth** and **Schedule** (Sunset to sunrise, Custom, Manual) when on.
+  Custom adds **From** and **To**; Sunset to sunrise shows today's times
+  from the time zone's coordinates. Footnote: the display applies it, so it
+  costs nothing while the screen is still.
+- **HDR** switch, shown when the display's EDID accepts HDR10, and
+  **SDR content brightness** (120, 160, 203, 250, 300 cd/m²) when on.
+  **Color profile** lists installed ICC profiles and None (sRGB). Footnote:
+  the display's name; HDR needs the Automatic renderer and switches
+  immediately.
 - **Resolution**, **Scale**, **Refresh rate** (60 or 120 Hz), **Turn off
   screen**. Footnote: Crystal draws only when something changes, so a high
   refresh rate costs energy only while things move.
@@ -321,7 +329,7 @@ the chooser holds one preview of at most 440×280 pixels. The Wallpaper page's
 hero shows a thumbnail of a custom wallpaper, held only while that page is
 shown.
 
-Preferences with no native consumer (Night light, refresh rate switching,
+Preferences with no native consumer (refresh rate switching,
 multi-screen, per-app battery usage, account administration,
 firewall/encryption/permission records, and system locale) are either saved for
 later use or shown as unavailable. Storage queries filesystem capacity

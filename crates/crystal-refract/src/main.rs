@@ -43,6 +43,80 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 config.accent = args.next().ok_or("--accent requires system or #RRGGBB")?;
                 changed = true;
             }
+            "--night-light" | "--hdr" => {
+                let value = match args.next().as_deref() {
+                    Some(value @ ("on" | "off")) => value.to_owned(),
+                    _ => return Err(format!("{argument} requires on or off").into()),
+                };
+                config
+                    .preferences
+                    .insert(argument[2..].replace('-', "_"), value);
+                changed = true;
+            }
+            "--night-light-warmth" => {
+                let warmth = args
+                    .next()
+                    .ok_or("--night-light-warmth requires 0..=100")?
+                    .parse::<u8>()?
+                    .min(100);
+                config
+                    .preferences
+                    .insert("night_light_warmth".into(), warmth.to_string());
+                changed = true;
+            }
+            "--night-light-schedule" => {
+                let schedule = match args.next().as_deref() {
+                    Some("sunset") => crystal_config::NIGHT_LIGHT_SCHEDULES[0],
+                    Some("custom") => crystal_config::NIGHT_LIGHT_SCHEDULES[1],
+                    Some("manual") => crystal_config::NIGHT_LIGHT_SCHEDULES[2],
+                    _ => {
+                        return Err(
+                            "--night-light-schedule requires sunset, custom, or manual".into()
+                        );
+                    }
+                };
+                config
+                    .preferences
+                    .insert("night_light_schedule".into(), schedule.into());
+                changed = true;
+            }
+            "--night-light-from" | "--night-light-to" => {
+                let value = args.next().unwrap_or_default();
+                let minutes = crystal_config::parse_clock(&value)
+                    .ok_or_else(|| format!("{argument} requires HH:MM (24-hour)"))?;
+                config.preferences.insert(
+                    argument[2..].replace('-', "_"),
+                    crystal_config::format_clock(minutes),
+                );
+                // A time only matters on the custom schedule.
+                config.preferences.insert(
+                    "night_light_schedule".into(),
+                    crystal_config::NIGHT_LIGHT_SCHEDULES[1].into(),
+                );
+                changed = true;
+            }
+            "--color-profile" => {
+                let value = args
+                    .next()
+                    .ok_or("--color-profile requires an ICC file or none")?;
+                if value == "none" {
+                    config.preferences.remove("color_profile");
+                } else {
+                    let path = std::fs::canonicalize(&value)
+                        .map_err(|error| format!("--color-profile {value}: {error}"))?;
+                    let bytes = std::fs::read(&path)?;
+                    crystal_renderer::color::parse_icc(&bytes)
+                        .map_err(|error| format!("--color-profile {value}: {error}"))?;
+                    let path = path.to_str().ok_or("--color-profile path is not UTF-8")?;
+                    if path.len() > 512 {
+                        return Err("--color-profile path is longer than 512 bytes".into());
+                    }
+                    config
+                        .preferences
+                        .insert("color_profile".into(), path.into());
+                }
+                changed = true;
+            }
             "--blur" => {
                 config.blur = args
                     .next()
@@ -226,7 +300,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--show" => {}
             "--help" | "-h" => {
                 println!(
-                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--keyboard-layout LAYOUTS] [--keyboard-variant VARIANTS] [--keyboard-options OPTIONS] [--keyboard-model MODEL] [--keyboard-per-window on|off] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
+                    "crystal-refract [--show] [--check-updates-notify] [--accent system|#RRGGBB] [--wallpaper aurora|midnight|dusk|ember|snow|nebula|FILE.png|--clear-wallpaper] [--wallpaper-schedule on|off] [--add-wallpaper-rule [NAME@]season:S|holiday:H[:day|week|month|month_until_day_after]|date:MM-DD..MM-DD|time:HH:MM..HH:MM WALLPAPER] [--remove-wallpaper-rule NAME|INDEX] [--clear-wallpaper-rules] [--import-wallpapers DIR] [--blur 0..=64] [--animations on|off] [--night-light on|off] [--night-light-warmth 0..=100] [--night-light-schedule sunset|custom|manual] [--night-light-from HH:MM] [--night-light-to HH:MM] [--hdr on|off] [--color-profile FILE.icc|none] [--keyboard-layout LAYOUTS] [--keyboard-variant VARIANTS] [--keyboard-options OPTIONS] [--keyboard-model MODEL] [--keyboard-per-window on|off] [--wifi on|off] [--bluetooth on|off] [--do-not-disturb on|off] [--power-saver on|off] [--volume 0..=100] [--brightness 5..=100] [--banner-seconds 3|5|8] [--notifications APP on|off]"
                 );
                 return Ok(());
             }

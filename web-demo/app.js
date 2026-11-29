@@ -1846,7 +1846,7 @@ S.cfg = {
   airplane: false, vpn: false, metered: false, ethernet: false,
   mute: false, balance: 50, out: 'speakers', inp: 'mic', inVol: 70, micMute: false, appMusic: 80, appBrowser: 100, profile: 'duplex', alert: 'crystal', volFeedback: true, monoAudio: false,
   previews: 'always', dndSched: false, dndFrom: '22:00', dndTo: '07:00', appNotif: { onyx: true, lattice: true, refract: true, beryl: true, system: true },
-  night: false, nightTemp: 40, nightSched: 'sunset', refresh: '60', renderer: 'auto',
+  night: false, nightTemp: 50, nightSched: 'sunset', nightFrom: '20:00', nightTo: '07:00', hdr: false, sdrWhite: '203', iccProfile: 'none', refresh: '60', renderer: 'auto',
   textSize: '100', contrast: false, bold: false, pointer: 'normal', sticky: false,
   chargeLimit: true, autoSaver: '15',
   layout: 'us', repeat: 60, delay: 40, capsAs: 'caps', rightAltSuper: true,
@@ -1921,7 +1921,14 @@ function morePages(id) {
     display: () => { const r = R(); return group(
         `<div class="prow stack-row"><span class="lbl">Brightness</span><div class="slider-row">${svg('sun')}<input type="range" class="ref-range" data-set="bright" aria-label="Brightness" min="5" max="100" value="${S.bright}" /></div></div>`
         + row('Night light', cfgSw(id, 'night', 'Night light'), 'Warmer colours in the evening')
-        + (S.cfg.night ? `<div class="prow stack-row"><span class="lbl">Warmth</span>${cfgRange(id, 'nightTemp', 'Night light warmth')}</div>` + row('Schedule', cfgSel(id, 'nightSched', 'Night light schedule', [['sunset', 'Sunset to sunrise'], ['custom', '22:00 to 07:00'], ['manual', 'Manual']])) : ''))
+        + (S.cfg.night ? `<div class="prow stack-row"><span class="lbl">Warmth</span>${cfgRange(id, 'nightTemp', 'Night light warmth')}</div>` + row('Schedule', cfgSel(id, 'nightSched', 'Night light schedule', [['sunset', 'Sunset to sunrise'], ['custom', 'Custom'], ['manual', 'Manual']]))
+          + (S.cfg.nightSched === 'custom' ? row('From', cfgSel(id, 'nightFrom', 'Night light from', ['18:00', '19:00', '20:00', '21:00', '22:00', '23:00'].map(t => [t, t]))) + row('To', cfgSel(id, 'nightTo', 'Night light to', ['05:00', '06:00', '07:00', '08:00', '09:00'].map(t => [t, t])))
+            : S.cfg.nightSched === 'sunset' ? row('Today', val('Sunset 16:52 · Sunrise 07:48')) : row('While on', val('Always warm'))) : ''),
+        'Night light warms the screen in the evening. The display applies it, so it costs nothing while the screen is still; Crystal wakes only when the schedule changes.')
+      + group(row('HDR', cfgSw(id, 'hdr', 'HDR'))
+        + (S.cfg.hdr ? row('SDR content brightness', cfgSel(id, 'sdrWhite', 'SDR content brightness', [['120', '120 cd/m²'], ['160', '160 cd/m²'], ['203', '203 cd/m² (standard)'], ['250', '250 cd/m²'], ['300', '300 cd/m²']])) : '')
+        + row('Color profile', cfgSel(id, 'iccProfile', 'Color profile', [['none', 'None (sRGB)'], ['studio', 'Studio Display']])),
+        'Crystal HDR: HDR needs a display that accepts HDR10 and the Automatic renderer; it switches immediately. A color profile’s calibration is loaded into the display; add profiles to ~/.local/share/icc.')
       + group(row('Resolution', `<select class="ref-select" id="rr-${id}" data-set="res" aria-label="Resolution">${Object.entries(RES).map(([k, v]) => `<option value="${k}" ${S.res === k ? 'selected' : ''}>${v.label} · ${v.phys[0]}×${v.phys[1]}</option>`).join('')}</select>`)
         + row('Scale', val(`${r.scale * 100}% · looks like ${r.w}×${r.h}`))
         + row('Refresh rate', cfgSel(id, 'refresh', 'Refresh rate', [['60', '60 Hz'], ['120', '120 Hz']]))

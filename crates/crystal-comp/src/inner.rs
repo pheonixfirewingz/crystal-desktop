@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod color_management;
+pub use color_management::OutputDescription;
+
 const MAX_OBJECTS: usize = 4096;
 /// Client id of the trusted shell connection.
 const SHELL_CLIENT: u64 = u64::MAX;
@@ -60,6 +63,7 @@ const GLOBAL_LINUX_DRM_SYNCOBJ: u32 = 28;
 const GLOBAL_A11Y_PROVIDER: u32 = 29;
 /// `crystal_a11y_consumer_v1`: announced only on consumer connections.
 const GLOBAL_A11Y_CONSUMER: u32 = 30;
+const GLOBAL_COLOR_MANAGER: u32 = 31;
 /// `zwp_linux_dmabuf_v1` version 4 adds format feedback; 3 lists formats.
 const LINUX_DMABUF_VERSION: u32 = 4;
 /// Client dma-bufs are capped like SHM buffers.
@@ -720,6 +724,9 @@ pub struct SurfaceSnapshot {
     /// input everywhere. Firefox gives its content subsurface an empty
     /// region so clicks reach the GTK window under it.
     pub input_region: Option<InputRegion>,
+    /// The committed `wp_color_management_surface_v1` description;
+    /// `None` is sRGB.
+    pub color: Option<crate::desktop::SurfaceColor>,
 }
 
 /// Rectangles `(x, y, width, height)` a surface takes input in.
@@ -1569,6 +1576,18 @@ impl InnerServer {
     /// numerator `scale_120` (`120` = 1.0×). Window management, shell layout,
     /// and client configures use the derived logical size; `wl_output.mode`
     /// reports the physical size and `wp_fractional_scale_v1` reports `scale_120`.
+    /// Publishes the output's colour description (`wp_color_management_v1`)
+    /// and tells clients when it changed.
+    pub fn set_output_color(&self, description: OutputDescription) {
+        let mut color = self.gpu.color.lock().unwrap();
+        if color.1 == description {
+            return;
+        }
+        *color = (color.0 + 1, description);
+        drop(color);
+        self.bell.ring_clients();
+    }
+
     pub fn set_output_geometry(&self, phys_w: u32, phys_h: u32, scale_120: u32) {
         let scale_120 = scale_120.max(120);
         let phys_packed = (u64::from(phys_w) << 32) | u64::from(phys_h);
@@ -3655,6 +3674,18 @@ enum Object {
     FractionalScale {
         surface: u32,
     },
+    ColorManager,
+    ColorOutput,
+    ColorSurface {
+        surface: u32,
+    },
+    ColorFeedback {
+        surface: u32,
+    },
+    ColorParams(Box<color_management::Params>),
+    ImageDescription {
+        description: Option<color_management::Description>,
+    },
     SinglePixelBufferManager,
     SinglePixelBuffer {
         pixel: u32,
@@ -3771,6 +3802,12 @@ fn object_interface(object: &Object) -> &'static str {
         Object::ToplevelDrag { .. } => "xdg_toplevel_drag_v1",
         Object::FractionalScaleManager => "wp_fractional_scale_manager_v1",
         Object::FractionalScale { .. } => "wp_fractional_scale_v1",
+        Object::ColorManager => "wp_color_manager_v1",
+        Object::ColorOutput => "wp_color_management_output_v1",
+        Object::ColorSurface { .. } => "wp_color_management_surface_v1",
+        Object::ColorFeedback { .. } => "wp_color_management_surface_feedback_v1",
+        Object::ColorParams(_) => "wp_image_description_creator_params_v1",
+        Object::ImageDescription { .. } => "wp_image_description_v1",
         Object::SinglePixelBufferManager => "wp_single_pixel_buffer_manager_v1",
         Object::CursorShapeManager { .. } => "wp_cursor_shape_manager_v1",
         Object::CursorShapeDevice { .. } => "wp_cursor_shape_device_v1",
@@ -3953,6 +3990,9 @@ struct GpuShared {
     replaced: Arc<AtomicU64>,
     /// The compositor no longer reads dma-bufs replaced up to this.
     released: Arc<AtomicU64>,
+    /// The output's `wp_color_management_v1` description and a generation
+    /// bumped when it changes.
+    color: Arc<Mutex<(u64, OutputDescription)>>,
 }
 
 struct DmabufSupport {
@@ -4009,6 +4049,12 @@ struct ClientContext<'a> {
     feedback_queue: Vec<(u32, u32, u64)>,
     /// Committed `xdg_toplevel_icon_v1` icons per toplevel surface.
     toplevel_icons: HashMap<u32, Arc<WindowIcon>>,
+    /// Committed `wp_color_management_surface_v1` descriptions per surface.
+    surface_colors: HashMap<u32, crate::desktop::SurfaceColor>,
+    /// Descriptions set (or unset: `None`) for the next commit.
+    pending_surface_colors: HashMap<u32, Option<crate::desktop::SurfaceColor>>,
+    /// The output description generation last sent.
+    last_color_generation: u64,
     output_size: &'a AtomicU64,
     physical_output_size: &'a AtomicU64,
     output_scale_120: &'a AtomicU32,
@@ -4117,6 +4163,9 @@ fn serve_client(
         feedback_requests: HashMap::new(),
         feedback_queue: Vec::new(),
         toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        last_color_generation: 0,
         output_size: &output_size,
         physical_output_size: &physical_output_size,
         output_scale_120: &output_scale_120,
@@ -4140,6 +4189,7 @@ fn serve_client(
         a11y: a11y_conn,
         wake_peers: false,
     };
+    context.last_color_generation = context.gpu.color.lock().unwrap().0;
     let waker = bell.register(client_id)?;
     // Unregister on every exit path, then wake peers for the cleanup below.
     struct Departure<'a>(&'a Bell, u64);
@@ -4662,6 +4712,11 @@ fn dispatch(
                 (GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1") if version == 1 => {
                     Object::FractionalScaleManager
                 }
+                (GLOBAL_COLOR_MANAGER, "wp_color_manager_v1")
+                    if version == color_management::MANAGER_VERSION =>
+                {
+                    Object::ColorManager
+                }
                 (GLOBAL_SINGLE_PIXEL_BUFFER, "wp_single_pixel_buffer_manager_v1")
                     if version == 1 =>
                 {
@@ -4790,6 +4845,9 @@ fn dispatch(
                     context.output_scale_120.load(Ordering::Acquire),
                     *version,
                 )?,
+                Some(Object::ColorManager) => {
+                    color_management::send_capabilities(connection, id, context)?;
+                }
                 Some(Object::Presentation) => {
                     connection.send(
                         id,
@@ -4959,6 +5017,8 @@ fn dispatch(
                 let id = message.sender_id;
                 objects.remove(&id);
                 context.toplevel_icons.remove(&id);
+                context.surface_colors.remove(&id);
+                context.pending_surface_colors.remove(&id);
                 context.pending_input_regions.remove(&id);
                 context.input_regions.remove(&id);
                 // Its content updates can no longer be shown.
@@ -6882,6 +6942,14 @@ fn dispatch(
         | Object::DmabufParams { .. }
         | Object::DmabufFeedback
         | Object::DmabufBuffer(_) => dispatch_dmabuf(connection, objects, message, context)?,
+        Object::ColorManager
+        | Object::ColorOutput
+        | Object::ColorSurface { .. }
+        | Object::ColorFeedback { .. }
+        | Object::ColorParams(_)
+        | Object::ImageDescription { .. } => {
+            color_management::dispatch(connection, objects, message, context)?
+        }
         Object::FractionalScaleManager
         | Object::FractionalScale { .. }
         | Object::SinglePixelBufferManager
@@ -8870,6 +8938,17 @@ fn commit_surface(
             }
         }
     };
+    if let Some(color) = context.pending_surface_colors.remove(&surface_id) {
+        match color {
+            Some(color) => context.surface_colors.insert(surface_id, color),
+            None => context.surface_colors.remove(&surface_id),
+        };
+        if let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+            snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
+        }) {
+            snapshot.color = color;
+        }
+    }
     if let Some(region) = context.pending_input_regions.remove(&surface_id) {
         match region {
             Some(region) => context.input_regions.insert(surface_id, region),
@@ -9621,6 +9700,7 @@ fn commit_buffer(
             None
         },
         input_region: shown_input_region(context, surface_id),
+        color: context.surface_colors.get(&surface_id).copied(),
     };
     let inserted = if let Some(old) = surfaces
         .iter_mut()
@@ -9790,6 +9870,11 @@ fn announce_globals(
         (GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1", 1),
         (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1", 1),
         (GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1", 1),
+        (
+            GLOBAL_COLOR_MANAGER,
+            "wp_color_manager_v1",
+            color_management::MANAGER_VERSION,
+        ),
         (
             GLOBAL_SINGLE_PIXEL_BUFFER,
             "wp_single_pixel_buffer_manager_v1",
@@ -11172,6 +11257,11 @@ fn send_pending_output(
     objects: &mut HashMap<u32, Object>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
+    let (color_generation, color) = *context.gpu.color.lock().unwrap();
+    if color_generation != context.last_color_generation {
+        context.last_color_generation = color_generation;
+        color_management::send_output_changed(connection, objects, &color)?;
+    }
     let size = context.output_size.load(Ordering::Acquire);
     let phys_size = context.physical_output_size.load(Ordering::Acquire);
     let scale_120 = context.output_scale_120.load(Ordering::Acquire);
@@ -11782,7 +11872,7 @@ mod a11y_tests;
 #[cfg(test)]
 mod tests {
     /// Globals every client sees (the shell and dma-buf add one each).
-    const PUBLIC_GLOBALS: usize = 26;
+    const PUBLIC_GLOBALS: usize = 27;
     use super::*;
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -12329,6 +12419,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -12540,6 +12631,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         });
         server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
         server.forward_input(InputEvent::PointerButton {
@@ -12596,6 +12688,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -12729,6 +12822,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         // Window 3 is stacked above window 2 and covers its right border.
         let surfaces = vec![surface(2, 100), surface(3, 305)];
@@ -12960,6 +13054,7 @@ mod tests {
                 client_decorated: false,
                 icon: None,
                 input_region: None,
+                color: None,
             },
             SurfaceSnapshot {
                 client_id: 82,
@@ -12992,6 +13087,7 @@ mod tests {
                 client_decorated: false,
                 icon: None,
                 input_region: None,
+                color: None,
             },
         ]));
         let presentation = Arc::new(AtomicU64::new(0));
@@ -13356,6 +13452,9 @@ mod tests {
             feedback_requests: HashMap::new(),
             feedback_queue: Vec::new(),
             toplevel_icons: HashMap::new(),
+            surface_colors: HashMap::new(),
+            pending_surface_colors: HashMap::new(),
+            last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
             output_scale_120: &AtomicU32::new(120),
@@ -13448,6 +13547,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         }]));
         let server_shared = Arc::clone(&shared);
         let input = Arc::new(Mutex::new(InputHub::default()));
@@ -13869,6 +13969,7 @@ mod tests {
                 client_decorated: true,
                 icon: None,
                 input_region: None,
+                color: None,
             }
         }
         let surfaces = Arc::new(Mutex::new(vec![window(82, 200), window(81, 0)]));
@@ -14197,6 +14298,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         }
     }
 
@@ -15240,6 +15342,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         let win2 = SurfaceSnapshot {
             client_id: 2,
@@ -15272,6 +15375,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         let server = test_server(vec![win1, win2]);
         server.set_animations_enabled(false);
@@ -15480,6 +15584,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         let beta = SurfaceSnapshot {
             client_id: 2,
@@ -15512,6 +15617,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         };
         let server = test_server(vec![alpha, beta]);
         server.set_output_size(1280, 720);
@@ -15816,6 +15922,9 @@ mod tests {
             feedback_requests: HashMap::new(),
             feedback_queue: Vec::new(),
             toplevel_icons: HashMap::new(),
+            surface_colors: HashMap::new(),
+            pending_surface_colors: HashMap::new(),
+            last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
             output_scale_120: &AtomicU32::new(120),
@@ -15898,6 +16007,9 @@ mod tests {
             feedback_requests: HashMap::new(),
             feedback_queue: Vec::new(),
             toplevel_icons: HashMap::new(),
+            surface_colors: HashMap::new(),
+            pending_surface_colors: HashMap::new(),
+            last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
             output_scale_120: &AtomicU32::new(120),
@@ -16537,6 +16649,264 @@ mod tests {
         );
         assert!(got_pref_2, "expected wl_surface.preferred_buffer_scale(2)");
 
+        drop(client);
+        let _ = thread.join();
+    }
+
+    /// Runs a client against `serve_client` with or without GPU buffer
+    /// sharing, returning the connection, its globals, and the shared state.
+    /// A test client and the server state it talks to.
+    type ColorClient = (
+        Connection,
+        HashMap<String, u32>,
+        Arc<Mutex<Vec<SurfaceSnapshot>>>,
+        GpuShared,
+        Arc<Bell>,
+        JoinHandle<io::Result<()>>,
+    );
+
+    fn color_client(gpu_renderer: bool) -> ColorClient {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let surfaces = Arc::new(Mutex::new(Vec::new()));
+        let bell = Arc::new(Bell::default());
+        let gpu = GpuShared::default();
+        if gpu_renderer {
+            *gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
+                main_device: 0,
+                formats: vec![(crystal_sys::gpu::Format::Argb8888.fourcc(), 0)],
+                table: memfd().unwrap(),
+                syncobj: None,
+            }));
+        }
+        let shared = ClientShared {
+            bell: Arc::clone(&bell),
+            surfaces: Arc::clone(&surfaces),
+            presentation: Arc::new(AtomicU64::new(0)),
+            presented_at: Arc::new(AtomicU64::new(0)),
+            keymap: Arc::new(Mutex::new(None)),
+            output_size: Arc::new(AtomicU64::new((64u64 << 32) | 64)),
+            physical_output_size: Arc::new(AtomicU64::new((64u64 << 32) | 64)),
+            output_scale_120: Arc::new(AtomicU32::new(120)),
+            input: Arc::new(Mutex::new(InputHub::default())),
+            clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+            theme: Arc::default(),
+            gpu: gpu.clone(),
+            a11y: Arc::default(),
+        };
+        let thread = std::thread::spawn(move || serve_client(server_stream, 7, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS + usize::from(gpu_renderer) {
+            let msg = client.receive().unwrap();
+            let mut r = Reader::new(&msg.body);
+            let name = r.uint().unwrap();
+            globals.insert(r.string().unwrap().to_owned(), name);
+        }
+        (client, globals, surfaces, gpu, bell, thread)
+    }
+
+    fn color_bind(
+        client: &mut Connection,
+        globals: &HashMap<String, u32>,
+        iface: &str,
+        version: u32,
+        id: u32,
+    ) {
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(globals[iface])
+                    .string(iface)
+                    .uint(version)
+                    .uint(id),
+            )
+            .unwrap();
+    }
+
+    /// The manager's capability events, up to `done`.
+    fn color_capabilities(client: &mut Connection, id: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let (mut features, mut tfs, mut primaries) = (Vec::new(), Vec::new(), Vec::new());
+        loop {
+            let msg = client.receive().unwrap();
+            assert_eq!(msg.sender_id, id);
+            let value = || Reader::new(&msg.body).uint().unwrap();
+            match msg.opcode {
+                0 => assert_eq!(value(), 0, "only the perceptual intent"),
+                1 => features.push(value()),
+                2 => tfs.push(value()),
+                3 => primaries.push(value()),
+                4 => return (features, tfs, primaries),
+                other => panic!("unexpected wp_color_manager_v1 event {other}"),
+            }
+        }
+    }
+
+    fn color_sync(client: &mut Connection, callback: u32) -> Vec<Message> {
+        client
+            .send(1, 0, Arguments::new().new_id(callback))
+            .unwrap();
+        let mut events = Vec::new();
+        loop {
+            let msg = client.receive().unwrap();
+            if msg.sender_id == callback && msg.opcode == 0 {
+                return events;
+            }
+            events.push(msg);
+        }
+    }
+
+    /// The previous request was a protocol error: the server hangs up
+    /// before answering a sync.
+    fn color_disconnected(client: &mut Connection, callback: u32) {
+        let _ = client.send(1, 0, Arguments::new().new_id(callback));
+        while let Ok(msg) = client.receive() {
+            assert!(
+                !(msg.sender_id == callback && msg.opcode == 0),
+                "the server accepted an invalid request"
+            );
+        }
+    }
+
+    #[test]
+    fn color_management_describes_the_output_and_hdr_surfaces() {
+        let (mut client, globals, surfaces, gpu, bell, thread) = color_client(true);
+        assert!(globals.contains_key("wp_color_manager_v1"));
+        color_bind(&mut client, &globals, "wp_color_manager_v1", 1, 3);
+        let (features, tfs, primaries) = color_capabilities(&mut client, 3);
+        assert_eq!(features, vec![1, 4, 5]);
+        assert_eq!(tfs, vec![9, 2, 1, 5, 11]);
+        assert_eq!(primaries, vec![1, 6, 9]);
+        color_bind(&mut client, &globals, "wl_compositor", 6, 4);
+        color_bind(&mut client, &globals, "wl_output", 4, 5);
+        color_bind(&mut client, &globals, "wl_shm", 1, 6);
+        client.send(4, 0, Arguments::new().new_id(7)).unwrap();
+        color_sync(&mut client, 100);
+
+        // The SDR output: sRGB, with information.
+        client
+            .send(3, 1, Arguments::new().new_id(8).object(5))
+            .unwrap();
+        client.send(8, 1, Arguments::new().new_id(9)).unwrap();
+        let events = color_sync(&mut client, 101);
+        let ready = events.iter().find(|m| m.sender_id == 9).unwrap();
+        assert_eq!(ready.opcode, 1);
+        let sdr_identity = Reader::new(&ready.body).uint().unwrap();
+        assert_ne!(sdr_identity, 0);
+        client.send(9, 1, Arguments::new().new_id(10)).unwrap();
+        let info = color_sync(&mut client, 102);
+        let info: Vec<_> = info.iter().filter(|m| m.sender_id == 10).collect();
+        assert_eq!(info.last().unwrap().opcode, 0, "info ends with done");
+        let tf = info.iter().find(|m| m.opcode == 5).unwrap();
+        assert_eq!(Reader::new(&tf.body).uint().unwrap(), 9);
+
+        // A BT.2100 PQ surface description, committed with a buffer.
+        client.send(3, 5, Arguments::new().new_id(11)).unwrap();
+        client.send(11, 1, Arguments::new().uint(11)).unwrap();
+        client.send(11, 3, Arguments::new().uint(6)).unwrap();
+        client.send(11, 8, Arguments::new().uint(4000)).unwrap();
+        client.send(11, 0, Arguments::new().new_id(12)).unwrap();
+        client
+            .send(3, 2, Arguments::new().new_id(13).object(7))
+            .unwrap();
+        client
+            .send(13, 1, Arguments::new().object(12).uint(0))
+            .unwrap();
+        let mut file = memfd().unwrap();
+        file.write_all(&[0x80; 4 * 4]).unwrap();
+        client
+            .send_fd(6, 0, Arguments::new().new_id(14).int(16), file.as_fd())
+            .unwrap();
+        client
+            .send(
+                14,
+                0,
+                Arguments::new()
+                    .new_id(15)
+                    .int(0)
+                    .int(2)
+                    .int(2)
+                    .int(8)
+                    .uint(0),
+            )
+            .unwrap();
+        client
+            .send(7, 1, Arguments::new().object(15).int(0).int(0))
+            .unwrap();
+        client.send(7, 6, Arguments::new()).unwrap();
+        let events = color_sync(&mut client, 103);
+        assert!(events.iter().any(|m| m.sender_id == 12 && m.opcode == 1));
+        assert_eq!(
+            surfaces.lock().unwrap()[0].color,
+            Some(crate::desktop::SurfaceColor {
+                transfer: crate::desktop::Transfer::Pq,
+                primaries: crate::desktop::ColorPrimaries::Bt2020,
+                max_nits: 4000,
+            })
+        );
+
+        // The output turns HDR: outputs and feedback hear of it.
+        client
+            .send(3, 3, Arguments::new().new_id(16).object(7))
+            .unwrap();
+        color_sync(&mut client, 108);
+        *gpu.color.lock().unwrap() = (
+            1,
+            OutputDescription {
+                hdr: true,
+                max_nits: Some(800),
+                ..OutputDescription::default()
+            },
+        );
+        bell.ring_clients();
+        // The client thread notices the bell on its own schedule.
+        let mut events = Vec::new();
+        for callback in 200..250 {
+            events.extend(color_sync(&mut client, callback));
+            if events.iter().any(|m| m.sender_id == 16) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(events.iter().any(|m| m.sender_id == 8 && m.opcode == 0));
+        assert!(events.iter().any(|m| m.sender_id == 5 && m.opcode == 2));
+        let preferred = events.iter().find(|m| m.sender_id == 16).unwrap();
+        assert_ne!(Reader::new(&preferred.body).uint().unwrap(), sdr_identity);
+        client.send(16, 1, Arguments::new().new_id(17)).unwrap();
+        client.send(17, 1, Arguments::new().new_id(18)).unwrap();
+        let info = color_sync(&mut client, 105);
+        let tf = info
+            .iter()
+            .find(|m| m.sender_id == 18 && m.opcode == 5)
+            .unwrap();
+        assert_eq!(Reader::new(&tf.body).uint().unwrap(), 11);
+
+        // Unsetting goes back to sRGB at the next commit.
+        client.send(13, 2, Arguments::new()).unwrap();
+        client.send(7, 6, Arguments::new()).unwrap();
+        color_sync(&mut client, 106);
+        assert_eq!(surfaces.lock().unwrap()[0].color, None);
+
+        // Client-made descriptions carry no information.
+        client.send(12, 1, Arguments::new().new_id(19)).unwrap();
+        color_disconnected(&mut client, 107);
+        drop(client);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn software_rendering_offers_only_srgb_color_management() {
+        let (mut client, globals, _, _, _, thread) = color_client(false);
+        color_bind(&mut client, &globals, "wp_color_manager_v1", 1, 3);
+        let (_, tfs, primaries) = color_capabilities(&mut client, 3);
+        assert_eq!(tfs, vec![9, 2]);
+        assert_eq!(primaries, vec![1]);
+        client.send(3, 5, Arguments::new().new_id(4)).unwrap();
+        client.send(4, 1, Arguments::new().uint(11)).unwrap();
+        // PQ is an invalid_tf without the GPU renderer.
+        color_disconnected(&mut client, 5);
         drop(client);
         let _ = thread.join();
     }

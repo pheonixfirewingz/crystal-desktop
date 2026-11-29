@@ -173,7 +173,47 @@ API is used.
   itself.
 - `Ctrl+Alt+F1..F12` switches VTs. A VT switch releases DRM master and input
   and sends key releases, so no key sticks. Exiting, `SIGTERM`, `SIGINT`, or
-  `SIGHUP` restores the console's CRTC, text mode, and keyboard mode.
+  `SIGHUP` restores the console's CRTC, gamma table, text mode, and keyboard
+  mode.
+
+### Color, Night Light, and HDR
+
+Refract › Displays sets these; the compositor applies them live.
+
+- **Night light** warms the white point (5500 K at warmth 0 to 2000 K at
+  100) from sunset to sunrise, on custom hours, or always (Manual). Sunset
+  and sunrise come from the time zone's coordinates in
+  `/usr/share/zoneinfo/zone1970.tab`; there is no location service. It is
+  programmed into the CRTC gamma table, so it costs nothing per frame, and
+  the compositor sleeps until the next schedule change.
+- **Color profile** loads an ICC v2/v4 display profile from
+  `~/.local/share/icc`, `/usr/share/color/icc`, or `/var/lib/colord/icc`.
+  Its `vcgt` calibration goes into the gamma table under Night Light. Its
+  primaries describe the display to color-managed clients. SDR content is
+  not gamut-mapped through the profile.
+- **HDR** (Vulkan renderer, a display whose EDID accepts SMPTE ST 2084)
+  switches the connector to BT.2100 PQ with 10 bits per channel
+  (`HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`). Frames compose into a
+  half-float buffer, so SDR content blends exactly as on an SDR display. The
+  damaged part is then encoded as PQ, with SDR white at the chosen luminance
+  (203 cd/m² by default), into 10-bit scan-out images. HDR costs one
+  half-float frame of memory (16 MB at 1080p, 66 MB at 4K) while it is on.
+  Direct scan-out of client buffers is off in HDR. Another VT gets an SDR
+  signal and the console's gamma back.
+- `wp_color_management_v1` gives clients the output's description (sRGB, or
+  PQ/BT.2020 with the display's gamut and luminance) and accepts parametric
+  surface descriptions: sRGB, gamma 2.2, BT.1886, linear, and PQ transfer,
+  with sRGB, BT.2020, or Display P3 primaries. The GPU renderer converts
+  described surfaces into the composition space and compresses HDR
+  highlights into the output's headroom (tone mapping). Client dma-bufs may
+  be 10-bit (`AR30`/`XR30`/`AB30`/`XB30`). The software renderer offers only
+  sRGB and gamma 2.2. ICC-based surface descriptions are not offered.
+
+```sh
+crystal-refract --night-light on --night-light-schedule custom \
+    --night-light-from 21:00 --night-light-to 07:00 --night-light-warmth 60
+crystal-refract --hdr on --color-profile ~/.local/share/icc/display.icc
+```
 
 ### Login session (dogfooding)
 
@@ -286,6 +326,9 @@ The compatibility layer also advertises `wl_subcompositor`,
 parent ownership and are composed relative to their parent; decoration requests
 negotiate Crystal's server-side mode; viewport source/destination state is
 validated and retained per surface.
+
+`wp_color_management_v1` (version 1) describes the output and accepts
+parametric surface descriptions; see Color, Night Light, and HDR above.
 
 `wp_presentation` reports when each content update reached the screen, on
 `CLOCK_MONOTONIC`, with the frame's sequence number, for video players and

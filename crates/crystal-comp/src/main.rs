@@ -929,6 +929,7 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
         source_offset: surface.source_offset,
         buffer_size,
         scale_buffer,
+        color: surface.color,
     }
 }
 
@@ -1219,6 +1220,17 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     apply_config(&mut desktop, &inner, config.current());
     let mut last_idle_inhibited = false;
     apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
+    // Night Light, the ICC profile, and HDR; re-applied when the config or
+    // the schedule changes, and published to wp_color_management_v1.
+    let mut color = crystal_comp::color::ColorController::default();
+    let apply_color = |color: &mut crystal_comp::color::ColorController,
+                       backend: &mut B,
+                       config: &crystal_config::Config| {
+        let wanted = color.update(config, options.deterministic);
+        backend.set_color(&wanted);
+    };
+    apply_color(&mut color, &mut backend, config.current());
+    let mut published_color = None;
     inner.set_keyboard_layout_config(
         backend.num_keyboard_layouts(),
         config.current().keyboard_per_window,
@@ -1327,6 +1339,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
+            apply_color(&mut color, &mut backend, config.current());
             inner.set_keyboard_layout_config(
                 backend.num_keyboard_layouts(),
                 config.current().keyboard_per_window,
@@ -1348,6 +1361,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     let _ = crystal_sys::power::set_platform_profile(power_saver);
                 }
             }
+        }
+        // Night Light's schedule: before rendering, so an HDR re-encode it
+        // asks for is drawn in this iteration.
+        if color.due() {
+            apply_color(&mut color, &mut backend, config.current());
         }
         shell.supervise(&inner, options);
         for consumer in &mut consumers {
@@ -1665,6 +1683,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         // A renderer that fell back to software stops taking dma-bufs.
         sync_client_buffers(&inner, &backend)?;
+        // HDR can turn on or off (a VT switch, a renderer fallback): clients
+        // follow the output's description.
+        let description = output_description(&backend.color_info(), color.icc_profile());
+        if published_color.as_ref() != Some(&description) {
+            inner.set_output_color(description);
+            published_color = Some(description);
+        }
         if scenario.capture == Capture::Ready
             && !desktop.has_pending_damage()
             && capture_quiet_until.is_none_or(|at| Instant::now() >= at)
@@ -1713,6 +1738,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             script.timeout(),
             render_pace_at.map(|at| at.saturating_duration_since(Instant::now())),
             frame_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
+            color.timeout(),
         ]
         .into_iter()
         .flatten()
@@ -1746,6 +1772,30 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         crystal_sys::poll::wait(&mut fds, timeout)?;
     }
     Ok(())
+}
+
+/// The output's image description for `wp_color_management_v1`: its
+/// signal (HDR or sRGB) and the display's own gamut, from the ICC profile
+/// or else the EDID.
+fn output_description(
+    info: &crystal_comp::desktop::OutputColorInfo,
+    profile: Option<&std::sync::Arc<crystal_renderer::color::IccProfile>>,
+) -> crystal_comp::inner::OutputDescription {
+    let edid = info.edid.as_ref();
+    let hdr = edid.and_then(|edid| edid.hdr);
+    crystal_comp::inner::OutputDescription {
+        hdr: info.hdr_active,
+        target_primaries: profile
+            .and_then(|profile| profile.primaries)
+            .or_else(|| edid.and_then(|edid| edid.primaries)),
+        sdr_white_nits: info.sdr_white_nits,
+        max_nits: hdr
+            .and_then(|hdr| hdr.max_nits)
+            .map(|nits| nits.round() as u32),
+        min_nits_10000: hdr
+            .and_then(|hdr| hdr.min_nits)
+            .map(|nits| (nits * 10_000.0).round() as u32),
+    }
 }
 
 fn terminal_command(configured_id: &str) -> Command {

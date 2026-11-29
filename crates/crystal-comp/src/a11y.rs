@@ -1913,6 +1913,7 @@ mod tests {
             client_decorated: false,
             icon: None,
             input_region: None,
+            color: None,
         }
     }
 

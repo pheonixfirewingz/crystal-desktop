@@ -587,9 +587,13 @@ impl Refract {
         } else {
             shown("Brightness", "No backlight")
         }];
-        brightness.push(shown("Night light", "Not available yet"));
+        brightness.extend(self.night_light_rows(c));
         vec![
-            group(brightness),
+            section(
+                brightness,
+                "Night light warms the screen in the evening. The display applies it, so it costs nothing while the screen is still; Crystal wakes only when the schedule changes.",
+            ),
+            self.color_section(c),
             section(
                 vec![
                     shown("Resolution", hw.display()),
@@ -630,6 +634,140 @@ impl Refract {
                 "Multiple screens arrive in v3.",
             ),
         ]
+    }
+
+    fn night_light_rows(&self, c: &Config) -> Vec<Item> {
+        use crystal_config::{
+            NIGHT_LIGHT_FROM_CHOICES, NIGHT_LIGHT_SCHEDULES, NIGHT_LIGHT_TO_CHOICES, NightLight,
+            NightSchedule, SunTimes, format_clock,
+        };
+        let night = NightLight::from_config(c);
+        let mut rows = vec![self.toggle_row("Night light", "night_light", night.enabled)];
+        if !night.enabled {
+            return rows;
+        }
+        rows.push(
+            self.slider("Warmth", "night_light_warmth", night.warmth, |v| {
+                percent("night_light_warmth", v)
+            }),
+        );
+        rows.push(self.choice(
+            "Schedule",
+            "night_light_schedule",
+            c.preference("night_light_schedule", NIGHT_LIGHT_SCHEDULES[0]),
+            &NIGHT_LIGHT_SCHEDULES,
+        ));
+        match night.schedule {
+            NightSchedule::Custom { from, to } => {
+                let (from, to) = (format_clock(from), format_clock(to));
+                rows.push(self.choice(
+                    "From",
+                    "night_light_from",
+                    &from,
+                    &NIGHT_LIGHT_FROM_CHOICES,
+                ));
+                rows.push(self.choice("To", "night_light_to", &to, &NIGHT_LIGHT_TO_CHOICES));
+            }
+            NightSchedule::Sun => {
+                let today = crystal_sys::time::local_time().and_then(|now| {
+                    let (latitude, longitude) = night.location?;
+                    let offset = crystal_config::utc_offset_minutes(&now);
+                    Some(crystal_config::sun_times(&now, latitude, longitude, offset))
+                });
+                rows.push(shown(
+                    "Today",
+                    match today {
+                        Some(SunTimes::Rises { sunrise, sunset }) => format!(
+                            "Sunset {} · Sunrise {}",
+                            format_clock(sunset),
+                            format_clock(sunrise)
+                        ),
+                        Some(SunTimes::AlwaysDown) => "Polar night: on all day".into(),
+                        Some(SunTimes::AlwaysUp) => "Midnight sun: off all day".into(),
+                        None => "No location for this time zone: 20:00 to 07:00".into(),
+                    },
+                ));
+            }
+            NightSchedule::Manual => rows.push(shown("While on", "Always warm")),
+        }
+        rows
+    }
+
+    fn color_section(&self, c: &Config) -> Item {
+        let hw = &self.hardware;
+        let mut rows = Vec::new();
+        let hdr_display = hw
+            .display_edid
+            .as_ref()
+            .is_some_and(crystal_renderer::color::EdidInfo::supports_pq);
+        let hdr_on = c.preference("hdr", "off") == "on";
+        if hdr_display || hdr_on {
+            rows.push(self.toggle_row("HDR", "hdr", hdr_on));
+            if hdr_on {
+                let current =
+                    c.preference("hdr_sdr_white", crystal_config::HDR_SDR_WHITE_CHOICES[2]);
+                rows.push(
+                    self.choices(
+                        "SDR content brightness",
+                        "hdr_sdr_white",
+                        &format!("{current} cd/m²"),
+                        crystal_config::HDR_SDR_WHITE_CHOICES
+                            .iter()
+                            .zip([
+                                "120 cd/m²",
+                                "160 cd/m²",
+                                "203 cd/m² (standard)",
+                                "250 cd/m²",
+                                "300 cd/m²",
+                            ])
+                            .map(|(&id, label)| (id, label)),
+                    ),
+                );
+            }
+        } else {
+            rows.push(shown("HDR", "This display does not support HDR"));
+        }
+        let current = c.preference("color_profile", "");
+        let name = |path: &std::path::Path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("Profile")
+                .to_owned()
+        };
+        let current_name = if current.is_empty() {
+            "None (sRGB)".to_owned()
+        } else {
+            name(std::path::Path::new(current))
+        };
+        let profiles: Vec<(String, String)> =
+            std::iter::once((String::new(), "None (sRGB)".to_owned()))
+                .chain(
+                    hw.icc_profiles
+                        .iter()
+                        .filter_map(|path| Some((path.to_str()?.to_owned(), name(path)))),
+                )
+                .collect();
+        rows.push(
+            self.choices(
+                "Color profile",
+                "color_profile",
+                &current_name,
+                profiles
+                    .iter()
+                    .map(|(id, label)| (id.as_str(), label.as_str())),
+            ),
+        );
+        let display = hw
+            .display_edid
+            .as_ref()
+            .and_then(|edid| edid.name.as_deref())
+            .map_or(String::new(), |name| format!("{name}: "));
+        section(
+            rows,
+            &format!(
+                "{display}HDR needs a display that accepts HDR10 and the Automatic renderer; it switches immediately. A color profile's calibration is loaded into the display; add profiles to ~/.local/share/icc."
+            ),
+        )
     }
 
     pub(crate) fn battery_page(&self, c: &Config) -> Vec<Item> {

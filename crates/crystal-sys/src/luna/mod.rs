@@ -536,6 +536,40 @@ pub mod drm {
             luna_gap!("a stable identity for the display device")
         }
 
+        pub fn gamma_size(&self, output: &Output) -> io::Result<u32> {
+            luna_gap!("the size of a display pipe's gamma table")
+        }
+
+        pub fn gamma(&self, output: &Output) -> io::Result<[Vec<u16>; 3]> {
+            luna_gap!("reading a display pipe's gamma table")
+        }
+
+        pub fn set_gamma(
+            &self,
+            output: &Output,
+            red: &[u16],
+            green: &[u16],
+            blue: &[u16],
+        ) -> io::Result<()> {
+            luna_gap!("programming a display pipe's gamma table")
+        }
+
+        pub fn edid(&self, output: &Output) -> io::Result<Option<Vec<u8>>> {
+            luna_gap!("the connected display's EDID")
+        }
+
+        pub fn hdr_capable(&self, output: &Output) -> bool {
+            luna_gap!("HDR signalling support on a display connector")
+        }
+
+        pub fn set_hdr(
+            &self,
+            output: &Output,
+            metadata: Option<&crate::drm::HdrMetadata>,
+        ) -> io::Result<()> {
+            luna_gap!("switching a display connector to an HDR (BT.2100 PQ) signal")
+        }
+
         pub fn destroy_cursor(&self, cursor: Cursor) {
             luna_gap!("cursor-plane buffer release")
         }

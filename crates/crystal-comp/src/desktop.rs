@@ -149,6 +149,84 @@ pub struct SurfaceLayer {
     /// differ from the physical layer rectangle (scale mismatch rather than
     /// interactive resize).
     pub scale_buffer: bool,
+    /// The content's colour description (`wp_color_management_v1`);
+    /// `None` is plain sRGB.
+    pub color: Option<SurfaceColor>,
+}
+
+/// The colour an output should show (Refract › Displays).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputColor {
+    /// Night Light's linear-light channel gains (`[1, 1, 1]`: off).
+    pub gains: [f64; 3],
+    /// Calibration curves from the display's ICC profile.
+    pub calibration: Option<Arc<crystal_renderer::color::Vcgt>>,
+    /// Send an HDR signal (when the display and renderer can), with SDR
+    /// white at this luminance in cd/m².
+    pub hdr_sdr_white: Option<u32>,
+}
+
+impl Default for OutputColor {
+    fn default() -> Self {
+        Self {
+            gains: [1.0; 3],
+            calibration: None,
+            hdr_sdr_white: None,
+        }
+    }
+}
+
+/// What an output can show and is showing, for `wp_color_management_v1`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputColorInfo {
+    /// The display's own description (name, primaries, HDR metadata).
+    pub edid: Option<crystal_renderer::color::EdidInfo>,
+    /// The display, connector, and renderer can all carry HDR.
+    pub hdr_capable: bool,
+    /// The signal is HDR (BT.2100 PQ) right now.
+    pub hdr_active: bool,
+    /// SDR white while HDR is active, cd/m².
+    pub sdr_white_nits: u32,
+    /// The CRTC has a gamma table (Night Light and calibration work).
+    pub gamma: bool,
+}
+
+/// Transfer functions a colour-managed surface may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transfer {
+    Srgb,
+    /// SMPTE ST 2084 (absolute luminance up to 10000 cd/m²).
+    Pq,
+    /// Linear light, 1.0 at SDR white.
+    Linear,
+    Gamma22,
+    /// BT.1886 (a 2.4 power on an ideal display).
+    Bt1886,
+}
+
+/// Primaries a colour-managed surface may use (all with a D65 white).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorPrimaries {
+    Srgb,
+    Bt2020,
+    DisplayP3,
+}
+
+/// A surface's colour description from `wp_color_management_v1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceColor {
+    pub transfer: Transfer,
+    pub primaries: ColorPrimaries,
+    /// The brightest the content gets (its mastering or target maximum),
+    /// cd/m²; HDR content above the display's peak is compressed into it.
+    pub max_nits: u32,
+}
+
+impl SurfaceColor {
+    /// The description matches what an undescribed surface means.
+    pub fn is_srgb(&self) -> bool {
+        self.transfer == Transfer::Srgb && self.primaries == ColorPrimaries::Srgb
+    }
 }
 
 impl SurfaceLayer {
@@ -2567,6 +2645,7 @@ fn same_placement(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.decoration == right.decoration
         && left.glass_regions == right.glass_regions
         && left.buffer_size == right.buffer_size
+        && left.color == right.color
         && !left.scale_buffer
         && !right.scale_buffer
         && !left.decoration.as_ref().is_some_and(|d| d.scaled)
@@ -2589,6 +2668,7 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.glass_regions == right.glass_regions
         && left.buffer_size == right.buffer_size
         && left.scale_buffer == right.scale_buffer
+        && left.color == right.color
         && Arc::ptr_eq(&left.pixels, &right.pixels)
         // GPU buffers share empty pixels; a commit changes the history.
         && left.dmabuf.as_ref().map(Arc::as_ptr) == right.dmabuf.as_ref().map(Arc::as_ptr)
@@ -2865,6 +2945,13 @@ pub trait Backend {
     }
     /// Turns the output off after `timeout` without input; `None` never.
     fn set_idle_blank(&mut self, _timeout: Option<Duration>) {}
+    /// Applies Night Light, the display's calibration, and HDR. Backends
+    /// that cannot (nested, headless) ignore it: the host does its own.
+    fn set_color(&mut self, _color: &OutputColor) {}
+    /// What the output can show and is showing.
+    fn color_info(&self) -> OutputColorInfo {
+        OutputColorInfo::default()
+    }
     fn toggle_fullscreen(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -3090,6 +3177,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 1,
@@ -3108,6 +3196,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ]);
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
@@ -3177,6 +3266,7 @@ mod tests {
                     source_offset: (0, 0),
                     buffer_size: None,
                     scale_buffer: false,
+                    color: None,
                 }
             };
             vec![
@@ -3409,6 +3499,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3430,6 +3521,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 1,
@@ -3448,6 +3540,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ]
     }
@@ -3494,6 +3587,7 @@ mod tests {
                     source_offset: (0, 0),
                     buffer_size: None,
                     scale_buffer: false,
+                    color: None,
                 },
                 SurfaceLayer {
                     client_id: 2,
@@ -3517,6 +3611,7 @@ mod tests {
                     source_offset: (0, 0),
                     buffer_size: None,
                     scale_buffer: false,
+                    color: None,
                 },
             ]
         };
@@ -3664,6 +3759,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         let history = DamageHistory::default().after(Rect {
             x: 0,
@@ -3728,6 +3824,7 @@ mod tests {
                     source_offset: (0, 0),
                     buffer_size: None,
                     scale_buffer: false,
+                    color: None,
                 },
             ]);
             let mut backend = HeadlessBackend::new(200, 200).unwrap();
@@ -3758,6 +3855,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         }
     }
 
@@ -3807,6 +3905,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ];
         desktop.set_layers(layers.clone());
@@ -3854,6 +3953,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         let bottom_panel = SurfaceLayer {
             client_id: 1,
@@ -3872,6 +3972,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -3891,6 +3992,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             top_panel,
             bottom_panel,
@@ -3955,6 +4057,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3973,6 +4076,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ]);
         let mut backend = HeadlessBackend::new(128, 128).unwrap();
@@ -4004,6 +4108,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 4,
@@ -4022,6 +4127,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4040,6 +4146,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -4066,6 +4173,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 3,
@@ -4084,6 +4192,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4102,6 +4211,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -4137,6 +4247,7 @@ mod tests {
                 source_offset: (0, 0),
                 buffer_size: None,
                 scale_buffer: false,
+                color: None,
             },
         ];
         desktop.set_layers(layers.clone());
@@ -4205,6 +4316,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -4271,6 +4383,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         desktop.set_layers(vec![wp, app]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -4382,6 +4495,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
 
         let mut desktop = DesktopState::new(w, h);
@@ -4439,6 +4553,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         let titlebar = Rect {
             x: 0,
@@ -4487,6 +4602,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         let mut desktop = DesktopState::new(w, h);
         desktop.set_layers(vec![split_wp.clone()]);
@@ -4517,6 +4633,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: None,
             scale_buffer: false,
+            color: None,
         };
         desktop.set_layers(vec![split_wp.clone(), app]);
         desktop.set_blur_radius(12);
@@ -4565,6 +4682,7 @@ mod tests {
             source_offset: (0, 0),
             buffer_size: Some((100, 80)),
             scale_buffer: true,
+            color: None,
         };
         desktop.set_layers(vec![solid_wallpaper(w, h, 0xff10_141c), app]);
         assert!(desktop.render(&mut backend).unwrap());

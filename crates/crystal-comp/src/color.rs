@@ -1,0 +1,217 @@
+//! Turns Refract's display colour preferences into what the backend shows:
+//! Night Light's white point on its schedule, the ICC profile's
+//! calibration, and HDR.
+//!
+//! The schedule needs no polling: [`ColorController::deadline`] is the
+//! wall-clock time of the next change, which the event loop sleeps
+//! towards. Wall-clock time is used (not the monotonic clock) so a
+//! deadline that passed while the machine was suspended is noticed at the
+//! first wakeup after resume.
+
+use crate::desktop::OutputColor;
+use crystal_config::{Config, DisplayColor, NightLight};
+use crystal_renderer::color::{IccProfile, MAX_ICC_BYTES, parse_icc, white_balance};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// The loaded ICC profile, kept while the path and file are unchanged.
+struct LoadedProfile {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    profile: Option<Arc<IccProfile>>,
+}
+
+#[derive(Default)]
+pub struct ColorController {
+    profile: Option<LoadedProfile>,
+    deadline: Option<SystemTime>,
+}
+
+impl ColorController {
+    /// The colour to show now, from `config` (`deterministic` sessions
+    /// for tests and goldens always show the display's own colour).
+    pub fn update(&mut self, config: &Config, deterministic: bool) -> OutputColor {
+        self.deadline = None;
+        if deterministic {
+            return OutputColor::default();
+        }
+        let display = DisplayColor::from_config(config);
+        let calibration = self
+            .profile(display.icc_profile.as_deref())
+            .and_then(|profile| profile.vcgt.clone())
+            .map(Arc::new);
+        let night = NightLight::from_config(config);
+        let gains = match crystal_sys::time::local_time() {
+            Some(now) => {
+                let state = night.evaluate(&now, crystal_config::utc_offset_minutes(&now));
+                self.deadline = state
+                    .next_change
+                    .and_then(|wait| SystemTime::now().checked_add(wait));
+                state.kelvin.map_or([1.0; 3], white_balance)
+            }
+            None => [1.0; 3],
+        };
+        OutputColor {
+            gains,
+            calibration,
+            hdr_sdr_white: display.hdr.then_some(display.sdr_white_nits),
+        }
+    }
+
+    /// The loaded profile's description and parsed contents.
+    pub fn icc_profile(&self) -> Option<&Arc<IccProfile>> {
+        self.profile.as_ref()?.profile.as_ref()
+    }
+
+    /// When Night Light's schedule next changes the output.
+    pub fn deadline(&self) -> Option<SystemTime> {
+        self.deadline
+    }
+
+    /// Time left until [`Self::deadline`] (zero once it passed).
+    pub fn timeout(&self) -> Option<Duration> {
+        let deadline = self.deadline?;
+        Some(
+            deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO),
+        )
+    }
+
+    /// The schedule's deadline has passed.
+    pub fn due(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| SystemTime::now() >= deadline)
+    }
+
+    fn profile(&mut self, path: Option<&Path>) -> Option<Arc<IccProfile>> {
+        let Some(path) = path else {
+            self.profile = None;
+            return None;
+        };
+        let modified = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if let Some(loaded) = &self.profile
+            && loaded.path == path
+            && loaded.modified == modified
+        {
+            return loaded.profile.clone();
+        }
+        let profile = match read_profile(path) {
+            Ok(profile) => {
+                eprintln!(
+                    "crystal-comp: colour profile {} ({})",
+                    path.display(),
+                    if profile.description.is_empty() {
+                        "no description"
+                    } else {
+                        &profile.description
+                    }
+                );
+                Some(Arc::new(profile))
+            }
+            Err(error) => {
+                eprintln!("crystal-comp: colour profile {}: {error}", path.display());
+                None
+            }
+        };
+        self.profile = Some(LoadedProfile {
+            path: path.to_path_buf(),
+            modified,
+            profile: profile.clone(),
+        });
+        profile
+    }
+}
+
+/// Reads and parses an ICC profile of at most [`MAX_ICC_BYTES`].
+pub fn read_profile(path: &Path) -> Result<IccProfile, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ICC_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_ICC_BYTES {
+        return Err("larger than 4 MiB".into());
+    }
+    parse_icc(&bytes).map_err(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(entries: &[(&str, &str)]) -> Config {
+        let mut config = Config::default();
+        for (key, value) in entries {
+            config.preferences.insert((*key).into(), (*value).into());
+        }
+        config
+    }
+
+    #[test]
+    fn defaults_and_deterministic_sessions_show_the_display_colour() {
+        let mut controller = ColorController::default();
+        assert_eq!(
+            controller.update(&config(&[]), false),
+            OutputColor::default()
+        );
+        assert_eq!(controller.deadline(), None);
+        let warm = config(&[
+            ("night_light", "on"),
+            ("night_light_schedule", "Manual"),
+            ("hdr", "on"),
+        ]);
+        assert_eq!(controller.update(&warm, true), OutputColor::default());
+    }
+
+    #[test]
+    fn manual_night_light_warms_without_a_deadline() {
+        let mut controller = ColorController::default();
+        let color = controller.update(
+            &config(&[
+                ("night_light", "on"),
+                ("night_light_schedule", "Manual"),
+                ("night_light_warmth", "100"),
+                ("hdr", "on"),
+                ("hdr_sdr_white", "250"),
+            ]),
+            false,
+        );
+        assert!(
+            color.gains[2] < 0.5 && color.gains[0] == 1.0,
+            "{:?}",
+            color.gains
+        );
+        assert_eq!(color.hdr_sdr_white, Some(250));
+        assert_eq!(controller.deadline(), None);
+        assert!(!controller.due());
+    }
+
+    #[test]
+    fn scheduled_night_light_sets_a_deadline_within_a_day() {
+        let mut controller = ColorController::default();
+        controller.update(
+            &config(&[("night_light", "on"), ("night_light_schedule", "Custom")]),
+            false,
+        );
+        let timeout = controller
+            .timeout()
+            .expect("a custom schedule changes daily");
+        assert!(timeout <= Duration::from_secs(24 * 3600));
+    }
+
+    #[test]
+    fn unreadable_profiles_are_ignored() {
+        let mut controller = ColorController::default();
+        let color = controller.update(
+            &config(&[("color_profile", "/nonexistent/display.icc")]),
+            false,
+        );
+        assert_eq!(color.calibration, None);
+        assert!(controller.icc_profile().is_none());
+    }
+}

@@ -1154,6 +1154,18 @@ impl Device {
         fragment: &[u32],
         blend: Blend,
     ) -> io::Result<Pipeline> {
+        self.create_pipeline_for(vertex, fragment, blend, Format::Argb8888)
+    }
+
+    /// [`Self::create_pipeline`] for targets of `target`'s format (the HDR
+    /// composition buffer and 10-bit scan-out).
+    pub fn create_pipeline_for(
+        &self,
+        vertex: &[u32],
+        fragment: &[u32],
+        blend: Blend,
+        target: Format,
+    ) -> io::Result<Pipeline> {
         let inner = &self.inner;
         let fns = &inner.fns;
         let device = inner.device;
@@ -1280,7 +1292,7 @@ impl Device {
             dynamicStateCount: 2,
             pDynamicStates: dynamic_states.as_ptr(),
         };
-        let color_format = vk::FORMAT_B8G8R8A8_UNORM;
+        let color_format = vk_format(target);
         let rendering = vk::PipelineRenderingCreateInfo {
             sType: vk::ST_PIPELINE_RENDERING_CREATE_INFO,
             pNext: ptr::null(),
@@ -1391,6 +1403,9 @@ impl Device {
     /// Reads an image back to the CPU, blocking until the GPU is done.
     /// For tests and diagnostics; frames never read back.
     pub fn read_pixels(&self, image: &Image) -> io::Result<Vec<u32>> {
+        if image.format().bytes_per_pixel() != 4 {
+            return Err(error("read_pixels reads 32-bit images only"));
+        }
         let (width, height) = (image.width(), image.height());
         let bytes = width as usize * height as usize * 4;
         let buffer = self.inner.create_buffer(bytes, vk::BUFFER_TRANSFER_DST)?;
@@ -1952,6 +1967,9 @@ impl Frame {
     ) -> io::Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
+        }
+        if image.format().bytes_per_pixel() != 4 {
+            return Err(error("uploads go to 32-bit images only"));
         }
         if x + width > image.width()
             || y + height > image.height()
@@ -2598,6 +2616,9 @@ fn vk_format(format: Format) -> u32 {
     match format {
         Format::Argb8888 | Format::Xrgb8888 => vk::FORMAT_B8G8R8A8_UNORM,
         Format::Abgr8888 | Format::Xbgr8888 => vk::FORMAT_R8G8B8A8_UNORM,
+        Format::Argb2101010 | Format::Xrgb2101010 => vk::FORMAT_A2R10G10B10_UNORM_PACK32,
+        Format::Abgr2101010 | Format::Xbgr2101010 => vk::FORMAT_A2B10G10R10_UNORM_PACK32,
+        Format::Abgr16161616f => vk::FORMAT_R16G16B16A16_SFLOAT,
     }
 }
 

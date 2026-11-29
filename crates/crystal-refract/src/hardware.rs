@@ -115,6 +115,11 @@ pub struct Hardware {
     last_preview: Option<Instant>,
     local_time: Option<time::LocalTime>,
     pub native_mode: Option<String>,
+    /// The connected display's EDID (name, HDR support), read with the
+    /// Displays page.
+    pub display_edid: Option<crystal_renderer::color::EdidInfo>,
+    /// ICC profiles installed for displays, listed with the Displays page.
+    pub icc_profiles: Vec<std::path::PathBuf>,
     pub viewport: (u32, u32),
     pub storage: Option<crate::storage::Storage>,
     pub storage_status: Option<String>,
@@ -184,6 +189,8 @@ impl Hardware {
             "display" => {
                 self.power_events = uevent::UeventSocket::open().ok();
                 self.native_mode = native_mode();
+                self.display_edid = display_edid();
+                self.icc_profiles = crystal_config::installed_icc_profiles();
                 self.read_power();
                 // logind sets the backlight when sysfs is not writable.
                 if power::backlight().is_some_and(|backlight| !backlight.writable) {
@@ -903,8 +910,8 @@ fn sink_state(device: &pulse::AudioDevice) -> pulse::SinkState {
     }
 }
 
-/// The built-in panel's native mode, from the kernel's connector list.
-fn native_mode() -> Option<String> {
+/// Connected DRM connectors, the internal panel first.
+fn connected_connectors() -> Option<Vec<std::path::PathBuf>> {
     let mut connectors: Vec<_> = std::fs::read_dir("/sys/class/drm")
         .ok()?
         .filter_map(Result::ok)
@@ -915,7 +922,21 @@ fn native_mode() -> Option<String> {
         .collect();
     // The internal panel first.
     connectors.sort_by_key(|path| !path.to_string_lossy().contains("eDP"));
+    Some(connectors)
+}
+
+/// The built-in panel's native mode, from the kernel's connector list.
+fn native_mode() -> Option<String> {
+    let connectors = connected_connectors()?;
     let modes = std::fs::read_to_string(connectors.first()?.join("modes")).ok()?;
     let (width, height) = modes.lines().next()?.split_once('x')?;
     Some(format!("{width} × {height}"))
+}
+
+/// The display Crystal drives (the first connected one, as the
+/// compositor picks it), from the kernel's EDID copy.
+fn display_edid() -> Option<crystal_renderer::color::EdidInfo> {
+    let connectors = connected_connectors()?;
+    let bytes = std::fs::read(connectors.first()?.join("edid")).ok()?;
+    crystal_renderer::color::parse_edid(&bytes)
 }

@@ -4,6 +4,11 @@
 //! connector discovery, dumb XRGB8888 framebuffers, `SETCRTC`, event-driven
 //! `PAGE_FLIP`, and the legacy cursor plane (`MODE_CURSOR`), so pointer
 //! motion moves a plane instead of redrawing anything.
+//!
+//! Colour goes through the same legacy interface: `SETGAMMA` programs the
+//! CRTC's gamma table (Night Light, ICC calibration), and connector
+//! properties set through `OBJ_SETPROPERTY` switch the signal to HDR
+//! (`HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`).
 
 use super::ffi::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr};
 use crate::shm::Mapping;
@@ -43,7 +48,25 @@ const SYNCOBJ_FD_TO_HANDLE: usize = drm_iowr::<SyncobjHandle>(0xc2);
 const SYNCOBJ_TIMELINE_WAIT: usize = drm_iowr::<SyncobjTimelineWait>(0xca);
 const SYNCOBJ_TRANSFER: usize = drm_iowr::<SyncobjTransfer>(0xcc);
 const SYNCOBJ_TIMELINE_SIGNAL: usize = drm_iowr::<SyncobjTimelineArray>(0xcd);
+const GET_GAMMA: usize = drm_iowr::<CrtcLut>(0xa4);
+const SET_GAMMA: usize = drm_iowr::<CrtcLut>(0xa5);
+const GET_PROPERTY: usize = drm_iowr::<GetProperty>(0xaa);
+const GET_PROP_BLOB: usize = drm_iowr::<GetBlob>(0xac);
+const OBJ_GET_PROPERTIES: usize = drm_iowr::<ObjGetProperties>(0xb9);
+const OBJ_SET_PROPERTY: usize = drm_iowr::<ObjSetProperty>(0xba);
+const CREATE_PROP_BLOB: usize = drm_iowr::<CreateBlob>(0xbd);
+const DESTROY_PROP_BLOB: usize = drm_iowr::<u32>(0xbe);
 const FB_MODIFIERS: u32 = 2;
+const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+const PROP_RANGE: u32 = 1 << 1;
+const PROP_ENUM: u32 = 1 << 3;
+/// `HDMI_STATIC_METADATA_TYPE1` and the SMPTE ST 2084 EOTF.
+const STATIC_METADATA_TYPE1: u8 = 0;
+const EOTF_ST2084: u8 = 2;
+/// Gamma tables Crystal programs or saves at most (real CRTCs have 256–4096).
+const MAX_GAMMA_SIZE: u32 = 1 << 16;
+/// Largest EDID read (256 blocks would be 32 KiB; real ones are 256–512 B).
+const MAX_EDID_BYTES: u32 = 32 << 10;
 
 const CAP_CURSOR_WIDTH: u64 = 0x8;
 const CAP_CURSOR_HEIGHT: u64 = 0x9;
@@ -234,6 +257,98 @@ struct MapDumb {
     offset: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct CrtcLut {
+    crtc_id: u32,
+    gamma_size: u32,
+    red: u64,
+    green: u64,
+    blue: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetProperty {
+    values: u64,
+    enum_blobs: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PropertyEnum {
+    value: u64,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetBlob {
+    blob_id: u32,
+    length: u32,
+    data: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ObjGetProperties {
+    props: u64,
+    prop_values: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ObjSetProperty {
+    value: u64,
+    prop_id: u32,
+    obj_id: u32,
+    obj_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CreateBlob {
+    data: u64,
+    length: u32,
+    blob_id: u32,
+}
+
+/// `struct hdr_output_metadata` with its HDMI static metadata type 1
+/// infoframe (`linux/hdmi.h`), as the kernel expects the blob.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HdrOutputMetadata {
+    metadata_type: u32,
+    eotf: u8,
+    infoframe_type: u8,
+    /// x, y for red, green, blue, in 0.00002 units.
+    display_primaries: [[u16; 2]; 3],
+    white_point: [u16; 2],
+    /// cd/m².
+    max_display_mastering_luminance: u16,
+    /// 0.0001 cd/m².
+    min_display_mastering_luminance: u16,
+    max_cll: u16,
+    max_fall: u16,
+}
+
+/// One connector property: its id, current value, and (for enums) the
+/// value of each name.
+struct Property {
+    id: u32,
+    value: u64,
+    enums: Vec<(String, u64)>,
+    range: Option<(u64, u64)>,
+}
+
 /// One connected display with the CRTC and preferred mode Crystal drives.
 #[derive(Clone)]
 pub struct Output {
@@ -301,6 +416,8 @@ impl Cursor {
 /// An open DRM primary node.
 pub struct Card {
     file: File,
+    /// The connector's `max bpc` before HDR raised it (`u64::MAX`: none).
+    saved_max_bpc: std::sync::atomic::AtomicU64,
 }
 
 impl Card {
@@ -310,7 +427,10 @@ impl Card {
             .write(true)
             .custom_flags(ffi::O_CLOEXEC | ffi::O_NONBLOCK)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            saved_max_bpc: std::sync::atomic::AtomicU64::new(u64::MAX),
+        })
     }
 
     fn fd(&self) -> i32 {
@@ -542,6 +662,299 @@ impl Card {
             pitch: stride,
             mapping: None,
         })
+    }
+
+    /// Entries in the CRTC's gamma table; 0 when it has none (some virtual
+    /// displays), in which case Night Light cannot apply.
+    pub fn gamma_size(&self, output: &Output) -> io::Result<u32> {
+        let mut crtc = ModeCrtc {
+            crtc_id: output.crtc,
+            ..ModeCrtc::default()
+        };
+        ioctl_ptr(self.fd(), GET_CRTC, &mut crtc)?;
+        Ok(crtc.gamma_size.min(MAX_GAMMA_SIZE))
+    }
+
+    /// The CRTC's current gamma table (red, green, blue), saved before
+    /// Crystal changes it so the console gets its own back.
+    pub fn gamma(&self, output: &Output) -> io::Result<[Vec<u16>; 3]> {
+        let size = self.gamma_size(output)? as usize;
+        let mut channels = [vec![0u16; size], vec![0u16; size], vec![0u16; size]];
+        if size == 0 {
+            return Ok(channels);
+        }
+        let [red, green, blue] = &mut channels;
+        let mut lut = CrtcLut {
+            crtc_id: output.crtc,
+            gamma_size: size as u32,
+            red: red.as_mut_ptr() as u64,
+            green: green.as_mut_ptr() as u64,
+            blue: blue.as_mut_ptr() as u64,
+        };
+        ioctl_ptr(self.fd(), GET_GAMMA, &mut lut)?;
+        Ok(channels)
+    }
+
+    /// Programs the CRTC's gamma table. Every channel must have
+    /// [`Self::gamma_size`] entries. Takes effect at the next vblank and
+    /// costs nothing per frame.
+    pub fn set_gamma(
+        &self,
+        output: &Output,
+        red: &[u16],
+        green: &[u16],
+        blue: &[u16],
+    ) -> io::Result<()> {
+        let size = red.len();
+        if size == 0 || green.len() != size || blue.len() != size || size > MAX_GAMMA_SIZE as usize
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gamma channels must be non-empty and the same size",
+            ));
+        }
+        let mut lut = CrtcLut {
+            crtc_id: output.crtc,
+            gamma_size: size as u32,
+            red: red.as_ptr() as u64,
+            green: green.as_ptr() as u64,
+            blue: blue.as_ptr() as u64,
+        };
+        ioctl_ptr(self.fd(), SET_GAMMA, &mut lut)
+    }
+
+    fn connector_properties(&self, output: &Output) -> io::Result<Vec<(u32, u64)>> {
+        let mut probe = ObjGetProperties {
+            obj_id: output.connector,
+            obj_type: OBJECT_CONNECTOR,
+            ..ObjGetProperties::default()
+        };
+        ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut probe)?;
+        let count = probe.count_props.min(256) as usize;
+        let mut ids = vec![0u32; count];
+        let mut values = vec![0u64; count];
+        let mut listed = ObjGetProperties {
+            props: ids.as_mut_ptr() as u64,
+            prop_values: values.as_mut_ptr() as u64,
+            count_props: count as u32,
+            obj_id: output.connector,
+            obj_type: OBJECT_CONNECTOR,
+        };
+        ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut listed)?;
+        let filled = (listed.count_props as usize).min(count);
+        Ok(ids.into_iter().zip(values).take(filled).collect())
+    }
+
+    /// The connector property called `name`, when the driver has it.
+    fn connector_property(&self, output: &Output, name: &str) -> io::Result<Option<Property>> {
+        for (id, value) in self.connector_properties(output)? {
+            let mut probe = GetProperty {
+                prop_id: id,
+                ..GetProperty::default()
+            };
+            ioctl_ptr(self.fd(), GET_PROPERTY, &mut probe)?;
+            let length = probe.name.iter().position(|&byte| byte == 0).unwrap_or(32);
+            if &probe.name[..length] != name.as_bytes() {
+                continue;
+            }
+            let mut enums = Vec::new();
+            let mut range = None;
+            if probe.flags & PROP_ENUM != 0 && probe.count_enum_blobs > 0 {
+                let count = probe.count_enum_blobs.min(64) as usize;
+                let mut entries = vec![
+                    PropertyEnum {
+                        value: 0,
+                        name: [0; 32],
+                    };
+                    count
+                ];
+                let mut values = vec![0u64; probe.count_values.min(64) as usize];
+                let mut listed = GetProperty {
+                    prop_id: id,
+                    values: values.as_mut_ptr() as u64,
+                    count_values: values.len() as u32,
+                    enum_blobs: entries.as_mut_ptr() as u64,
+                    count_enum_blobs: count as u32,
+                    ..GetProperty::default()
+                };
+                ioctl_ptr(self.fd(), GET_PROPERTY, &mut listed)?;
+                let filled = (listed.count_enum_blobs as usize).min(count);
+                enums = entries[..filled]
+                    .iter()
+                    .map(|entry| {
+                        let length = entry.name.iter().position(|&byte| byte == 0).unwrap_or(32);
+                        (
+                            String::from_utf8_lossy(&entry.name[..length]).into_owned(),
+                            entry.value,
+                        )
+                    })
+                    .collect();
+            } else if probe.flags & PROP_RANGE != 0 && probe.count_values >= 2 {
+                let mut values = [0u64; 2];
+                let mut listed = GetProperty {
+                    prop_id: id,
+                    values: values.as_mut_ptr() as u64,
+                    count_values: 2,
+                    ..GetProperty::default()
+                };
+                ioctl_ptr(self.fd(), GET_PROPERTY, &mut listed)?;
+                range = Some((values[0], values[1]));
+            }
+            return Ok(Some(Property {
+                id,
+                value,
+                enums,
+                range,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn set_connector_property(&self, output: &Output, property: u32, value: u64) -> io::Result<()> {
+        let mut request = ObjSetProperty {
+            value,
+            prop_id: property,
+            obj_id: output.connector,
+            obj_type: OBJECT_CONNECTOR,
+        };
+        ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request)
+    }
+
+    /// The display's EDID, when the connector exposes one.
+    pub fn edid(&self, output: &Output) -> io::Result<Option<Vec<u8>>> {
+        let Some(property) = self.connector_property(output, "EDID")? else {
+            return Ok(None);
+        };
+        let blob_id = property.value as u32;
+        if blob_id == 0 {
+            return Ok(None);
+        }
+        let mut probe = GetBlob {
+            blob_id,
+            ..GetBlob::default()
+        };
+        ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut probe)?;
+        let length = probe.length.min(MAX_EDID_BYTES);
+        let mut data = vec![0u8; length as usize];
+        let mut read = GetBlob {
+            blob_id,
+            length,
+            data: data.as_mut_ptr() as u64,
+        };
+        ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut read)?;
+        data.truncate(read.length.min(length) as usize);
+        Ok(Some(data))
+    }
+
+    /// The connector can carry an HDR signal: it has `HDR_OUTPUT_METADATA`
+    /// and a `Colorspace` with BT.2020 RGB. Whether the display accepts one
+    /// is in its EDID.
+    pub fn hdr_capable(&self, output: &Output) -> bool {
+        let colorspace = self.connector_property(output, "Colorspace").ok().flatten();
+        let metadata = self
+            .connector_property(output, "HDR_OUTPUT_METADATA")
+            .ok()
+            .flatten();
+        metadata.is_some()
+            && colorspace
+                .is_some_and(|property| property.enums.iter().any(|(name, _)| name == "BT2020_RGB"))
+    }
+
+    /// Switches the connector's signal to HDR (BT.2020 primaries, PQ, 10
+    /// bits per channel, the given static metadata) or back to SDR with
+    /// `None`. The change takes effect with the next mode set, which must
+    /// scan out a 10-bit framebuffer for HDR.
+    pub fn set_hdr(
+        &self,
+        output: &Output,
+        metadata: Option<&crate::drm::HdrMetadata>,
+    ) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let unsupported = || {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the connector has no HDR properties",
+            )
+        };
+        let colorspace = self
+            .connector_property(output, "Colorspace")?
+            .ok_or_else(unsupported)?;
+        let hdr = self
+            .connector_property(output, "HDR_OUTPUT_METADATA")?
+            .ok_or_else(unsupported)?;
+        let enum_value = |name: &str| {
+            colorspace
+                .enums
+                .iter()
+                .find(|(entry, _)| entry == name)
+                .map(|(_, value)| *value)
+        };
+        let max_bpc = self.connector_property(output, "max bpc")?;
+        let Some(metadata) = metadata else {
+            if hdr.value != 0 {
+                self.set_connector_property(output, hdr.id, 0)?;
+                let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut (hdr.value as u32));
+            }
+            if let Some(default) = enum_value("Default") {
+                self.set_connector_property(output, colorspace.id, default)?;
+            }
+            let saved = self.saved_max_bpc.swap(u64::MAX, Ordering::AcqRel);
+            if let (Some(property), true) = (max_bpc, saved != u64::MAX) {
+                self.set_connector_property(output, property.id, saved)?;
+            }
+            return Ok(());
+        };
+        let bt2020 = enum_value("BT2020_RGB").ok_or_else(unsupported)?;
+        // BT.2020 primaries and D65 in 0.00002 units.
+        let coordinate = |value: f64| (value * 50_000.0).round() as u16;
+        let blob = HdrOutputMetadata {
+            metadata_type: u32::from(STATIC_METADATA_TYPE1),
+            eotf: EOTF_ST2084,
+            infoframe_type: STATIC_METADATA_TYPE1,
+            display_primaries: [
+                [coordinate(0.708), coordinate(0.292)],
+                [coordinate(0.170), coordinate(0.797)],
+                [coordinate(0.131), coordinate(0.046)],
+            ],
+            white_point: [coordinate(0.3127), coordinate(0.3290)],
+            max_display_mastering_luminance: metadata.max_luminance,
+            min_display_mastering_luminance: metadata.min_luminance,
+            max_cll: metadata.max_cll,
+            max_fall: metadata.max_fall,
+        };
+        let mut create = CreateBlob {
+            data: (&raw const blob) as u64,
+            length: std::mem::size_of::<HdrOutputMetadata>() as u32,
+            blob_id: 0,
+        };
+        ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create)?;
+        let result = (|| {
+            self.set_connector_property(output, hdr.id, u64::from(create.blob_id))?;
+            self.set_connector_property(output, colorspace.id, bt2020)?;
+            if let Some(property) = max_bpc
+                && property.value < 10
+            {
+                let (low, high) = property.range.unwrap_or((8, 16));
+                if (low..=high).contains(&10) {
+                    let _ = self.saved_max_bpc.compare_exchange(
+                        u64::MAX,
+                        property.value,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    self.set_connector_property(output, property.id, 10)?;
+                }
+            }
+            Ok(())
+        })();
+        if hdr.value != 0 && hdr.value != u64::from(create.blob_id) {
+            let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut (hdr.value as u32));
+        }
+        if result.is_err() {
+            let _ = self.set_connector_property(output, hdr.id, 0);
+            let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id);
+        }
+        result
     }
 
     /// The card's device number (`st_rdev`), which names it to Vulkan.

@@ -5,7 +5,7 @@ need a shader compiler: the SPIR-V next to each source is committed and
 embedded with `include_bytes!`. After editing a shader, regenerate it:
 
 ```sh
-for s in quad.vert solid.frag texture.frag glass.frag downsample.frag blur.frag; do
+for s in quad.vert solid.frag texture.frag glass.frag downsample.frag blur.frag encode.frag; do
     glslc --target-env=vulkan1.3 -O -o "$s.spv" "$s"
 done
 ```

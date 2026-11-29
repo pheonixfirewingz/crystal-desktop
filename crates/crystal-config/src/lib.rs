@@ -1,5 +1,7 @@
 //! Crystal's validated schema-v1 configuration and atomic persistence.
+mod display_color;
 mod schedule;
+pub use display_color::*;
 pub use schedule::*;
 
 use serde_json::{Value, json};
