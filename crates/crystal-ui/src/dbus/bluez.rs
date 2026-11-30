@@ -45,6 +45,11 @@ impl BluetoothDevice {
         }
     }
 
+    /// What the shell shows of a device.
+    fn summary(&self) -> (bool, Option<u8>, &str, &str) {
+        (self.connected, self.battery, &self.alias, &self.icon)
+    }
+
     pub fn kind(&self) -> &'static str {
         match self.icon.as_str() {
             "audio-headphones" | "audio-headset" => "Headphones",
@@ -171,9 +176,13 @@ impl Bluetooth {
             )
             .map(|serial| self.expect(serial, Pending::Ignore))?;
         } else {
-            bus.add_match(&format!(
-                "{sender},interface='{PROPERTIES}',member='PropertiesChanged',arg0='{ADAPTER}'"
-            ))?;
+            // The shell follows the adapter, and connected devices for
+            // their battery levels.
+            for interface in [ADAPTER, DEVICE, BATTERY] {
+                bus.add_match(&format!(
+                    "{sender},interface='{PROPERTIES}',member='PropertiesChanged',arg0='{interface}'"
+                ))?;
+            }
         }
         bus.add_match(&format!(
             "type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{SERVICE}'"
@@ -238,6 +247,17 @@ impl Bluetooth {
                 .then(b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
                 .then(a.label().cmp(b.label()))
         });
+        devices
+    }
+
+    /// Connected devices that report a battery level, by name.
+    pub fn batteries(&self) -> Vec<&BluetoothDevice> {
+        let mut devices: Vec<_> = self
+            .devices
+            .values()
+            .filter(|device| device.connected && device.battery.is_some())
+            .collect();
+        devices.sort_by(|a, b| a.label().cmp(b.label()));
         devices
     }
 
@@ -476,10 +496,18 @@ impl Bluetooth {
             self.adapter = Some(path.into());
             self.adapter_properties(adapter);
         }
-        if !self.full {
+        let device = interfaces.get(DEVICE);
+        // Without the full view only connected devices are kept, for their
+        // battery levels in Quick Settings.
+        if !self.full
+            && !self.devices.contains_key(path)
+            && device
+                .and_then(|device| device.get("Connected"))
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
             return;
         }
-        let device = interfaces.get(DEVICE);
         if device.is_none() && !self.devices.contains_key(path) {
             return;
         }
@@ -577,6 +605,7 @@ impl Bluetooth {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let had_adapter = self.adapter.is_some();
+            let before = self.devices.get(path).cloned();
             if let Some(interfaces) = message.args.get(1) {
                 self.interfaces_added(path, interfaces);
             }
@@ -584,7 +613,10 @@ impl Bluetooth {
                 self.sync_adapter(bus)?;
                 return Ok(true);
             }
-            return Ok(self.full);
+            let after = self.devices.get(path);
+            return Ok(self.full
+                || after.map(BluetoothDevice::summary)
+                    != before.as_ref().map(BluetoothDevice::summary));
         }
         if message.is_signal(OBJECT_MANAGER, "InterfacesRemoved") {
             let path = message
@@ -632,16 +664,30 @@ impl Bluetooth {
                     return Ok(true);
                 }
                 DEVICE | BATTERY => {
+                    let connected = changed.get("Connected").and_then(Value::as_bool);
                     let Some(device) = self.devices.get_mut(path) else {
+                        // A device just connected: the shell reads it whole.
+                        if !self.full && interface == DEVICE && connected == Some(true) {
+                            self.refresh(bus)?;
+                        }
                         return Ok(false);
                     };
+                    if !self.full && connected == Some(false) {
+                        self.devices.remove(path);
+                        return Ok(true);
+                    }
                     let before = device.clone();
                     if interface == DEVICE {
                         update_device(device, changed);
                     } else {
                         update_battery(device, changed);
                     }
-                    return Ok(*device != before);
+                    // Signal strength changes only matter to Refract's list.
+                    return Ok(if self.full {
+                        *device != before
+                    } else {
+                        device.summary() != before.summary()
+                    });
                 }
                 _ => {}
             }
@@ -870,6 +916,90 @@ mod tests {
         assert_eq!(devices[0].battery, Some(72));
         assert_eq!(devices[1].kind(), "Keyboard");
         assert!(!devices[1].paired);
+    }
+
+    #[test]
+    fn the_shell_keeps_connected_devices_for_their_batteries() {
+        let (a, _b) = crystal_sys::net::UnixStream::pair().unwrap();
+        let mut bus = Bus::for_test(a);
+        let mut bluetooth = Bluetooth::light();
+        bluetooth.expect(7, Pending::Objects);
+        let objects = Value::Dict {
+            key: "o".into(),
+            value: "a{sa{sv}}".into(),
+            entries: vec![
+                object(
+                    "/org/bluez/hci0/dev_1",
+                    vec![
+                        (
+                            DEVICE,
+                            Value::properties([
+                                ("Alias", Value::str("Studio Headphones")),
+                                ("Connected", Value::Bool(true)),
+                            ]),
+                        ),
+                        (
+                            BATTERY,
+                            Value::properties([("Percentage", Value::Byte(72))]),
+                        ),
+                    ],
+                ),
+                object(
+                    "/org/bluez/hci0/dev_3",
+                    vec![(
+                        DEVICE,
+                        Value::properties([("Alias", Value::str("MX Keys"))]),
+                    )],
+                ),
+            ],
+        };
+        bluetooth
+            .handle(&mut bus, &reply(7, vec![objects]))
+            .unwrap();
+        let batteries = bluetooth.batteries();
+        assert_eq!(batteries.len(), 1);
+        assert_eq!(batteries[0].battery, Some(72));
+        let changed = |interface: &str, properties: Value| Message {
+            kind: Some(Kind::Signal),
+            path: "/org/bluez/hci0/dev_1".into(),
+            interface: PROPERTIES.into(),
+            member: "PropertiesChanged".into(),
+            args: vec![Value::str(interface), properties],
+            ..Message::default()
+        };
+        // Signal strength alone does not redraw the shell.
+        assert!(
+            !bluetooth
+                .handle(
+                    &mut bus,
+                    &changed(DEVICE, Value::properties([("RSSI", Value::I16(-50))]))
+                )
+                .unwrap()
+        );
+        assert!(
+            bluetooth
+                .handle(
+                    &mut bus,
+                    &changed(
+                        BATTERY,
+                        Value::properties([("Percentage", Value::Byte(60))])
+                    )
+                )
+                .unwrap()
+        );
+        assert_eq!(bluetooth.batteries()[0].battery, Some(60));
+        assert!(
+            bluetooth
+                .handle(
+                    &mut bus,
+                    &changed(
+                        DEVICE,
+                        Value::properties([("Connected", Value::Bool(false))])
+                    )
+                )
+                .unwrap()
+        );
+        assert!(bluetooth.batteries().is_empty());
     }
 
     #[test]

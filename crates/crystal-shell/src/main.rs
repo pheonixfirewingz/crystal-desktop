@@ -11,6 +11,10 @@
 
 use crystal_ui::apps;
 mod clipboard;
+mod crash;
+mod geo_agent;
+mod keyring;
+mod location;
 mod menu;
 mod notify;
 mod osd;
@@ -236,6 +240,10 @@ const SOURCE_SEARCH: u32 = 8;
 const SOURCE_APPS: u32 = 9;
 const SOURCE_POLKIT: u32 = 10;
 const SOURCE_PORTAL: u32 = 11;
+const SOURCE_LOCATION: u32 = 12;
+const SOURCE_GEO_AGENT: u32 = 13;
+const SOURCE_CRASH: u32 = 14;
+const SOURCE_CRASH_REPORT: u32 = 15;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -547,6 +555,8 @@ pub struct Shell {
     pub status: Status,
     /// NetworkManager, BlueZ, and logind on the system bus.
     radios: Option<radios::Radios>,
+    /// GeoClue lookups for the automatic time zone and Night Light.
+    locator: location::Locator,
     /// Third-party system tray apps (`org.kde.StatusNotifierWatcher`) on the session bus.
     pub tray: Option<tray::Tray>,
     route_status: Option<crystal_sys::route::Monitor>,
@@ -586,6 +596,8 @@ pub struct Shell {
     notification_filter: Arc<crystal_ui::dbus::NotificationFilter>,
     notification_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     children: Vec<(std::process::Child, Option<OwnedFd>)>,
+    /// Crashed apps from the core dump store, and Crystal crash reports.
+    crashes: crash::Crashes,
     next_minute: Instant,
     /// Next popover animation frame, while one runs.
     next_frame: Option<Instant>,
@@ -666,6 +678,22 @@ impl Shell {
             .as_ref()
             .and_then(radios::Radios::wifi_on)
             .unwrap_or(self.quick().wifi)
+    }
+
+    /// Connected Bluetooth devices with a battery: kind, name, percent.
+    pub fn device_batteries(&self) -> Vec<(&'static str, String, u8)> {
+        self.radios
+            .as_ref()
+            .map(|radios| {
+                radios
+                    .bluetooth
+                    .batteries()
+                    .into_iter()
+                    .take(4)
+                    .filter_map(|d| Some((d.kind(), d.label().to_owned(), d.battery?)))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Bluetooth's switch as BlueZ reports it; `None` when no adapter or
@@ -889,6 +917,10 @@ impl Shell {
                 self.config_error = None;
                 if changed {
                     self.apply_quick_from_config();
+                    let location = self.config.current().preference("location", "off") == "on";
+                    if let Some(radios) = &mut self.radios {
+                        radios.set_location(location);
+                    }
                     let layout = self.config.current().preference("window_layout", "");
                     if layout != layout_before {
                         match layout {
@@ -1585,6 +1617,156 @@ impl Shell {
         }
     }
 
+    /// Stores where the computer is for Night Light's sunset schedule and,
+    /// when asked, moves the system to the nearest time zone.
+    fn apply_location(&mut self, latitude: f64, longitude: f64) {
+        let current = self.config.current();
+        if current.preference("location", "off") != "on" {
+            return;
+        }
+        let place = location::rounded(latitude, longitude);
+        if current.preference("night_light_location", "") != place {
+            let mut config = current.clone();
+            config
+                .preferences
+                .insert("night_light_location".into(), place);
+            if let Err(error) = self.config.save(config) {
+                eprintln!("crystal-shell: cannot save the location: {error}");
+            }
+        }
+        if self.config.current().preference("auto_timezone", "off") == "on"
+            && let Some(zone) = crystal_config::zone_table()
+                .and_then(|table| crystal_config::nearest_zone(&table, latitude, longitude))
+            && crystal_config::timezone_name().as_deref() != Some(zone.as_str())
+        {
+            location::set_timezone(zone);
+        }
+    }
+
+    /// An app asked for the location for the first time and was refused;
+    /// clicking the notification opens Privacy & Security, where it is
+    /// listed with a switch.
+    fn post_location_asked(&mut self, cx: &mut UpdateCx) {
+        let asked = self
+            .radios
+            .as_mut()
+            .map(|radios| std::mem::take(&mut radios.geo_agent.asked))
+            .unwrap_or_default();
+        let Some(app) = asked.last() else {
+            return;
+        };
+        let (_, name) = notify::resolve_app(&self.apps, app);
+        self.notifications.remove(notify::LOCATION_ASKED);
+        self.post(
+            Notification {
+                id: notify::LOCATION_ASKED,
+                app: "crystal.refract".into(),
+                app_name: "Settings".into(),
+                summary: "Location request blocked".into(),
+                body: format!(
+                    "{name} asked where this computer is. Allow it in Privacy & Security."
+                ),
+                at: Instant::now(),
+            },
+            cx,
+        );
+    }
+
+    /// Tells the user about Thunderbolt devices that wait for approval;
+    /// clicking the notification opens Privacy & Security.
+    fn post_thunderbolt(&mut self, cx: &mut UpdateCx) {
+        let waiting = self
+            .radios
+            .as_mut()
+            .map(|radios| std::mem::take(&mut radios.thunderbolt_waiting))
+            .unwrap_or_default();
+        let Some(name) = waiting.last() else {
+            return;
+        };
+        let name = if name.is_empty() { "A device" } else { name };
+        self.notifications.remove(notify::THUNDERBOLT);
+        self.post(
+            Notification {
+                id: notify::THUNDERBOLT,
+                app: "crystal.refract".into(),
+                app_name: "Settings".into(),
+                summary: "Thunderbolt device waiting".into(),
+                body: format!("{name} cannot be used until you allow it in Privacy & Security."),
+                at: Instant::now(),
+            },
+            cx,
+        );
+    }
+
+    /// Tells the user which apps quit unexpectedly, one notification per
+    /// app, and collects reports for Crystal's own processes. Crashes of
+    /// helpers without a window (renderers, tools) stay quiet.
+    fn on_crashes(&mut self, crashes: Vec<crystal_sys::crash::Crash>, cx: &mut UpdateCx) {
+        let now = Instant::now();
+        for crash in crashes {
+            let crystal = crash::is_crystal(&crash);
+            let key = self
+                .crashes
+                .owner(crash.pid)
+                .map(str::to_owned)
+                .or_else(|| {
+                    self.windows
+                        .iter()
+                        .find(|window| window.pid == crash.pid)
+                        .map(|window| taskbar::window_key_for(self, window))
+                })
+                .or_else(|| {
+                    crystal
+                        .then(|| {
+                            self.apps
+                                .iter()
+                                .find(|app| crash::runs(app, &crash.command))
+                        })
+                        .flatten()
+                        .map(|app| app.id.clone())
+                });
+            let (key, name, body) = match key {
+                Some(key) => {
+                    let name = taskbar::display_name(self, &key).to_owned();
+                    let body = if crystal {
+                        "Click to open it again. A crash report was saved."
+                    } else {
+                        "Click to open it again."
+                    };
+                    (key, name, body)
+                }
+                None if crystal => {
+                    let name = crash::component_name(&crash.command).unwrap_or(&crash.command);
+                    let body = "A crash report was saved. Click to see it.";
+                    ("system".to_owned(), name.to_owned(), body)
+                }
+                None => continue,
+            };
+            if crystal {
+                self.crashes.collect(crash, now);
+            }
+            let id = notify::crash_id(&self.notifications, &key);
+            self.notifications.remove(id);
+            let summary = format!("{name} quit unexpectedly");
+            let app_name = if key == "system" {
+                "Crystal".to_owned()
+            } else {
+                name
+            };
+            self.post(
+                Notification {
+                    id,
+                    app: key,
+                    app_name,
+                    summary,
+                    body: body.to_owned(),
+                    at: now,
+                },
+                cx,
+            );
+        }
+    }
+
     /// Posts one notification from the shell itself.
     fn post(&mut self, notification: Notification, cx: &mut UpdateCx) {
         let id = notification.id;
@@ -1658,10 +1840,26 @@ impl Shell {
         self.after_list_change(cx);
         self.close_all(cx);
         let key = notification.app;
-        let refract_page = (key == "crystal.refract"
-            && (notification.summary.contains("update")
-                || notification.body.contains("Software Update")))
-        .then_some("updates");
+        // A crashed Crystal process that is no app: show its reports.
+        if notify::is_crash(id) && !taskbar::launchable(self, &key) {
+            if let Some(dir) = self.crashes.dir().map(std::path::Path::to_path_buf)
+                && std::fs::create_dir_all(&dir).is_ok()
+            {
+                self.launch_id("crystal.lattice", &[dir.as_os_str()]);
+            }
+            return;
+        }
+        let refract_page = if key != "crystal.refract" {
+            None
+        } else if id == notify::THUNDERBOLT || id == notify::LOCATION_ASKED {
+            Some("privacy")
+        } else if notification.summary.contains("update")
+            || notification.body.contains("Software Update")
+        {
+            Some("updates")
+        } else {
+            None
+        };
         if let Some(page) = refract_page {
             self.launch_id(
                 "crystal.refract",
@@ -2199,6 +2397,7 @@ impl Shell {
             .get(&pid)
             .and_then(|origin| origin.appdir.clone());
         let app_id_hint = window.app_id.clone();
+        self.crashes.note_owner(pid, &key);
         if self.windows.len() < 512 {
             self.windows.push(window);
         }
@@ -3157,6 +3356,10 @@ impl App for Shell {
             }
         }
         self.sync_config_error(cx);
+        // Crashes since the last shell of this boot: the compositor's, the
+        // previous shell's, and apps' while no shell watched.
+        let crashes = self.crashes.take_new(false);
+        self.on_crashes(crashes, cx);
         if std::env::var_os("CRYSTAL_DETERMINISTIC").is_none()
             && self.config.current().preference("automatic_updates", "on") == "on"
         {
@@ -3683,7 +3886,19 @@ impl App for Shell {
         if let Some(portal) = &self.portal {
             sources.push(Source::new(SOURCE_PORTAL, portal.fd()));
         }
+        if let Some(fd) = self.radios.as_ref().and_then(|r| r.geo_agent.fd()) {
+            sources.push(Source::new(SOURCE_GEO_AGENT, fd));
+        }
+        if let Some(fd) = self.locator.fd() {
+            sources.push(Source::new(SOURCE_LOCATION, fd));
+        }
         sources.push(Source::new(SOURCE_NOTIFY, self.notification_waker.as_fd()));
+        if let Some(fd) = self.crashes.fd() {
+            sources.push(Source::new(SOURCE_CRASH, fd));
+        }
+        if let Some(fd) = self.crashes.report_fd() {
+            sources.push(Source::new(SOURCE_CRASH_REPORT, fd));
+        }
         if let Some(fd) = self.radios.as_ref().and_then(radios::Radios::fd) {
             sources.push(Source::new(SOURCE_RADIOS, fd));
         }
@@ -3750,11 +3965,28 @@ impl App for Shell {
                 self.drain_portal(cx);
                 Redraw::None
             }
+            SOURCE_GEO_AGENT => {
+                if self
+                    .radios
+                    .as_mut()
+                    .is_some_and(radios::Radios::geo_agent_ready)
+                {
+                    self.post_location_asked(cx);
+                }
+                Redraw::None
+            }
+            SOURCE_LOCATION => {
+                if let Some(Some((latitude, longitude))) = self.locator.take() {
+                    self.apply_location(latitude, longitude);
+                }
+                Redraw::None
+            }
             SOURCE_RADIOS | SOURCE_ROUTE => {
                 if source_id == SOURCE_RADIOS {
                     if !self.radios.as_mut().is_some_and(radios::Radios::ready) {
                         return Redraw::None;
                     }
+                    self.post_thunderbolt(cx);
                     self.mirror_radios();
                     self.invalidate_chrome(cx);
                     if self.panel() == Some(Panel::Quick) {
@@ -3775,6 +4007,13 @@ impl App for Shell {
                 if self.status.refresh_network(network) {
                     self.invalidate_chrome(cx);
                     cx.invalidate_surface(QUICK, Redraw::View);
+                    // A new network may mean a new place.
+                    if self.status.network.is_some()
+                        && !self.deterministic
+                        && self.config.current().preference("location", "off") == "on"
+                    {
+                        self.locator.request();
+                    }
                 }
                 Redraw::None
             }
@@ -3860,6 +4099,15 @@ impl App for Shell {
                 }
                 Redraw::None
             }
+            SOURCE_CRASH => {
+                let crashes = self.crashes.take_new(true);
+                self.on_crashes(crashes, cx);
+                Redraw::None
+            }
+            SOURCE_CRASH_REPORT => {
+                self.crashes.on_report_exit(Instant::now());
+                Redraw::None
+            }
             id if id >= SOURCE_CHILD => {
                 self.reap_children();
                 Redraw::None
@@ -3877,6 +4125,7 @@ impl App for Shell {
                 self.next_usage,
                 self.uevents_rearm_at,
                 self.critical_shutdown_at,
+                self.crashes.next_deadline(),
                 banner,
                 osd,
                 self.menu
@@ -3902,6 +4151,7 @@ impl App for Shell {
         if self.osd.is_some_and(|osd| osd.due(now)) {
             self.retire_osd(now, cx);
         }
+        self.crashes.on_deadline(now);
         if self.critical_shutdown_at.is_some_and(|due| now >= due) {
             self.critical_shutdown_at = None;
             if self
@@ -4045,6 +4295,7 @@ fn main() -> Result<()> {
         )
     });
     let applied_quick = config.current().quick;
+    let location_on = config.current().preference("location", "off") == "on";
     if applied_quick.power_saver && !deterministic {
         follow_power_saver(true);
     }
@@ -4084,7 +4335,8 @@ fn main() -> Result<()> {
         dock_fade: Fade::settled(1.0),
         dock_y: None,
         output: (0, 0),
-        radios: (!deterministic).then(radios::Radios::open),
+        radios: (!deterministic).then(|| radios::Radios::open(location_on)),
+        locator: location::Locator::default(),
         tray: (!deterministic).then(tray::Tray::open),
         // Only "is a wired link up" is shown, so address events (IPv6
         // lifetime refreshes every few dozen seconds) must not wake it.
@@ -4124,6 +4376,11 @@ fn main() -> Result<()> {
         notification_filter,
         notification_thread,
         children: Vec::new(),
+        crashes: if deterministic {
+            crash::Crashes::default()
+        } else {
+            crash::Crashes::open()
+        },
         next_minute: next_minute_boundary(),
         next_frame: None,
         next_usage: (!deterministic).then(|| Instant::now() + USAGE_REFRESH),

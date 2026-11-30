@@ -95,6 +95,56 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .disabled(shell.status.sink.is_none()),
     );
     let mut children = vec![tiles, brightness, volume];
+    let batteries = shell.device_batteries();
+    if !batteries.is_empty() {
+        let rows = batteries
+            .into_iter()
+            .map(|(kind, name, percent)| {
+                let icon = match kind {
+                    "Headphones" | "Speaker" => IconName::Headphones,
+                    "Keyboard" => IconName::Keyboard,
+                    "Mouse" => IconName::ComputerMouse,
+                    _ => IconName::Bluetooth,
+                };
+                let tone = if percent <= 15 {
+                    ColorToken::Error
+                } else {
+                    ColorToken::Text2
+                };
+                let caption = || TextStyle::caption().with_size(12.0).with_tabular(true);
+                Node::row(
+                    Row::new(vec![
+                        Node::row(
+                            Row::new(vec![
+                                Node::icon(
+                                    Icon::new(icon)
+                                        .with_size(14.0)
+                                        .with_box_size(16.0)
+                                        .with_color(ColorToken::Text2),
+                                ),
+                                Node::label(
+                                    Label::new(name)
+                                        .with_style(caption().with_ellipsis(true))
+                                        .secondary(),
+                                ),
+                            ])
+                            .with_gap(6.0)
+                            .with_align(Align::Center),
+                        ),
+                        Node::label(
+                            Label::new(format!("{percent}%"))
+                                .with_style(caption())
+                                .with_color(tone),
+                        ),
+                    ])
+                    .with_align(Align::Center)
+                    .with_justify(Justify::SpaceBetween),
+                )
+                .fill_width()
+            })
+            .collect();
+        children.push(Node::column(Column::new(rows).with_gap(6.0)));
+    }
     if !shell.compact() {
         children.push(Node::label(
             Label::new("Window layout")

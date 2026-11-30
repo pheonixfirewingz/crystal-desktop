@@ -63,6 +63,7 @@ Native syscall names refer to `LUNA_SYSCALL_*` in
 | `shm::memfd` | nested, client, shell (`wl_shm` buffers), inner tests | `memfd_create(MFD_CLOEXEC)` | An anonymous, resizable, handle-addressed memory object. The Wayland peer maps it shared through `MEMORY_MAP` | **Gap:** `MEMORY_MAP` (26) currently gives only private anonymous memory to the malloc arena; there is no shareable memory object |
 | `shm::{sealable_memfd, seal, is_sealed}` (and `shm::sealed_memfd`, `shm::read_sealed` on top) | accessibility snapshots between apps, the compositor, and consumers | `memfd_create(MFD_CLOEXEC \| MFD_ALLOW_SEALING)`, `fcntl(F_ADD_SEALS, SHRINK \| GROW \| WRITE \| SEAL)`, `fcntl(F_GET_SEALS)` (`EINVAL` reports unsealed); readers use positioned reads, never a mapping | An anonymous memory object that its creator can make permanently immutable and fixed-size, and whose receiver can verify that state before reading | **Gap:** no shareable memory object (see gap 3) and no seals |
 | `pipe::nonblocking_read_pipe` | client (clipboard/DnD transfers) | `pipe2(O_CLOEXEC)` + `fcntl(F_SETFL, O_NONBLOCK)` on the read end | `OBJECT_CREATE(create_kind::PIPE)` → `ObjectCreateResult`, `DESCRIPTOR_INSTALL` with `CLOSE_ON_EXEC`. Nonblocking mode needs a `FILE_STATUS` flag | Pipes available; **gap:** `file_status_flags` defines only `APPEND`, so there is no nonblocking flag |
+| `random::fill` | shell (Secret portal application keys) | `getrandom(flags = 0)`, retried on `EINTR` and short reads | A kernel random source seeded at boot (CSPRNG reachable from user mode) | **Gap:** the native ABI has no random source |
 | `process::spawn`, `process::spawn_with_fd` | comp (children with unblocked signal mask; shell socket inherited as fd 3) | `Command::pre_exec` + `pthread_sigmask(SIG_SETMASK)` (+ `dup2`) | `TASK_CREATE(task_operation::SPAWN_PROCESS, task_flags::INHERIT_HANDLES)` after `DESCRIPTOR_CONTROL(DUPLICATE_TO)` places the handle at descriptor 3 | Primitives available; CPL3 routing is still Bash-specific (see the profile's `remaining_gaps`) |
 | `process::user_id` | dbus (`AUTH EXTERNAL`) | `getuid` | `OBJECT_QUERY(Handle::SELF, object_property::TASK_CREDENTIALS)` → `TaskCredentials` | Available (v1 reports the single root subject) |
 | `pty::Pty::{spawn, master, resize, wait, exit_notifier}` + `Drop` | onyx, refract and lattice (password prompts) | `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`, `fork`, `setsid`, `TIOCSCTTY`, `dup2`, `execvp`, `TIOCSWINSZ`, `kill(SIGHUP)`, `waitpid(WNOHANG)`, blocking `wait4` for `wait`, `pidfd_open` for `exit_notifier` | A PTY object pair over the kernel line discipline (`luna-kernel/src/term/pty.rs`); `TASK_CREATE` (`FORK_PROCESS` + `REPLACE_IMAGE`, or `SPAWN_PROCESS`); session and controlling-terminal assignment (`TASK_SESSION`, `TERMINAL_FOREGROUND_GROUP`); `OBJECT_QUERY(SET, TERMINAL_WINDOW_SIZE)`; `SIGNAL_CONTROL` to send `SIGHUP`; and a `WAIT_SET` `WAIT_ONE` on the task handle with `wait_flags::NONBLOCK` to reap it | **Gap:** the line discipline exists, but there is no user-visible PTY allocation (`posix_openpt`/`ptsname`) or `TIOCSCTTY` equivalent |
@@ -194,6 +195,15 @@ on Linux; used by `crystal-shell`'s `OpenURI` portal for `OpenFile`/`OpenDirecto
 `DirectoryWatcher` (`empty`, `add`, `new`, `changed`) also subscribes to
 deletes, moves out, attribute changes, and moves or deletions of watched
 directories on one pollable descriptor.
+
+`crash::CrashWatcher::{open, changed, crashes, report_command}` serves the
+shell's crash notifications. On Linux it watches systemd-coredump's store
+(`/var/lib/systemd/coredump`) with inotify, parses its file names
+(`core.<comm>.<uid>.<boot id>.<pid>.<µs>`) for the calling user's crashes in
+this boot (`/proc/sys/kernel/random/boot_id`), and builds a
+`coredumpctl info` command for the report. LunaOS needs a crash record
+store with change notification and a stack-trace tool; until then the
+shell reports no crashes.
 
 `power::{battery, brightness, set_brightness, perform}` reads the Linux
 `power_supply` and `backlight` classes, writes the first backlight's

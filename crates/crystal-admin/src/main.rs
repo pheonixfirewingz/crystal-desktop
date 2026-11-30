@@ -1,0 +1,468 @@
+//! `crystal-admin`: the root helper behind Refract's administrator changes.
+//!
+//! Refract never sees an administrator password. It runs
+//! `pkexec /usr/lib/crystal/crystal-admin ACTION ARGS…`; Polkit matches the
+//! action by this file's path and its first argument (the
+//! `org.freedesktop.policykit.exec.argv1` annotations in
+//! `session/org.crystal.admin.policy`), asks the session's agent (Crystal's
+//! shell) to authenticate an administrator, and only then starts this program
+//! as root.
+//!
+//! Every action checks its arguments itself, so an authorization for one
+//! action cannot be stretched into another: account changes refuse system
+//! accounts, file writes go only to Crystal's own drop-ins, and only the
+//! system's package manager runs.
+//!
+//! ```text
+//! crystal-admin set-password USER          new password on stdin
+//! crystal-admin add-user USER FULL-NAME 0|1  password on stdin; 1 = administrator
+//! crystal-admin remove-user USER           the home folder is kept
+//! crystal-admin set-admin USER 0|1
+//! crystal-admin autologin USER|none
+//! crystal-admin lid ON-BATTERY PLUGGED-IN  logind HandleLidSwitch* values
+//! crystal-admin hibernate-delay DELAY      30min, 1h, 2h or 3h
+//! crystal-admin disk-password DEVICE       cryptsetup asks on the terminal
+//! crystal-admin system-upgrade
+//! crystal-admin remove-package NAME
+//! ```
+
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+const TRUSTED_BIN_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+const LOGIND_DROPIN: &str = "/etc/systemd/logind.conf.d/60-crystal.conf";
+const SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
+const ADMIN_GROUPS: [&str; 3] = ["wheel", "sudo", "admin"];
+const LID_ACTIONS: [&str; 6] = [
+    "suspend",
+    "suspend-then-hibernate",
+    "hibernate",
+    "lock",
+    "poweroff",
+    "ignore",
+];
+const HIBERNATE_DELAYS: [&str; 4] = ["30min", "1h", "2h", "3h"];
+/// Longest password read from stdin.
+const MAX_SECRET: usize = 1024;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // pkexec sets PKEXEC_UID; anything else is not an authorized run.
+    if std::env::var_os("PKEXEC_UID").is_none() {
+        eprintln!("crystal-admin: run through pkexec");
+        return ExitCode::from(2);
+    }
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Usage) => {
+            eprintln!("crystal-admin: invalid arguments");
+            ExitCode::from(2)
+        }
+        Err(Error::Failed(message)) => {
+            eprintln!("{message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Error {
+    Usage,
+    Failed(String),
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+type Result<T = ()> = std::result::Result<T, Error>;
+
+fn run(args: &[&str]) -> Result {
+    match args {
+        ["set-password", user] => {
+            human_account(user)?;
+            let password = read_secret()?;
+            chpasswd(user, &password)
+        }
+        ["add-user", user, full_name, admin @ ("0" | "1")] => {
+            if !valid_user_name(user) || !valid_full_name(full_name) {
+                return Err(Error::Usage);
+            }
+            if account(user).is_some() {
+                return Err(Error::Failed(format!("{user} already exists")));
+            }
+            let password = read_secret()?;
+            let group = admin_group();
+            let mut useradd = vec!["-m", "-c", full_name];
+            if *admin == "1" {
+                useradd.extend(["-G", group.ok_or_else(no_admin_group)?]);
+            }
+            useradd.extend(["--", user]);
+            tool("useradd", &useradd, None)?;
+            chpasswd(user, &password)
+        }
+        ["remove-user", user] => {
+            human_account(user)?;
+            if caller_name().as_deref() == Some(*user) {
+                return Err(Error::Failed("You cannot remove your own account".into()));
+            }
+            tool("userdel", &["--", user], None)
+        }
+        ["set-admin", user, admin @ ("0" | "1")] => {
+            human_account(user)?;
+            let group = admin_group().ok_or_else(no_admin_group)?;
+            let flag = if *admin == "1" { "-a" } else { "-d" };
+            tool("gpasswd", &[flag, user, group], None)
+        }
+        ["autologin", user] => {
+            if *user != "none" {
+                human_account(user)?;
+            }
+            let greeter = [
+                "/usr/lib/crystal/crystal-greeter",
+                "/usr/bin/crystal-greeter",
+            ]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .ok_or_else(|| Error::Failed("Crystal's login manager is not installed".into()))?;
+            status(Command::new(greeter).args(["--set", "autologin", user]))
+        }
+        ["lid", battery, plugged] => {
+            if !LID_ACTIONS.contains(battery) || !LID_ACTIONS.contains(plugged) {
+                return Err(Error::Usage);
+            }
+            write_root_file(LOGIND_DROPIN, &logind_dropin(battery, plugged))?;
+            // logind rereads its configuration on SIGHUP.
+            tool(
+                "systemctl",
+                &["kill", "--signal=HUP", "systemd-logind.service"],
+                None,
+            )
+        }
+        ["hibernate-delay", delay] => {
+            if !HIBERNATE_DELAYS.contains(delay) {
+                return Err(Error::Usage);
+            }
+            write_root_file(SLEEP_DROPIN, &sleep_dropin(delay))
+        }
+        ["disk-password", device] => {
+            let device = block_device(device)?;
+            let cryptsetup = trusted("cryptsetup")?;
+            let quiet = Command::new(&cryptsetup)
+                .args(["isLuks", "--"])
+                .arg(&device)
+                .stdin(Stdio::null())
+                .status()?;
+            if !quiet.success() {
+                return Err(Error::Failed("That disk is not encrypted".into()));
+            }
+            // cryptsetup asks for the current and new passwords on the
+            // terminal Refract opened for this run.
+            status(Command::new(cryptsetup).arg("luksChangeKey").arg(&device))
+        }
+        ["system-upgrade"] => {
+            let (program, args) = match package_manager()? {
+                "pacman" => ("pacman", vec!["-Syu", "--noconfirm"]),
+                "apt-get" => ("apt-get", vec!["upgrade", "-y"]),
+                _ => ("dnf", vec!["upgrade", "-y"]),
+            };
+            status(
+                Command::new(trusted(program)?)
+                    .args(args)
+                    .env("DEBIAN_FRONTEND", "noninteractive"),
+            )
+        }
+        ["remove-package", name] => {
+            if !valid_package_name(name) {
+                return Err(Error::Usage);
+            }
+            let (program, args) = match package_manager()? {
+                "pacman" => ("pacman", vec!["-Rs", "--noconfirm", "--", name]),
+                "apt-get" => ("apt-get", vec!["remove", "-y", "--", name]),
+                _ => ("dnf", vec!["remove", "-y", "--", name]),
+            };
+            status(
+                Command::new(trusted(program)?)
+                    .args(args)
+                    .env("DEBIAN_FRONTEND", "noninteractive"),
+            )
+        }
+        _ => Err(Error::Usage),
+    }
+}
+
+fn no_admin_group() -> Error {
+    Error::Failed("This system has no administrators group (wheel or sudo)".into())
+}
+
+/// A system binary from a root-only directory, never from `$PATH`.
+fn trusted(name: &str) -> Result<PathBuf> {
+    TRUSTED_BIN_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| Error::Failed(format!("{name} is not installed")))
+}
+
+fn package_manager() -> Result<&'static str> {
+    ["pacman", "apt-get", "dnf"]
+        .into_iter()
+        .find(|name| trusted(name).is_ok())
+        .ok_or_else(|| Error::Failed("No supported package manager found".into()))
+}
+
+/// Runs a command with the helper's own stdout and stderr, which Refract
+/// reads for progress and the error message.
+fn status(command: &mut Command) -> Result {
+    let status = command.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Failed(format!(
+            "The command failed (exit {})",
+            status.code().unwrap_or(-1)
+        )))
+    }
+}
+
+/// Runs a trusted tool, optionally writing `input` to its stdin.
+fn tool(name: &str, args: &[&str], input: Option<&[u8]>) -> Result {
+    let mut command = Command::new(trusted(name)?);
+    command
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null());
+    let mut child = command.spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let _ = stdin.write_all(input);
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Failed(format!(
+            "{name} failed (exit {})",
+            status.code().unwrap_or(-1)
+        )))
+    }
+}
+
+fn chpasswd(user: &str, password: &Secret) -> Result {
+    let mut line = Secret(Vec::with_capacity(user.len() + password.0.len() + 2));
+    line.0.extend_from_slice(user.as_bytes());
+    line.0.push(b':');
+    line.0.extend_from_slice(&password.0);
+    line.0.push(b'\n');
+    tool("chpasswd", &[], Some(&line.0))
+}
+
+/// A password that is zeroed when dropped.
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(|byte| *byte = 0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+fn read_secret() -> Result<Secret> {
+    let mut line = Secret(Vec::new());
+    io::stdin()
+        .lock()
+        .take(MAX_SECRET as u64 + 1)
+        .read_until(b'\n', &mut line.0)?;
+    if line.0.last() == Some(&b'\n') {
+        line.0.pop();
+    }
+    if line.0.is_empty() || line.0.len() > MAX_SECRET || line.0.contains(&0) {
+        return Err(Error::Failed("The password is empty or too long".into()));
+    }
+    Ok(line)
+}
+
+/// `user`'s UID, from `/etc/passwd`.
+fn account(user: &str) -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd_uid(&passwd, user)
+}
+
+fn passwd_uid(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == user).then_some(())?;
+        fields.nth(1)?.parse().ok()
+    })
+}
+
+fn caller_name() -> Option<String> {
+    let uid = std::env::var("PKEXEC_UID").ok()?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.get(2) == Some(&uid.as_str())).then(|| fields[0].to_owned())
+    })
+}
+
+/// Accepts only an existing account in the people range of
+/// `/etc/login.defs`, so root and service accounts stay out of reach.
+fn human_account(user: &str) -> Result {
+    if !valid_user_name(user) {
+        return Err(Error::Usage);
+    }
+    let uid = account(user).ok_or_else(|| Error::Failed(format!("{user} does not exist")))?;
+    let defs = std::fs::read_to_string("/etc/login.defs").unwrap_or_default();
+    let (min, max) = uid_range(&defs);
+    if (min..=max).contains(&uid) {
+        Ok(())
+    } else {
+        Err(Error::Failed(format!("{user} is a system account")))
+    }
+}
+
+fn uid_range(login_defs: &str) -> (u32, u32) {
+    let value = |key: &str, default: u32| {
+        login_defs
+            .lines()
+            .find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next()? == key).then_some(())?;
+                words.next()?.parse().ok()
+            })
+            .unwrap_or(default)
+    };
+    (value("UID_MIN", 1000), value("UID_MAX", 60000))
+}
+
+fn admin_group() -> Option<&'static str> {
+    let group = std::fs::read_to_string("/etc/group").ok()?;
+    ADMIN_GROUPS.into_iter().find(|name| {
+        group
+            .lines()
+            .any(|line| line.split(':').next() == Some(*name))
+    })
+}
+
+/// The `useradd` rule: a lowercase letter or `_`, then up to 31 of
+/// lowercase letters, digits, `_` and `-`.
+fn valid_user_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name.len() <= 32
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The GECOS field: printable, without the `:` and `,` that separate fields.
+fn valid_full_name(name: &str) -> bool {
+    name.chars().count() <= 128 && !name.chars().any(|c| c.is_control() || c == ':' || c == ',')
+}
+
+fn valid_package_name(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with(['-', '.'])
+        && !id.contains("..")
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':' | b'@')
+        })
+}
+
+/// A block device under `/dev`, after resolving links.
+fn block_device(device: &str) -> Result<PathBuf> {
+    if !device.starts_with("/dev/") {
+        return Err(Error::Usage);
+    }
+    let real = std::fs::canonicalize(device)?;
+    if real.starts_with("/dev/") && !real.is_dir() && real.exists() {
+        Ok(real)
+    } else {
+        Err(Error::Usage)
+    }
+}
+
+fn logind_dropin(battery: &str, plugged: &str) -> String {
+    format!(
+        "# Written by Crystal Refract (Battery > When the lid closes).\n[Login]\n\
+         HandleLidSwitch={battery}\nHandleLidSwitchExternalPower={plugged}\n"
+    )
+}
+
+fn sleep_dropin(delay: &str) -> String {
+    format!(
+        "# Written by Crystal Refract (Battery > Hibernate after).\n[Sleep]\n\
+         HibernateDelaySec={delay}\n"
+    )
+}
+
+/// Replaces `path` whole: a temporary file beside it, then a rename.
+fn write_root_file(path: &str, content: &str) -> Result {
+    let path = Path::new(path);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("conf.new");
+    std::fs::write(&temp, content)?;
+    std::fs::rename(&temp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_names_follow_useradd() {
+        assert!(valid_user_name("alice"));
+        assert!(valid_user_name("_svc-2"));
+        assert!(!valid_user_name("Alice"));
+        assert!(!valid_user_name("-rf"));
+        assert!(!valid_user_name("a:b"));
+        assert!(!valid_user_name(""));
+        assert!(!valid_user_name(&"a".repeat(33)));
+        assert!(valid_full_name("Ada Lovelace"));
+        assert!(!valid_full_name("Ada:0:0"));
+        assert!(!valid_full_name("Ada\nroot"));
+    }
+
+    #[test]
+    fn reads_passwd_and_login_defs() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+        assert_eq!(passwd_uid(passwd, "alice"), Some(1000));
+        assert_eq!(passwd_uid(passwd, "root"), Some(0));
+        assert_eq!(passwd_uid(passwd, "bob"), None);
+        assert_eq!(uid_range(""), (1000, 60000));
+        assert_eq!(uid_range("UID_MIN 500\n# x\nUID_MAX\t2000\n"), (500, 2000));
+    }
+
+    #[test]
+    fn refuses_unknown_and_malformed_actions() {
+        assert_eq!(run(&["rm", "-rf", "/"]), Err(Error::Usage));
+        assert_eq!(run(&["lid", "suspend", "reboot"]), Err(Error::Usage));
+        assert_eq!(run(&["hibernate-delay", "7d"]), Err(Error::Usage));
+        assert_eq!(run(&["remove-package", "--root=/"]), Err(Error::Usage));
+        assert_eq!(run(&["disk-password", "/etc/shadow"]), Err(Error::Usage));
+        assert_eq!(run(&["add-user", "x", "y", "2"]), Err(Error::Usage));
+        assert_eq!(run(&["set-admin", "../root", "1"]), Err(Error::Usage));
+    }
+
+    #[test]
+    fn drop_ins_are_what_logind_reads() {
+        assert!(
+            logind_dropin("lock", "ignore")
+                .contains("[Login]\nHandleLidSwitch=lock\nHandleLidSwitchExternalPower=ignore\n")
+        );
+        assert!(sleep_dropin("2h").ends_with("[Sleep]\nHibernateDelaySec=2h\n"));
+    }
+}

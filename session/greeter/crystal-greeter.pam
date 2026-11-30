@@ -1,5 +1,10 @@
 #%PAM-1.0
-# Logging in at the Crystal login screen.
+# Logging in at the Crystal login screen. A registered FIDO2 security key
+# (pam_u2f) or a smart card (pam_pkcs11) is asked first; anyone without one
+# goes straight to the password. Fingerprints use crystal-fingerprint, which
+# the greeter runs beside this service. Missing modules are skipped.
+-auth      sufficient   pam_u2f.so cue nouserok
+-auth      sufficient   pam_pkcs11.so
 auth       include      login
 account    include      login
 password   include      login

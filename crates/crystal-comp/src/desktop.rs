@@ -2041,6 +2041,8 @@ impl DesktopState {
             ("Checking…".to_owned(), tokens.text_2)
         } else if let Some(ref error) = lock.error {
             (error.clone(), tokens.accent)
+        } else if let Some(ref hint) = lock.hint {
+            (hint.clone(), tokens.text_2)
         } else {
             ("Press Enter to unlock".to_owned(), tokens.text_3)
         };

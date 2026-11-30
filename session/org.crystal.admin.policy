@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Administrator changes made from Crystal Refract. Refract runs
+  `pkexec /usr/lib/crystal/crystal-admin ACTION …`; pkexec picks the action
+  below whose exec.path and exec.argv1 match, and Crystal's shell agent asks
+  for an administrator. The helper checks every argument itself.
+-->
+<policyconfig>
+  <vendor>Crystal Desktop</vendor>
+
+  <action id="org.crystal.admin.set-password">
+    <description>Change another account's password</description>
+    <message>Authentication is required to change another account's password</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">set-password</annotate>
+  </action>
+
+  <action id="org.crystal.admin.add-user">
+    <description>Add an account</description>
+    <message>Authentication is required to add an account</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">add-user</annotate>
+  </action>
+
+  <action id="org.crystal.admin.remove-user">
+    <description>Remove an account</description>
+    <message>Authentication is required to remove an account</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove-user</annotate>
+  </action>
+
+  <action id="org.crystal.admin.set-admin">
+    <description>Change who is an administrator</description>
+    <message>Authentication is required to change who is an administrator</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">set-admin</annotate>
+  </action>
+
+  <action id="org.crystal.admin.autologin">
+    <description>Change automatic login</description>
+    <message>Authentication is required to change automatic login</message>
+    <icon_name>system-users</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">autologin</annotate>
+  </action>
+
+  <action id="org.crystal.admin.lid">
+    <description>Change what closing the lid does</description>
+    <message>Authentication is required to change what closing the lid does</message>
+    <icon_name>battery</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">lid</annotate>
+  </action>
+
+  <action id="org.crystal.admin.hibernate-delay">
+    <description>Change when the computer hibernates</description>
+    <message>Authentication is required to change when the computer hibernates</message>
+    <icon_name>battery</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">hibernate-delay</annotate>
+  </action>
+
+  <action id="org.crystal.admin.disk-password">
+    <description>Change the disk password</description>
+    <message>Authentication is required to change the disk password</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">disk-password</annotate>
+  </action>
+
+  <action id="org.crystal.admin.system-upgrade">
+    <description>Install system updates</description>
+    <message>Authentication is required to install system updates</message>
+    <icon_name>system-software-update</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">system-upgrade</annotate>
+  </action>
+
+  <action id="org.crystal.admin.remove-package">
+    <description>Uninstall software</description>
+    <message>Authentication is required to uninstall software</message>
+    <icon_name>system-software-install</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crystal/crystal-admin</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove-package</annotate>
+  </action>
+</policyconfig>

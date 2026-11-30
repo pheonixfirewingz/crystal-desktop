@@ -1,0 +1,9 @@
+#%PAM-1.0
+# Fingerprint login (crystal-greeter) and unlock (the lock screen). Crystal
+# runs this beside the password service, so the password always works too.
+# Without fprintd, a reader, or an enrolled finger it fails at once.
+-auth      sufficient   pam_fprintd.so max-tries=3 timeout=30
+auth       required     pam_deny.so
+account    include      login
+password   required     pam_deny.so
+session    include      login

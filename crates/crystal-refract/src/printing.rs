@@ -7,17 +7,25 @@
 //! driverless IPP Everywhere support (`ppd-name everywhere`), which covers
 //! nearly every network and USB printer sold since 2010. Administrator
 //! operations authenticate with `PeerCred` (the socket proves who we are;
-//! CUPS accepts it for members of its system group) and fall back to the
-//! administrator password over Basic auth. Scanners go through SANE's
-//! `scanimage`. Nothing is polled: the page reads CUPS when it opens and
-//! after each change.
+//! CUPS accepts it for members of its system group). When CUPS still wants
+//! a password, the change goes through cups-pk-helper
+//! (`org.opensuse.CupsPkHelper.Mechanism`), whose Polkit actions the
+//! shell's agent asks for; Refract never sends a password. Scanners go through SANE's
+//! `scanimage`. Nothing is polled: while the page is open it holds an IPP
+//! subscription with CUPS's D-Bus notifier (`notify-recipient-uri dbus://`)
+//! and rereads the printers and queue when `org.cups.cupsd.Notifier`
+//! signals a change, so a printing document's state follows along. The
+//! subscription's lease is renewed shortly before it ends and cancelled
+//! when the page closes; if Refract dies, CUPS drops it when the lease runs
+//! out.
 
-use crate::admin::{self, SecretString, Task};
+use crate::admin::{self, Task};
 use crystal_sys::fd::BorrowedFd;
 use crystal_sys::net::UnixStream;
+use crystal_ui::dbus::{Bus, BusKind, Value};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SOCKET: &str = "/run/cups/cups.sock";
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,12 +49,17 @@ const CUPS_DELETE_PRINTER: u16 = 0x4004;
 const CUPS_SET_DEFAULT: u16 = 0x400a;
 const CUPS_GET_DEVICES: u16 = 0x400b;
 const CUPS_ACCEPT_JOBS: u16 = 0x4008;
+// Event notifications (RFC 3995).
+const CREATE_PRINTER_SUBSCRIPTIONS: u16 = 0x0016;
+const RENEW_SUBSCRIPTION: u16 = 0x001a;
+const CANCEL_SUBSCRIPTION: u16 = 0x001b;
 
 // Delimiter and value tags.
 const OPERATION_GROUP: u8 = 0x01;
 const JOB_GROUP: u8 = 0x02;
 const END_OF_ATTRIBUTES: u8 = 0x03;
 const PRINTER_GROUP: u8 = 0x04;
+const SUBSCRIPTION_GROUP: u8 = 0x06;
 const INTEGER: u8 = 0x21;
 const BOOLEAN: u8 = 0x22;
 const ENUM: u8 = 0x23;
@@ -257,7 +270,6 @@ pub fn decode(bytes: &[u8]) -> io::Result<Response> {
 enum Auth<'a> {
     None,
     PeerCred(&'a str),
-    Basic(&'a str, &'a SecretString),
 }
 
 /// An HTTP reply: its status code, the `WWW-Authenticate` header, and body.
@@ -276,27 +288,6 @@ fn socket_path() -> PathBuf {
 
 pub fn cups_available() -> bool {
     socket_path().exists()
-}
-
-fn base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// Decodes a `Transfer-Encoding: chunked` body.
@@ -365,10 +356,6 @@ fn post(resource: &str, body: &[u8], auth: Auth<'_>) -> io::Result<HttpReply> {
     let authorization = match auth {
         Auth::None => String::new(),
         Auth::PeerCred(user) => format!("Authorization: PeerCred {user}\r\n"),
-        Auth::Basic(user, password) => format!(
-            "Authorization: Basic {}\r\n",
-            base64(format!("{user}:{}", password.as_str()).as_bytes())
-        ),
     };
     let head = format!(
         "POST {resource} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ipp\r\n\
@@ -385,30 +372,15 @@ fn post(resource: &str, body: &[u8], auth: Auth<'_>) -> io::Result<HttpReply> {
 }
 
 /// Sends one IPP request. Administrator operations retry with PeerCred
-/// and then the password when CUPS asks for authentication.
-fn ipp(
-    resource: &str,
-    body: &[u8],
-    user: &str,
-    password: Option<&SecretString>,
-) -> Result<Response, Failure> {
+/// when CUPS asks for authentication; if it still refuses, the caller goes
+/// through Polkit ([`Failure::NeedsAdmin`]).
+fn ipp(resource: &str, body: &[u8], user: &str) -> Result<Response, Failure> {
     let mut reply = post(resource, body, Auth::None).map_err(Failure::from)?;
     if reply.code == 401 && reply.authenticate.contains("PeerCred") {
         reply = post(resource, body, Auth::PeerCred(user)).map_err(Failure::from)?;
     }
-    if reply.code == 401 {
-        let Some(password) = password else {
-            return Err(Failure::NeedsPassword);
-        };
-        reply = post(resource, body, Auth::Basic(user, password)).map_err(Failure::from)?;
-        if reply.code == 401 {
-            return Err(Failure::BadPassword);
-        }
-    }
-    if reply.code == 403 {
-        return Err(Failure::Message(
-            "Your account may not change printers on this computer".into(),
-        ));
+    if matches!(reply.code, 401 | 403) {
+        return Err(Failure::NeedsAdmin);
     }
     if reply.code != 200 {
         return Err(Failure::Message(format!(
@@ -426,8 +398,8 @@ fn ipp(
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
-    NeedsPassword,
-    BadPassword,
+    /// CUPS wants an administrator: go through cups-pk-helper.
+    NeedsAdmin,
     Message(String),
 }
 
@@ -611,9 +583,9 @@ fn printer_uri(name: &str) -> String {
 fn read_cups() -> Result<(Vec<Printer>, Vec<Job>), String> {
     let user = user();
     let ask = |request: Request| -> Result<Response, String> {
-        ipp("/", &request.finish(&[]), &user, None).map_err(|failure| match failure {
+        ipp("/", &request.finish(&[]), &user).map_err(|failure| match failure {
             Failure::Message(message) => message,
-            _ => "CUPS asked for a password to list printers".into(),
+            Failure::NeedsAdmin => "CUPS refused to list printers".into(),
         })
     };
     let default = ask(Request::new(CUPS_GET_DEFAULT, 1))
@@ -658,16 +630,223 @@ fn read_cups() -> Result<(Vec<Printer>, Vec<Job>), String> {
     Ok((printers, jobs))
 }
 
+/// CUPS's D-Bus notifier: one signal per event, on the system bus.
+const NOTIFIER: &str = "org.cups.cupsd.Notifier";
+/// The events that change what the page shows.
+const NOTIFY_EVENTS: [&str; 7] = [
+    "job-created",
+    "job-completed",
+    "job-state-changed",
+    "printer-added",
+    "printer-deleted",
+    "printer-modified",
+    "printer-state-changed",
+];
+/// How long a subscription lives unless renewed; renewed a minute early.
+const LEASE_SECONDS: i32 = 3600;
+const RENEW_EARLY: Duration = Duration::from_secs(60);
+
+/// Asks CUPS to signal changes on D-Bus for the next [`LEASE_SECONDS`];
+/// answers the subscription id.
+fn subscribe(user: &str) -> Result<i32, Failure> {
+    let mut request = Request::new(CREATE_PRINTER_SUBSCRIPTIONS, 5);
+    request
+        .text(URI, "printer-uri", "ipp://localhost/")
+        .text(NAME, "requesting-user-name", user);
+    request.group(SUBSCRIPTION_GROUP);
+    request
+        .text(URI, "notify-recipient-uri", "dbus://")
+        .keywords("notify-events", &NOTIFY_EVENTS)
+        .integer(INTEGER, "notify-lease-duration", LEASE_SECONDS);
+    let response = ipp("/", &request.finish(&[]), user)?;
+    parse_subscription(&response)
+        .ok_or_else(|| Failure::Message("CUPS did not answer a subscription".into()))
+}
+
+/// The id in a Create-Printer-Subscriptions response.
+pub fn parse_subscription(response: &Response) -> Option<i32> {
+    response
+        .groups(SUBSCRIPTION_GROUP)
+        .find_map(|group| group.integer("notify-subscription-id"))
+}
+
+/// Renews or cancels subscription `id`.
+fn subscription_request(operation: u16, id: i32, user: &str) -> Vec<u8> {
+    let mut request = Request::new(operation, 6);
+    request
+        .text(URI, "printer-uri", "ipp://localhost/")
+        .text(NAME, "requesting-user-name", user)
+        .integer(INTEGER, "notify-subscription-id", id);
+    if operation == RENEW_SUBSCRIPTION {
+        request.group(SUBSCRIPTION_GROUP);
+        request.integer(INTEGER, "notify-lease-duration", LEASE_SECONDS);
+    }
+    request.finish(&[])
+}
+
+/// Keeps subscription `id` for another lease, or makes a new one when CUPS
+/// forgot it.
+fn renew(id: i32, user: &str) -> Option<i32> {
+    ipp(
+        "/",
+        &subscription_request(RENEW_SUBSCRIPTION, id, user),
+        user,
+    )
+    .map(|_| id)
+    .or_else(|_| subscribe(user))
+    .ok()
+}
+
+/// What the loader does with the change subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lease {
+    /// No system bus to hear signals on: do not subscribe.
+    Off,
+    /// Subscribe (again).
+    New,
+    Keep(i32),
+    Renew(i32),
+}
+
 /// Asks CUPS's backends for printers (DNS-SD, USB). Slow by nature: the
 /// network search waits `timeout` seconds.
-fn find_devices(password: Option<&SecretString>) -> Result<Vec<Device>, Failure> {
+fn find_devices() -> Result<Vec<Device>, Failure> {
     let mut request = Request::new(CUPS_GET_DEVICES, 4);
-    request.integer(INTEGER, "timeout", 8).keywords(
-        "exclude-schemes",
-        &["cups-pdf", "parallel", "serial", "beh"],
-    );
-    let response = ipp("/admin/", &request.finish(&[]), &user(), password)?;
+    request
+        .integer(INTEGER, "timeout", 8)
+        .keywords("exclude-schemes", &EXCLUDED_SCHEMES);
+    let response = ipp("/admin/", &request.finish(&[]), &user())?;
     Ok(parse_devices(&response))
+}
+
+const EXCLUDED_SCHEMES: [&str; 4] = ["cups-pdf", "parallel", "serial", "beh"];
+const PK_HELPER: &str = "org.opensuse.CupsPkHelper.Mechanism";
+/// Polkit may wait for the person to type a password.
+const PK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs one cups-pk-helper method; every method answers an error string,
+/// empty on success.
+fn pk_call(bus: &mut Bus, method: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+    let reply = bus
+        .call_wait(PK_HELPER, "/", PK_HELPER, method, args, PK_TIMEOUT)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => {
+                "Changing printers needs cups-pk-helper, or membership of CUPS's admin group"
+                    .to_owned()
+            }
+            io::ErrorKind::PermissionDenied => {
+                "Your account may not change printers on this computer".to_owned()
+            }
+            _ => error.to_string(),
+        })?;
+    match reply.args.first().and_then(Value::as_str) {
+        Some(error) if !error.is_empty() => Err(error.chars().take(200).collect()),
+        _ => Ok(reply.args),
+    }
+}
+
+/// Parses `DevicesGet`'s `a{ss}`: `device-uri:0`, `device-info:0`, ….
+pub fn pk_devices(map: &Value) -> Vec<Device> {
+    let field = |key: &str, index: usize| {
+        map.get(&format!("{key}:{index}"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut devices = Vec::new();
+    for index in 0..64 {
+        let uri = field("device-uri", index);
+        if uri.is_empty() {
+            break;
+        }
+        let model = field("device-make-and-model", index);
+        let network = field("device-class", index) == "network";
+        if (network || !model.eq_ignore_ascii_case("unknown"))
+            && uri.contains(':')
+            && uri.contains('/')
+            && devices.len() < MAX_DEVICES
+        {
+            devices.push(Device {
+                uri,
+                info: field("device-info", index),
+                model,
+            });
+        }
+    }
+    devices
+}
+
+/// The same change through cups-pk-helper, which asks Polkit.
+fn via_polkit(action: &Action) -> Result<Option<Vec<Device>>, String> {
+    let mut bus = Bus::open(BusKind::System).map_err(|e| e.to_string())?;
+    let bus = &mut bus;
+    match action {
+        Action::FindDevices => {
+            let schemes = |items: &[&str]| Value::Array {
+                item: "s".into(),
+                items: items.iter().map(|s| Value::str(*s)).collect(),
+            };
+            let reply = pk_call(
+                bus,
+                "DevicesGet",
+                &[
+                    Value::I32(8),
+                    Value::I32(0),
+                    schemes(&[]),
+                    schemes(&EXCLUDED_SCHEMES),
+                ],
+            )?;
+            return Ok(Some(reply.get(1).map(pk_devices).unwrap_or_default()));
+        }
+        Action::Add { name, uri, info } => {
+            pk_call(
+                bus,
+                "PrinterAdd",
+                &[
+                    Value::str(name),
+                    Value::str(uri),
+                    Value::str("everywhere"),
+                    Value::str(info),
+                    Value::str(""),
+                ],
+            )?;
+            pk_call(
+                bus,
+                "PrinterSetEnabled",
+                &[Value::str(name), Value::Bool(true)],
+            )?;
+            pk_call(
+                bus,
+                "PrinterSetAcceptJobs",
+                &[Value::str(name), Value::Bool(true), Value::str("")],
+            )?;
+        }
+        Action::Remove(name) => {
+            pk_call(bus, "PrinterDelete", &[Value::str(name)])?;
+        }
+        Action::SetDefault(name) => {
+            pk_call(bus, "PrinterSetDefault", &[Value::str(name)])?;
+        }
+        Action::Pause(name) | Action::Resume(name) => {
+            let enabled = matches!(action, Action::Resume(_));
+            pk_call(
+                bus,
+                "PrinterSetEnabled",
+                &[Value::str(name), Value::Bool(enabled)],
+            )?;
+        }
+        Action::Cancel(id) => {
+            pk_call(
+                bus,
+                "JobCancelPurge",
+                &[Value::I32(*id), Value::Bool(false)],
+            )?;
+        }
+        Action::TestPage(_) | Action::Scan(_) => {
+            return Err("CUPS refused to print the test page".into());
+        }
+    }
+    Ok(None)
 }
 
 /// A change to printing.
@@ -707,23 +886,22 @@ impl Action {
 pub enum ActionResult {
     Done(String),
     Devices(Vec<Device>),
-    /// CUPS wants the administrator password (again).
-    NeedsPassword(Action, bool),
     Failed(String),
 }
 
 const TEST_PAGE: &str = "Crystal test page\n\n\
     If you can read this, your printer is set up and Crystal can print to it.\n";
 
-fn run_action(action: Action, password: Option<SecretString>) -> ActionResult {
+fn run_action(action: Action) -> ActionResult {
     let user = user();
-    let password = password.as_ref();
     let result = match &action {
         Action::FindDevices => {
-            return match find_devices(password) {
+            return match find_devices() {
                 Ok(devices) => ActionResult::Devices(devices),
-                Err(Failure::NeedsPassword) => ActionResult::NeedsPassword(action, false),
-                Err(Failure::BadPassword) => ActionResult::NeedsPassword(action, true),
+                Err(Failure::NeedsAdmin) => match via_polkit(&action) {
+                    Ok(devices) => ActionResult::Devices(devices.unwrap_or_default()),
+                    Err(message) => ActionResult::Failed(message),
+                },
                 Err(Failure::Message(message)) => ActionResult::Failed(message),
             };
         }
@@ -745,14 +923,14 @@ fn run_action(action: Action, password: Option<SecretString>) -> ActionResult {
                 .text(TEXT, "printer-info", info)
                 .boolean("printer-is-accepting-jobs", true)
                 .integer(ENUM, "printer-state", 3);
-            ipp("/admin/", &request.finish(&[]), &user, password).and_then(|_| {
+            ipp("/admin/", &request.finish(&[]), &user).and_then(|_| {
                 let mut accept = Request::new(CUPS_ACCEPT_JOBS, 11);
                 accept.text(URI, "printer-uri", &printer_uri(name)).text(
                     NAME,
                     "requesting-user-name",
                     &user,
                 );
-                ipp("/admin/", &accept.finish(&[]), &user, password)
+                ipp("/admin/", &accept.finish(&[]), &user)
             })
         }
         Action::Remove(name) | Action::SetDefault(name) => {
@@ -767,7 +945,7 @@ fn run_action(action: Action, password: Option<SecretString>) -> ActionResult {
                 "requesting-user-name",
                 &user,
             );
-            ipp("/admin/", &request.finish(&[]), &user, password)
+            ipp("/admin/", &request.finish(&[]), &user)
         }
         Action::Pause(name) | Action::Resume(name) => {
             let operation = if matches!(action, Action::Pause(_)) {
@@ -781,14 +959,14 @@ fn run_action(action: Action, password: Option<SecretString>) -> ActionResult {
                 "requesting-user-name",
                 &user,
             );
-            ipp("/admin/", &request.finish(&[]), &user, password)
+            ipp("/admin/", &request.finish(&[]), &user)
         }
         Action::Cancel(id) => {
             let mut request = Request::new(CANCEL_JOB, 14);
             request
                 .text(URI, "job-uri", &format!("ipp://localhost/jobs/{id}"))
                 .text(NAME, "requesting-user-name", &user);
-            ipp("/jobs/", &request.finish(&[]), &user, password)
+            ipp("/jobs/", &request.finish(&[]), &user)
         }
         Action::TestPage(name) => {
             let mut request = Request::new(PRINT_JOB, 15);
@@ -801,14 +979,15 @@ fn run_action(action: Action, password: Option<SecretString>) -> ActionResult {
                 &format!("/printers/{name}"),
                 &request.finish(TEST_PAGE.as_bytes()),
                 &user,
-                password,
             )
         }
     };
     match result {
         Ok(_) => ActionResult::Done(action.done()),
-        Err(Failure::NeedsPassword) => ActionResult::NeedsPassword(action, false),
-        Err(Failure::BadPassword) => ActionResult::NeedsPassword(action, true),
+        Err(Failure::NeedsAdmin) => match via_polkit(&action) {
+            Ok(_) => ActionResult::Done(action.done()),
+            Err(message) => ActionResult::Failed(message),
+        },
         Err(Failure::Message(message)) => ActionResult::Failed(message),
     }
 }
@@ -896,10 +1075,22 @@ pub struct Snapshot {
     pub printers: Result<Vec<Printer>, String>,
     pub jobs: Vec<Job>,
     pub scanners: Result<Vec<Scanner>, String>,
+    /// The change subscription CUPS holds for the page.
+    subscription: Option<i32>,
 }
 
-fn read_snapshot() -> Snapshot {
-    let (printers, jobs) = if cups_available() {
+/// Reads CUPS, and SANE unless `scanners` carries the last answer.
+/// Subscribes before reading, so no change falls between the two.
+fn read_snapshot(lease: Lease, scanners: Option<Result<Vec<Scanner>, String>>) -> Snapshot {
+    let available = cups_available();
+    let subscription = match lease {
+        _ if !available => None,
+        Lease::Off => None,
+        Lease::Keep(id) => Some(id),
+        Lease::Renew(id) => renew(id, &user()),
+        Lease::New => subscribe(&user()).ok(),
+    };
+    let (printers, jobs) = if available {
         match read_cups() {
             Ok((printers, jobs)) => (Ok(printers), jobs),
             Err(error) => (Err(error), Vec::new()),
@@ -913,7 +1104,8 @@ fn read_snapshot() -> Snapshot {
     Snapshot {
         printers,
         jobs,
-        scanners: read_scanners(),
+        scanners: scanners.unwrap_or_else(read_scanners),
+        subscription,
     }
 }
 
@@ -922,33 +1114,89 @@ pub struct Printing {
     pub snapshot: Option<Snapshot>,
     loader: Option<Task<Snapshot>>,
     job: Option<Task<ActionResult>>,
+    /// The system bus, for CUPS's change signals.
+    bus: Option<Bus>,
+    subscription: Option<i32>,
+    /// When the subscription's lease is renewed.
+    renew_at: Option<Instant>,
+    renew_due: bool,
+    /// A read asked for while one runs, and whether it includes scanners.
+    queued: Option<bool>,
     /// Printers found by [`Action::FindDevices`], while the Add dialog is up.
     pub devices: Option<Vec<Device>>,
     pub searching: bool,
-    /// An action waiting for the administrator password, and whether the
-    /// last one was refused.
-    pub retry: Option<(Action, bool)>,
     pub status: Option<String>,
 }
 
 impl Printing {
     pub fn open() -> Self {
+        let bus = cups_available()
+            .then(|| Bus::open(BusKind::System).ok())
+            .flatten()
+            .and_then(|mut bus| {
+                bus.add_match(&format!("type='signal',interface='{NOTIFIER}'"))
+                    .ok()?;
+                Some(bus)
+            });
         let mut this = Self {
             snapshot: None,
             loader: None,
             job: None,
+            bus,
+            subscription: None,
+            renew_at: None,
+            renew_due: false,
+            queued: None,
             devices: None,
             searching: false,
-            retry: None,
             status: None,
         };
         this.reload();
         this
     }
 
+    /// Rereads printers, the queue, and scanners.
     pub fn reload(&mut self) {
-        if self.loader.is_none() {
-            self.loader = Task::spawn("refract-printing", read_snapshot).ok();
+        self.load(true);
+    }
+
+    /// Rereads printers and the queue after a change.
+    fn refresh(&mut self) {
+        self.load(false);
+    }
+
+    fn load(&mut self, scanners: bool) {
+        if self.loader.is_some() {
+            self.queued = Some(self.queued.unwrap_or(false) || scanners);
+            return;
+        }
+        let lease = match (self.bus.is_some(), self.subscription) {
+            (false, _) => Lease::Off,
+            (true, None) => Lease::New,
+            (true, Some(id)) if std::mem::take(&mut self.renew_due) => Lease::Renew(id),
+            (true, Some(id)) => Lease::Keep(id),
+        };
+        let known = if scanners {
+            None
+        } else {
+            self.snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.scanners.clone())
+        };
+        self.loader = Task::spawn("refract-printing", move || read_snapshot(lease, known)).ok();
+    }
+
+    /// When the change subscription must be renewed.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.renew_at
+    }
+
+    /// Renews the subscription once its deadline passed.
+    pub fn on_deadline(&mut self, now: Instant) {
+        if self.renew_at.is_some_and(|due| due <= now) {
+            self.renew_at = None;
+            self.renew_due = true;
+            self.refresh();
         }
     }
 
@@ -956,7 +1204,7 @@ impl Printing {
         self.job.is_some()
     }
 
-    pub fn start(&mut self, action: Action, password: Option<SecretString>) {
+    pub fn start(&mut self, action: Action) {
         if self.job.is_some() {
             return;
         }
@@ -968,22 +1216,48 @@ impl Printing {
             Action::Scan(_) => self.status = Some("Scanning…".into()),
             _ => {}
         }
-        self.job = Task::spawn("refract-printing-job", move || run_action(action, password)).ok();
+        self.job = Task::spawn("refract-printing-job", move || run_action(action)).ok();
     }
 
-    pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
-        (
+    /// The loader, the action, and the bus descriptors.
+    pub fn fds(&self) -> [Option<BorrowedFd<'_>>; 3] {
+        [
             self.loader.as_ref().map(Task::as_fd),
             self.job.as_ref().map(Task::as_fd),
-        )
+            self.bus.as_ref().map(crystal_sys::fd::AsFd::as_fd),
+        ]
     }
 
     pub fn ready(&mut self) -> bool {
         let mut changed = false;
+        if let Some(bus) = &mut self.bus {
+            match bus.receive() {
+                Ok(messages) => {
+                    if messages.iter().any(|message| message.interface == NOTIFIER) {
+                        self.refresh();
+                    }
+                }
+                Err(_) => {
+                    self.bus = None;
+                    self.renew_at = None;
+                }
+            }
+        }
         if let Some(snapshot) = self.loader.as_ref().and_then(Task::take) {
-            self.snapshot = Some(snapshot);
             self.loader = None;
+            self.subscription = snapshot.subscription;
+            self.renew_at = match (self.subscription, self.renew_at) {
+                (None, _) => None,
+                (Some(_), Some(due)) => Some(due),
+                (Some(_), None) => {
+                    Some(Instant::now() + Duration::from_secs(LEASE_SECONDS as u64) - RENEW_EARLY)
+                }
+            };
+            self.snapshot = Some(snapshot);
             changed = true;
+            if let Some(scanners) = self.queued.take() {
+                self.load(scanners);
+            }
         }
         if let Some(result) = self.job.as_ref().and_then(Task::take) {
             self.job = None;
@@ -991,15 +1265,11 @@ impl Printing {
             match result {
                 ActionResult::Done(message) => {
                     self.status = (!message.is_empty()).then_some(message);
-                    self.reload();
+                    self.refresh();
                 }
                 ActionResult::Devices(devices) => {
                     self.searching = false;
                     self.devices = Some(devices);
-                }
-                ActionResult::NeedsPassword(action, refused) => {
-                    self.searching = false;
-                    self.retry = Some((action, refused));
                 }
                 ActionResult::Failed(message) => {
                     self.searching = false;
@@ -1008,6 +1278,25 @@ impl Printing {
             }
         }
         changed
+    }
+}
+
+impl Drop for Printing {
+    /// Cancels the subscription off the event loop; if Refract exits first,
+    /// the lease runs out instead.
+    fn drop(&mut self) {
+        if let Some(id) = self.subscription {
+            let _ = std::thread::Builder::new()
+                .name("refract-printing-unsubscribe".into())
+                .spawn(move || {
+                    let user = user();
+                    let _ = ipp(
+                        "/",
+                        &subscription_request(CANCEL_SUBSCRIPTION, id, &user),
+                        &user,
+                    );
+                });
+        }
     }
 }
 
@@ -1158,6 +1447,39 @@ mod tests {
     }
 
     #[test]
+    fn subscribes_to_cups_dbus_notifier() {
+        let bytes = subscription_request(RENEW_SUBSCRIPTION, 42, "ada");
+        assert_eq!(&bytes[2..4], &RENEW_SUBSCRIPTION.to_be_bytes());
+        let tail = bytes
+            .windows(4)
+            .rposition(|w| w == 42i32.to_be_bytes())
+            .unwrap();
+        assert!(
+            bytes[..tail]
+                .windows(22)
+                .any(|w| w == b"notify-subscription-id")
+        );
+        assert!(bytes.contains(&SUBSCRIPTION_GROUP));
+        let cancel = subscription_request(CANCEL_SUBSCRIPTION, 42, "ada");
+        assert!(!cancel[8..].contains(&SUBSCRIPTION_GROUP));
+        let created = response(
+            0,
+            &[
+                (OPERATION_GROUP, &[]),
+                (
+                    SUBSCRIPTION_GROUP,
+                    &[(INTEGER, "notify-subscription-id", &7i32.to_be_bytes())],
+                ),
+            ],
+        );
+        assert_eq!(parse_subscription(&decode(&created).unwrap()), Some(7));
+        assert_eq!(
+            parse_subscription(&decode(&response(0, &[])).unwrap()),
+            None
+        );
+    }
+
+    #[test]
     fn parses_http_replies() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\n\
             Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n";
@@ -1168,8 +1490,29 @@ mod tests {
         let reply = parse_http(raw).unwrap();
         assert_eq!(reply.code, 401);
         assert!(reply.authenticate.contains("Basic"));
-        assert_eq!(base64(b"ada:secret"), "YWRhOnNlY3JldA==");
-        assert_eq!(base64(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn reads_cups_pk_helper_devices() {
+        let map = Value::Dict {
+            key: "s".into(),
+            value: "s".into(),
+            entries: [
+                ("device-uri:0", "ipp://printer.local/ipp/print"),
+                ("device-info:0", "HP OfficeJet"),
+                ("device-class:0", "network"),
+                ("device-make-and-model:0", "HP OfficeJet 8010"),
+                ("device-uri:1", "parallel"),
+                ("device-class:1", "direct"),
+                ("device-make-and-model:1", "Unknown"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (Value::str(k), Value::str(v)))
+            .collect(),
+        };
+        let devices = pk_devices(&map);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].info, "HP OfficeJet");
     }
 
     #[test]

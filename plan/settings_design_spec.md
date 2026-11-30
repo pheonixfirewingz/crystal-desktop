@@ -192,7 +192,8 @@ and where it matters, how the setting saves energy.
   Sleep then hibernate, Hibernate, Lock the screen, Shut down, Do nothing;
   only what the machine can do), and **Hibernate after** (30 minutes to 3
   hours) while Sleep then hibernate is chosen. They write logind and
-  sleep drop-ins and ask for an administrator password.
+  sleep drop-ins through Crystal's root helper (`crystal-admin`), and
+  Polkit asks for an administrator.
 
 ### Storage
 - Hero: used and free space with a segmented bar (Apps, Documents,
@@ -216,28 +217,45 @@ and where it matters, how the setting saves energy.
 - **Picture** (Change…, a PNG, also shown on the login screen),
   **Password** (Change…: current, new, and again), **Log in
   automatically** (needs Crystal's login manager).
-- **Guest user** (wiped at log out).
 - **Other users**: each with its picture, name, role and user name,
   Password…, Make admin/Make standard, and a remove button; then Add
   user… (full name, user name, password twice, Administrator). Footnote:
   changing other accounts asks for an administrator password, and a
-  removed account's files stay.
+  removed account's files stay. Account changes run `crystal-admin`
+  through pkexec; the shell's Polkit agent asks, never Refract.
+- **Fingerprint** (only with a reader, from fprintd): the reader's name and
+  the fingers added, **Add finger…** (enrols the next free finger; the row
+  shows "Touch the reader (2 of 5)" and Cancel while it runs) and
+  **Remove all**. Footnote: fingerprints log in, unlock the screen, and
+  approve administrator prompts; the password always works too.
 
 ### Privacy & Security
 - **Screen lock** delay, **Require password after sleep**, **Firewall**,
   **Disk encryption** (On · LUKS2, Off) for the system, home, and swap
-  volumes, and **Disk password** (Change…: your password, the current disk
-  password, the new one twice).
+  volumes, and **Disk password** (Change…: the current disk password, the
+  new one twice; Polkit asks for an administrator).
+- **Thunderbolt devices** (only when boltd knows one): each device's name
+  and state (Waiting for your approval, Allowed · connected, …) with
+  **Allow** (enrols it, so it works whenever plugged in) or **Forget**.
+  The shell posts a notification when a device waits; clicking it opens
+  this page.
 - **Location services**, **Camera**, and **Microphone**, each listing which
   apps have asked, with a switch to allow or deny and Forget (ask again).
-  Footnote: apps must ask first.
+  Footnote: apps must ask first. The shell is GeoClue's agent: with
+  Location services off no app gets the location; an app (Flatpak or not)
+  that asks for the first time is refused, listed here, and announced in a
+  notification.
 - **Search files in Start** (File names, Names and contents, Off).
 - **Share diagnostics** (off). Footnote: Crystal sends nothing unless you
   turn this on.
 
 ### Date & Time
-- **Set time automatically**, **Time zone**, **24-hour time** (changes the
-  taskbar clock at once), **First day of week**.
+- **Set time automatically**, **Set time zone automatically** (needs
+  Location services: the shell asks GeoClue once per network change and
+  picks the nearest tz database zone; the fix, rounded to 0.1°, also
+  drives Night Light's sunset schedule), **Time zone** (hidden while
+  automatic), **24-hour time** (changes the taskbar clock at once),
+  **First day of week**.
 - Footnote: the clock never shows seconds, because that would wake the
   processor every second.
 
@@ -258,13 +276,20 @@ and where it matters, how the setting saves energy.
 - **Printers** from CUPS: name, state (Ready, Printing, Paused), Default,
   model; Make default, Test page, Pause/Resume, and remove. Refresh and
   **Add printer…** (printers CUPS finds on the network and USB, or an
-  address), set up driverless (IPP Everywhere).
-- **Print queue**: each waiting document with Cancel.
+  address), set up driverless (IPP Everywhere). Changes CUPS will not take
+  from your account go through cups-pk-helper, so the shell's Polkit agent
+  asks; Refract never sends a password.
+- **Print queue**: each waiting document with Cancel. While the page is
+  open, an IPP subscription with CUPS's D-Bus notifier keeps printers and
+  the queue current as documents print; nothing is polled.
 - **Scanners** (SANE) with Scan, saved to Pictures as PNG.
 
 ### Software Update
 - Hero: update glyph, "Crystal 0.1.1 is ready", size. **Restart now** and
   **Last checked**.
+- **Firmware** (only when fwupd has updatable devices): each device with a
+  newer release, "current → new", and **Update** (fwupdmgr downloads it;
+  fwupd asks Polkit). Check now also refreshes fwupd's metadata.
 - **Automatic updates** and **Download on metered connections**. Footnote:
   Crystal checks once a day, batched with other network work, so the radio
   wakes once.

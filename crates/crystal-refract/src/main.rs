@@ -6,6 +6,8 @@ use crystal_config::{
 mod accounts;
 mod admin;
 mod defaults;
+mod fingerprint;
+mod firmware;
 mod gui;
 mod hardware;
 mod live;
@@ -15,6 +17,7 @@ mod printing;
 mod privacy;
 mod storage;
 mod system_pages;
+mod thunderbolt;
 mod updates;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

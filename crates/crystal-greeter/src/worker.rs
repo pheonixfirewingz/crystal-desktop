@@ -23,6 +23,8 @@ pub const WORKER_FD: RawFd = 3;
 const SERVICE: &str = "crystal-greeter";
 const GREETER_SERVICE: &str = "crystal-greeter-greeter";
 const AUTOLOGIN_SERVICE: &str = "crystal-greeter-autologin";
+/// Fingerprint login (`pam_fprintd`), run beside the password service.
+pub const FINGERPRINT_SERVICE: &str = "crystal-fingerprint";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn tty(vt: u16) -> PathBuf {
@@ -52,7 +54,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = wire::send(&mut stream, &["error", &error]);
             }
         }
-        ["auth", user] => run_auth(user, &mut stream, &mut reader),
+        ["auth", user] => run_auth(SERVICE, user, &mut stream, &mut reader),
+        ["auth-fingerprint", user] => {
+            run_auth(FINGERPRINT_SERVICE, user, &mut stream, &mut reader);
+        }
         ["autologin", user, vt, session_id, desktop_names, exec @ ..] if !exec.is_empty() => {
             let vt: u16 = vt.parse().map_err(|_| "invalid VT")?;
             let exec: Vec<String> = exec.iter().map(|s| (*s).to_owned()).collect();
@@ -145,10 +150,10 @@ fn run_greeter(
     Ok(())
 }
 
-fn run_auth(user: &str, stream: &mut UnixStream, reader: &mut wire::Reader) {
+fn run_auth(service: &str, user: &str, stream: &mut UnixStream, reader: &mut wire::Reader) {
     let auth = (|| -> Result<(Pam, User), String> {
         let record = session::user(user).map_err(|_| "Unknown user".to_owned())?;
-        let mut pam = Pam::start(SERVICE, user).map_err(|e| e.to_string())?;
+        let mut pam = Pam::start(service, user).map_err(|e| e.to_string())?;
         let mut converse = |message: Message<'_>| {
             let (prompt, sent) = match message {
                 Message::Secret(text) => (true, wire::send(stream, &["prompt", "secret", text])),

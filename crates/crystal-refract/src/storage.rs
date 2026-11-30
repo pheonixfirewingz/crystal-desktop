@@ -324,6 +324,7 @@ pub fn parse_mounts(contents: &str) -> Vec<(String, String, String)> {
         "efivarfs",
         "fuse.gvfsd-fuse",
         "fuse.portal",
+        "fuse.rclone",
         "fusectl",
         "hugetlbfs",
         "mqueue",

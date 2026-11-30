@@ -389,6 +389,25 @@ pub mod pipe {
     }
 }
 
+pub mod random {
+    use super::ffi;
+    use std::io;
+
+    pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < bytes.len() {
+            let rest = &mut bytes[filled..];
+            // SAFETY: `rest` is valid, writable storage of `rest.len()` bytes.
+            match unsafe { ffi::getrandom(rest.as_mut_ptr(), rest.len(), 0) } {
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub mod process {
     use super::ffi;
     use std::io;
@@ -1219,6 +1238,15 @@ mod tests {
     }
 
     #[test]
+    fn random_fill_differs_between_calls() {
+        let (mut first, mut second) = ([0u8; 64], [0u8; 64]);
+        crate::random::fill(&mut first).unwrap();
+        crate::random::fill(&mut second).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, [0; 64]);
+    }
+
+    #[test]
     fn mappings_read_as_pixels_and_secrets_are_wiped() {
         use std::os::fd::AsFd;
         let file = shm::memfd("pixels").unwrap();
@@ -1644,6 +1672,7 @@ mod directory_watcher_tests {
 
 pub mod alsa;
 pub mod auth;
+pub mod crash;
 pub mod power;
 pub mod rfkill;
 pub mod route;

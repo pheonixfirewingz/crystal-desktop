@@ -390,6 +390,37 @@ pub fn zone_coordinates(table: &str, zone: &str) -> Option<(f64, f64)> {
         })
 }
 
+/// The time zone whose listed place is closest to a location, from a
+/// `zone1970.tab`/`zone.tab` table. Used for the automatic time zone.
+pub fn nearest_zone(table: &str, latitude: f64, longitude: f64) -> Option<String> {
+    let (lat, lon) = (latitude.to_radians(), longitude.to_radians());
+    table
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (_, coordinates, name) = (fields.next()?, fields.next()?, fields.next()?);
+            let (zlat, zlon) = parse_iso6709(coordinates)?;
+            let (zlat, zlon) = (zlat.to_radians(), zlon.to_radians());
+            // The haversine central angle; the radius does not matter.
+            let a = ((zlat - lat) / 2.0).sin().powi(2)
+                + lat.cos() * zlat.cos() * ((zlon - lon) / 2.0).sin().powi(2);
+            Some((a, name.trim()))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, name)| name.to_owned())
+}
+
+/// The installed tz table [`nearest_zone`] reads.
+pub fn zone_table() -> Option<String> {
+    [
+        "/usr/share/zoneinfo/zone1970.tab",
+        "/usr/share/zoneinfo/zone.tab",
+    ]
+    .into_iter()
+    .find_map(|path| std::fs::read_to_string(path).ok())
+}
+
 /// `±DDMM±DDDMM` or `±DDMMSS±DDDMMSS`.
 fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
     let split = value[1..].find(['+', '-'])? + 1;
@@ -516,6 +547,26 @@ mod tests {
             ..at(12, 0)
         };
         assert_eq!(sun_times(&december, 69.65, 18.96, 60), SunTimes::AlwaysDown);
+    }
+
+    #[test]
+    fn locations_pick_the_nearest_zone() {
+        let table = "# c\nFR,MC\t+4852+00220\tEurope/Paris\nGB,GG\t+513030-0000731\tEurope/London\n\
+                     US\t+404251-0740023\tAmerica/New_York\tEastern\n";
+        // Lyon, Manchester, Boston.
+        assert_eq!(
+            nearest_zone(table, 45.76, 4.84).as_deref(),
+            Some("Europe/Paris")
+        );
+        assert_eq!(
+            nearest_zone(table, 53.48, -2.24).as_deref(),
+            Some("Europe/London")
+        );
+        assert_eq!(
+            nearest_zone(table, 42.36, -71.06).as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(nearest_zone("", 0.0, 0.0), None);
     }
 
     #[test]

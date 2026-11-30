@@ -37,6 +37,15 @@ pub const MAX_HISTORY: usize = 50;
 pub const CONFIG_ERROR: u32 = u32::MAX;
 /// Id of the low-battery warning notification.
 pub const LOW_BATTERY: u32 = u32::MAX - 1;
+/// Id of the "Thunderbolt device waiting for approval" notification (below
+/// the goldens' startup notifications).
+pub const THUNDERBOLT: u32 = u32::MAX - 64;
+/// Id of the "an app asked for the location" notification.
+pub const LOCATION_ASKED: u32 = u32::MAX - 65;
+/// Ids of the "app quit unexpectedly" notifications: one per app, and the
+/// oldest is reused once all are taken.
+pub const CRASH_FIRST: u32 = u32::MAX - 127;
+pub const CRASH_COUNT: u32 = 32;
 /// Upward swipe that dismisses the banner.
 pub const SWIPE_DISMISS: f32 = 24.0;
 /// The banner drops from this far above while it enters and lifts this far
@@ -138,6 +147,23 @@ pub fn resolve_app(apps: &[AppEntry], app_name: &str) -> (String, String) {
             truncated(name, MAX_APP),
         ),
     }
+}
+
+pub fn is_crash(id: u32) -> bool {
+    (CRASH_FIRST..CRASH_FIRST + CRASH_COUNT).contains(&id)
+}
+
+/// The id for a crash notification of `app`: its current one, a free one,
+/// or the oldest.
+pub fn crash_id(notifications: &Notifications, app: &str) -> u32 {
+    let crashes = || notifications.list.iter().filter(|n| is_crash(n.id));
+    if let Some(existing) = crashes().find(|n| n.app == app) {
+        return existing.id;
+    }
+    (CRASH_FIRST..CRASH_FIRST + CRASH_COUNT)
+        .find(|id| crashes().all(|n| n.id != *id))
+        .or_else(|| crashes().next_back().map(|n| n.id))
+        .unwrap_or(CRASH_FIRST)
 }
 
 /// Every name the D-Bus filter must drop for the muted `entries`: each

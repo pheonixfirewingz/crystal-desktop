@@ -1,10 +1,10 @@
 //! Administrator actions and background work shared by Refract's pages.
 //!
-//! Privileged commands run only from root-owned, non-writable system
-//! directories, through the trusted `sudo` with the password on stdin
-//! (`sudo -S -k`). Until Crystal has a Polkit agent this is how Refract asks
-//! for an administrator. Each job runs on its own short-lived thread, wakes
-//! the UI through a [`Waker`], and reaps every child it starts.
+//! Privileged changes run `pkexec` on Crystal's root helper
+//! (`crystal-admin`, see [`HELPER`]). Polkit asks the shell's agent to
+//! authenticate an administrator, so Refract never handles that password.
+//! Each job runs on its own short-lived thread, wakes the UI through a
+//! [`Waker`], and reaps every child it starts.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -77,100 +77,93 @@ pub(crate) fn is_trusted_executable(path: &Path) -> bool {
         })
 }
 
-/// Returns `true` when a trusted, root-owned `sudo` binary is available.
-pub fn has_sudo() -> bool {
-    resolve_trusted_binary("sudo").is_some()
+/// Crystal's root helper; `session/org.crystal.admin.policy` names it.
+pub const HELPER: &str = "/usr/lib/crystal/crystal-admin";
+
+/// Whether administrator changes can run: a trusted `pkexec` and a
+/// root-owned helper (installed by `session/install.sh --system`).
+pub fn can_elevate() -> bool {
+    resolve_trusted_binary("pkexec").is_some() && is_trusted_executable(Path::new(HELPER))
 }
 
-pub fn is_sudo_auth_error(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    !lower.contains("sudoers")
-        && (lower.contains("incorrect password")
-            || lower.contains("sorry, try again")
-            || lower.contains("a password is required")
-            || lower.contains("no password was provided")
-            || lower.contains("authentication failure"))
-}
+/// Why an administrator change cannot run here.
+pub const NO_HELPER: &str =
+    "Administrator changes need Crystal installed system-wide (session/install.sh --system)";
 
 /// How an administrator command ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
-    /// The password was wrong or missing: ask again.
-    BadPassword,
-    /// The user may not use `sudo` at all.
-    NotAdmin,
+    /// The authentication dialog was dismissed.
+    Cancelled,
     Failed(String),
 }
 
 impl Outcome {
-    fn from_exit(code: i32, stderr: &str) -> Self {
-        if code == 0 {
-            Self::Done
-        } else if is_sudo_auth_error(stderr) {
-            Self::BadPassword
-        } else if stderr.to_lowercase().contains("sudoers") {
-            Self::NotAdmin
-        } else {
-            let message = stderr
-                .lines()
-                .map(str::trim)
-                .rfind(|line| !line.is_empty())
-                .unwrap_or("The command failed")
-                .trim_start_matches("sudo: ");
-            Self::Failed(message.chars().take(200).collect())
+    /// pkexec exits 126 when the dialog is dismissed and 127 when it cannot
+    /// authorize at all; the helper itself exits 1 or 2.
+    pub fn from_exit(code: i32, stderr: &str) -> Self {
+        let last = stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .unwrap_or_default();
+        match code {
+            0 => Self::Done,
+            126 => Self::Cancelled,
+            127 if last.to_lowercase().contains("not authorized") => {
+                Self::Failed("Your account is not allowed to administer this computer.".into())
+            }
+            127 => Self::Failed("No administrator could be asked to approve this.".into()),
+            _ if last.is_empty() => Self::Failed("The command failed".into()),
+            _ => Self::Failed(last.chars().take(200).collect()),
         }
     }
 }
 
-/// Runs `program` (a trusted system binary) as root through `sudo -S`.
-/// `password` is the first stdin line; `input` follows it for the command
-/// itself (for example `chpasswd`'s `user:password` line).
-pub fn sudo(
-    program: &str,
-    args: &[&str],
-    password: &SecretString,
-    input: Option<&SecretString>,
-) -> io::Result<Outcome> {
-    if password.as_str().contains(['\n', '\r'])
-        || input.is_some_and(|input| input.as_str().contains('\0'))
-    {
+/// `pkexec HELPER action args…`, with the environment cleared. pkexec's own
+/// text agent is disabled: on a pseudoterminal it would otherwise read a
+/// password meant for the helper's program.
+pub fn elevated(action: &str, args: &[&str]) -> io::Result<Command> {
+    if !can_elevate() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, NO_HELPER));
+    }
+    let pkexec = resolve_trusted_binary("pkexec")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pkexec is not installed"))?;
+    let mut command = Command::new(pkexec);
+    command
+        .args(["--disable-internal-agent", HELPER, action])
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LC_ALL", "C");
+    Ok(command)
+}
+
+/// Runs a helper action as root after Polkit approves it. `input` becomes the
+/// helper's stdin (a password it needs, never the administrator's).
+pub fn elevate(action: &str, args: &[&str], input: Option<&SecretString>) -> io::Result<Outcome> {
+    if input.is_some_and(|input| input.as_str().contains(['\n', '\r', '\0'])) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "The password contains a line break",
         ));
     }
-    let sudo = resolve_trusted_binary("sudo")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sudo is not installed"))?;
-    let target = resolve_trusted_binary(program).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{program} is not installed"),
-        )
-    })?;
-    let mut command = Command::new(sudo);
+    let mut command = elevated(action, args)?;
     command
-        .args(["-S", "-k", "-p", "", "--"])
-        .arg(target)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = crystal_sys::process::spawn(&mut command)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut feed = Vec::with_capacity(password.as_str().len() + 2);
-        feed.extend_from_slice(password.as_str().as_bytes());
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let mut feed = Vec::with_capacity(input.as_str().len() + 1);
+        feed.extend_from_slice(input.as_str().as_bytes());
         feed.push(b'\n');
-        if let Some(input) = input {
-            feed.extend_from_slice(input.as_str().as_bytes());
-            if !input.as_str().ends_with('\n') {
-                feed.push(b'\n');
-            }
-        }
-        // A command that exits early closes its stdin; that is not an error.
+        // pkexec closes stdin when authorization fails; that is not an error.
         let _ = stdin.write_all(&feed);
         feed.iter_mut().for_each(|byte| *byte = 0);
         std::hint::black_box(&feed);
@@ -224,6 +217,21 @@ pub fn converse<'a>(
     crystal_ui::task::converse(&path, args, complaints, answer)
 }
 
+/// [`converse`] with a helper action run as root through pkexec.
+pub fn converse_elevated<'a>(
+    action: &str,
+    args: &[&str],
+    complaints: &[&str],
+    answer: impl FnMut(&str) -> Reply<'a>,
+) -> Result<Conversation, String> {
+    if !can_elevate() {
+        return Err(NO_HELPER.into());
+    }
+    let mut full = vec!["--disable-internal-agent", HELPER, action];
+    full.extend_from_slice(args);
+    converse("pkexec", &full, complaints, answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,16 +240,22 @@ mod tests {
     fn classifies_command_outcomes() {
         assert_eq!(Outcome::from_exit(0, ""), Outcome::Done);
         assert_eq!(
-            Outcome::from_exit(1, "Sorry, try again.\nsudo: 1 incorrect password attempt\n"),
-            Outcome::BadPassword
+            Outcome::from_exit(
+                126,
+                "Error executing command as another user: Request dismissed\n"
+            ),
+            Outcome::Cancelled
         );
         assert_eq!(
-            Outcome::from_exit(1, "alice is not in the sudoers file.\n"),
-            Outcome::NotAdmin
+            Outcome::from_exit(
+                127,
+                "Error executing command as another user: Not authorized\n"
+            ),
+            Outcome::Failed("Your account is not allowed to administer this computer.".into())
         );
         assert_eq!(
-            Outcome::from_exit(9, "useradd: user 'bob' already exists\n"),
-            Outcome::Failed("useradd: user 'bob' already exists".into())
+            Outcome::from_exit(1, "bob already exists\n"),
+            Outcome::Failed("bob already exists".into())
         );
     }
 

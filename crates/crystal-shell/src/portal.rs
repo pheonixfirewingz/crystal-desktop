@@ -12,6 +12,7 @@
 //! - `org.freedesktop.impl.portal.GlobalShortcuts` (compositor key bindings)
 //! - `org.freedesktop.impl.portal.Screenshot` (`Screenshot` PNG & `PickColor`)
 //! - `org.freedesktop.impl.portal.ScreenCast` (PipeWire monitor stream + approval modal)
+//! - `org.freedesktop.impl.portal.Secret` (per-app keys in the user's keyring, see `keyring`)
 
 use crate::theme_export::{Look, wants};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -54,10 +55,10 @@ const IFACE_PRINT: &str = "org.freedesktop.impl.portal.Print";
 const IFACE_EMAIL: &str = "org.freedesktop.impl.portal.Email";
 const IFACE_LOCATION: &str = "org.freedesktop.impl.portal.Location";
 const IFACE_CAMERA: &str = "org.freedesktop.impl.portal.Camera";
-const IFACE_REMOTE_DESKTOP: &str = "org.freedesktop.impl.portal.RemoteDesktop";
-const IFACE_INPUT_CAPTURE: &str = "org.freedesktop.impl.portal.InputCapture";
-const IFACE_CLIPBOARD: &str = "org.freedesktop.impl.portal.Clipboard";
 const IFACE_DYNAMIC_LAUNCHER: &str = "org.freedesktop.impl.portal.DynamicLauncher";
+const IFACE_SECRET: &str = "org.freedesktop.impl.portal.Secret";
+/// Secret requests waiting on the keyring at once; more are refused.
+const MAX_PENDING_SECRETS: usize = 8;
 const IFACE_REQUEST: &str = "org.freedesktop.impl.portal.Request";
 const IFACE_SESSION: &str = "org.freedesktop.impl.portal.Session";
 
@@ -101,8 +102,7 @@ pub struct ScreenCastRequest {
 }
 
 /// Request sent to `crystal-shell` to show a Crystal Glass portal permission
-/// confirmation dialog (`Access`, `Location`, `Camera`, `RemoteDesktop`,
-/// `InputCapture`, `DynamicLauncher`).
+/// confirmation dialog (`Access`, `Location`, `Camera`, `DynamicLauncher`).
 #[derive(Clone, Debug)]
 pub struct AccessRequest {
     pub handle: String,
@@ -172,6 +172,10 @@ enum PortalCommand {
     ShortcutTriggered {
         id: u32,
         pressed: bool,
+    },
+    SecretDone {
+        handle: String,
+        outcome: crate::keyring::Outcome,
     },
 }
 
@@ -684,10 +688,11 @@ impl Portal {
         let shared_look = Arc::clone(&look);
         let sw = Arc::clone(&shell_waker);
         let pw = Arc::clone(&portal_waker);
+        let loop_tx = cmd_tx.clone();
         std::thread::Builder::new()
             .name("shell-xdg-portal".into())
             .spawn(move || {
-                run_portal_loop(shared_look, event_tx, cmd_rx, sw, pw);
+                run_portal_loop(shared_look, event_tx, (loop_tx, cmd_rx), sw, pw);
             })
             .ok()?;
 
@@ -786,8 +791,6 @@ struct PendingAccess {
 
 enum AccessAction {
     Empty,
-    RemoteDesktop { devices: u32 },
-    InputCapture,
     DynamicLauncher { name: String, token: String },
 }
 
@@ -803,13 +806,16 @@ struct PortalState {
     shortcut_lookup: HashMap<u32, (String, String)>,     // comp_id -> (session_handle, shortcut_id)
     next_shortcut_id: u32,
     screencast_sessions: HashMap<String, ScreenCastSession>,
-    remote_desktop_devices: HashMap<String, u32>,
     next_screencast_node: u32,
     next_launcher_token: u32,
+    pending_secrets: HashMap<String, Message>, // handle -> RetrieveSecret call
+    /// Lets keyring workers hand their result back to this thread.
+    worker_tx: Sender<PortalCommand>,
+    portal_waker: Arc<Waker>,
 }
 
 impl PortalState {
-    fn new() -> Self {
+    fn new(worker_tx: Sender<PortalCommand>, portal_waker: Arc<Waker>) -> Self {
         Self {
             pending_file_choosers: HashMap::new(),
             pending_screencasts: HashMap::new(),
@@ -822,9 +828,11 @@ impl PortalState {
             shortcut_lookup: HashMap::new(),
             next_shortcut_id: 1,
             screencast_sessions: HashMap::new(),
-            remote_desktop_devices: HashMap::new(),
             next_screencast_node: 1000,
             next_launcher_token: 1,
+            pending_secrets: HashMap::new(),
+            worker_tx,
+            portal_waker,
         }
     }
 
@@ -844,7 +852,7 @@ impl PortalState {
 fn run_portal_loop(
     shared_look: Arc<Mutex<Option<Look>>>,
     event_tx: Sender<PortalEvent>,
-    cmd_rx: Receiver<PortalCommand>,
+    (cmd_tx, cmd_rx): (Sender<PortalCommand>, Receiver<PortalCommand>),
     shell_waker: Arc<Waker>,
     portal_waker: Arc<Waker>,
 ) {
@@ -858,7 +866,7 @@ fn run_portal_loop(
     }
 
     let mut sent_look: Option<Look> = None;
-    let mut state = PortalState::new();
+    let mut state = PortalState::new(cmd_tx, Arc::clone(&portal_waker));
 
     loop {
         let (bus_ready, woken) = {
@@ -1005,12 +1013,6 @@ fn handle_command(bus: &mut Bus, state: &mut PortalState, cmd: PortalCommand) {
                 }
                 let results = match pending.on_grant {
                     AccessAction::Empty => Value::properties([]),
-                    AccessAction::RemoteDesktop { devices } => {
-                        Value::properties([("devices", Value::U32(devices))])
-                    }
-                    AccessAction::InputCapture => {
-                        Value::properties([("capabilities", Value::U32(3))])
-                    }
                     AccessAction::DynamicLauncher { name, token } => Value::properties([
                         ("name", Value::str(name)),
                         ("token", Value::str(token)),
@@ -1067,6 +1069,14 @@ fn handle_command(bus: &mut Bus, state: &mut PortalState, cmd: PortalCommand) {
                         );
                     }
                 }
+            }
+        }
+        PortalCommand::SecretDone { handle, outcome } => {
+            if let Some(call) = state.pending_secrets.remove(&handle) {
+                let _ = bus.reply(
+                    &call,
+                    &[Value::U32(outcome.response()), Value::properties([])],
+                );
             }
         }
         PortalCommand::ShortcutTriggered { id, pressed } => {
@@ -1136,6 +1146,13 @@ fn handle_call(
         }
         if state.inhibitors.remove(&handle).is_some() {
             state.sync_inhibit(event_tx, shell_waker);
+        }
+        // The keyring worker finishes on its own; its result is then dropped.
+        if let Some(pending) = state.pending_secrets.remove(&handle) {
+            let _ = bus.reply(
+                &pending,
+                &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+            );
         }
         return bus.reply(call, &[]);
     }
@@ -1736,6 +1753,54 @@ fn handle_call(
             bus.reply(call, &[Value::U32(code), Value::properties([])])
         }
 
+        // ---- Secret ----
+        (IFACE_SECRET, "RetrieveSecret") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            // Host apps reach the keyring directly; only sandboxed apps,
+            // which the frontend names, get a portal key.
+            let app_id = call
+                .args
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let fd = match call.args.get(2) {
+                Some(Value::Fd(index)) => fds.into_iter().nth(*index as usize),
+                _ => None,
+            };
+            let (Some(fd), false) = (fd, app_id.is_empty()) else {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            };
+            if state.pending_secrets.len() >= MAX_PENDING_SECRETS
+                || state.pending_secrets.contains_key(&handle)
+            {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            }
+            let tx = state.worker_tx.clone();
+            let waker = Arc::clone(&state.portal_waker);
+            let worker_handle = handle.clone();
+            let spawned = std::thread::Builder::new()
+                .name("portal-secret".into())
+                .spawn(move || {
+                    let outcome = crate::keyring::retrieve(&app_id, fd);
+                    let _ = tx.send(PortalCommand::SecretDone {
+                        handle: worker_handle,
+                        outcome,
+                    });
+                    waker.wake();
+                });
+            if spawned.is_err() {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            }
+            state.pending_secrets.insert(handle, call.clone());
+            Ok(())
+        }
+
         // ---- Email ----
         (IFACE_EMAIL, "ComposeEmail") => {
             let options = call.args.get(3);
@@ -1817,142 +1882,6 @@ fn handle_call(
             Ok(())
         }
 
-        // ---- RemoteDesktop ----
-        (IFACE_REMOTE_DESKTOP, "CreateSession") => {
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            state.remote_desktop_devices.insert(session_handle, 3);
-            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
-        }
-        (IFACE_REMOTE_DESKTOP, "SelectDevices") => {
-            let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
-            if let Some(types) = call
-                .args
-                .get(3)
-                .and_then(|o| o.get("types"))
-                .and_then(Value::as_u32)
-            {
-                state
-                    .remote_desktop_devices
-                    .insert(session_handle.to_owned(), types & 3);
-            }
-            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
-        }
-        (IFACE_REMOTE_DESKTOP, "Start") => {
-            let handle = call
-                .args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
-            let app_id = call
-                .args
-                .get(2)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("An application");
-            let devices = state
-                .remote_desktop_devices
-                .get(session_handle)
-                .copied()
-                .unwrap_or(3);
-            queue_access(
-                state,
-                call,
-                AccessRequest {
-                    handle,
-                    title: "Remote Desktop".into(),
-                    subtitle: format!("{app_id} wants to control your pointer and keyboard."),
-                    body: "Only allow remote input control for apps you trust.".into(),
-                    grant_label: "Allow".into(),
-                    deny_label: "Deny".into(),
-                },
-                AccessAction::RemoteDesktop { devices },
-                event_tx,
-                shell_waker,
-            );
-            Ok(())
-        }
-        (
-            IFACE_REMOTE_DESKTOP,
-            "NotifyPointerMotion"
-            | "NotifyPointerMotionAbsolute"
-            | "NotifyPointerButton"
-            | "NotifyPointerAxis"
-            | "NotifyPointerAxisDiscrete"
-            | "NotifyKeyboardKeycode"
-            | "NotifyKeyboardKeysym",
-        ) => bus.reply(call, &[]),
-
-        // ---- InputCapture ----
-        (IFACE_INPUT_CAPTURE, "CreateSession") => {
-            let handle = call
-                .args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let app_id = call
-                .args
-                .get(2)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("An application");
-            queue_access(
-                state,
-                call,
-                AccessRequest {
-                    handle,
-                    title: "Input Capture".into(),
-                    subtitle: format!("{app_id} wants to capture keyboard and pointer input."),
-                    body: "Only allow input capture for trusted KVM/remote tools.".into(),
-                    grant_label: "Allow".into(),
-                    deny_label: "Deny".into(),
-                },
-                AccessAction::InputCapture,
-                event_tx,
-                shell_waker,
-            );
-            Ok(())
-        }
-        (IFACE_INPUT_CAPTURE, "GetZones") => {
-            let zones = Value::Array {
-                item: "(uuii)".into(),
-                items: Vec::new(),
-            };
-            bus.reply(
-                call,
-                &[
-                    Value::U32(RESPONSE_OK),
-                    Value::properties([("zones", zones), ("zone_set", Value::U32(1))]),
-                ],
-            )
-        }
-        (IFACE_INPUT_CAPTURE, "SetPointerBarriers") => {
-            let failed = Value::Array {
-                item: "u".into(),
-                items: Vec::new(),
-            };
-            bus.reply(
-                call,
-                &[
-                    Value::U32(RESPONSE_OK),
-                    Value::properties([("failed_barriers", failed)]),
-                ],
-            )
-        }
-        (IFACE_INPUT_CAPTURE, "Enable" | "Disable" | "Release") => bus.reply(call, &[]),
-
-        // ---- Clipboard ----
-        (IFACE_CLIPBOARD, "RequestClipboard" | "SetSelection" | "SelectionWriteDone") => {
-            bus.reply(call, &[])
-        }
-
         // ---- DynamicLauncher ----
         (IFACE_DYNAMIC_LAUNCHER, "PrepareInstall") => {
             let handle = call
@@ -2027,12 +1956,8 @@ fn portal_property(iface: &str, prop: &str) -> Option<Value> {
         (IFACE_EMAIL, "version") => Some(Value::U32(3)),
         (IFACE_LOCATION, "version") => Some(Value::U32(1)),
         (IFACE_CAMERA, "version") => Some(Value::U32(1)),
+        (IFACE_SECRET, "version") => Some(Value::U32(1)),
         (IFACE_CAMERA, "IsCameraPresent") => Some(Value::Bool(Path::new("/dev/video0").exists())),
-        (IFACE_REMOTE_DESKTOP, "version") => Some(Value::U32(2)),
-        (IFACE_REMOTE_DESKTOP, "AvailableDeviceTypes") => Some(Value::U32(3)),
-        (IFACE_INPUT_CAPTURE, "version") => Some(Value::U32(1)),
-        (IFACE_INPUT_CAPTURE, "SupportedCapabilities") => Some(Value::U32(3)),
-        (IFACE_CLIPBOARD, "version") => Some(Value::U32(1)),
         (IFACE_DYNAMIC_LAUNCHER, "version") => Some(Value::U32(1)),
         (IFACE_DYNAMIC_LAUNCHER, "SupportedLauncherTypes") => Some(Value::U32(3)),
         _ => None,
@@ -2067,19 +1992,11 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
                 Value::Bool(Path::new("/dev/video0").exists()),
             ),
         ],
-        IFACE_REMOTE_DESKTOP => vec![
-            ("version", Value::U32(2)),
-            ("AvailableDeviceTypes", Value::U32(3)),
-        ],
-        IFACE_INPUT_CAPTURE => vec![
-            ("version", Value::U32(1)),
-            ("SupportedCapabilities", Value::U32(3)),
-        ],
-        IFACE_CLIPBOARD => vec![("version", Value::U32(1))],
         IFACE_DYNAMIC_LAUNCHER => vec![
             ("version", Value::U32(1)),
             ("SupportedLauncherTypes", Value::U32(3)),
         ],
+        IFACE_SECRET => vec![("version", Value::U32(1))],
         _ => Vec::new(),
     }
 }

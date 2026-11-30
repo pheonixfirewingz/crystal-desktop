@@ -26,6 +26,11 @@ See `ui_design_spec.md` for tokens and the glass material.
    - **Power saver:** "No blur or motion" or "Off".
 2. **Sliders:** brightness (sun icon) and volume (speaker icon; it changes
    to a muted speaker at 0).
+   **Device batteries:** under the sliders, one 12px caption row per
+   connected Bluetooth device that reports a battery (headphones, mice,
+   keyboards, controllers): its kind icon, its name, and the percentage
+   right-aligned, in `text-2` (`error` at 15% or less).
+   Hidden when no such device is connected.
 3. **Window layout:** a label, then two radio cards side by side, Tiling and
    Floating. Each card has a small diagram (three tiles, or two overlapping
    windows) above its name. The selected card has a 2px `accent` ring and a
@@ -46,6 +51,8 @@ See `ui_design_spec.md` for tokens and the glass material.
   drivers report twice a second. Network state has no event source; it is
   sampled once a minute, on the clock's minute boundary, and when the panel
   opens.
+- Device batteries come from BlueZ `Battery1` property signals. The shell
+  keeps only connected devices, and signal-strength changes do not redraw.
 - Wi-Fi, Bluetooth, volume, brightness, Do not disturb, and Power saver
   live in `config.json` and are shared with Refract. Wi-Fi and Bluetooth
   record the user's choice until Crystal has a radio control API.

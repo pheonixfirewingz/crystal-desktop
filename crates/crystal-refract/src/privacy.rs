@@ -153,19 +153,17 @@ pub enum Resource {
     Background,
     Notifications,
     ScreenCast,
-    RemoteDesktop,
     Wallpaper,
 }
 
 impl Resource {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Location,
         Self::Camera,
         Self::Microphone,
         Self::Background,
         Self::Notifications,
         Self::ScreenCast,
-        Self::RemoteDesktop,
         Self::Wallpaper,
     ];
 
@@ -178,7 +176,6 @@ impl Resource {
             Self::Background => ("background", "background"),
             Self::Notifications => ("notifications", "notification"),
             Self::ScreenCast => ("screencast", "screencast"),
-            Self::RemoteDesktop => ("remote-desktop", "remote-desktop"),
             Self::Wallpaper => ("wallpaper", "wallpaper"),
         }
     }
@@ -191,7 +188,6 @@ impl Resource {
             Self::Background => "Run in background",
             Self::Notifications => "Notifications",
             Self::ScreenCast => "Screen sharing",
-            Self::RemoteDesktop => "Remote desktop",
             Self::Wallpaper => "Wallpaper",
         }
     }
@@ -317,7 +313,6 @@ pub enum Job {
     /// Change the disk password of a LUKS device.
     DiskPassword {
         device: PathBuf,
-        admin: SecretString,
         current: SecretString,
         new: SecretString,
     },
@@ -369,51 +364,34 @@ fn run_job(job: Job) -> Result<String, String> {
         }
         Job::DiskPassword {
             device,
-            admin,
             current,
             new,
-        } => change_disk_password(&device, &admin, &current, &new),
+        } => change_disk_password(&device, &current, &new),
     }
 }
 
-/// Runs `cryptsetup luksChangeKey` through `sudo` on a pseudoterminal: the
-/// administrator password for sudo, the current disk password, then the new
-/// one twice. The LUKS header keeps working with the old password until
-/// cryptsetup has written the new key slot.
+/// Runs `cryptsetup luksChangeKey` as root (Crystal's helper, approved by
+/// Polkit) on a pseudoterminal and answers its prompts: the current disk
+/// password, then the new one twice. The LUKS header keeps working with the
+/// old password until cryptsetup has written the new key slot.
 fn change_disk_password(
     device: &Path,
-    admin_password: &SecretString,
     current: &SecretString,
     new: &SecretString,
 ) -> Result<String, String> {
-    let cryptsetup =
-        admin::resolve_trusted_binary("cryptsetup").ok_or("cryptsetup is not installed")?;
     let device = device.to_str().ok_or("invalid device")?;
-    let cryptsetup = cryptsetup.to_str().ok_or("invalid path")?;
-    let (mut asked_sudo, mut asked_current, mut new_answers) = (false, false, 0);
-    let talk = admin::converse(
-        "sudo",
+    let (mut asked_current, mut new_answers) = (false, 0);
+    let talk = admin::converse_elevated(
+        "disk-password",
+        &[device],
         &[
-            "-k",
-            "-p",
-            "sudo password:",
-            "--",
-            cryptsetup,
-            "luksChangeKey",
-            device,
-        ],
-        &[
-            "sorry, try again",
-            "incorrect password",
-            "sudoers",
             "no key available",
             "do not match",
+            "not authorized",
+            "dismissed",
         ],
         |prompt| {
-            if prompt.starts_with("sudo password") && !asked_sudo {
-                asked_sudo = true;
-                Reply::Send(admin_password.as_str())
-            } else if (prompt.contains("new") || prompt.contains("verify")) && new_answers < 2 {
+            if (prompt.contains("new") || prompt.contains("verify")) && new_answers < 2 {
                 new_answers += 1;
                 Reply::Send(new.as_str())
             } else if prompt.contains("passphrase") && !asked_current {
@@ -428,17 +406,15 @@ fn change_disk_password(
         return Ok("The disk password was changed. Use it the next time you start.".into());
     }
     let complaint = talk.complaint.unwrap_or_default().to_lowercase();
-    Err(
-        if complaint.contains("sorry") || complaint.contains("incorrect password") {
-            "The administrator password is not right".into()
-        } else if complaint.contains("sudoers") {
-            "Your account is not allowed to administer this computer".into()
-        } else if complaint.contains("no key available") || complaint.is_empty() {
-            "The current disk password is not right".into()
-        } else {
-            "The disk password was not changed".into()
-        },
-    )
+    Err(if talk.code == 126 || complaint.contains("dismissed") {
+        "The disk password was not changed".into()
+    } else if complaint.contains("not authorized") {
+        "Your account is not allowed to administer this computer".into()
+    } else if complaint.contains("no key available") && asked_current {
+        "The current disk password is not right".into()
+    } else {
+        "The disk password was not changed".into()
+    })
 }
 
 /// A readable name for an app ID: `org.mozilla.firefox` becomes

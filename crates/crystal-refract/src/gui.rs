@@ -328,7 +328,7 @@ pub const PAGES: &[&[Category]] = {
                 "Users & Accounts",
                 UserGroup,
                 IconData(0x7b5cff),
-                "account password login guest",
+                "account password login",
             ),
             (
                 "privacy",
@@ -446,6 +446,15 @@ pub enum Msg {
     InstalledFilter(&'static str),
     ChangeOwnPassword,
     ChangeAvatar,
+    /// Enrol the next finger on the fingerprint reader.
+    EnrollFinger,
+    CancelEnroll,
+    RemoveFingerprints,
+    /// Install the newest firmware for a fwupd device.
+    UpdateFirmware(String),
+    /// Allow a Thunderbolt device by its bolt UID.
+    AllowThunderbolt(String),
+    ForgetThunderbolt(String),
     SetUserPassword(String),
     AddUser,
     RemoveUser(String),
@@ -511,18 +520,12 @@ enum Dialog {
     /// Confirm clearing cached temporary files.
     CleanTemp { bytes: u64 },
     /// Confirm installing available system/app updates.
-    RunUpdates {
-        count: usize,
-        needs_password: bool,
-        error: Option<String>,
-    },
+    RunUpdates { count: usize },
     /// Confirm uninstalling an installed package or Flatpak app.
     UninstallPackage {
         name: String,
         id: String,
         source: &'static str,
-        needs_password: bool,
-        error: Option<String>,
     },
     /// Change your own password: current, new, and again.
     OwnPassword { error: Option<String> },
@@ -532,25 +535,10 @@ enum Dialog {
     AddUser { admin: bool, error: Option<String> },
     /// Confirm removing an account (its files stay).
     RemoveUser(String),
-    /// The administrator password for an account change.
-    AdminPassword {
-        job: crate::accounts::Job,
-        error: Option<String>,
-    },
     /// Find printers on the network and USB, or type an address.
     AddPrinter { error: Option<String> },
-    /// The administrator password for a power policy change.
-    PowerPassword {
-        job: crate::power::Job,
-        error: Option<String>,
-    },
-    /// The administrator password for a printer change.
-    PrinterPassword {
-        action: crate::printing::Action,
-        error: Option<String>,
-    },
-    /// Change the disk password: the administrator's, the current disk
-    /// password, and the new one twice.
+    /// Change the disk password: the current one, and the new one twice.
+    /// Polkit asks for an administrator.
     DiskPassword { error: Option<String> },
     /// Enter a custom date range rule (e.g. "Holiday, 12-01 to 12-26").
     AddDateRule { error: Option<String> },
@@ -919,40 +907,37 @@ impl Refract {
         );
     }
 
-    /// Runs an account change, first asking for the administrator password
-    /// when it needs one.
+    /// Runs an account change; Polkit asks for an administrator when it
+    /// needs one.
     fn start_account_job(&mut self, job: crate::accounts::Job) {
-        if self.hardware.accounts.as_ref().is_none_or(|a| a.busy()) {
-            return;
-        }
-        if job.needs_admin() {
-            self.open_dialog(
-                Dialog::AdminPassword { job, error: None },
-                Some(TextField::password()),
-            );
-        } else if let Some(accounts) = &mut self.hardware.accounts {
-            accounts.start(job, None);
+        if let Some(accounts) = &mut self.hardware.accounts
+            && !accounts.busy()
+        {
+            accounts.start(job);
         }
     }
 
-    /// Asks again when `sudo` refused the administrator password.
     fn sync_accounts(&mut self) {
-        let Some(accounts) = &mut self.hardware.accounts else {
-            return;
-        };
-        if let Some(status) = accounts.status.take() {
+        let statuses = [
+            self.hardware
+                .accounts
+                .as_mut()
+                .and_then(|a| a.status.take()),
+            self.hardware
+                .fingerprint
+                .as_mut()
+                .and_then(|f| f.status.take()),
+            self.hardware
+                .firmware
+                .as_mut()
+                .and_then(|f| f.status.take()),
+            self.hardware
+                .thunderbolt
+                .as_mut()
+                .and_then(|t| t.status.take()),
+        ];
+        if let Some(status) = statuses.into_iter().flatten().last() {
             self.status = Some(status);
-        }
-        if self.dialog.is_none()
-            && let Some(job) = accounts.retry.take()
-        {
-            self.open_dialog(
-                Dialog::AdminPassword {
-                    job,
-                    error: Some("That password is not right. Try again.".into()),
-                },
-                Some(TextField::password()),
-            );
         }
     }
 
@@ -971,21 +956,16 @@ impl Refract {
             self.close_dialog();
         }
         if let Some(printing) = &mut self.hardware.printing {
-            printing.start(action, None);
+            printing.start(action);
         }
     }
 
-    /// Runs a power change, asking first for the administrator password
-    /// when it writes system files.
+    /// Runs a power change; Polkit asks for an administrator when it writes
+    /// system files.
     fn start_power(&mut self, job: crate::power::Job) {
         self.selected = None;
-        if job.needs_admin() {
-            self.open_dialog(
-                Dialog::PowerPassword { job, error: None },
-                Some(TextField::password()),
-            );
-        } else if let Some(power) = &mut self.hardware.power {
-            power.start(job, None);
+        if let Some(power) = &mut self.hardware.power {
+            power.start(job);
         }
     }
 
@@ -996,20 +976,8 @@ impl Refract {
         if let Some(status) = power.status.take() {
             self.status = Some(status);
         }
-        if self.dialog.is_none()
-            && let Some(job) = power.retry.take()
-        {
-            self.open_dialog(
-                Dialog::PowerPassword {
-                    job,
-                    error: Some("That password is not right. Try again.".into()),
-                },
-                Some(TextField::password()),
-            );
-        }
     }
 
-    /// Asks for the administrator password when CUPS wants it.
     fn sync_printing(&mut self) {
         let Some(printing) = &mut self.hardware.printing else {
             return;
@@ -1017,27 +985,12 @@ impl Refract {
         if let Some(status) = printing.status.take() {
             self.status = Some(status);
         }
-        let retry = if matches!(self.dialog, None | Some(Dialog::AddPrinter { .. })) {
-            printing.retry.take()
-        } else {
-            None
-        };
-        if let Some((action, refused)) = retry {
-            self.open_dialog(
-                Dialog::PrinterPassword {
-                    action,
-                    error: refused.then(|| "That password is not right. Try again.".into()),
-                },
-                Some(TextField::password()),
-            );
-        }
     }
 
     fn open_disk_password(&mut self, error: Option<String>) {
         self.open_form(
             Dialog::DiskPassword { error },
             vec![
-                ("Your password (administrator)", TextField::password()),
                 ("Current disk password", TextField::password()),
                 ("New disk password", TextField::password()),
                 ("New disk password again", TextField::password()),
@@ -1116,47 +1069,6 @@ impl Refract {
             } else {
                 self.status = Some(format!("{ssid}: {message}"));
             }
-        }
-    }
-
-    /// Reopens the administrator password dialog when sudo/polkit rejected or
-    /// required authentication during an update or uninstall.
-    fn sync_updates_auth(&mut self) {
-        let Some(retry) = self
-            .hardware
-            .updates
-            .as_mut()
-            .and_then(crate::updates::Updates::take_auth_retry)
-        else {
-            return;
-        };
-        if self.dialog.is_some() {
-            return;
-        }
-        match retry {
-            crate::updates::AuthRetry::Update { count, error } => self.open_dialog(
-                Dialog::RunUpdates {
-                    count,
-                    needs_password: true,
-                    error,
-                },
-                Some(TextField::password()),
-            ),
-            crate::updates::AuthRetry::Uninstall {
-                name,
-                id,
-                source,
-                error,
-            } => self.open_dialog(
-                Dialog::UninstallPackage {
-                    name,
-                    id,
-                    source,
-                    needs_password: true,
-                    error,
-                },
-                Some(TextField::password()),
-            ),
         }
     }
 
@@ -1346,26 +1258,16 @@ impl Refract {
                     storage.start_clean_temp();
                 }
             }
-            Dialog::RunUpdates { needs_password, .. } => {
+            Dialog::RunUpdates { .. } => {
                 if let Some(updates) = &mut self.hardware.updates {
                     self.status = None;
-                    let password = needs_password
-                        .then(|| crate::updates::SecretString::new(text.unwrap_or_default()));
-                    updates.run_updates(password);
+                    updates.run_updates();
                 }
             }
-            Dialog::UninstallPackage {
-                name,
-                id,
-                source,
-                needs_password,
-                ..
-            } => {
+            Dialog::UninstallPackage { name, id, source } => {
                 if let Some(updates) = &mut self.hardware.updates {
                     self.status = None;
-                    let password = needs_password
-                        .then(|| crate::updates::SecretString::new(text.unwrap_or_default()));
-                    updates.uninstall_package(name, id, source, password);
+                    updates.uninstall_package(name, id, source);
                 }
             }
             Dialog::OwnPassword { .. } => {
@@ -1439,10 +1341,10 @@ impl Refract {
             }
             Dialog::DiskPassword { .. } => {
                 let texts = self.take_form();
-                let [admin, current, new, again] =
-                    <[String; 4]>::try_from(texts).unwrap_or_else(|_| Default::default());
-                let error = if admin.is_empty() || current.is_empty() {
-                    Some("Enter your password and the current disk password")
+                let [current, new, again] =
+                    <[String; 3]>::try_from(texts).unwrap_or_else(|_| Default::default());
+                let error = if current.is_empty() {
+                    Some("Enter the current disk password")
                 } else if new.is_empty() {
                     Some("Enter a new disk password")
                 } else if new != again {
@@ -1464,7 +1366,6 @@ impl Refract {
                 if let (Some(privacy), Some(device)) = (&mut self.hardware.privacy, device) {
                     privacy.start(crate::privacy::Job::DiskPassword {
                         device,
-                        admin: SecretString::new(admin),
                         current: SecretString::new(current),
                         new: SecretString::new(new),
                     });
@@ -1500,24 +1401,6 @@ impl Refract {
                     uri,
                     info: host,
                 });
-            }
-            Dialog::PowerPassword { job, .. } => {
-                let password = text.unwrap_or_default();
-                if let Some(power) = &mut self.hardware.power {
-                    power.start(job, Some(SecretString::new(password)));
-                }
-            }
-            Dialog::PrinterPassword { action, .. } => {
-                let password = text.unwrap_or_default();
-                if let Some(printing) = &mut self.hardware.printing {
-                    printing.start(action, Some(SecretString::new(password)));
-                }
-            }
-            Dialog::AdminPassword { job, .. } => {
-                let password = text.unwrap_or_default();
-                if let Some(accounts) = &mut self.hardware.accounts {
-                    accounts.start(job, Some(SecretString::new(password)));
-                }
             }
             Dialog::AddDateRule { .. } => {
                 let raw = text.unwrap_or_default();
@@ -1677,57 +1560,24 @@ impl Refract {
                     IconName::HardDrive,
                     Some("Clean"),
                 ),
-                Dialog::RunUpdates {
-                    count,
-                    needs_password,
-                    error,
-                } => (
+                Dialog::RunUpdates { count } => (
                     format!(
                         "Install {count} {}?",
                         if *count == 1 { "update" } else { "updates" }
                     ),
-                    Some(error.clone().unwrap_or_else(|| {
-                        if *needs_password {
-                            "Enter your administrator password to install updates.".into()
-                        } else {
-                            "Run software updates now?".into()
-                        }
-                    })),
-                    if *needs_password {
-                        IconName::Lock
-                    } else {
-                        IconName::ArrowsRotate
-                    },
+                    Some("System updates ask for an administrator before they install.".into()),
+                    IconName::ArrowsRotate,
                     Some("Update"),
                 ),
-                Dialog::UninstallPackage {
-                    name,
-                    source,
-                    needs_password,
-                    error,
-                    ..
-                } => (
+                Dialog::UninstallPackage { name, source, .. } => (
                     format!("Uninstall “{name}”?"),
-                    Some(error.clone().unwrap_or_else(|| {
-                        if *needs_password {
-                            if *source == "Flatpak" {
-                                "Enter your administrator password to remove this Flatpak app."
-                                    .into()
-                            } else {
-                                "Enter your administrator password to remove this package and its unused dependencies."
-                                    .into()
-                            }
-                        } else if *source == "Flatpak" {
-                            "Remove this Flatpak app from your system?".into()
-                        } else {
-                            "Remove this package and its unused dependencies?".into()
-                        }
-                    })),
-                    if *needs_password {
-                        IconName::Lock
+                    Some(if *source == "Flatpak" {
+                        "Remove this Flatpak app from your system?".into()
                     } else {
-                        IconName::TrashCan
-                    },
+                        "Remove this package and its unused dependencies? An administrator approves it."
+                            .into()
+                    }),
+                    IconName::TrashCan,
                     Some("Uninstall"),
                 ),
                 Dialog::OwnPassword { error } => (
@@ -1773,23 +1623,6 @@ impl Refract {
                         Some("Add"),
                     )
                 }
-                Dialog::PowerPassword { error, .. } => (
-                    "Administrator password".into(),
-                    Some(error.clone().unwrap_or_else(|| {
-                        "Enter your password to change the power settings of this computer."
-                            .into()
-                    })),
-                    IconName::ShieldHalved,
-                    Some("Continue"),
-                ),
-                Dialog::PrinterPassword { error, .. } => (
-                    "Administrator password".into(),
-                    Some(error.clone().unwrap_or_else(|| {
-                        "Enter your password to change printers on this computer.".into()
-                    })),
-                    IconName::ShieldHalved,
-                    Some("Continue"),
-                ),
                 Dialog::DiskPassword { error } => (
                     "Change the disk password".into(),
                     Some(error.clone().unwrap_or_else(|| {
@@ -1798,14 +1631,6 @@ impl Refract {
                     })),
                     IconName::HardDrive,
                     Some("Change"),
-                ),
-                Dialog::AdminPassword { error, .. } => (
-                    "Administrator password".into(),
-                    Some(error.clone().unwrap_or_else(|| {
-                        "Enter your password to change accounts on this computer.".into()
-                    })),
-                    IconName::ShieldHalved,
-                    Some("Continue"),
                 ),
                 Dialog::AddDateRule { error } => (
                     "Custom date range".into(),
@@ -2108,7 +1933,7 @@ impl Refract {
                 match target {
                     ChooserTarget::Avatar => {
                         if let Some(accounts) = &mut self.hardware.accounts {
-                            accounts.start(crate::accounts::Job::Avatar(path), None);
+                            accounts.start(crate::accounts::Job::Avatar(path));
                         }
                         return Redraw::View;
                     }
@@ -2640,6 +2465,11 @@ impl App for Refract {
                     }
                     _ => None,
                 };
+                // Without Location services Crystal forgets where it was;
+                // Night Light falls back to the time zone's coordinates.
+                if key == "location" && value == "off" {
+                    self.save("night_light_location", String::new(), cx);
+                }
                 match result {
                     Some(result) => self.status = result.err().map(|e| e.to_string()),
                     None => self.save(key, value, cx),
@@ -2743,28 +2573,35 @@ impl App for Refract {
                     self.status = None;
                     updates.check();
                 }
+                if let Some(firmware) = &mut self.hardware.firmware {
+                    firmware.load(true);
+                }
+            }
+            Msg::AllowThunderbolt(uid) => {
+                if let Some(thunderbolt) = &mut self.hardware.thunderbolt {
+                    thunderbolt.start(crate::thunderbolt::Job::Allow(uid));
+                }
+            }
+            Msg::ForgetThunderbolt(uid) => {
+                if let Some(thunderbolt) = &mut self.hardware.thunderbolt {
+                    thunderbolt.start(crate::thunderbolt::Job::Forget(uid));
+                }
+            }
+            Msg::UpdateFirmware(device) => {
+                if let Some(firmware) = &mut self.hardware.firmware {
+                    self.status = None;
+                    firmware.install(device);
+                }
             }
             Msg::RunUpdates => {
-                if let Some((count, needs_password)) = self
+                if let Some(count) = self
                     .hardware
                     .updates
                     .as_ref()
                     .filter(|u| !u.busy() && !u.snapshot.pending.is_empty())
-                    .map(|u| {
-                        let needs_password = u.snapshot.has_system_updates()
-                            && !u.snapshot.has_aur_updates()
-                            && crate::updates::has_sudo();
-                        (u.snapshot.pending.len(), needs_password)
-                    })
+                    .map(|u| u.snapshot.pending.len())
                 {
-                    self.open_dialog(
-                        Dialog::RunUpdates {
-                            count,
-                            needs_password,
-                            error: None,
-                        },
-                        needs_password.then(TextField::password),
-                    );
+                    self.open_dialog(Dialog::RunUpdates { count }, None);
                 }
             }
             Msg::RunUpdatesTerminal => {
@@ -2777,17 +2614,7 @@ impl App for Refract {
             }
             Msg::UninstallPackage { name, id, source } => {
                 if self.hardware.updates.as_ref().is_some_and(|u| !u.busy()) {
-                    let needs_password = source != "Flatpak" && crate::updates::has_sudo();
-                    self.open_dialog(
-                        Dialog::UninstallPackage {
-                            name,
-                            id,
-                            source,
-                            needs_password,
-                            error: None,
-                        },
-                        needs_password.then(TextField::password),
-                    );
+                    self.open_dialog(Dialog::UninstallPackage { name, id, source }, None);
                 }
             }
             Msg::ChangeOwnPassword => self.open_own_password(None),
@@ -2808,7 +2635,7 @@ impl App for Refract {
             Msg::AddPrinter => {
                 self.open_add_printer(None);
                 if let Some(printing) = &mut self.hardware.printing {
-                    printing.start(crate::printing::Action::FindDevices, None);
+                    printing.start(crate::printing::Action::FindDevices);
                 }
             }
             Msg::RefreshPrinters => {
@@ -2829,6 +2656,21 @@ impl App for Refract {
                 }
             }
             Msg::ChangeAvatar => self.open_chooser(ChooserTarget::Avatar, None),
+            Msg::EnrollFinger => {
+                if let Some(fingerprint) = &mut self.hardware.fingerprint {
+                    fingerprint.enroll();
+                }
+            }
+            Msg::CancelEnroll => {
+                if let Some(fingerprint) = &mut self.hardware.fingerprint {
+                    fingerprint.cancel();
+                }
+            }
+            Msg::RemoveFingerprints => {
+                if let Some(fingerprint) = &mut self.hardware.fingerprint {
+                    fingerprint.remove_all();
+                }
+            }
             Msg::SetUserPassword(user) => self.open_set_password(user, None),
             Msg::AddUser => self.open_add_user(false, None, Default::default()),
             Msg::RemoveUser(user) => self.open_dialog(Dialog::RemoveUser(user), None),
@@ -2911,6 +2753,12 @@ impl App for Refract {
                     .as_ref()
                     .and_then(crate::storage::Storage::next_deadline),
             )
+            .chain(
+                self.hardware
+                    .printing
+                    .as_ref()
+                    .and_then(crate::printing::Printing::next_deadline),
+            )
             .min()
     }
 
@@ -2939,6 +2787,9 @@ impl App for Refract {
         {
             storage.refresh();
             redraw = Redraw::View;
+        }
+        if let Some(printing) = &mut self.hardware.printing {
+            printing.on_deadline(now);
         }
         redraw
     }
@@ -3065,7 +2916,6 @@ impl App for Refract {
                 }
                 self.sync_pairing();
                 self.sync_wifi_failure();
-                self.sync_updates_auth();
                 self.sync_accounts();
                 self.sync_printing();
                 self.sync_power();
@@ -3137,7 +2987,7 @@ mod tests {
         let store = ConfigStore::open(path.join("config.json")).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
         let mut app = Refract::new(store, watch, "appearance", false, None);
-        assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 22);
+        assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 23);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
             let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {

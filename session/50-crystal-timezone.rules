@@ -1,0 +1,10 @@
+// Crystal's automatic time zone (Refract › Date & Time, with Location
+// services on): the shell asks timedated for the zone nearest to where the
+// computer is. Let the person at the computer do that without a password,
+// as they could by picking the zone in Refract.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.timedate1.set-timezone" &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

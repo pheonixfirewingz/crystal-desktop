@@ -1,0 +1,11 @@
+#%PAM-1.0
+# Unlocking Crystal's lock screen with a password. A registered FIDO2
+# security key (pam_u2f, ~/.config/Yubico/u2f_keys) or a smart card
+# (pam_pkcs11) is asked first and unlocks on its own; anyone without one
+# goes straight to the password. Missing modules are skipped.
+-auth      sufficient   pam_u2f.so cue nouserok
+-auth      sufficient   pam_pkcs11.so
+auth       include      login
+account    include      login
+password   required     pam_deny.so
+session    required     pam_permit.so

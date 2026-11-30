@@ -219,7 +219,8 @@ crystal-refract --hdr on --color-profile ~/.local/share/icc/display.icc
 
 ```sh
 session/install.sh                  # release build into ~/.local/lib/crystal
-session/install.sh --system         # also register wayland-sessions, portal, and power udev rules (sudo)
+session/install.sh --system         # also register wayland-sessions, portal, power udev rules,
+                                    # Refract's Polkit helper, and the unlock PAM services (sudo)
 session/debug_install.sh            # debug build with session logging (accepts the same flags)
 ```
 
@@ -253,8 +254,15 @@ person's session in `/var/lib/crystal-greeter/state`.
   opens the login screen on a free VT. Logging in as someone already logged
   in returns to their VT; Back returns to the session that asked.
 - **Automatic login:** `autologin = USER` in `/etc/crystal/greeter.conf`,
-  set by Refract › Users & Accounts › Log in automatically (`sudo
-  crystal-greeter --set autologin USER|none`). It applies once per boot.
+  set by Refract › Users & Accounts › Log in automatically (through
+  Crystal's Polkit helper, which runs `crystal-greeter --set autologin
+  USER|none`). It applies once per boot.
+- **Fingerprints, security keys, smart cards:** while someone is selected,
+  a second worker runs the PAM service `crystal-fingerprint`
+  (`pam_fprintd`) beside the password; either logs in. The `crystal-greeter`
+  and lock screen (`crystal-lock`) services ask a registered FIDO2 key
+  (`pam_u2f`) or smart card (`pam_pkcs11`) first. Missing modules are
+  skipped.
 - The daemon sleeps in `poll`; the only timer is the restart back-off of a
   login screen that keeps crashing.
 
@@ -269,6 +277,14 @@ Go back with `sudo systemctl disable crystal-greeter.service && sudo
 systemctl enable greetd.service`. The personal install
 (`~/.local/lib/crystal`) still wins over `/usr/lib/crystal` in
 `crystal-session`, so development builds keep working under it.
+
+**Administrator changes** in Refract (accounts, lid and hibernate policy,
+the disk password, system updates and removals) run
+`pkexec /usr/lib/crystal/crystal-admin ACTION`. Polkit matches the action
+in `session/org.crystal.admin.policy` and the shell's agent asks for an
+administrator; the helper checks every argument. It must be root-owned, so
+`--system` and `--greeter` install it into `/usr/lib/crystal` even for a
+personal install. Without it those controls say so.
 
 **Accessibility consumers need a root-owned install.** The screen reader
 and the agent are spawned, and executables next to the compositor count as

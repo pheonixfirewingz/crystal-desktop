@@ -134,6 +134,7 @@ const SYS_EVENTFD2: usize = 290;
 const SYS_PIPE2: usize = 293;
 const SYS_INOTIFY_INIT1: usize = 294;
 const SYS_RENAMEAT2: usize = 316;
+const SYS_GETRANDOM: usize = 318;
 const SYS_MEMFD_CREATE: usize = 319;
 const SYS_PIDFD_OPEN: usize = 434;
 const SYS_PIDFD_SEND_SIGNAL: usize = 424;
@@ -770,6 +771,11 @@ pub unsafe fn eventfd2(initial: u32, flags: i32) -> io::Result<i32> {
 pub unsafe fn pipe2(descriptors: *mut i32, flags: i32) -> io::Result<()> {
     // SAFETY: forwarded to `SYS_pipe2`.
     cvt_syscall(unsafe { syscall2(SYS_PIPE2, descriptors as usize, flags as usize) }).map(|_| ())
+}
+
+pub unsafe fn getrandom(buffer: *mut u8, len: usize, flags: u32) -> io::Result<usize> {
+    // SAFETY: forwarded to `SYS_getrandom`.
+    cvt_syscall(unsafe { syscall3(SYS_GETRANDOM, buffer as usize, len, flags as usize) })
 }
 
 pub unsafe fn renameat2(

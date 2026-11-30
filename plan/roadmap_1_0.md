@@ -5,48 +5,13 @@ This document tracks everything still missing for **Crystal Desktop** to reach
 It keeps Crystal's priorities from `CLAUDE.md`: **zero idle wakeups**, **tight
 resident memory**, and the **`crystal-sys` OS boundary**.
 
-Sections are independent checklists. Pick from them in any order.
+Sections are independent checklists. Pick from them in any order. Finished
+items are removed; history lives in git.
 
 > **Distro assumption:** the target distribution ships **Bazaar**
 > (GTK4/libadwaita Flatpak software center) for app installation. Crystal does
 > not build its own app store, but it must give Flatpak apps working portals,
 > Polkit, and a keyring.
-
----
-
-## Current Baseline
-
-Already implemented (as of `f7ead97`, 2026-11-30):
-
-- **Compositor (`crystal-comp`):** Rust Wayland server; DRM/KMS with Vulkan
-  compositing, `zwp_linux_dmabuf_v1`, explicit sync
-  (`wp_linux_drm_syncobj_manager_v1`), a software fallback, and a hardware
-  cursor plane. Also implements fractional scaling, viewporter, presentation
-  time, pointer constraints and relative pointer, idle and shortcuts
-  inhibitors, primary selection, cursor shape, xdg-activation, xdg-decoration,
-  xdg-dialog, toplevel drag and icon, single-pixel buffers, and
-  `wp_color_management_v1`.
-- **Display:** fractional output scaling, Night Light, ICC calibration, and HDR
-  output (16F compose + PQ encode).
-- **Input:** full XKB layouts with per-window layout switching; touchpad
-  two-finger scrolling and tap-to-click.
-- **Window management:** dwindle tiling with a floating toggle, edge snapping,
-  workspaces 1–9, phone layout (`< 640px`), a PAM lock screen, and a
-  Crystal accessibility broker (`crystal_a11y_v1`).
-- **Shell (`crystal-shell`):** floating taskbar, Start (All apps, pins, file
-  search), Quick Settings, notifications with Do Not Disturb,
-  `StatusNotifierItem`/`dbusmenu` tray, text clipboard history (`Super+V`),
-  OSD, a PipeWire/PulseAudio mixer, and NetworkManager/BlueZ clients.
-- **Flatpak integration:** session service policy that allows portals on
-  demand; a `crystal` portal backend (`Settings`, `FileChooser`, `OpenURI`,
-  `Notification`, `Inhibit`, `GlobalShortcuts`, `Screenshot`, `ScreenCast`);
-  a graphical Polkit agent; and live app refresh through inotify.
-- **Text:** complex-script shaping, BiDi, and colour emoji in
-  `crystal-renderer`.
-- **Apps:** Onyx (terminal), Lattice (files and desktop icons), Refract
-  (settings), Beryl (notes), and Quartz (task manager).
-- **Login:** `crystal-greeter` with PAM session workers, fast user switching,
-  and a fade handoff into the session.
 
 ---
 
@@ -56,23 +21,44 @@ Already implemented (as of `f7ead97`, 2026-11-30):
   - `crystal-session` still masks `gnome-keyring-daemon`. Ship or integrate a
     keyring (`oo7` or `gnome-keyring-daemon`) unlocked by PAM at login, so
     browsers, mail and chat clients, VS Code, Nextcloud, and Refract Wi-Fi
-    profiles keep their credentials.
-  - Add the `org.freedesktop.portal.Secret` backend for sandboxed apps.
-- [x] **Remaining portals**
-  - Implemented `Access`, `Background` (autostart), `Account`, `Wallpaper`,
-    `Print`, `Email`, `Location`, `Camera`, `RemoteDesktop`, `InputCapture`,
-    `Clipboard`, and `DynamicLauncher` in `crystal-shell` (`portal.rs`), with a
-    Crystal Glass permission dialog (`AccessDialog`) and expanded portal
-    permission management in Refract › Privacy & Security (`xdg-permission-store`).
-- [x] **`wp_security_context_v1`**
-  - Implemented `wp_security_context_manager_v1` and `wp_security_context_v1`
-    in `crystal-comp` (`inner.rs`) so Flatpak can tag sandboxed clients and
-    have privileged globals refused to them.
-- [x] **XDG autostart and session startup**
-  - Implemented XDG autostart discovery, filtering (`OnlyShowIn`, `NotShowIn`,
-    `Hidden`, `X-GNOME-Autostart-enabled`, `TryExec`), and launching in
-    `crystal-ui::autostart` + `crystal-shell`, plus a **Startup Apps** page in
-    Refract.
+    profiles keep their credentials. The Secret portal (`crystal-shell`
+    `keyring.rs`) stores sandboxed apps' keys there and fails until a daemon
+    owns `org.freedesktop.secrets`.
+- [ ] **Portals that are still stubs**
+  - `Background.GetAppState` returns no apps, so the frontend may treat every
+    Flatpak as running in the background and keep showing "running in the
+    background" notifications. It should report each app's window state from
+    the compositor (background / running / active).
+  - `Print`: `PreparePrint` shows no dialog and returns empty settings.
+    `Print` runs `lp` on the `/proc/self/fd` link target, which fails for
+    pipes, memfds, and paths inside the sandbox. It needs a printer/page dialog
+    and should send the fd's contents to CUPS.
+  - `Location` and `Camera` handlers: upstream `xdg-desktop-portal` handles
+    these in the frontend (GeoClue and PipeWire) and asks only `Access`, so
+    these handlers are probably never called. Confirm, then drop them from
+    `crystal.portal`.
+- [ ] **Password managers**
+  - Must work: KeePassXC, Bitwarden, 1Password, browser extensions, and
+    command-line managers (`pass -c`, `gopass`, `rbw`). Without opening the
+    clipboard to every client: no `ext_data_control_v1`, and no reading the
+    clipboard without focus.
+  - Copied secrets today (`crystal-comp/src/inner.rs`, `ClipboardHub`): the
+    compositor records every copied text into the `Super+V` history
+    (`record_text`), passwords included. When the password manager withdraws
+    its offer to clear the clipboard (`wl_data_source.destroy`) or exits,
+    `promote_or_clear_client_selection` keeps serving the captured text, so
+    auto-clear does nothing.
+  - Fix: honour the `x-kde-passwordManagerHint` MIME type (`secret`). Such a
+    selection is never recorded in history, never kept after its source goes
+    away, and Crystal clears it itself after a timeout if the app does not.
+  - Command-line managers: let a client set (never read) the clipboard
+    without focus only when its process descends from the focused window's
+    process (for example `pass -c` typed into the focused Onyx window). The
+    compositor checks the peer's pid against the focused client's process
+    tree. Decide the interface: a set-only `ext_data_control_v1` (no offers
+    ever sent, so `wl-copy` works unchanged) or a Crystal tool.
+  - Credential storage for browsers and apps comes from the keyring item
+    above.
 
 ---
 
@@ -121,9 +107,7 @@ Already implemented (as of `f7ead97`, 2026-11-30):
     browsers).
   - An on-screen keyboard for touch, 2-in-1, and phone sessions
     (`zwp_virtual_keyboard_v1` / input-method).
-- [ ] **Clipboard and window protocols for third-party tools**
-  - `ext_data_control_v1` (clipboard managers, password managers).
-  - `ext_foreign_toplevel_list_v1` (third-party docks and switchers).
+- [ ] **Remaining app protocols**
   - `wp_alpha_modifier_v1`, `xdg_toplevel_tag_v1`, and `xdg_system_bell_v1`.
 
 ---
@@ -162,20 +146,56 @@ Already implemented (as of `f7ead97`, 2026-11-30):
   - Notification history that survives a shell restart.
 - [ ] **Richer clipboard history**
   - Images and copied files in `crystal-shell/src/clipboard.rs` (text-only
-    today), pinned entries, and clearing items that password managers flag.
-- [ ] **Screenshots, recording & remote desktop**
-  - The portal `Screenshot` and `ScreenCast` paths exist. Add the user-facing
-    tool: region, window, and full-screen capture with delay, copy, save, and
-    basic annotation on `Print`.
-  - Screen recording to a file (PipeWire stream plus encoder) with a stop
-    button in the taskbar.
-  - `ext_image_copy_capture_v1` for third-party capture tools.
-  - Remote desktop (RDP server through the `RemoteDesktop` portal).
-- [ ] **Colour picker**
-  - A screen colour picker exposed through the `Screenshot.PickColor` portal.
-- [ ] **Phone integration**
-  - KDE Connect / GSConnect compatibility (notifications, file send,
-    clipboard sync, media control), or document a supported third-party app.
+    today) and pinned entries.
+- [ ] **Signed capture binary (the only way to see the screen)**
+  - Policy: AI agents and apps operate the desktop through the accessibility
+    tree (`crystal_a11y_v1`), never through pixels. Screen pixels leave the
+    compositor through exactly one binary, signed to the compositor. No other
+    process can capture, and there is no third-party capture protocol (no
+    `ext_image_copy_capture_v1`, no wlr-screencopy).
+  - The compositor verifies the binary before it serves any capture (as it
+    does for the root-owned accessibility consumers) and refuses everyone
+    else, including `crystal-shell`.
+  - The binary asks the user every time: each screenshot, each recording, each
+    screen-sharing stream, and each colour pick. Answers are never stored
+    (no "always allow", no `xdg-permission-store` grant).
+  - Screenshots: region, window, and full screen, with delay, copy, save, and
+    basic annotation, on `Print`.
+  - Recording to a file (PipeWire stream plus encoder) with a stop button in
+    the taskbar.
+  - Screen sharing: the portal `ScreenCast` stream comes from the binary,
+    after its prompt.
+  - Colour picker: `Screenshot.PickColor` runs inside the binary and returns
+    only the chosen colour, never pixels.
+  - Migrate the current paths onto it: the portal `Screenshot`, `PickColor`,
+    and `ScreenCast` handlers in `crystal-shell`, and
+    `crystal_shell_v1.request_capture` (removed once the binary exists).
+    Refract's "Screen sharing" permission list goes once nothing stores a
+    grant.
+- [ ] **Close the screenshot portal holes now (before the signed binary)**
+  - Today `crystal-shell` (`portal.rs`, `Screenshot` / `PickColor`) captures
+    the whole screen as soon as it is called: no dialog, and the
+    `interactive` option is ignored. The compositor writes the framebuffer to
+    a file in `XDG_RUNTIME_DIR` (`crystal-comp/src/main.rs`,
+    `write_shell_capture`), the shell saves a PNG to `~/Pictures/Screenshots`
+    and returns its path. `PickColor` takes the same full capture and returns
+    the centre pixel.
+  - Who is asked today: a Flatpak app once (the frontend asks through
+    Crystal's `Access` dialog and stores the answer in the permission store,
+    so later captures are silent); an unsandboxed app never (the frontend
+    skips the permission check without an app id).
+  - Direct-call bypass: the backend does not check the D-Bus sender. Any
+    unsandboxed process of the user can call
+    `org.freedesktop.impl.portal.Screenshot.Screenshot` on `crystal-shell`'s
+    bus name, skip `xdg-desktop-portal`, and get a silent full-screen capture.
+  - Fix: show a shell confirmation before every `Screenshot` and `PickColor`
+    (as `ScreenCast` already does on each `Start`), so a stored grant no
+    longer matters; reject calls whose sender is not the `xdg-desktop-portal`
+    process (`GetConnectionUnixProcessID`, then check the executable); and
+    take the app id shown in the prompt from the frontend, never from the
+    app.
+  - Still interim: the shell keeps holding pixels until the signed binary
+    replaces this path.
 
 ---
 
@@ -194,58 +214,6 @@ Already implemented (as of `f7ead97`, 2026-11-30):
   - Sticky, slow, and bounce keys. Refract stores a `sticky_keys` flag, but
     the compositor does not act on it.
   - Mouse keys, click assist (dwell click), and visual alerts for the bell.
-
----
-
-## Security & Hardware
-
-- [ ] **Administrator prompts through Polkit**
-  - The Polkit agent exists. Move Refract's account, printer, power, and
-    disk-password changes off `sudo -S` (`crystal-refract/src/admin.rs`,
-    `updates.rs`) to Polkit actions with a shipped `.policy` file.
-- [ ] **Biometrics and smart cards**
-  - Fingerprint login and unlock through `fprintd`, with enrolment in
-    Refract › Users.
-  - Smart card / FIDO2 PAM support in the greeter and lock screen.
-- [ ] **Firmware and devices**
-  - Firmware updates through `fwupd`, in Refract › Updates.
-  - Thunderbolt / USB4 device authorization (`boltd`).
-  - Per-device battery levels for Bluetooth peripherals in Quick Settings.
-- [ ] **Session lock and idle protocols**
-  - `ext_session_lock_v1` and `ext_idle_notify_v1`, so third-party lockers
-    and idle tools work. Crystal's own lock screen stays the default.
-- [ ] **Location and time**
-  - Automatic timezone and Night Light schedule from GeoClue.
-
----
-
-## System & Data
-
-- [ ] **Backup and restore**
-  - Scheduled home backups (Btrfs/Snapper snapshots or restic) with restore in
-    Lattice, like Time Machine and File History.
-- [ ] **Parental controls and screen time**
-  - App limits and usage time per user (`malcontent`-compatible).
-- [ ] **Crash reporting**
-  - Notify on crashed apps and collect `coredumpctl` traces for Crystal's own
-    processes.
-
----
-
-## System Administration Follow-ups
-
-Refract accounts, Wi-Fi, encryption, permissions, printing and scanning, power
-policy, Lattice drives, phones, shares, thumbnails, archives, recommended
-Flathub apps, Start file search, theme export, and `crystal-greeter` are done.
-Left over:
-
-- [ ] **Guest sessions:** Refract stores the Guest switch, but the greeter
-  offers no guest account (a throwaway user with a tmpfs home).
-- [ ] **Live print queue:** the Printers page reads CUPS when it opens and
-  after each change. A CUPS D-Bus notifier subscription would update it while
-  a document prints.
-- [ ] **SMB and WebDAV without GVFS:** they mount through `gio mount` and need
-  the GVFS backends (`gvfs-smb`, `gvfs-dav`). SFTP uses sshfs.
 
 ---
 

@@ -35,6 +35,14 @@ const POWER_POLICY: u32 = 17;
 const POWER_JOB: u32 = 18;
 const DEFAULTS: u32 = 19;
 const DEFAULTS_JOB: u32 = 20;
+const FINGERPRINT: u32 = 21;
+const FINGERPRINT_JOB: u32 = 22;
+const FINGERPRINT_ENROL: u32 = 23;
+const FIRMWARE: u32 = 24;
+const FIRMWARE_JOB: u32 = 25;
+const THUNDERBOLT: u32 = 26;
+const THUNDERBOLT_JOB: u32 = 27;
+const PRINTING_BUS: u32 = 28;
 
 /// App volume sliders and card profile choices the Sound page shows at
 /// most. Their keys name a position in [`pulse::Mixer::streams`] and
@@ -134,9 +142,12 @@ pub struct Hardware {
     pub storage: Option<crate::storage::Storage>,
     pub storage_status: Option<String>,
     pub updates: Option<crate::updates::Updates>,
+    pub firmware: Option<crate::firmware::Firmware>,
     pub updates_status: Option<String>,
     pub accounts: Option<crate::accounts::Accounts>,
+    pub fingerprint: Option<crate::fingerprint::Fingerprint>,
     pub privacy: Option<crate::privacy::Privacy>,
+    pub thunderbolt: Option<crate::thunderbolt::Thunderbolt>,
     pub printing: Option<crate::printing::Printing>,
     pub power: Option<crate::power::Power>,
     pub defaults: Option<crate::defaults::Defaults>,
@@ -229,9 +240,18 @@ impl Hardware {
             }
             "language" => self.read_clock(),
             "storage" => self.storage = crate::storage::Storage::open(),
-            "updates" => self.updates = crate::updates::Updates::open(),
-            "users" => self.accounts = Some(crate::accounts::Accounts::open()),
-            "privacy" => self.privacy = Some(crate::privacy::Privacy::open()),
+            "updates" => {
+                self.updates = crate::updates::Updates::open();
+                self.firmware = Some(crate::firmware::Firmware::open());
+            }
+            "users" => {
+                self.accounts = Some(crate::accounts::Accounts::open());
+                self.fingerprint = Some(crate::fingerprint::Fingerprint::open());
+            }
+            "privacy" => {
+                self.privacy = Some(crate::privacy::Privacy::open());
+                self.thunderbolt = Some(crate::thunderbolt::Thunderbolt::open());
+            }
             "printers" => self.printing = Some(crate::printing::Printing::open()),
             "defaults" => self.defaults = Some(crate::defaults::Defaults::open()),
             _ => {}
@@ -741,12 +761,13 @@ impl Hardware {
             }
         }
         if let Some(printing) = &self.printing {
-            let (loader, job) = printing.fds();
-            if let Some(fd) = loader {
-                sources.push(Source::new(PRINTING, fd));
-            }
-            if let Some(fd) = job {
-                sources.push(Source::new(PRINTING_JOB, fd));
+            for (id, fd) in [PRINTING, PRINTING_JOB, PRINTING_BUS]
+                .into_iter()
+                .zip(printing.fds())
+            {
+                if let Some(fd) = fd {
+                    sources.push(Source::new(id, fd));
+                }
             }
         }
         if let Some(privacy) = &self.privacy {
@@ -756,6 +777,34 @@ impl Hardware {
             }
             if let Some(fd) = job {
                 sources.push(Source::new(PRIVACY_JOB, fd));
+            }
+        }
+        if let Some(thunderbolt) = &self.thunderbolt {
+            let (loader, job) = thunderbolt.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(THUNDERBOLT, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(THUNDERBOLT_JOB, fd));
+            }
+        }
+        if let Some(firmware) = &self.firmware {
+            let (loader, job) = firmware.fds();
+            if let Some(fd) = loader {
+                sources.push(Source::new(FIRMWARE, fd));
+            }
+            if let Some(fd) = job {
+                sources.push(Source::new(FIRMWARE_JOB, fd));
+            }
+        }
+        if let Some(fingerprint) = &self.fingerprint {
+            for (id, fd) in [FINGERPRINT, FINGERPRINT_JOB, FINGERPRINT_ENROL]
+                .into_iter()
+                .zip(fingerprint.fds())
+            {
+                if let Some(fd) = fd {
+                    sources.push(Source::new(id, fd));
+                }
             }
         }
         if let Some(accounts) = &self.accounts {
@@ -777,7 +826,7 @@ impl Hardware {
                 .as_mut()
                 .is_some_and(crate::defaults::Defaults::ready),
             POWER_POLICY | POWER_JOB => self.power.as_mut().is_some_and(crate::power::Power::ready),
-            PRINTING | PRINTING_JOB => self
+            PRINTING | PRINTING_JOB | PRINTING_BUS => self
                 .printing
                 .as_mut()
                 .is_some_and(crate::printing::Printing::ready),
@@ -785,6 +834,18 @@ impl Hardware {
                 .privacy
                 .as_mut()
                 .is_some_and(crate::privacy::Privacy::ready),
+            THUNDERBOLT | THUNDERBOLT_JOB => self
+                .thunderbolt
+                .as_mut()
+                .is_some_and(crate::thunderbolt::Thunderbolt::ready),
+            FIRMWARE | FIRMWARE_JOB => self
+                .firmware
+                .as_mut()
+                .is_some_and(crate::firmware::Firmware::ready),
+            FINGERPRINT | FINGERPRINT_JOB | FINGERPRINT_ENROL => self
+                .fingerprint
+                .as_mut()
+                .is_some_and(crate::fingerprint::Fingerprint::ready),
             ACCOUNTS | ACCOUNT_JOB => self
                 .accounts
                 .as_mut()

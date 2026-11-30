@@ -394,6 +394,17 @@ pub mod shm {
 ///
 /// Every Crystal loop sleeps here instead of polling on a timer, so an idle
 /// desktop costs no CPU wakeups at all.
+/// Cryptographically secure random bytes.
+pub mod random {
+    use std::io;
+
+    /// Fills `bytes` from the kernel's random source, blocking only until
+    /// it is first seeded at boot.
+    pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
+        crate::platform::random::fill(bytes)
+    }
+}
+
 /// Wiping secrets (typed passwords) from memory.
 pub mod secret {
     /// Overwrites `bytes` with zeros in a way the compiler may not remove,
@@ -1174,6 +1185,23 @@ pub mod rfkill {
             u8::from(blocked),
             0,
         ]
+    }
+}
+
+/// Crashed processes of the calling user, from the system's core dump store.
+/// The watcher's descriptor is readable when the store changes, so a crash
+/// is seen without polling.
+pub mod crash {
+    pub use crate::platform::crash::CrashWatcher;
+
+    /// One crashed process of the calling user in the current boot.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Crash {
+        /// Process name (`comm`: at most 15 bytes on Linux).
+        pub command: String,
+        pub pid: u32,
+        /// When it crashed, in microseconds since the Unix epoch.
+        pub time_us: u64,
     }
 }
 
@@ -2076,6 +2104,7 @@ mod parity {
             let _: fn(&File) -> io::Result<()> = b::shm::seal;
             let _: fn(&File) -> io::Result<bool> = b::shm::is_sealed;
             let _: fn() -> io::Result<(File, File)> = b::pipe::nonblocking_read_pipe;
+            let _: fn(&mut [u8]) -> io::Result<()> = b::random::fill;
             let _: fn(&mut Command) -> io::Result<Child> = b::process::spawn;
             let _: fn(&mut Command, BorrowedFd<'_>, RawFd) -> io::Result<Child> =
                 b::process::spawn_with_fd;
@@ -2140,6 +2169,13 @@ mod parity {
             let _: fn(&b::rfkill::Rfkill) -> &[crate::rfkill::Radio] = b::rfkill::Rfkill::radios;
             let _: fn(&mut b::rfkill::Rfkill, Option<crate::rfkill::RadioKind>, bool) -> io::Result<()> =
                 b::rfkill::Rfkill::set_blocked;
+            let _: fn() -> io::Result<b::crash::CrashWatcher> = b::crash::CrashWatcher::open;
+            let _: fn(&mut b::crash::CrashWatcher) -> io::Result<bool> =
+                b::crash::CrashWatcher::changed;
+            let _: fn(&b::crash::CrashWatcher) -> io::Result<Vec<crate::crash::Crash>> =
+                b::crash::CrashWatcher::crashes;
+            let _: fn(&b::crash::CrashWatcher, &crate::crash::Crash) -> Command =
+                b::crash::CrashWatcher::report_command;
             let _: fn() -> Option<crate::time::LocalTime> = b::time::local_time;
             let _: fn() -> std::time::Duration = b::time::monotonic;
             let _: u32 = b::time::MONOTONIC_CLOCK_ID;

@@ -1418,8 +1418,83 @@ impl Refract {
             ));
         }
 
+        if let Some(section) = self.firmware_section() {
+            content.push(section);
+        }
         content.push(prefs);
         content
+    }
+
+    /// Devices fwupd can update, with an Update button each.
+    fn firmware_section(&self) -> Option<Item> {
+        use crystal_ui::layout::{Align, Row};
+        let firmware = self.hardware.firmware.as_ref()?;
+        let Some(snapshot) = firmware.snapshot.as_ref() else {
+            return Some(group(vec![shown("Firmware", "Reading devices…")]));
+        };
+        if !snapshot.available || snapshot.updatable_devices == 0 {
+            return None;
+        }
+        let busy = firmware.busy();
+        let mut rows: Vec<Item> = snapshot
+            .updates
+            .iter()
+            .map(|update| {
+                let installing = firmware.installing.as_deref() == Some(update.device_id.as_str());
+                let subtitle = if installing {
+                    "Installing… do not turn off the computer".to_owned()
+                } else {
+                    format!("{} → {}", update.current, update.available)
+                };
+                detail_row(
+                    icon(
+                        IconName::Microchip,
+                        if installing {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::Text2
+                        },
+                    ),
+                    &update.title(),
+                    &subtitle,
+                    vec![
+                        Node::button(
+                            Button::new("Update")
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(Msg::UpdateFirmware(update.device_id.clone())),
+                        )
+                        .height_px(28.0),
+                    ],
+                    None,
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(row(
+                "Firmware",
+                Node::row(
+                    Row::new(vec![value(if busy {
+                        "Checking…".to_owned()
+                    } else {
+                        format!(
+                            "{} {} up to date",
+                            snapshot.updatable_devices,
+                            if snapshot.updatable_devices == 1 {
+                                "device"
+                            } else {
+                                "devices"
+                            }
+                        )
+                    })])
+                    .with_align(Align::Center),
+                ),
+            ));
+        }
+        Some(section(
+            rows,
+            "Firmware for the computer and its devices, from the Linux Vendor Firmware Service. Installing asks for an administrator; some updates finish when you restart.",
+        ))
     }
 
     pub(crate) fn datetime_page(&self, c: &Config) -> Vec<Item> {
@@ -1439,6 +1514,16 @@ impl Refract {
             zones.insert(0, current);
         }
         if timedate.is_some() {
+            if c.preference("location", "off") == "on" {
+                rows.push(self.flag(c, "Set time zone automatically", "auto_timezone", false));
+            } else {
+                rows.push(shown(
+                    "Set time zone automatically",
+                    "Needs Location services",
+                ));
+            }
+        }
+        if timedate.is_some() && c.preference("auto_timezone", "off") != "on" {
             rows.push(self.choices(
                 "Time zone",
                 "timezone",

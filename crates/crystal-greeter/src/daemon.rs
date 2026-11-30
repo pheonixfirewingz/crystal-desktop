@@ -17,6 +17,10 @@
 //! - Selecting a person on the login screen applies their Crystal theme
 //!   (wallpaper, adaptive light/dark side, accent, blur, night light,
 //!   keyboard layout, and 12h/24h clock) to the greeter.
+//! - **Fingerprints**: while someone is selected, a second login worker runs
+//!   the PAM service `crystal-fingerprint` (`pam_fprintd`) beside the
+//!   password. Whichever authenticates first starts the session chosen in
+//!   the session menu (the person's last one until the menu changes).
 //! - **Switching users**: a logged-in person asks for the login screen
 //!   (`crystal-greeter --switch`, from Start). It opens on a free VT; picking
 //!   someone already logged in returns to their VT after their password.
@@ -89,6 +93,10 @@ pub struct Daemon {
     greeter: Option<Greeter>,
     sessions: Vec<Running>,
     login: Option<Login>,
+    /// The fingerprint worker for the selected person.
+    fingerprint: Option<Login>,
+    /// The session menu's choice, for fingerprint logins.
+    chosen_session: Option<String>,
     /// Logged-in people asking to switch users.
     controls: Vec<Client>,
     restarts: usize,
@@ -123,6 +131,8 @@ impl Daemon {
             greeter: None,
             sessions: Vec::new(),
             login: None,
+            fingerprint: None,
+            chosen_session: None,
             controls: Vec::new(),
             restarts: 0,
             restart_at: None,
@@ -321,6 +331,7 @@ impl Daemon {
 
     fn stop_greeter(&mut self) {
         self.cancel_login();
+        self.cancel_fingerprint();
         if let Some(mut greeter) = self.greeter.take() {
             let _ = wire::send(&mut greeter.worker, &["stop"]);
             drop(greeter.worker);
@@ -328,6 +339,92 @@ impl Daemon {
             let _ = session::release_tty(&tty(greeter.vt));
         }
         self.remove_staged_wallpaper();
+    }
+
+    /// Starts waiting for `user`'s finger, replacing any earlier wait.
+    fn start_fingerprint(&mut self, user: &str) {
+        self.cancel_fingerprint();
+        if !Path::new("/etc/pam.d")
+            .join(worker::FINGERPRINT_SERVICE)
+            .exists()
+        {
+            return;
+        }
+        let Ok((mut child, exit, mut stream)) = self.spawn_worker() else {
+            return;
+        };
+        if wire::send(&mut stream, &["auth-fingerprint", user]).is_err()
+            || stream.set_nonblocking(true).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        self.fingerprint = Some(Login {
+            user: user.to_owned(),
+            session: self
+                .chosen_session
+                .clone()
+                .or_else(|| self.state.session_of(user).map(str::to_owned))
+                .unwrap_or_default(),
+            child,
+            exit,
+            stream,
+            reader: wire::Reader::default(),
+        });
+    }
+
+    /// The worker is blocked in `pam_fprintd` and reads nothing until it
+    /// times out, so it is killed.
+    fn cancel_fingerprint(&mut self) {
+        if let Some(mut login) = self.fingerprint.take() {
+            let _ = login.child.kill();
+            let _ = login.child.wait();
+        }
+    }
+
+    fn fingerprint_events(&mut self) {
+        let read = self
+            .fingerprint
+            .as_mut()
+            .map(|login| login.reader.read(&mut login.stream));
+        let (messages, closed) = match read {
+            Some(Ok(pair)) => pair,
+            Some(Err(_)) => {
+                self.cancel_fingerprint();
+                return;
+            }
+            None => return,
+        };
+        for message in messages {
+            let fields: Vec<&str> = message.iter().map(String::as_str).collect();
+            match fields.as_slice() {
+                // A fingerprint stack has nothing to type: decline.
+                ["prompt", ..] => {
+                    if let Some(login) = &mut self.fingerprint {
+                        let _ = wire::send(&mut login.stream, &["decline"]);
+                    }
+                }
+                // "Place your finger on the reader", unless a password
+                // check is talking.
+                ["info" | "error", text] if self.login.is_none() => self.send(&["info", text]),
+                ["failed", _] => {
+                    self.cancel_fingerprint();
+                    return;
+                }
+                ["authenticated"] => {
+                    self.cancel_login();
+                    if let Some(login) = self.fingerprint.take() {
+                        self.finish_login(login);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if closed {
+            self.cancel_fingerprint();
+        }
     }
 
     fn cancel_login(&mut self) {
@@ -489,11 +586,27 @@ impl Daemon {
     fn greeter_message(&mut self, message: Vec<String>) {
         let fields: Vec<&str> = message.iter().map(String::as_str).collect();
         match fields.as_slice() {
-            ["hello"] => self.hello(),
+            ["hello"] => {
+                self.hello();
+                if let Some(user) = self.state.last_user.clone() {
+                    self.start_fingerprint(&user);
+                }
+            }
+            ["session", id]
+                if !id.is_empty()
+                    && id.len() <= 128
+                    && config::sessions().iter().any(|s| s.id == *id) =>
+            {
+                self.chosen_session = Some((*id).to_owned());
+                if let Some(login) = &mut self.fingerprint {
+                    login.session = (*id).to_owned();
+                }
+            }
             ["select", user] if config::valid_user(user) => {
                 let (wallpaper, clock_24h) = self.apply_user_theme(Some(user));
                 self.send_theme(&wallpaper, clock_24h);
                 self.send_prefs();
+                self.start_fingerprint(user);
             }
             ["layout", layout]
                 if !layout.is_empty()
@@ -597,6 +710,10 @@ impl Daemon {
                 ["failed", reason] => {
                     if let Some(mut login) = self.login.take() {
                         let _ = login.child.wait();
+                        // The reader may have timed out meanwhile: offer it again.
+                        if self.fingerprint.is_none() {
+                            self.start_fingerprint(&login.user);
+                        }
                     }
                     self.send(&["failed", reason]);
                     return;
@@ -766,6 +883,11 @@ impl Daemon {
             self.login = None;
             self.send(&["failed", "Login worker exited unexpectedly"]);
         }
+        if let Some(login) = &mut self.fingerprint
+            && !matches!(login.child.try_wait(), Ok(None))
+        {
+            self.fingerprint = None;
+        }
         // Sessions.
         let mut ended = Vec::new();
         self.sessions.retain_mut(|running| {
@@ -815,6 +937,12 @@ impl Daemon {
             if let Some(login) = &self.login {
                 fds.push(PollFd::readable(login.stream.as_fd()));
                 kinds.push(3);
+                fds.push(PollFd::readable(login.exit.as_fd()));
+                kinds.push(1);
+            }
+            if let Some(login) = &self.fingerprint {
+                fds.push(PollFd::readable(login.stream.as_fd()));
+                kinds.push(5);
                 fds.push(PollFd::readable(login.exit.as_fd()));
                 kinds.push(1);
             }
@@ -873,6 +1001,9 @@ impl Daemon {
             }
             if ready.contains(&3) {
                 self.login_events();
+            }
+            if ready.contains(&5) {
+                self.fingerprint_events();
             }
             if ready.contains(&4) {
                 let mut controls = std::mem::take(&mut self.controls);

@@ -373,7 +373,16 @@ impl Greeter {
             if let Some(person) = self.people.get(index) {
                 let user = person.user.clone();
                 self.send(&["select", &user]);
+                self.send_session();
             }
+        }
+    }
+
+    /// Tells the daemon the chosen session, which a fingerprint login
+    /// starts.
+    fn send_session(&mut self) {
+        if let Some(id) = self.sessions.get(self.session).map(|s| s.id.clone()) {
+            self.send(&["session", &id]);
         }
     }
 
@@ -864,6 +873,7 @@ impl App for Greeter {
             Msg::Session(index) => {
                 if index < self.sessions.len() {
                     self.session = index;
+                    self.send_session();
                 }
             }
             Msg::Submit => self.submit(),

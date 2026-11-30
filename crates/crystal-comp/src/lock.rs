@@ -1,21 +1,34 @@
-//! Built-in compositor screen lock verified via `crystal_sys::auth` (PAM on Linux).
+//! Built-in compositor screen lock verified through PAM.
 //!
 //! While locked, the compositor stops forwarding input to Wayland clients and
 //! paints only the blurred wallpaper plus a centered glass unlock card. PAM
-//! verification runs on a short-lived worker thread and wakes the main poll
-//! loop through a [`Waker`] so the compositor never blocks or polls.
+//! runs on short-lived worker threads that wake the main poll loop through a
+//! [`Waker`], so the compositor never blocks or polls.
+//!
+//! The typed password goes to the `crystal-lock` service (falling back to
+//! `system-auth` or `login`), whose stack may ask a security key or smart
+//! card first (`pam_u2f`, `pam_pkcs11`). Beside it, the `crystal-fingerprint`
+//! service waits on the reader (`pam_fprintd`) from the moment the screen
+//! locks. Either unlocks. PAM's messages ("Touch your security key") show
+//! under the password field.
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
+use crystal_sys::session::{Message, Pam};
 use crystal_sys::xkb::{
     ComposeState as XkbComposeState, ComposeStatus, Keymap as XkbKeymap, RuleNames,
     State as XkbState,
 };
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_PASSWORD_BYTES: usize = 128;
+const FINGERPRINT_SERVICE: &str = "crystal-fingerprint";
+/// A fingerprint run that fails sooner than this found no reader or no
+/// enrolled finger, so a key press does not start another.
+const FINGERPRINT_UNAVAILABLE: Duration = Duration::from_secs(2);
 
 /// Snapshot of the lock screen passed to `DesktopState` for rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +38,17 @@ pub struct LockView {
     pub dots: usize,
     pub checking: bool,
     pub error: Option<String>,
+    /// What PAM last said ("Place your finger on the reader").
+    pub hint: Option<String>,
+}
+
+/// What the auth workers report back to the compositor thread. Each result
+/// carries the lock generation it belongs to; stale ones are dropped.
+#[derive(Default)]
+struct Shared {
+    password: Option<(u64, Result<bool, String>)>,
+    fingerprint: Option<(u64, bool, Duration)>,
+    hint: Option<(u64, String)>,
 }
 
 pub struct LockScreen {
@@ -41,8 +65,15 @@ pub struct LockScreen {
     password: Vec<u8>,
     checking: bool,
     error: Option<String>,
+    hint: Option<String>,
     waker: Arc<Waker>,
-    pending_result: Arc<Mutex<Option<Result<bool, String>>>>,
+    shared: Arc<Mutex<Shared>>,
+    /// Bumped on every lock and unlock.
+    generation: u64,
+    /// A fingerprint worker is waiting on the reader.
+    fingerprint_running: bool,
+    /// The reader and an enrolled finger exist (a run lasted long enough).
+    fingerprint_usable: bool,
 }
 
 impl Drop for LockScreen {
@@ -65,8 +96,12 @@ impl LockScreen {
             password: Vec::new(),
             checking: false,
             error: None,
+            hint: None,
             waker: Arc::new(Waker::new()?),
-            pending_result: Arc::new(Mutex::new(None)),
+            shared: Arc::new(Mutex::new(Shared::default())),
+            generation: 0,
+            fingerprint_running: false,
+            fingerprint_usable: false,
         };
         this.rebuild_xkb();
         Ok(this)
@@ -142,7 +177,41 @@ impl LockScreen {
             compose.reset();
         }
         self.username = crystal_sys::auth::current_username().unwrap_or_else(|_| "User".to_owned());
+        self.hint = None;
+        self.generation += 1;
         self.active = true;
+        self.fingerprint_running = false;
+        self.start_fingerprint();
+    }
+
+    /// Waits on the fingerprint reader through `pam_fprintd`, when the
+    /// `crystal-fingerprint` PAM service is installed.
+    fn start_fingerprint(&mut self) {
+        if self.fingerprint_running || !Path::new("/etc/pam.d").join(FINGERPRINT_SERVICE).exists() {
+            return;
+        }
+        let (username, generation) = (self.username.clone(), self.generation);
+        let (shared, waker) = (Arc::clone(&self.shared), Arc::clone(&self.waker));
+        let started = std::thread::Builder::new()
+            .name("crystal-lock-fprint".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let ok = Pam::start(FINGERPRINT_SERVICE, &username).is_ok_and(|mut pam| {
+                    let mut converse = |message: Message<'_>| {
+                        if let Message::Info(text) | Message::Error(text) = message {
+                            report_hint(&shared, &waker, generation, text);
+                        }
+                        None
+                    };
+                    pam.authenticate(&mut converse).is_ok()
+                        && pam.account(&mut converse).is_ok_and(|expired| !expired)
+                });
+                if let Ok(mut slot) = shared.lock() {
+                    slot.fingerprint = Some((generation, ok, start.elapsed()));
+                }
+                waker.wake();
+            });
+        self.fingerprint_running = started.is_ok();
     }
 
     /// Processes a raw evdev key event while locked. Returns `true` if the
@@ -156,6 +225,10 @@ impl LockScreen {
         }
         if !pressed || self.checking {
             return false;
+        }
+        // A key press after a fingerprint timeout offers the reader again.
+        if self.fingerprint_usable {
+            self.start_fingerprint();
         }
         let ctrl = self
             .xkb_state
@@ -245,29 +318,57 @@ impl LockScreen {
         state.key_utf8(key)
     }
 
-    /// Consumes a completed background PAM check, if any. Returns `true` if
-    /// the lock screen state changed (unlocked or error shown).
+    /// Consumes finished background PAM checks and messages. Returns `true`
+    /// if the lock screen state changed (unlocked, error, or hint shown).
     pub fn poll_auth(&mut self) -> bool {
         let _ = self.waker.drain();
-        let outcome = self.pending_result.lock().unwrap().take();
-        let Some(outcome) = outcome else {
-            return false;
+        let (password, fingerprint, hint) = match self.shared.lock() {
+            Ok(mut shared) => (
+                shared.password.take(),
+                shared.fingerprint.take(),
+                shared.hint.take(),
+            ),
+            Err(_) => return false,
         };
-        self.checking = false;
-        self.clear_password();
-        match outcome {
-            Ok(true) => {
-                self.active = false;
-                self.error = None;
+        let current = |generation: &u64| *generation == self.generation;
+        let mut changed = false;
+        if let Some((_, text)) = hint.filter(|(g, _)| current(g)) {
+            changed |= self.hint.as_deref() != Some(text.as_str());
+            self.hint = Some(text);
+        }
+        if let Some((_, ok, took)) = fingerprint.filter(|(g, _, _)| current(g)) {
+            self.fingerprint_running = false;
+            self.fingerprint_usable |= took >= FINGERPRINT_UNAVAILABLE;
+            if ok && self.active {
+                self.unlock();
+                return true;
             }
-            Ok(false) => {
-                self.error = Some("Incorrect password".to_owned());
-            }
-            Err(message) => {
-                self.error = Some(message);
+            // The reader gave up: drop its hint until a key wakes it.
+            if self.hint.take().is_some() {
+                changed = true;
             }
         }
-        true
+        if let Some((_, outcome)) = password.filter(|(g, _)| current(g)) {
+            self.checking = false;
+            self.clear_password();
+            match outcome {
+                Ok(true) => self.unlock(),
+                Ok(false) => self.error = Some("Incorrect password".to_owned()),
+                Err(message) => self.error = Some(message),
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn unlock(&mut self) {
+        self.active = false;
+        self.error = None;
+        self.hint = None;
+        self.checking = false;
+        self.clear_password();
+        // Late results from this lock are ignored.
+        self.generation += 1;
     }
 
     /// Time until the lock screen clock's next minute boundary (zero extra wakeups).
@@ -300,6 +401,7 @@ impl LockScreen {
                 .count(),
             checking: self.checking,
             error: self.error.clone(),
+            hint: self.hint.clone(),
         })
     }
 
@@ -308,16 +410,17 @@ impl LockScreen {
         let mut pw_bytes = std::mem::take(&mut self.password);
         self.checking = true;
         self.error = None;
-        let result_slot = Arc::clone(&self.pending_result);
-        let waker = Arc::clone(&self.waker);
+        let generation = self.generation;
+        let (shared, waker) = (Arc::clone(&self.shared), Arc::clone(&self.waker));
         std::thread::spawn(move || {
             let outcome = match std::str::from_utf8(&pw_bytes) {
-                Ok(pw) => crystal_sys::auth::verify_password(&username, pw)
-                    .map_err(|error| format!("Authentication unavailable: {error}")),
+                Ok(password) => verify(&username, password, &shared, &waker, generation),
                 Err(_) => Ok(false),
             };
             zeroize(&mut pw_bytes);
-            *result_slot.lock().unwrap() = Some(outcome);
+            if let Ok(mut slot) = shared.lock() {
+                slot.password = Some((generation, outcome));
+            }
             waker.wake();
         });
     }
@@ -330,6 +433,56 @@ impl LockScreen {
 
 fn zeroize(bytes: &mut [u8]) {
     crystal_sys::secret::zeroize(bytes);
+}
+
+fn report_hint(shared: &Mutex<Shared>, waker: &Waker, generation: u64, text: &str) {
+    let text: String = text.trim().chars().take(120).collect();
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = shared.lock() {
+        slot.hint = Some((generation, text));
+    }
+    waker.wake();
+}
+
+/// The PAM service for the password: Crystal's own when installed.
+fn password_service() -> &'static str {
+    ["crystal-lock", "system-auth"]
+        .into_iter()
+        .find(|service| Path::new("/etc/pam.d").join(service).exists())
+        .unwrap_or("login")
+}
+
+/// Runs the password service. The first hidden prompt gets the typed
+/// password (or a security key's PIN, if that is what the stack asks for);
+/// a second one has no answer and fails the check.
+fn verify(
+    username: &str,
+    password: &str,
+    shared: &Mutex<Shared>,
+    waker: &Waker,
+    generation: u64,
+) -> Result<bool, String> {
+    let mut pam = Pam::start(password_service(), username)
+        .map_err(|error| format!("Authentication unavailable: {error}"))?;
+    let mut answered = false;
+    let mut converse = |message: Message<'_>| match message {
+        Message::Secret(_) | Message::Visible(_) if !answered => {
+            answered = true;
+            Some(password.to_owned())
+        }
+        Message::Info(text) | Message::Error(text) => {
+            report_hint(shared, waker, generation, text);
+            None
+        }
+        _ => None,
+    };
+    if pam.authenticate(&mut converse).is_err() {
+        return Ok(false);
+    }
+    // An expired password still unlocks; it is changed at the next login.
+    Ok(pam.account(&mut converse).is_ok())
 }
 
 #[cfg(test)]

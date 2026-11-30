@@ -2,7 +2,7 @@
 # Shared helpers for session/install.sh and session/debug_install.sh.
 # Sourced with cwd at the crystal-desktop workspace root.
 
-CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz crystal-greeter"
+CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz crystal-greeter crystal-admin"
 
 crystal_install_usage() {
     script="$1"
@@ -10,8 +10,8 @@ crystal_install_usage() {
 Usage: $script [OPTIONS]
 
   (no flags)        Build and install to ~/.local/lib/crystal and ~/.local/bin
-  --system          Also install wayland-sessions entry, settings portal, and
-                    power udev rules (sudo)
+  --system          Also install wayland-sessions entry, settings portal,
+                    power udev rules, and Refract's Polkit helper (sudo)
   --greeter         Also install Crystal root-owned in /usr/lib/crystal with
                     crystal-greeter, PAM, sysusers, tmpfiles, systemd unit,
                     settings portal, and power udev rules (sudo)
@@ -73,6 +73,29 @@ crystal_install_user() {
     install -m 755 session/crystal-vt-test "$HOME/.local/bin/crystal-vt-test"
 }
 
+# Installs Refract's root helper and its Polkit actions. pkexec trusts only a
+# root-owned path, so the helper lives in /usr/lib/crystal even for a
+# user-writable install.
+crystal_install_admin_helper() {
+    target="$1"
+    sudo install -d -m 755 /usr/lib/crystal
+    sudo install -m 755 "$target/crystal-admin" /usr/lib/crystal/crystal-admin.new
+    sudo mv -f /usr/lib/crystal/crystal-admin.new /usr/lib/crystal/crystal-admin
+    sudo install -Dm 644 session/org.crystal.admin.policy /usr/share/polkit-1/actions/org.crystal.admin.policy
+    sudo install -Dm 644 session/50-crystal-timezone.rules /usr/share/polkit-1/rules.d/50-crystal-timezone.rules
+    sudo install -Dm 644 session/90-crystal-geoclue.conf /etc/geoclue/conf.d/90-crystal.conf
+    echo "installed /usr/lib/crystal/crystal-admin and its Polkit actions and rules"
+}
+
+# PAM services for the lock screen (password, security key, smart card) and
+# for fingerprint login and unlock.
+crystal_install_unlock_pam() {
+    for service in crystal-lock crystal-fingerprint; do
+        sudo install -Dm 644 "session/greeter/$service.pam" "/etc/pam.d/$service"
+    done
+    echo "installed PAM services crystal-lock and crystal-fingerprint"
+}
+
 # Installs the Crystal Settings portal backend and power/backlight udev rules.
 crystal_install_system_extras() {
     sudo install -Dm 644 session/crystal.portal /usr/share/xdg-desktop-portal/portals/crystal.portal
@@ -120,13 +143,14 @@ crystal_install_greeter() {
     fi
 
     sudo install -m 755 session/crystal-session /usr/bin/crystal-session
-    # Refract runs `sudo crystal-greeter --set autologin …` from a trusted path.
+    # `crystal-greeter --set` (run by Refract's root helper) from a trusted path.
     sudo ln -sf /usr/lib/crystal/crystal-greeter /usr/bin/crystal-greeter
     crystal_install_wayland_session /usr/bin/crystal-session
 
     for service in crystal-greeter crystal-greeter-greeter crystal-greeter-autologin; do
         sudo install -Dm 644 "session/greeter/$service.pam" "/etc/pam.d/$service"
     done
+    crystal_install_unlock_pam
     sudo install -Dm 644 session/greeter/crystal-greeter.sysusers /usr/lib/sysusers.d/crystal-greeter.conf
     sudo install -Dm 644 session/greeter/crystal-greeter.tmpfiles /usr/lib/tmpfiles.d/crystal-greeter.conf
     sudo systemd-sysusers crystal-greeter.conf
@@ -135,6 +159,9 @@ crystal_install_greeter() {
         sudo install -Dm 644 session/greeter/greeter.conf /etc/crystal/greeter.conf
     sudo install -Dm 644 session/greeter/crystal-greeter.service /usr/lib/systemd/system/crystal-greeter.service
 
+    sudo install -Dm 644 session/org.crystal.admin.policy /usr/share/polkit-1/actions/org.crystal.admin.policy
+    sudo install -Dm 644 session/50-crystal-timezone.rules /usr/share/polkit-1/rules.d/50-crystal-timezone.rules
+    sudo install -Dm 644 session/90-crystal-geoclue.conf /etc/geoclue/conf.d/90-crystal.conf
     crystal_install_system_extras
     sudo systemctl daemon-reload
     echo "installed Crystal to /usr/lib/crystal with crystal-greeter.service"
@@ -172,6 +199,8 @@ crystal_finish_install() {
         crystal_install_greeter "$target" "$level" "$ENABLE_GREETER"
     elif [ "$INSTALL_SYSTEM" -eq 1 ]; then
         crystal_install_wayland_session "$HOME/.local/bin/crystal-session"
+        crystal_install_admin_helper "$target"
+        crystal_install_unlock_pam
         crystal_install_system_extras
     fi
 }

@@ -10,11 +10,14 @@
 //!   device comes or goes (kernel uevents). They are opened through an MTP
 //!   FUSE helper (`jmtpfs`, `simple-mtpfs`, or `aft-mtp-mount`) under
 //!   `$XDG_RUNTIME_DIR/crystal/mounts`.
-//! - **Network shares** (`sftp://`, `smb://`, `dav(s)://`, `ftp://`) mount
-//!   through `sshfs` for SFTP when installed (no daemon beyond the mount
-//!   itself) and through GIO (`gio mount`, gvfs) otherwise. Passwords are
-//!   typed into the program's own prompt on a pseudoterminal, never put on
-//!   a command line.
+//! - **Network shares** (`sftp://`, `smb://`, `dav(s)://`, `ftp(s)://`)
+//!   mount as one FUSE process per share under the same root, with no
+//!   session daemon behind them: `sshfs` for SFTP, and `rclone mount` for
+//!   SMB, WebDAV, and FTP. Without those, GIO (`gio mount`, GVFS) is the
+//!   fallback. Passwords are typed into sshfs's or GIO's own prompt on a
+//!   pseudoterminal; rclone gets its password obscured (`rclone obscure`,
+//!   read from standard input) in its environment, which only the user can
+//!   read. A password is never put on a command line.
 //!
 //! Only a Files window holds any of this; the desktop icons never do.
 
@@ -68,7 +71,8 @@ pub struct Phone {
 pub struct Share {
     pub name: String,
     pub mount: PathBuf,
-    /// How to unmount it: through GIO (with its URI) or `fusermount`.
+    /// How to unmount it: through GIO (with its URI) or `fusermount`
+    /// (sshfs and rclone).
     pub gio_uri: Option<String>,
 }
 
@@ -341,7 +345,7 @@ fn read_shares() -> Vec<Share> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut shares: Vec<Share> = mounts_under(&mountinfo, &root)
         .into_iter()
-        .filter(|(_, kind)| kind == "fuse.sshfs")
+        .filter(|(_, kind)| kind == "fuse.sshfs" || kind == "fuse.rclone")
         .map(|(mount, _)| Share {
             name: mount
                 .file_name()
@@ -459,13 +463,96 @@ impl Server {
         uri
     }
 
-    /// The mount directory name for an SFTP share.
+    /// The mount directory name: `ada@host` for SFTP, else with the
+    /// scheme and share (`smb ada@nas media`), so two shares on one server
+    /// get two directories.
     fn mount_name(&self) -> String {
         let user = self
             .user
             .as_deref()
             .map_or_else(String::new, |u| format!("{u}@"));
-        format!("{user}{}", self.host).replace('/', "_")
+        let name = if self.scheme == "sftp" {
+            format!("{user}{}", self.host)
+        } else {
+            let path = self.path.trim_matches('/');
+            let mut name = format!("{} {user}{}", self.scheme, self.host);
+            if !path.is_empty() {
+                name.push(' ');
+                name.push_str(path);
+            }
+            name
+        };
+        name.replace('/', " ").chars().take(128).collect()
+    }
+
+    /// The rclone backend and its on-the-fly remote
+    /// (`:smb,host=nas,user=ada:media/photos`); the password is not in it.
+    pub fn rclone_remote(&self) -> Result<(&'static str, String), &'static str> {
+        let mut options = Vec::new();
+        let path = self.path.trim_start_matches('/');
+        let backend = match self.scheme.as_str() {
+            "smb" => {
+                if path.is_empty() {
+                    return Err("Add the share name: smb://server/share");
+                }
+                options.push(("host", self.host.clone()));
+                "smb"
+            }
+            "dav" | "davs" => {
+                let scheme = if self.scheme == "davs" {
+                    "https"
+                } else {
+                    "http"
+                };
+                let port = self
+                    .port
+                    .map_or_else(String::new, |port| format!(":{port}"));
+                options.push((
+                    "url",
+                    format!("{scheme}://{}{port}{}", self.host, self.path),
+                ));
+                "webdav"
+            }
+            "ftp" | "ftps" => {
+                options.push(("host", self.host.clone()));
+                if self.scheme == "ftps" {
+                    options.push(("tls", "true".into()));
+                }
+                "ftp"
+            }
+            _ => return Err("rclone mounts only SMB, WebDAV, and FTP shares here"),
+        };
+        if backend != "webdav"
+            && let Some(port) = self.port
+        {
+            options.push(("port", port.to_string()));
+        }
+        if let Some(user) = &self.user {
+            options.push(("user", user.clone()));
+        }
+        let mut remote = format!(":{backend}");
+        for (key, value) in options {
+            remote.push(',');
+            remote.push_str(key);
+            remote.push('=');
+            remote.push_str(&quote_option(&value));
+        }
+        remote.push(':');
+        // The WebDAV path is part of its URL.
+        if backend != "webdav" {
+            remote.push_str(path);
+        }
+        Ok((backend, remote))
+    }
+}
+
+/// Quotes an rclone connection-string value that holds `,`, `:`, or a
+/// quote (`'a:b'`, with `'` doubled).
+fn quote_option(value: &str) -> String {
+    if value.contains([',', ':', '\'', '"']) {
+        format!("'{}'", value.replace('\'', "''"))
+    } else {
+        value.to_owned()
     }
 }
 
@@ -768,8 +855,13 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
             None => Err(format!("Could not connect to {}", server.host)),
         };
     }
-    let gio = which("gio")
-        .ok_or("Install sshfs for SFTP, or GVFS (gio) for SMB, WebDAV, and FTP shares")?;
+    if server.scheme != "sftp"
+        && let Some(rclone) = which("rclone")
+    {
+        return rclone_mount(&rclone, &server, address, password);
+    }
+    let gio =
+        which("gio").ok_or("Install sshfs for SFTP, or rclone for SMB, WebDAV, and FTP shares")?;
     let uri = server.uri();
     let before: Vec<PathBuf> = gvfs_root()
         .and_then(|root| std::fs::read_dir(root).ok())
@@ -819,6 +911,125 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
             "Connected to {}, but GVFS's FUSE bridge (gvfsd-fuse) is not running",
             server.host
         ))),
+    }
+}
+
+/// Whether rclone's error means the server wants (another) password.
+pub fn rclone_wants_password(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "logon_failure",
+        "logon failure",
+        "access_denied",
+        "access denied",
+        "401",
+        "unauthorized",
+        "530",
+        "login incorrect",
+        "authentication failed",
+    ]
+    .iter()
+    .any(|sign| error.contains(sign))
+}
+
+/// The last thing rclone said that explains a failure.
+fn rclone_reason(stderr: &str) -> Option<String> {
+    let line = stderr.lines().rfind(|line| !line.trim().is_empty())?;
+    // `2026/11/30 10:00:00 CRITICAL: Failed to create file system for …: reason`
+    let line = line.split_once(": ").map_or(line, |(_, rest)| rest);
+    Some(line.trim().chars().take(200).collect())
+}
+
+/// Obscures `password` the way rclone reads it from configuration; the
+/// password goes in on standard input.
+fn rclone_obscure(rclone: &Path, password: &str) -> Result<String, String> {
+    let mut command = std::process::Command::new(rclone);
+    command
+        .args(["obscure", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = crystal_sys::process::spawn(&mut command).map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        // A failed write shows as a failed exit below.
+        let _ = stdin.write_all(password.as_bytes());
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let obscured = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() && !obscured.is_empty() {
+        Ok(obscured)
+    } else {
+        Err("rclone could not take the password".into())
+    }
+}
+
+/// Mounts an SMB, WebDAV, or FTP share with `rclone mount --daemon`, which
+/// returns once the mount is up. Files opened for writing are staged in
+/// rclone's disk cache, so programs that write in place work. rclone has no
+/// prompt: without a password it tries as a guest, and an authentication
+/// failure asks for one.
+fn rclone_mount(
+    rclone: &Path,
+    server: &Server,
+    address: &str,
+    password: &str,
+) -> Result<JobResult, String> {
+    let (backend, remote) = server.rclone_remote()?;
+    let mount = mount_root().join(server.mount_name());
+    std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(rclone);
+    command
+        .args([
+            "mount",
+            "--daemon",
+            "--log-level",
+            "ERROR",
+            "--vfs-cache-mode",
+            "writes",
+            "--vfs-cache-max-age",
+            "1h",
+            "--vfs-cache-max-size",
+            "1G",
+            // Few wakeups while the share sits idle: no change polling,
+            // and the write cache is trimmed every quarter hour.
+            "--poll-interval",
+            "0",
+            "--vfs-cache-poll-interval",
+            "15m",
+            "--",
+            &remote,
+        ])
+        .arg(&mount)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    if !password.is_empty() {
+        let variable = format!("RCLONE_{}_PASS", backend.to_ascii_uppercase());
+        command.env(variable, rclone_obscure(rclone, password)?);
+    }
+    let output = crystal_sys::process::spawn(&mut command)
+        .and_then(std::process::Child::wait_with_output)
+        .map_err(|e| e.to_string())?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mounted = mounts_under(&mountinfo, &mount_root())
+        .iter()
+        .any(|(point, kind)| *point == mount && kind == "fuse.rclone");
+    if output.status.success() && mounted {
+        return Ok(JobResult::Opened(mount));
+    }
+    let _ = std::fs::remove_dir(&mount);
+    let reason = rclone_reason(&String::from_utf8_lossy(&output.stderr));
+    match reason {
+        Some(reason) if rclone_wants_password(&reason) => Ok(JobResult::NeedsPassword(
+            Job::Connect {
+                address: address.to_owned(),
+                password: String::new(),
+            },
+            (!password.is_empty()).then(|| "That password is not right".to_owned()),
+        )),
+        Some(reason) => Err(reason),
+        None => Err(format!("Could not connect to {}", server.host)),
     }
 }
 
@@ -1117,6 +1328,51 @@ mod tests {
         assert!(Server::parse("sftp://-oProxyCommand=x").is_err());
         assert!(Server::parse("a b").is_err());
         assert!(Server::parse("sftp://x:notaport").is_err());
+    }
+
+    #[test]
+    fn builds_rclone_remotes() {
+        let remote = |text: &str| Server::parse(text).unwrap().rclone_remote();
+        assert_eq!(
+            remote("smb://ada@nas/media/photos"),
+            Ok(("smb", ":smb,host=nas,user=ada:media/photos".to_owned()))
+        );
+        assert!(remote("smb://nas").is_err());
+        assert_eq!(
+            remote("davs://ada@cloud.example.org:8443/remote.php/dav"),
+            Ok((
+                "webdav",
+                ":webdav,url='https://cloud.example.org:8443/remote.php/dav',user=ada:".to_owned()
+            ))
+        );
+        assert_eq!(
+            remote("ftps://files.example.org:990/pub"),
+            Ok((
+                "ftp",
+                ":ftp,host=files.example.org,tls=true,port=990:pub".to_owned()
+            ))
+        );
+        assert!(remote("sftp://host").is_err());
+        assert_eq!(quote_option("it's:here"), "'it''s:here'");
+        assert_eq!(
+            Server::parse("smb://ada@nas/media/photos")
+                .unwrap()
+                .mount_name(),
+            "smb ada@nas media photos"
+        );
+        assert_eq!(Server::parse("ada@host").unwrap().mount_name(), "ada@host");
+    }
+
+    #[test]
+    fn reads_rclone_failures() {
+        let stderr = "2026/11/30 10:00:00 CRITICAL: Failed to create file system for \
+                      \":smb,host=nas:media\": couldn't connect SMB: response error: \
+                      The attempted logon is invalid (STATUS_LOGON_FAILURE)\n";
+        let reason = rclone_reason(stderr).unwrap();
+        assert!(reason.starts_with("Failed to create file system"));
+        assert!(rclone_wants_password(&reason));
+        assert!(!rclone_wants_password("dial tcp: lookup nas: no such host"));
+        assert_eq!(rclone_reason("\n"), None);
     }
 
     #[test]

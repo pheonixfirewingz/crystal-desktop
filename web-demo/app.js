@@ -188,6 +188,7 @@ const DEMO_NOTIFS = [
   ['system', 'Update ready', 'Crystal 0.1.1 installs at the next restart'],
   ['beryl', 'Note saved', 'notes.txt saved to Home'],
   ['onyx', 'Process exited', 'crystal-comp --backend nested exited with status 0'],
+  ['beryl', 'Beryl quit unexpectedly', 'Click to open it again. A crash report was saved.'],
 ];
 
 /* ───────────── State ───────────── */
@@ -921,6 +922,7 @@ function renderQS() {
     </div>
     <div class="slider-row">${svg('sun')}<input type="range" id="qs-bright" aria-label="Brightness" min="5" max="100" value="${S.bright}" /></div>
     <div class="slider-row">${svg(+S.vol === 0 ? 'mute' : 'volume')}<input type="range" id="qs-vol" aria-label="Volume" min="0" max="100" value="${S.vol}" /></div>
+    ${S.bt ? `<div class="qs-foot"><span class="batt">${svg('headphones')} Studio Headphones</span><span class="batt">72%</span></div>` : ''}
     ${compact() ? '' : `<div class="qs-label">Window layout</div>${layoutRadio('qs')}`}
     <div class="qs-foot">
       <span class="batt">${svg('battery')} 84% · about 6 h 10 min left</span>
@@ -1819,7 +1821,7 @@ const PAGES = [
   ['mouse', 'Mouse & Touchpad', 'mouse', 'var(--text-2)', '', 'pointer speed scrolling tap click gestures trackpad'],
   ['printers', 'Printers & Scanners', 'printer', 'var(--text-2)', '', 'printer scanner print queue cups sane scan'],
   '-',
-  ['users', 'Users & Accounts', 'users', '#7b5cff', '', 'account password login guest'],
+  ['users', 'Users & Accounts', 'users', '#7b5cff', '', 'account password login'],
   ['privacy', 'Privacy & Security', 'shield', '#2f7cf0', '', 'lock screen password firewall encryption location camera microphone diagnostics'],
   '-',
   ['datetime', 'Date & Time', 'clock', 'var(--text-2)', '', 'clock time zone 24-hour week'],
@@ -1859,7 +1861,7 @@ S.cfg = {
   chargeLimit: true, autoSaver: '15', powerMode: 'balanced', lidBattery: 'suspend-then-hibernate', lidPlugged: 'suspend', hibernateAfter: '2h',
   layout: 'us', repeat: 60, delay: 40, capsAs: 'caps', rightAltSuper: true,
   pointerSpeed: 50, natural: false, tapClick: true, twoFinger: true, swipeWs: true,
-  autoLogin: false, guest: false,
+  autoLogin: false,
   location: false, camera: { beryl: false, onyx: false }, mic: { onyx: false }, micFirefox: true, search: 'names', lockAfter: '5', pwSleep: true, firewall: true, diag: false,
   autoTime: true, tz: 'Europe/London', h24: true, weekStart: 'mon',
   lang: 'en-GB', region: 'GB', spell: true,
@@ -2000,7 +2002,6 @@ function morePages(id) {
       + group(row('Tap to click', cfgSw(id, 'tapClick', 'Tap to click')) + row('Two-finger click for menus', cfgSw(id, 'twoFinger', 'Two-finger click')) + row('Three-finger swipe between workspaces', cfgSw(id, 'swipeWs', 'Three-finger swipe'))),
     users: () => `<div class="about-hero"><span class="avatar big">C</span><b>Crystal user</b><small>Administrator</small></div>`
       + group(row('Picture', act('avatar', 'Change…')) + row('Password', act('password', 'Change…')) + row('Log in automatically', cfgSw(id, 'autoLogin', 'Log in automatically')))
-      + group(row('Guest user', cfgSw(id, 'guest', 'Guest user'), 'A temporary account that is wiped at log out'))
       + group(row(`<span class="avatar">S</span>Sam`, `${act('password', 'Password…')} ${act('make-admin', 'Make admin')}`, 'Standard account · sam')
         + row('Other users', act('add-user', 'Add user…')),
         'Adding, removing, and changing other accounts asks for an administrator password. A removed account’s files stay in its home folder.'),

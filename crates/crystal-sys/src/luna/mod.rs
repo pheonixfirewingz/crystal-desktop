@@ -232,6 +232,14 @@ pub mod pipe {
     }
 }
 
+pub mod random {
+    use std::io;
+
+    pub fn fill(bytes: &mut [u8]) -> io::Result<()> {
+        luna_gap!("a kernel random source (getrandom equivalent)")
+    }
+}
+
 pub mod process {
     use crate::fd::{BorrowedFd, RawFd};
     use std::io;
@@ -910,6 +918,40 @@ pub mod power {
     }
     pub fn perform(_action: crate::power::SystemAction) -> io::Result<Option<Child>> {
         luna_gap!("machine suspend, reboot, and power-off transitions")
+    }
+}
+
+pub mod crash {
+    use std::io;
+    use std::process::Command;
+
+    pub struct CrashWatcher {
+        _private: (),
+    }
+
+    impl std::os::fd::AsFd for CrashWatcher {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            luna_gap!("a WAIT_SET-registrable crash notification")
+        }
+    }
+
+    impl CrashWatcher {
+        pub fn open() -> io::Result<Self> {
+            luna_gap!("a store of crashed processes with change notification")
+        }
+
+        pub fn changed(&mut self) -> io::Result<bool> {
+            luna_gap!("draining crash notifications without blocking")
+        }
+
+        pub fn crashes(&self) -> io::Result<Vec<crate::crash::Crash>> {
+            luna_gap!("listing the calling user's crashed processes")
+        }
+
+        pub fn report_command(&self, crash: &crate::crash::Crash) -> Command {
+            let _ = crash;
+            luna_gap!("a crash report (stack trace) tool")
+        }
     }
 }
 

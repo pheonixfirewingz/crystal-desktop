@@ -760,6 +760,32 @@ optional 12px caption hint. The clipboard panel shows "Nothing here" with its
 hint, and an empty Lattice folder shows a folder (or Trash) icon and "This
 folder is empty" ("Trash is empty"), centred in the file view.
 
+### Crash reports
+
+- When an app quits unexpectedly (it dumps core), a Crystal notification
+  says "*App* quit unexpectedly. Click to open it again." Clicking reopens
+  the app. A repeat crash replaces that app's notification instead of
+  adding another.
+- Only processes that owned a window, or Crystal's own programs, are
+  reported. Helpers without a window (browser renderers, command-line
+  tools) stay quiet.
+- For Crystal's own processes (`crystal-*`), the shell also saves the
+  `coredumpctl info` output (metadata and stack trace) to
+  `$XDG_STATE_HOME/crystal/crashes/`, and the body adds "A crash report was
+  saved." The newest 20 reports are kept. A crashed process that is not an
+  app (the compositor, the shell) shows "Crystal Desktop quit unexpectedly"
+  or "The taskbar quit unexpectedly", and clicking opens the reports folder
+  in Lattice.
+- The source is systemd-coredump's store. The shell watches it with
+  inotify, so only a new dump wakes it. The newest crash handled is
+  remembered in the reports folder, so a shell started later in the same
+  boot reports the compositor's or the previous shell's crash.
+- A report is collected 2s after the crash, once systemd-coredump has
+  written the journal entry, and retried at 5, 15, and 60s if it is not
+  there yet. That deadline is the only timer, and it exists only while a
+  report is due. Without systemd-coredump nothing is reported and nothing
+  wakes.
+
 ### Why this is cheap
 
 - The centre is drawn only while it is open. When closed, a notification

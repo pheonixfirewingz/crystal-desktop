@@ -4,10 +4,11 @@
 //!
 //! logind reports its lid actions as properties. Changing them writes a
 //! drop-in, `/etc/systemd/logind.conf.d/60-crystal.conf` (and
-//! `sleep.conf.d/60-crystal.conf` for the hibernate delay), through
-//! [`crate::admin::sudo`], then asks logind to reload with `SIGHUP`.
+//! `sleep.conf.d/60-crystal.conf` for the hibernate delay) through Crystal's
+//! root helper, approved by Polkit; the helper asks logind to reload with
+//! `SIGHUP`.
 
-use crate::admin::{self, Outcome, SecretString, Task};
+use crate::admin::{self, Outcome, Task};
 use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::power_profiles::{self, PowerModes};
 use crystal_ui::dbus::{Bus, BusKind, Value};
@@ -17,7 +18,6 @@ const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const TIMEOUT: Duration = Duration::from_secs(3);
-const LOGIND_DROPIN: &str = "/etc/systemd/logind.conf.d/60-crystal.conf";
 const SLEEP_DROPIN: &str = "/etc/systemd/sleep.conf.d/60-crystal.conf";
 
 /// What closing the lid does (logind's `HandleLidSwitch*` values).
@@ -103,22 +103,6 @@ impl Policy {
 }
 
 /// The logind drop-in for the two lid actions.
-pub fn logind_dropin(battery: LidAction, plugged: LidAction) -> String {
-    format!(
-        "# Written by Crystal Refract (Battery > When the lid closes).\n[Login]\n\
-         HandleLidSwitch={}\nHandleLidSwitchExternalPower={}\n",
-        battery.id(),
-        plugged.id()
-    )
-}
-
-pub fn sleep_dropin(delay: &str) -> String {
-    format!(
-        "# Written by Crystal Refract (Battery > Hibernate after).\n[Sleep]\n\
-         HibernateDelaySec={delay}\n"
-    )
-}
-
 /// The `HibernateDelaySec` our drop-in sets.
 pub fn parse_delay(dropin: &str) -> Option<String> {
     dropin.lines().find_map(|line| {
@@ -204,65 +188,29 @@ impl Job {
 
 pub enum JobResult {
     Done(String),
-    BadPassword(Job),
+    Cancelled,
     Failed(String),
 }
 
-/// Writes `content` to the root-owned `path` (creating its directory).
-fn write_root_file(path: &str, content: &str, password: &SecretString) -> std::io::Result<Outcome> {
-    let dir = std::path::Path::new(path)
-        .parent()
-        .and_then(|dir| dir.to_str())
-        .unwrap_or("/etc");
-    match admin::sudo("mkdir", &["-p", "--", dir], password, None)? {
-        Outcome::Done => {}
-        other => return Ok(other),
-    }
-    let content = SecretString::new(content.to_owned());
-    admin::sudo("tee", &["--", path], password, Some(&content))
-}
-
-fn run_job(job: Job, password: Option<SecretString>) -> JobResult {
-    if let Job::Mode(modes, profile) = &job {
-        let result = Bus::open(BusKind::System)
-            .and_then(|mut bus| power_profiles::set(&mut bus, modes.backend, profile));
-        return match result {
-            Ok(()) => JobResult::Done(String::new()),
-            Err(error) => JobResult::Failed(error.to_string()),
-        };
-    }
-    let Some(password) = password else {
-        return JobResult::BadPassword(job);
-    };
+fn run_job(job: Job) -> JobResult {
     let outcome = match &job {
-        Job::Lid { battery, plugged } => {
-            write_root_file(LOGIND_DROPIN, &logind_dropin(*battery, *plugged), &password).and_then(
-                |outcome| match outcome {
-                    // logind rereads its configuration on SIGHUP.
-                    Outcome::Done => admin::sudo(
-                        "systemctl",
-                        &["kill", "--signal=HUP", "systemd-logind.service"],
-                        &password,
-                        None,
-                    ),
-                    other => Ok(other),
-                },
-            )
+        Job::Mode(modes, profile) => {
+            let result = Bus::open(BusKind::System)
+                .and_then(|mut bus| power_profiles::set(&mut bus, modes.backend, profile));
+            return match result {
+                Ok(()) => JobResult::Done(String::new()),
+                Err(error) => JobResult::Failed(error.to_string()),
+            };
         }
-        Job::HibernateDelay(delay) => {
-            write_root_file(SLEEP_DROPIN, &sleep_dropin(delay), &password)
-        }
-        Job::Mode(..) => unreachable!("handled above"),
+        Job::Lid { battery, plugged } => admin::elevate("lid", &[battery.id(), plugged.id()], None),
+        Job::HibernateDelay(delay) => admin::elevate("hibernate-delay", &[delay], None),
     };
     match outcome {
         Ok(Outcome::Done) => JobResult::Done(match job {
             Job::Lid { .. } => "Saved what closing the lid does.".into(),
             _ => "Saved when to hibernate.".into(),
         }),
-        Ok(Outcome::BadPassword) => JobResult::BadPassword(job),
-        Ok(Outcome::NotAdmin) => {
-            JobResult::Failed("Your account is not allowed to administer this computer.".into())
-        }
+        Ok(Outcome::Cancelled) => JobResult::Cancelled,
         Ok(Outcome::Failed(message)) => JobResult::Failed(message),
         Err(error) => JobResult::Failed(error.to_string()),
     }
@@ -273,7 +221,6 @@ pub struct Power {
     pub snapshot: Option<Snapshot>,
     loader: Option<Task<Snapshot>>,
     job: Option<Task<JobResult>>,
-    pub retry: Option<Job>,
     pub status: Option<String>,
 }
 
@@ -283,7 +230,6 @@ impl Power {
             snapshot: None,
             loader: None,
             job: None,
-            retry: None,
             status: None,
         };
         this.reload();
@@ -294,11 +240,15 @@ impl Power {
         self.loader = Task::spawn("refract-power", read_snapshot).ok();
     }
 
-    pub fn start(&mut self, job: Job, password: Option<SecretString>) {
+    pub fn start(&mut self, job: Job) {
         if self.job.is_some() {
             return;
         }
-        self.job = Task::spawn("refract-power-job", move || run_job(job, password)).ok();
+        if job.needs_admin() && !admin::can_elevate() {
+            self.status = Some(admin::NO_HELPER.into());
+            return;
+        }
+        self.job = Task::spawn("refract-power-job", move || run_job(job)).ok();
     }
 
     pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {
@@ -323,7 +273,7 @@ impl Power {
                     self.status = (!message.is_empty()).then_some(message);
                     self.reload();
                 }
-                JobResult::BadPassword(job) => self.retry = Some(job),
+                JobResult::Cancelled => {}
                 JobResult::Failed(message) => self.status = Some(message),
             }
         }
@@ -336,12 +286,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writes_logind_and_sleep_dropins() {
-        let text = logind_dropin(LidAction::SuspendThenHibernate, LidAction::Ignore);
-        assert!(text.contains("[Login]\nHandleLidSwitch=suspend-then-hibernate\n"));
-        assert!(text.contains("HandleLidSwitchExternalPower=ignore\n"));
-        let sleep = sleep_dropin("2h");
-        assert_eq!(parse_delay(&sleep).as_deref(), Some("2h"));
+    fn reads_the_sleep_dropin() {
+        let sleep = "# Written by Crystal Refract\n[Sleep]\nHibernateDelaySec=2h\n";
+        assert_eq!(parse_delay(sleep).as_deref(), Some("2h"));
         assert_eq!(parse_delay("HibernateDelaySec=7d\n"), None);
     }
 

@@ -31,7 +31,6 @@ impl Refract {
     }
 
     pub(crate) fn users_page(&self) -> Vec<Item> {
-        let c = self.store.current();
         let snapshot = self
             .hardware
             .accounts
@@ -60,6 +59,12 @@ impl Refract {
                 },
             ]),
         ];
+        if let Some(row) = self.fingerprint_row() {
+            content.push(section(
+                vec![row],
+                "Use a fingerprint to log in, unlock the screen, and approve administrator prompts. Your password always works too.",
+            ));
+        }
         let mut others: Vec<Item> = snapshot
             .into_iter()
             .flat_map(|snapshot| snapshot.others())
@@ -104,11 +109,6 @@ impl Refract {
                     .on_click(Msg::AddUser),
             )]),
         ));
-        content.push(group(vec![self.toggle_row(
-            "Guest user",
-            "guest",
-            c.preference("guest", "off") == "on",
-        )]));
         content.push(section(
             others,
             "Adding, removing, and changing other accounts asks for an administrator password. A removed account's files stay in its home folder.",
@@ -118,6 +118,78 @@ impl Refract {
 }
 
 impl Refract {
+    /// Thunderbolt and USB4 devices boltd knows, or nothing without any.
+    fn thunderbolt_section(&self) -> Option<Item> {
+        let thunderbolt = self.hardware.thunderbolt.as_ref()?;
+        let devices = thunderbolt.devices.as_ref()?;
+        if devices.is_empty() {
+            return None;
+        }
+        let busy = thunderbolt.busy();
+        let rows = devices
+            .iter()
+            .map(|device| {
+                let mut trailing = Vec::new();
+                if device.waiting() {
+                    trailing.push(
+                        Node::button(
+                            Button::new("Allow")
+                                .primary()
+                                .disabled(busy)
+                                .on_click(Msg::AllowThunderbolt(device.uid.clone())),
+                        )
+                        .height_px(28.0),
+                    );
+                } else if device.stored {
+                    trailing.push(small("Forget", Msg::ForgetThunderbolt(device.uid.clone())));
+                }
+                detail_row(
+                    device_glyph(IconName::Bolt, device.status == "authorized"),
+                    &device.title(),
+                    device.state(),
+                    trailing,
+                    None,
+                )
+            })
+            .collect();
+        Some(section(
+            rows,
+            "Thunderbolt and USB4 devices can read the computer's memory, so each one waits for you before it works. An allowed device works whenever it is plugged in.",
+        ))
+    }
+
+    /// The fingerprint reader's row, or nothing without a reader.
+    fn fingerprint_row(&self) -> Option<Item> {
+        let fingerprint = self.hardware.fingerprint.as_ref()?;
+        let Some(reader) = fingerprint.reader.as_ref() else {
+            return Some(shown("Fingerprint", "Looking for a reader…"));
+        };
+        let reader = reader.as_ref()?;
+        if let Some(progress) = fingerprint.progress() {
+            return Some(detail_row(
+                device_glyph(IconName::ShieldHalved, true),
+                &crate::fingerprint::finger_label(&progress.finger),
+                &progress.text(),
+                vec![small("Cancel", Msg::CancelEnroll)],
+                None,
+            ));
+        }
+        let mut trailing = Vec::new();
+        if reader.next_finger().is_some() {
+            trailing.push(small("Add finger…", Msg::EnrollFinger));
+        }
+        if !reader.enrolled.is_empty() {
+            trailing.push(small("Remove all", Msg::RemoveFingerprints));
+        }
+        Some(detail_row(
+            device_glyph(IconName::ShieldHalved, !reader.enrolled.is_empty()),
+            "Fingerprint",
+            &format!("{} · {}", reader.summary(), reader.name),
+            trailing,
+            None,
+        ))
+    }
+
     fn app_name(&self, app: &str) -> String {
         self.hardware
             .apps
@@ -233,6 +305,9 @@ impl Refract {
             _ => "The disk password unlocks your encrypted disk when the computer starts.",
         };
         let mut content = vec![section(security, encryption_note)];
+        if let Some(devices) = self.thunderbolt_section() {
+            content.push(devices);
+        }
         let records_error = snapshot.and_then(|s| s.records.as_ref().err());
         for resource in Resource::ALL {
             let mut rows = Vec::new();
@@ -252,7 +327,6 @@ impl Refract {
                             Resource::Background => IconName::Bolt,
                             Resource::Notifications => IconName::Bell,
                             Resource::ScreenCast => IconName::Display,
-                            Resource::RemoteDesktop => IconName::Display,
                             Resource::Wallpaper => IconName::Image,
                         },
                         record.allowed,
@@ -289,7 +363,6 @@ impl Refract {
                 Resource::Background => "Apps running in the background or at login.",
                 Resource::Notifications => "Portal notification permissions for sandboxed apps.",
                 Resource::ScreenCast => "Apps allowed to share your screen.",
-                Resource::RemoteDesktop => "Apps allowed to control input remotely.",
                 Resource::Wallpaper => "Apps allowed to change your wallpaper.",
             };
             content.push(section(rows, note));

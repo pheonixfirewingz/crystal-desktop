@@ -4,8 +4,8 @@
 //! Accounts are read from `/etc/passwd` and `/etc/group` when the page
 //! opens; nothing is watched. Your own password changes through `passwd` on a
 //! pseudoterminal (no administrator needed). Creating, removing, and
-//! promoting accounts, and setting someone else's password, run the shadow
-//! tools through [`crate::admin::sudo`].
+//! promoting accounts, and setting someone else's password, run Crystal's
+//! root helper through Polkit ([`crate::admin::elevate`]).
 
 use crate::admin::{self, Outcome, SecretString, Task};
 use crystal_sys::fd::BorrowedFd;
@@ -295,8 +295,7 @@ pub enum Job {
 }
 
 impl Job {
-    /// Whether the job runs through `sudo` and so needs the administrator
-    /// password.
+    /// Whether the job runs as root, so Polkit asks for an administrator.
     pub fn needs_admin(&self) -> bool {
         !matches!(self, Self::OwnPassword { .. } | Self::Avatar(_))
     }
@@ -323,16 +322,12 @@ impl Job {
 /// How a job ended.
 pub enum JobResult {
     Done(String),
-    /// The administrator password was wrong: the job comes back to retry.
-    BadPassword(Job),
+    /// The administrator dismissed the authentication dialog.
+    Cancelled,
     Failed(String),
 }
 
-fn run_job(job: Job, password: Option<SecretString>, group: Option<&'static str>) -> JobResult {
-    let sudo = |program: &str, args: &[&str], input: Option<&SecretString>| match &password {
-        Some(password) => admin::sudo(program, args, password, input),
-        None => Ok(Outcome::BadPassword),
-    };
+fn run_job(job: Job) -> JobResult {
     let outcome = match &job {
         Job::OwnPassword { current, new } => {
             return match change_own_password(current, new) {
@@ -346,52 +341,28 @@ fn run_job(job: Job, password: Option<SecretString>, group: Option<&'static str>
                 Err(error) => JobResult::Failed(error.to_string()),
             };
         }
-        Job::SetPassword { user, new } => {
-            let line = SecretString::new(format!("{user}:{}", new.as_str()));
-            sudo("chpasswd", &[], Some(&line))
-        }
+        Job::SetPassword { user, new } => admin::elevate("set-password", &[user], Some(new)),
         Job::Create {
             full_name,
             user,
-            password: new,
+            password,
             admin,
-        } => {
-            let mut args = vec!["-m", "-c", full_name.as_str()];
-            if let (true, Some(group)) = (*admin, group) {
-                args.extend(["-G", group]);
-            }
-            args.extend(["--", user.as_str()]);
-            match sudo("useradd", &args, None) {
-                Ok(Outcome::Done) => {
-                    let line = SecretString::new(format!("{user}:{}", new.as_str()));
-                    sudo("chpasswd", &[], Some(&line))
-                }
-                other => other,
-            }
-        }
-        Job::Remove { user } => sudo("userdel", &["--", user], None),
-        Job::AutoLogin(user) => sudo(
-            "crystal-greeter",
-            &["--set", "autologin", user.as_deref().unwrap_or("none")],
-            None,
+        } => admin::elevate(
+            "add-user",
+            &[user, full_name, if *admin { "1" } else { "0" }],
+            Some(password),
         ),
-        Job::SetAdmin { user, admin } => match group {
-            None => Ok(Outcome::Failed(
-                "This system has no administrators group (wheel or sudo)".into(),
-            )),
-            Some(group) => sudo(
-                "gpasswd",
-                &[if *admin { "-a" } else { "-d" }, user, group],
-                None,
-            ),
-        },
+        Job::Remove { user } => admin::elevate("remove-user", &[user], None),
+        Job::AutoLogin(user) => {
+            admin::elevate("autologin", &[user.as_deref().unwrap_or("none")], None)
+        }
+        Job::SetAdmin { user, admin } => {
+            admin::elevate("set-admin", &[user, if *admin { "1" } else { "0" }], None)
+        }
     };
     match outcome {
         Ok(Outcome::Done) => JobResult::Done(job.done_message()),
-        Ok(Outcome::BadPassword) => JobResult::BadPassword(job),
-        Ok(Outcome::NotAdmin) => {
-            JobResult::Failed("Your account is not allowed to administer this computer.".into())
-        }
+        Ok(Outcome::Cancelled) => JobResult::Cancelled,
         Ok(Outcome::Failed(message)) => JobResult::Failed(message),
         Err(error) => JobResult::Failed(error.to_string()),
     }
@@ -479,8 +450,6 @@ pub struct Accounts {
     pub snapshot: Option<Snapshot>,
     loader: Option<Task<Snapshot>>,
     job: Option<Task<JobResult>>,
-    /// A job whose administrator password was refused, waiting to retry.
-    pub retry: Option<Job>,
     pub status: Option<String>,
 }
 
@@ -490,7 +459,6 @@ impl Accounts {
             snapshot: None,
             loader: None,
             job: None,
-            retry: None,
             status: None,
         };
         this.reload();
@@ -505,13 +473,16 @@ impl Accounts {
         self.job.is_some()
     }
 
-    pub fn start(&mut self, job: Job, password: Option<SecretString>) {
+    pub fn start(&mut self, job: Job) {
         if self.job.is_some() {
             return;
         }
+        if job.needs_admin() && !admin::can_elevate() {
+            self.status = Some(admin::NO_HELPER.into());
+            return;
+        }
         self.status = Some("Working…".into());
-        let group = self.snapshot.as_ref().and_then(|s| s.admin_group);
-        self.job = Task::spawn("refract-account-job", move || run_job(job, password, group)).ok();
+        self.job = Task::spawn("refract-account-job", move || run_job(job)).ok();
     }
 
     /// The loader's and the running job's wakers.
@@ -538,10 +509,7 @@ impl Accounts {
                     self.status = Some(message);
                     self.reload();
                 }
-                JobResult::BadPassword(job) => {
-                    self.status = None;
-                    self.retry = Some(job);
-                }
+                JobResult::Cancelled => self.status = None,
                 JobResult::Failed(message) => self.status = Some(message),
             }
         }
@@ -615,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn only_administrator_jobs_need_a_password() {
+    fn only_administrator_jobs_run_as_root() {
         let secret = || SecretString::new("x".into());
         assert!(
             !Job::OwnPassword {
