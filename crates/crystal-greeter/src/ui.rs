@@ -20,6 +20,7 @@ use crystal_ui::widgets::{
     prompt_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -429,6 +430,17 @@ impl Greeter {
             ["active", user] => {
                 if !self.active.iter().any(|u| u == user) {
                     self.active.push((*user).to_owned());
+                }
+            }
+            ["avatar", user, path] => {
+                if let Some(index) = self.people.iter().position(|p| p.user == *user)
+                    && let Some(slot) = self.avatars.get_mut(index)
+                {
+                    *slot = (!path.is_empty())
+                        .then(|| {
+                            Thumbnail::load_square_png(Path::new(path), 2 * AVATAR as u32).ok()
+                        })
+                        .flatten();
                 }
             }
             ["theme", wallpaper, clock_24h] => {
@@ -1082,5 +1094,40 @@ mod tests {
             "Your account has expired. Ask an administrator."
         );
         assert_eq!(explain("Something else"), "Something else");
+    }
+
+    #[test]
+    fn loads_and_clears_staged_avatars_from_daemon() {
+        let dir = std::env::temp_dir().join(format!(
+            "crystal-greeter-ui-avatar-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("ada.png");
+        let pixels = vec![0xff33_6699; 4 * 4];
+        let png_bytes = crystal_renderer::encode_png(4, 4, &pixels).unwrap();
+        std::fs::write(&png_path, png_bytes).unwrap();
+
+        let mut greeter = Greeter::new();
+        greeter.people = vec![Person {
+            user: "ada".into(),
+            name: "Ada".into(),
+            avatar: None,
+        }];
+        greeter.avatars = vec![None];
+
+        greeter.daemon_message(&[
+            "avatar".into(),
+            "ada".into(),
+            png_path.to_string_lossy().into_owned(),
+        ]);
+        assert!(greeter.avatars[0].is_some());
+
+        greeter.daemon_message(&["avatar".into(), "ada".into(), String::new()]);
+        assert!(greeter.avatars[0].is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

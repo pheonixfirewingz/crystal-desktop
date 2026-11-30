@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 const MAX_CLIENTS: usize = 16;
 const RESTART_DELAYS: [u64; 4] = [0, 1, 5, 30];
 const MAX_WALLPAPER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AVATAR_BYTES: u64 = 16 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 fn tty(vt: u16) -> PathBuf {
@@ -104,6 +105,8 @@ pub struct Daemon {
     power: Vec<Child>,
     staged_wallpaper: Option<PathBuf>,
     wallpaper_gen: u64,
+    staged_avatars: Vec<(String, Option<PathBuf>)>,
+    avatar_gen: u64,
     current_theme: (String, bool),
     greeter_config: crystal_config::Config,
 }
@@ -139,6 +142,8 @@ impl Daemon {
             power: Vec::new(),
             staged_wallpaper: None,
             wallpaper_gen: 0,
+            staged_avatars: Vec::new(),
+            avatar_gen: 0,
             current_theme: (crystal_config::Config::default().wallpaper, true),
             greeter_config: crystal_config::Config::default(),
         })
@@ -199,18 +204,19 @@ impl Daemon {
         }
     }
 
+    fn remove_staged_avatars(&mut self) {
+        for (_, path) in self.staged_avatars.drain(..) {
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     /// Stages a user's custom PNG wallpaper into `/run/crystal-greeter` owned
     /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
     /// compositor can read it even when the user's home directory is `0700`.
     fn stage_wallpaper(&mut self, source: &Path, greeter: &User) -> Option<String> {
-        let meta = std::fs::metadata(source).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES {
-            return None;
-        }
-        let bytes = std::fs::read(source).ok()?;
-        if !bytes.starts_with(PNG_SIGNATURE) {
-            return None;
-        }
+        let bytes = read_png_bytes(source, MAX_WALLPAPER_BYTES)?;
         self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
         let dest =
             Path::new(config::SOCKET_DIR).join(format!("wallpaper-{}.png", self.wallpaper_gen));
@@ -231,6 +237,52 @@ impl Daemon {
             let _ = std::fs::remove_file(previous);
         }
         Some(dest.to_string_lossy().into_owned())
+    }
+
+    /// Stages each login user's profile picture into `/run/crystal-greeter`
+    /// owned by `greeter_user` (mode `0600`) so the unprivileged login screen
+    /// can display it even when home directories (`0700`) or AccountsService
+    /// user records are not readable by `greeter_user`.
+    fn stage_avatars(&mut self) {
+        let Ok(greeter) = session::user(&self.config.greeter_user) else {
+            return;
+        };
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        self.avatar_gen = self.avatar_gen.wrapping_add(1);
+        let generation = self.avatar_gen;
+        let mut next = Vec::with_capacity(people.len());
+        for (index, person) in people.iter().enumerate() {
+            let staged = person
+                .avatar
+                .as_deref()
+                .and_then(|source| read_png_bytes(source, MAX_AVATAR_BYTES))
+                .and_then(|bytes| {
+                    let dest = Path::new(config::SOCKET_DIR)
+                        .join(format!("avatar-{generation}-{index}.png"));
+                    let temp = Path::new(config::SOCKET_DIR)
+                        .join(format!(".avatar-{generation}-{index}.tmp"));
+                    if std::fs::write(&temp, &bytes).is_err() {
+                        let _ = std::fs::remove_file(&temp);
+                        return None;
+                    }
+                    if crystal_sys::fs::chown(&temp, greeter.uid, greeter.gid).is_err()
+                        || crystal_sys::fs::set_mode(&temp, 0o600).is_err()
+                        || std::fs::rename(&temp, &dest).is_err()
+                    {
+                        let _ = std::fs::remove_file(&temp);
+                        return None;
+                    }
+                    Some(dest)
+                });
+            next.push((person.user.clone(), staged));
+        }
+        let previous = std::mem::replace(&mut self.staged_avatars, next);
+        for (_, path) in previous {
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     /// Applies `selected_user`'s Crystal theme (wallpaper, accent, blur,
@@ -283,6 +335,7 @@ impl Daemon {
     fn start_greeter(&mut self, vt: u16, back_to: Option<u16>) -> io::Result<()> {
         let initial = self.initial_selected_user();
         self.apply_user_theme(initial.as_deref());
+        self.stage_avatars();
         let (mut child, exit, mut worker_stream) = self.spawn_worker()?;
         let vtnr = vt.to_string();
         let home_dir = self.crystal_home().to_string_lossy().into_owned();
@@ -339,6 +392,7 @@ impl Daemon {
             let _ = session::release_tty(&tty(greeter.vt));
         }
         self.remove_staged_wallpaper();
+        self.remove_staged_avatars();
     }
 
     /// Starts waiting for `user`'s finger, replacing any earlier wait.
@@ -528,6 +582,23 @@ impl Daemon {
         self.send(&["theme", wallpaper, if clock_24h { "1" } else { "0" }]);
     }
 
+    fn send_avatars(&mut self) {
+        let avatars: Vec<(String, String)> = self
+            .staged_avatars
+            .iter()
+            .map(|(user, path)| {
+                let path = path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (user.clone(), path)
+            })
+            .collect();
+        for (user, path) in avatars {
+            self.send(&["avatar", &user, &path]);
+        }
+    }
+
     fn send_prefs(&mut self) {
         let layout = self.greeter_config.keyboard_layout.clone();
         let contrast = if self.greeter_config.preference("contrast", "off") == "on" {
@@ -578,6 +649,7 @@ impl Daemon {
         for user in active {
             self.send(&["active", &user]);
         }
+        self.send_avatars();
         let (wallpaper, clock_24h) = self.current_theme.clone();
         self.send_theme(&wallpaper, clock_24h);
         self.send_prefs();
@@ -846,6 +918,8 @@ impl Daemon {
         if let Some(greeter) = &mut self.greeter {
             greeter.back_to = from;
             let vt = greeter.vt;
+            self.stage_avatars();
+            self.send_avatars();
             let _ = session::activate_vt(vt);
             return;
         }
@@ -871,6 +945,7 @@ impl Daemon {
                 let _ = session::release_tty(&tty(greeter.vt));
             }
             self.remove_staged_wallpaper();
+            self.remove_staged_avatars();
             log("the login screen exited");
             let delay = RESTART_DELAYS[self.restarts.min(RESTART_DELAYS.len() - 1)];
             self.restarts += 1;
@@ -1027,6 +1102,22 @@ impl Daemon {
     }
 }
 
+fn read_png_bytes(source: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(source).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes || !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn expand_user_path(value: &str, home: Option<&Path>) -> PathBuf {
     if let Some(relative) = value.strip_prefix("~/")
         && let Some(home) = home
@@ -1146,5 +1237,32 @@ mod tests {
             expand_user_path("/usr/share/wall.png", Some(Path::new("/home/ada"))),
             PathBuf::from("/usr/share/wall.png")
         );
+    }
+
+    #[test]
+    fn validates_staged_png_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "crystal-greeter-daemon-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("avatar.png");
+        let mut png_data = PNG_SIGNATURE.to_vec();
+        png_data.extend_from_slice(&[0, 0, 0, 0]);
+        std::fs::write(&valid, &png_data).unwrap();
+        assert_eq!(read_png_bytes(&valid, 64), Some(png_data.clone()));
+        assert_eq!(read_png_bytes(&valid, 4), None);
+
+        let invalid = dir.join("not-png.txt");
+        std::fs::write(&invalid, b"not a png").unwrap();
+        assert_eq!(read_png_bytes(&invalid, 64), None);
+
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(read_png_bytes(&empty, 64), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
