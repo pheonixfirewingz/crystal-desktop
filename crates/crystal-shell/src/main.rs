@@ -14,6 +14,8 @@ mod clipboard;
 mod menu;
 mod notify;
 mod osd;
+mod polkit;
+mod portal;
 mod quick;
 mod radios;
 mod recent;
@@ -73,6 +75,10 @@ pub mod protocol {
     pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
     pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
     pub const SHELL_REQ_LOCK: u16 = 19;
+    pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
+    pub const SHELL_REQ_REQUEST_CAPTURE: u16 = 21;
+    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 22;
+    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 23;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -86,6 +92,8 @@ pub mod protocol {
     pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
     /// Which accessibility consumers read windows (I8 reading indicator).
     pub const SHELL_EVT_A11Y_READING: u16 = 10;
+    pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
+    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -108,6 +116,10 @@ pub mod protocol {
         (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
         (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
         (SHELL_REQ_LOCK, "lock"),
+        (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
+        (SHELL_REQ_REQUEST_CAPTURE, "request_capture"),
+        (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
+        (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -121,6 +133,8 @@ pub mod protocol {
         (SHELL_EVT_MEDIA_KEY, "media_key"),
         (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
         (SHELL_EVT_A11Y_READING, "a11y_reading"),
+        (SHELL_EVT_CAPTURE_DONE, "capture_done"),
+        (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -133,6 +147,7 @@ pub mod protocol {
     pub const PANEL_MENU: u32 = 6;
     pub const PANEL_USAGE: u32 = 7;
     pub const PANEL_CLIPBOARD: u32 = 8;
+    pub const PANEL_MODAL: u32 = 9;
 
     /// `state.phone` modes.
     pub const PHONE_OFF: u32 = 0;
@@ -179,6 +194,8 @@ pub const USAGE: SurfaceId = SurfaceId(8);
 pub const CLIPBOARD: SurfaceId = SurfaceId(9);
 /// The level OSD for volume, microphone, and brightness keys.
 pub const OSD: SurfaceId = SurfaceId(10);
+/// Shared modal overlay surface for Polkit authentication and XDG portal dialogs.
+pub const MODAL: SurfaceId = SurfaceId(11);
 
 /// Transparent margin around floating glass for its drop shadow (offset
 /// 0/12, blur 32, spread −8): 24px at the sides, 12px above, 36px below.
@@ -216,6 +233,9 @@ const SOURCE_RADIOS: u32 = 5;
 const SOURCE_ROUTE: u32 = 6;
 const SOURCE_TRAY: u32 = 7;
 const SOURCE_SEARCH: u32 = 8;
+const SOURCE_APPS: u32 = 9;
+const SOURCE_POLKIT: u32 = 10;
+const SOURCE_PORTAL: u32 = 11;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -316,6 +336,26 @@ pub enum Msg {
     ClipboardPin(u64, bool),
     ClipboardDelete(u64),
     ClipboardClear,
+    Polkit(polkit::PolkitMsg),
+    PortalDialog(portal::PortalDialogMsg),
+}
+
+impl From<polkit::PolkitMsg> for Msg {
+    fn from(msg: polkit::PolkitMsg) -> Self {
+        Self::Polkit(msg)
+    }
+}
+
+impl From<portal::PortalDialogMsg> for Msg {
+    fn from(msg: portal::PortalDialogMsg) -> Self {
+        Self::PortalDialog(msg)
+    }
+}
+
+impl From<crystal_ui::widgets::FileChooserMsg> for Msg {
+    fn from(msg: crystal_ui::widgets::FileChooserMsg) -> Self {
+        Self::PortalDialog(portal::PortalDialogMsg::File(msg))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,14 +438,81 @@ impl Popover {
     }
 }
 
+/// Watches XDG and Flatpak `.desktop` directories on a single inotify fd so
+/// apps installed or removed in Bazaar appear/disappear immediately with zero
+/// idle wakeups.
+struct AppWatcher {
+    watcher: crystal_sys::watch::DirectoryWatcher,
+    watched: Vec<std::path::PathBuf>,
+}
+
+impl AppWatcher {
+    fn open() -> Option<Self> {
+        let watcher = crystal_sys::watch::DirectoryWatcher::empty().ok()?;
+        let mut this = Self {
+            watcher,
+            watched: Vec::new(),
+        };
+        this.sync();
+        Some(this)
+    }
+
+    fn sync(&mut self) {
+        for dir in apps::application_directories() {
+            // Watch the directory itself when present, otherwise its nearest
+            // existing ancestor so a first-time Flatpak install creates a wake.
+            let mut target = dir.as_path();
+            while !target.is_dir() {
+                match target.parent() {
+                    Some(parent) if parent != target => target = parent,
+                    _ => break,
+                }
+            }
+            if target.is_dir()
+                && !self.watched.iter().any(|p| p == target)
+                && self.watcher.add(target).is_ok()
+            {
+                self.watched.push(target.to_path_buf());
+            }
+        }
+    }
+
+    fn changed(&mut self) -> std::io::Result<bool> {
+        let dirty = self.watcher.changed()?;
+        if dirty {
+            self.sync();
+        }
+        Ok(dirty)
+    }
+}
+
+impl AsFd for AppWatcher {
+    fn as_fd(&self) -> crystal_sys::fd::BorrowedFd<'_> {
+        self.watcher.as_fd()
+    }
+}
+
 pub struct Shell {
-    /// The settings portal backend that tells apps Crystal's look.
-    portal: Option<theme_export::Portal>,
+    /// XDG Desktop Portal backend (Settings, FileChooser, OpenURI, Notification,
+    /// Inhibit, GlobalShortcuts, Screenshot, ScreenCast).
+    portal: Option<portal::Portal>,
+    /// Graphical Polkit authentication agent (`org.freedesktop.PolicyKit1`).
+    polkit: Option<polkit::PolkitAgent>,
+    /// Active Polkit authentication modal (takes priority over portal dialogs).
+    polkit_modal: Option<polkit::PolkitModal>,
+    /// Active portal modal dialog (FileChooser or ScreenCast confirmation).
+    portal_dialog: Option<portal::PortalDialog>,
+    /// Whether `MODAL` overlay surface is currently open.
+    modal_mapped: bool,
+    /// Mapping from portal `(app_id, notification_id)` to Crystal notification id.
+    portal_notif_ids: HashMap<(String, String), u32>,
+    next_portal_notif_id: u32,
     /// The last theme the compositor sent, and the look exported from it.
     theme_tokens: Option<crystal_renderer::Tokens>,
     exported_look: Option<theme_export::Look>,
     config: ConfigStore,
     config_watcher: ConfigWatcher,
+    apps_watcher: Option<AppWatcher>,
     config_error: Option<String>,
     applied_quick: QuickSettings,
     deterministic: bool,
@@ -758,7 +865,7 @@ impl Shell {
             return;
         }
         if let Some(portal) = &self.portal {
-            portal.update(&look);
+            portal.update_look(&look);
         }
         self.exported_look = Some(look.clone());
         let _ = std::thread::Builder::new()
@@ -1595,14 +1702,19 @@ impl Shell {
     /// Tells the compositor which panel is open and whether it takes the
     /// keyboard (Start's search does).
     fn sync_panel(&mut self, cx: &mut UpdateCx, force: bool) {
-        let (panel, keyboard) = match (self.menu.is_some(), self.panel()) {
-            (true, _) => (protocol::PANEL_MENU, true),
-            (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
-            (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
-            (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
-            (false, Some(Panel::Usage)) => (protocol::PANEL_USAGE, false),
-            (false, Some(Panel::Clipboard)) => (protocol::PANEL_CLIPBOARD, true),
-            (false, None) => (protocol::PANEL_CLOSE, false),
+        let modal_open = self.polkit_modal.is_some() || self.portal_dialog.is_some();
+        let (panel, keyboard) = if modal_open {
+            (protocol::PANEL_MODAL, true)
+        } else {
+            match (self.menu.is_some(), self.panel()) {
+                (true, _) => (protocol::PANEL_MENU, true),
+                (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
+                (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
+                (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
+                (false, Some(Panel::Usage)) => (protocol::PANEL_USAGE, false),
+                (false, Some(Panel::Clipboard)) => (protocol::PANEL_CLIPBOARD, true),
+                (false, None) => (protocol::PANEL_CLOSE, false),
+            }
         };
         if !force && self.sent_panel == Some((panel, keyboard)) {
             return;
@@ -1611,6 +1723,7 @@ impl Shell {
         let mut args = vec![WireArg::Uint(panel)];
         args.push(if keyboard {
             WireArg::Surface(match panel {
+                protocol::PANEL_MODAL => MODAL,
                 protocol::PANEL_MENU => MENU,
                 protocol::PANEL_CLIPBOARD => CLIPBOARD,
                 _ => START,
@@ -1619,6 +1732,211 @@ impl Shell {
             WireArg::Uint(0)
         });
         self.request(cx, protocol::SHELL_REQ_SET_ACTIVE_PANEL, args);
+    }
+
+    /// Opens, updates, or closes the shared `MODAL` overlay surface whenever
+    /// Polkit or a portal dialog becomes active or finishes.
+    fn sync_modal(&mut self, cx: &mut UpdateCx) {
+        let want_open = self.polkit_modal.is_some() || self.portal_dialog.is_some();
+        if want_open {
+            if self.menu.take().is_some() {
+                cx.close_surface(MENU);
+            }
+            if !self.modal_mapped {
+                self.modal_mapped = true;
+                cx.open_surface(
+                    MODAL,
+                    Self::shell_spec(protocol::ROLE_OVERLAY, self.output, (0, 0)),
+                );
+            }
+            cx.invalidate_surface(MODAL, Redraw::View);
+        } else if self.modal_mapped {
+            self.modal_mapped = false;
+            cx.close_surface(MODAL);
+        }
+        self.sync_panel(cx, false);
+    }
+
+    fn handle_polkit_msg(&mut self, msg: polkit::PolkitMsg, cx: &mut UpdateCx) {
+        match msg {
+            polkit::PolkitMsg::Submit => {
+                if let Some(modal) = &mut self.polkit_modal
+                    && !modal.busy
+                {
+                    let cookie = modal.request.cookie.clone();
+                    let username = modal.username().to_owned();
+                    let password = modal.password.take();
+                    modal.busy = true;
+                    modal.error = None;
+                    if let Some(agent) = &self.polkit {
+                        agent.submit(cookie, username, password);
+                    }
+                    cx.invalidate_surface(MODAL, Redraw::View);
+                }
+            }
+            polkit::PolkitMsg::Cancel => {
+                if let Some(modal) = self.polkit_modal.take()
+                    && let Some(agent) = &self.polkit
+                {
+                    agent.cancel(modal.request.cookie);
+                }
+                self.sync_modal(cx);
+            }
+            polkit::PolkitMsg::NextIdentity => {
+                if let Some(modal) = &mut self.polkit_modal {
+                    modal.next_identity();
+                    cx.invalidate_surface(MODAL, Redraw::View);
+                }
+            }
+        }
+    }
+
+    fn apply_portal_dialog_outcome(&mut self, outcome: portal::DialogOutcome, cx: &mut UpdateCx) {
+        match outcome {
+            portal::DialogOutcome::Unchanged => {}
+            portal::DialogOutcome::Changed => {
+                cx.invalidate_surface(MODAL, Redraw::View);
+            }
+            portal::DialogOutcome::FilePicked { handle, paths } => {
+                self.portal_dialog = None;
+                if let Some(portal) = &self.portal {
+                    portal.finish_file_chooser(handle, paths);
+                }
+                self.sync_modal(cx);
+            }
+            portal::DialogOutcome::ScreenCast { handle, approved } => {
+                self.portal_dialog = None;
+                if let Some(portal) = &self.portal {
+                    portal.finish_screencast(handle, approved, self.output);
+                }
+                self.sync_modal(cx);
+            }
+        }
+    }
+
+    fn drain_polkit(&mut self, cx: &mut UpdateCx) {
+        let events = self
+            .polkit
+            .as_ref()
+            .map(polkit::PolkitAgent::drain)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                polkit::PolkitEvent::Begin(req) => {
+                    self.polkit_modal = Some(polkit::PolkitModal::new(req));
+                    self.sync_modal(cx);
+                }
+                polkit::PolkitEvent::Cancel { cookie }
+                | polkit::PolkitEvent::Dismiss { cookie } => {
+                    if self
+                        .polkit_modal
+                        .as_ref()
+                        .is_some_and(|m| m.request.cookie == cookie)
+                    {
+                        self.polkit_modal = None;
+                        self.sync_modal(cx);
+                    }
+                }
+                polkit::PolkitEvent::Failed { cookie, error } => {
+                    if let Some(modal) = &mut self.polkit_modal
+                        && modal.request.cookie == cookie
+                    {
+                        modal.fail(error);
+                        cx.invalidate_surface(MODAL, Redraw::View);
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_portal(&mut self, cx: &mut UpdateCx) {
+        let events = self
+            .portal
+            .as_ref()
+            .map(portal::Portal::drain)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                portal::PortalEvent::OpenFileChooser(req) => {
+                    self.portal_dialog = Some(portal::PortalDialog::from_file_request(req));
+                    self.sync_modal(cx);
+                }
+                portal::PortalEvent::ConfirmScreenCast(req) => {
+                    self.portal_dialog = Some(portal::PortalDialog::from_screencast_request(req));
+                    self.sync_modal(cx);
+                }
+                portal::PortalEvent::CloseDialog { handle } => {
+                    if self
+                        .portal_dialog
+                        .as_ref()
+                        .is_some_and(|d| d.handle() == handle)
+                    {
+                        self.portal_dialog = None;
+                        self.sync_modal(cx);
+                    }
+                }
+                portal::PortalEvent::AddNotification {
+                    app_id,
+                    id,
+                    title,
+                    body,
+                } => {
+                    let key = (app_id.clone(), id);
+                    let notif_id = *self.portal_notif_ids.entry(key).or_insert_with(|| {
+                        let next = self.next_portal_notif_id;
+                        self.next_portal_notif_id =
+                            self.next_portal_notif_id.wrapping_add(1).max(0x8000_0000);
+                        next
+                    });
+                    self.apply_notification_events(
+                        [crystal_ui::dbus::NotificationEvent::Show {
+                            id: notif_id,
+                            app: app_id,
+                            summary: title,
+                            body,
+                            progress: None,
+                        }],
+                        cx,
+                    );
+                }
+                portal::PortalEvent::RemoveNotification { app_id, id } => {
+                    if let Some(notif_id) = self.portal_notif_ids.remove(&(app_id, id)) {
+                        self.apply_notification_events(
+                            [crystal_ui::dbus::NotificationEvent::Close { id: notif_id }],
+                            cx,
+                        );
+                    }
+                }
+                portal::PortalEvent::InhibitChanged(inhibited) => {
+                    self.request(
+                        cx,
+                        protocol::SHELL_REQ_SET_PORTAL_INHIBIT,
+                        vec![WireArg::Uint(u32::from(inhibited))],
+                    );
+                }
+                portal::PortalEvent::RegisterShortcut { id, mods, key } => {
+                    self.request(
+                        cx,
+                        protocol::SHELL_REQ_REGISTER_SHORTCUT,
+                        vec![WireArg::Uint(id), WireArg::Uint(mods), WireArg::Uint(key)],
+                    );
+                }
+                portal::PortalEvent::UnregisterShortcut { id } => {
+                    self.request(
+                        cx,
+                        protocol::SHELL_REQ_UNREGISTER_SHORTCUT,
+                        vec![WireArg::Uint(id)],
+                    );
+                }
+                portal::PortalEvent::RequestCapture { id, path } => {
+                    self.request(
+                        cx,
+                        protocol::SHELL_REQ_REQUEST_CAPTURE,
+                        vec![WireArg::Uint(id), WireArg::Str(path)],
+                    );
+                }
+            }
+        }
     }
 
     fn open_menu(&mut self, spec: MenuSpec<menu::Action>, anchor: MenuAnchor, cx: &mut UpdateCx) {
@@ -2049,6 +2367,34 @@ impl Shell {
             })
             .take(MAX_START_LOGOS)
             .collect()
+    }
+
+    /// Reloads discovered `.desktop` entries (including Flatpak exports) when
+    /// an application directory changes on disk.
+    fn refresh_apps(&mut self, cx: &mut UpdateCx) {
+        if self.deterministic {
+            return;
+        }
+        let fresh = apps::discover_apps();
+        if fresh == self.apps {
+            return;
+        }
+        self.apps = fresh;
+        self.logos.clear();
+        self.load_pin_logos();
+        let window_keys: Vec<(String, String)> = self
+            .windows
+            .iter()
+            .map(|w| (taskbar::window_key_for(self, w), w.app_id.clone()))
+            .collect();
+        for (key, app_id) in window_keys {
+            self.load_logo_for_key(&key, Some(&app_id), None);
+        }
+        if self.panel() == Some(Panel::Start) {
+            self.load_start_logos();
+            cx.invalidate_surface(START, Redraw::View);
+        }
+        cx.invalidate_surface(TASKBAR, Redraw::View);
     }
 
     /// Loads logos for the apps Start currently displays (on open, All apps
@@ -2723,6 +3069,21 @@ impl App for Shell {
             ),
             BANNER => notify::banner_view(self),
             OSD => osd::view(self.osd.as_ref()),
+            MODAL => {
+                let viewport = Size::new(self.output.0 as f32, self.output.1 as f32);
+                if let Some(modal) = &self.polkit_modal {
+                    modal.view(viewport)
+                } else if let Some(dialog) = &self.portal_dialog {
+                    let bp = if self.compact() {
+                        crystal_ui::Breakpoint::Compact
+                    } else {
+                        crystal_ui::Breakpoint::Desktop
+                    };
+                    dialog.view(viewport, bp)
+                } else {
+                    Node::column(crystal_ui::layout::Column::new(Vec::new()))
+                }
+            }
             CENTRE => notify::centre_view(self),
             STATUS_STRIP => taskbar::status_strip_view(self),
             _ => taskbar::view(self),
@@ -3078,6 +3439,17 @@ impl App for Shell {
                 self.request(cx, protocol::SHELL_REQ_CLIPBOARD_CLEAR, Vec::new());
                 return Redraw::None;
             }
+            Msg::Polkit(msg) => {
+                self.handle_polkit_msg(msg, cx);
+                return Redraw::None;
+            }
+            Msg::PortalDialog(msg) => {
+                if let Some(dialog) = &mut self.portal_dialog {
+                    let outcome = dialog.update(msg);
+                    self.apply_portal_dialog_outcome(outcome, cx);
+                }
+                return Redraw::None;
+            }
         }
         Redraw::View
     }
@@ -3171,6 +3543,30 @@ impl App for Shell {
                 }
                 res
             }
+            protocol::SHELL_EVT_CAPTURE_DONE => {
+                let mut reader = crystal_wayland::Reader::new(body);
+                reader
+                    .uint()
+                    .and_then(|id| Ok((id, reader.uint()?, reader.uint()?, reader.uint()?)))
+                    .map(|(id, width, height, status)| {
+                        if let Some(portal) = &self.portal {
+                            portal.finish_capture(id, width, height, status);
+                        }
+                    })
+                    .map_err(Into::into)
+            }
+            protocol::SHELL_EVT_SHORTCUT_TRIGGERED => {
+                let mut reader = crystal_wayland::Reader::new(body);
+                reader
+                    .uint()
+                    .and_then(|id| Ok((id, reader.uint()?)))
+                    .map(|(id, pressed)| {
+                        if let Some(portal) = &self.portal {
+                            portal.shortcut_triggered(id, pressed != 0);
+                        }
+                    })
+                    .map_err(Into::into)
+            }
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -3189,6 +3585,22 @@ impl App for Shell {
             return None;
         }
         let policy = self.motion_policy();
+        if surface == MODAL {
+            if let Some(modal) = &mut self.polkit_modal {
+                let (changed, msg) = modal.key(key);
+                if let Some(msg) = msg {
+                    self.handle_polkit_msg(msg, cx);
+                } else if changed {
+                    cx.invalidate_surface(MODAL, Redraw::View);
+                }
+                return Some(Redraw::None);
+            }
+            if let Some(dialog) = &mut self.portal_dialog {
+                let outcome = dialog.key(key);
+                self.apply_portal_dialog_outcome(outcome, cx);
+                return Some(Redraw::None);
+            }
+        }
         if surface == MENU
             && let Some(menu) = &mut self.menu
         {
@@ -3212,6 +3624,18 @@ impl App for Shell {
     }
 
     fn on_clipboard(&mut self, text: String, cx: &mut UpdateCx) -> Redraw {
+        if let Some(modal) = &mut self.polkit_modal {
+            if modal.type_text(&text) {
+                cx.invalidate_surface(MODAL, Redraw::View);
+            }
+            return Redraw::None;
+        }
+        if let Some(dialog) = &mut self.portal_dialog {
+            if dialog.type_text(&text) {
+                cx.invalidate_surface(MODAL, Redraw::View);
+            }
+            return Redraw::None;
+        }
         if self.panel() == Some(Panel::Start) {
             for ch in text.chars() {
                 if ch == '\n' || ch == '\r' {
@@ -3228,6 +3652,15 @@ impl App for Shell {
     fn sources(&self) -> SourceSet<'_> {
         let mut sources = SourceSet::new();
         sources.push(Source::new(SOURCE_CONFIG, self.config_watcher.as_fd()));
+        if let Some(watcher) = &self.apps_watcher {
+            sources.push(Source::new(SOURCE_APPS, watcher.as_fd()));
+        }
+        if let Some(polkit) = &self.polkit {
+            sources.push(Source::new(SOURCE_POLKIT, polkit.fd()));
+        }
+        if let Some(portal) = &self.portal {
+            sources.push(Source::new(SOURCE_PORTAL, portal.fd()));
+        }
         sources.push(Source::new(SOURCE_NOTIFY, self.notification_waker.as_fd()));
         if let Some(fd) = self.radios.as_ref().and_then(radios::Radios::fd) {
             sources.push(Source::new(SOURCE_RADIOS, fd));
@@ -3276,6 +3709,24 @@ impl App for Shell {
                     Err(error) => eprintln!("crystal-shell: config watch failed: {error}"),
                 }
                 Redraw::View
+            }
+            SOURCE_APPS => {
+                if let Some(watcher) = &mut self.apps_watcher {
+                    match watcher.changed() {
+                        Ok(true) => self.refresh_apps(cx),
+                        Ok(false) => return Redraw::None,
+                        Err(error) => eprintln!("crystal-shell: app watch failed: {error}"),
+                    }
+                }
+                Redraw::None
+            }
+            SOURCE_POLKIT => {
+                self.drain_polkit(cx);
+                Redraw::None
+            }
+            SOURCE_PORTAL => {
+                self.drain_portal(cx);
+                Redraw::None
             }
             SOURCE_RADIOS | SOURCE_ROUTE => {
                 if source_id == SOURCE_RADIOS {
@@ -3575,13 +4026,21 @@ fn main() -> Result<()> {
     if applied_quick.power_saver && !deterministic {
         follow_power_saver(true);
     }
-    let portal = (!deterministic).then(theme_export::Portal::start).flatten();
+    let portal = (!deterministic).then(portal::Portal::start).flatten();
+    let polkit = (!deterministic).then(polkit::PolkitAgent::start).flatten();
     let shell = Shell {
         portal,
+        polkit,
+        polkit_modal: None,
+        portal_dialog: None,
+        modal_mapped: false,
+        portal_notif_ids: HashMap::new(),
+        next_portal_notif_id: 0x8000_0000,
         theme_tokens: None,
         exported_look: None,
         config,
         config_watcher,
+        apps_watcher: (!deterministic).then(AppWatcher::open).flatten(),
         config_error,
         applied_quick,
         deterministic,

@@ -1,3 +1,3 @@
 [portal]
 DBusName=org.freedesktop.impl.portal.desktop.crystal
-Interfaces=org.freedesktop.impl.portal.Settings
+Interfaces=org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.OpenURI;org.freedesktop.impl.portal.Notification;org.freedesktop.impl.portal.Inhibit;org.freedesktop.impl.portal.GlobalShortcuts;org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast

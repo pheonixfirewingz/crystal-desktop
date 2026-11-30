@@ -1,14 +1,17 @@
 //! Bounded VT/ANSI terminal state machine with compact 10,000-line
 //! scrollback, per-row change versions, selection extraction, and search.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Maximum retained scrollback lines per terminal tab.
 pub const MAX_SCROLLBACK: usize = 10_000;
 
-/// Sentinel foreground/background index meaning "use adaptive default color".
-pub const DEFAULT_COLOR: u8 = 255;
+/// Maximum unique OSC 8 hyperlinks interned per terminal tab.
+const MAX_HYPERLINKS: usize = 4096;
+/// Maximum byte length of a single OSC 8 URI.
+const MAX_HYPERLINK_LEN: usize = 2048;
 
 pub const ATTR_BOLD: u8 = 1 << 0;
 pub const ATTR_INVERSE: u8 = 1 << 1;
@@ -26,6 +29,60 @@ const OSC_LIMIT: usize = 128 * 1024;
 /// Pending replies to the application, bounded against query floods.
 const RESPONSE_LIMIT: usize = 4096;
 
+/// Compact 4-byte terminal color: adaptive default, xterm-256 index, or 24-bit RGB.
+///
+/// Encoding:
+/// - `0x00_000000`: Default (adaptive theme foreground/background)
+/// - `0x01_0000XX`: Indexed 0..=255
+/// - `0x02_RRGGBB`: 24-bit truecolor RGB
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TermColor(u32);
+
+impl TermColor {
+    pub const DEFAULT: Self = Self(0);
+
+    pub const fn indexed(index: u8) -> Self {
+        Self(0x0100_0000 | (index as u32))
+    }
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(0x0200_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+    }
+
+    pub const fn is_default(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Resolves to an opaque `0xAARRGGBB` pixel color, or `None` for [`Self::DEFAULT`].
+    pub fn resolve(self, ansi16: &[u32; 16]) -> Option<u32> {
+        match self.0 >> 24 {
+            0 => None,
+            1 => {
+                let idx = (self.0 & 0xff) as u8;
+                if idx < 16 {
+                    Some(ansi16[idx as usize])
+                } else if idx >= 232 {
+                    let level = (idx - 232) * 10 + 8;
+                    Some(
+                        0xff00_0000
+                            | ((level as u32) << 16)
+                            | ((level as u32) << 8)
+                            | (level as u32),
+                    )
+                } else {
+                    let c = idx - 16;
+                    let r = c / 36;
+                    let g = (c % 36) / 6;
+                    let b = c % 6;
+                    let to_u8 = |v: u8| if v == 0 { 0u32 } else { u32::from(v) * 40 + 55 };
+                    Some(0xff00_0000 | (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b))
+                }
+            }
+            _ => Some(0xff00_0000 | (self.0 & 0x00ff_ffff)),
+        }
+    }
+}
+
 /// DECSCUSR cursor shape. Blinking variants draw steady: an idle terminal
 /// makes no wakeups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,12 +93,13 @@ pub enum CursorShape {
     Bar,
 }
 
-/// Single terminal character cell (8 bytes).
+/// Single terminal character cell (16 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub character: char,
-    pub fg: u8,
-    pub bg: u8,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub hyperlink: u16,
     pub attrs: u8,
 }
 
@@ -49,8 +107,9 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             character: ' ',
-            fg: DEFAULT_COLOR,
-            bg: DEFAULT_COLOR,
+            fg: TermColor::DEFAULT,
+            bg: TermColor::DEFAULT,
+            hyperlink: 0,
             attrs: 0,
         }
     }
@@ -72,8 +131,9 @@ impl ScrollLine {
             .map_or(0, |idx| idx + 1);
         let trimmed = &cells[..len];
         let plain_ascii = trimmed.iter().all(|c| {
-            c.fg == DEFAULT_COLOR
-                && c.bg == DEFAULT_COLOR
+            c.fg.is_default()
+                && c.bg.is_default()
+                && c.hyperlink == 0
                 && c.attrs == 0
                 && c.character.is_ascii()
                 && (c.character as u32) >= 0x20
@@ -88,6 +148,19 @@ impl ScrollLine {
             )
         } else {
             Self::Styled(trimmed.to_vec().into_boxed_slice())
+        }
+    }
+
+    pub fn to_cells_vec(&self) -> Vec<Cell> {
+        match self {
+            Self::Ascii(bytes) => bytes
+                .iter()
+                .map(|&b| Cell {
+                    character: b as char,
+                    ..Cell::default()
+                })
+                .collect(),
+            Self::Styled(cells) => cells.to_vec(),
         }
     }
 
@@ -153,12 +226,14 @@ pub struct VisibleRow {
 struct ScrollEntry {
     id: u64,
     line: Arc<ScrollLine>,
+    wrapped: bool,
 }
 
 #[derive(Clone, Debug)]
 struct ScreenRow {
     cells: Arc<Vec<Cell>>,
     version: u64,
+    wrapped: bool,
 }
 
 impl ScreenRow {
@@ -170,6 +245,7 @@ impl ScreenRow {
         Self {
             cells: Arc::new(vec![cell; columns]),
             version,
+            wrapped: false,
         }
     }
 }
@@ -256,6 +332,11 @@ pub struct Terminal {
     scroll_from_bottom: usize,
     pub title: Option<String>,
     pub title_changed: bool,
+    /// Current working directory reported via OSC 7.
+    pub cwd: Option<PathBuf>,
+    /// Interned OSC 8 hyperlink URIs (1-based IDs in `Cell::hyperlink`).
+    hyperlinks: Vec<Arc<str>>,
+    hyperlink_index: HashMap<Arc<str>, u16>,
     utf8: Vec<u8>,
     next_version: u64,
     total_scrolled: u64,
@@ -304,10 +385,56 @@ impl Terminal {
             scroll_from_bottom: 0,
             title: None,
             title_changed: false,
+            cwd: None,
+            hyperlinks: Vec::new(),
+            hyperlink_index: HashMap::new(),
             utf8: Vec::with_capacity(4),
             next_version,
             total_scrolled: 0,
         }
+    }
+
+    /// Returns the OSC 8 hyperlink URI at `(abs_line, col)`, if any.
+    pub fn hyperlink_at_abs(&self, abs_line: u64, col: usize) -> Option<&str> {
+        let id = self.cell_at_abs(abs_line, col)?.hyperlink;
+        if id == 0 {
+            return None;
+        }
+        self.hyperlinks.get((id - 1) as usize).map(Arc::as_ref)
+    }
+
+    fn cell_at_abs(&self, abs_line: u64, col: usize) -> Option<Cell> {
+        if col >= self.columns {
+            return None;
+        }
+        let oldest = self.oldest_abs_line();
+        if abs_line < self.total_scrolled {
+            if abs_line < oldest || self.alt_saved.is_some() {
+                return None;
+            }
+            let idx = (abs_line - oldest) as usize;
+            Some(self.scrollback.get(idx)?.line.cell_at(col))
+        } else {
+            let screen_idx = (abs_line - self.total_scrolled) as usize;
+            self.lines.get(screen_idx)?.cells.get(col).copied()
+        }
+    }
+
+    fn intern_hyperlink(&mut self, uri: &str) -> u16 {
+        if uri.is_empty() || uri.len() > MAX_HYPERLINK_LEN || uri.chars().any(char::is_control) {
+            return 0;
+        }
+        if let Some(&id) = self.hyperlink_index.get(uri) {
+            return id;
+        }
+        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+            return 0;
+        }
+        let arc: Arc<str> = Arc::from(uri);
+        let id = (self.hyperlinks.len() + 1) as u16;
+        self.hyperlinks.push(Arc::clone(&arc));
+        self.hyperlink_index.insert(arc, id);
+        id
     }
 
     /// Replies (device attributes, cursor reports) owed to the application.
@@ -372,6 +499,7 @@ impl Terminal {
         cells.resize(cols, blank);
         cells.fill(blank);
         self.lines[row].version = v;
+        self.lines[row].wrapped = false;
     }
 
     /// Erased cells take the current background (xterm `bce`).
@@ -669,6 +797,24 @@ impl Terminal {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
+        if let Some(rest) = text.strip_prefix("7;") {
+            if let Some(path) = parse_osc7_cwd(rest) {
+                self.cwd = Some(path);
+            }
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("8;") {
+            // OSC 8 ; params ; uri
+            if let Some((_params, uri)) = rest.split_once(';') {
+                let uri = uri.trim();
+                self.style.hyperlink = if uri.is_empty() {
+                    0
+                } else {
+                    self.intern_hyperlink(uri)
+                };
+            }
+            return;
+        }
         let title_raw = text
             .strip_prefix("0;")
             .or_else(|| text.strip_prefix("2;"))
@@ -708,6 +854,8 @@ impl Terminal {
         self.last_char = character;
         if self.cursor.0 + width > self.columns {
             if self.autowrap {
+                let row = self.cursor.1;
+                self.lines[row].wrapped = true;
                 self.cursor.0 = 0;
                 self.newline();
             } else {
@@ -847,7 +995,7 @@ impl Terminal {
         for _ in 0..count {
             let removed = self.lines.remove(top);
             if keep {
-                self.push_scrollback(&removed.cells);
+                self.push_scrollback(&removed.cells, removed.wrapped);
             }
             let blank = self.blank_row();
             self.lines.insert(bottom, blank);
@@ -864,10 +1012,10 @@ impl Terminal {
         }
     }
 
-    fn push_scrollback(&mut self, cells: &[Cell]) {
+    fn push_scrollback(&mut self, cells: &[Cell], wrapped: bool) {
         let id = self.total_scrolled;
         let line = Arc::new(ScrollLine::from_cells(cells));
-        self.scrollback.push_back(ScrollEntry { id, line });
+        self.scrollback.push_back(ScrollEntry { id, line, wrapped });
         if self.scrollback.len() > MAX_SCROLLBACK {
             self.scrollback.pop_front();
         }
@@ -1038,6 +1186,7 @@ impl Terminal {
                 match mode {
                     0 => {
                         self.touch_row(row)[col..].fill(blank);
+                        self.lines[row].wrapped = false;
                         for r in (row + 1)..self.rows {
                             self.clear_row(r);
                         }
@@ -1070,7 +1219,10 @@ impl Terminal {
                 let row = self.cursor.1;
                 let blank = self.blank_cell();
                 match mode {
-                    0 => self.touch_row(row)[col..].fill(blank),
+                    0 => {
+                        self.touch_row(row)[col..].fill(blank);
+                        self.lines[row].wrapped = false;
+                    }
                     1 => {
                         let end = (col + 1).min(self.columns);
                         self.touch_row(row)[..end].fill(blank);
@@ -1262,7 +1414,14 @@ impl Terminal {
             let group = &groups[i];
             let value = group[0];
             match value {
-                0 => self.style = Cell::default(),
+                0 => {
+                    // Per OSC 8, SGR reset clears text attributes/colors without closing an active hyperlink.
+                    let hyperlink = self.style.hyperlink;
+                    self.style = Cell {
+                        hyperlink,
+                        ..Cell::default()
+                    };
+                }
                 1 => self.style.attrs |= ATTR_BOLD,
                 2 => self.style.attrs |= ATTR_DIM,
                 3 => self.style.attrs |= ATTR_ITALIC,
@@ -1277,18 +1436,18 @@ impl Terminal {
                 27 => self.style.attrs &= !ATTR_INVERSE,
                 28 => self.style.attrs &= !ATTR_HIDDEN,
                 29 => self.style.attrs &= !ATTR_STRIKE,
-                30..=37 => self.style.fg = (value - 30) as u8,
-                39 => self.style.fg = DEFAULT_COLOR,
-                40..=47 => self.style.bg = (value - 40) as u8,
-                49 => self.style.bg = DEFAULT_COLOR,
-                90..=97 => self.style.fg = (value - 90 + 8) as u8,
-                100..=107 => self.style.bg = (value - 100 + 8) as u8,
+                30..=37 => self.style.fg = TermColor::indexed((value - 30) as u8),
+                39 => self.style.fg = TermColor::DEFAULT,
+                40..=47 => self.style.bg = TermColor::indexed((value - 40) as u8),
+                49 => self.style.bg = TermColor::DEFAULT,
+                90..=97 => self.style.fg = TermColor::indexed((value - 90 + 8) as u8),
+                100..=107 => self.style.bg = TermColor::indexed((value - 100 + 8) as u8),
                 // 58 is the underline colour: parsed so its arguments are
                 // not read as attributes, then dropped.
                 38 | 48 | 58 => {
                     let mapped = if group.len() > 1 {
                         match group[1] {
-                            5 => group.get(2).map(|&n| xterm_256_to_ansi16(channel(n))),
+                            5 => group.get(2).map(|&n| TermColor::indexed(channel(n))),
                             2 => {
                                 // `38:2:r:g:b` or `38:2:colourspace:r:g:b`.
                                 let rgb = if group.len() >= 6 {
@@ -1299,7 +1458,11 @@ impl Terminal {
                                     &[][..]
                                 };
                                 (rgb.len() == 3).then(|| {
-                                    rgb_to_ansi16(channel(rgb[0]), channel(rgb[1]), channel(rgb[2]))
+                                    TermColor::rgb(
+                                        channel(rgb[0]),
+                                        channel(rgb[1]),
+                                        channel(rgb[2]),
+                                    )
                                 })
                             }
                             _ => None,
@@ -1307,14 +1470,14 @@ impl Terminal {
                     } else {
                         match lead(i + 1) {
                             Some(5) => {
-                                let mapped = lead(i + 2).map(|n| xterm_256_to_ansi16(channel(n)));
+                                let mapped = lead(i + 2).map(|n| TermColor::indexed(channel(n)));
                                 i += 2;
                                 mapped
                             }
                             Some(2) => {
                                 let mapped = match (lead(i + 2), lead(i + 3), lead(i + 4)) {
                                     (Some(r), Some(g), Some(b)) => {
-                                        Some(rgb_to_ansi16(channel(r), channel(g), channel(b)))
+                                        Some(TermColor::rgb(channel(r), channel(g), channel(b)))
                                     }
                                     _ => None,
                                 };
@@ -1324,10 +1487,10 @@ impl Terminal {
                             _ => None,
                         }
                     };
-                    if let Some(ansi) = mapped {
+                    if let Some(color) = mapped {
                         match value {
-                            38 => self.style.fg = ansi,
-                            48 => self.style.bg = ansi,
+                            38 => self.style.fg = color,
+                            48 => self.style.bg = color,
                             _ => {}
                         }
                     }
@@ -1344,12 +1507,16 @@ impl Terminal {
         if (columns, rows) == (self.columns, self.rows) {
             return;
         }
+        if self.alt_saved.is_none() && columns != self.columns {
+            self.reflow_resize(columns, rows);
+            return;
+        }
         // If shrinking height below the cursor on primary screen, push top rows into scrollback.
         if rows < self.rows && self.alt_saved.is_none() && self.cursor.1 >= rows {
             let overflow = (self.cursor.1 + 1 - rows).min(self.lines.len());
             for _ in 0..overflow {
                 let removed = self.lines.remove(0);
-                self.push_scrollback(&removed.cells);
+                self.push_scrollback(&removed.cells, removed.wrapped);
             }
             self.cursor.1 = self.cursor.1.saturating_sub(overflow);
         }
@@ -1365,6 +1532,190 @@ impl Terminal {
         self.cursor.0 = self.cursor.0.min(columns - 1);
         self.cursor.1 = self.cursor.1.min(rows - 1);
         self.scroll_from_bottom = self.scroll_from_bottom.min(self.scrollback.len());
+    }
+
+    /// Reflows soft-wrapped lines across scrollback and primary screen when
+    /// the column width changes, preserving logical cursor position.
+    fn reflow_resize(&mut self, new_cols: usize, new_rows: usize) {
+        let sb_len = self.scrollback.len();
+        let used_screen_rows = self
+            .lines
+            .iter()
+            .rposition(|row| row.wrapped || row.cells.iter().any(|&c| c != Cell::default()))
+            .map_or(0, |i| i + 1)
+            .max(self.cursor.1 + 1)
+            .min(self.lines.len());
+        let cursor_phys_row = sb_len + self.cursor.1;
+        let cursor_phys_col = self.cursor.0.min(self.columns);
+
+        // 1. Reconstruct logical lines by joining consecutive `wrapped` physical rows.
+        let mut logical_lines: Vec<Vec<Cell>> = Vec::new();
+        let mut current: Vec<Cell> = Vec::new();
+        let mut cursor_logical: (usize, usize) = (0, 0);
+        let mut cursor_recorded = false;
+
+        let old_scrollback = std::mem::take(&mut self.scrollback);
+        let old_lines = std::mem::take(&mut self.lines);
+
+        for (phys_idx, (cells, wrapped)) in old_scrollback
+            .into_iter()
+            .map(|e| (e.line.to_cells_vec(), e.wrapped))
+            .chain(
+                old_lines
+                    .into_iter()
+                    .take(used_screen_rows)
+                    .map(|r| ((*r.cells).clone(), r.wrapped)),
+            )
+            .enumerate()
+        {
+            if phys_idx == cursor_phys_row {
+                cursor_logical = (logical_lines.len(), current.len() + cursor_phys_col);
+                cursor_recorded = true;
+            }
+            if wrapped {
+                current.extend(cells);
+            } else {
+                let trim_len = cells
+                    .iter()
+                    .rposition(|&c| c != Cell::default())
+                    .map_or(0, |i| i + 1);
+                current.extend_from_slice(&cells[..trim_len]);
+                logical_lines.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            logical_lines.push(current);
+        }
+        if !cursor_recorded {
+            cursor_logical = (logical_lines.len().saturating_sub(1), 0);
+        }
+
+        // 2. Re-wrap every logical line to `new_cols`.
+        let mut physical: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let mut new_cursor: (usize, usize) = (0, 0);
+
+        for (line_idx, cells) in logical_lines.into_iter().enumerate() {
+            let is_cursor_line = line_idx == cursor_logical.0;
+            let target_col = cursor_logical.1;
+            let mut cursor_placed = false;
+
+            if cells.is_empty() {
+                let row_idx = physical.len();
+                if is_cursor_line {
+                    new_cursor = (target_col.min(new_cols - 1), row_idx);
+                }
+                physical.push((vec![Cell::default(); new_cols], false));
+                continue;
+            }
+
+            let mut row_cells = Vec::with_capacity(new_cols);
+            let mut i = 0usize;
+            while i < cells.len() {
+                if cells[i].character == WIDE_SPACER {
+                    i += 1;
+                    continue;
+                }
+                let is_wide = i + 1 < cells.len() && cells[i + 1].character == WIDE_SPACER;
+                let w = if is_wide && new_cols >= 2 { 2 } else { 1 };
+
+                if row_cells.len() + w > new_cols && !row_cells.is_empty() {
+                    row_cells.resize(new_cols, Cell::default());
+                    physical.push((row_cells, true));
+                    row_cells = Vec::with_capacity(new_cols);
+                }
+                if is_cursor_line && !cursor_placed && target_col <= i {
+                    new_cursor = (row_cells.len(), physical.len());
+                    cursor_placed = true;
+                }
+                row_cells.push(cells[i]);
+                if is_wide {
+                    if w == 2 {
+                        row_cells.push(cells[i + 1]);
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if is_cursor_line && !cursor_placed {
+                let extra = target_col.saturating_sub(cells.len());
+                let col = (row_cells.len() + extra).min(new_cols - 1);
+                new_cursor = (col, physical.len());
+            }
+            row_cells.resize(new_cols, Cell::default());
+            physical.push((row_cells, false));
+        }
+
+        // 3. Split physical rows into scrollback + visible screen.
+        let total = physical.len();
+        let screen_start = if total <= new_rows {
+            0
+        } else {
+            (total - new_rows).min(new_cursor.1)
+        };
+        let screen_end = (screen_start + new_rows).min(total);
+
+        let sb_slice_end = screen_start;
+        let sb_slice_start = sb_slice_end.saturating_sub(MAX_SCROLLBACK);
+        let mut iter = physical.into_iter();
+        for _ in 0..sb_slice_start {
+            let _ = iter.next();
+        }
+        let mut new_sb = VecDeque::with_capacity(sb_slice_end - sb_slice_start);
+        let mut id = self.total_scrolled;
+        for _ in sb_slice_start..sb_slice_end {
+            if let Some((cells, wrapped)) = iter.next() {
+                new_sb.push_back(ScrollEntry {
+                    id,
+                    line: Arc::new(ScrollLine::from_cells(&cells)),
+                    wrapped,
+                });
+                id += 1;
+            }
+        }
+        self.total_scrolled = id;
+        self.scrollback = new_sb;
+
+        let mut new_lines = Vec::with_capacity(new_rows);
+        for _ in screen_start..screen_end {
+            if let Some((cells, wrapped)) = iter.next() {
+                let v = self.alloc_version();
+                new_lines.push(ScreenRow {
+                    cells: Arc::new(cells),
+                    version: v,
+                    wrapped,
+                });
+            }
+        }
+        while new_lines.len() < new_rows {
+            let v = self.alloc_version();
+            new_lines.push(ScreenRow::blank(new_cols, v));
+        }
+
+        self.lines = new_lines;
+        self.columns = new_cols;
+        self.rows = new_rows;
+        self.reset_region();
+        self.tab_stops = default_tab_stops(new_cols);
+        self.cursor = (
+            new_cursor.0.min(new_cols - 1),
+            new_cursor.1.saturating_sub(screen_start).min(new_rows - 1),
+        );
+        self.scroll_from_bottom = self.scroll_from_bottom.min(self.scrollback.len());
+    }
+
+    fn is_line_wrapped(&self, abs_line: u64) -> bool {
+        let oldest = self.oldest_abs_line();
+        if abs_line < self.total_scrolled {
+            if abs_line < oldest || self.alt_saved.is_some() {
+                return false;
+            }
+            let idx = (abs_line - oldest) as usize;
+            self.scrollback.get(idx).is_some_and(|e| e.wrapped)
+        } else {
+            let screen_idx = (abs_line - self.total_scrolled) as usize;
+            self.lines.get(screen_idx).is_some_and(|r| r.wrapped)
+        }
     }
 
     fn line_cells_char(&self, abs_line: u64, out: &mut String) -> bool {
@@ -1426,7 +1777,7 @@ impl Terminal {
                     out.push(ch);
                 }
             }
-            if abs != end_line {
+            if abs != end_line && !self.is_line_wrapped(abs) {
                 while out.ends_with(' ') {
                     out.pop();
                 }
@@ -1490,6 +1841,7 @@ fn resize_rows(
         out.push(ScreenRow {
             cells: Arc::new(cells),
             version: v,
+            wrapped: row.wrapped,
         });
     }
     while out.len() < rows {
@@ -1708,54 +2060,50 @@ fn dec_line_drawing(character: char) -> char {
     }
 }
 
-fn xterm_256_to_ansi16(idx: u8) -> u8 {
-    if idx < 16 {
-        return idx;
-    }
-    if idx >= 232 {
-        let level = (idx - 232) * 10 + 8;
-        return rgb_to_ansi16(level, level, level);
-    }
-    let c = idx - 16;
-    let r = c / 36;
-    let g = (c % 36) / 6;
-    let b = c % 6;
-    let to_u8 = |v: u8| if v == 0 { 0 } else { v * 40 + 55 };
-    rgb_to_ansi16(to_u8(r), to_u8(g), to_u8(b))
-}
-
-fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> u8 {
-    const REFS: [(u8, u8, u8); 16] = [
-        (0, 0, 0),
-        (190, 60, 60),
-        (60, 170, 90),
-        (200, 150, 40),
-        (50, 110, 220),
-        (170, 80, 210),
-        (50, 165, 185),
-        (205, 210, 220),
-        (110, 115, 125),
-        (255, 90, 85),
-        (80, 220, 130),
-        (255, 195, 70),
-        (90, 160, 255),
-        (215, 145, 255),
-        (85, 225, 245),
-        (250, 250, 255),
-    ];
-    let mut best = 0u8;
-    let mut best_dist = u32::MAX;
-    for (i, &(rr, gg, bb)) in REFS.iter().enumerate() {
-        let dr = i32::from(r) - i32::from(rr);
-        let dg = i32::from(g) - i32::from(gg);
-        let db = i32::from(b) - i32::from(bb);
-        let d = (dr * dr + dg * dg + db * db) as u32;
-        if d < best_dist {
-            best_dist = d;
-            best = i as u8;
+/// Parses an OSC 7 `file://host/path` URI into a local directory path.
+fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    let raw_path = &rest[slash..];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        let local_host = std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .or_else(|| std::env::var("HOSTNAME").ok());
+        if local_host
+            .as_deref()
+            .is_none_or(|local| !local.eq_ignore_ascii_case(host))
+        {
+            return None;
         }
     }
-    best
+    let bytes = percent_decode(raw_path.as_bytes())?;
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    let path_str = String::from_utf8(bytes).ok()?;
+    Some(PathBuf::from(path_str))
+}
+
+fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' {
+            if i + 2 >= input.len() {
+                return None;
+            }
+            let hi = (input[i + 1] as char).to_digit(16)?;
+            let lo = (input[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1764,7 +2112,7 @@ mod tests {
 
     #[test]
     fn cell_stays_compact_and_scrollback_is_bounded_at_ten_thousand_lines() {
-        assert_eq!(std::mem::size_of::<Cell>(), 8);
+        assert_eq!(std::mem::size_of::<Cell>(), 16);
 
         let mut terminal = Terminal::new(80, 2);
         for i in 0..10_500 {
@@ -1784,13 +2132,13 @@ mod tests {
         assert_eq!(terminal.title.as_deref(), Some("bash - ~"));
         assert_eq!(terminal.scrollback_len(), 1);
         assert_eq!(terminal.screen_cell(0, 0).character, 'r');
-        assert_eq!(terminal.screen_cell(0, 0).fg, 1);
+        assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
         assert_eq!(terminal.screen_cell(0, 1).character, 'n');
 
-        // 256-color and truecolor SGR keep cursor intact and map cleanly.
+        // 256-color and truecolor SGR keep cursor intact and store exact colors.
         terminal.feed(b"\x1b[38;5;196;48;2;0;128;0mX\x1b[0m");
-        assert_ne!(terminal.screen_cell(4, 1).fg, DEFAULT_COLOR);
-        assert_ne!(terminal.screen_cell(4, 1).bg, DEFAULT_COLOR);
+        assert_eq!(terminal.screen_cell(4, 1).fg, TermColor::indexed(196));
+        assert_eq!(terminal.screen_cell(4, 1).bg, TermColor::rgb(0, 128, 0));
 
         // Alt screen saves and restores primary screen.
         terminal.feed(b"\x1b[?1049hALT");
@@ -1896,7 +2244,7 @@ mod tests {
         assert_eq!(row_text(&terminal, 0), "-----Y");
         assert_eq!(terminal.screen_cell(2, 2).character, 'X');
         terminal.feed(b"\x1b[44m\x1b[2;1H\x1b[K\x1b[0m");
-        assert!((0..10).all(|c| terminal.screen_cell(c, 1).bg == 4));
+        assert!((0..10).all(|c| terminal.screen_cell(c, 1).bg == TermColor::indexed(4)));
         terminal.feed(b"\x1b[3;1H\x1b(0tqx\x1b(Bq");
         assert_eq!(row_text(&terminal, 2), "├─│q");
         // Full-screen scrolling on the primary screen still feeds scrollback.
@@ -1935,7 +2283,7 @@ mod tests {
         terminal.feed(b"\x1b[4:3;38:2::255:0:0mB\x1b[4:0mC");
         let b = terminal.screen_cell(1, 0);
         assert_ne!(b.attrs & ATTR_UNDERLINE, 0);
-        assert_eq!(b.fg, 1);
+        assert_eq!(b.fg, TermColor::rgb(255, 0, 0));
         assert_eq!(terminal.screen_cell(2, 0).attrs & ATTR_UNDERLINE, 0);
         // Underline colour arguments are not attributes (2 would be dim).
         terminal.feed(b"\x1b[0;58;2;0;0;255mD");
@@ -1973,5 +2321,76 @@ mod tests {
         let mut terminal = Terminal::new(6, 1);
         terminal.feed(b"abc\x1b[G\x1b[4hX\x1b[4lY");
         assert_eq!(row_text(&terminal, 0), "XYbc");
+    }
+
+    #[test]
+    fn resolves_256_color_and_truecolor_accurately() {
+        let ansi = [0xff11_1111u32; 16];
+        assert_eq!(TermColor::DEFAULT.resolve(&ansi), None);
+        assert_eq!(TermColor::indexed(3).resolve(&ansi), Some(0xff11_1111));
+        // xterm 256 color 196 is pure red (5,0,0 -> 255,0,0).
+        assert_eq!(TermColor::indexed(196).resolve(&ansi), Some(0xffff_0000));
+        // xterm grayscale 232 is (8,8,8), 255 is (238,238,238).
+        assert_eq!(TermColor::indexed(232).resolve(&ansi), Some(0xff08_0808));
+        assert_eq!(TermColor::indexed(255).resolve(&ansi), Some(0xffee_eeee));
+        // 24-bit RGB truecolor.
+        assert_eq!(
+            TermColor::rgb(0x12, 0x34, 0x56).resolve(&ansi),
+            Some(0xff12_3456)
+        );
+    }
+
+    #[test]
+    fn parses_osc7_cwd_and_osc8_hyperlinks() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"\x1b]7;file://localhost/tmp/my%20dir\x07");
+        assert_eq!(
+            terminal.cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/my dir"))
+        );
+        // Remote host is ignored.
+        terminal.feed(b"\x1b]7;file://other-host.example/etc\x07");
+        assert_eq!(
+            terminal.cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/my dir"))
+        );
+
+        // OSC 8 hyperlink survives SGR 0 reset until closed with empty URI.
+        terminal
+            .feed(b"\x1b]8;id=1;https://example.com\x07hi \x1b[31mred\x1b[0m!\x1b]8;;\x07 plain");
+        assert_eq!(terminal.hyperlink_at_abs(0, 0), Some("https://example.com"));
+        assert_eq!(terminal.hyperlink_at_abs(0, 6), Some("https://example.com"));
+        assert_eq!(terminal.hyperlink_at_abs(0, 8), None);
+    }
+
+    #[test]
+    fn reflows_wrapped_lines_on_resize_and_joins_wrapped_selection() {
+        let mut terminal = Terminal::new(10, 4);
+        terminal.feed(b"abcdefghijklmno\r\nend");
+        assert_eq!(row_text(&terminal, 0), "abcdefghij");
+        assert_eq!(row_text(&terminal, 1), "klmno");
+        assert_eq!(row_text(&terminal, 2), "end");
+        assert!(terminal.lines[0].wrapped);
+        assert!(!terminal.lines[1].wrapped);
+        // Selection across a soft wrap does not insert a newline.
+        assert_eq!(
+            terminal.selected_text(Some(((0, 0), (2, 2)))).as_deref(),
+            Some("abcdefghijklmno\nend")
+        );
+
+        // Narrow to 5 columns: "abcdefghijklmno" wraps into 3 rows, "end" on row 3.
+        terminal.resize(5, 4);
+        assert_eq!(row_text(&terminal, 0), "abcde");
+        assert_eq!(row_text(&terminal, 1), "fghij");
+        assert_eq!(row_text(&terminal, 2), "klmno");
+        assert_eq!(row_text(&terminal, 3), "end");
+        assert_eq!(terminal.cursor, (3, 3));
+
+        // Widen to 20 columns: unwraps back onto a single row!
+        terminal.resize(20, 4);
+        assert_eq!(row_text(&terminal, 0), "abcdefghijklmno");
+        assert_eq!(row_text(&terminal, 1), "end");
+        assert!(!terminal.lines[0].wrapped);
+        assert_eq!(terminal.cursor, (3, 1));
     }
 }

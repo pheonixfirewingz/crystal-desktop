@@ -1220,6 +1220,46 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
     Some((sum / count.max(1) as f64) as f32)
 }
 
+/// Writes a raw XRGB8888 capture (8-byte LE width/height header + pixel bytes)
+/// for `crystal-shell`'s Screenshot and ScreenCast portals. The destination
+/// path must live inside `XDG_RUNTIME_DIR`.
+fn write_shell_capture(
+    path: &std::path::Path,
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "XDG_RUNTIME_DIR unset")
+        })?;
+    if !path.starts_with(&runtime_dir)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "capture path must be inside XDG_RUNTIME_DIR",
+        ));
+    }
+    let tmp = path.with_extension("tmp");
+    let file = std::fs::File::create(&tmp)?;
+    let _ = crystal_sys::fs::set_mode(&tmp, 0o600);
+    let mut writer = std::io::BufWriter::new(file);
+    writer.write_all(&width.to_le_bytes())?;
+    writer.write_all(&height.to_le_bytes())?;
+    for &pixel in pixels {
+        writer.write_all(&pixel.to_le_bytes())?;
+    }
+    writer.flush()?;
+    drop(writer);
+    std::fs::rename(&tmp, path)
+}
+
 /// Runs the desktop on `backend` until it closes. The loop sleeps in one
 /// `poll` on the backend, the inner server, config changes, and the shell;
 /// it never wakes on a timer unless a deadline (capture, shell restart,
@@ -1918,6 +1958,26 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 // producing a frame: release it once no flip is in flight.
                 presented_generation = layers_generation;
                 inner.release_buffers(presented_generation);
+            }
+            if inner.has_capture_requests() {
+                let requests = inner.take_capture_requests();
+                let (width, height) = backend.size();
+                let pixels = backend.framebuffer();
+                for (id, path_str) in requests {
+                    let status = match write_shell_capture(
+                        std::path::Path::new(&path_str),
+                        pixels,
+                        width,
+                        height,
+                    ) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!("crystal-comp: shell capture failed: {error}");
+                            1
+                        }
+                    };
+                    inner.complete_capture(id, width, height, status);
+                }
             }
             if transition.is_fading() && !backend.frame_pending() && backend.output_active() {
                 transition_tick_at = Some(last_presented + frame_interval);

@@ -7,22 +7,19 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Crystal
 export XDG_SESSION_DESKTOP=crystal
 export NO_AT_BRIDGE=1
-export GTK_USE_PORTAL=0
-unset WAYLAND_DISPLAY DISPLAY
+unset WAYLAND_DISPLAY DISPLAY GTK_USE_PORTAL
 : "${DBUS_SESSION_BUS_ADDRESS:=unix:path=${XDG_RUNTIME_DIR:?}/bus}"
 export DBUS_SESSION_BUS_ADDRESS
 
-# Keep only D-Bus and PipeWire/PulseAudio active in systemd --user during a
-# Crystal session; prevent GTK/portal/gvfs/keyring/a11y helpers from waking via
-# D-Bus or socket activation while XDG_CURRENT_DESKTOP=Crystal.
+# Keep only D-Bus, PipeWire/PulseAudio, and on-demand Flatpak/portal helpers
+# active in systemd --user during a Crystal session; prevent unrelated
+# desktop/keyring/a11y helpers from waking via D-Bus or socket activation while
+# XDG_CURRENT_DESKTOP=Crystal.
 CRYSTAL_STOP_UNITS="
 at-spi-dbus-bus.service
 blueman-applet.service
 blueman-manager.service
 dconf.service
-flatpak-oci-authenticator.service
-flatpak-portal.service
-flatpak-session-helper.service
 glib-pacrunner.service
 gnome-keyring-daemon.service
 gvfs-metadata.service
@@ -32,16 +29,20 @@ mako.service
 p11-kit-server.service
 tinysparql-xdg-portal-3.service
 xdg-desktop-portal-hyprland.service
-xdg-document-portal.service
 xfconfd.service
 "
-# D-Bus activated only when an app asks, so they cost nothing while idle:
-# the settings portal (crystal-shell's look for GTK/Qt/Electron), the
-# permission store (Refract › Privacy), and GVFS (network shares in Lattice).
+# D-Bus/socket-activated only when an app asks, so they cost nothing while idle:
+# Flatpak and document portals (Bazaar and sandboxed apps), desktop portals
+# (crystal-shell's portals and GTK fallback), the permission store (Refract ›
+# Privacy), and GVFS (network shares in Lattice).
 CRYSTAL_ALLOW_UNITS="
+flatpak-oci-authenticator.service
+flatpak-portal.service
+flatpak-session-helper.service
 gvfs-daemon.service
 xdg-desktop-portal-gtk.service
 xdg-desktop-portal.service
+xdg-document-portal.service
 xdg-permission-store.service
 "
 CRYSTAL_STOP_SOCKETS="
@@ -75,8 +76,8 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user set-environment \
         XDG_CURRENT_DESKTOP=Crystal \
         XDG_SESSION_DESKTOP=crystal \
-        NO_AT_BRIDGE=1 \
-        GTK_USE_PORTAL=0 >/dev/null 2>&1 || true
+        NO_AT_BRIDGE=1 >/dev/null 2>&1 || true
+    systemctl --user unset-environment GTK_USE_PORTAL >/dev/null 2>&1 || true
     # Stop active non-Crystal user services in the background so crystal-comp
     # takes the display immediately instead of stalling the login transition.
     (
@@ -128,8 +129,7 @@ cleanup_session() {
         systemctl --user unset-environment \
             XDG_CURRENT_DESKTOP \
             XDG_SESSION_DESKTOP \
-            NO_AT_BRIDGE \
-            GTK_USE_PORTAL >/dev/null 2>&1 || true
+            NO_AT_BRIDGE >/dev/null 2>&1 || true
         # Restore sockets for non-Crystal sessions (e.g. Hyprland).
         # shellcheck disable=SC2086
         systemctl --user start $CRYSTAL_STOP_SOCKETS >/dev/null 2>&1 || true

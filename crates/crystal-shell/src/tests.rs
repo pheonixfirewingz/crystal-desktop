@@ -34,10 +34,17 @@ fn test_shell(name: &str) -> Shell {
     status.date = "Thu 19 Nov".into();
     Shell {
         portal: None,
+        polkit: None,
+        polkit_modal: None,
+        portal_dialog: None,
+        modal_mapped: false,
+        portal_notif_ids: HashMap::new(),
+        next_portal_notif_id: 0x8000_0000,
         theme_tokens: None,
         exported_look: None,
         config,
         config_watcher,
+        apps_watcher: None,
         config_error: None,
         applied_quick,
         deterministic: true,

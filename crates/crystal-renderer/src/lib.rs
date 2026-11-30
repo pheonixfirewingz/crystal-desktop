@@ -1,15 +1,19 @@
 //! Deterministic premultiplied-ARGB software rendering.
 
+pub mod bidi;
 pub mod color;
+mod color_glyph;
 mod font;
 mod glass;
 mod image;
 mod path;
 mod shape;
+pub mod shaper;
 mod theme;
+pub use bidi::{BaseDirection, BidiInfo, VisualRun};
 pub use font::{
     FontBytes, FontFace, FontMeasure, FontMetrics, GLYPH_CACHE_BUDGET, PositionedGlyph,
-    SoftwareFont, TextRun, default_font_path, default_mono_font_path,
+    SoftwareFont, TextRun, default_fallback_font_paths, default_font_path, default_mono_font_path,
 };
 pub use glass::{
     DEFAULT_BLUR_RADIUS, DEFAULT_SATURATION, GLASS_SHADOW_BLUR, GLASS_SHADOW_OFFSET,
@@ -24,6 +28,7 @@ pub use path::{
     AlphaMask, CornerRadii, FLATTEN_TOLERANCE, InnerStroke, Path, PathFiller, Transform2D,
 };
 pub use shape::icon;
+pub use shaper::Script;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 pub use theme::{

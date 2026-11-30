@@ -87,10 +87,15 @@ pub struct Interaction<Msg> {
     pub secondary: Option<Msg>,
     /// Middle-button click.
     pub middle: Option<Msg>,
+    /// Middle-button click with node-local logical coordinates.
+    pub middle_at: Option<fn(Point) -> Msg>,
     /// Wheel up (or left) and down (or right) by one notch.
     pub scroll_position: Option<fn(f32) -> Msg>,
     pub scroll_up: Option<Msg>,
     pub scroll_down: Option<Msg>,
+    /// Wheel up/down delivering node-local logical coordinates.
+    pub scroll_up_at: Option<fn(Point) -> Msg>,
+    pub scroll_down_at: Option<fn(Point) -> Msg>,
     /// Primary-button drag: called with the horizontal position inside the
     /// node as a fraction (0–1) on press and on every motion while held.
     pub drag: Option<fn(f32) -> Msg>,
@@ -123,9 +128,12 @@ impl<Msg> Default for Interaction<Msg> {
             long_press: None,
             secondary: None,
             middle: None,
+            middle_at: None,
             scroll_position: None,
             scroll_up: None,
             scroll_down: None,
+            scroll_up_at: None,
+            scroll_down_at: None,
             drag: None,
             drag_end: None,
             hover: None,
@@ -148,9 +156,12 @@ impl<Msg: Clone> Interaction<Msg> {
             long_press: self.long_press.clone().or(base.long_press),
             secondary: self.secondary.clone().or(base.secondary),
             middle: self.middle.clone().or(base.middle),
+            middle_at: self.middle_at.or(base.middle_at),
             scroll_position: self.scroll_position.or(base.scroll_position),
             scroll_up: self.scroll_up.clone().or(base.scroll_up),
             scroll_down: self.scroll_down.clone().or(base.scroll_down),
+            scroll_up_at: self.scroll_up_at.or(base.scroll_up_at),
+            scroll_down_at: self.scroll_down_at.or(base.scroll_down_at),
             drag: self.drag.or(base.drag),
             drag_end: self.drag_end.clone().or(base.drag_end),
             hover: self.hover.clone().or(base.hover),

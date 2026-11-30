@@ -174,6 +174,11 @@ pub mod fs {
         Ok(resolved)
     }
 
+    pub fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
+        use std::os::fd::AsRawFd;
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+    }
+
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
         use super::ffi;
         use std::ffi::CString;
@@ -1017,13 +1022,17 @@ pub mod watch {
     }
 
     impl DirectoryWatcher {
-        pub fn new(directory: &Path) -> io::Result<Self> {
-            let directory = CString::new(directory.as_os_str().as_encoded_bytes())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        pub fn empty() -> io::Result<Self> {
             // SAFETY: inotify_init1 has no pointer arguments and returns a new fd.
             let fd = unsafe { ffi::inotify_init1(ffi::O_NONBLOCK | ffi::O_CLOEXEC) }?;
             // SAFETY: fd is uniquely owned after successful inotify_init1.
             let file = unsafe { File::from_raw_fd(fd) };
+            Ok(Self { file })
+        }
+
+        pub fn add(&self, directory: &Path) -> io::Result<()> {
+            let directory = CString::new(directory.as_os_str().as_encoded_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
             let mask = ffi::IN_CLOSE_WRITE
                 | ffi::IN_MOVED_TO
                 | ffi::IN_CREATE
@@ -1032,9 +1041,16 @@ pub mod watch {
                 | ffi::IN_MOVE_SELF
                 | ffi::IN_MOVED_FROM
                 | ffi::IN_ATTRIB;
+            use std::os::fd::AsRawFd;
             // SAFETY: fd is live and directory is a valid NUL-terminated pathname.
-            unsafe { ffi::inotify_add_watch(fd, directory.as_ptr(), mask) }?;
-            Ok(Self { file })
+            unsafe { ffi::inotify_add_watch(self.file.as_raw_fd(), directory.as_ptr(), mask) }?;
+            Ok(())
+        }
+
+        pub fn new(directory: &Path) -> io::Result<Self> {
+            let watcher = Self::empty()?;
+            watcher.add(directory)?;
+            Ok(watcher)
         }
 
         /// Drains pending events and reports whether any arrived.

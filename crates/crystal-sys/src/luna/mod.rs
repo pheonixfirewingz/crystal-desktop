@@ -90,6 +90,11 @@ pub mod fs {
         luna_gap!("change a file's owner")
     }
 
+    pub fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
+        let _ = fd;
+        luna_gap!("resolving an open file handle to its filesystem path")
+    }
+
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<crate::fs::FsSpace> {
         luna_gap!("filesystem capacity query (statvfs)")
     }
@@ -290,6 +295,16 @@ pub mod pty {
             argv: &[&CStr],
             environment: &[(&CStr, &CStr)],
         ) -> io::Result<Self> {
+            Self::spawn_in_dir(program, argv, environment, None)
+        }
+
+        pub fn spawn_in_dir(
+            program: &CStr,
+            argv: &[&CStr],
+            environment: &[(&CStr, &CStr)],
+            cwd: Option<&std::path::Path>,
+        ) -> io::Result<Self> {
+            let _ = cwd;
             luna_gap!("PTY pair creation, setsid, TASK_CREATE, and controlling-terminal assignment")
         }
 
@@ -332,7 +347,17 @@ pub mod watch {
     }
 
     impl DirectoryWatcher {
+        pub fn empty() -> io::Result<Self> {
+            luna_gap!("an empty directory change-notification object registrable in WAIT_SET")
+        }
+
+        pub fn add(&self, directory: &Path) -> io::Result<()> {
+            let _ = directory;
+            luna_gap!("adding a watched directory to a directory change-notification object")
+        }
+
         pub fn new(directory: &Path) -> io::Result<Self> {
+            let _ = directory;
             luna_gap!("a directory change-notification object registrable in WAIT_SET")
         }
 

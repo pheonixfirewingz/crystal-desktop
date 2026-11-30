@@ -774,6 +774,7 @@ impl InputState {
                     messages.extend(tree.secondary_at_msg(target, pos));
                 } else {
                     messages.extend(tree.middle_msg(target));
+                    messages.extend(tree.middle_at_msg(target, pos));
                 }
             }
             if press_btn == button && button == PointerButton::Left && !was_long_pressed {

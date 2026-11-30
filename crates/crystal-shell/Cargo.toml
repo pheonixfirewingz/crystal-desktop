@@ -11,6 +11,7 @@ crystal-config = { path = "../crystal-config" }
 crystal-renderer = { path = "../crystal-renderer" }
 crystal-wayland = { path = "../crystal-wayland" }
 crystal-ui = { path = "../crystal-ui" }
+png.workspace = true
 
 [dev-dependencies]
 crystal-protocol-gen = { path = "../crystal-protocol-gen" }

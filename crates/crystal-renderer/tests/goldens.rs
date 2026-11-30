@@ -336,8 +336,10 @@ fn verify_font_matches_old_supersampler(
                 descender: run.descender,
                 line_height: run.line_height,
                 width: positioned.advance,
+                rtl: false,
                 glyphs: vec![crystal_renderer::PositionedGlyph {
                     glyph_id: positioned.glyph_id,
+                    font_index: positioned.font_index,
                     x: 0,
                     y: 0,
                     advance: positioned.advance,

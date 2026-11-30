@@ -139,6 +139,11 @@ pub mod fs {
     }
 
     /// Queries capacity statistics for the filesystem containing `path`.
+    /// Resolves an open file descriptor to its canonical filesystem path.
+    pub fn fd_path(fd: crate::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
+        crate::platform::fs::fd_path(fd)
+    }
+
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<FsSpace> {
         crate::platform::fs::statvfs(path)
     }
@@ -2043,6 +2048,7 @@ mod parity {
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
             let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
+            let _: fn(crate::fd::BorrowedFd<'_>) -> io::Result<std::path::PathBuf> = b::fs::fd_path;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
             let _: usize = b::net::MAX_RECV_FDS;
             let _: fn(&UnixStream, &[u8]) -> io::Result<usize> = b::net::send;
@@ -2074,6 +2080,10 @@ mod parity {
             let _: fn(&b::pty::Pty, u16, u16, u16, u16) -> io::Result<()> = b::pty::Pty::resize;
             let _: fn(b::pty::Pty) -> io::Result<i32> = b::pty::Pty::wait;
             let _: fn(&b::pty::Pty) -> io::Result<OwnedFd> = b::pty::Pty::exit_notifier;
+            let _: fn() -> io::Result<b::watch::DirectoryWatcher> =
+                b::watch::DirectoryWatcher::empty;
+            let _: fn(&b::watch::DirectoryWatcher, &Path) -> io::Result<()> =
+                b::watch::DirectoryWatcher::add;
             let _: fn(&Path) -> io::Result<b::watch::DirectoryWatcher> =
                 b::watch::DirectoryWatcher::new;
             let _: fn(&mut b::watch::DirectoryWatcher) -> io::Result<bool> =

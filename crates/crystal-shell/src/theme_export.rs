@@ -20,17 +20,10 @@
 
 use crystal_config::Config;
 use crystal_renderer::{Side, Tokens};
-use crystal_sys::fd::AsFd;
-use crystal_sys::poll::{PollFd, Waker};
-use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
+use crystal_ui::dbus::Value;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-const PORTAL_NAME: &str = "org.freedesktop.impl.portal.desktop.crystal";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const SETTINGS: &str = "org.freedesktop.impl.portal.Settings";
-const APPEARANCE: &str = "org.freedesktop.appearance";
 const MARKER: &str = "# Managed by Crystal (crystal-shell theme export).";
 
 /// What apps are told about Crystal's look.
@@ -79,7 +72,7 @@ impl Look {
     }
 
     /// The portal's `org.freedesktop.appearance` values.
-    fn appearance(&self) -> Vec<(&'static str, Value)> {
+    pub(crate) fn appearance(&self) -> Vec<(&'static str, Value)> {
         let (r, g, b) = self.rgb();
         vec![
             ("color-scheme", Value::U32(if self.dark { 1 } else { 2 })),
@@ -265,166 +258,10 @@ pub fn wants(namespaces: &[String], namespace: &str) -> bool {
             })
 }
 
-fn answer(bus: &mut Bus, call: &Message, look: &Look) -> io::Result<()> {
-    if call.path != PORTAL_PATH {
-        return bus.reply_error(
-            call,
-            "org.freedesktop.DBus.Error.UnknownObject",
-            "No such object",
-        );
-    }
-    match (call.interface.as_str(), call.member.as_str()) {
-        (SETTINGS, "ReadAll") => {
-            let namespaces: Vec<String> = call
-                .args
-                .first()
-                .map(|list| {
-                    list.items()
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut entries = Vec::new();
-            if wants(&namespaces, APPEARANCE) {
-                entries.push((Value::str(APPEARANCE), Value::properties(look.appearance())));
-            }
-            bus.reply(
-                call,
-                &[Value::Dict {
-                    key: "s".into(),
-                    value: "a{sv}".into(),
-                    entries,
-                }],
-            )
-        }
-        (SETTINGS, "Read") => {
-            let namespace = call
-                .args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let key = call.args.get(1).and_then(Value::as_str).unwrap_or_default();
-            match look
-                .appearance()
-                .into_iter()
-                .find(|(name, _)| namespace == APPEARANCE && *name == key)
-            {
-                Some((_, value)) => bus.reply(call, &[Value::variant(value)]),
-                None => bus.reply_error(
-                    call,
-                    "org.freedesktop.portal.Error.NotFound",
-                    "Requested setting not found",
-                ),
-            }
-        }
-        ("org.freedesktop.DBus.Properties", "Get") => {
-            bus.reply(call, &[Value::variant(Value::U32(1))])
-        }
-        ("org.freedesktop.DBus.Peer", "Ping") => bus.reply(call, &[]),
-        _ => bus.reply_error(
-            call,
-            "org.freedesktop.DBus.Error.UnknownMethod",
-            "Unknown method",
-        ),
-    }
-}
-
-/// The settings portal backend, on its own thread.
-pub struct Portal {
-    look: Arc<Mutex<Option<Look>>>,
-    waker: Arc<Waker>,
-}
-
-impl Portal {
-    /// Takes the backend's bus name and serves it until the shell exits.
-    pub fn start() -> Option<Self> {
-        let look = Arc::new(Mutex::new(None::<Look>));
-        let waker = Arc::new(Waker::new().ok()?);
-        let (shared, wake) = (Arc::clone(&look), Arc::clone(&waker));
-        std::thread::Builder::new()
-            .name("shell-settings-portal".into())
-            .spawn(move || {
-                let Ok(mut bus) = Bus::open(BusKind::Session) else {
-                    return;
-                };
-                // Replace a stale owner (a crashed shell's), never queue.
-                if bus.request_name(PORTAL_NAME, 0x2 | 0x4).is_err() {
-                    return;
-                }
-                let mut sent: Option<Look> = None;
-                loop {
-                    let (bus_ready, woken) = {
-                        let mut fds = [
-                            PollFd::readable(bus.as_fd()),
-                            PollFd::readable(wake.as_fd()),
-                        ];
-                        if crystal_sys::poll::wait(&mut fds, None).is_err() {
-                            return;
-                        }
-                        (fds[0].is_ready(), fds[1].is_ready())
-                    };
-                    let current = shared.lock().ok().and_then(|look| look.clone());
-                    if woken {
-                        let _ = wake.drain();
-                        if let Some(look) = &current
-                            && sent.as_ref() != Some(look)
-                        {
-                            let old = sent.as_ref().map(Look::appearance).unwrap_or_default();
-                            for (key, value) in look.appearance() {
-                                if old.iter().any(|(k, v)| *k == key && *v == value) {
-                                    continue;
-                                }
-                                let _ = bus.signal(
-                                    PORTAL_PATH,
-                                    SETTINGS,
-                                    "SettingChanged",
-                                    &[
-                                        Value::str(APPEARANCE),
-                                        Value::str(key),
-                                        Value::variant(value),
-                                    ],
-                                );
-                            }
-                            sent = Some(look.clone());
-                        }
-                    }
-                    if bus_ready {
-                        let Ok(messages) = bus.receive() else {
-                            return;
-                        };
-                        let look = current.unwrap_or(Look {
-                            dark: false,
-                            accent: 0x2f7cf0,
-                            contrast: false,
-                            cursor_theme: "Adwaita".into(),
-                            cursor_size: 24,
-                        });
-                        for message in messages {
-                            if message.kind == Some(Kind::Call) {
-                                let _ = answer(&mut bus, &message, &look);
-                            }
-                        }
-                    }
-                }
-            })
-            .ok()?;
-        Some(Self { look, waker })
-    }
-
-    pub fn update(&self, look: &Look) {
-        if let Ok(mut slot) = self.look.lock()
-            && slot.as_ref() != Some(look)
-        {
-            *slot = Some(look.clone());
-            self.waker.wake();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    const APPEARANCE: &str = "org.freedesktop.appearance";
 
     #[test]
     fn edits_ini_sections_in_place() {

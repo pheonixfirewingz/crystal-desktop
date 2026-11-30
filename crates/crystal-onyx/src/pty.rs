@@ -6,6 +6,7 @@ use crystal_ui::event::Modifiers;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::Path;
 
 /// Child shell attached to a Linux/LunaOS PTY master descriptor.
 pub struct Pty {
@@ -19,6 +20,7 @@ impl Pty {
         pixel_width: u16,
         pixel_height: u16,
         command: Option<&str>,
+        cwd: Option<&Path>,
     ) -> io::Result<Self> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let shell = CString::new(shell)
@@ -33,7 +35,7 @@ impl Pty {
         };
         let environment = [(c"TERM", c"xterm-256color"), (c"COLORTERM", c"truecolor")];
         let mut pty = Self {
-            session: crystal_sys::pty::Pty::spawn(&shell, &argv, &environment)?,
+            session: crystal_sys::pty::Pty::spawn_in_dir(&shell, &argv, &environment, cwd)?,
         };
         pty.resize(columns, rows, pixel_width, pixel_height)?;
         Ok(pty)
@@ -73,6 +75,7 @@ impl Session {
         pixel_width: u16,
         pixel_height: u16,
         command: Option<&str>,
+        cwd: Option<&Path>,
     ) -> io::Result<Self> {
         Ok(Self {
             id,
@@ -82,6 +85,7 @@ impl Session {
                 pixel_width,
                 pixel_height,
                 command,
+                cwd,
             )?),
             terminal: Terminal::new(columns, rows),
         })
@@ -370,7 +374,7 @@ mod tests {
 
     #[test]
     fn pty_runs_the_configured_shell_and_carries_output() {
-        let pty = Pty::spawn(80, 24, 640, 384, None).unwrap();
+        let pty = Pty::spawn(80, 24, 640, 384, None, None).unwrap();
         pty.master()
             .write_all(b"printf 'ONYX_PTY_OK\\n'; exit\n")
             .unwrap();

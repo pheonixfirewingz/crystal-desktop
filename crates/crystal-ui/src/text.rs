@@ -187,6 +187,7 @@ impl TextStyle {
             match self.face {
                 FontFace::Ui => 0,
                 FontFace::Mono => 1,
+                FontFace::MonoItalic => 2,
             },
             self.size.to_bits(),
             match self.weight {
@@ -558,10 +559,12 @@ impl TextEngine {
             if line_bottom <= clip_top || line_top >= clip_bottom {
                 continue;
             }
-            let x = match align {
-                TextAlign::Start => rect_px.x,
-                TextAlign::Center => rect_px.x + ((rect_px.width as i32 - line.width_px) / 2),
-                TextAlign::End => rect_px.x + (rect_px.width as i32 - line.width_px),
+            let x = match (align, line.run.rtl) {
+                (TextAlign::Start, false) | (TextAlign::End, true) => rect_px.x,
+                (TextAlign::Center, _) => rect_px.x + ((rect_px.width as i32 - line.width_px) / 2),
+                (TextAlign::End, false) | (TextAlign::Start, true) => {
+                    rect_px.x + (rect_px.width as i32 - line.width_px)
+                }
             };
             let vertical_pad = ((layout.line_height_px - line.run.line_height) / 2).max(0);
             self.font

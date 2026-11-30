@@ -94,6 +94,32 @@
     </request>
     <request name="clipboard_clear"/>
     <request name="lock"/>
+    <request name="set_portal_inhibit">
+      <description summary="report active XDG portal idle/suspend inhibition">
+        Non-zero while any org.freedesktop.impl.portal.Inhibit request holds
+        an idle or suspend inhibitor.
+      </description>
+      <arg name="inhibited" type="uint"/>
+    </request>
+    <request name="request_capture">
+      <description summary="capture the current composited framebuffer">
+        Writes an 8-byte little-endian (width, height) header followed by raw
+        XRGB8888 pixels to path (inside XDG_RUNTIME_DIR) and emits capture_done.
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="path" type="string"/>
+    </request>
+    <request name="register_shortcut">
+      <description summary="register a global shortcut for org.freedesktop.impl.portal.GlobalShortcuts">
+        mods is a bitmask: 1=Shift, 2=Ctrl, 4=Alt, 8=Super. key is an evdev keycode.
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="mods" type="uint"/>
+      <arg name="key" type="uint"/>
+    </request>
+    <request name="unregister_shortcut">
+      <arg name="id" type="uint"/>
+    </request>
     <event name="windows_clear"/>
     <event name="window">
       <arg name="client_lo" type="uint"/>
@@ -192,6 +218,20 @@
       </description>
       <arg name="active" type="uint"/>
       <arg name="kinds" type="uint"/>
+    </event>
+    <event name="capture_done">
+      <description summary="completion of a request_capture call">
+        status is 0 on success, non-zero on failure.
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="status" type="uint"/>
+    </event>
+    <event name="shortcut_triggered">
+      <description summary="a registered portal global shortcut was pressed or released"/>
+      <arg name="id" type="uint"/>
+      <arg name="pressed" type="uint"/>
     </event>
   </interface>
 </protocol>

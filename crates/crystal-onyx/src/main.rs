@@ -52,12 +52,13 @@ enum Msg {
     CloseTab(usize),
     HoverTab(Option<usize>),
     NewTab,
-    ScrollUp,
-    ScrollDown,
+    ScrollUp(Point),
+    ScrollDown(Point),
     ScrollTo(f32),
     PointerDown(Point),
     PointerDrag(Point),
     PointerUp(Point),
+    MiddleClick(Point),
     OpenMenu(Point),
     MenuCopy,
     MenuPaste,
@@ -65,6 +66,31 @@ enum Msg {
     FindPrev,
     FindNext,
     FindClose,
+}
+
+/// Validates and opens an OSC 8 hyperlink URI with the configured opener.
+fn is_safe_hyperlink(uri: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = uri.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("file://")
+}
+
+fn open_hyperlink(uri: &str) {
+    if !is_safe_hyperlink(uri) {
+        return;
+    }
+    let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
+    let _ = std::process::Command::new(opener)
+        .arg(uri)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Paste text as a terminal sends it: newlines become CR, and in bracketed
@@ -155,7 +181,15 @@ impl OnyxApp {
         for _ in 0..initial_tabs {
             let id = next_session_id;
             next_session_id += 1;
-            sessions.push(Session::new(id, 90, 24, 720, 456, command.as_deref())?);
+            sessions.push(Session::new(
+                id,
+                90,
+                24,
+                720,
+                456,
+                command.as_deref(),
+                None,
+            )?);
         }
         let (config, config_watcher) = match crystal_config::config_path() {
             Ok(path) => match ConfigStore::open_resilient(path) {
@@ -260,8 +294,19 @@ impl OnyxApp {
             .min(u16::MAX as u32) as u16;
         let id = self.next_session_id;
         self.next_session_id += 1;
-        let Ok(session) = Session::new(id, cols, rows, phys_w, phys_h, self.command.as_deref())
-        else {
+        let cwd = self
+            .sessions
+            .get(self.active)
+            .and_then(|s| s.terminal.cwd.clone());
+        let Ok(session) = Session::new(
+            id,
+            cols,
+            rows,
+            phys_w,
+            phys_h,
+            self.command.as_deref(),
+            cwd.as_deref(),
+        ) else {
             return Redraw::None;
         };
         let was_single = self.sessions.len() == 1;
@@ -883,6 +928,8 @@ impl App for OnyxApp {
             .on_pointer_down(Msg::PointerDown)
             .on_pointer_drag(Msg::PointerDrag)
             .on_pointer_up(Msg::PointerUp)
+            .on_middle_at(Msg::MiddleClick)
+            .on_scroll_at(Msg::ScrollUp, Msg::ScrollDown)
             .on_secondary_at(Msg::OpenMenu)
             .on_long_press_at(Msg::OpenMenu);
 
@@ -902,7 +949,6 @@ impl App for OnyxApp {
         let body_stack = Node::stack(Stack::new(vec![grid_node, scrollbar_node]))
             .grow(1.0)
             .fill_width()
-            .on_scroll(Msg::ScrollUp, Msg::ScrollDown)
             .key("grid_stack");
 
         let mut children = Vec::with_capacity(3);
@@ -1012,16 +1058,25 @@ impl App for OnyxApp {
                 self.close_menu(cx);
                 self.add_tab()
             }
-            Msg::ScrollUp => {
+            Msg::ScrollUp(local) => {
                 self.close_menu(cx);
+                let shift = cx.modifiers().shift;
                 let session = &mut self.sessions[self.active];
-                let (col, row) = self.last_mouse_cell.unwrap_or((0, 0));
-                if let Some(bytes) = session.terminal.encode_mouse(64, col, row, true) {
+                let (col, row) = hit_test_cell(
+                    local,
+                    self.cell_size,
+                    session.terminal.columns,
+                    session.terminal.rows,
+                )
+                .or(self.last_mouse_cell)
+                .unwrap_or((0, 0));
+                if !shift && let Some(bytes) = session.terminal.encode_mouse(64, col, row, true) {
+                    self.last_mouse_cell = Some((col, row));
                     if let Some(pty) = session.pty.as_ref() {
                         let _ = pty.master().write_all(&bytes);
                     }
                     Redraw::None
-                } else if session.terminal.on_alt_screen() {
+                } else if !shift && session.terminal.on_alt_screen() {
                     let bytes: &[u8] = if session.terminal.application_cursor_keys {
                         b"\x1bOA"
                     } else {
@@ -1038,16 +1093,25 @@ impl App for OnyxApp {
                     Redraw::None
                 }
             }
-            Msg::ScrollDown => {
+            Msg::ScrollDown(local) => {
                 self.close_menu(cx);
+                let shift = cx.modifiers().shift;
                 let session = &mut self.sessions[self.active];
-                let (col, row) = self.last_mouse_cell.unwrap_or((0, 0));
-                if let Some(bytes) = session.terminal.encode_mouse(65, col, row, true) {
+                let (col, row) = hit_test_cell(
+                    local,
+                    self.cell_size,
+                    session.terminal.columns,
+                    session.terminal.rows,
+                )
+                .or(self.last_mouse_cell)
+                .unwrap_or((0, 0));
+                if !shift && let Some(bytes) = session.terminal.encode_mouse(65, col, row, true) {
+                    self.last_mouse_cell = Some((col, row));
                     if let Some(pty) = session.pty.as_ref() {
                         let _ = pty.master().write_all(&bytes);
                     }
                     Redraw::None
-                } else if session.terminal.on_alt_screen() {
+                } else if !shift && session.terminal.on_alt_screen() {
                     let bytes: &[u8] = if session.terminal.application_cursor_keys {
                         b"\x1bOB"
                     } else {
@@ -1077,12 +1141,25 @@ impl App for OnyxApp {
             }
             Msg::PointerDown(local) => {
                 self.close_menu(cx);
+                let mods = cx.modifiers();
                 let session = &self.sessions[self.active];
                 let term = &session.terminal;
                 if let Some((col, row)) =
                     hit_test_cell(local, self.cell_size, term.columns, term.rows)
                 {
-                    if let Some(bytes) = term.encode_mouse(0, col, row, true) {
+                    let abs_line = term.top_abs_line() + row as u64;
+                    if mods.ctrl
+                        && !mods.shift
+                        && let Some(uri) = term.hyperlink_at_abs(abs_line, col)
+                    {
+                        open_hyperlink(uri);
+                        self.selecting = false;
+                        self.mouse_button_down = false;
+                        return Redraw::None;
+                    }
+                    if !mods.shift
+                        && let Some(bytes) = term.encode_mouse(0, col, row, true)
+                    {
                         if let Some(pty) = session.pty.as_ref() {
                             let _ = pty.master().write_all(&bytes);
                         }
@@ -1091,12 +1168,13 @@ impl App for OnyxApp {
                         self.last_mouse_cell = Some((col, row));
                         return Redraw::None;
                     }
-                    let abs_line = term.top_abs_line() + row as u64;
                     self.selection = Some(((abs_line, col), (abs_line, col)));
                     self.selecting = true;
+                    self.mouse_button_down = false;
                     Redraw::View
                 } else if self.selection.take().is_some() {
                     self.selecting = false;
+                    self.mouse_button_down = false;
                     Redraw::View
                 } else {
                     Redraw::None
@@ -1138,9 +1216,10 @@ impl App for OnyxApp {
             }
             Msg::PointerUp(local) => {
                 let was_selecting = self.selecting;
+                let was_mouse_down = self.mouse_button_down;
                 self.selecting = false;
                 self.mouse_button_down = false;
-                if !was_selecting {
+                if !was_selecting && was_mouse_down {
                     let session = &self.sessions[self.active];
                     let term = &session.terminal;
                     if let Some((col, row)) =
@@ -1162,12 +1241,35 @@ impl App for OnyxApp {
                     Redraw::None
                 }
             }
+            Msg::MiddleClick(local) => {
+                self.close_menu(cx);
+                let shift = cx.modifiers().shift;
+                let session = &self.sessions[self.active];
+                let term = &session.terminal;
+                if !shift
+                    && term.mouse_reporting
+                    && let Some((col, row)) =
+                        hit_test_cell(local, self.cell_size, term.columns, term.rows)
+                    && let Some(mut bytes) = term.encode_mouse(1, col, row, true)
+                {
+                    bytes.extend(term.encode_mouse(1, col, row, false).unwrap_or_default());
+                    if let Some(pty) = session.pty.as_ref() {
+                        let _ = pty.master().write_all(&bytes);
+                    }
+                    self.last_mouse_cell = Some((col, row));
+                    return Redraw::None;
+                }
+                cx.request_clipboard();
+                Redraw::None
+            }
             Msg::OpenMenu(pos) => {
-                // An application that tracks the mouse gets the right button.
+                // An application that tracks the mouse gets the right button unless Shift is held.
+                let shift = cx.modifiers().shift;
                 let session = &self.sessions[self.active];
                 let term = &session.terminal;
                 let local = Point::new(pos.x, pos.y - self.tab_bar_offset());
-                if term.mouse_reporting
+                if !shift
+                    && term.mouse_reporting
                     && let Some((col, row)) =
                         hit_test_cell(local, self.cell_size, term.columns, term.rows)
                     && let Some(mut bytes) = term.encode_mouse(2, col, row, true)
@@ -1465,7 +1567,10 @@ mod tests {
         );
 
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
-        assert_eq!(app.update(Msg::ScrollUp, &mut cx), Redraw::View);
+        assert_eq!(
+            app.update(Msg::ScrollUp(Point::ZERO), &mut cx),
+            Redraw::View
+        );
         surface.render_app(&app);
         surface.advance(Duration::from_millis(90));
         surface.render_dirty();
@@ -1718,5 +1823,61 @@ mod tests {
         );
         assert_eq!(app.on_drag_leave(SurfaceId::PRIMARY, &mut cx), Redraw::View);
         assert!(!app.drag_over);
+    }
+
+    #[test]
+    fn wheel_position_middle_click_and_link_validation_work_with_mouse_reporting() {
+        let (mut surface, mut app) = make_host(760, 470, 0.12);
+        app.sessions[0]
+            .terminal
+            .feed(b"\x1b[?1000h\x1b[?1006hhello world");
+        surface.render_app(&app);
+
+        let grid_rect = surface
+            .surface
+            .tree
+            .rect_of(WidgetId::from_str("terminal_grid"))
+            .unwrap();
+        let x = grid_rect.x + GRID_PADDING.left + 3.5 * app.cell_size.width;
+        let y = grid_rect.y + GRID_PADDING.top + 1.5 * app.cell_size.height;
+        let local = Point::new(x - grid_rect.x, y - grid_rect.y);
+
+        // Wheel at (3, 1) delivers node-local coordinates and updates last_mouse_cell.
+        surface.pointer_move(x, y);
+        let scroll_msg = surface
+            .surface
+            .tree
+            .scroll_msg_at(Point::new(x, y), true)
+            .unwrap();
+        assert_eq!(scroll_msg, Msg::ScrollUp(local));
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(app.update(scroll_msg, &mut cx), Redraw::None);
+        assert_eq!(app.last_mouse_cell, Some((3, 1)));
+
+        // Middle-click emits Msg::MiddleClick(local) and reports button 1 when tracking.
+        surface.pointer_button(PointerButton::Middle, true);
+        let mid_msgs = surface.pointer_button(PointerButton::Middle, false);
+        assert_eq!(mid_msgs, vec![Msg::MiddleClick(local)]);
+        let mut mid_cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(
+            app.update(Msg::MiddleClick(local), &mut mid_cx),
+            Redraw::None
+        );
+        assert!(!mid_cx.clipboard_requested());
+
+        // Middle-click without mouse reporting requests clipboard paste.
+        app.sessions[0].terminal.feed(b"\x1b[?1000l");
+        let mut paste_cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_eq!(
+            app.update(Msg::MiddleClick(local), &mut paste_cx),
+            Redraw::None
+        );
+        assert!(paste_cx.clipboard_requested());
+
+        // Safe hyperlink scheme validation.
+        assert!(is_safe_hyperlink("https://example.com/a?b=1"));
+        assert!(is_safe_hyperlink("mailto:test@example.com"));
+        assert!(!is_safe_hyperlink("javascript:alert(1)"));
+        assert!(!is_safe_hyperlink(""));
     }
 }

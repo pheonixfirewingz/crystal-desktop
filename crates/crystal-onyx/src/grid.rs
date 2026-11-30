@@ -3,8 +3,8 @@
 //! per-row damage tracking.
 
 use crate::terminal::{
-    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_INVERSE, ATTR_STRIKE, ATTR_UNDERLINE, CursorShape,
-    DEFAULT_COLOR, SearchMatch, Terminal, VisibleRow, WIDE_SPACER,
+    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_INVERSE, ATTR_ITALIC, ATTR_STRIKE, ATTR_UNDERLINE,
+    CursorShape, SearchMatch, Terminal, VisibleRow, WIDE_SPACER,
 };
 use crystal_renderer::{Canvas, FontFace, Rect as RendererRect};
 use crystal_ui::event::Breakpoint;
@@ -245,7 +245,7 @@ impl CustomWidget for TerminalGrid {
 
         let mut row_chars: Vec<char> = Vec::with_capacity(self.columns);
         let mut match_flags: Vec<u8> = Vec::with_capacity(self.columns);
-        let mut glyph_runs: BTreeMap<(u32, bool), Vec<(i32, char)>> = BTreeMap::new();
+        let mut glyph_runs: BTreeMap<(u32, bool, bool), Vec<(i32, char)>> = BTreeMap::new();
 
         for (r, vrow) in self
             .visible_rows
@@ -291,11 +291,11 @@ impl CustomWidget for TerminalGrid {
                     let cell = vrow.cells.cell_at(col);
                     let is_cursor = block_cursor && self.cursor == Some((col, r));
                     let inverse = (cell.attrs & ATTR_INVERSE) != 0;
-                    let bg_idx = if inverse { cell.fg } else { cell.bg };
+                    let bg_term = if inverse { cell.fg } else { cell.bg };
                     if is_cursor {
                         Some(tokens.accent)
-                    } else if bg_idx != DEFAULT_COLOR {
-                        Some(ansi[(bg_idx & 15) as usize])
+                    } else if let Some(rgb) = bg_term.resolve(&ansi) {
+                        Some(rgb)
                     } else if inverse {
                         Some(tokens.text)
                     } else {
@@ -375,28 +375,32 @@ impl CustomWidget for TerminalGrid {
                 }
             }
 
-            // Pass 2: group non-space characters by (foreground, bold) and draw.
+            // Pass 2: group non-space characters by (foreground, bold, italic) and draw.
             glyph_runs.clear();
             for col in 0..self.columns {
                 let cell = vrow.cells.cell_at(col);
                 if cell.attrs & ATTR_HIDDEN != 0 {
                     continue;
                 }
-                let decorated = cell.attrs & (ATTR_UNDERLINE | ATTR_STRIKE) != 0;
+                let is_link = cell.hyperlink != 0;
+                let decorated = (cell.attrs & (ATTR_UNDERLINE | ATTR_STRIKE) != 0) || is_link;
                 if !decorated && (cell.character == ' ' || cell.character == WIDE_SPACER) {
                     continue;
                 }
                 let is_cursor = block_cursor && self.cursor == Some((col, r));
                 let inverse = (cell.attrs & ATTR_INVERSE) != 0;
                 let bold = (cell.attrs & ATTR_BOLD) != 0;
+                let italic = (cell.attrs & ATTR_ITALIC) != 0;
                 let dim = (cell.attrs & ATTR_DIM) != 0;
-                let fg_idx = if inverse { cell.bg } else { cell.fg };
+                let fg_term = if inverse { cell.bg } else { cell.fg };
                 let mut color = if is_cursor {
                     tokens.on_accent
-                } else if fg_idx == DEFAULT_COLOR {
-                    if inverse { tokens.window } else { tokens.text }
+                } else if let Some(rgb) = fg_term.resolve(&ansi) {
+                    rgb
+                } else if inverse {
+                    tokens.window
                 } else {
-                    ansi[(fg_idx & 15) as usize]
+                    tokens.text
                 };
                 if dim && !is_cursor {
                     color = with_alpha_factor(color, 0.65);
@@ -414,19 +418,40 @@ impl CustomWidget for TerminalGrid {
                         );
                     }
                 }
+                if is_link && (cell.attrs & ATTR_UNDERLINE) == 0 {
+                    let link_color = if is_cursor {
+                        tokens.on_accent
+                    } else {
+                        with_alpha_factor(color, 0.55)
+                    };
+                    canvas.blend(
+                        RendererRect {
+                            x: origin_x_px + col as i32 * cell_w_px,
+                            y: row_y_px + underline_px,
+                            width: cell_w_px as u32,
+                            height: line_px as u32,
+                        },
+                        link_color,
+                    );
+                }
                 if cell.character == ' ' || cell.character == WIDE_SPACER {
                     continue;
                 }
                 glyph_runs
-                    .entry((color, bold))
+                    .entry((color, bold, italic))
                     .or_default()
                     .push((col as i32, cell.character));
             }
 
-            for ((color, bold), span) in &glyph_runs {
+            for ((color, bold, italic), span) in &glyph_runs {
+                let face = if *italic {
+                    FontFace::MonoItalic
+                } else {
+                    FontFace::Mono
+                };
                 let run = text
                     .font_mut()
-                    .layout_mono_grid(span, cell_w_px, pixel_size);
+                    .layout_mono_grid_face(span, cell_w_px, face, pixel_size);
                 let vertical_pad = ((cell_h_px - run.line_height) / 2).max(0);
                 text.font_mut().draw_run(
                     canvas,

@@ -157,23 +157,9 @@ pub fn matching_apps(apps: &[AppEntry], query: &str) -> Vec<usize> {
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
-pub fn discover_apps() -> Vec<AppEntry> {
-    const MAX_APPS: usize = 256;
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_DESKTOP_FILE: u64 = 64 * 1024;
-    let mut apps = builtin_apps();
-    if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
-        return apps;
-    }
-    apps.push(AppEntry {
-        id: "crystal.quartz".into(),
-        name: "Quartz".into(),
-        kind: "Task Manager".into(),
-        command: vec!["crystal-quartz".into()],
-        icon: None,
-        terminal: false,
-        working_dir: None,
-    });
+/// Directories scanned for `.desktop` application entries, in XDG precedence order
+/// (including user and system Flatpak export directories).
+pub fn application_directories() -> Vec<std::path::PathBuf> {
     let mut directories = Vec::new();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
@@ -196,6 +182,27 @@ pub fn discover_apps() -> Vec<AppEntry> {
             directories.push(path);
         }
     }
+    directories
+}
+
+pub fn discover_apps() -> Vec<AppEntry> {
+    const MAX_APPS: usize = 256;
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_DESKTOP_FILE: u64 = 64 * 1024;
+    let mut apps = builtin_apps();
+    if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
+        return apps;
+    }
+    apps.push(AppEntry {
+        id: "crystal.quartz".into(),
+        name: "Quartz".into(),
+        kind: "Task Manager".into(),
+        command: vec!["crystal-quartz".into()],
+        icon: None,
+        terminal: false,
+        working_dir: None,
+    });
+    let directories = application_directories();
 
     let mut seen = std::collections::HashSet::new();
     let builtin = apps.len();

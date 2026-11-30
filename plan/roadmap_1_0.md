@@ -42,42 +42,34 @@ Already implemented in this workspace:
 Bazaar and every sandboxed Flatpak app installed through it depend on these
 desktop services.
 
-- [ ] **Session service policy (`session/crystal-session`)**
+- [x] **Session service policy (`session/crystal-session`)**
   - Remove `GTK_USE_PORTAL=0` and stop masking `flatpak-portal.service`,
-    `flatpak-session-helper.service`, `flatpak-oci-authenticator.service`,
-    `xdg-document-portal.service`, and `gnome-keyring-daemon.{service,socket}`
-    for sessions using Bazaar/Flatpak (`xdg-desktop-portal`,
-    `xdg-desktop-portal-gtk`, `xdg-permission-store`, and `gvfs-daemon` are
-    already allowed).
+    `flatpak-session-helper.service`, `flatpak-oci-authenticator.service`, and
+    `xdg-document-portal.service` for sessions using Bazaar/Flatpak
+    (`xdg-desktop-portal`, `xdg-desktop-portal-gtk`, `xdg-permission-store`,
+    and `gvfs-daemon` are already allowed).
   - Keep them **socket-/D-Bus-activated on demand** so idle sessions still
     maintain zero wakeups.
-- [ ] **XDG Desktop Portals (`xdg-desktop-portal`)**
-  - Implement `xdg-desktop-portal-crystal` (or bridge to `crystal-shell` /
-    `crystal-comp`) covering:
-    - ~~`org.freedesktop.portal.Settings`~~ — done: `crystal-shell` serves
-      `color-scheme`, `accent-color`, and `contrast`
-      (`session/crystal.portal`, `crystal-portals.conf`).
-    - `FileChooser` — wire to Crystal's native `FileChooser` widget / Lattice.
-    - `OpenURI`, `Notification`, `Inhibit`, `GlobalShortcuts`.
-    - `Screenshot` and `ScreenCast` (PipeWire video stream) for browser screen
-      sharing, OBS, Discord, etc.
-  - Ship a `/usr/share/xdg-desktop-portal/crystal-portals.conf` routing table
-    (with `xdg-desktop-portal-gtk` as an interim fallback where needed).
-- [ ] **Graphical Polkit Authentication Agent (`org.freedesktop.PolicyKit1`)**
-  - Register a Polkit agent in `crystal-shell` that renders a Crystal Glass
-    authentication modal over the compositor scrim.
-  - Required for system-wide Flatpak installs/updates/remotes in Bazaar and for
-    admin actions in Refract (`updates.rs` currently falls back to terminal
-    `sudo`).
+- [x] **XDG Desktop Portals (`xdg-desktop-portal`)**
+  - Implemented `org.freedesktop.impl.portal.desktop.crystal` in
+    `crystal-shell` (`portal.rs`) covering `Settings`, `FileChooser`,
+    `OpenURI`, `Notification`, `Inhibit`, `GlobalShortcuts`, `Screenshot`, and
+    `ScreenCast`.
+  - Shipped `session/crystal.portal` and `session/crystal-portals.conf`
+    routing `default=crystal;gtk`.
+- [x] **Graphical Polkit Authentication Agent (`org.freedesktop.PolicyKit1`)**
+  - Registered `/org/crystal/PolkitAgent` in `crystal-shell` (`polkit.rs`)
+    rendering a Crystal Glass authentication modal over the compositor scrim
+    and verifying credentials via `polkit-agent-helper-1`.
 - [ ] **Secret Service / Keyring (`org.freedesktop.secrets`)**
   - Provide or integrate a standards-compliant keyring (`oo7` /
     `gnome-keyring-daemon` unlocked via PAM on login) so Bazaar/Flathub apps
     (browsers, chat, mail, VS Code, Nextcloud) and Refract Wi-Fi profiles can
     store credentials securely.
-- [ ] **Live Flatpak app refresh**
-  - Watch Flatpak export directories (or re-scan when Start opens) so apps
-    installed or removed in Bazaar appear/disappear immediately in Start and
-    the taskbar without restarting `crystal-shell`.
+- [x] **Live Flatpak app refresh**
+  - Watches XDG and Flatpak export directories on one inotify descriptor in
+    `crystal-shell` so apps installed or removed in Bazaar appear/disappear
+    immediately in Start and the taskbar without restarting `crystal-shell`.
 
 ---
 
@@ -109,7 +101,7 @@ desktop services.
   - Upgrade `zwp_text_input_manager_v3` in `inner.rs` from a compatibility stub
     to a real IME bridge (`zwp_input_method_v2` / IBus / Fcitx5) for CJK and
     complex script input.
-- [ ] **Complex Text Shaping, BiDi & Emoji (`crystal-renderer/src/font.rs`)**
+- [x] **Complex Text Shaping, BiDi & Emoji (`crystal-renderer/src/font.rs`)**
   - Add complex script shaping (Arabic, Indic, Thai, combining marks), RTL/BiDi
     layout, color emoji (`COLRv1`/`CBDT`), and multi-font fallback chains.
 - [ ] **Touchscreen, Stylus & Gestures**

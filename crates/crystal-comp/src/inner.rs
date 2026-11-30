@@ -101,6 +101,10 @@ pub mod protocol {
     pub const SHELL_REQ_CLIPBOARD_DELETE: u16 = 17;
     pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
     pub const SHELL_REQ_LOCK: u16 = 19;
+    pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
+    pub const SHELL_REQ_REQUEST_CAPTURE: u16 = 21;
+    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 22;
+    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 23;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -115,6 +119,8 @@ pub mod protocol {
     /// I8: which consumer kinds read windows (`kinds` bit 0 screen
     /// reader, bit 1 agent), sent when it changes.
     pub const SHELL_EVT_A11Y_READING: u16 = 10;
+    pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
+    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -129,6 +135,9 @@ pub mod protocol {
     pub const PANEL_USAGE: u32 = 7;
     /// Windows 11-style clipboard history panel (`Super+V`).
     pub const PANEL_CLIPBOARD: u32 = 8;
+    /// Modal shell dialog (Polkit authentication, portal FileChooser/ScreenCast)
+    /// drawn above the compositor scrim.
+    pub const PANEL_MODAL: u32 = 9;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -151,6 +160,10 @@ pub mod protocol {
         (SHELL_REQ_CLIPBOARD_DELETE, "clipboard_delete"),
         (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
         (SHELL_REQ_LOCK, "lock"),
+        (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
+        (SHELL_REQ_REQUEST_CAPTURE, "request_capture"),
+        (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
+        (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -164,6 +177,8 @@ pub mod protocol {
         (SHELL_EVT_MEDIA_KEY, "media_key"),
         (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
         (SHELL_EVT_A11Y_READING, "a11y_reading"),
+        (SHELL_EVT_CAPTURE_DONE, "capture_done"),
+        (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -390,6 +405,8 @@ struct InputHub {
     /// (Refract › Keyboard).
     right_alt_plain: bool,
     shift_down: bool,
+    ctrl_down: bool,
+    alt_down: bool,
     pointer_x: f64,
     pointer_y: f64,
     /// The shell surface that takes the keyboard while a panel such as
@@ -437,6 +454,18 @@ struct InputHub {
     client_cursor_shape: Option<(u64, CursorShape)>,
     /// Active `zwp_idle_inhibitor_v1` objects: `(client_id, inhibitor_id, surface_id)`.
     idle_inhibitors: Vec<(u64, u32, u32)>,
+    /// Active XDG portal `Inhibit` idle/suspend inhibition reported by `crystal-shell`.
+    portal_inhibited: bool,
+    /// Pending framebuffer capture requests `(id, path)` from `crystal-shell`.
+    capture_requests: VecDeque<(u32, String)>,
+    /// Completed capture results `(id, width, height, status)` to deliver to `crystal-shell`.
+    capture_results: VecDeque<(u32, u32, u32, u32)>,
+    /// Registered XDG portal `GlobalShortcuts`: `(id, mods, evdev_key)`.
+    portal_shortcuts: Vec<(u32, u32, u32)>,
+    /// Portal shortcut IDs currently held down.
+    active_portal_shortcuts: HashSet<u32>,
+    /// Triggered portal shortcut events `(id, pressed)` to deliver to `crystal-shell`.
+    shortcut_events: VecDeque<(u32, u32)>,
     /// Surfaces inhibiting compositor keyboard shortcuts: `(client_id, surface_id)`.
     shortcut_inhibitors: HashSet<(u64, u32)>,
     /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
@@ -1320,9 +1349,33 @@ impl InnerServer {
         }
         CursorShape::Arrow
     }
-    /// Whether any client currently holds an active `zwp_idle_inhibitor_v1`.
+    /// Whether any client currently holds an active `zwp_idle_inhibitor_v1` or
+    /// XDG portal `Inhibit` session.
     pub fn idle_inhibited(&self) -> bool {
-        !self.input.lock().unwrap().idle_inhibitors.is_empty()
+        let hub = self.input.lock().unwrap();
+        !hub.idle_inhibitors.is_empty() || hub.portal_inhibited
+    }
+    /// Whether `crystal-shell` has any pending framebuffer capture requests.
+    pub fn has_capture_requests(&self) -> bool {
+        !self.input.lock().unwrap().capture_requests.is_empty()
+    }
+    /// Drains pending framebuffer capture requests `(id, path)`.
+    pub fn take_capture_requests(&self) -> Vec<(u32, String)> {
+        self.input
+            .lock()
+            .unwrap()
+            .capture_requests
+            .drain(..)
+            .collect()
+    }
+    /// Queues a `capture_done` event for `crystal-shell` and wakes it.
+    pub fn complete_capture(&self, id: u32, width: u32, height: u32, status: u32) {
+        self.input
+            .lock()
+            .unwrap()
+            .capture_results
+            .push_back((id, width, height, status));
+        self.bell.ring_clients();
     }
     pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
         let now = Instant::now();
@@ -1737,10 +1790,13 @@ impl InnerServer {
     pub fn take_window_menu_request(&self) -> Option<(u64, u32, i32, i32)> {
         self.input.lock().unwrap().window_menu_requests.pop_front()
     }
-    /// Whether the notification centre is open (the desktop draws its
-    /// scrim).
+    /// Whether the notification centre or a modal dialog is open (the desktop
+    /// draws its scrim).
     pub fn scrim(&self) -> bool {
-        self.input.lock().unwrap().active_panel == Some(protocol::PANEL_NOTIFICATION_CENTRE)
+        matches!(
+            self.input.lock().unwrap().active_panel,
+            Some(protocol::PANEL_NOTIFICATION_CENTRE | protocol::PANEL_MODAL)
+        )
     }
     pub fn shell_ready(&self) -> bool {
         self.input.lock().unwrap().shell_ready
@@ -2062,8 +2118,11 @@ impl InnerServer {
                             client,
                             RoutedInput::PointerButton { button, pressed },
                         ),
-                        // Clicking outside the open panel dismisses it.
-                        None if pressed => close_panel(&mut hub),
+                        // Clicking outside the open panel dismisses it, except
+                        // for modal dialogs which must be explicitly dismissed.
+                        None if pressed && hub.active_panel != Some(protocol::PANEL_MODAL) => {
+                            close_panel(&mut hub)
+                        }
                         None => {}
                     }
                     return;
@@ -2433,6 +2492,54 @@ impl InnerServer {
             InputEvent::Key { key, pressed } => {
                 if matches!(key, 42 | 54) {
                     hub.shift_down = pressed;
+                }
+                if matches!(key, 29 | 97) {
+                    hub.ctrl_down = pressed;
+                }
+                if key == 56 || (key == 100 && hub.right_alt_plain) {
+                    hub.alt_down = pressed;
+                }
+                if !hub.portal_shortcuts.is_empty() && hub.keyboard_grab.is_none() {
+                    let mods = u32::from(hub.shift_down)
+                        | (u32::from(hub.ctrl_down) << 1)
+                        | (u32::from(hub.alt_down) << 2)
+                        | (u32::from(hub.super_down) << 3);
+                    if pressed {
+                        let matched: Vec<u32> = hub
+                            .portal_shortcuts
+                            .iter()
+                            .filter(|&&(_, m, k)| k == key && m == mods)
+                            .map(|&(id, _, _)| id)
+                            .collect();
+                        if !matched.is_empty() {
+                            hub.super_tap = false;
+                            for id in matched {
+                                hub.active_portal_shortcuts.insert(id);
+                                if hub.shortcut_events.len() < 64 {
+                                    hub.shortcut_events.push_back((id, 1));
+                                }
+                            }
+                            return;
+                        }
+                    } else {
+                        let released: Vec<u32> = hub
+                            .portal_shortcuts
+                            .iter()
+                            .filter(|&&(id, _, k)| {
+                                k == key && hub.active_portal_shortcuts.contains(&id)
+                            })
+                            .map(|&(id, _, _)| id)
+                            .collect();
+                        if !released.is_empty() {
+                            for id in released {
+                                hub.active_portal_shortcuts.remove(&id);
+                                if hub.shortcut_events.len() < 64 {
+                                    hub.shortcut_events.push_back((id, 0));
+                                }
+                            }
+                            return;
+                        }
+                    }
                 }
                 if hub.keyboard_grab.is_none()
                     && let Some(focused) = hub.keyboard_focus
@@ -6648,7 +6755,7 @@ fn dispatch(
             if message.opcode == protocol::SHELL_REQ_SET_ACTIVE_PANEL {
                 let panel = reader.uint()?;
                 let surface = reader.uint()?;
-                if panel > protocol::PANEL_CLIPBOARD {
+                if panel > protocol::PANEL_MODAL {
                     return Err(protocol_error("invalid crystal_shell_v1 panel"));
                 }
                 if surface != 0
@@ -6789,6 +6896,44 @@ fn dispatch(
                 if input.wm.set_layout_mode(mode, output, reserved, now) {
                     sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 }
+                return Ok(());
+            }
+            if message.opcode == protocol::SHELL_REQ_SET_PORTAL_INHIBIT {
+                let inhibited = reader.uint()? != 0;
+                context.input.lock().unwrap().portal_inhibited = inhibited;
+                return Ok(());
+            }
+            if message.opcode == protocol::SHELL_REQ_REQUEST_CAPTURE {
+                let capture_id = reader.uint()?;
+                let path = reader.string()?;
+                let mut input = context.input.lock().unwrap();
+                if input.capture_requests.len() < 16 {
+                    input
+                        .capture_requests
+                        .push_back((capture_id, path.to_owned()));
+                }
+                return Ok(());
+            }
+            if message.opcode == protocol::SHELL_REQ_REGISTER_SHORTCUT {
+                let shortcut_id = reader.uint()?;
+                let mods = reader.uint()?;
+                let key = reader.uint()?;
+                let mut input = context.input.lock().unwrap();
+                input
+                    .portal_shortcuts
+                    .retain(|&(id, _, _)| id != shortcut_id);
+                if input.portal_shortcuts.len() < 128 {
+                    input.portal_shortcuts.push((shortcut_id, mods, key));
+                }
+                return Ok(());
+            }
+            if message.opcode == protocol::SHELL_REQ_UNREGISTER_SHORTCUT {
+                let shortcut_id = reader.uint()?;
+                let mut input = context.input.lock().unwrap();
+                input
+                    .portal_shortcuts
+                    .retain(|&(id, _, _)| id != shortcut_id);
+                input.active_portal_shortcuts.remove(&shortcut_id);
                 return Ok(());
             }
             let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
@@ -10478,16 +10623,23 @@ fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let (panel_events, menu_events, media_keys): (Vec<_>, Vec<_>, Vec<_>) =
-        if context.client_id == SHELL_CLIENT {
-            (
-                input.panel_requests.drain(..).collect(),
-                input.window_menu_requests.drain(..).collect(),
-                input.media_keys.drain(..).collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
+    let (panel_events, menu_events, media_keys, capture_results, shortcut_events): (
+        Vec<_>,
+        Vec<_>,
+        Vec<_>,
+        Vec<_>,
+        Vec<_>,
+    ) = if context.client_id == SHELL_CLIENT {
+        (
+            input.panel_requests.drain(..).collect(),
+            input.window_menu_requests.drain(..).collect(),
+            input.media_keys.drain(..).collect(),
+            input.capture_results.drain(..).collect(),
+            input.shortcut_events.drain(..).collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
     drop(input);
     drop(raw_surfaces);
     let clipboard_snapshot = if context.client_id == SHELL_CLIENT {
@@ -10590,6 +10742,24 @@ fn send_shell_state(
                 *id,
                 protocol::SHELL_EVT_MEDIA_KEY,
                 Arguments::new().uint(key),
+            )?;
+        }
+        for &(capture_id, width, height, status) in &capture_results {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_CAPTURE_DONE,
+                Arguments::new()
+                    .uint(capture_id)
+                    .uint(width)
+                    .uint(height)
+                    .uint(status),
+            )?;
+        }
+        for &(shortcut_id, pressed) in &shortcut_events {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_SHORTCUT_TRIGGERED,
+                Arguments::new().uint(shortcut_id).uint(pressed),
             )?;
         }
         for &(client, surface, x, y) in &menu_events {

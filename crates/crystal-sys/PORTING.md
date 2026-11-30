@@ -186,8 +186,12 @@ Lattice uses `fs::rename_noreplace` for atomic exclusive-destination moves
 (Linux `renameat2(RENAME_NOREPLACE)`). The LunaOS filesystem operation must
 leave both paths intact on a destination conflict. `fs::path_from_bytes`
 decodes raw filesystem path bytes for freedesktop Trash metadata without a
-UTF-8 conversion. `DirectoryWatcher` also subscribes to deletes, moves out,
-attribute changes, and moves or deletions of the watched directory.
+UTF-8 conversion. `fs::fd_path` resolves an open file descriptor to its path (`/proc/self/fd/<n>`
+on Linux; used by `crystal-shell`'s `OpenURI` portal for `OpenFile`/`OpenDirectory`).
+
+`DirectoryWatcher` (`empty`, `add`, `new`, `changed`) also subscribes to
+deletes, moves out, attribute changes, and moves or deletions of watched
+directories on one pollable descriptor.
 
 `power::{battery, brightness, set_brightness, perform}` reads the Linux
 `power_supply` and `backlight` classes, writes the first backlight's

@@ -139,6 +139,7 @@ dependencies = [
  "crystal-sys",
  "crystal-ui",
  "crystal-wayland",
+ "png",
 ]
 
 [[package]]

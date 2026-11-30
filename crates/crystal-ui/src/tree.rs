@@ -309,6 +309,12 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// Middle-button click delivering node-local logical coordinates.
+    pub fn on_middle_at(mut self, f: fn(Point) -> Msg) -> Self {
+        self.interaction_mut().middle_at = Some(f);
+        self
+    }
+
     /// Observe the retained scroll offset after the user scrolls this view.
     pub fn on_scroll_position(mut self, report: fn(f32) -> Msg) -> Self {
         self.interaction_mut().scroll_position = Some(report);
@@ -321,6 +327,15 @@ impl<Msg> Node<Msg> {
         let interaction = self.interaction_mut();
         interaction.scroll_up = Some(up);
         interaction.scroll_down = Some(down);
+        self
+    }
+
+    /// One wheel notch up (`up`) or down (`down`) delivering node-local
+    /// logical coordinates.
+    pub fn on_scroll_at(mut self, up: fn(Point) -> Msg, down: fn(Point) -> Msg) -> Self {
+        let interaction = self.interaction_mut();
+        interaction.scroll_up_at = Some(up);
+        interaction.scroll_down_at = Some(down);
         self
     }
 
@@ -1682,6 +1697,16 @@ impl<Msg> Tree<Msg> {
         self.interaction_of(id)?.middle
     }
 
+    pub fn middle_at_msg(&self, id: WidgetId, point: Point) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        let node = self.node(self.index_of(id)?)?;
+        let f = node.interaction().middle_at?;
+        let rect = node.cached_rect;
+        Some(f(Point::new(point.x - rect.x, point.y - rect.y)))
+    }
+
     /// Whether a primary press on `id` starts a drag.
     pub fn is_draggable(&self, id: WidgetId) -> bool
     where
@@ -1799,6 +1824,15 @@ impl<Msg> Tree<Msg> {
         while let Some(idx) = cursor {
             let node = self.node(idx)?;
             let interaction = node.interaction();
+            let handler = if up {
+                interaction.scroll_up_at
+            } else {
+                interaction.scroll_down_at
+            };
+            if let Some(f) = handler {
+                let rect = node.cached_rect;
+                return Some(f(Point::new(point.x - rect.x, point.y - rect.y)));
+            }
             let msg = if up {
                 interaction.scroll_up
             } else {

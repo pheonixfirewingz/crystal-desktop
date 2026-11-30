@@ -420,7 +420,8 @@ impl Bus {
         }
     }
 
-    fn receive_with_fds(&mut self) -> io::Result<Vec<(Message, Vec<OwnedFd>)>> {
+    /// Receives pending D-Bus messages together with any attached Unix file descriptors.
+    pub fn receive_with_fds(&mut self) -> io::Result<Vec<(Message, Vec<OwnedFd>)>> {
         let mut messages: Vec<(Message, Vec<OwnedFd>)> = self
             .queued
             .drain(..)

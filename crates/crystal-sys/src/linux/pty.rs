@@ -24,6 +24,17 @@ impl Pty {
         argv: &[&CStr],
         environment: &[(&CStr, &CStr)],
     ) -> io::Result<Self> {
+        Self::spawn_in_dir(program, argv, environment, None)
+    }
+
+    /// Starts `argv[0]` on a new PTY, optionally setting the child's working
+    /// directory to `cwd` when it exists and is a directory.
+    pub fn spawn_in_dir(
+        program: &CStr,
+        argv: &[&CStr],
+        environment: &[(&CStr, &CStr)],
+        cwd: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
         // SAFETY: `/dev/ptmx` is a static NUL-terminated path; `openat` returns
         // a fresh PTY master descriptor owned only here.
         let raw_master = unsafe {
@@ -44,6 +55,11 @@ impl Pty {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pts path"))?;
 
         let mut command = Command::new(OsStr::from_bytes(program.to_bytes()));
+        if let Some(dir) = cwd
+            && dir.is_dir()
+        {
+            command.current_dir(dir);
+        }
         if let Some((first, rest)) = argv.split_first() {
             command.arg0(OsStr::from_bytes(first.to_bytes()));
             for arg in rest {
