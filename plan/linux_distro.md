@@ -6,9 +6,11 @@ Package names are Arch's.
 
 Every entry is here because a Crystal feature uses it. Anything not listed
 is not needed. Crystal provides its own login manager, shell, notifications,
-lock screen, idle handling, Bluetooth agent, Polkit agent, gestures and
-portal backend, so do not add packages for those. When an integration is
-added to or dropped from the code, update this list in the same change.
+lock screen, idle handling, Bluetooth agent, Polkit agent, gestures,
+portal backend, power modes and login-screen pictures, so do not add
+packages for those (no `power-profiles-daemon`, `tuned`, `tlp` or
+`accountsservice`). When an integration is added to or dropped from the
+code, update this list in the same change.
 
 ## Base
 
@@ -57,7 +59,6 @@ crash reports; disk password changes; GPU names; file types.
 | Package | Used for |
 |---|---|
 | `gnome-keyring` | The Secret Service (`org.freedesktop.secrets`) behind apps' passwords and Crystal's Secret portal. PAM unlocks it at login |
-| `accountsservice` | Profile pictures |
 | `fprintd` | Fingerprint login and unlock. Only with a fingerprint reader |
 | `pam-u2f` | FIDO2 security keys at login and unlock |
 | `pcsclite`, `ccid`, `opensc`, `pam_pkcs11` (AUR) | Smart cards at login and unlock |
@@ -68,7 +69,6 @@ crash reports; disk password changes; GPU names; file types.
 |---|---|
 | `networkmanager` | Wi-Fi, wired, airplane mode |
 | `bluez` | Bluetooth |
-| `power-profiles-daemon` | Power saver / Balanced / Performance |
 | `geoclue` | Location services, automatic time zone, Location portal |
 | `udisks2` | Drives, mounting, unlocking encrypted disks (Lattice) |
 | `gvfs`, `gvfs-smb` | Network shares in Lattice |
@@ -95,7 +95,6 @@ System:
 systemctl enable crystal-greeter.service      # display-manager.service
 systemctl enable NetworkManager.service
 systemctl enable bluetooth.service
-systemctl enable power-profiles-daemon.service
 systemctl enable avahi-daemon.socket
 systemctl enable cups.socket
 ```
@@ -103,7 +102,7 @@ systemctl enable cups.socket
 Per user (global enable): `pipewire.socket`, `pipewire-pulse.socket`,
 `wireplumber.service`. Everything else starts on demand through D-Bus or
 socket activation: `geoclue`, `udisks2`, `fwupd`, `bolt`,
-`fprintd`, `accounts-daemon`, the portals and `gnome-keyring` (started by
+`fprintd`, the portals and `gnome-keyring` (started by
 `pam_gnome_keyring`).
 
 Do not enable `NetworkManager-wait-online.service`.
@@ -118,7 +117,13 @@ Do not enable `NetworkManager-wait-online.service`.
   `crystal-greeter-autologin`, `crystal-lock`, `crystal-fingerprint`
 - `crystal-greeter` sysusers, tmpfiles and systemd unit
 - `/usr/share/xdg-desktop-portal/{portals/crystal.portal,crystal-portals.conf}`
-- `/etc/udev/rules.d/90-crystal-power.rules`
+- `/etc/udev/rules.d/90-crystal-power.rules`: lets the `video` group write
+  backlight, charge limit, suspend, and the power mode (the ACPI
+  `platform_profile` and each CPU's `energy_performance_preference`), which
+  Crystal switches itself
+- `/var/lib/AccountsService/icons/`: login-screen pictures, written by
+  `crystal-admin avatar` (the AccountsService layout, so the daemon is not
+  needed)
 - `/usr/share/polkit-1/actions/org.crystal.admin.policy`,
   `/usr/share/polkit-1/rules.d/50-crystal-timezone.rules`
 - `/etc/geoclue/conf.d/90-crystal.conf`

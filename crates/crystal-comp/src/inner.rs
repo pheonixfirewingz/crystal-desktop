@@ -14824,7 +14824,11 @@ mod tests {
         let presentation = Arc::new(AtomicU64::new(0));
         let keymap = Arc::new(Mutex::new(None));
         let output_size = Arc::new(AtomicU64::new((800u64 << 32) | 600));
-        let input = Arc::new(Mutex::new(InputHub::default()));
+        // Only the focused client (or one under it) may set the clipboard.
+        let input = Arc::new(Mutex::new(InputHub {
+            keyboard_focus: Some((41, 1)),
+            ..InputHub::default()
+        }));
         let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
         let bell = Arc::new(Bell::default());
         let theme = Arc::new(Mutex::new(ThemeHub::default()));
