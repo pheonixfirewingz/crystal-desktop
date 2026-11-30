@@ -5,8 +5,10 @@
 //! system-wide Flatpak operations in Bazaar, `pkexec`, and Refract admin
 //! actions open a Crystal Glass authentication modal over the compositor scrim.
 //!
-//! Verification delegates to the system's root-owned `polkit-agent-helper-1`
-//! binary (never handling `/etc/shadow` directly), zeroizes the password buffer
+//! Verification delegates to the system's `polkit-agent-helper-1` (never
+//! handling `/etc/shadow` directly): through polkitd's socket-activated
+//! service ([`HELPER_SOCKET`], polkit 126 and later, where the binary is no
+//! longer setuid), else the setuid binary. It zeroizes the password buffer
 //! as soon as it is written, and sleeps in `crystal_sys::poll::wait` with
 //! `None` when idle (zero idle wakeups).
 
@@ -32,6 +34,10 @@ const POLKIT_AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const POLKIT_AUTHORITY_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
 const POLKIT_AGENT_IFACE: &str = "org.freedesktop.PolicyKit1.AuthenticationAgent";
 const POLKIT_AGENT_PATH: &str = "/org/crystal/PolkitAgent";
+
+/// polkitd's socket-activated helper. It reads the user name and cookie,
+/// then speaks the same protocol as the setuid binary.
+const HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
 
 const HELPER_CANDIDATES: &[&str] = &[
     "/usr/lib/polkit-1/polkit-agent-helper-1",
@@ -816,8 +822,43 @@ fn resolve_helper() -> io::Result<PathBuf> {
     ))
 }
 
-/// Runs `polkit-agent-helper-1 <username>` to verify `cookie` with `password`.
+/// Verifies `cookie` with `password` for `username`: through polkitd's
+/// helper socket when it exists, else the setuid helper binary.
 fn run_polkit_helper(
+    username: &str,
+    cookie: &str,
+    password: &ZeroizedString,
+) -> Result<(), String> {
+    if Path::new(HELPER_SOCKET).exists() {
+        return run_socket_helper(username, cookie, password);
+    }
+    run_setuid_helper(username, cookie, password)
+}
+
+/// Connects to [`HELPER_SOCKET`], which systemd serves with a fresh root
+/// helper per connection.
+fn run_socket_helper(
+    username: &str,
+    cookie: &str,
+    password: &ZeroizedString,
+) -> Result<(), String> {
+    let stream = crystal_sys::net::UnixStream::connect(HELPER_SOCKET)
+        .map_err(|e| format!("Could not reach the authentication helper: {e}"))?;
+    // Only root can listen in /run/polkit; check anyway before sending a
+    // password.
+    if crystal_sys::net::peer_uid(&stream) != Some(0) {
+        return Err("The authentication helper is not owned by root".into());
+    }
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("Helper socket unavailable: {e}"))?;
+    writeln!(writer, "{username}").map_err(|e| format!("Helper write failed: {e}"))?;
+    drive_helper_protocol(&mut writer, BufReader::new(stream), cookie, password)
+}
+
+/// Runs the setuid `polkit-agent-helper-1 <username>` (polkit 125 and
+/// earlier).
+fn run_setuid_helper(
     username: &str,
     cookie: &str,
     password: &ZeroizedString,
