@@ -2,10 +2,14 @@
 # battery charge limits, power modes (the ACPI platform profile and each CPU's
 # energy preference), and system suspend (/sys/power/state) so Crystal Desktop
 # needs no daemon for brightness, charge limits, power modes, or sleep.
-ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
-ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_types", RUN+="/bin/chgrp video /sys/class/power_supply/%k/charge_types", RUN+="/bin/chmod g+w /sys/class/power_supply/%k/charge_types"
-ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_control_end_threshold", RUN+="/bin/chgrp video /sys/class/power_supply/%k/charge_control_end_threshold", RUN+="/bin/chmod g+w /sys/class/power_supply/%k/charge_control_end_threshold"
-ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rtc0", RUN+="/bin/chgrp video /sys/power/state", RUN+="/bin/chmod g+w /sys/power/state"
-ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rtc0", TEST=="/sys/firmware/acpi/platform_profile", RUN+="/bin/chgrp video /sys/firmware/acpi/platform_profile", RUN+="/bin/chmod g+w /sys/firmware/acpi/platform_profile"
-ACTION=="add|change", SUBSYSTEM=="platform-profile", RUN+="/bin/chgrp video /sys/firmware/acpi/platform_profile", RUN+="/bin/chmod g+w /sys/firmware/acpi/platform_profile"
-ACTION=="add|online", SUBSYSTEM=="cpu", TEST=="cpufreq/energy_performance_preference", RUN+="/bin/chgrp video /sys%p/cpufreq/energy_performance_preference", RUN+="/bin/chmod g+w /sys%p/cpufreq/energy_performance_preference"
+#
+# Each rule runs only while its file lacks group write (TEST{0020}!=): some
+# batteries send a `change` uevent twice a second while charging, and two
+# fork+execs per event would keep udev busy for nothing.
+ACTION=="add|change", SUBSYSTEM=="backlight", TEST{0020}!="brightness", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
+ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_types", TEST{0020}!="charge_types", RUN+="/bin/chgrp video /sys/class/power_supply/%k/charge_types", RUN+="/bin/chmod g+w /sys/class/power_supply/%k/charge_types"
+ACTION=="add|change", SUBSYSTEM=="power_supply", ATTR{type}=="Battery", TEST=="charge_control_end_threshold", TEST{0020}!="charge_control_end_threshold", RUN+="/bin/chgrp video /sys/class/power_supply/%k/charge_control_end_threshold", RUN+="/bin/chmod g+w /sys/class/power_supply/%k/charge_control_end_threshold"
+ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rtc0", TEST{0020}!="/sys/power/state", RUN+="/bin/chgrp video /sys/power/state", RUN+="/bin/chmod g+w /sys/power/state"
+ACTION=="add|change", SUBSYSTEM=="misc", KERNEL=="rtc0", TEST=="/sys/firmware/acpi/platform_profile", TEST{0020}!="/sys/firmware/acpi/platform_profile", RUN+="/bin/chgrp video /sys/firmware/acpi/platform_profile", RUN+="/bin/chmod g+w /sys/firmware/acpi/platform_profile"
+ACTION=="add|change", SUBSYSTEM=="platform-profile", TEST{0020}!="/sys/firmware/acpi/platform_profile", RUN+="/bin/chgrp video /sys/firmware/acpi/platform_profile", RUN+="/bin/chmod g+w /sys/firmware/acpi/platform_profile"
+ACTION=="add|online", SUBSYSTEM=="cpu", TEST=="cpufreq/energy_performance_preference", TEST{0020}!="cpufreq/energy_performance_preference", RUN+="/bin/chgrp video /sys%p/cpufreq/energy_performance_preference", RUN+="/bin/chmod g+w /sys%p/cpufreq/energy_performance_preference"
