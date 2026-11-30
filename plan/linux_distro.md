@@ -8,9 +8,9 @@ Every entry is here because a Crystal feature uses it. Anything not listed
 is not needed. Crystal provides its own login manager, shell, notifications,
 lock screen, idle handling, Bluetooth agent, Polkit agent, gestures,
 portal backend, power modes and login-screen pictures, so do not add
-packages for those (no `power-profiles-daemon`, `tuned`, `tlp` or
-`accountsservice`). When an integration is added to or dropped from the
-code, update this list in the same change.
+packages for those (no `power-profiles-daemon`, `tuned` or `tlp`). When an
+integration is added to or dropped from the code, update this list in the
+same change.
 
 ## Base
 
@@ -82,7 +82,7 @@ crash reports; disk password changes; GPU names; file types.
 
 | Package | Used for |
 |---|---|
-| `flatpak` | App store, updates, sandboxed apps |
+| `flatpak` | App store, updates, sandboxed apps. On Arch it pulls in `accountsservice` (through `libmalcontent`); Crystal does not use it, but it cannot be removed while Flatpak is installed |
 
 System updates go through the distro's own package manager (`pacman`),
 which the base already has.
