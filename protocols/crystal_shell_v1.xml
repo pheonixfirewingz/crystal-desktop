@@ -120,6 +120,26 @@
     <request name="unregister_shortcut">
       <arg name="id" type="uint"/>
     </request>
+    <request name="open_overview"/>
+    <request name="show_desktop"/>
+    <request name="set_always_on_top">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="always_on_top" type="uint"/>
+    </request>
+    <request name="set_pip">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="pip" type="uint"/>
+    </request>
+    <request name="snap_window">
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="zone" type="uint"/>
+    </request>
     <event name="windows_clear"/>
     <event name="window">
       <arg name="client_lo" type="uint"/>
@@ -243,6 +263,15 @@
       <arg name="client_lo" type="uint"/>
       <arg name="client_hi" type="uint"/>
       <arg name="surface" type="uint"/>
+    </event>
+    <event name="window_flags">
+      <description summary="extra per-window placement flags">
+        Sent after window when always_on_top (bit 0) or pip (bit 1) is set.
+      </description>
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="flags" type="uint"/>
     </event>
   </interface>
 </protocol>

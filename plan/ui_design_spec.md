@@ -618,10 +618,34 @@ they ask (`xdg_toplevel.move`/`resize`). Super+drag moves either kind.
 ### Snapping (floating)
 
 Drag a window until the pointer touches the left or right edge to snap it
-to that half, or the top edge to maximize. A translucent accent preview
-shows the target while you drag. Super+Shift+arrows snap from the
-keyboard: left/right halves, up to maximize, and down to restore or
-minimize.
+to that half, a screen corner to snap it to that quarter, or the top edge
+to maximize. Hovering a floating window's maximize button for 400ms opens
+the Windows 11-style frosted-glass **Snap Layouts** popover (50/50 halves,
+60/40 split, 3-column thirds, and 2×2 quarters); hovering a zone previews it
+and clicking snaps the window. A translucent accent preview shows the target
+while you drag or hover. `Super+Shift+Arrows` snap halves/maximize/restore,
+and `Super+Ctrl+1…4` snap quarters.
+
+### Always on top, Picture-in-Picture, Show desktop, and Window rules
+
+- **Always on top** (`Super+P` or window menu) stacks a window above normal
+  tiled and floating windows, below panels, popups, and fullscreen windows.
+- **Picture-in-Picture** (`Super+Shift+P`, window menu, or automatic for
+  browser/video PiP windows) places a compact floating always-on-top window
+  in the bottom-right corner and restores its previous frame when toggled off.
+- **Show desktop** (`Super+D`, the right-edge taskbar strip, or a hot corner)
+  minimizes all visible windows on the active workspace and restores them if
+  toggled again.
+- **Window rules** (`config.json` and Refract › Desktop & Windows) match
+  `app_id` and/or `xdg_toplevel_tag_v1` to set initial workspace, floating,
+  size, position, always-on-top, PiP, and content opacity.
+- **Session restore** (`xx_session_manager_v1` / `xdg-session-management`,
+  plus fallback matching by `app_id` and tag) saves open windows on logout
+  and restores their positions, sizes, workspaces, and flags on the next
+  login.
+- **Hot corners** trigger configurable actions (Overview, Start, Quick
+  Settings, Notification centre, Show desktop, Lock screen) when the pointer
+  enters a screen corner, re-arming once it leaves.
 
 ### Moving tiles
 
@@ -719,7 +743,11 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+A | Quick Settings | Windows |
 | Super+N | Notification centre | Windows |
 | Alt+Tab / Alt+Shift+Tab | Window switcher (desktop) | Windows |
-| Super+Tab | Overview (desktop), app switcher (phone layout) | Windows (Task View) |
+| Super+Tab | Overview (desktop, also via taskbar button), app switcher (phone layout) | Windows (Task View) |
+| Super+D | Show desktop (also via right-edge taskbar strip) | Windows |
+| Super+P | Toggle always on top | Crystal |
+| Super+Shift+P | Toggle Picture-in-Picture | Crystal |
+| Super+Ctrl+1…4 | Snap to top-left, top-right, bottom-left, bottom-right quarter | Crystal |
 | Esc | Close the open panel | — |
 
 Right Alt also acts as Super on keyboards without a logo key. In the web

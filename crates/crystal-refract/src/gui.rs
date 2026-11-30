@@ -32,7 +32,7 @@ const STORAGE_BAR_DURATION: Duration = Duration::from_millis(220);
 const MAX_SWITCH_TWEENS: usize = 16;
 
 /// Fields a form dialog has at most.
-const MAX_FORM_FIELDS: usize = 4;
+const MAX_FORM_FIELDS: usize = 5;
 
 /// The security choices for a hidden network.
 const HIDDEN_SECURITY: [(Security, &str); 4] = [
@@ -93,12 +93,14 @@ const FORM_PRESS: [fn(Point) -> Msg; MAX_FORM_FIELDS] = [
     |p| Msg::FormPress(1, p),
     |p| Msg::FormPress(2, p),
     |p| Msg::FormPress(3, p),
+    |p| Msg::FormPress(4, p),
 ];
 const FORM_DRAG: [fn(Point) -> Msg; MAX_FORM_FIELDS] = [
     |p| Msg::FormDrag(0, p),
     |p| Msg::FormDrag(1, p),
     |p| Msg::FormDrag(2, p),
     |p| Msg::FormDrag(3, p),
+    |p| Msg::FormDrag(4, p),
 ];
 
 const ID_SIDEBAR: WidgetId = WidgetId::from_str("refract.sidebar");
@@ -409,6 +411,10 @@ pub enum Msg {
     ToggleRule(usize),
     RemoveRule(usize),
     AutoMatchWallpapers,
+    AddWindowRule,
+    RemoveWindowRule(usize),
+    EditShortcut(crystal_config::ShortcutAction),
+    ResetAllShortcuts,
     Chooser(FileChooserMsg),
     OtherNetwork,
     Scroll(f32),
@@ -544,6 +550,15 @@ enum Dialog {
     AddDateRule { error: Option<String> },
     /// Enter a custom time-of-day rule (e.g. "Night, 20:00 to 06:00").
     AddTimeRule { error: Option<String> },
+    /// Add a window placement rule matched on app ID and/or xdg_toplevel_tag_v1.
+    AddWindowRule { error: Option<String> },
+    /// Edit a keyboard shortcut with conflict detection.
+    EditShortcut {
+        action: crystal_config::ShortcutAction,
+        conflict_combo: Option<crystal_config::KeyCombo>,
+        conflict_names: Option<String>,
+        error: Option<String>,
+    },
 }
 
 /// Which setting the open wallpaper [`FileChooser`] is picking a PNG for.
@@ -1439,6 +1454,164 @@ impl Refract {
                     }
                 }
             }
+            Dialog::AddWindowRule { .. } => {
+                let form: Vec<String> = self.form.iter().map(|(_, f)| f.take_text()).collect();
+                self.form.clear();
+                let app_id = form.first().cloned().unwrap_or_default().trim().to_owned();
+                let tag = form.get(1).cloned().unwrap_or_default().trim().to_owned();
+                let ws_raw = form.get(2).cloned().unwrap_or_default();
+                let mode_raw = form.get(3).cloned().unwrap_or_default();
+                let opacity_raw = form.get(4).cloned().unwrap_or_default();
+                let workspace = if ws_raw.trim().is_empty() {
+                    None
+                } else {
+                    match ws_raw.trim().parse::<u8>() {
+                        Ok(n) if (1..=9).contains(&n) => Some(n),
+                        _ => {
+                            self.open_form(
+                                Dialog::AddWindowRule {
+                                    error: Some("Workspace must be 1–9 or empty.".into()),
+                                },
+                                vec![
+                                    ("App ID", TextField::new(app_id)),
+                                    ("Tag (optional)", TextField::new(tag)),
+                                    ("Workspace (1–9)", TextField::new(ws_raw)),
+                                    ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
+                                    ("Opacity % (10–100)", TextField::new(opacity_raw)),
+                                ],
+                            );
+                            return;
+                        }
+                    }
+                };
+                let opacity = if opacity_raw.trim().is_empty() {
+                    None
+                } else {
+                    match opacity_raw.trim().parse::<u8>() {
+                        Ok(n) if (10..=100).contains(&n) => Some(n),
+                        _ => {
+                            self.open_form(
+                                Dialog::AddWindowRule {
+                                    error: Some("Opacity must be 10–100 or empty.".into()),
+                                },
+                                vec![
+                                    ("App ID", TextField::new(app_id)),
+                                    ("Tag (optional)", TextField::new(tag)),
+                                    ("Workspace (1–9)", TextField::new(ws_raw)),
+                                    ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
+                                    ("Opacity % (10–100)", TextField::new(opacity_raw)),
+                                ],
+                            );
+                            return;
+                        }
+                    }
+                };
+                let mode_lower = mode_raw.trim().to_ascii_lowercase();
+                let floating = match mode_lower.as_str() {
+                    "floating" | "float" => Some(true),
+                    "tiled" | "tile" => Some(false),
+                    _ => None,
+                };
+                let always_on_top =
+                    matches!(mode_lower.as_str(), "on-top" | "always-on-top" | "top")
+                        .then_some(true);
+                let pip =
+                    matches!(mode_lower.as_str(), "pip" | "picture-in-picture").then_some(true);
+                let rule = crystal_config::WindowRule {
+                    app_id: app_id.clone(),
+                    tag: tag.clone(),
+                    workspace,
+                    size: None,
+                    position: None,
+                    floating,
+                    always_on_top,
+                    pip,
+                    opacity,
+                };
+                if !rule.is_valid() {
+                    self.open_form(
+                        Dialog::AddWindowRule {
+                            error: Some("Enter at least an App ID or a Tag.".into()),
+                        },
+                        vec![
+                            ("App ID", TextField::new(app_id)),
+                            ("Tag (optional)", TextField::new(tag)),
+                            ("Workspace (1–9)", TextField::new(ws_raw)),
+                            ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
+                            ("Opacity % (10–100)", TextField::new(opacity_raw)),
+                        ],
+                    );
+                    return;
+                }
+                let _ = self.store.reload();
+                let mut c = self.store.current().clone();
+                if c.window_rules.len() < crystal_config::MAX_WINDOW_RULES {
+                    c.window_rules.push(rule);
+                    self.status = self.store.save(c).err().map(|e| e.to_string());
+                }
+            }
+            Dialog::EditShortcut {
+                action,
+                conflict_combo,
+                ..
+            } => {
+                let raw = text.unwrap_or_default();
+                let trimmed = raw.trim();
+                let _ = self.store.reload();
+                let mut c = self.store.current().clone();
+                if trimmed.eq_ignore_ascii_case("default") {
+                    c.shortcuts.remove(action.id());
+                    self.status = self.store.save(c).err().map(|e| e.to_string());
+                    return;
+                }
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                    c.shortcuts.insert(action.id().into(), String::new());
+                    self.status = self.store.save(c).err().map(|e| e.to_string());
+                    return;
+                }
+                let Some(combo) = crystal_config::KeyCombo::parse(trimmed) else {
+                    self.open_dialog(
+                        Dialog::EditShortcut {
+                            action,
+                            conflict_combo: None,
+                            conflict_names: None,
+                            error: Some(
+                                "Use Modifier+Key (e.g. Super+Shift+T), \"off\", or \"default\"."
+                                    .into(),
+                            ),
+                        },
+                        Some(TextField::new(raw)),
+                    );
+                    return;
+                };
+                let conflicts = crystal_config::shortcut_conflicts(&c.shortcuts, action, combo);
+                if !conflicts.is_empty() && conflict_combo != Some(combo) {
+                    let names = conflicts
+                        .iter()
+                        .map(|other| other.label())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.open_dialog(
+                        Dialog::EditShortcut {
+                            action,
+                            conflict_combo: Some(combo),
+                            conflict_names: Some(names),
+                            error: None,
+                        },
+                        Some(TextField::new(combo.format())),
+                    );
+                    return;
+                }
+                for other in conflicts {
+                    c.shortcuts.insert(other.id().into(), String::new());
+                }
+                if combo == action.default_combo() {
+                    c.shortcuts.remove(action.id());
+                } else {
+                    c.shortcuts.insert(action.id().into(), combo.format());
+                }
+                self.status = self.store.save(c).err().map(|e| e.to_string());
+            }
         }
         let _ = cx;
     }
@@ -1652,6 +1825,40 @@ impl Refract {
                     })),
                     IconName::Clock,
                     Some("Choose Wallpaper…"),
+                ),
+                Dialog::AddWindowRule { error } => (
+                    "Add window rule".into(),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Match an app ID (e.g. crystal.onyx) and/or xdg_toplevel_tag_v1 tag.".into()
+                    })),
+                    IconName::Display,
+                    Some("Add rule"),
+                ),
+                Dialog::EditShortcut {
+                    action,
+                    conflict_names,
+                    error,
+                    ..
+                } => (
+                    action.label().into(),
+                    Some(if let Some(names) = conflict_names {
+                        format!(
+                            "Conflict: already assigned to {names}. Confirm again to replace it."
+                        )
+                    } else if let Some(err) = error {
+                        err.clone()
+                    } else {
+                        format!(
+                            "Default: {}. Enter Modifier+Key (e.g. Super+Shift+T), \"off\", or \"default\".",
+                            action.default_combo().format()
+                        )
+                    }),
+                    IconName::Keyboard,
+                    Some(if conflict_names.is_some() {
+                        "Replace"
+                    } else {
+                        "Save"
+                    }),
                 ),
             };
         let mut extra: Vec<Node<Msg>> = self
@@ -2131,6 +2338,27 @@ fn apply(c: &mut Config, key: &str, value: String) {
         }
         "motion" => c.animations = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
+        "session_restore" => c.session_restore = on,
+        "hot_corner_tl" => {
+            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
+                c.hot_corners.top_left = a;
+            }
+        }
+        "hot_corner_tr" => {
+            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
+                c.hot_corners.top_right = a;
+            }
+        }
+        "hot_corner_bl" => {
+            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
+                c.hot_corners.bottom_left = a;
+            }
+        }
+        "hot_corner_br" => {
+            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
+                c.hot_corners.bottom_right = a;
+            }
+        }
         "keyboard" => {
             if c.keyboard_layout != value {
                 c.keyboard_layout = value;
@@ -2361,6 +2589,53 @@ impl App for Refract {
                     Dialog::AddTimeRule { error: None },
                     Some(TextField::new(String::new())),
                 );
+            }
+            Msg::AddWindowRule => {
+                self.selected = None;
+                self.open_form(
+                    Dialog::AddWindowRule { error: None },
+                    vec![
+                        ("App ID", TextField::new(String::new())),
+                        ("Tag (optional)", TextField::new(String::new())),
+                        ("Workspace (1–9)", TextField::new(String::new())),
+                        (
+                            "Mode (floating/tiled/on-top/pip)",
+                            TextField::new(String::new()),
+                        ),
+                        ("Opacity % (10–100)", TextField::new(String::new())),
+                    ],
+                );
+            }
+            Msg::RemoveWindowRule(index) => {
+                let _ = self.store.reload();
+                let mut c = self.store.current().clone();
+                if index < c.window_rules.len() {
+                    c.window_rules.remove(index);
+                    self.status = self.store.save(c).err().map(|e| e.to_string());
+                }
+            }
+            Msg::EditShortcut(action) => {
+                self.selected = None;
+                let current =
+                    crystal_config::effective_shortcut(&self.store.current().shortcuts, action)
+                        .map_or_else(|| "off".into(), crystal_config::KeyCombo::format);
+                self.open_dialog(
+                    Dialog::EditShortcut {
+                        action,
+                        conflict_combo: None,
+                        conflict_names: None,
+                        error: None,
+                    },
+                    Some(TextField::new(current)),
+                );
+            }
+            Msg::ResetAllShortcuts => {
+                let _ = self.store.reload();
+                let mut c = self.store.current().clone();
+                if !c.shortcuts.is_empty() {
+                    c.shortcuts.clear();
+                    self.status = self.store.save(c).err().map(|e| e.to_string());
+                }
             }
             Msg::RuleWallpaper(index) => {
                 self.selected_rule_span = None;

@@ -94,6 +94,7 @@ fn test_shell(name: &str) -> Shell {
         }],
         logos: std::collections::HashMap::new(),
         window_icons: std::collections::HashMap::new(),
+        window_flags: std::collections::HashMap::new(),
         process_origins: std::collections::HashMap::new(),
         focus: (7, 3),
         workspace: 0,

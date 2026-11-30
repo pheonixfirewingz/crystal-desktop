@@ -59,6 +59,7 @@ dependencies = [
  "crystal-renderer",
  "crystal-sys",
  "crystal-wayland",
+ "serde_json",
 ]
 
 [[package]]

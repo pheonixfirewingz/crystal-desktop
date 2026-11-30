@@ -292,6 +292,100 @@ pub fn window(shell: &Shell, window: &Window) -> MenuSpec<Action> {
         .with_shortcut("Super+F")
         .into(),
     );
+    if !shell.compact() {
+        let flags = shell.window_flags.get(&id).copied().unwrap_or(0);
+        let always_on_top = (flags & 1) != 0;
+        let pip = (flags & 2) != 0;
+        entries.push(
+            item(
+                IconName::LayerGroup,
+                if always_on_top {
+                    "Unpin from top"
+                } else {
+                    "Always on top"
+                },
+                request(
+                    protocol::SHELL_REQ_SET_ALWAYS_ON_TOP,
+                    Some(u32::from(!always_on_top)),
+                ),
+            )
+            .with_shortcut("Super+P")
+            .into(),
+        );
+        entries.push(
+            item(
+                IconName::Display,
+                if pip {
+                    "Leave Picture-in-Picture"
+                } else {
+                    "Picture-in-Picture"
+                },
+                request(protocol::SHELL_REQ_SET_PIP, Some(u32::from(!pip))),
+            )
+            .with_shortcut("Super+⇧+P")
+            .into(),
+        );
+        entries.push(MenuItem::Submenu {
+            label: "Snap".into(),
+            glyph: Some(IconName::TableCellsLarge),
+            items: vec![
+                MenuAction::new(
+                    "Left half",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(0)),
+                )
+                .into(),
+                MenuAction::new(
+                    "Right half",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(1)),
+                )
+                .into(),
+                MenuItem::Separator,
+                MenuAction::new(
+                    "Top-left quarter",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(3)),
+                )
+                .with_shortcut("Super+Ctrl+1")
+                .into(),
+                MenuAction::new(
+                    "Top-right quarter",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(4)),
+                )
+                .with_shortcut("Super+Ctrl+2")
+                .into(),
+                MenuAction::new(
+                    "Bottom-left quarter",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(5)),
+                )
+                .with_shortcut("Super+Ctrl+3")
+                .into(),
+                MenuAction::new(
+                    "Bottom-right quarter",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(6)),
+                )
+                .with_shortcut("Super+Ctrl+4")
+                .into(),
+                MenuItem::Separator,
+                MenuAction::new(
+                    "60% left",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(7)),
+                )
+                .into(),
+                MenuAction::new(
+                    "40% right",
+                    None,
+                    request(protocol::SHELL_REQ_SNAP_WINDOW, Some(8)),
+                )
+                .into(),
+            ],
+        });
+    }
     entries.push(MenuItem::Separator);
     for workspace in 0..crate::taskbar::workspace_count(shell) {
         if workspace == window.workspace {

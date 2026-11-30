@@ -656,6 +656,16 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     )
     .width_px(BUTTON)
     .on_click(Msg::ToggleLayout);
+    let overview_button = taskbar_button(
+        small_icon(IconName::TableCellsLarge, ColorToken::Text2, false),
+        0.0,
+        false,
+    )
+    .width_px(BUTTON)
+    .on_click(Msg::OpenOverview)
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button).with_label("Overview"),
+    );
     let left = Node::row(
         Row::new(vec![
             switcher,
@@ -664,6 +674,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                     .with_padding(Insets::xy(6.0, 0.0)),
             ),
             layout_button,
+            overview_button,
         ])
         .with_gap(GAP)
         .with_align(Align::Center),
@@ -680,11 +691,23 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         }
     }
     right_items.extend(reading_indicator(shell));
+    let show_desktop_strip = taskbar_button(
+        Node::divider(Divider::vertical().with_length(18.0)),
+        0.0,
+        false,
+    )
+    .width_px(12.0)
+    .on_click(Msg::ShowDesktop)
+    .semantics(
+        crystal_ui::a11y::Semantics::role(crystal_ui::a11y::Role::Button)
+            .with_label("Show desktop"),
+    );
     right_items.extend([
         usage_button(shell),
         block_sleep_button(shell),
         status_button(shell),
         clock_button(shell),
+        show_desktop_strip,
     ]);
     let right = Node::row(
         Row::new(right_items)

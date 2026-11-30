@@ -135,9 +135,16 @@ and where it matters, how the setting saves energy.
 
 ### Desktop & Windows
 - **Window layout:** Tiling / Floating cards, then **Workspaces**, **Gaps**,
-  **Snap to screen edges**. On phones: "Window layout: Full screen" and
+  **Snap to screen edges** (halves, quarters, and snap layouts on maximize
+  hover), **Restore windows after logout** (`session_restore`), and
+  **Desktop icon snapping**. On phones: "Window layout: Full screen" and
   "Workspaces: Off on phones" only.
-- **Desktop icon snapping** switch.
+- **Hot corners:** Top-left, Top-right, Bottom-left, Bottom-right action
+  pickers (Off, Overview, Start menu, Quick Settings, Notification centre,
+  Show desktop, Lock screen).
+- **Window rules:** list of rules matched on `app_id` and/or
+  `xdg_toplevel_tag_v1` (workspace, floating/tiled, always-on-top, PiP,
+  opacity) with Add… and Remove controls.
 
 ### Wallpaper
 - Hero with the currently active wallpaper (scheduled or default) and its resulting look, then six
@@ -204,7 +211,10 @@ and where it matters, how the setting saves energy.
 - **Layout**, **Key repeat rate**, **Delay until repeat**.
 - **Caps Lock key** (Caps Lock, Escape, Control) and **Right Alt acts as
   Super**.
-- A few window shortcuts and **All shortcuts** (opens the shortcut sheet).
+- **Keyboard shortcuts editor:** all compositor actions grouped by category
+  (Desktop & Shell, Applications, Windows) with per-action Edit… dialogs,
+  live conflict detection (highlighting colliding actions and offering
+  Replace), `"off"` / `"default"` support, and **Reset all shortcuts**.
 
 ### Mouse & Touchpad
 - **Pointer speed**, **Natural scrolling**.

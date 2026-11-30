@@ -19,6 +19,24 @@ pub(crate) fn change(key: &'static str, on: bool) -> Msg {
 pub(crate) fn action(label: &str, title: &str, msg: Msg) -> Item {
     row(label, Node::button(Button::new(title).on_click(msg)))
 }
+pub(crate) fn action_sub(
+    label: impl Into<String>,
+    sub: impl Into<String>,
+    title: &str,
+    msg: Msg,
+) -> Item {
+    row(
+        &label.into(),
+        Node::row(
+            Row::new(vec![
+                value(sub),
+                Node::button(Button::new(title).on_click(msg)),
+            ])
+            .with_gap(10.0)
+            .with_align(crystal_ui::layout::Align::Center),
+        ),
+    )
+}
 pub(crate) fn section(rows: Vec<Item>, note: &str) -> Item {
     Node::column(Column::new(vec![group(rows), footnote(note)]).with_gap(6.0)).fill_width()
 }
@@ -293,6 +311,33 @@ impl Refract {
             )],
             "windows" => {
                 let layout = p("window_layout", "Tiling");
+                let corner_labels: Vec<&'static str> = crystal_config::HOT_CORNER_ACTIONS
+                    .iter()
+                    .map(|a| a.label())
+                    .collect();
+                let mut rule_rows: Vec<Item> = c
+                    .window_rules
+                    .iter()
+                    .enumerate()
+                    .map(|(index, rule)| {
+                        let matcher = match (rule.app_id.is_empty(), rule.tag.is_empty()) {
+                            (false, false) => format!("{} ({})", rule.app_id, rule.tag),
+                            (false, true) => rule.app_id.clone(),
+                            (true, false) => format!("tag: {}", rule.tag),
+                            (true, true) => "Any window".into(),
+                        };
+                        action_sub(
+                            matcher,
+                            rule.summary(),
+                            "Remove",
+                            Msg::RemoveWindowRule(index),
+                        )
+                    })
+                    .collect();
+                if rule_rows.is_empty() {
+                    rule_rows.push(shown("No window rules", "Matches app ID or toplevel tag"));
+                }
+                rule_rows.push(action("Add window rule", "Add…", Msg::AddWindowRule));
                 vec![
                     section(
                         vec![stacked_row(
@@ -312,18 +357,56 @@ impl Refract {
                                 ),
                             ]),
                         )],
-                        "Tiling places windows side by side. Floating lets you move and overlap them.",
+                        "Tiling places windows side by side. Floating lets you move, quarter-snap, and hover Maximize for snap layouts.",
                     ),
                     group(vec![
                         shown("Workspaces", "1–9"),
                         shown("Gaps between tiled windows", "10 px"),
-                        shown("Snap to screen edges", "Floating only"),
+                        shown("Snap to screen edges", "Halves, quarters, and snap layouts"),
+                        self.toggle_row(
+                            "Restore windows after logout",
+                            "session_restore",
+                            c.session_restore,
+                        ),
                         self.toggle_row(
                             "Snap desktop icons to grid",
                             "desktop_snap",
                             c.desktop_snap_to_grid,
                         ),
                     ]),
+                    section(
+                        vec![
+                            self.choice(
+                                "Top-left corner",
+                                "hot_corner_tl",
+                                c.hot_corners.top_left.label(),
+                                &corner_labels,
+                            ),
+                            self.choice(
+                                "Top-right corner",
+                                "hot_corner_tr",
+                                c.hot_corners.top_right.label(),
+                                &corner_labels,
+                            ),
+                            self.choice(
+                                "Bottom-left corner",
+                                "hot_corner_bl",
+                                c.hot_corners.bottom_left.label(),
+                                &corner_labels,
+                            ),
+                            self.choice(
+                                "Bottom-right corner",
+                                "hot_corner_br",
+                                c.hot_corners.bottom_right.label(),
+                                &corner_labels,
+                            ),
+                        ],
+                        "Move the pointer into a screen corner to trigger its action.",
+                    ),
+                    section(
+                        rule_rows,
+                        "Rules match an app ID or xdg_toplevel_tag_v1 tag when a window opens.",
+                    ),
                 ]
             }
             "wallpaper" => {

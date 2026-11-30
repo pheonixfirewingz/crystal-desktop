@@ -12,4 +12,5 @@ pub mod nested;
 pub mod overview;
 pub mod paint;
 pub mod phone;
+pub mod session;
 pub mod wm;

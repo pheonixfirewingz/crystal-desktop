@@ -2,7 +2,7 @@
 //! Displays, Battery, Date & Time, Keyboard, and Mouse & Touchpad.
 use crate::gui::{Msg, Refract};
 use crate::hardware::{APP_SLOTS, CARD_SLOTS};
-use crate::pages::{Item, action, graphic, percent, section, shown};
+use crate::pages::{Item, action, action_sub, graphic, percent, section, shown};
 use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
@@ -1652,7 +1652,7 @@ impl Refract {
         if c.keyboard_layout.contains(',') {
             group_items.insert(1, shown("Active layouts", c.keyboard_layout.clone()));
         }
-        vec![
+        let mut items = vec![
             group(group_items),
             section(
                 vec![
@@ -1666,21 +1666,33 @@ impl Refract {
                 ],
                 "Repeat applies to every app at once. Full XKB layouts, variants, dead keys, Compose, AltGr, and Super+Space switching apply when Crystal runs on its own VT; a nested session follows its host.",
             ),
-            group(vec![
-                shown(
-                    "Super+Q / T · E · B · C",
-                    "Terminal · Files · Browser · Close",
-                ),
-                shown("Super+1…9 · Super+Space", "Workspace · Switch layout"),
-                action(
-                    "All shortcuts",
-                    "View",
-                    Msg::Info(
-                        "Super+R Search · Super+A Quick Settings · Super+N Notifications · Super+Space Switch layout · Super+Shift+Space Window layout",
-                    ),
-                ),
-            ]),
-        ]
+        ];
+        for category in ["Desktop & Shell", "Applications", "Windows"] {
+            let mut rows = Vec::new();
+            for &act in &crystal_config::SHORTCUT_ACTIONS {
+                if act.category() != category {
+                    continue;
+                }
+                let binding = match crystal_config::effective_shortcut(&c.shortcuts, act) {
+                    Some(combo) => combo.format(),
+                    None => "Off".into(),
+                };
+                rows.push(action_sub(
+                    act.label(),
+                    binding,
+                    "Edit…",
+                    Msg::EditShortcut(act),
+                ));
+            }
+            if !rows.is_empty() {
+                items.push(section(rows, category));
+            }
+        }
+        items.push(group(vec![
+            shown("Super+1…9 / Super+Shift+1…9", "Switch or move to workspace"),
+            action("Reset all shortcuts", "Reset", Msg::ResetAllShortcuts),
+        ]));
+        items
     }
 
     pub(crate) fn mouse_page(&self, c: &Config) -> Vec<Item> {

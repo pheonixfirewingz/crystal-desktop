@@ -2,9 +2,11 @@
 mod avatar;
 mod display_color;
 mod schedule;
+mod wm;
 pub use avatar::*;
 pub use display_color::*;
 pub use schedule::*;
+pub use wm::*;
 
 use serde_json::{Value, json};
 use std::fmt;
@@ -112,6 +114,14 @@ pub struct Config {
     pub accessibility: AccessibilitySettings,
     /// The AI agent consumer and its policy.
     pub assistant: AssistantSettings,
+    /// Per-window placement and appearance rules (matched on `app_id` and `xdg_toplevel_tag_v1`).
+    pub window_rules: Vec<WindowRule>,
+    /// Actions triggered when the pointer hits a screen corner.
+    pub hot_corners: HotCorners,
+    /// Custom keyboard shortcut overrides (`action_id -> "Super+Key"`, or `""` to disable).
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// Restore window positions and workspaces after logout.
+    pub session_restore: bool,
     /// Additional settings whose consumers can be implemented independently.
     pub preferences: std::collections::BTreeMap<String, String>,
 }
@@ -420,6 +430,10 @@ impl Default for Config {
             runners: Vec::new(),
             accessibility: AccessibilitySettings::default(),
             assistant: AssistantSettings::default(),
+            window_rules: Vec::new(),
+            hot_corners: HotCorners::default(),
+            shortcuts: Default::default(),
+            session_restore: true,
             preferences: Default::default(),
         }
     }
@@ -544,6 +558,13 @@ impl Config {
         let wallpaper_schedule = schedule::parse_wallpaper_schedule(object)?;
         let accessibility = parse_accessibility(object.get("accessibility"));
         let assistant = parse_assistant(object.get("assistant"));
+        let window_rules = wm::parse_window_rules(object);
+        let hot_corners = wm::parse_hot_corners(object);
+        let shortcuts = wm::parse_shortcuts(object);
+        let session_restore = object
+            .get("session_restore")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let preferences = match object.get("preferences") {
             None => Default::default(),
             Some(Value::Object(values)) if values.len() <= 128 => values
@@ -584,6 +605,10 @@ impl Config {
             runners,
             accessibility,
             assistant,
+            window_rules,
+            hot_corners,
+            shortcuts,
+            session_restore,
             preferences,
         })
     }
@@ -629,6 +654,10 @@ impl Config {
                 "allow_apps": self.assistant.allow_apps,
                 "deny_apps": self.assistant.deny_apps,
             },
+            "window_rules": wm::serialize_window_rules(&self.window_rules),
+            "hot_corners": wm::serialize_hot_corners(self.hot_corners),
+            "shortcuts": self.shortcuts,
+            "session_restore": self.session_restore,
             "preferences": self.preferences,
         });
         let mut bytes = serde_json::to_vec_pretty(&value)?;

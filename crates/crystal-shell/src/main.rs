@@ -83,6 +83,11 @@ pub mod protocol {
     pub const SHELL_REQ_REQUEST_CAPTURE: u16 = 21;
     pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 22;
     pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 23;
+    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 24;
+    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 25;
+    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 26;
+    pub const SHELL_REQ_SET_PIP: u16 = 27;
+    pub const SHELL_REQ_SNAP_WINDOW: u16 = 28;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -99,6 +104,7 @@ pub mod protocol {
     pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
     pub const SHELL_EVT_SYSTEM_BELL: u16 = 13;
+    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 14;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -125,6 +131,11 @@ pub mod protocol {
         (SHELL_REQ_REQUEST_CAPTURE, "request_capture"),
         (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
         (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
+        (SHELL_REQ_OPEN_OVERVIEW, "open_overview"),
+        (SHELL_REQ_SHOW_DESKTOP, "show_desktop"),
+        (SHELL_REQ_SET_ALWAYS_ON_TOP, "set_always_on_top"),
+        (SHELL_REQ_SET_PIP, "set_pip"),
+        (SHELL_REQ_SNAP_WINDOW, "snap_window"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -141,6 +152,7 @@ pub mod protocol {
         (SHELL_EVT_CAPTURE_DONE, "capture_done"),
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
+        (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -303,6 +315,8 @@ pub enum Msg {
     Workspace(u32),
     WorkspaceStep(i32),
     ToggleLayout,
+    OpenOverview,
+    ShowDesktop,
     StartButton,
     TaskbarApp(String),
     TaskbarNew(String),
@@ -541,6 +555,8 @@ pub struct Shell {
     /// Icons windows set for themselves (`xdg_toplevel_icon_v1`), shown
     /// for apps without a logo. Only open windows keep one.
     pub window_icons: HashMap<(u64, u32), crystal_ui::appicon::AppLogo>,
+    /// Per-window placement flags (bit 0 = always_on_top, bit 1 = pip).
+    pub window_flags: HashMap<(u64, u32), u32>,
     /// Launch origin (AppImage, AppDir, Flatpak ID, executable) cached per
     /// client PID so running non-desktop apps can be pinned and keep logos.
     pub process_origins: HashMap<u32, crystal_sys::process::ProcessOrigin>,
@@ -3422,6 +3438,14 @@ impl App for Shell {
                 };
                 self.set_layout(next, cx);
             }
+            Msg::OpenOverview => {
+                self.set_panel(None, cx);
+                self.request(cx, protocol::SHELL_REQ_OPEN_OVERVIEW, Vec::new());
+            }
+            Msg::ShowDesktop => {
+                self.set_panel(None, cx);
+                self.request(cx, protocol::SHELL_REQ_SHOW_DESKTOP, Vec::new());
+            }
             Msg::StartButton => {
                 let open = self.panel() == Some(Panel::Start);
                 self.set_panel((!open).then_some(Panel::Start), cx);
@@ -3731,10 +3755,22 @@ impl App for Shell {
         let result = match opcode {
             protocol::SHELL_EVT_WINDOWS_CLEAR => {
                 self.windows.clear();
+                self.window_flags.clear();
                 Ok(())
             }
             protocol::SHELL_EVT_WINDOW => self.on_window(body),
             protocol::SHELL_EVT_WINDOW_ICON => self.on_window_icon(body),
+            protocol::SHELL_EVT_WINDOW_FLAGS => {
+                let mut reader = crystal_wayland::Reader::new(body);
+                reader
+                    .uint()
+                    .and_then(|lo| Ok((lo, reader.uint()?, reader.uint()?, reader.uint()?)))
+                    .map(|(lo, hi, surface, flags)| {
+                        let client = u64::from(lo) | (u64::from(hi) << 32);
+                        self.window_flags.insert((client, surface), flags);
+                    })
+                    .map_err(Into::into)
+            }
             protocol::SHELL_EVT_STATE => self.on_state(body, cx),
             protocol::SHELL_EVT_OPEN_PANEL => crystal_wayland::Reader::new(body)
                 .uint()
@@ -4333,6 +4369,7 @@ fn main() -> Result<()> {
         a11y_reading: 0,
         logos: HashMap::new(),
         window_icons: HashMap::new(),
+        window_flags: HashMap::new(),
         process_origins: HashMap::new(),
         focus: (0, 0),
         workspace: 0,

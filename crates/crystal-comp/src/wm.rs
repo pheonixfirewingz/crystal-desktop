@@ -18,6 +18,14 @@ pub const MAX_WORKSPACE: u8 = (WORKSPACE_COUNT - 1) as u8;
 pub const TILING_GAP: u32 = Theme::TILING_GAP;
 pub const SNAP_GAP: u32 = 8;
 pub const SNAP_EDGE_THRESHOLD: i32 = 6;
+/// Distance from the top or bottom of the work area along the left/right edges
+/// that selects a quarter snap target instead of a half.
+pub const SNAP_CORNER_THRESHOLD: i32 = 96;
+/// Hover dwell before the Windows 11-style snap layout popover appears over
+/// the maximize button.
+pub const SNAP_POPUP_HOVER_DELAY: Duration = Duration::from_millis(400);
+pub const SNAP_POPUP_WIDTH: u32 = 244;
+pub const SNAP_POPUP_HEIGHT: u32 = 140;
 /// The bottom-right grab square inside a frame, and how far a corner grab
 /// reaches along each edge.
 pub const RESIZE_HANDLE_SIZE: i32 = 16;
@@ -102,12 +110,263 @@ impl Direction {
     }
 }
 
-/// Floating window edge-snap target (`plan/ui_design_spec.md`, "Snapping (floating)").
+/// Floating window edge-snap and snap-layout target (`plan/ui_design_spec.md`, "Snapping (floating)").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapTarget {
     Left,
     Right,
     Maximize,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Left60,
+    Right40,
+    ThirdLeft,
+    ThirdCenter,
+    ThirdRight,
+}
+
+impl SnapTarget {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Maximize => 2,
+            Self::TopLeft => 3,
+            Self::TopRight => 4,
+            Self::BottomLeft => 5,
+            Self::BottomRight => 6,
+            Self::Left60 => 7,
+            Self::Right40 => 8,
+            Self::ThirdLeft => 9,
+            Self::ThirdCenter => 10,
+            Self::ThirdRight => 11,
+        }
+    }
+
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Left),
+            1 => Some(Self::Right),
+            2 => Some(Self::Maximize),
+            3 => Some(Self::TopLeft),
+            4 => Some(Self::TopRight),
+            5 => Some(Self::BottomLeft),
+            6 => Some(Self::BottomRight),
+            7 => Some(Self::Left60),
+            8 => Some(Self::Right40),
+            9 => Some(Self::ThirdLeft),
+            10 => Some(Self::ThirdCenter),
+            11 => Some(Self::ThirdRight),
+            _ => None,
+        }
+    }
+}
+
+/// Active Windows 11-style snap layout popover anchored below a floating
+/// window's maximize button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapLayoutPopup {
+    pub window: WindowId,
+    /// Anchor maximize button rect in output coordinates (used for bridge hit-test).
+    pub button_rect: Rect,
+    /// Popover box rect in output coordinates.
+    pub rect: Rect,
+    pub hovered_zone: Option<SnapTarget>,
+}
+
+/// Computes the anchored rect for the snap layout popover below `button_rect`,
+/// clamped inside `output`.
+pub fn snap_popup_rect(button_rect: Rect, output: (u32, u32)) -> Rect {
+    let w = SNAP_POPUP_WIDTH.min(output.0.saturating_sub(16));
+    let h = SNAP_POPUP_HEIGHT.min(output.1.saturating_sub(16));
+    let ideal_x = button_rect.x + button_rect.width as i32 - w as i32 + 24;
+    let max_x = (output.0 as i32 - w as i32 - 8).max(8);
+    let x = ideal_x.clamp(8, max_x);
+    let below_y = button_rect.y + button_rect.height as i32 + 6;
+    let max_y = (output.1 as i32 - h as i32 - 8).max(8);
+    let y = if below_y <= max_y {
+        below_y
+    } else {
+        (button_rect.y - h as i32 - 6).max(8)
+    };
+    Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+/// Returns the clickable snap zones inside `popup_rect` (in output coordinates):
+/// 2×2 grid of layout presets:
+/// - Top-left card: 50/50 halves (`Left`, `Right`)
+/// - Top-right card: 60/40 split (`Left60`, `Right40`)
+/// - Bottom-left card: 3-column thirds (`ThirdLeft`, `ThirdCenter`, `ThirdRight`)
+/// - Bottom-right card: 2×2 quarters (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`)
+pub fn snap_popup_zones(popup_rect: Rect) -> Vec<(Rect, SnapTarget)> {
+    let pad = 12i32;
+    let card_gap = 10i32;
+    let cell_gap = 3i32;
+    let inner_w = (popup_rect.width as i32 - pad * 2 - card_gap).max(40);
+    let inner_h = (popup_rect.height as i32 - pad * 2 - card_gap).max(28);
+    let cw = inner_w / 2;
+    let ch = inner_h / 2;
+    let c0x = popup_rect.x + pad;
+    let c1x = c0x + cw + card_gap;
+    let r0y = popup_rect.y + pad;
+    let r1y = r0y + ch + card_gap;
+
+    let mut zones = Vec::with_capacity(11);
+    // Card 1: 50/50 halves
+    let half_w = (cw - cell_gap) / 2;
+    zones.push((
+        Rect {
+            x: c0x,
+            y: r0y,
+            width: half_w as u32,
+            height: ch as u32,
+        },
+        SnapTarget::Left,
+    ));
+    zones.push((
+        Rect {
+            x: c0x + half_w + cell_gap,
+            y: r0y,
+            width: (cw - half_w - cell_gap) as u32,
+            height: ch as u32,
+        },
+        SnapTarget::Right,
+    ));
+
+    // Card 2: 60/40 split
+    let w60 = ((cw - cell_gap) * 3) / 5;
+    let w40 = cw - cell_gap - w60;
+    zones.push((
+        Rect {
+            x: c1x,
+            y: r0y,
+            width: w60 as u32,
+            height: ch as u32,
+        },
+        SnapTarget::Left60,
+    ));
+    zones.push((
+        Rect {
+            x: c1x + w60 + cell_gap,
+            y: r0y,
+            width: w40 as u32,
+            height: ch as u32,
+        },
+        SnapTarget::Right40,
+    ));
+
+    // Card 3: 3-column thirds
+    let tw = (cw - cell_gap * 2) / 3;
+    let tw_last = cw - cell_gap * 2 - tw * 2;
+    zones.push((
+        Rect {
+            x: c0x,
+            y: r1y,
+            width: tw as u32,
+            height: ch as u32,
+        },
+        SnapTarget::ThirdLeft,
+    ));
+    zones.push((
+        Rect {
+            x: c0x + tw + cell_gap,
+            y: r1y,
+            width: tw as u32,
+            height: ch as u32,
+        },
+        SnapTarget::ThirdCenter,
+    ));
+    zones.push((
+        Rect {
+            x: c0x + (tw + cell_gap) * 2,
+            y: r1y,
+            width: tw_last as u32,
+            height: ch as u32,
+        },
+        SnapTarget::ThirdRight,
+    ));
+
+    // Card 4: 2×2 quarters
+    let qw = (cw - cell_gap) / 2;
+    let qh = (ch - cell_gap) / 2;
+    let qw2 = cw - cell_gap - qw;
+    let qh2 = ch - cell_gap - qh;
+    zones.push((
+        Rect {
+            x: c1x,
+            y: r1y,
+            width: qw as u32,
+            height: qh as u32,
+        },
+        SnapTarget::TopLeft,
+    ));
+    zones.push((
+        Rect {
+            x: c1x + qw + cell_gap,
+            y: r1y,
+            width: qw2 as u32,
+            height: qh as u32,
+        },
+        SnapTarget::TopRight,
+    ));
+    zones.push((
+        Rect {
+            x: c1x,
+            y: r1y + qh + cell_gap,
+            width: qw as u32,
+            height: qh2 as u32,
+        },
+        SnapTarget::BottomLeft,
+    ));
+    zones.push((
+        Rect {
+            x: c1x + qw + cell_gap,
+            y: r1y + qh + cell_gap,
+            width: qw2 as u32,
+            height: qh2 as u32,
+        },
+        SnapTarget::BottomRight,
+    ));
+    zones
+}
+
+/// Hit-tests `(x, y)` against the zones of `popup_rect`.
+pub fn snap_popup_zone_at(popup_rect: Rect, x: i32, y: i32) -> Option<SnapTarget> {
+    snap_popup_zones(popup_rect)
+        .into_iter()
+        .find_map(|(r, target)| {
+            (x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32)
+                .then_some(target)
+        })
+}
+
+/// Whether `(x, y)` lies inside the popup, its anchor maximize button, or the
+/// small vertical bridge connecting them.
+pub fn snap_popup_contains_or_bridge(popup: SnapLayoutPopup, x: i32, y: i32) -> bool {
+    let in_rect = |r: Rect, pad: i32| {
+        x >= r.x - pad
+            && x < r.x + r.width as i32 + pad
+            && y >= r.y - pad
+            && y < r.y + r.height as i32 + pad
+    };
+    if in_rect(popup.rect, 4) || in_rect(popup.button_rect, 2) {
+        return true;
+    }
+    // Bridge corridor between maximize button and popover top/bottom edge.
+    let top = popup.button_rect.y.min(popup.rect.y);
+    let bottom = (popup.button_rect.y + popup.button_rect.height as i32)
+        .max(popup.rect.y + popup.rect.height as i32);
+    let left = popup.button_rect.x.min(popup.rect.x);
+    let right = (popup.button_rect.x + popup.button_rect.width as i32)
+        .max(popup.rect.x + popup.rect.width as i32);
+    x >= left && x <= right && y >= top && y <= bottom
 }
 
 /// Icon diagram kind for the 1.1 s on-screen layout confirmation pill.
@@ -388,38 +647,71 @@ fn round_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
 
 /// Target frame rectangle for a floating snap zone.
 pub fn snap_rect(area: Rect, target: SnapTarget) -> Rect {
+    let g = f64::from(SNAP_GAP);
+    let ax = f64::from(area.x);
+    let ay = f64::from(area.y);
+    let aw = f64::from(area.width);
+    let ah = f64::from(area.height);
+    let half_w = ((aw - 3.0 * g) / 2.0).max(1.0);
+    let full_h = (ah - g).max(1.0);
+    let half_h = ((ah - 3.0 * g) / 2.0).max(1.0);
     match target {
         SnapTarget::Maximize => area,
-        SnapTarget::Left => {
-            let g = f64::from(SNAP_GAP);
-            let half = ((f64::from(area.width) - 3.0 * g) / 2.0).max(1.0);
-            round_rect(
-                f64::from(area.x) + g,
-                f64::from(area.y) + g,
-                half,
-                (f64::from(area.height) - g).max(1.0),
-            )
+        SnapTarget::Left => round_rect(ax + g, ay + g, half_w, full_h),
+        SnapTarget::Right => round_rect(ax + 2.0 * g + half_w, ay + g, half_w, full_h),
+        SnapTarget::TopLeft => round_rect(ax + g, ay + g, half_w, half_h),
+        SnapTarget::TopRight => round_rect(ax + 2.0 * g + half_w, ay + g, half_w, half_h),
+        SnapTarget::BottomLeft => round_rect(ax + g, ay + 2.0 * g + half_h, half_w, half_h),
+        SnapTarget::BottomRight => {
+            round_rect(ax + 2.0 * g + half_w, ay + 2.0 * g + half_h, half_w, half_h)
         }
-        SnapTarget::Right => {
-            let g = f64::from(SNAP_GAP);
-            let half = ((f64::from(area.width) - 3.0 * g) / 2.0).max(1.0);
-            round_rect(
-                f64::from(area.x) + 2.0 * g + half,
-                f64::from(area.y) + g,
-                half,
-                (f64::from(area.height) - g).max(1.0),
-            )
+        SnapTarget::Left60 => {
+            let w60 = ((aw - 3.0 * g) * 0.6).max(1.0);
+            round_rect(ax + g, ay + g, w60, full_h)
+        }
+        SnapTarget::Right40 => {
+            let w60 = ((aw - 3.0 * g) * 0.6).max(1.0);
+            let w40 = ((aw - 3.0 * g) - w60).max(1.0);
+            round_rect(ax + 2.0 * g + w60, ay + g, w40, full_h)
+        }
+        SnapTarget::ThirdLeft => {
+            let tw = ((aw - 4.0 * g) / 3.0).max(1.0);
+            round_rect(ax + g, ay + g, tw, full_h)
+        }
+        SnapTarget::ThirdCenter => {
+            let tw = ((aw - 4.0 * g) / 3.0).max(1.0);
+            round_rect(ax + 2.0 * g + tw, ay + g, tw, full_h)
+        }
+        SnapTarget::ThirdRight => {
+            let tw = ((aw - 4.0 * g) / 3.0).max(1.0);
+            round_rect(ax + 3.0 * g + 2.0 * tw, ay + g, tw, full_h)
         }
     }
 }
 
-/// Detects whether pointer `(x, y)` touches a screen edge to trigger floating
-/// snap preview.
+/// Detects whether pointer `(x, y)` touches a screen edge or corner to trigger
+/// floating snap preview (halves, quarters, or maximize).
 pub fn snap_target_at(area: Rect, x: f64, y: f64) -> Option<SnapTarget> {
-    if x <= f64::from(area.x + SNAP_EDGE_THRESHOLD) {
-        Some(SnapTarget::Left)
-    } else if x >= f64::from(area.x + area.width as i32 - SNAP_EDGE_THRESHOLD) {
-        Some(SnapTarget::Right)
+    let at_left = x <= f64::from(area.x + SNAP_EDGE_THRESHOLD);
+    let at_right = x >= f64::from(area.x + area.width as i32 - SNAP_EDGE_THRESHOLD);
+    let near_top = y <= f64::from(area.y + SNAP_CORNER_THRESHOLD);
+    let near_bottom = y >= f64::from(area.y + area.height as i32 - SNAP_CORNER_THRESHOLD);
+    if at_left {
+        if near_top {
+            Some(SnapTarget::TopLeft)
+        } else if near_bottom {
+            Some(SnapTarget::BottomLeft)
+        } else {
+            Some(SnapTarget::Left)
+        }
+    } else if at_right {
+        if near_top {
+            Some(SnapTarget::TopRight)
+        } else if near_bottom {
+            Some(SnapTarget::BottomRight)
+        } else {
+            Some(SnapTarget::Right)
+        }
     } else if y <= f64::from(area.y + SNAP_EDGE_THRESHOLD) {
         Some(SnapTarget::Maximize)
     } else {
@@ -517,6 +809,14 @@ pub struct ManagedWindow {
     /// A modal dialog (`xdg_dialog_v1.set_modal`): focusing the parent
     /// focuses this window instead.
     pub modal: bool,
+    /// Stays stacked above normal tiled and floating windows.
+    pub always_on_top: bool,
+    /// Compact Picture-in-Picture floating always-on-top corner window.
+    pub pip: bool,
+    /// Frame saved before entering Picture-in-Picture, restored when leaving.
+    pub pre_pip_frame: Option<Rect>,
+    /// Whether the window was explicitly floating before entering PiP.
+    pub pre_pip_floating: bool,
 }
 
 impl ManagedWindow {
@@ -548,6 +848,9 @@ pub struct WindowManager {
     phone: bool,
     /// Home-bar finger travel the front app follows, while a swipe lasts.
     phone_drag: Option<PhoneDrag>,
+    /// Windows minimized by Show Desktop (`Super+D`) on the active workspace,
+    /// restored if Show Desktop is toggled again before the user focuses another window.
+    show_desktop_hidden: Vec<WindowId>,
 }
 
 impl Default for WindowManager {
@@ -572,6 +875,7 @@ impl WindowManager {
             snap_preview: None,
             phone: false,
             phone_drag: None,
+            show_desktop_hidden: Vec::new(),
         }
     }
 
@@ -883,15 +1187,18 @@ impl WindowManager {
     }
 
     /// Stacking key for rendering and hit testing: tiled windows sit at rank 0,
-    /// floating windows sit above tiles at rank 1, and fullscreen windows sit at rank 2.
+    /// floating windows sit above tiles at rank 1, always-on-top and PiP windows
+    /// sit above floating windows at rank 2, and fullscreen windows sit at rank 3.
     pub fn stacking_key(&self, id: WindowId) -> (u8, u64) {
         let Some(w) = self.window(id) else {
             return (1, 0);
         };
         let rank = if w.fullscreen {
-            2
+            3
         } else if self.phone {
             0
+        } else if w.always_on_top || w.pip {
+            2
         } else if w.is_floating(self.layout_mode) {
             1
         } else {
@@ -989,6 +1296,10 @@ impl WindowManager {
             client_decorated: false,
             parent: None,
             modal: false,
+            always_on_top: false,
+            pip: false,
+            pre_pip_frame: None,
+            pre_pip_floating: false,
         });
         self.focused = Some(id);
         self.relayout_workspace(ws, output, reserved, now, false);
@@ -1028,6 +1339,10 @@ impl WindowManager {
             client_decorated: false,
             parent: None,
             modal: false,
+            always_on_top: false,
+            pip: false,
+            pre_pip_frame: None,
+            pre_pip_floating: false,
         });
         if self.focused.is_none() && !minimized && workspace == self.active_workspace {
             self.focused = Some(id);
@@ -1443,7 +1758,7 @@ impl WindowManager {
                 w.snapped = None;
                 w.target_frame = area;
             }
-            SnapTarget::Left | SnapTarget::Right => {
+            _ => {
                 let rect = snap_rect(area, target);
                 w.maximized = false;
                 w.snapped = Some(target);
@@ -1452,6 +1767,156 @@ impl WindowManager {
             }
         }
         let ws = w.workspace;
+        self.relayout_workspace(ws, output, reserved, now, false);
+        true
+    }
+
+    /// Sets or clears always-on-top for window `id`.
+    pub fn set_always_on_top(&mut self, id: WindowId, always_on_top: bool) -> bool {
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if w.always_on_top == always_on_top {
+            return false;
+        }
+        w.always_on_top = always_on_top;
+        true
+    }
+
+    /// Toggles always-on-top for window `id`, returning the new state.
+    pub fn toggle_always_on_top(&mut self, id: WindowId) -> Option<bool> {
+        let w = self.windows.iter_mut().find(|w| w.id == id)?;
+        w.always_on_top = !w.always_on_top;
+        Some(w.always_on_top)
+    }
+
+    /// Computes a compact Picture-in-Picture frame anchored to the bottom-right
+    /// of `area`, preserving the window's current aspect ratio (default 16:9).
+    pub fn pip_frame_for(area: Rect, current: Rect) -> Rect {
+        let aspect = if current.width > 0 && current.height > 0 {
+            (f64::from(current.width) / f64::from(current.height)).clamp(1.2, 2.4)
+        } else {
+            16.0 / 9.0
+        };
+        let target_w = (f64::from(area.width) * 0.28).clamp(320.0, 440.0);
+        let target_h = (target_w / aspect).clamp(180.0, 280.0);
+        let w = (target_w.round() as u32)
+            .min(area.width.saturating_sub(32))
+            .max(MIN_FRAME_WIDTH);
+        let h = (target_h.round() as u32)
+            .min(area.height.saturating_sub(32))
+            .max(MIN_FRAME_HEIGHT);
+        let margin = 16i32;
+        let x = area.x + area.width as i32 - w as i32 - margin;
+        let y = area.y + area.height as i32 - h as i32 - margin;
+        clamp_floating_frame(
+            area,
+            Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+        )
+    }
+
+    /// Enables or disables Picture-in-Picture mode for window `id`.
+    pub fn set_pip(
+        &mut self,
+        id: WindowId,
+        pip: bool,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let area = work_area(output, reserved);
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if w.pip == pip {
+            return false;
+        }
+        let ws = w.workspace;
+        if pip {
+            w.pre_pip_frame = Some(w.float_frame);
+            w.pre_pip_floating = w.floating;
+            w.pip = true;
+            w.floating = true;
+            w.always_on_top = true;
+            w.maximized = false;
+            w.fullscreen = false;
+            w.snapped = None;
+            let rect = Self::pip_frame_for(area, w.target_frame);
+            w.float_frame = rect;
+            w.target_frame = rect;
+        } else {
+            w.pip = false;
+            w.always_on_top = false;
+            w.floating = w.pre_pip_floating;
+            if let Some(prev) = w.pre_pip_frame.take() {
+                w.float_frame = clamp_floating_frame(area, prev);
+                w.target_frame = w.float_frame;
+            }
+        }
+        self.relayout_workspace(ws, output, reserved, now, false);
+        true
+    }
+
+    /// Toggles Picture-in-Picture mode for window `id`, returning the new state.
+    pub fn toggle_pip(
+        &mut self,
+        id: WindowId,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> Option<bool> {
+        let next = !self.window(id)?.pip;
+        self.set_pip(id, next, output, reserved, now)
+            .then_some(next)
+    }
+
+    /// Clears saved Show Desktop state (called when a user focuses or opens a window).
+    pub fn clear_show_desktop(&mut self) {
+        self.show_desktop_hidden.clear();
+    }
+
+    /// Toggles Show Desktop on the active workspace: minimizes all visible
+    /// windows (remembering them), or restores them if toggled again while
+    /// none are visible. Returns `true` if windows were hidden (desktop shown).
+    pub fn toggle_show_desktop(
+        &mut self,
+        output: (u32, u32),
+        reserved: (u32, u32),
+        now: Instant,
+    ) -> bool {
+        let ws = self.active_workspace;
+        let visible: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|w| w.workspace == ws && !w.minimized)
+            .map(|w| w.id)
+            .collect();
+        if visible.is_empty() && !self.show_desktop_hidden.is_empty() {
+            let restore = std::mem::take(&mut self.show_desktop_hidden);
+            for id in &restore {
+                if let Some(w) = self.windows.iter_mut().find(|w| w.id == *id) {
+                    w.minimized = false;
+                }
+            }
+            self.focused = self.top_window(ws);
+            self.relayout_workspace(ws, output, reserved, now, false);
+            return false;
+        }
+        if visible.is_empty() {
+            return false;
+        }
+        self.show_desktop_hidden = visible.clone();
+        for id in &visible {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == *id) {
+                w.minimized = true;
+            }
+        }
+        self.focused = None;
         self.relayout_workspace(ws, output, reserved, now, false);
         true
     }
@@ -2436,5 +2901,84 @@ mod tests {
             CursorShape::ResizeDiagonalUp
         );
         assert_eq!(ResizeEdges::default().cursor(), CursorShape::Arrow);
+    }
+
+    #[test]
+    fn quarter_snapping_and_snap_layout_popup_zones() {
+        let area = work_area(FHD, RESERVE);
+        assert_eq!(snap_target_at(area, 2.0, 20.0), Some(SnapTarget::TopLeft));
+        assert_eq!(
+            snap_target_at(area, 2.0, f64::from(area.height) - 20.0),
+            Some(SnapTarget::BottomLeft)
+        );
+        assert_eq!(
+            snap_target_at(area, f64::from(area.width) - 2.0, 20.0),
+            Some(SnapTarget::TopRight)
+        );
+        assert_eq!(
+            snap_target_at(
+                area,
+                f64::from(area.width) - 2.0,
+                f64::from(area.height) - 20.0
+            ),
+            Some(SnapTarget::BottomRight)
+        );
+
+        let tl = snap_rect(area, SnapTarget::TopLeft);
+        let br = snap_rect(area, SnapTarget::BottomRight);
+        assert!(tl.x < br.x && tl.y < br.y);
+        assert!(tl.width < area.width / 2 && tl.height < area.height / 2);
+
+        let btn = Rect {
+            x: 900,
+            y: 100,
+            width: 40,
+            height: 30,
+        };
+        let popup_rect = snap_popup_rect(btn, FHD);
+        let zones = snap_popup_zones(popup_rect);
+        assert_eq!(zones.len(), 11);
+        for (zr, target) in &zones {
+            let cx = zr.x + (zr.width as i32) / 2;
+            let cy = zr.y + (zr.height as i32) / 2;
+            assert_eq!(snap_popup_zone_at(popup_rect, cx, cy), Some(*target));
+        }
+    }
+
+    #[test]
+    fn always_on_top_pip_and_show_desktop() {
+        let t0 = Instant::now();
+        let mut wm = WindowManager::new();
+        wm.set_layout_mode(LayoutMode::Floating, FHD, RESERVE, t0);
+        let frame = Rect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 500,
+        };
+        wm.insert_window((1, 1), frame, FHD, RESERVE, t0);
+        wm.insert_window((2, 1), frame, FHD, RESERVE, t0);
+
+        // Always on top raises rank above normal floating.
+        assert_eq!(wm.stacking_key((1, 1)).0, 1);
+        assert_eq!(wm.toggle_always_on_top((1, 1)), Some(true));
+        assert_eq!(wm.stacking_key((1, 1)).0, 2);
+        assert!(wm.stacking_key((1, 1)) > wm.stacking_key((2, 1)));
+
+        // Picture-in-Picture shrinks to bottom-right always-on-top and restores on toggle off.
+        assert_eq!(wm.toggle_pip((2, 1), FHD, RESERVE, t0), Some(true));
+        let pip_win = wm.window((2, 1)).unwrap();
+        assert!(pip_win.pip && pip_win.always_on_top && pip_win.floating);
+        assert!(pip_win.target_frame.width <= 440);
+        assert_eq!(wm.toggle_pip((2, 1), FHD, RESERVE, t0), Some(false));
+        assert_eq!(wm.window((2, 1)).unwrap().target_frame, frame);
+
+        // Show Desktop minimizes all visible windows on the active workspace, then restores them.
+        assert!(wm.toggle_show_desktop(FHD, RESERVE, t0));
+        assert!(wm.window((1, 1)).unwrap().minimized);
+        assert!(wm.window((2, 1)).unwrap().minimized);
+        assert!(!wm.toggle_show_desktop(FHD, RESERVE, t0));
+        assert!(!wm.window((1, 1)).unwrap().minimized);
+        assert!(!wm.window((2, 1)).unwrap().minimized);
     }
 }

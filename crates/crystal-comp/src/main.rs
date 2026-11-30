@@ -1389,11 +1389,20 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             )) as i32,
         );
         inner.set_right_alt_super(config.preference("right_alt_super", "on") == "on");
+        inner.set_wm_config(
+            config.window_rules.clone(),
+            config.hot_corners,
+            config.shortcuts.clone(),
+            config.session_restore,
+        );
         inner.set_a11y_policy(config.accessibility.screen_reader, config.assistant.clone());
         inner.set_theme(desktop.theme_wire());
         inner.set_surface_themes(desktop.surface_theme_wires());
     };
     apply_config(&mut desktop, &inner, config.current());
+    if !options.deterministic {
+        inner.load_session();
+    }
     let mut last_idle_inhibited = false;
     apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
     // Night Light, the ICC profile, and HDR; re-applied when the config or
@@ -1616,6 +1625,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         let animations_enabled = config.current().motion_enabled() && !options.no_animations;
         let mut exit_requested = inner.take_logout_request();
+        if exit_requested && !options.deterministic {
+            inner.save_session();
+        }
         if inner.take_lock_request() && !options.deterministic {
             lock_screen.lock();
             inner.set_a11y_gate(true, backend.output_active());
@@ -1855,6 +1867,23 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             );
             desktop.set_snap_preview(inner.snap_preview().map(|rect| {
                 to_phys_rect(rect.x, rect.y, rect.width, rect.height, active_scale_120)
+            }));
+            desktop.set_snap_popup(inner.snap_popup().map(|mut popup| {
+                popup.rect = to_phys_rect(
+                    popup.rect.x,
+                    popup.rect.y,
+                    popup.rect.width,
+                    popup.rect.height,
+                    active_scale_120,
+                );
+                popup.button_rect = to_phys_rect(
+                    popup.button_rect.x,
+                    popup.button_rect.y,
+                    popup.button_rect.width,
+                    popup.button_rect.height,
+                    active_scale_120,
+                );
+                popup
             }));
             desktop.set_osd_pill(inner.osd_pill());
             desktop.set_scrim(inner.scrim());

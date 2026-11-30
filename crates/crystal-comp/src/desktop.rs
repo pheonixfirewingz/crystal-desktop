@@ -388,6 +388,7 @@ pub struct DesktopState {
     /// rebuilt only when the wallpaper layer itself changes.
     wallpaper_luma: Option<(u32, u32, Arc<[u8]>)>,
     snap_preview: Option<Rect>,
+    snap_popup: Option<crate::wm::SnapLayoutPopup>,
     osd_pill: Option<(OsdKind, String)>,
     /// Dims everything below the shell's popovers (notification centre).
     scrim: bool,
@@ -458,6 +459,7 @@ impl DesktopState {
             surface_wires: HashMap::new(),
             wallpaper_luma: None,
             snap_preview: None,
+            snap_popup: None,
             home_bar: false,
             switcher: None,
             lock_screen: None,
@@ -872,6 +874,27 @@ impl DesktopState {
                 self.pending_damage.push(new);
             }
             self.snap_preview = preview;
+        }
+    }
+    pub fn set_snap_popup(&mut self, popup: Option<crate::wm::SnapLayoutPopup>) {
+        if self.snap_popup != popup {
+            if let Some(old) = self.snap_popup {
+                self.pending_damage.push(Rect {
+                    x: old.rect.x - 4,
+                    y: old.rect.y - 4,
+                    width: old.rect.width + 8,
+                    height: old.rect.height + 8,
+                });
+            }
+            if let Some(new) = popup {
+                self.pending_damage.push(Rect {
+                    x: new.rect.x - 4,
+                    y: new.rect.y - 4,
+                    width: new.rect.width + 8,
+                    height: new.rect.height + 8,
+                });
+            }
+            self.snap_popup = popup;
         }
     }
     /// The phone home bar's 24px strip at the bottom edge.
@@ -1295,6 +1318,7 @@ impl DesktopState {
             || self.switcher.is_some()
             || self.osd_pill.is_some()
             || self.snap_preview.is_some()
+            || self.snap_popup.is_some()
             || self.scrim
             || self.home_bar
             || self.debug_overlay
@@ -1929,6 +1953,45 @@ impl DesktopState {
                 2,
                 crystal_renderer::rgba(rgb, 153),
             );
+        }
+        if let Some(popup) = self.snap_popup
+            && (Rect {
+                x: popup.rect.x - 4,
+                y: popup.rect.y - 4,
+                width: popup.rect.width + 8,
+                height: popup.rect.height + 8,
+            })
+            .intersect(clip)
+            .is_some()
+        {
+            let radii = CornerRadii::uniform(12.0);
+            if blur {
+                painter.glass_live(
+                    popup.rect,
+                    self.blur_radius,
+                    Mask::Corners(radii),
+                    &mut self.blur_cache,
+                );
+            }
+            let colors = if blur {
+                tokens.glass_colors(true)
+            } else {
+                tokens.glass_strong_colors(true)
+            };
+            painter.glass_tint(popup.rect, radii, colors);
+            painter.rounded_border(popup.rect, 12, 1, tokens.edge);
+            let accent_rgb = tokens.accent & 0xff_ffff;
+            for (zone_rect, target) in crate::wm::snap_popup_zones(popup.rect) {
+                let hovered = popup.hovered_zone == Some(target);
+                let fill = if hovered {
+                    crystal_renderer::rgba(accent_rgb, 180)
+                } else {
+                    tokens.hover
+                };
+                let border = if hovered { tokens.accent } else { tokens.edge };
+                painter.rounded_fill(zone_rect, 4, fill);
+                painter.rounded_border(zone_rect, 4, 1, border);
+            }
         }
         if let Some((kind, ref text)) = self.osd_pill {
             let pill = self.osd_pill_rect(text);

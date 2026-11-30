@@ -109,25 +109,6 @@ items are removed; history lives in git.
     (`zwp_virtual_keyboard_v1` / input-method).
 ---
 
-## Window Management & Workflow
-
-- [ ] **Overview taskbar button**
-  - A taskbar button for the overview (it opens from `Super+Tab` today).
-- [ ] **Window placement controls**
-  - Snap layouts on hovering the maximize button (Windows 11) and quarter
-    tiling.
-  - Always on top, Picture-in-Picture for video, and show desktop.
-  - Window rules: per-app workspace, size, position, floating, and opacity,
-    matched on app id and the `xdg_toplevel_tag_v1` tag the compositor
-    already keeps.
-  - Restore window positions and workspaces after logout (session restore,
-    `xdg-session-management`).
-- [ ] **Hot corners and shortcuts**
-  - Configurable hot corners and a keyboard shortcuts editor in Refract with
-    conflict detection.
-
----
-
 ## Shell & Notifications
 
 - [ ] **Media and calendar**
