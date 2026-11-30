@@ -494,6 +494,7 @@ impl GpuPainter {
         damage: Vec<Rect>,
         layers: &[SurfaceLayer],
         glass: &GlassCache,
+        extra_dmabufs: &[(Rect, &crate::phone::CardDmabuf)],
     ) -> io::Result<Vec<Rect>> {
         if self.targets.is_empty() {
             return Err(io::Error::other("gpu: no render target"));
@@ -503,6 +504,9 @@ impl GpuPainter {
         self.records.clear();
         let mut frame = self.device.begin_frame()?;
         self.sync_surfaces(&mut frame, layers)?;
+        for (_, card) in extra_dmabufs {
+            self.sync_client_buffer(&mut frame, card.id, &card.buffer, &card.history)?;
+        }
         self.sync_glass(&mut frame, glass)?;
         let full = Rect {
             x: 0,
@@ -555,6 +559,19 @@ impl GpuPainter {
                 continue;
             }
             let address = Arc::as_ptr(buffer) as usize;
+            if let Some(image) = self
+                .imports
+                .get(&address)
+                .and_then(|import| import.image.as_ref())
+            {
+                frame.prepare_sample(image);
+            }
+        }
+        for &(bounds, card) in extra_dmabufs {
+            if !composed.iter().any(|rect| rect.intersect(bounds).is_some()) {
+                continue;
+            }
+            let address = Arc::as_ptr(&card.buffer) as usize;
             if let Some(image) = self
                 .imports
                 .get(&address)
@@ -1003,6 +1020,7 @@ impl GpuPainter {
                 fallback,
                 scaled,
                 layer.color.filter(|color| !color.is_srgb()),
+                layer.alpha_multiplier,
             );
             self.imports.insert(address, import);
             return;
@@ -1024,6 +1042,7 @@ impl GpuPainter {
             fallback,
             scaled,
             layer.color.filter(|color| !color.is_srgb()),
+            layer.alpha_multiplier,
         );
         self.surfaces.insert(key, surface);
     }
@@ -1040,6 +1059,7 @@ impl GpuPainter {
         fallback: u32,
         scaled: bool,
         color: Option<SurfaceColor>,
+        alpha_multiplier: u32,
     ) {
         let mut push = self.base(rect);
         let radius = radius.min(rect.width / 2).min(rect.height / 2) as f32;
@@ -1078,6 +1098,10 @@ impl GpuPainter {
         }
         if radius > 0.0 {
             flags |= 8;
+        }
+        if alpha_multiplier != u32::MAX {
+            flags |= 32;
+            push.params[3] = (f64::from(alpha_multiplier) / f64::from(u32::MAX)) as f32;
         }
         push.radii = [0.0, 0.0, radius, radius];
         push.color = color4(fallback);
@@ -1165,6 +1189,90 @@ impl GpuPainter {
                 ..cached
             },
         );
+    }
+
+    /// Samples an imported client dma-buf directly into `rect`, scaled with
+    /// all four corners rounded. Returns `false` if the dma-buf was not
+    /// imported so the caller can fall back to a placeholder card.
+    pub fn scaled_dmabuf(
+        &mut self,
+        rect: Rect,
+        card: &crate::phone::CardDmabuf,
+        radius: u32,
+        backdrop: Option<u32>,
+    ) -> bool {
+        if !self.visible(rect) {
+            return true;
+        }
+        let address = Arc::as_ptr(&card.buffer) as usize;
+        let import = self
+            .imports
+            .remove(&address)
+            .filter(|import| import.image.is_some());
+        let Some(import) = import else {
+            return false;
+        };
+        if let Some(color) = backdrop.filter(|_| card.argb) {
+            self.rounded(rect, CornerRadii::uniform(radius as f32), color, None);
+        }
+        let image = import.image.as_ref().expect("filtered");
+        let content = self
+            .client_frames
+            .get(&card.id)
+            .map_or(0, |frame| frame.content);
+        let mut push = self.base(rect);
+        let radius = radius.min(rect.width / 2).min(rect.height / 2) as f32;
+        let mut flags: u32 = 4 | u32::from(!card.argb);
+        if radius > 0.0 {
+            flags |= 8;
+        }
+        if let Some(color) = card.color.filter(|color| !color.is_srgb()) {
+            flags |= 16;
+            let (white, headroom) = match &self.hdr {
+                Some(hdr) => {
+                    let white = hdr.encoding.sdr_white_nits;
+                    let peak = hdr.encoding.peak_nits.unwrap_or(DEFAULT_PEAK_NITS);
+                    (white, (peak / white).max(1.0))
+                }
+                None => (SDR_WHITE_NITS, 1.0),
+            };
+            push.extra2 = [
+                match color.transfer {
+                    Transfer::Srgb => 0.0,
+                    Transfer::Pq => 1.0,
+                    Transfer::Linear => 2.0,
+                    Transfer::Gamma22 => 3.0,
+                    Transfer::Bt1886 => 4.0,
+                },
+                match color.primaries {
+                    ColorPrimaries::Srgb => 0.0,
+                    ColorPrimaries::Bt2020 => 1.0,
+                    ColorPrimaries::DisplayP3 => 2.0,
+                },
+                white,
+                0.0,
+            ];
+            push.params = [0.0, color.max_nits as f32, headroom, 0.0];
+        }
+        push.radii = [radius; 4];
+        push.params[0] = flags as f32;
+        let shown = (
+            card.buffer_size
+                .0
+                .min(image.width().saturating_sub(card.source_offset.0)),
+            card.buffer_size
+                .1
+                .min(image.height().saturating_sub(card.source_offset.1)),
+        );
+        push.extra = [
+            shown.0 as f32,
+            shown.1 as f32,
+            card.source_offset.0 as f32,
+            card.source_offset.1 as f32,
+        ];
+        self.draw(Pipe::Texture, &[image], &push, content);
+        self.imports.insert(address, import);
+        true
     }
 
     fn glass_push(&self, rect: Rect, mask: Mask<'_>) -> (Push, Option<(u64, u32)>) {
@@ -1647,6 +1755,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         }
     }
 
@@ -1934,6 +2043,109 @@ mod tests {
         assert_eq!(gpu_backend.gpu.imports.len(), 1);
     }
 
+    /// A dma-buf window shown in the switcher or overview is sampled live on
+    /// the GPU even when it is not in the active workspace's layers.
+    #[test]
+    fn switcher_draws_live_dmabuf_thumbnails() {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let Some(&modifier) = device.scanout_modifiers(Format::Argb8888).first() else {
+            eprintln!("skipping: no shareable layout");
+            return;
+        };
+        let (w, h) = (320, 240);
+        let (client_image, dmabuf) = device
+            .create_scanout(160, 100, Format::Argb8888, modifier)
+            .unwrap();
+        let upload = |color: u32| {
+            let pixels = vec![color; 160 * 100];
+            let mut frame = device.begin_frame().unwrap();
+            frame
+                .upload(&client_image, 0, 0, 160, 100, &pixels, 160)
+                .unwrap();
+            if let Some(fence) = frame.submit().unwrap() {
+                let mut fds = [crystal_sys::poll::PollFd::readable(fence.as_fd())];
+                crystal_sys::poll::wait(&mut fds, None).unwrap();
+            }
+        };
+        let buffer = Arc::new(ClientBuffer::new(dmabuf));
+        let mut gpu = GpuPainter::new(device.clone(), w, h).unwrap();
+        gpu.add_offscreen_target().unwrap();
+        let mut gpu_backend = OffscreenBackend::new(gpu);
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_blur_enabled(false);
+        // Only the wallpaper is in layers (the window is on another workspace).
+        desktop.set_layers(vec![SurfaceLayer {
+            client_id: 1,
+            surface_id: 1,
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            pixels: vec![0xff10_141c; (w * h) as usize].into(),
+            kind: LayerKind::Wallpaper,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
+            color: None,
+            alpha_multiplier: u32::MAX,
+        }]);
+        let mut history = DamageHistory::default();
+        for color in [0xff20_cc40u32, 0xff20_40ccu32] {
+            upload(color);
+            history = history.after(Rect {
+                x: 0,
+                y: 0,
+                width: 160,
+                height: 100,
+            });
+            desktop.set_switcher(Some(crate::phone::SwitcherScene {
+                cards: vec![crate::phone::SceneCard {
+                    rect: Rect {
+                        x: 80,
+                        y: 70,
+                        width: 160,
+                        height: 100,
+                    },
+                    size: (160, 100),
+                    pixels: Arc::from(Vec::new()),
+                    dmabuf: Some(crate::phone::CardDmabuf {
+                        id: (9, 1),
+                        buffer: Arc::clone(&buffer),
+                        buffer_size: (160, 100),
+                        source_offset: (0, 0),
+                        argb: false,
+                        color: None,
+                        history: history.clone(),
+                    }),
+                    app_id: "crystal.onyx".into(),
+                    name: "Onyx".into(),
+                    ring: false,
+                    plate: false,
+                }],
+                texts: Vec::new(),
+                workspaces: Vec::new(),
+                search: None,
+                band: None,
+            }));
+            assert!(desktop.render(&mut gpu_backend).unwrap());
+            let pixels = gpu_backend.gpu.read_target(0).unwrap();
+            // Sample inside the card away from the centred default cursor.
+            let sample = pixels[95 * w as usize + 110];
+            assert_eq!(sample & 0x00ff_ffff, color & 0x00ff_ffff);
+        }
+    }
+
     /// HDR output shows the desktop as SDR would: the frame decoded from
     /// its 10-bit PQ target matches the software renderer, on a full frame
     /// and on a partial one.
@@ -2045,7 +2257,7 @@ mod tests {
             max_nits: 4000,
         });
         let glass = GlassCache::default();
-        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass)
+        gpu.prepare(vec![full], std::slice::from_ref(&window), &glass, &[])
             .unwrap();
         gpu.set_clip(full);
         gpu.window(&window, (w, h), 0, 0);
@@ -2103,7 +2315,7 @@ mod tests {
             vec![],
         );
         let frame = |gpu: &mut GpuPainter, window: &SurfaceLayer, clip: Rect| {
-            gpu.prepare(vec![clip], std::slice::from_ref(window), &glass)
+            gpu.prepare(vec![clip], std::slice::from_ref(window), &glass, &[])
                 .unwrap();
             gpu.set_clip(clip);
             gpu.window(window, (w, h), 0, 0);
@@ -2220,7 +2432,7 @@ mod tests {
             width: 10,
             height: 8,
         };
-        gpu.prepare(vec![clip], &[], &GlassCache::default())
+        gpu.prepare(vec![clip], &[], &GlassCache::default(), &[])
             .unwrap();
         gpu.set_clip(clip);
         gpu.fill(
@@ -2368,6 +2580,7 @@ mod bench {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         }
     }
 

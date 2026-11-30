@@ -1,9 +1,8 @@
 //! Adaptive color tokens derived purely from wallpaper luminance, previous
 //! side (with hysteresis), accent preference, and glass toggle.
 //!
-//! Matches `plan/ui_design_spec.md` ("Color tokens" and "Adaptive look") and
-//! `web-demo/app.js` (`adaptGlass()`). Shared by the compositor's window
-//! decorations, the shell, and `crystal-ui`.
+//! Matches `plan/ui_design_spec.md` ("Color tokens" and "Adaptive look").
+//! Shared by the compositor's window decorations, the shell, and `crystal-ui`.
 
 use crate::glass::GlassColors;
 use crate::rgba;

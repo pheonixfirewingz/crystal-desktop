@@ -107,22 +107,19 @@ items are removed; history lives in git.
     browsers).
   - An on-screen keyboard for touch, 2-in-1, and phone sessions
     (`zwp_virtual_keyboard_v1` / input-method).
-- [ ] **Remaining app protocols**
-  - `wp_alpha_modifier_v1`, `xdg_toplevel_tag_v1`, and `xdg_system_bell_v1`.
-
 ---
 
 ## Window Management & Workflow
 
-- [ ] **Window switcher and overview**
-  - Desktop `Alt+Tab` with live thumbnails (`Super+Tab` is phone-only today).
-  - An overview (GNOME Activities / macOS Mission Control / Windows Task
-    View) with all windows and workspaces, drag between workspaces, and search.
+- [ ] **Overview taskbar button**
+  - A taskbar button for the overview (it opens from `Super+Tab` today).
 - [ ] **Window placement controls**
   - Snap layouts on hovering the maximize button (Windows 11) and quarter
     tiling.
   - Always on top, Picture-in-Picture for video, and show desktop.
-  - Window rules: per-app workspace, size, position, floating, and opacity.
+  - Window rules: per-app workspace, size, position, floating, and opacity,
+    matched on app id and the `xdg_toplevel_tag_v1` tag the compositor
+    already keeps.
   - Restore window positions and workspaces after logout (session restore,
     `xdg-session-management`).
 - [ ] **Hot corners and shortcuts**

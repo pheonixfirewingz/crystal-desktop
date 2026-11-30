@@ -58,10 +58,13 @@ impl Painter<'_> {
         damage: &[Rect],
         layers: &[SurfaceLayer],
         glass: &GlassCache,
+        extra_dmabufs: &[(Rect, &crate::phone::CardDmabuf)],
     ) -> std::io::Result<Option<Vec<Rect>>> {
         match self {
             Self::Software(_) => Ok(None),
-            Self::Gpu(gpu) => gpu.prepare(damage.to_vec(), layers, glass).map(Some),
+            Self::Gpu(gpu) => gpu
+                .prepare(damage.to_vec(), layers, glass, extra_dmabufs)
+                .map(Some),
         }
     }
 
@@ -211,6 +214,7 @@ impl Painter<'_> {
     pub fn window(&mut self, layer: &SurfaceLayer, buffer: (u32, u32), radius: u32, fallback: u32) {
         match self {
             Self::Software(canvas) => {
+                canvas.set_opacity(layer.opacity_u8());
                 if layer.scale_buffer && buffer != (layer.width, layer.height) {
                     canvas.blit_scaled_bottom_rounded(
                         layer.x,
@@ -238,6 +242,7 @@ impl Painter<'_> {
                         fallback,
                     );
                 }
+                canvas.set_opacity(255);
             }
             Self::Gpu(gpu) => gpu.window(layer, buffer, radius, fallback),
         }
@@ -250,6 +255,7 @@ impl Painter<'_> {
         let buffer = layer.buffer_dimensions();
         match self {
             Self::Software(canvas) => {
+                canvas.set_opacity(layer.opacity_u8());
                 if layer.scale_buffer && buffer != (layer.width, layer.height) {
                     canvas.blit_scaled_rounded(
                         layer.x,
@@ -268,6 +274,7 @@ impl Painter<'_> {
                 } else {
                     canvas.blit_xrgb(layer.x, layer.y, layer.width, layer.height, &layer.pixels);
                 }
+                canvas.set_opacity(255);
             }
             Self::Gpu(gpu) => gpu.window(layer, buffer, 0, 0),
         }
@@ -298,6 +305,22 @@ impl Painter<'_> {
                 backdrop,
             ),
             Self::Gpu(gpu) => gpu.scaled(rect, size, pixels, argb, radius, backdrop),
+        }
+    }
+
+    /// Samples a client dma-buf directly into `rect` with all corners rounded.
+    /// Returns `false` on the software renderer or if the buffer was not
+    /// imported so the caller can draw a fallback.
+    pub fn scaled_dmabuf(
+        &mut self,
+        rect: Rect,
+        card: &crate::phone::CardDmabuf,
+        radius: u32,
+        backdrop: Option<u32>,
+    ) -> bool {
+        match self {
+            Self::Software(_) => false,
+            Self::Gpu(gpu) => gpu.scaled_dmabuf(rect, card, radius, backdrop),
         }
     }
 

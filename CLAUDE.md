@@ -63,16 +63,13 @@ The higher priority wins a trade-off. Say so in the change description.
 
 ## Design
 
-The specs in `plan/` and `web-demo/index.html` are the source of truth.
-Keep code, spec, and demo in step.
+The specs in `plan/` are the source of truth. Keep code and spec in step.
 
 - `plan/ui_design_spec.md`: look, adaptive colours, windows, shell, phone
   layout, menus, budgets
 - `plan/settings_design_spec.md`, `lattice_design_spec.md`,
   `tray_widgets_design_spec.md`, `onyx_design_spec.md`: the apps
 - `plan/crystal_ui_framework.md`: the app framework
-- `plan/build_prompts.md`: implementation order
-- `plan/plan_details.md`: historical Zig/Vulkan plan. Ignore it.
 
 ## Verify
 

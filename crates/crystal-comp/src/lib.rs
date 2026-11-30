@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod inner;
 pub mod lock;
 pub mod nested;
+pub mod overview;
 pub mod paint;
 pub mod phone;
 pub mod wm;

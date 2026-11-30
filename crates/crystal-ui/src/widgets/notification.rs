@@ -1,6 +1,5 @@
-//! Notification widgets (`plan/ui_design_spec.md`, "Notifications";
-//! `.banner`, `.card-n`, `.stack`, `.pill-btn`, `.nc-empty` in
-//! `web-demo/style.css`): the shared banner/centre card with its hover ✕,
+//! Notification widgets (`plan/ui_design_spec.md`, "Notifications"):
+//! the shared banner/centre card with its hover ✕,
 //! a collapsed group's stack, the centre's pill and text buttons, and the
 //! empty state.
 

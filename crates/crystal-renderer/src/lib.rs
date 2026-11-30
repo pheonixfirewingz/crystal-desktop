@@ -255,6 +255,10 @@ pub struct Canvas<'a> {
     width: u32,
     height: u32,
     clip: Rect,
+    /// Multiplies the image blits (`blit_xrgb`, `blit_argb`,
+    /// `blit_window_buffer`, and the scaled and resampled blits); 255
+    /// draws them as they are. Fills, shapes, glass, and text ignore it.
+    opacity: u8,
     damage_inline: [Rect; INLINE_DAMAGE_CAP],
     damage_len: usize,
     damage_overflow: Vec<Rect>,
@@ -389,6 +393,7 @@ impl<'a> Canvas<'a> {
                 width,
                 height,
             },
+            opacity: 255,
             damage_inline: [EMPTY_RECT; INLINE_DAMAGE_CAP],
             damage_len: 0,
             damage_overflow: Vec::new(),
@@ -424,6 +429,46 @@ impl<'a> Canvas<'a> {
     }
     pub fn clip(&self) -> Rect {
         self.clip
+    }
+    /// Sets the opacity the following image blits are drawn with (see
+    /// the `opacity` field); callers reset it to 255 when done.
+    pub fn set_opacity(&mut self, opacity: u8) {
+        self.opacity = opacity;
+    }
+    pub fn opacity(&self) -> u8 {
+        self.opacity
+    }
+    /// `source` multiplied by the opacity, over the canvas; XRGB sources
+    /// are opaque before the multiply.
+    fn blit_faded(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32], argb: bool) {
+        let Some(target) = (Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .intersect(self.clip) else {
+            return;
+        };
+        let opacity = self.opacity;
+        if opacity == 0 {
+            return;
+        }
+        let opaque = if argb { 0 } else { 0xff00_0000 };
+        let source_x = (target.x - x) as usize;
+        let source_y = (target.y - y) as usize;
+        let span = target.width as usize;
+        for row in 0..target.height as usize {
+            let src = (source_y + row) * width as usize + source_x;
+            let dst = (target.y as usize + row) * self.width as usize + target.x as usize;
+            for (pixel, &source) in self.pixels[dst..dst + span]
+                .iter_mut()
+                .zip(&source[src..src + span])
+            {
+                *pixel = over(scale_argb(source | opaque, opacity), *pixel);
+            }
+        }
+        self.push_damage(target);
     }
     /// The canvas size in pixels.
     pub fn size(&self) -> (u32, u32) {
@@ -1027,6 +1072,9 @@ impl<'a> Canvas<'a> {
         if source.len() != width as usize * height as usize {
             return;
         }
+        if self.opacity < 255 {
+            return self.blit_faded(x, y, width, height, source, false);
+        }
         let Some(target) = (Rect {
             x,
             y,
@@ -1114,6 +1162,11 @@ impl<'a> Canvas<'a> {
         let corner_top = y + height as i32 - radius as i32;
         let stride = self.width as usize;
         let opaque = if argb { 0 } else { 0xff00_0000 };
+        let opacity = self.opacity;
+        if opacity == 0 {
+            return;
+        }
+        let fallback_color = scale_argb(fallback_color, opacity);
         // Columns that read the buffer; the rest show `fallback_color`.
         let buffer_end =
             (x + buffer_width.min(width) as i32).clamp(target.x, target.x + target.width as i32);
@@ -1134,7 +1187,11 @@ impl<'a> Canvas<'a> {
                     let start = destination_row + read_start as usize;
                     let destination = &mut self.pixels[start..start + count];
                     let source = &source[source_start..source_start + count];
-                    if argb {
+                    if opacity < 255 {
+                        for (pixel, source) in destination.iter_mut().zip(source) {
+                            *pixel = over(scale_argb(*source | opaque, opacity), *pixel);
+                        }
+                    } else if argb {
                         window_span(destination, source);
                     } else {
                         for (pixel, source) in destination.iter_mut().zip(source) {
@@ -1156,7 +1213,11 @@ impl<'a> Canvas<'a> {
             for column in target.x..target.x + target.width as i32 {
                 let local_x = (column - x) as u32;
                 let mut pixel = if local_x < buffer_width && local_y < buffer_height {
-                    source[local_y as usize * buffer_width as usize + local_x as usize] | opaque
+                    scale_argb(
+                        source[local_y as usize * buffer_width as usize + local_x as usize]
+                            | opaque,
+                        opacity,
+                    )
                 } else {
                     fallback_color
                 };
@@ -1180,6 +1241,9 @@ impl<'a> Canvas<'a> {
     pub fn blit_argb(&mut self, x: i32, y: i32, width: u32, height: u32, source: &[u32]) {
         if source.len() != width as usize * height as usize {
             return;
+        }
+        if self.opacity < 255 {
+            return self.blit_faded(x, y, width, height, source, true);
         }
         let Some(target) = (Rect {
             x,
@@ -1249,6 +1313,7 @@ impl<'a> Canvas<'a> {
                     (destination_x - x) as u32,
                     (destination_y - y) as u32,
                 );
+                let sampled = scale_argb(sampled, self.opacity);
                 let index = destination_y as usize * self.width as usize + destination_x as usize;
                 self.pixels[index] = over(sampled, self.pixels[index]);
             }
@@ -1298,8 +1363,10 @@ impl<'a> Canvas<'a> {
                 } else {
                     local_y as f32 * (source_height - 1) as f32 / (target_height - 1) as f32
                 };
-                let sampled =
-                    bilinear_sample(source, source_width, source_height, source_x, source_y);
+                let sampled = scale_argb(
+                    bilinear_sample(source, source_width, source_height, source_x, source_y),
+                    self.opacity,
+                );
                 let index = destination_y as usize * self.width as usize + destination_x as usize;
                 self.pixels[index] = over(sampled, self.pixels[index]);
             }
@@ -1429,6 +1496,10 @@ impl<'a> Canvas<'a> {
         bottom: i32,
     ) {
         let (x, y, target_width, target_height) = (shape.x, shape.y, shape.width, shape.height);
+        let opacity = self.opacity;
+        if opacity == 0 {
+            return;
+        }
         let step_x = if target_width > 1 {
             (source_width - 1) as f32 / (target_width - 1) as f32
         } else {
@@ -1457,6 +1528,9 @@ impl<'a> Canvas<'a> {
                     pixel |= 0xff00_0000;
                 } else if let Some(bg) = backdrop {
                     pixel = over(pixel, bg);
+                }
+                if opacity < 255 {
+                    pixel = scale_argb(pixel, opacity);
                 }
                 if vertical_corner && (column < x + radius || column >= right - radius) {
                     let coverage = rounded_coverage(shape, radius as u32, column, row);
@@ -2155,6 +2229,26 @@ mod tests {
         let mut canvas = Canvas::new(&mut pixels, 2, 1);
         canvas.blit_argb(0, 0, 2, 1, &[0, 0x80800000]);
         assert_eq!(pixels, [0xff102030, 0xff881018]);
+    }
+
+    #[test]
+    fn opacity_fades_image_blits_and_255_changes_nothing() {
+        assert_eq!(scale_argb(0x8040_2010, 255), 0x8040_2010);
+        // XRGB content at half opacity over black: half the colour.
+        let mut pixels = vec![0xff00_0000; 4];
+        let mut canvas = Canvas::new(&mut pixels, 4, 1);
+        canvas.set_opacity(128);
+        canvas.blit_xrgb(0, 0, 1, 1, &[0x00ff_ffff]);
+        canvas.blit_argb(1, 0, 1, 1, &[0xffff_ffff]);
+        canvas.blit_window_buffer(2, 0, 2, 1, 1, 1, &[0x00ff_ffff], false, 0, 0xffff_ffff);
+        canvas.set_opacity(0);
+        canvas.blit_xrgb(0, 0, 4, 1, &[0x00ff_ffff; 4]);
+        assert_eq!(pixels, [0xff80_8080; 4]);
+        // Full opacity is the plain blit.
+        let mut pixels = vec![0xff00_0000; 2];
+        let mut canvas = Canvas::new(&mut pixels, 2, 1);
+        canvas.blit_window_buffer(0, 0, 2, 1, 1, 1, &[0x0012_3456], false, 0, 0xffff_ffff);
+        assert_eq!(pixels, [0xff12_3456, 0xffff_ffff]);
     }
 
     #[test]

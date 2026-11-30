@@ -7,6 +7,7 @@
 //! in it redraws live: the scene changes only on input and during the 200ms
 //! fly-up of a closing card.
 
+use crate::desktop::{ClientBuffer, DamageHistory, SurfaceColor};
 use crate::wm::{FRAME_INTERVAL, WindowId, ease_out};
 use crystal_renderer::{Rect, Theme};
 use std::sync::Arc;
@@ -34,8 +35,7 @@ pub const HINT: &str = "Tap a card to open it. Swipe a card up to close it.";
 pub const EMPTY: &str = "No open apps";
 const CARD_CLOSE_DURATION: Duration = Duration::from_millis(Theme::ANIMATION_CARD_CLOSE_MS);
 
-/// What a finished home bar swipe does (`web-demo/app.js`, home bar
-/// `pointerup`). `dy` grows upward.
+/// What a finished home bar swipe does. `dy` grows upward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeGesture {
     Home,
@@ -61,6 +61,30 @@ pub fn resolve_home_swipe(dx: f64, dy: f64) -> HomeGesture {
     }
 }
 
+/// A client dma-buf sampled directly on the GPU for a live card thumbnail.
+#[derive(Clone)]
+pub struct CardDmabuf {
+    pub id: WindowId,
+    pub buffer: Arc<ClientBuffer>,
+    pub buffer_size: (u32, u32),
+    pub source_offset: (u32, u32),
+    pub argb: bool,
+    pub color: Option<SurfaceColor>,
+    pub history: DamageHistory,
+}
+
+impl PartialEq for CardDmabuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && Arc::ptr_eq(&self.buffer, &other.buffer)
+            && self.buffer_size == other.buffer_size
+            && self.source_offset == other.source_offset
+            && self.argb == other.argb
+            && self.color == other.color
+            && self.history == other.history
+    }
+}
+
 /// One open app's pixels as the switcher needs them.
 pub struct CardSource<'a> {
     pub id: WindowId,
@@ -69,6 +93,7 @@ pub struct CardSource<'a> {
     pub pixels: &'a [u32],
     pub buffer_size: (u32, u32),
     pub argb: bool,
+    pub dmabuf: Option<CardDmabuf>,
 }
 
 /// A switcher card: the app's frame, scaled once.
@@ -78,6 +103,7 @@ struct Card {
     app_id: String,
     name: String,
     pixels: Arc<[u32]>,
+    dmabuf: Option<CardDmabuf>,
 }
 
 /// A card as drawn this frame.
@@ -86,26 +112,103 @@ pub struct SceneCard {
     pub rect: Rect,
     pub size: (u32, u32),
     pub pixels: Arc<[u32]>,
+    /// Live GPU buffer for dma-buf windows (sampled directly on the GPU).
+    pub dmabuf: Option<CardDmabuf>,
     pub app_id: String,
     pub name: String,
     pub ring: bool,
+    /// Selected: the card and its label sit on a highlight plate.
+    pub plate: bool,
 }
 
 impl PartialEq for SceneCard {
     fn eq(&self, other: &Self) -> bool {
         self.rect == other.rect
             && self.ring == other.ring
+            && self.plate == other.plate
             && Arc::ptr_eq(&self.pixels, &other.pixels)
+            && self.dmabuf == other.dmabuf
     }
 }
 
-/// Everything the desktop draws for the switcher.
+impl SceneCard {
+    /// The same card with only its pixels changed (a live thumbnail).
+    pub fn same_but_pixels(&self, other: &Self) -> bool {
+        self.rect == other.rect
+            && self.ring == other.ring
+            && self.plate == other.plate
+            && self.size == other.size
+            && self.name == other.name
+            && self.app_id == other.app_id
+    }
+}
+
+/// A line of text in a switcher scene.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneText {
+    /// Left edge; `None` centres the text on the output.
+    pub x: Option<i32>,
+    /// Top of the line.
+    pub y: i32,
+    pub text: String,
+    pub size: u16,
+    /// Primary text colour (`text`) instead of `text_2`.
+    pub strong: bool,
+    /// Longer text is cut with an ellipsis.
+    pub max_width: u32,
+}
+
+/// A workspace tile in the overview: its windows' frames in miniature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneWorkspace {
+    pub rect: Rect,
+    pub active: bool,
+    /// A dragged window would move here.
+    pub target: bool,
+    /// The trailing "New desktop" card: a plus instead of a preview.
+    pub new: bool,
+    pub windows: Vec<Rect>,
+}
+
+/// Everything the desktop draws for a switcher (the phone app switcher,
+/// desktop `Alt+Tab`, or the overview). It replaces every layer.
 #[derive(Clone, PartialEq)]
 pub struct SwitcherScene {
     pub cards: Vec<SceneCard>,
-    /// Baseline-top of the hint line, or of "No open apps" when empty.
-    pub text_y: i32,
-    pub empty: bool,
+    pub texts: Vec<SceneText>,
+    pub workspaces: Vec<SceneWorkspace>,
+    /// The overview's search field, while there is a search.
+    pub search: Option<Rect>,
+    /// The band the overview's desktop cards sit on.
+    pub band: Option<Rect>,
+}
+
+impl SwitcherScene {
+    /// Card bounds that changed when only thumbnails did, or `None` when
+    /// anything else changed (the whole scene redraws).
+    pub fn pixel_changes(&self, other: &Self) -> Option<Vec<Rect>> {
+        if self.texts != other.texts
+            || self.workspaces != other.workspaces
+            || self.search != other.search
+            || self.band != other.band
+            || self.cards.len() != other.cards.len()
+            || !self
+                .cards
+                .iter()
+                .zip(&other.cards)
+                .all(|(a, b)| a.same_but_pixels(b))
+        {
+            return None;
+        }
+        Some(
+            self.cards
+                .iter()
+                .zip(&other.cards)
+                .filter(|(a, b)| !Arc::ptr_eq(&a.pixels, &b.pixels) || a.dmabuf != b.dmabuf)
+                .map(|(a, _)| a.rect)
+                .collect(),
+        )
+    }
 }
 
 /// What the compositor does after the switcher handled input.
@@ -179,7 +282,12 @@ impl Switcher {
                 id: app.id,
                 app_id: app.app_id.to_owned(),
                 name: app_name(app.app_id, app.title),
-                pixels: snapshot(app, area, (card_width, card_height)).into(),
+                pixels: if app.dmabuf.is_some() {
+                    Arc::from(Vec::new())
+                } else {
+                    snapshot(app, area, (card_width, card_height)).into()
+                },
+                dmabuf: app.dmabuf.clone(),
             })
             .collect::<Vec<_>>();
         Self {
@@ -250,9 +358,11 @@ impl Switcher {
                 rect,
                 size: (width, height),
                 pixels: Arc::clone(&card.pixels),
+                dmabuf: card.dmabuf.clone(),
                 app_id: card.app_id.clone(),
                 name: card.name.clone(),
                 ring: self.keyboard && index == self.selected,
+                plate: false,
             });
         }
         if let Some(closing) = &self.closing {
@@ -267,20 +377,32 @@ impl Switcher {
                 },
                 size: (width, height),
                 pixels: Arc::clone(&closing.card.pixels),
+                dmabuf: closing.card.dmabuf.clone(),
                 app_id: closing.card.app_id.clone(),
                 name: closing.card.name.clone(),
                 ring: false,
+                plate: false,
             });
         }
         let empty = self.cards.is_empty() && self.closing.is_none();
+        let (text, size, y) = if empty {
+            (EMPTY, 15, self.output.1 as i32 / 2 - 8)
+        } else {
+            (HINT, 12, self.card_y() + height as i32 + HINT_GAP)
+        };
         SwitcherScene {
             cards,
-            text_y: if empty {
-                self.output.1 as i32 / 2 - 8
-            } else {
-                self.card_y() + height as i32 + HINT_GAP
-            },
-            empty,
+            texts: vec![SceneText {
+                x: None,
+                y,
+                text: text.to_owned(),
+                size,
+                strong: false,
+                max_width: self.output.0,
+            }],
+            workspaces: Vec::new(),
+            search: None,
+            band: None,
         }
     }
 
@@ -515,6 +637,7 @@ mod tests {
                 pixels,
                 buffer_size: (390, 784),
                 argb: false,
+                dmabuf: None,
             })
             .collect()
     }

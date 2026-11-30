@@ -98,6 +98,7 @@ pub mod protocol {
     pub const SHELL_EVT_A11Y_READING: u16 = 10;
     pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
+    pub const SHELL_EVT_SYSTEM_BELL: u16 = 13;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -139,6 +140,7 @@ pub mod protocol {
         (SHELL_EVT_A11Y_READING, "a11y_reading"),
         (SHELL_EVT_CAPTURE_DONE, "capture_done"),
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
+        (SHELL_EVT_SYSTEM_BELL, "system_bell"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -3791,6 +3793,13 @@ impl App for Shell {
                         }
                     })
                     .map_err(Into::into)
+            }
+            // xdg_system_bell_v1: the alert sound, silenced like banners.
+            protocol::SHELL_EVT_SYSTEM_BELL => {
+                if !self.quick().do_not_disturb {
+                    self.play_alert();
+                }
+                Ok(())
             }
             _ => Ok(()),
         };

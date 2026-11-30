@@ -1,5 +1,5 @@
 //! Wallpapers: Crystal's six built-in presets (`aurora`, `midnight`, `dusk`,
-//! `ember`, `snow`, `nebula`) matching `web-demo/style.css`, plus custom PNGs.
+//! `ember`, `snow`, `nebula`), plus custom PNGs.
 
 use crystal_config::WallpaperPreset;
 use crystal_renderer::ArgbImage;
@@ -107,7 +107,7 @@ fn nebula_candidates() -> Vec<PathBuf> {
     for dir in data_dirs.split(':').filter(|entry| !entry.is_empty()) {
         paths.push(PathBuf::from(dir).join("crystal/wallpaper.png"));
     }
-    paths.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web-demo/wallpaper.png"));
+    paths.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/wallpaper.png"));
     paths
 }
 
@@ -141,7 +141,7 @@ struct RadialStop {
     rgb: [u8; 3],
 }
 
-// Ordered matching CSS `web-demo/style.css` (first entry sits on top).
+// Ordered front-to-back (first entry sits on top).
 const AURORA_RADIALS: [RadialStop; 4] = [
     RadialStop {
         rx: 0.60,

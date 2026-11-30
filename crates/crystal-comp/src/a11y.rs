@@ -1914,6 +1914,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         }
     }
 

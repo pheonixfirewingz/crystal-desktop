@@ -1,7 +1,7 @@
 //! Composite widgets built from pressable [`PanelBox`]es, leaves, and the
 //! layout containers: the popover, Quick Settings toggle tiles and sliders,
 //! layout radio cards, tile grids, list rows, menu rows, and the taskbar's
-//! items. Each matches its web-demo counterpart (`web-demo/style.css`).
+//! items.
 
 use crate::a11y::{Role, Semantics};
 use crate::geom::{Insets, Radii};

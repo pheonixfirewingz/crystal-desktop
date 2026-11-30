@@ -20,10 +20,6 @@ Refract.
 
 ## Design: Crystal Glass
 
-The target design is settled. The window manager, taskbar, Start, and Quick
-Settings follow it; notifications, the phone layout, menus, and the apps are
-still being migrated (`plan/build_prompts.md`).
-
 - **Frosted glass everywhere.** Shell surfaces and app windows are
   translucent glass with a specular rim. Text sits on denser reading layers
   or in "bubbles". The terminal keeps a lighter, see-through glass.
@@ -49,11 +45,6 @@ still being migrated (`plan/build_prompts.md`).
   with screen pixels, and zero wakeups when idle. Multiple screens arrive in
   v3.
 
-Try it: open `web-demo/index.html` in a browser. The bar above the desktop
-picks the screen size (phone to 4K), layout, glass, motion, and wallpaper
-brightness, and can show every repaint. URL options open specific states,
-for example `?res=phone&page=wifi` or `?wall=midnight&ws=2`.
-
 Read more in `plan/`:
 
 | Document | Covers |
@@ -64,7 +55,7 @@ Read more in `plan/`:
 | `tray_widgets_design_spec.md` | Quick Settings |
 | `onyx_design_spec.md` | Onyx |
 | `crystal_ui_framework.md` | `crystal-ui`, the from-scratch app framework |
-| `build_prompts.md` | Step-by-step prompts that build the design, framework first |
+| `roadmap_1_0.md` | Remaining work for 1.0 |
 
 Crystal borrows no UI code. The framework, layout, text editing, icon
 rendering, and menus are written in this workspace as the apps need them.
@@ -398,6 +389,14 @@ stock icon name, for apps without a logo. `xdg_toplevel_drag_manager_v1`
 moves a window with a drag-and-drop operation (tearing out a browser tab)
 and leaves it out of drop-target hit testing.
 
+`wp_alpha_modifier_v1` fades a surface's content by its multiplier from the
+next commit, in both renderers; Crystal's own title bar, border, and shadow
+stay as they are, and a faded surface is never scanned out directly.
+`xdg_toplevel_tag_manager_v1` keeps each toplevel's tag (up to 256 bytes)
+for window rules; descriptions are accepted and dropped. `xdg_system_bell_v1`
+rings reach `crystal-shell` as one `system_bell` event per shell update,
+which plays the Refract alert sound unless Do not disturb is on.
+
 `wl_data_device_manager` provides clipboard sources, MIME offers, selection
 replacement/cancellation, and cross-client transfers. Transfer descriptors are
 forwarded directly to the selection owner through SCM_RIGHTS, so Crystal never
@@ -661,23 +660,11 @@ Done (each step has a first implementation):
 8. Notifications and tray integrations.
 9. Direct DRM/KMS and evdev backend.
 10. VT recovery, performance, licensing, packaging, and release validation.
+11. Crystal Glass design migration: renderer primitives, adaptive look,
+    `crystal-ui`, tiling/floating window manager, shell, phone layout,
+    Onyx/Lattice/Refract/Beryl/Quartz, and golden acceptance tests.
 
-Next: the Crystal Glass design migration, in the order of
-`plan/build_prompts.md`:
-
-11. Renderer primitives: anti-aliased paths, Font Awesome icon masks, and
-    text runs.
-12. Adaptive look: wallpaper luminance, derived tokens, `crystal_theme_v1`,
-    and `crystal_glass_v1`.
-13. `crystal-ui`, the from-scratch app framework
-    (`plan/crystal_ui_framework.md`).
-14. Window manager: tiling/floating switch, workspaces 1–9, Hyprland keys,
-    and window glass.
-15. Shell: taskbar, Start, Quick Settings, and iOS-style notifications.
-16. Phone layout: status strip, home bar, and switcher.
-17. Apps on `crystal-ui`: Onyx, then menus and overlays, Lattice, Refract,
-    and Beryl.
-18. Acceptance: idle, memory ceiling, goldens, and text contrast.
+Remaining 1.0 work is tracked in `plan/roadmap_1_0.md`.
 
 ## Scope and compatibility
 

@@ -7,12 +7,10 @@ workspace, on top of its own `client` module (Wayland client) and
 `crystal-renderer` (software canvas). The third-party crate allowlist in
 `crates/crystal-acceptance` stays closed.
 
-The framework is built **as the apps need it**. Each app prompt in
-`build_prompts.md` adds the widgets that app requires to `crystal-ui`,
-never inside the app. By the last app, the framework is complete.
+The framework is built **as the apps need it**: widgets an app requires
+go into `crystal-ui`, never inside the app.
 
-Visual rules come from `ui_design_spec.md`. Behavior is defined by the
-running `web-demo/`, which is the reference for every widget. Energy and
+Visual rules and widget behavior come from `ui_design_spec.md`. Energy and
 memory rules come from `CLAUDE.md` and override everything here.
 
 ## Goals
@@ -175,7 +173,7 @@ anything themselves.
 
 ## Widgets
 
-Built in the order the apps need them (see `build_prompts.md`):
+Built in the order the apps need them:
 
 | Family | Widgets | First needed by |
 |---|---|---|
@@ -190,7 +188,7 @@ Built in the order the apps need them (see `build_prompts.md`):
 
 ### Menus
 
-One model drives every context menu, as in the demo:
+One model drives every context menu:
 
 ```rust
 pub struct MenuSpec { title, subtitle, icon, strip: Vec<Action>, items: Vec<Item> }
@@ -283,5 +281,5 @@ app side.
   the wrong side of 0.5 luminance for its surface (spec "Adaptive look",
   step 5).
 - Idle tests assert zero wakeups for an unchanged window over 10 seconds.
-- Memory tests report each app's resident size against the per-app budget
-  in `build_prompts.md`.
+- Memory tests report each app's resident size against the budgets in
+  `ui_design_spec.md`.

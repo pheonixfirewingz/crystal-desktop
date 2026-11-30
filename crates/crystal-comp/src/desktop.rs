@@ -152,6 +152,9 @@ pub struct SurfaceLayer {
     /// The content's colour description (`wp_color_management_v1`);
     /// `None` is plain sRGB.
     pub color: Option<SurfaceColor>,
+    /// `wp_alpha_modifier_v1`: the content's opacity, `u32::MAX` opaque.
+    /// Crystal's own frame (title bar, border, shadow) is not affected.
+    pub alpha_multiplier: u32,
 }
 
 /// The colour an output should show (Refract › Displays).
@@ -230,6 +233,18 @@ impl SurfaceColor {
 }
 
 impl SurfaceLayer {
+    /// Every pixel of the content replaces what is under it: an XRGB
+    /// buffer drawn at full opacity.
+    pub fn opaque_content(&self) -> bool {
+        !self.argb && self.alpha_multiplier == u32::MAX
+    }
+
+    /// The alpha multiplier as an 8-bit opacity, rounded to nearest.
+    pub fn opacity_u8(&self) -> u8 {
+        ((u64::from(self.alpha_multiplier) * 255 + u64::from(u32::MAX) / 2) / u64::from(u32::MAX))
+            as u8
+    }
+
     /// Pixel dimensions of the attached buffer (`pixels` or `dmabuf`).
     pub fn buffer_dimensions(&self) -> (u32, u32) {
         self.buffer_size
@@ -879,9 +894,34 @@ impl DesktopState {
     /// Shows, changes, or hides the phone app switcher. Its scene changes
     /// only on input and while a card flies away.
     pub fn set_switcher(&mut self, scene: Option<SwitcherScene>) {
-        if self.switcher != scene {
-            self.switcher = scene;
-            self.invalidate_full();
+        if self.switcher == scene {
+            return;
+        }
+        // A live thumbnail that redrew repaints only its card.
+        let changed_cards = match (&self.switcher, &scene) {
+            (Some(old), Some(new)) => new.pixel_changes(old),
+            _ => None,
+        };
+        self.switcher = scene;
+        match changed_cards {
+            Some(cards) => {
+                for card in cards {
+                    let rect = self.scale_scene_rect(card);
+                    self.pending_damage.push(rect);
+                }
+            }
+            None => self.invalidate_full(),
+        }
+    }
+    /// A switcher scene rectangle (logical pixels) on the output.
+    fn scale_scene_rect(&self, rect: Rect) -> Rect {
+        let x = self.scale_i32(rect.x);
+        let y = self.scale_i32(rect.y);
+        Rect {
+            x,
+            y,
+            width: (self.scale_i32(rect.x + rect.width as i32) - x).max(0) as u32,
+            height: (self.scale_i32(rect.y + rect.height as i32) - y).max(0) as u32,
         }
     }
     /// Shows, updates, or hides the built-in lock screen.
@@ -1029,19 +1069,35 @@ impl DesktopState {
                 self.tokens.text,
             )
         });
+        let switcher_dmabufs: Vec<(Rect, &phone::CardDmabuf)> = self
+            .switcher
+            .as_ref()
+            .map(|scene| {
+                scene
+                    .cards
+                    .iter()
+                    .filter_map(|card| {
+                        card.dmabuf
+                            .as_ref()
+                            .map(|dmabuf| (self.scale_scene_rect(card.rect), dmabuf))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let compose_started = Instant::now();
         let mut painter = backend.painter();
         // A GPU target may have missed earlier frames (buffer age).
-        let damage = match painter.prepare(&damage, &self.layers, &self.glass_cache) {
-            Ok(Some(grown)) => coalesce_damage(grown, w, h),
-            Ok(None) => damage,
-            Err(error) => {
-                drop(painter);
-                backend.renderer_failed(error)?;
-                self.invalidate_full();
-                return Ok(false);
-            }
-        };
+        let damage =
+            match painter.prepare(&damage, &self.layers, &self.glass_cache, &switcher_dmabufs) {
+                Ok(Some(grown)) => coalesce_damage(grown, w, h),
+                Ok(None) => damage,
+                Err(error) => {
+                    drop(painter);
+                    backend.renderer_failed(error)?;
+                    self.invalidate_full();
+                    return Ok(false);
+                }
+            };
         let partial = painter.is_software();
         let blur_cache = &self.blur_cache;
         let radius = self.effective_blur_radius();
@@ -1070,6 +1126,12 @@ impl DesktopState {
         let title_size = self.scale_u32(u32::from(TITLE_SIZE)).max(1) as u16;
         let osd_size = self.scale_u32(14).max(1) as u16;
         if let Some(font) = self.font.as_mut() {
+            let switcher_labels: Vec<_> = switcher_labels
+                .into_iter()
+                .map(|(x, y, text, color, size, width)| {
+                    (x, y, fit_text(font, &text, size, width.max(1)), color, size)
+                })
+                .collect();
             // Fit titles once per frame, not once per damage rectangle.
             let labels: Vec<_> = labels
                 .into_iter()
@@ -1243,7 +1305,7 @@ impl DesktopState {
         }
         let top = self.layers.last()?;
         if top.kind != LayerKind::Application
-            || top.argb
+            || !top.opaque_content()
             || top.x != 0
             || top.y != 0
             || top.width != w
@@ -1338,7 +1400,7 @@ impl DesktopState {
                 let full_buffer = metadata
                     .buffer_size
                     .is_none_or(|size| size == (layer.width, layer.height));
-                if !layer.argb && full_buffer {
+                if layer.opaque_content() && full_buffer {
                     offer(Some(band(bounds, radius)));
                 }
                 if blur && !has_non_wallpaper_underneath(&self.layers, index, bounds) {
@@ -1438,37 +1500,42 @@ impl DesktopState {
         regions
     }
 
-    /// Card names and the hint line: `(x, y, text, color, size)`, where `x`
-    /// is `None` for horizontally centred text.
-    fn switcher_labels(&self) -> Vec<(Option<i32>, i32, String, u32, u16)> {
+    /// Card names and the scene's texts on the output: `(x, y, text,
+    /// color, size, max_width)`, where `x` is `None` for horizontally
+    /// centred text.
+    fn switcher_labels(&self) -> Vec<(Option<i32>, i32, String, u32, u16, i32)> {
         let Some(scene) = self.switcher.as_ref() else {
             return Vec::new();
         };
+        let size = |size: u16| self.scale_u32(u32::from(size)).max(1) as u16;
         let mut labels: Vec<_> = scene
             .cards
             .iter()
             .map(|card| {
                 (
-                    Some(card.rect.x + 4 + 16 + 8),
-                    card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT,
+                    Some(self.scale_i32(card.rect.x + 4 + 16 + 8)),
+                    self.scale_i32(card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT),
                     card.name.clone(),
                     self.tokens.text,
-                    13,
+                    size(13),
+                    self.scale_i32(card.rect.width as i32 - 28),
                 )
             })
             .collect();
-        let (text, size) = if scene.empty {
-            (phone::EMPTY, 15)
-        } else {
-            (phone::HINT, 12)
-        };
-        labels.push((
-            None,
-            scene.text_y,
-            text.to_owned(),
-            self.tokens.text_2,
-            size,
-        ));
+        labels.extend(scene.texts.iter().map(|text| {
+            (
+                text.x.map(|x| self.scale_i32(x)),
+                self.scale_i32(text.y),
+                text.text.clone(),
+                if text.strong {
+                    self.tokens.text
+                } else {
+                    self.tokens.text_2
+                },
+                size(text.size),
+                self.scale_i32(text.max_width as i32),
+            )
+        }));
         labels
     }
 
@@ -1545,7 +1612,7 @@ impl DesktopState {
         let wallpaper_covers = self.switcher.is_none()
             && self.layers.first().is_some_and(|layer| {
                 layer.kind == LayerKind::Wallpaper
-                    && !layer.argb
+                    && layer.opaque_content()
                     && layer.pixels.len() == layer.width as usize * layer.height as usize
                     && painter
                         .clip()
@@ -2119,50 +2186,201 @@ impl DesktopState {
             painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
         }
         let clip = painter.clip();
-        for card in &scene.cards {
-            let label_y = card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT;
+        let rect = |r: Rect| self.scale_scene_rect(r);
+        let px = |v: u32| self.scale_u32(v);
+        if let Some(band) = scene.band {
+            let band = rect(band);
+            if let Some(visible) = band.intersect(clip) {
+                painter.blend(visible, tokens.shade);
+                let edge = Rect { height: 1, ..band };
+                if let Some(edge) = edge.intersect(clip) {
+                    painter.blend(edge, tokens.edge);
+                }
+            }
+        }
+        // Desktop cards preview the wallpaper, scaled.
+        let wallpaper = self
+            .layers
+            .iter()
+            .find(|layer| layer.kind == LayerKind::Wallpaper)
+            .filter(|layer| {
+                let (w, h) = layer.buffer_dimensions();
+                w > 0 && h > 0 && layer.pixels.len() == w as usize * h as usize
+            })
+            .map(|layer| {
+                (
+                    Arc::clone(&layer.pixels),
+                    layer.buffer_dimensions(),
+                    layer.argb,
+                )
+            });
+        for workspace in &scene.workspaces {
+            let tile = rect(workspace.rect);
             let bounds = Rect {
-                x: card.rect.x - 40,
-                y: label_y,
-                width: card.rect.width + 80,
-                height: card.rect.height + (card.rect.y - label_y) as u32 + 56,
+                x: tile.x - 4,
+                y: tile.y - 4,
+                width: tile.width + 8,
+                height: tile.height + 8,
             };
             if bounds.intersect(clip).is_none() {
                 continue;
             }
-            let radius = Theme::PHONE_CARD_RADIUS;
-            painter.shadow(card.rect, radius, 40, (0, 18), tokens.shadow);
-            painter.scaled(
-                card.rect,
-                card.size,
-                &card.pixels,
-                true,
-                radius,
-                Some(tokens.window),
-            );
-            painter.rounded_border(card.rect, radius, 1, tokens.edge);
-            if card.ring {
+            let radius = px(8);
+            if workspace.new {
+                painter.rounded_fill(tile, radius, tokens.shade);
+                // A plus in the middle.
+                let arm = (tile.height / 5).max(4);
+                let thick = px(2).max(1);
+                let (cx, cy) = (
+                    tile.x + tile.width as i32 / 2,
+                    tile.y + tile.height as i32 / 2,
+                );
+                for bar in [
+                    Rect {
+                        x: cx - arm as i32,
+                        y: cy - thick as i32 / 2,
+                        width: arm * 2,
+                        height: thick,
+                    },
+                    Rect {
+                        x: cx - thick as i32 / 2,
+                        y: cy - arm as i32,
+                        width: thick,
+                        height: arm * 2,
+                    },
+                ] {
+                    painter.rounded_fill(bar, 0, tokens.text_2);
+                }
+            } else if let Some((pixels, size, argb)) = &wallpaper {
+                painter.scaled(tile, *size, pixels, *argb, radius, Some(tokens.shade));
+            } else {
+                painter.rounded_fill(tile, radius, tokens.shade);
+            }
+            for window in &workspace.windows {
+                let window = rect(*window);
+                painter.rounded_fill(window, px(2), tokens.window);
+                painter.rounded_border(window, px(2), 1, tokens.edge);
+            }
+            if workspace.target {
+                painter.rounded_fill(
+                    tile,
+                    radius,
+                    crystal_renderer::rgba(tokens.accent & 0xff_ffff, 46),
+                );
+            }
+            if workspace.active || workspace.target {
                 let ring = Rect {
-                    x: card.rect.x - 3,
-                    y: card.rect.y - 3,
-                    width: card.rect.width + 6,
-                    height: card.rect.height + 6,
+                    x: tile.x - 2,
+                    y: tile.y - 2,
+                    width: tile.width + 4,
+                    height: tile.height + 4,
                 };
-                painter.rounded_border(ring, radius + 3, 2, tokens.accent);
+                painter.rounded_border(ring, radius + 2, px(2).max(1), tokens.accent);
+            } else {
+                painter.rounded_border(tile, radius, 1, tokens.edge);
+            }
+        }
+        if let Some(search) = scene.search {
+            let field = rect(search);
+            if field.intersect(clip).is_some() {
+                let radius = field.height / 2;
+                painter.rounded_fill(field, radius, tokens.shade);
+                painter.rounded_border(field, radius, px(2).max(1), tokens.accent);
+            }
+        }
+        for card in &scene.cards {
+            let card_rect = rect(card.rect);
+            let label_y = self.scale_i32(card.rect.y - phone::LABEL_GAP - phone::LABEL_HEIGHT);
+            let plate_pad = px(12);
+            let bounds = Rect {
+                x: card_rect.x - px(40) as i32,
+                y: label_y - plate_pad as i32,
+                width: card_rect.width + px(80),
+                height: card_rect.height + (card_rect.y - label_y) as u32 + px(56) + plate_pad,
+            };
+            if bounds.intersect(clip).is_none() {
+                continue;
+            }
+            if card.plate {
+                let plate = Rect {
+                    x: card_rect.x - plate_pad as i32,
+                    y: label_y - plate_pad as i32,
+                    width: card_rect.width + 2 * plate_pad,
+                    height: (card_rect.y + card_rect.height as i32 - label_y) as u32
+                        + 2 * plate_pad,
+                };
+                painter.rounded_fill(
+                    plate,
+                    px(16),
+                    crystal_renderer::rgba(tokens.accent & 0xff_ffff, 46),
+                );
+                painter.rounded_border(plate, px(16), px(2).max(1), tokens.accent);
+            }
+            let radius =
+                px(Theme::PHONE_CARD_RADIUS).min(card_rect.width.min(card_rect.height) / 6);
+            painter.shadow(card_rect, radius, px(40), (0, px(18) as i32), tokens.shadow);
+            let glyph_size = px(16);
+            let drew_dmabuf = card.dmabuf.as_ref().is_some_and(|dmabuf| {
+                painter.scaled_dmabuf(card_rect, dmabuf, radius, Some(tokens.window))
+            });
+            if drew_dmabuf {
+                // Live GPU thumbnail sampled directly from the client's dma-buf.
+            } else if card.pixels.is_empty() {
+                // No CPU pixels (e.g. dma-buf on a software renderer): its
+                // glyph on a plain card.
+                painter.rounded_fill(card_rect, radius, tokens.window);
+                let big = (card_rect.width.min(card_rect.height) / 3).clamp(1, px(64));
+                let glyph = Rect {
+                    x: card_rect.x + (card_rect.width as i32 - big as i32) / 2,
+                    y: card_rect.y + (card_rect.height as i32 - big as i32) / 2,
+                    width: big,
+                    height: big,
+                };
+                let key = hash(&(card.app_id.as_str(), big, tokens.text, tokens.accent));
+                painter.patch(glyph, key, &mut |canvas, dx, dy| {
+                    icon::app_glyph(
+                        canvas,
+                        glyph.x + dx,
+                        glyph.y + dy,
+                        big,
+                        &card.app_id,
+                        &tokens,
+                    );
+                });
+            } else {
+                painter.scaled(
+                    card_rect,
+                    card.size,
+                    &card.pixels,
+                    true,
+                    radius,
+                    Some(tokens.window),
+                );
+            }
+            painter.rounded_border(card_rect, radius, 1, tokens.edge);
+            if card.ring {
+                let gap = px(3);
+                let ring = Rect {
+                    x: card_rect.x - gap as i32,
+                    y: card_rect.y - gap as i32,
+                    width: card_rect.width + 2 * gap,
+                    height: card_rect.height + 2 * gap,
+                };
+                painter.rounded_border(ring, radius + gap, px(2).max(1), tokens.accent);
             }
             let glyph = Rect {
-                x: card.rect.x + 4,
+                x: card_rect.x + px(4) as i32,
                 y: label_y,
-                width: 16,
-                height: 16,
+                width: glyph_size,
+                height: glyph_size,
             };
-            let key = hash(&(card.app_id.as_str(), tokens.text, tokens.accent));
+            let key = hash(&(card.app_id.as_str(), glyph_size, tokens.text, tokens.accent));
             painter.patch(glyph, key, &mut |canvas, dx, dy| {
                 icon::app_glyph(
                     canvas,
                     glyph.x + dx,
                     glyph.y + dy,
-                    16,
+                    glyph_size,
                     &card.app_id,
                     &tokens,
                 );
@@ -2689,6 +2907,7 @@ fn same_placement(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.glass_regions == right.glass_regions
         && left.buffer_size == right.buffer_size
         && left.color == right.color
+        && left.alpha_multiplier == right.alpha_multiplier
         && !left.scale_buffer
         && !right.scale_buffer
         && !left.decoration.as_ref().is_some_and(|d| d.scaled)
@@ -2712,6 +2931,7 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.buffer_size == right.buffer_size
         && left.scale_buffer == right.scale_buffer
         && left.color == right.color
+        && left.alpha_multiplier == right.alpha_multiplier
         && Arc::ptr_eq(&left.pixels, &right.pixels)
         // GPU buffers share empty pixels; a commit changes the history.
         && left.dmabuf.as_ref().map(Arc::as_ptr) == right.dmabuf.as_ref().map(Arc::as_ptr)
@@ -3221,6 +3441,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 1,
@@ -3240,6 +3461,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ]);
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
@@ -3310,6 +3532,7 @@ mod tests {
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
+                    alpha_multiplier: u32::MAX,
                 }
             };
             vec![
@@ -3543,6 +3766,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -3565,6 +3789,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 1,
@@ -3584,6 +3809,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ]
     }
@@ -3631,6 +3857,7 @@ mod tests {
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
+                    alpha_multiplier: u32::MAX,
                 },
                 SurfaceLayer {
                     client_id: 2,
@@ -3655,6 +3882,7 @@ mod tests {
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
+                    alpha_multiplier: u32::MAX,
                 },
             ]
         };
@@ -3803,6 +4031,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let history = DamageHistory::default().after(Rect {
             x: 0,
@@ -3868,6 +4097,7 @@ mod tests {
                     buffer_size: None,
                     scale_buffer: false,
                     color: None,
+                    alpha_multiplier: u32::MAX,
                 },
             ]);
             let mut backend = HeadlessBackend::new(200, 200).unwrap();
@@ -3899,6 +4129,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         }
     }
 
@@ -3949,6 +4180,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ];
         desktop.set_layers(layers.clone());
@@ -3997,6 +4229,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let bottom_panel = SurfaceLayer {
             client_id: 1,
@@ -4016,6 +4249,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -4036,6 +4270,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             top_panel,
             bottom_panel,
@@ -4090,6 +4325,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -4110,6 +4346,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             make_layer(10, LayerKind::Overlay, 4),
             make_layer(11, LayerKind::Notification, 4),
@@ -4159,6 +4396,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4178,6 +4416,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ]);
         let mut backend = HeadlessBackend::new(128, 128).unwrap();
@@ -4210,6 +4449,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 4,
@@ -4229,6 +4469,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4248,6 +4489,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -4275,6 +4517,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 3,
@@ -4294,6 +4537,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4313,6 +4557,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -4349,6 +4594,7 @@ mod tests {
                 buffer_size: None,
                 scale_buffer: false,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ];
         desktop.set_layers(layers.clone());
@@ -4418,6 +4664,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -4434,12 +4681,23 @@ mod tests {
                 },
                 size: (257, 516),
                 pixels: Arc::clone(&snapshot_pixels),
+                dmabuf: None,
                 app_id: "crystal.onyx".into(),
                 name: "Onyx".into(),
                 ring: false,
+                plate: false,
             }],
-            text_y: 698,
-            empty: false,
+            texts: vec![phone::SceneText {
+                x: None,
+                y: 698,
+                text: phone::HINT.into(),
+                size: 12,
+                strong: false,
+                max_width: 390,
+            }],
+            workspaces: Vec::new(),
+            search: None,
+            band: None,
         };
         desktop.set_switcher(Some(scene));
         assert!(desktop.render(&mut backend).unwrap());
@@ -4455,6 +4713,66 @@ mod tests {
         desktop.set_switcher(None);
         assert_eq!(Arc::strong_count(&snapshot_pixels), 1);
         assert!(desktop.has_pending_damage());
+    }
+
+    #[test]
+    fn switcher_selection_plate_uses_accent_color() {
+        let mut desktop = DesktopState::new(320, 240);
+        desktop.set_accent(Some(0x00ff_0000));
+        desktop.set_blur_enabled(false);
+        desktop.set_layers(vec![SurfaceLayer {
+            client_id: 1,
+            surface_id: 1,
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 240,
+            pixels: vec![0xff10_141c; 320 * 240].into(),
+            kind: LayerKind::Wallpaper,
+            argb: false,
+            decoration: None,
+            glass_regions: Arc::from([]),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            buffer_size: None,
+            scale_buffer: false,
+            color: None,
+            alpha_multiplier: u32::MAX,
+        }]);
+        let card_rect = Rect {
+            x: 80,
+            y: 60,
+            width: 160,
+            height: 100,
+        };
+        desktop.set_switcher(Some(SwitcherScene {
+            cards: vec![phone::SceneCard {
+                rect: card_rect,
+                size: (160, 100),
+                pixels: vec![0xff20_2834; 160 * 100].into(),
+                dmabuf: None,
+                app_id: "crystal.onyx".into(),
+                name: "Onyx".into(),
+                ring: false,
+                plate: true,
+            }],
+            texts: Vec::new(),
+            workspaces: Vec::new(),
+            search: None,
+            band: None,
+        }));
+        let mut backend = HeadlessBackend::new(320, 240).unwrap();
+        assert!(desktop.render(&mut backend).unwrap());
+        // Plate left border sits 12 px left of the card (2 px thick) at mid-height.
+        let border_px = backend.framebuffer()[110 * 320 + (80 - 11)];
+        let r = (border_px >> 16) & 0xff;
+        let g = (border_px >> 8) & 0xff;
+        let b = border_px & 0xff;
+        assert!(
+            r > 180 && g < 40 && b < 40,
+            "expected red accent plate border, got {border_px:#010x}"
+        );
     }
 
     #[test]
@@ -4485,6 +4803,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         desktop.set_layers(vec![wp, app]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -4597,6 +4916,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
 
         let mut desktop = DesktopState::new(w, h);
@@ -4627,12 +4947,20 @@ mod tests {
 
         // A translucent fullscreen client cannot bypass composition.
         desktop.set_debug_overlay(false);
-        let mut argb_app = fullscreen;
+        let mut argb_app = fullscreen.clone();
         argb_app.argb = true;
         desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), argb_app]);
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.direct_flips, 1);
         assert_eq!(backend.composed_frames, 3);
+
+        // So can an opaque one faded by wp_alpha_modifier_v1.
+        let mut faded = fullscreen;
+        faded.alpha_multiplier = u32::MAX / 2;
+        desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), faded]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 1);
+        assert_eq!(backend.composed_frames, 4);
     }
 
     #[test]
@@ -4655,6 +4983,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let titlebar = Rect {
             x: 0,
@@ -4704,6 +5033,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let mut desktop = DesktopState::new(w, h);
         desktop.set_layers(vec![split_wp.clone()]);
@@ -4735,6 +5065,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         desktop.set_layers(vec![split_wp.clone(), app]);
         desktop.set_blur_radius(12);
@@ -4784,6 +5115,7 @@ mod tests {
             buffer_size: Some((100, 80)),
             scale_buffer: true,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         desktop.set_layers(vec![solid_wallpaper(w, h, 0xff10_141c), app]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -4845,6 +5177,7 @@ mod tests {
             buffer_size: None,
             scale_buffer: false,
             color: None,
+            alpha_multiplier: u32::MAX,
         }]);
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.framebuffer()[0], 0xff00_0000);

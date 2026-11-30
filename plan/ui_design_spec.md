@@ -1,16 +1,8 @@
 # Crystal Desktop — UI/UX Design Specification ("Crystal Glass")
 
 This spec is the source of truth for Crystal's look, layout, and behavior.
-`web-demo/` is its interactive reference: open `web-demo/index.html` in a
-browser. When the two disagree, fix whichever one is wrong. Do not let them
+When code and spec disagree, fix whichever one is wrong. Do not let them
 drift apart.
-
-> **Migration note.** The window manager, taskbar, Start, Quick
-> Settings, notifications, the phone layout, and Onyx follow this spec.
-> Refract still draws the earlier design.
-> `plan/build_prompts.md` is the step-by-step plan for building it,
-> starting with the from-scratch app framework described in
-> `plan/crystal_ui_framework.md`.
 
 ## Goal
 
@@ -642,6 +634,63 @@ Workspaces 1–9, as in Hyprland. Each keeps its own windows and layout.
 Switching slides the old workspace out and the new one in horizontally
 over 240ms. With motion off, the switch is instant.
 
+### Window switcher (Alt+Tab)
+
+- Holding Alt and pressing Tab shows every window, on every workspace, as
+  a centred row of thumbnails over the blurred wallpaper, most recently
+  used first. Each card is up to 200px high, takes its width from the
+  window (140–340px), and has the app glyph and name above it. The
+  selected card and its label sit on an `accent`-tinted plate (16px radius,
+  12px padding, 2px `accent` border). The selected window's title shows
+  under the row at 15px.
+- The first Tab selects the previous window, so a quick Alt+Tab flips
+  between two windows. The row appears only after Alt+Tab is held for
+  120ms, so the quick flip never flashes the screen, and settles in over
+  120ms when motion is on (instant with motion off or Power saver on).
+- Tab and Right move forward, Shift+Tab and Left move back, both wrapping.
+  Releasing Alt (or Enter, or a click on a card) opens the selected window,
+  switching to its workspace and restoring it if minimized. Esc keeps the
+  window that was in front. Delete closes the selected window. Hovering a
+  card selects it.
+- A row longer than the screen shrinks to fit (down to 40%), then scrolls
+  to keep the selected card on screen.
+
+### Overview (Super+Tab)
+
+Laid out like Windows Task View, as a full-screen layer over the blurred
+wallpaper. When motion is on (and Power saver is off), cards glide from
+their window frames into the grid and the desktop band slides up over
+160ms; with motion off, it opens instantly.
+
+- **Windows** of the active workspace fill the screen above the desktop
+  band, in the column count that gives the biggest cards (at most 720px
+  wide, 40px apart), each with its glyph and title above it. Hovering or
+  the arrows select a card, which then sits on the same `accent`-tinted
+  plate as in Alt+Tab.
+- **Desktops** sit on a band along the bottom (`shade`, 1px `edge` top
+  line). Each workspace up to the highest one in use is a card an eighth
+  of the screen high (72–120px) showing the wallpaper and its windows'
+  frames in miniature, labelled "Desktop N" above. The active one has an
+  `accent` ring. A last **New desktop** card with a plus is the next empty
+  workspace. Clicking a desktop shows its windows.
+- **Search** appears only once you type: a 320×36px pill at the top with
+  an `accent` border. Typing filters every window on every workspace by
+  title and app name, read with the configured keyboard layout. Backspace
+  edits, and Esc clears the search before it closes the overview.
+- Clicking a window opens it. Dragging it onto a desktop card (including
+  New desktop) moves it there; the card lights up with an `accent` tint
+  and ring while it is a target. Middle-click or Delete closes a window.
+  Enter opens the selected one. Esc, Super+Tab, a tap on Super, or a click
+  on empty space closes the overview.
+
+Both views hold the windows' pixels, so the compositor draws them, not the
+shell. **Thumbnails are live but cost nothing idle:** SHM thumbnails are
+cut once when the view opens and again only when their window commits a
+new frame; GPU (dma-buf) windows are sampled directly from their imported
+textures on the GPU (falling back to their glyph on a plain card on
+software renderers). In both cases, only the updated card repaints, and
+every thumbnail and buffer reference is freed when the view closes.
+
 ## Keyboard shortcuts
 
 Super is the logo key. The Hyprland defaults are kept so muscle memory
@@ -668,7 +717,8 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+Shift+Space | Switch tiling ↔ floating | Crystal |
 | Super+A | Quick Settings | Windows |
 | Super+N | Notification centre | Windows |
-| Super+Tab | App switcher (phone layout) | Crystal |
+| Alt+Tab / Alt+Shift+Tab | Window switcher (desktop) | Windows |
+| Super+Tab | Overview (desktop), app switcher (phone layout) | Windows (Task View) |
 | Esc | Close the open panel | — |
 
 Right Alt also acts as Super on keyboards without a logo key. In the web

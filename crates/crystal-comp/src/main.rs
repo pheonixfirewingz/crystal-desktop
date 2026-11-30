@@ -76,7 +76,7 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen]
 [--kiosk EXECUTABLE] [--kiosk-arg ARG] [--seamless-exit] \
 [--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
-[--open start|quick-settings|centre|usage|switcher|home] [--open-desktop-menu] \
+[--open start|quick-settings|centre|usage|switcher|home|overview] [--open-desktop-menu] \
 [--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic] \
 [--log-host-pings] [--input-script FILE] [--insecure-dev-consumers]";
 
@@ -102,7 +102,7 @@ struct Options {
     deterministic: bool,
     open_desktop_menu: bool,
     /// Panel or view opened at startup for goldens (`start`,
-    /// `quick-settings`, `centre`, `switcher`, `home`).
+    /// `quick-settings`, `centre`, `switcher`, `home`, `overview`).
     open_panel: Option<String>,
     startup_notifications: Vec<String>,
     wait_for_notification: bool,
@@ -249,10 +249,17 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
                 let panel = value("--open")?;
                 if !matches!(
                     panel.as_str(),
-                    "start" | "quick-settings" | "centre" | "usage" | "switcher" | "home"
+                    "start"
+                        | "quick-settings"
+                        | "centre"
+                        | "usage"
+                        | "switcher"
+                        | "home"
+                        | "overview"
                 ) {
                     return Err(
-                        "--open takes start, quick-settings, centre, usage, switcher, or home"
+                        "--open takes start, quick-settings, centre, usage, switcher, home, \
+                         or overview"
                             .into(),
                     );
                 }
@@ -861,6 +868,7 @@ impl Scenario<'_> {
         match self.options.open_panel.as_deref() {
             Some("switcher") => inner.phone_open_switcher(),
             Some("home") => inner.phone_go_home(),
+            Some("overview") => inner.open_overview(),
             _ => {}
         }
         self.applied = true;
@@ -905,8 +913,10 @@ impl Scenario<'_> {
                     // The open centre lists notifications instead of a banner.
                     || self.options.open_panel.as_deref() == Some("centre")
                     || has(SurfaceKind::Notification)));
-        let switcher_ready = self.options.open_panel.as_deref() != Some("switcher")
-            || inner.switcher_scene().is_some();
+        let switcher_ready = !matches!(
+            self.options.open_panel.as_deref(),
+            Some("switcher" | "overview")
+        ) || inner.switcher_scene().is_some();
         let home_ready =
             self.options.open_panel.as_deref() != Some("home") || !inner.home_bar_visible();
         let kiosk_ready = self.options.kiosk.is_none()
@@ -1010,6 +1020,7 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
         buffer_size,
         scale_buffer,
         color: surface.color,
+        alpha_multiplier: surface.alpha_multiplier,
     }
 }
 
@@ -1050,6 +1061,8 @@ enum ScriptStep {
     Move(f64, f64),
     Click(u32),
     Button(u32, bool),
+    /// An evdev key code going down or up.
+    Key(u32, bool),
     Capture(PathBuf),
     Exit,
 }
@@ -1074,6 +1087,8 @@ impl InputScript {
                 ["press", "right"] => ScriptStep::Button(0x111, true),
                 ["release"] | ["release", "left"] => ScriptStep::Button(0x110, false),
                 ["release", "right"] => ScriptStep::Button(0x111, false),
+                ["key", code, "down"] => ScriptStep::Key(code.parse()?, true),
+                ["key", code, "up"] => ScriptStep::Key(code.parse()?, false),
                 ["capture", file] => ScriptStep::Capture(PathBuf::from(file)),
                 ["exit"] => ScriptStep::Exit,
                 _ => return Err(format!("input script line {}: {line}", number + 1).into()),
@@ -1116,6 +1131,7 @@ impl InputScript {
                 ScriptStep::Button(button, pressed) => {
                     send(InputEvent::PointerButton { button, pressed })
                 }
+                ScriptStep::Key(key, pressed) => send(InputEvent::Key { key, pressed }),
                 ScriptStep::Capture(path) => {
                     let (width, height) = backend.size();
                     write_ppm(&path, backend.framebuffer(), width, height)?;
@@ -1475,6 +1491,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         &config.current().keyboard_options,
         &config.current().keyboard_model,
     );
+    inner.set_search_layout(
+        &config.current().keyboard_layout,
+        &config.current().keyboard_variant,
+        &config.current().keyboard_options,
+        &config.current().keyboard_model,
+    );
     if options.insecure_dev_consumers {
         eprintln!(
             "WARNING: --insecure-dev-consumers: accessibility consumers and Crystal apps are \
@@ -1545,6 +1567,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 config.current().keyboard_per_window,
             );
             lock_screen.set_xkb_config(
+                &config.current().keyboard_layout,
+                &config.current().keyboard_variant,
+                &config.current().keyboard_options,
+                &config.current().keyboard_model,
+            );
+            inner.set_search_layout(
                 &config.current().keyboard_layout,
                 &config.current().keyboard_variant,
                 &config.current().keyboard_options,

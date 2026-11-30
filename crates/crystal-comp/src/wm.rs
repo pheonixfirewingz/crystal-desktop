@@ -286,7 +286,7 @@ pub struct PhoneDrag {
 
 impl PhoneDrag {
     /// Where the front app's `rect` is drawn while the finger is at this
-    /// offset (`web-demo/app.js`, home bar `pointermove`).
+    /// offset during a home bar drag.
     pub fn apply(self, rect: Rect) -> Rect {
         if self.dy > 0.0 && self.dy > self.dx.abs() {
             let scale = (1.0 - self.dy / 700.0).max(0.6);
@@ -328,7 +328,7 @@ pub fn work_area(output: (u32, u32), reserved: (u32, u32)) -> Rect {
     }
 }
 
-/// Hyprland dwindle tiling layout (`web-demo/app.js`, `dwindle()`).
+/// Hyprland dwindle tiling layout.
 ///
 /// Each new window splits the space of the previous one along its longer side,
 /// with `gap` px outer and inner gaps inside `area`. `flip_first` flips the
@@ -386,7 +386,7 @@ fn round_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     }
 }
 
-/// Target frame rectangle for a floating snap zone (`web-demo/app.js`, `snapRect()`).
+/// Target frame rectangle for a floating snap zone.
 pub fn snap_rect(area: Rect, target: SnapTarget) -> Rect {
     match target {
         SnapTarget::Maximize => area,
@@ -414,7 +414,7 @@ pub fn snap_rect(area: Rect, target: SnapTarget) -> Rect {
 }
 
 /// Detects whether pointer `(x, y)` touches a screen edge to trigger floating
-/// snap preview (`web-demo/app.js`, `startMove()`).
+/// snap preview.
 pub fn snap_target_at(area: Rect, x: f64, y: f64) -> Option<SnapTarget> {
     if x <= f64::from(area.x + SNAP_EDGE_THRESHOLD) {
         Some(SnapTarget::Left)
@@ -427,8 +427,7 @@ pub fn snap_target_at(area: Rect, x: f64, y: f64) -> Option<SnapTarget> {
     }
 }
 
-/// Clamps a floating window's frame to stay reachable inside `area`
-/// (`web-demo/app.js`, `clampGeom()`).
+/// Clamps a floating window's frame to stay reachable inside `area`.
 pub fn clamp_floating_frame(area: Rect, frame: Rect) -> Rect {
     let min_w = MIN_FRAME_WIDTH.min(area.width);
     let min_h = MIN_FRAME_HEIGHT.min(area.height);
@@ -446,7 +445,7 @@ pub fn clamp_floating_frame(area: Rect, frame: Rect) -> Rect {
     }
 }
 
-/// Finds the nearest neighbor window in `dir` from `from` (`web-demo/app.js`, `neighbor()`).
+/// Finds the nearest neighbor window in `dir` from `from`.
 pub fn neighbor_in_direction(
     candidates: &[(WindowId, Rect)],
     from: WindowId,
@@ -867,7 +866,7 @@ impl WindowManager {
             .collect()
     }
 
-    /// Returns the topmost focus candidate on `workspace` (`web-demo/app.js`, `topWin()`).
+    /// Returns the topmost focus candidate on `workspace`.
     pub fn top_window(&self, workspace: u8) -> Option<WindowId> {
         if let Some(focus) = self.focused
             && let Some(w) = self.window(focus)

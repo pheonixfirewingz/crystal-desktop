@@ -2,7 +2,7 @@
 // A client surface or a CPU-drawn patch. params.x flags: 1 opaque (ignore
 // alpha), 2 swap red and blue, 4 scaled (sample the whole buffer across
 // rect), 8 rounded (coverage against shape/radii), 16 colour-managed (see
-// below). extra.xy: buffer size, extra.zw: where the shown window starts in
+// below), 32 faded (multiply by params.w, wp_alpha_modifier_v1). extra.xy: buffer size, extra.zw: where the shown window starts in
 // the buffer.
 // Colour-managed surfaces (wp_color_management_v1) are converted to the
 // composition space (extended sRGB, see color.glsl): extra2.x transfer
@@ -72,6 +72,9 @@ void main() {
     }
     if ((flags & 16) != 0) {
         texel = to_composition(texel);
+    }
+    if ((flags & 32) != 0) {
+        texel *= pc.params.w;
     }
     if ((flags & 8) != 0) {
         texel *= coverage(pixel, pc.shape, pc.radii);

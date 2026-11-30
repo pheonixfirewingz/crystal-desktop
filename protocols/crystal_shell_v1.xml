@@ -233,5 +233,16 @@
       <arg name="id" type="uint"/>
       <arg name="pressed" type="uint"/>
     </event>
+    <event name="system_bell">
+      <description summary="an app rang the system bell">
+        Sent when a client calls xdg_system_bell_v1.ring. Rings that arrive
+        before the shell reads the last one are merged into one event.
+        surface is the client's wl_surface id, or 0 when the ring named
+        none. The shell plays the alert sound unless Do not disturb is on.
+      </description>
+      <arg name="client_lo" type="uint"/>
+      <arg name="client_hi" type="uint"/>
+      <arg name="surface" type="uint"/>
+    </event>
   </interface>
 </protocol>

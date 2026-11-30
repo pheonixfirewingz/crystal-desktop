@@ -18,7 +18,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Monospace font size in logical pixels (`web-demo/style.css` `.term`).
+/// Monospace font size in logical pixels.
 pub const TERM_FONT_SIZE: f32 = 12.5;
 /// Line-height multiplier for terminal cells.
 pub const TERM_LINE_HEIGHT_MULT: f32 = 1.5;

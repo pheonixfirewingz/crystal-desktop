@@ -1594,7 +1594,7 @@ mod tests {
             width: output.width,
             height: output.height,
         };
-        let damage = gpu.prepare(vec![full], &layers, &glass).unwrap();
+        let damage = gpu.prepare(vec![full], &layers, &glass, &[]).unwrap();
         assert_eq!(damage, vec![full]);
         gpu.fill(full, 0xff20_4060);
         if let Some(fence) = gpu.finish().unwrap() {

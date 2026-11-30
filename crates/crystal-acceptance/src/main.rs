@@ -143,6 +143,10 @@ const CASES: &[Case] = &[
         name: "phone-switcher",
         arguments: &["--open", "switcher", "--debug-app", "@crystal-beryl"],
     },
+    Case {
+        name: "overview",
+        arguments: &["--open", "overview", "--debug-app", "@crystal-beryl"],
+    },
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -346,7 +350,7 @@ fn run_cases(
                 let phone = width < 640;
                 if (case.name == "phone-switcher" || case.name == "action-sheet") && !phone
                     || phone && case.name == "usage"
-                    || phone && case.name == "desktop-floating"
+                    || phone && matches!(case.name, "desktop-floating" | "overview")
                 {
                     continue;
                 }

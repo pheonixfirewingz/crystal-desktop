@@ -1,7 +1,10 @@
 //! Minimal isolated inner Wayland server for Crystal clients.
 use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
 use crate::desktop::{ClientBuffer, DamageHistory, InputEvent};
-use crate::phone::{self, CardSource, HomeGesture, Switcher, SwitcherAction, SwitcherScene};
+use crate::overview::{self as views, AltTab, Overview, ViewAction, WindowSource};
+use crate::phone::{
+    self, CardDmabuf, CardSource, HomeGesture, Switcher, SwitcherAction, SwitcherScene,
+};
 use crate::wm::{
     self, Direction, LayoutMode, OsdKind, PhoneDrag, ResizeEdges, SnapTarget, WindowManager,
 };
@@ -67,6 +70,11 @@ const GLOBAL_COLOR_MANAGER: u32 = 31;
 /// `wp_security_context_manager_v1`: announced only to unsandboxed clients so
 /// Flatpak can tag sandboxed connections and have privileged protocols refused.
 const GLOBAL_SECURITY_CONTEXT: u32 = 32;
+const GLOBAL_ALPHA_MODIFIER: u32 = 33;
+const GLOBAL_TOPLEVEL_TAG: u32 = 34;
+const GLOBAL_SYSTEM_BELL: u32 = 35;
+/// `xdg_toplevel_tag_v1` tags longer than this are cut at a char boundary.
+const MAX_TOPLEVEL_TAG: usize = 256;
 /// Client IDs allocated to connections arriving through `wp_security_context_v1`
 /// listeners (high bit range so they never collide with primary client IDs).
 static NEXT_SANDBOX_CLIENT_ID: AtomicU64 = AtomicU64::new(1u64 << 48);
@@ -136,6 +144,7 @@ pub mod protocol {
     pub const SHELL_EVT_A11Y_READING: u16 = 10;
     pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
+    pub const SHELL_EVT_SYSTEM_BELL: u16 = 13;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -194,6 +203,7 @@ pub mod protocol {
         (SHELL_EVT_A11Y_READING, "a11y_reading"),
         (SHELL_EVT_CAPTURE_DONE, "capture_done"),
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
+        (SHELL_EVT_SYSTEM_BELL, "system_bell"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -447,6 +457,19 @@ struct InputHub {
     wm: WindowManager,
     /// The phone app switcher while it is open.
     switcher: Option<Switcher>,
+    /// The desktop `Alt+Tab` switcher while Alt is held.
+    alt_tab: Option<AltTab>,
+    /// The desktop overview (`Super+Tab`) while it is open.
+    overview: Option<Overview>,
+    /// The window that had the keyboard when a view opened; it gets it
+    /// back when the view closes without picking a window.
+    view_focus: Option<(u64, u32)>,
+    /// The configured keyboard layout `[layout, variant, options, model]`,
+    /// so the overview's search reads the characters on the keys.
+    xkb_names: [String; 4],
+    /// Built on the first key typed into the overview search and dropped
+    /// when the overview closes.
+    search_xkb: Option<crystal_sys::xkb::State>,
     /// Where a press on the phone home bar started, while the swipe lasts.
     home_swipe: Option<(f64, f64)>,
     /// Last locked modifiers (Caps Lock / Num Lock) for synthetic paste.
@@ -481,6 +504,9 @@ struct InputHub {
     active_portal_shortcuts: HashSet<u32>,
     /// Triggered portal shortcut events `(id, pressed)` to deliver to `crystal-shell`.
     shortcut_events: VecDeque<(u32, u32)>,
+    /// The latest `xdg_system_bell_v1.ring` `(client_id, surface_id or 0)`
+    /// not yet sent to `crystal-shell`.
+    system_bell: Option<(u64, u32)>,
     /// Surfaces inhibiting compositor keyboard shortcuts: `(client_id, surface_id)`.
     shortcut_inhibitors: HashSet<(u64, u32)>,
     /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
@@ -771,6 +797,9 @@ pub struct SurfaceSnapshot {
     /// The committed `wp_color_management_surface_v1` description;
     /// `None` is sRGB.
     pub color: Option<crate::desktop::SurfaceColor>,
+    /// The committed `wp_alpha_modifier_surface_v1` multiplier
+    /// (`u32::MAX`: opaque, the default).
+    pub alpha_multiplier: u32,
 }
 
 /// Rectangles `(x, y, width, height)` a surface takes input in.
@@ -1405,6 +1434,12 @@ impl InnerServer {
         let before = self.motion_view();
         let mut hub = self.input.lock().unwrap();
         let mut changed = hub.wm.tick(now);
+        if hub.alt_tab.as_mut().is_some_and(|view| view.tick(now)) {
+            changed = true;
+        }
+        if hub.overview.as_mut().is_some_and(|view| view.tick(now)) {
+            changed = true;
+        }
         let InputHub { switcher, wm, .. } = &mut *hub;
         if let Some(open) = switcher.as_mut() {
             // Apps that went away by themselves lose their card.
@@ -1432,20 +1467,63 @@ impl InnerServer {
             .as_ref()
             .and_then(|open| open.wake_at(now))
             .map(|at| at.saturating_duration_since(now));
-        [hub.wm.wake_timeout(now), switcher]
+        let alt_tab = hub
+            .alt_tab
+            .as_ref()
+            .and_then(|view| view.wake_at(now))
+            .map(|at| at.saturating_duration_since(now));
+        let overview = hub
+            .overview
+            .as_ref()
+            .and_then(|view| view.wake_at(now))
+            .map(|at| at.saturating_duration_since(now));
+        [hub.wm.wake_timeout(now), switcher, alt_tab, overview]
             .into_iter()
             .flatten()
             .min()
     }
-    /// The phone app switcher's scene while it is open.
+    /// The scene of the phone app switcher, desktop `Alt+Tab`, or the
+    /// overview while one is open. Desktop thumbnails of windows that drew
+    /// since the last frame are cut again here (live thumbnails).
     pub fn switcher_scene(&self) -> Option<SwitcherScene> {
         let now = Instant::now();
-        self.input
-            .lock()
-            .unwrap()
-            .switcher
-            .as_ref()
-            .map(|open| open.scene(now))
+        let surfaces = self.surfaces.lock().unwrap();
+        let mut hub = self.input.lock().unwrap();
+        if let Some(open) = hub.switcher.as_ref() {
+            return Some(open.scene(now));
+        }
+        if hub.alt_tab.is_none() && hub.overview.is_none() {
+            return None;
+        }
+        refresh_views(&mut hub, &surfaces);
+        if let Some(view) = hub.alt_tab.as_ref() {
+            return view.scene(now);
+        }
+        hub.overview.as_ref().map(|view| view.scene(now))
+    }
+    /// Opens the desktop overview (`crystal-comp --open overview`).
+    pub fn open_overview(&self) {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let surfaces = self.surfaces.lock().unwrap();
+        let mut hub = self.input.lock().unwrap();
+        sync_surfaces_into_wm(&mut hub, &surfaces);
+        open_overview(&mut hub, &surfaces, output, Instant::now());
+        drop(hub);
+        drop(surfaces);
+        self.bell.ring_clients();
+    }
+    /// Whether the desktop overview is open.
+    pub fn overview_open(&self) -> bool {
+        self.input.lock().unwrap().overview.is_some()
+    }
+    /// The keyboard layout the overview search reads typed text with.
+    pub fn set_search_layout(&self, layout: &str, variant: &str, options: &str, model: &str) {
+        let mut hub = self.input.lock().unwrap();
+        let names = [layout, variant, options, model].map(str::to_owned);
+        if hub.xkb_names != names {
+            hub.xkb_names = names;
+            hub.search_xkb = None;
+        }
     }
     /// Whether the output is currently in phone layout (`width < 640`).
     pub fn is_phone(&self) -> bool {
@@ -1684,6 +1762,10 @@ impl InnerServer {
                 // The cards were cut for the old size.
                 hub.switcher = None;
             }
+            if hub.alt_tab.is_some() || hub.overview.is_some() {
+                // Laid out for the old size.
+                close_view(&mut hub, &mut surfaces, None, (width, height), now);
+            }
             let focus = hub.wm.focused();
             set_keyboard_focus(&mut hub, focus);
             sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
@@ -1865,6 +1947,7 @@ impl InnerServer {
         hub.active_workspace.hash(&mut hasher);
         hub.active_panel.hash(&mut hasher);
         hub.switcher.is_some().hash(&mut hasher);
+        (hub.alt_tab.is_some(), hub.overview.is_some()).hash(&mut hasher);
         (
             hub.panel_requests.len(),
             hub.window_menu_requests.len(),
@@ -1885,6 +1968,14 @@ impl InnerServer {
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         if hub.switcher.is_some() {
             route_switcher_input(&mut hub, &mut surfaces, event, now);
+            return;
+        }
+        if hub.alt_tab.is_some() {
+            route_alt_tab_input(&mut hub, &mut surfaces, event, output, now);
+            return;
+        }
+        if hub.overview.is_some() {
+            route_overview_input(&mut hub, &mut surfaces, event, output, now);
             return;
         }
         match event {
@@ -2584,6 +2675,18 @@ impl InnerServer {
                 if pressed {
                     hub.super_tap = false;
                 }
+                if pressed
+                    && key == 15
+                    && hub.alt_down
+                    && !hub.super_down
+                    && !hub.ctrl_down
+                    && !hub.wm.is_phone()
+                {
+                    // Alt+Tab: the desktop switcher (it closes from
+                    // `route_alt_tab_input` when Alt goes up).
+                    open_alt_tab(&mut hub, &surfaces, output, now);
+                    return;
+                }
                 if pressed && hub.super_down {
                     if (2..=10).contains(&key) {
                         let target_ws = (key - 2) as u8;
@@ -2733,9 +2836,13 @@ impl InnerServer {
                         return;
                     }
                     if key == 15 {
-                        // Super+Tab: the phone app switcher (it closes from
-                        // `route_switcher_input`).
-                        open_switcher(&mut hub, &surfaces, output);
+                        // Super+Tab: the phone app switcher, or the desktop
+                        // overview (they close from their own routing).
+                        if hub.wm.is_phone() {
+                            open_switcher(&mut hub, &surfaces, output);
+                        } else {
+                            open_overview(&mut hub, &surfaces, output, now);
+                        }
                         return;
                     }
                     if hub.wm.is_phone() && Direction::from_evdev(key).is_some() {
@@ -3391,6 +3498,18 @@ fn apply_home_gesture(
     }
 }
 
+fn card_dmabuf(s: &SurfaceSnapshot) -> Option<CardDmabuf> {
+    s.dmabuf.as_ref().map(|buffer| CardDmabuf {
+        id: (s.client_id, s.surface_id),
+        buffer: Arc::clone(buffer),
+        buffer_size: s.buffer_size,
+        source_offset: s.source_offset,
+        argb: s.argb,
+        color: s.color,
+        history: s.history.clone(),
+    })
+}
+
 /// Opens the phone app switcher: closes shell panels and builds one card
 /// per open app from its last frame, scaled once.
 fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], output: (u32, u32)) {
@@ -3416,6 +3535,7 @@ fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], output: (u32,
                     pixels: &s.pixels,
                     buffer_size: s.buffer_size,
                     argb: s.argb,
+                    dmabuf: card_dmabuf(s),
                 })
         })
         .collect();
@@ -3500,6 +3620,427 @@ fn route_switcher_input(
         }
         SwitcherAction::Return => hub.switcher = None,
     }
+}
+
+/// Every desktop window the switcher and overview show, most recently
+/// used first. Dialogs come with their parent.
+fn window_sources<'a>(hub: &InputHub, surfaces: &'a [SurfaceSnapshot]) -> Vec<WindowSource<'a>> {
+    let mut windows: Vec<&wm::ManagedWindow> = hub
+        .wm
+        .windows()
+        .iter()
+        .filter(|w| w.parent.is_none())
+        .collect();
+    windows.sort_by_key(|w| std::cmp::Reverse(w.z_order));
+    windows
+        .into_iter()
+        .filter_map(|w| {
+            let s = surfaces.iter().find(|s| {
+                s.kind == SurfaceKind::Application && (s.client_id, s.surface_id) == w.id
+            })?;
+            Some(WindowSource {
+                id: w.id,
+                app_id: &s.app_id,
+                title: &s.title,
+                pixels: &s.pixels,
+                buffer_size: s.buffer_size,
+                argb: s.argb,
+                dmabuf: card_dmabuf(s),
+                workspace: w.workspace,
+                frame: Rect {
+                    x: s.x,
+                    y: s.y,
+                    width: s.width,
+                    height: s.height,
+                },
+            })
+        })
+        .take(views::MAX_WINDOWS)
+        .collect()
+}
+
+/// Takes the keyboard from the focused window while a view is open, so it
+/// does not see Alt or Super held forever.
+fn take_keyboard_for_view(hub: &mut InputHub) {
+    close_panel(hub);
+    hub.view_focus = hub.keyboard_focus;
+    set_keyboard_focus(hub, None);
+    update_pointer_focus(hub, None);
+}
+
+fn open_alt_tab(
+    hub: &mut InputHub,
+    surfaces: &[SurfaceSnapshot],
+    output: (u32, u32),
+    now: Instant,
+) {
+    if hub.wm.is_phone() || hub.alt_tab.is_some() || hub.overview.is_some() {
+        return;
+    }
+    let windows = window_sources(hub, surfaces);
+    if windows.is_empty() {
+        return;
+    }
+    let view = AltTab::open(
+        &windows,
+        output,
+        hub.shift_down,
+        hub.wm.animations_enabled(),
+        now,
+    );
+    drop(windows);
+    hub.alt_tab = Some(view);
+    take_keyboard_for_view(hub);
+}
+
+fn open_overview(
+    hub: &mut InputHub,
+    surfaces: &[SurfaceSnapshot],
+    output: (u32, u32),
+    now: Instant,
+) {
+    if hub.wm.is_phone() || hub.alt_tab.is_some() || hub.overview.is_some() {
+        return;
+    }
+    let windows = window_sources(hub, surfaces);
+    let view = Overview::open(
+        &windows,
+        hub.wm.active_workspace(),
+        hub.wm.workspace_occupancy(),
+        output,
+        hub.wm.animations_enabled(),
+        now,
+    );
+    drop(windows);
+    hub.overview = Some(view);
+    take_keyboard_for_view(hub);
+    // The shell closes its panels and banner, as for the phone switcher.
+    hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+}
+
+/// Brings an open view in line with the windows (live thumbnails, closed
+/// windows, workspace moves).
+fn refresh_views(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+    if hub.alt_tab.is_none() && hub.overview.is_none() {
+        return;
+    }
+    let windows = window_sources(hub, surfaces);
+    let active = hub.wm.active_workspace();
+    let occupancy = hub.wm.workspace_occupancy();
+    // The sources borrow `surfaces`, not the hub, but the borrow checker
+    // sees `hub.wm`; collect what the views need first.
+    let InputHub {
+        alt_tab, overview, ..
+    } = hub;
+    if let Some(view) = alt_tab.as_mut() {
+        view.refresh(&windows);
+    }
+    if let Some(view) = overview.as_mut() {
+        view.refresh(&windows, active, occupancy);
+    }
+}
+
+/// Closes the switcher or overview, bringing `activate` to the front, or
+/// giving the keyboard back to the window that had it.
+fn close_view(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    activate: Option<(u64, u32)>,
+    output: (u32, u32),
+    now: Instant,
+) {
+    hub.alt_tab = None;
+    hub.overview = None;
+    hub.search_xkb = None;
+    let previous = hub.view_focus.take();
+    match activate.filter(|&id| hub.wm.contains(id)) {
+        Some(id) => desk_activate(hub, surfaces, id, output, now),
+        None => {
+            let focus = previous
+                .filter(|&id| {
+                    hub.wm
+                        .window(id)
+                        .is_some_and(|w| w.workspace == hub.active_workspace && !w.minimized)
+                })
+                .or_else(|| hub.wm.focused());
+            set_keyboard_focus(hub, focus);
+        }
+    }
+}
+
+/// Shows `id`'s workspace, restores the window if minimized, and brings it
+/// to the front with the keyboard.
+fn desk_activate(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    id: (u64, u32),
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    let Some(index) = surfaces
+        .iter()
+        .position(|s| (s.client_id, s.surface_id) == id)
+    else {
+        return;
+    };
+    surfaces[index].minimized = false;
+    let (workspace, minimized) = hub
+        .wm
+        .window(id)
+        .map_or((surfaces[index].workspace, false), |w| {
+            (w.workspace, w.minimized)
+        });
+    if hub.wm.set_workspace(workspace, output, reserved, now) {
+        hub.active_workspace = hub.wm.active_workspace();
+        hub.pointer_focus = None;
+    }
+    hub.wm.set_focused(Some(id));
+    if minimized {
+        hub.wm
+            .relayout_workspace(workspace, output, reserved, now, true);
+    }
+    let window = surfaces.remove(index);
+    surfaces.push(window);
+    set_keyboard_focus(hub, Some(id));
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+/// Moves a window to another workspace from the overview.
+fn desk_move(
+    hub: &mut InputHub,
+    surfaces: &mut [SurfaceSnapshot],
+    id: (u64, u32),
+    workspace: u8,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    let target = workspace.min(wm::MAX_WORKSPACE);
+    if !hub.wm.move_to_workspace(id, target, output, reserved, now) {
+        return;
+    }
+    if let Some(surface) = surfaces
+        .iter_mut()
+        .find(|s| (s.client_id, s.surface_id) == id)
+    {
+        surface.workspace = target;
+    }
+    if hub.view_focus == Some(id) {
+        hub.view_focus = None;
+    }
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+fn apply_view_action(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    action: ViewAction,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    match action {
+        ViewAction::None => {}
+        ViewAction::Cancel => close_view(hub, surfaces, None, output, now),
+        ViewAction::Activate(id) => close_view(hub, surfaces, Some(id), output, now),
+        ViewAction::CloseWindow(id) => queue_input(hub, id.0, RoutedInput::Close { surface: id.1 }),
+        ViewAction::MoveWindow(id, workspace) => {
+            desk_move(hub, surfaces, id, workspace, output, now);
+            refresh_views(hub, surfaces);
+        }
+        ViewAction::Workspace(workspace) => {
+            if hub.wm.set_workspace(workspace, output, reserved, now) {
+                hub.active_workspace = hub.wm.active_workspace();
+                hub.pointer_focus = None;
+                hub.view_focus = hub.wm.focused();
+                sync_wm_to_surfaces_and_configure(hub, surfaces);
+            }
+            refresh_views(hub, surfaces);
+        }
+    }
+}
+
+/// Tracks Shift, Ctrl, Alt, and Super while a view holds the keyboard.
+/// Returns whether `key` was a modifier.
+fn track_view_modifier(hub: &mut InputHub, key: u32, pressed: bool) -> bool {
+    match key {
+        42 | 54 => hub.shift_down = pressed,
+        29 | 97 => hub.ctrl_down = pressed,
+        56 => hub.alt_down = pressed,
+        100 if hub.right_alt_plain => hub.alt_down = pressed,
+        100 | 125 | 126 => {
+            if pressed && !hub.super_down {
+                hub.super_tap = true;
+            }
+            hub.super_down = pressed;
+        }
+        _ => {
+            if pressed {
+                hub.super_tap = false;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Input while `Alt+Tab` is open: it takes the pointer and keyboard until
+/// Alt goes up.
+fn route_alt_tab_input(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    event: InputEvent,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let action = match event {
+        InputEvent::PointerMotion { x, y } => {
+            hub.pointer_x = x;
+            hub.pointer_y = y;
+            if let Some(view) = hub.alt_tab.as_mut().filter(|view| view.visible(now)) {
+                view.motion(x, y);
+            }
+            ViewAction::None
+        }
+        InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        } => {
+            let (x, y) = (hub.pointer_x, hub.pointer_y);
+            hub.alt_tab
+                .as_mut()
+                .filter(|view| view.visible(now))
+                .map_or(ViewAction::None, |view| view.press(x, y))
+        }
+        InputEvent::Key { key, pressed } => {
+            let was_alt = hub.alt_down;
+            if track_view_modifier(hub, key, pressed) {
+                if was_alt && !hub.alt_down {
+                    hub.alt_tab
+                        .as_ref()
+                        .map_or(ViewAction::Cancel, AltTab::release)
+                } else {
+                    ViewAction::None
+                }
+            } else if pressed {
+                let shift = hub.shift_down;
+                hub.alt_tab
+                    .as_mut()
+                    .map_or(ViewAction::None, |view| view.key(key, shift))
+            } else {
+                ViewAction::None
+            }
+        }
+        InputEvent::Focus(false) => {
+            hub.super_down = false;
+            hub.shift_down = false;
+            hub.ctrl_down = false;
+            hub.alt_down = false;
+            ViewAction::Cancel
+        }
+        _ => ViewAction::None,
+    };
+    apply_view_action(hub, surfaces, action, output, now);
+}
+
+/// The text a key types into the overview search, read with the
+/// configured layout.
+fn search_text(hub: &mut InputHub, key: u32, pressed: bool) -> Option<String> {
+    if hub.search_xkb.is_none() && pressed {
+        let [layout, variant, options, model] = &hub.xkb_names;
+        let names = crystal_sys::xkb::RuleNames {
+            rules: None,
+            model: (!model.is_empty()).then_some(model.as_str()),
+            layout: (!layout.is_empty()).then_some(layout.as_str()),
+            variant: (!variant.is_empty()).then_some(variant.as_str()),
+            options: (!options.is_empty()).then_some(options.as_str()),
+        };
+        let mut state = crystal_sys::xkb::Keymap::from_names(&names)
+            .and_then(|keymap| keymap.new_state())
+            .ok()?;
+        state.set_locked_layout(hub.current_group);
+        if hub.shift_down {
+            state.update_key(42, true);
+        }
+        hub.search_xkb = Some(state);
+    }
+    let state = hub.search_xkb.as_mut()?;
+    state.update_key(key, pressed);
+    if !pressed || hub.ctrl_down || hub.alt_down || hub.super_down {
+        return None;
+    }
+    state.key_utf8(key)
+}
+
+/// Input while the overview is open: it takes the pointer and keyboard.
+fn route_overview_input(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    event: InputEvent,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let (x, y) = (hub.pointer_x, hub.pointer_y);
+    let action = match event {
+        InputEvent::PointerMotion { x, y } => {
+            hub.pointer_x = x;
+            hub.pointer_y = y;
+            if let Some(view) = hub.overview.as_mut() {
+                view.motion(x, y);
+            }
+            ViewAction::None
+        }
+        InputEvent::PointerButton { button, pressed } => match (button, pressed) {
+            (0x110, true) | (0x112, true) => hub
+                .overview
+                .as_mut()
+                .map_or(ViewAction::None, |view| view.press(x, y, button == 0x112)),
+            (0x110, false) => hub
+                .overview
+                .as_mut()
+                .map_or(ViewAction::None, Overview::release),
+            _ => ViewAction::None,
+        },
+        InputEvent::Key { key, pressed } => {
+            let was_super = hub.super_down;
+            if track_view_modifier(hub, key, pressed) {
+                if let Some(state) = hub.search_xkb.as_mut() {
+                    state.update_key(key, pressed);
+                }
+                // A tap on Super closes the overview, like Esc.
+                if was_super && !hub.super_down && std::mem::take(&mut hub.super_tap) {
+                    ViewAction::Cancel
+                } else {
+                    ViewAction::None
+                }
+            } else if pressed && key == 15 && hub.super_down {
+                // Super+Tab again closes it.
+                ViewAction::Cancel
+            } else if pressed && matches!(key, 1 | 14 | 15 | 28 | 96 | 103 | 105 | 106 | 108 | 111)
+            {
+                hub.overview
+                    .as_mut()
+                    .map_or(ViewAction::None, |view| view.key(key))
+            } else {
+                if let Some(text) = search_text(hub, key, pressed)
+                    && let Some(view) = hub.overview.as_mut()
+                {
+                    view.type_text(&text);
+                }
+                ViewAction::None
+            }
+        }
+        InputEvent::Focus(false) => {
+            hub.super_down = false;
+            hub.shift_down = false;
+            hub.ctrl_down = false;
+            hub.alt_down = false;
+            ViewAction::None
+        }
+        _ => ViewAction::None,
+    };
+    apply_view_action(hub, surfaces, action, output, now);
 }
 
 fn toggle_start(hub: &mut InputHub, panel: u32) {
@@ -3683,6 +4224,9 @@ enum Object {
         /// `xdg_toplevel_icon_manager_v1.set_icon` waiting for a commit
         /// (`Some(None)` resets the icon).
         icon: Option<Option<Arc<WindowIcon>>>,
+        /// `xdg_toplevel_tag_v1.set_toplevel_tag`: a stable, untranslated
+        /// name for this kind of window (empty: none), for window rules.
+        tag: String,
     },
     XdgPopup {
         xdg_surface: u32,
@@ -3873,6 +4417,13 @@ enum Object {
     SyncobjTimeline(Arc<crystal_sys::drm::SyncobjTimeline>),
     A11yProvider,
     A11yConsumer,
+    AlphaModifier,
+    AlphaModifierSurface {
+        /// `None` once the surface is destroyed (`no_surface`).
+        surface: Option<u32>,
+    },
+    ToplevelTagManager,
+    SystemBell,
     SecurityContextManager,
     SecurityContext {
         listen_fd: Option<OwnedFd>,
@@ -3958,6 +4509,10 @@ fn object_interface(object: &Object) -> &'static str {
         Object::KeyboardShortcutsInhibitManager => "zwp_keyboard_shortcuts_inhibit_manager_v1",
         Object::KeyboardShortcutsInhibitor { .. } => "zwp_keyboard_shortcuts_inhibitor_v1",
         Object::LinuxDrmSyncobjManager => "wp_linux_drm_syncobj_manager_v1",
+        Object::AlphaModifier => "wp_alpha_modifier_v1",
+        Object::AlphaModifierSurface { .. } => "wp_alpha_modifier_surface_v1",
+        Object::ToplevelTagManager => "xdg_toplevel_tag_manager_v1",
+        Object::SystemBell => "xdg_system_bell_v1",
         Object::SyncobjSurface { .. } => "wp_linux_drm_syncobj_surface_v1",
         Object::SyncobjTimeline(_) => "wp_linux_drm_syncobj_timeline_v1",
         Object::A11yProvider => "crystal_a11y_provider_v1",
@@ -4184,6 +4739,12 @@ struct ClientContext<'a> {
     surface_colors: HashMap<u32, crate::desktop::SurfaceColor>,
     /// Descriptions set (or unset: `None`) for the next commit.
     pending_surface_colors: HashMap<u32, Option<crate::desktop::SurfaceColor>>,
+    /// `wp_alpha_modifier_surface_v1` object per surface.
+    alpha_modifiers: HashMap<u32, u32>,
+    /// Committed alpha multipliers other than opaque.
+    surface_alpha: HashMap<u32, u32>,
+    /// `set_multiplier` waiting for the surface's commit.
+    pending_alpha: HashMap<u32, u32>,
     /// The output description generation last sent.
     last_color_generation: u64,
     output_size: &'a AtomicU64,
@@ -4312,6 +4873,9 @@ fn serve_client_with_security(
         toplevel_icons: HashMap::new(),
         surface_colors: HashMap::new(),
         pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
         last_color_generation: 0,
         output_size: &output_size,
         physical_output_size: &physical_output_size,
@@ -4565,6 +5129,7 @@ fn content_only_request(objects: &HashMap<u32, Object>, message: &Message) -> bo
             | Object::DmabufParams { .. }
             | Object::DmabufBuffer(_)
             | Object::Viewport { .. }
+            | Object::AlphaModifierSurface { .. }
             | Object::Presentation
             | Object::PresentationFeedback
             | Object::SyncobjSurface { .. }
@@ -4853,6 +5418,13 @@ fn dispatch(
                 (GLOBAL_VIEWPORTER, "wp_viewporter") if version == 1 => Object::Viewporter,
                 (GLOBAL_PRESENTATION, "wp_presentation") if version == 1 => Object::Presentation,
                 (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1") if version == 1 => Object::WmDialog,
+                (GLOBAL_ALPHA_MODIFIER, "wp_alpha_modifier_v1") if version == 1 => {
+                    Object::AlphaModifier
+                }
+                (GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1") if version == 1 => {
+                    Object::ToplevelTagManager
+                }
+                (GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1") if version == 1 => Object::SystemBell,
                 (GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1") if version == 1 => {
                     Object::ToplevelIconManager
                 }
@@ -5177,6 +5749,14 @@ fn dispatch(
                 context.toplevel_icons.remove(&id);
                 context.surface_colors.remove(&id);
                 context.pending_surface_colors.remove(&id);
+                context.surface_alpha.remove(&id);
+                context.pending_alpha.remove(&id);
+                if let Some(modifier) = context.alpha_modifiers.remove(&id)
+                    && let Some(Object::AlphaModifierSurface { surface }) =
+                        objects.get_mut(&modifier)
+                {
+                    *surface = None;
+                }
                 context.pending_input_regions.remove(&id);
                 context.input_regions.remove(&id);
                 // Its content updates can no longer be shown.
@@ -5438,6 +6018,7 @@ fn dispatch(
                         dialog: false,
                         modal: false,
                         icon: None,
+                        tag: String::new(),
                     },
                 );
                 // xdg-shell: the first configure answers the client's
@@ -5974,6 +6555,106 @@ fn dispatch(
                 "wp_presentation_feedback accepts no requests",
             ));
         }
+        Object::AlphaModifier => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let surface = reader.uint()?;
+                ensure_new_id(objects, id)?;
+                if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                    return Err(protocol_error(
+                        "wp_alpha_modifier_v1 target is not a wl_surface",
+                    ));
+                }
+                if context.alpha_modifiers.contains_key(&surface) {
+                    return Err(protocol_error(
+                        "wl_surface already has a wp_alpha_modifier_surface_v1",
+                    ));
+                }
+                context.alpha_modifiers.insert(surface, id);
+                objects.insert(
+                    id,
+                    Object::AlphaModifierSurface {
+                        surface: Some(surface),
+                    },
+                );
+            }
+            _ => return Err(protocol_error("invalid wp_alpha_modifier_v1 opcode")),
+        },
+        Object::AlphaModifierSurface { surface } => {
+            let surface = *surface;
+            match (message.opcode, surface) {
+                // The multiplier returns to opaque on the surface's next commit.
+                (0, surface) => {
+                    objects.remove(&message.sender_id);
+                    if let Some(surface) = surface {
+                        context.alpha_modifiers.remove(&surface);
+                        context.pending_alpha.insert(surface, u32::MAX);
+                    }
+                }
+                (1, Some(surface)) => {
+                    let factor = Reader::new(&message.body).uint()?;
+                    context.pending_alpha.insert(surface, factor);
+                }
+                (1, None) => {
+                    return Err(protocol_error(
+                        "wp_alpha_modifier_surface_v1 surface was destroyed",
+                    ));
+                }
+                _ => {
+                    return Err(protocol_error(
+                        "invalid wp_alpha_modifier_surface_v1 opcode",
+                    ));
+                }
+            }
+        }
+        Object::ToplevelTagManager => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 | 2 => {
+                let mut reader = Reader::new(&message.body);
+                let toplevel = reader.uint()?;
+                let text = reader.string()?;
+                let Some(Object::XdgToplevel { tag, .. }) = objects.get_mut(&toplevel) else {
+                    return Err(protocol_error(
+                        "xdg_toplevel_tag_manager_v1 target is not an xdg_toplevel",
+                    ));
+                };
+                // The description is for people choosing a rule; Crystal
+                // has no rules editor yet, so only the tag is kept.
+                if message.opcode == 1 {
+                    let mut end = text.len().min(MAX_TOPLEVEL_TAG);
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    tag.clear();
+                    tag.push_str(&text[..end]);
+                }
+            }
+            _ => {
+                return Err(protocol_error("invalid xdg_toplevel_tag_manager_v1 opcode"));
+            }
+        },
+        Object::SystemBell => match message.opcode {
+            0 => {
+                objects.remove(&message.sender_id);
+            }
+            1 => {
+                let surface = Reader::new(&message.body).uint()?;
+                if surface != 0 && !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                    return Err(protocol_error(
+                        "xdg_system_bell_v1 target is not a wl_surface",
+                    ));
+                }
+                // Rings between two shell updates sound once.
+                context.input.lock().unwrap().system_bell = Some((context.client_id, surface));
+            }
+            _ => return Err(protocol_error("invalid xdg_system_bell_v1 opcode")),
+        },
         Object::WmDialog => match message.opcode {
             0 => {
                 objects.remove(&message.sender_id);
@@ -9239,6 +9920,18 @@ fn commit_surface(
             snapshot.color = color;
         }
     }
+    if let Some(alpha) = context.pending_alpha.remove(&surface_id) {
+        if alpha == u32::MAX {
+            context.surface_alpha.remove(&surface_id);
+        } else {
+            context.surface_alpha.insert(surface_id, alpha);
+        }
+        if let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+            snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
+        }) {
+            snapshot.alpha_multiplier = alpha;
+        }
+    }
     if let Some(region) = context.pending_input_regions.remove(&surface_id) {
         match region {
             Some(region) => context.input_regions.insert(surface_id, region),
@@ -9991,6 +10684,11 @@ fn commit_buffer(
         },
         input_region: shown_input_region(context, surface_id),
         color: context.surface_colors.get(&surface_id).copied(),
+        alpha_multiplier: context
+            .surface_alpha
+            .get(&surface_id)
+            .copied()
+            .unwrap_or(u32::MAX),
     };
     let inserted = if let Some(old) = surfaces
         .iter_mut()
@@ -10201,6 +10899,9 @@ fn announce_globals(
     for (name, interface, version) in [
         (GLOBAL_PRESENTATION, "wp_presentation", 1),
         (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1", 1),
+        (GLOBAL_ALPHA_MODIFIER, "wp_alpha_modifier_v1", 1),
+        (GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1", 1),
+        (GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1", 1),
         (GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1", 1),
         (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1", 1),
         (GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1", 1),
@@ -10822,12 +11523,13 @@ fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let (panel_events, menu_events, media_keys, capture_results, shortcut_events): (
+    let (panel_events, menu_events, media_keys, capture_results, shortcut_events, system_bell): (
         Vec<_>,
         Vec<_>,
         Vec<_>,
         Vec<_>,
         Vec<_>,
+        Option<_>,
     ) = if context.client_id == SHELL_CLIENT {
         (
             input.panel_requests.drain(..).collect(),
@@ -10835,9 +11537,17 @@ fn send_shell_state(
             input.media_keys.drain(..).collect(),
             input.capture_results.drain(..).collect(),
             input.shortcut_events.drain(..).collect(),
+            input.system_bell.take(),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
     };
     drop(input);
     drop(raw_surfaces);
@@ -10941,6 +11651,16 @@ fn send_shell_state(
                 *id,
                 protocol::SHELL_EVT_MEDIA_KEY,
                 Arguments::new().uint(key),
+            )?;
+        }
+        if let Some((client, surface)) = system_bell {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_SYSTEM_BELL,
+                Arguments::new()
+                    .uint(client as u32)
+                    .uint((client >> 32) as u32)
+                    .uint(surface),
             )?;
         }
         for &(capture_id, width, height, status) in &capture_results {
@@ -12241,7 +12961,7 @@ mod a11y_tests;
 #[cfg(test)]
 mod tests {
     /// Globals every client sees (the shell and dma-buf add one each).
-    const PUBLIC_GLOBALS: usize = 28;
+    const PUBLIC_GLOBALS: usize = 31;
     use super::*;
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -12789,6 +13509,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -13001,6 +13722,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         });
         server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
         server.forward_input(InputEvent::PointerButton {
@@ -13058,6 +13780,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -13192,6 +13915,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         // Window 3 is stacked above window 2 and covers its right border.
         let surfaces = vec![surface(2, 100), surface(3, 305)];
@@ -13424,6 +14148,7 @@ mod tests {
                 icon: None,
                 input_region: None,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
             SurfaceSnapshot {
                 client_id: 82,
@@ -13457,6 +14182,7 @@ mod tests {
                 icon: None,
                 input_region: None,
                 color: None,
+                alpha_multiplier: u32::MAX,
             },
         ]));
         let presentation = Arc::new(AtomicU64::new(0));
@@ -13796,6 +14522,7 @@ mod tests {
                     dialog: false,
                     modal: false,
                     icon: None,
+                    tag: String::new(),
                 },
             ),
         ]);
@@ -13823,6 +14550,9 @@ mod tests {
             toplevel_icons: HashMap::new(),
             surface_colors: HashMap::new(),
             pending_surface_colors: HashMap::new(),
+            alpha_modifiers: HashMap::new(),
+            surface_alpha: HashMap::new(),
+            pending_alpha: HashMap::new(),
             last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
@@ -13919,6 +14649,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         }]));
         let server_shared = Arc::clone(&shared);
         let input = Arc::new(Mutex::new(InputHub::default()));
@@ -14341,6 +15072,7 @@ mod tests {
                 icon: None,
                 input_region: None,
                 color: None,
+                alpha_multiplier: u32::MAX,
             }
         }
         let surfaces = Arc::new(Mutex::new(vec![window(82, 200), window(81, 0)]));
@@ -14670,6 +15402,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         }
     }
 
@@ -15112,6 +15845,137 @@ mod tests {
         }
         drop(client);
         let _ = thread.join();
+    }
+
+    #[test]
+    fn alpha_modifier_tag_and_bell_follow_their_protocols() {
+        let server = test_server(Vec::new());
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 34, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [
+            ("wl_compositor", 3, 4),
+            ("wl_shm", 4, 1),
+            ("xdg_wm_base", 5, 6),
+            ("wp_alpha_modifier_v1", 11, 1),
+            ("xdg_toplevel_tag_manager_v1", 12, 1),
+            ("xdg_system_bell_v1", 13, 1),
+        ] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        let mut next_callback = 100;
+        let mut roundtrip = |client: &mut Connection| {
+            next_callback += 1;
+            client
+                .send(1, 0, Arguments::new().new_id(next_callback))
+                .unwrap();
+            while client.receive().unwrap().sender_id != next_callback {}
+        };
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        client
+            .send(5, 2, Arguments::new().new_id(7).object(6))
+            .unwrap();
+        client.send(7, 1, Arguments::new().new_id(8)).unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        let mut serial = None;
+        while serial.is_none() {
+            let message = client.receive().unwrap();
+            if message.sender_id == 7 {
+                serial = Some(Reader::new(&message.body).uint().unwrap());
+            }
+        }
+        client
+            .send(7, 4, Arguments::new().uint(serial.unwrap()))
+            .unwrap();
+        let mut file = memfd().unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        client
+            .send_fd(4, 0, Arguments::new().new_id(9).int(16), file.as_fd())
+            .unwrap();
+        client
+            .send(
+                9,
+                0,
+                Arguments::new()
+                    .new_id(10)
+                    .int(0)
+                    .int(2)
+                    .int(2)
+                    .int(8)
+                    .uint(1),
+            )
+            .unwrap();
+        client
+            .send(6, 1, Arguments::new().object(10).int(0).int(0))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        roundtrip(&mut client);
+        let alpha = || server.surfaces.lock().unwrap()[0].alpha_multiplier;
+        assert_eq!(alpha(), u32::MAX);
+
+        // The multiplier is double-buffered: it shows from the next commit.
+        client
+            .send(11, 1, Arguments::new().new_id(14).object(6))
+            .unwrap();
+        client
+            .send(14, 1, Arguments::new().uint(u32::MAX / 2))
+            .unwrap();
+        roundtrip(&mut client);
+        assert_eq!(alpha(), u32::MAX);
+        client.send(6, 6, Arguments::new()).unwrap();
+        roundtrip(&mut client);
+        assert_eq!(alpha(), u32::MAX / 2);
+        // Destroying the object makes the surface opaque again on commit,
+        // and frees the surface for a new one.
+        client.send(14, 0, Arguments::new()).unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        client
+            .send(11, 1, Arguments::new().new_id(15).object(6))
+            .unwrap();
+        roundtrip(&mut client);
+        assert_eq!(alpha(), u32::MAX);
+
+        // Tags and descriptions are accepted for an xdg_toplevel.
+        client
+            .send(12, 1, Arguments::new().object(8).string("main"))
+            .unwrap();
+        client
+            .send(12, 2, Arguments::new().object(8).string("Main window"))
+            .unwrap();
+
+        // Rings reach the shell as one pending bell, the latest winning.
+        client.send(13, 1, Arguments::new().object(0)).unwrap();
+        client.send(13, 1, Arguments::new().object(6)).unwrap();
+        roundtrip(&mut client);
+        assert_eq!(server.input.lock().unwrap().system_bell, Some((34, 6)));
+
+        // A second modifier for the same surface is a protocol error.
+        client
+            .send(11, 1, Arguments::new().new_id(16).object(6))
+            .unwrap();
+        assert!(thread.join().unwrap().is_err());
     }
 
     #[test]
@@ -15681,6 +16545,95 @@ mod tests {
     }
 
     #[test]
+    fn alt_tab_and_the_overview_switch_windows() {
+        let window = |client: u64, title: &str, app_id: &str, x: i32| SurfaceSnapshot {
+            client_id: client,
+            surface_id: 1,
+            width: 380,
+            height: 240,
+            buffer_size: (380, 240),
+            pixels: vec![0xff00_0000; 380 * 240].into(),
+            title: title.into(),
+            app_id: app_id.into(),
+            maximized: false,
+            fullscreen: false,
+            tiled: false,
+            floating: true,
+            focused: false,
+            decoration_hover: None,
+            flat: false,
+            scaled: false,
+            x,
+            y: 41,
+            workspace: 0,
+            minimized: false,
+            kind: SurfaceKind::Application,
+            argb: false,
+            glass_regions: Vec::new().into(),
+            history: DamageHistory::default(),
+            dmabuf: None,
+            source_offset: (0, 0),
+            pixel_bounds: None,
+            client_decorated: false,
+            icon: None,
+            input_region: None,
+            color: None,
+            alpha_multiplier: u32::MAX,
+        };
+        let server = test_server(vec![
+            window(1, "Alpha", "crystal.onyx", 11),
+            window(2, "Beta", "crystal.lattice", 406),
+        ]);
+        server.set_animations_enabled(false);
+        let key = |key: u32, pressed: bool| server.forward_input(InputEvent::Key { key, pressed });
+        assert!(server.window_action(1, 1, WindowAction::Activate));
+        assert!(server.window_action(2, 1, WindowAction::Activate));
+        assert_eq!(server.debug_state().focused_window, "Beta");
+
+        // A quick Alt+Tab flips to the previous window without showing
+        // the switcher.
+        key(56, true);
+        key(15, true);
+        assert_eq!(server.debug_state().focused_window, "none");
+        assert!(server.switcher_scene().is_none());
+        assert!(server.wake_timeout(Instant::now()).is_some());
+        key(15, false);
+        key(56, false);
+        assert_eq!(server.debug_state().focused_window, "Alpha");
+        assert!(server.switcher_scene().is_none());
+
+        // Held, the row shows both windows; Esc keeps the window in front.
+        key(56, true);
+        key(15, true);
+        std::thread::sleep(views::ALT_TAB_DELAY);
+        assert!(server.tick_animations(Instant::now()));
+        let scene = server.switcher_scene().unwrap();
+        assert_eq!(scene.cards.len(), 2);
+        assert_eq!(scene.texts[0].text, "Beta");
+        key(1, true);
+        key(56, false);
+        assert_eq!(server.debug_state().focused_window, "Alpha");
+
+        // Super+Tab opens the overview with the workspace's windows.
+        key(125, true);
+        key(15, true);
+        key(15, false);
+        key(125, false);
+        assert!(server.overview_open());
+        assert_eq!(server.switcher_scene().unwrap().cards.len(), 2);
+        // Esc with an empty search closes it and gives Alpha the keyboard.
+        key(1, true);
+        assert!(!server.overview_open());
+        assert_eq!(server.debug_state().focused_window, "Alpha");
+        server.open_overview();
+        assert!(server.overview_open());
+        // A tap on Super closes it too.
+        key(125, true);
+        key(125, false);
+        assert!(!server.overview_open());
+    }
+
+    #[test]
     fn tiling_and_floating_shortcuts_swap_snap_workspaces_and_menus() {
         let win1 = SurfaceSnapshot {
             client_id: 1,
@@ -15714,6 +16667,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let win2 = SurfaceSnapshot {
             client_id: 2,
@@ -15747,6 +16701,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let server = test_server(vec![win1, win2]);
         server.set_animations_enabled(false);
@@ -15813,7 +16768,7 @@ mod tests {
         });
         assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
 
-        // Super+A (30), Super+N (49) queue panel requests; Super+Tab (15) does nothing on desktop; Esc (1) closes open panel.
+        // Super+A (30), Super+N (49) queue panel requests; Super+Tab (15) opens and closes the overview on desktop; Esc (1) closes open panel.
         server.forward_input(InputEvent::Key {
             key: 30,
             pressed: true,
@@ -15834,7 +16789,22 @@ mod tests {
             key: 15,
             pressed: true,
         });
-        assert_eq!(server.take_panel_request(), None);
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
+        assert_eq!(server.take_panel_request(), Some(protocol::PANEL_SWITCHER));
+        assert!(server.overview_open());
+        server.forward_input(InputEvent::Key {
+            key: 15,
+            pressed: true,
+        });
+        assert!(!server.overview_open());
+        server.forward_input(InputEvent::Key {
+            key: 49,
+            pressed: true,
+        });
+        assert_eq!(
+            server.take_panel_request(),
+            Some(protocol::PANEL_NOTIFICATION_CENTRE)
+        );
         server.forward_input(InputEvent::Key {
             key: 100,
             pressed: false,
@@ -15956,6 +16926,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let beta = SurfaceSnapshot {
             client_id: 2,
@@ -15989,6 +16960,7 @@ mod tests {
             icon: None,
             input_region: None,
             color: None,
+            alpha_multiplier: u32::MAX,
         };
         let server = test_server(vec![alpha, beta]);
         server.set_output_size(1280, 720);
@@ -16295,6 +17267,9 @@ mod tests {
             toplevel_icons: HashMap::new(),
             surface_colors: HashMap::new(),
             pending_surface_colors: HashMap::new(),
+            alpha_modifiers: HashMap::new(),
+            surface_alpha: HashMap::new(),
+            pending_alpha: HashMap::new(),
             last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
@@ -16382,6 +17357,9 @@ mod tests {
             toplevel_icons: HashMap::new(),
             surface_colors: HashMap::new(),
             pending_surface_colors: HashMap::new(),
+            alpha_modifiers: HashMap::new(),
+            surface_alpha: HashMap::new(),
+            pending_alpha: HashMap::new(),
             last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
