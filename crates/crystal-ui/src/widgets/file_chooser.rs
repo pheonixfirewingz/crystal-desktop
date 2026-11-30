@@ -825,6 +825,46 @@ impl Thumbnail {
         Ok(Arc::new(Self::from_image(&image, max_width, max_height)))
     }
 
+    /// Decodes the PNG at `path` and center-crops it to a `size`×`size` square
+    /// (cover scaling), suited for circular avatars.
+    pub fn load_square_png(path: &Path, size: u32) -> io::Result<Arc<Self>> {
+        let image = crystal_renderer::open_png(path)?;
+        Ok(Arc::new(Self::from_image_cover(&image, size, size)))
+    }
+
+    pub fn from_image_cover(
+        image: &crystal_renderer::ArgbImage,
+        target_width: u32,
+        target_height: u32,
+    ) -> Self {
+        let width = target_width.max(1);
+        let height = target_height.max(1);
+        let pixels = if (width, height) == (image.width, image.height) {
+            image.pixels.clone()
+        } else {
+            crystal_renderer::scale_argb_cover(image, width, height)
+        };
+        Self {
+            source_width: image.width,
+            source_height: image.height,
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
     pub fn from_image(
         image: &crystal_renderer::ArgbImage,
         max_width: u32,

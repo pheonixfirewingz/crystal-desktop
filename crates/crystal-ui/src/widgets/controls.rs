@@ -8,8 +8,11 @@ use crate::icon::{IconCache, IconName};
 use crate::text::{FontWeight, TextAlign, TextEngine, TextStyle};
 use crate::theme::{ColorToken, Theme, blend_over, with_alpha_factor};
 use crate::tree::CachedText;
-use crate::widgets::{Interaction, LeafDiff, get_or_layout_text};
+use crate::widgets::{Interaction, LeafDiff, Thumbnail, get_or_layout_text};
 use crystal_renderer::{Canvas, CornerRadii, InnerStroke};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 fn fill_or(constraints: Constraints, fallback: f32) -> f32 {
     if constraints.max.width.is_finite() {
@@ -607,12 +610,25 @@ impl AppLogoView {
     }
 }
 
-/// The user's round avatar: an `accent` disc with the name's initial in
+/// The user's round avatar: their profile picture clipped to a circle when
+/// available, otherwise an `accent` disc with the name's initial in
 /// `on accent`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Avatar {
     pub initial: String,
     pub size: f32,
+    pub image: Option<Arc<Thumbnail>>,
+}
+
+impl PartialEq for Avatar {
+    fn eq(&self, other: &Self) -> bool {
+        let same_image = match (&self.image, &other.image) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.initial == other.initial && self.size == other.size && same_image
+    }
 }
 
 impl Avatar {
@@ -623,7 +639,15 @@ impl Avatar {
                 .find(|c| c.is_alphanumeric())
                 .map_or_else(|| "?".into(), |c| c.to_uppercase().collect()),
             size,
+            image: None,
         }
+    }
+
+    /// Attaches a decoded profile picture to display inside the circular
+    /// avatar; falls back to the initial disc when `None`.
+    pub fn with_image(mut self, image: Option<Arc<Thumbnail>>) -> Self {
+        self.image = image;
+        self
     }
 
     pub(crate) fn diff(&self, other: &Self) -> LeafDiff {
@@ -657,6 +681,22 @@ impl Avatar {
             self.size,
         );
         let disc_px = scale.to_physical_rect(disc);
+        if let Some(image) = &self.image {
+            let radius = (disc_px.width.min(disc_px.height) / 2).max(1);
+            canvas.blit_scaled_rounded(
+                disc_px.x,
+                disc_px.y,
+                disc_px.width,
+                disc_px.height,
+                image.width(),
+                image.height(),
+                image.pixels(),
+                true,
+                radius,
+                None,
+            );
+            return;
+        }
         canvas.rounded_fill_corners(
             disc_px,
             Radii::uniform(self.size * 0.5).to_physical(scale),
@@ -668,5 +708,48 @@ impl Avatar {
             .with_align(TextAlign::Center);
         let layout = get_or_layout_text(cached, &self.initial, style, None, scale, engine);
         engine.draw_layout(canvas, disc_px, layout, TextAlign::Center, tokens.on_accent);
+    }
+}
+
+/// Cached profile picture for the current session user.
+///
+/// Re-checks the resolved avatar path and its file metadata on [`Self::refresh`]
+/// and only decodes the PNG when the file changed, keeping idle cost at zero.
+#[derive(Debug)]
+pub struct AvatarCache {
+    pixels: u32,
+    stamp: Option<(PathBuf, Option<SystemTime>, u64)>,
+    image: Option<Arc<Thumbnail>>,
+}
+
+impl AvatarCache {
+    pub const fn new(pixels: u32) -> Self {
+        Self {
+            pixels,
+            stamp: None,
+            image: None,
+        }
+    }
+
+    /// Re-checks the current user's profile picture and reloads it if changed.
+    /// Returns `true` when the cached image changed.
+    pub fn refresh(&mut self) -> bool {
+        let path = crystal_config::current_user_avatar_path();
+        let next_stamp = path.as_ref().and_then(|p| {
+            let meta = std::fs::metadata(p).ok()?;
+            Some((p.clone(), meta.modified().ok(), meta.len()))
+        });
+        if next_stamp == self.stamp {
+            return false;
+        }
+        self.stamp = next_stamp;
+        self.image = path
+            .as_deref()
+            .and_then(|p| Thumbnail::load_square_png(p, self.pixels).ok());
+        true
+    }
+
+    pub fn image(&self) -> Option<Arc<Thumbnail>> {
+        self.image.clone()
     }
 }

@@ -287,14 +287,14 @@ pub fn people(passwd: &str, login_defs: &str) -> Vec<Person> {
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split(':').collect();
-            let [user, _, uid, _, gecos, _, shell] = fields[..] else {
+            let [user, _, uid, _, gecos, home, shell] = fields[..] else {
                 return None;
             };
             let uid: u32 = uid.parse().ok()?;
             let nologin = shell.ends_with("/nologin") || shell.ends_with("/false");
             ((low..=high).contains(&uid) && !nologin && valid_user(user)).then(|| {
                 let name = gecos.split(',').next().unwrap_or_default().trim();
-                let icon = Path::new("/var/lib/AccountsService/icons").join(user);
+                let home_path = (!home.is_empty()).then(|| Path::new(home));
                 Person {
                     user: user.to_owned(),
                     name: if name.is_empty() {
@@ -302,7 +302,7 @@ pub fn people(passwd: &str, login_defs: &str) -> Vec<Person> {
                     } else {
                         name.to_owned()
                     },
-                    avatar: icon.is_file().then_some(icon),
+                    avatar: crystal_config::avatar_path(user, home_path),
                 }
             })
         })

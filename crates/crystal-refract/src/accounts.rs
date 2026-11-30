@@ -191,15 +191,10 @@ pub fn validate_new_password(password: &str, confirm: &str) -> Result<(), &'stat
     }
 }
 
-/// The picture shown for `account`: the one the account service keeps
-/// (readable by the greeter too), else `~/.face` for your own account.
+/// The picture shown for `account`, resolved across `~/.face`, `~/.face.icon`,
+/// and AccountsService.
 pub fn avatar_path(account: &Account) -> Option<PathBuf> {
-    let service = Path::new("/var/lib/AccountsService/icons").join(&account.user);
-    let face = account.home.join(".face");
-    [service]
-        .into_iter()
-        .chain(account.current.then_some(face))
-        .find(|path| path.is_file())
+    crystal_config::avatar_path(&account.user, Some(&account.home))
 }
 
 /// What the page shows: the accounts and their decoded pictures.
@@ -244,7 +239,7 @@ fn read_snapshot() -> Snapshot {
         .iter()
         .filter_map(|account| {
             let path = avatar_path(account)?;
-            let thumbnail = Thumbnail::load_png(&path, AVATAR_PIXELS, AVATAR_PIXELS).ok()?;
+            let thumbnail = Thumbnail::load_square_png(&path, AVATAR_PIXELS).ok()?;
             Some((account.user.clone(), thumbnail))
         })
         .collect();
@@ -418,7 +413,7 @@ fn set_avatar(source: &Path) -> io::Result<()> {
         return Err(io::Error::other("Choose a picture smaller than 4 MB"));
     }
     // Decoding checks it is an image before anything is replaced.
-    Thumbnail::load_png(source, AVATAR_PIXELS, AVATAR_PIXELS)
+    Thumbnail::load_square_png(source, AVATAR_PIXELS)
         .map_err(|_| io::Error::other("The picture is not a PNG image"))?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)

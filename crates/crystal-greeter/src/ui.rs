@@ -256,9 +256,10 @@ impl Greeter {
         let avatars = people
             .iter()
             .map(|person| {
-                person.avatar.as_deref().and_then(|path| {
-                    Thumbnail::load_png(path, 2 * AVATAR as u32, 2 * AVATAR as u32).ok()
-                })
+                person
+                    .avatar
+                    .as_deref()
+                    .and_then(|path| Thumbnail::load_square_png(path, 2 * AVATAR as u32).ok())
             })
             .collect();
         let socket =
@@ -491,13 +492,9 @@ impl Greeter {
     }
 
     fn avatar(&self, index: usize, size: f32) -> Node<Msg> {
-        match self.avatars.get(index).and_then(Option::as_ref) {
-            Some(thumbnail) => thumbnail.node(size / 2.0).width_px(size).height_px(size),
-            None => Node::avatar(Avatar::new(
-                self.people.get(index).map_or("?", |p| p.name.as_str()),
-                size,
-            )),
-        }
+        let name = self.people.get(index).map_or("?", |p| p.name.as_str());
+        let image = self.avatars.get(index).and_then(Option::as_ref).cloned();
+        Node::avatar(Avatar::new(name, size).with_image(image))
     }
 
     fn card(&self) -> Node<Msg> {

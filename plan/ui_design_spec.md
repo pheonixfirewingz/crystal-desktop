@@ -493,8 +493,9 @@ choices don't block it.
 - **Pinned:** a 6-column grid of 44px tiles with labels.
 - **Recent:** a 2-column list of recently opened files, each with a 32px
   type icon, the file name, and its folder.
-- **Footer:** the user's avatar (an `accent` disc with the initial in
-  `on accent`) and name on the left, and a power button on the right
+- **Footer:** the user's avatar (their profile picture, else an `accent` disc
+  with the initial in `on accent`) and name on the left, and a power button on
+  the right
   (Lock, Sleep, Switch user, Log out, Restart, Shut down; Switch user only
   under Crystal's login manager). Log out ends the Crystal session and
   returns to the login screen. Switch user locks the session and shows the

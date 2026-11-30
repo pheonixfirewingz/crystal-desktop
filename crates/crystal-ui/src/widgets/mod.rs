@@ -30,8 +30,8 @@ pub use composite::{
     status_strip_button, taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{
-    AppLogoView, Avatar, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo, SearchField,
-    Slider,
+    AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
+    SearchField, Slider,
 };
 pub use custom::{Custom, CustomDiff, CustomWidget};
 pub use divider::Divider;

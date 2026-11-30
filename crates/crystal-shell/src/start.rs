@@ -12,8 +12,8 @@ use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    Avatar, Diagram, DiagramKind, Divider, Icon, IconButton, Label, SearchField, app_tile,
-    file_icon, icon_chip, list_row, popover, section_header, tile_grid,
+    Avatar, AvatarCache, Diagram, DiagramKind, Divider, Icon, IconButton, Label, SearchField,
+    app_tile, file_icon, icon_chip, list_row, popover, section_header, tile_grid,
 };
 
 /// Longest query kept.
@@ -107,7 +107,10 @@ pub enum Item {
     File(usize),
 }
 
-#[derive(Debug, Default)]
+/// Avatar decode size in physical pixels (2× the 30px footer avatar).
+const AVATAR_PIXELS: u32 = 60;
+
+#[derive(Debug)]
 pub struct StartState {
     pub query: String,
     /// Keyboard selection; search starts on the first result.
@@ -117,15 +120,32 @@ pub struct StartState {
     pub all_apps: bool,
     /// File search, when `desktop_search` is on.
     pub files: Option<crate::search::Search>,
+    /// Cached profile picture for the footer avatar, refreshed when Start opens.
+    pub avatar: AvatarCache,
+}
+
+impl Default for StartState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            selection: None,
+            recent: Vec::new(),
+            all_apps: false,
+            files: None,
+            avatar: AvatarCache::new(AVATAR_PIXELS),
+        }
+    }
 }
 
 impl StartState {
-    /// Resets the search and re-reads the recent list as Start opens.
+    /// Resets the search and re-reads the recent list and profile picture as
+    /// Start opens.
     pub fn open(&mut self, _compact: bool) {
         self.query.clear();
         self.selection = None;
         self.all_apps = false;
         self.recent = recent::recent_files();
+        self.avatar.refresh();
         if let Some(files) = &mut self.files {
             files.clear();
         }
@@ -601,7 +621,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             Row::new(vec![
                 Node::row(
                     Row::new(vec![
-                        Node::avatar(Avatar::new(name, 30.0)),
+                        Node::avatar(
+                            Avatar::new(name, 30.0).with_image(shell.start.avatar.image()),
+                        ),
                         Node::label(
                             Label::new(name)
                                 .with_style(TextStyle::body().with_weight(FontWeight::Medium)),

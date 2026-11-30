@@ -14,8 +14,8 @@ use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
 use crystal_ui::widgets::settings::*;
 use crystal_ui::widgets::{
-    Avatar, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter,
-    IconButton, Label, Prompt, SearchField, TextField, Thumbnail, prompt_field,
+    Avatar, AvatarCache, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg,
+    FileFilter, IconButton, Label, Prompt, SearchField, TextField, Thumbnail, prompt_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::collections::HashMap;
@@ -592,6 +592,7 @@ pub struct Refract {
     status: Option<String>,
     offset: f32,
     pub name: String,
+    pub avatar: AvatarCache,
     pub hardware: crate::hardware::Hardware,
     anim_now: Instant,
     page_motion: Tween,
@@ -640,6 +641,8 @@ impl Refract {
             .ok()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Crystal user".into());
+        let mut avatar = AvatarCache::new(112);
+        avatar.refresh();
         Self {
             store,
             watch,
@@ -674,6 +677,7 @@ impl Refract {
             status,
             offset: 0.0,
             name,
+            avatar,
             hardware: Default::default(),
             anim_now: Instant::now(),
             page_motion: Tween::settled(0.0),
@@ -918,6 +922,7 @@ impl Refract {
     }
 
     fn sync_accounts(&mut self) {
+        self.avatar.refresh();
         let statuses = [
             self.hardware
                 .accounts
@@ -1764,9 +1769,20 @@ impl Refract {
                 .fill_width()
                 .on_click(Msg::Search),
         );
+        let current_avatar = self
+            .hardware
+            .accounts
+            .as_ref()
+            .and_then(|accounts| accounts.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.current().and_then(|me| snapshot.avatar(&me.user)))
+            .cloned()
+            .or_else(|| self.avatar.image());
         let account = Node::row(
             Row::new(vec![
-                Node::avatar(Avatar::new(&self.name, if phone { 48.0 } else { 34.0 })),
+                Node::avatar(
+                    Avatar::new(&self.name, if phone { 48.0 } else { 34.0 })
+                        .with_image(current_avatar),
+                ),
                 Node::column(Column::new(vec![
                     Node::label(Label::new(&self.name).with_style(TextStyle::label())),
                     value("Local account"),

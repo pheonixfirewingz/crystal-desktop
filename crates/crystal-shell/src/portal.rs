@@ -2041,10 +2041,9 @@ fn current_user_info() -> (String, String, Option<String>) {
             })
         })
         .unwrap_or_else(|| username.clone());
-    let avatar = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".face"))
-        .filter(|p| p.is_file())
-        .map(|p| path_to_file_uri(&p));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let avatar =
+        crystal_config::avatar_path(&username, home.as_deref()).map(|p| path_to_file_uri(&p));
     (username, display, avatar)
 }
 

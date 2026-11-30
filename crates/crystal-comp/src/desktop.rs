@@ -2062,12 +2062,22 @@ impl DesktopState {
         let (w, h) = self.output_size;
         let margin = self.scale_u32(32);
         let width = self.scale_u32(360).min(w.saturating_sub(margin));
-        let height = self.scale_u32(240).min(h.saturating_sub(margin));
+        let height = self.scale_u32(312).min(h.saturating_sub(margin));
         Rect {
             x: (w.saturating_sub(width) / 2) as i32,
             y: (h.saturating_sub(height) / 2) as i32,
             width,
             height,
+        }
+    }
+
+    fn lock_avatar_rect(&self, card: Rect) -> Rect {
+        let size = self.scale_u32(56);
+        Rect {
+            x: card.x + (card.width.saturating_sub(size) / 2) as i32,
+            y: card.y + self.scale_i32(84),
+            width: size,
+            height: size,
         }
     }
 
@@ -2077,17 +2087,31 @@ impl DesktopState {
         };
         let card = self.lock_card_rect();
         let tokens = self.tokens;
-        let mut labels = Vec::with_capacity(4);
+        let mut labels = Vec::with_capacity(5);
         labels.push((
             None,
-            card.y + self.scale_i32(26),
+            card.y + self.scale_i32(24),
             lock.time.clone(),
             tokens.text,
             self.scale_u32(44).max(1) as u16,
         ));
+        if lock.avatar.is_none() {
+            let initial: String = lock
+                .username
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+            labels.push((
+                None,
+                card.y + self.scale_i32(101),
+                initial,
+                tokens.on_accent,
+                self.scale_u32(22).max(1) as u16,
+            ));
+        }
         labels.push((
             None,
-            card.y + self.scale_i32(84),
+            card.y + self.scale_i32(150),
             lock.username.clone(),
             tokens.text_2,
             self.scale_u32(15).max(1) as u16,
@@ -2099,7 +2123,7 @@ impl DesktopState {
         };
         labels.push((
             None,
-            card.y + self.scale_i32(136),
+            card.y + self.scale_i32(196),
             field_text.0,
             field_text.1,
             self.scale_u32(15).max(1) as u16,
@@ -2115,7 +2139,7 @@ impl DesktopState {
         };
         labels.push((
             None,
-            card.y + self.scale_i32(194),
+            card.y + self.scale_i32(248),
             status,
             color,
             self.scale_u32(13).max(1) as u16,
@@ -2142,27 +2166,49 @@ impl DesktopState {
         }
         painter.blend(painter.clip(), tokens.scrim);
         let card = self.lock_card_rect();
-        let radius = 20;
-        painter.shadow(card, radius, 32, (0, 12), tokens.shadow);
+        let radius = self.scale_u32(20);
+        painter.shadow(
+            card,
+            radius,
+            self.scale_u32(32),
+            (0, self.scale_i32(12)),
+            tokens.shadow,
+        );
         painter.glass_tint(
             card,
             CornerRadii::uniform(radius as f32),
             tokens.glass_colors(true),
         );
-        painter.rounded_border(card, radius, 1, tokens.edge);
+        painter.rounded_border(card, radius, self.scale_u32(1).max(1), tokens.edge);
+        let avatar_rect = self.lock_avatar_rect(card);
+        let avatar_radius = (avatar_rect.width / 2).max(1);
+        if let Some(avatar) = self.lock_screen.as_ref().and_then(|l| l.avatar.as_ref()) {
+            painter.scaled(
+                avatar_rect,
+                (avatar.size, avatar.size),
+                &avatar.pixels,
+                true,
+                avatar_radius,
+                None,
+            );
+        } else {
+            painter.rounded_fill(avatar_rect, avatar_radius, tokens.accent);
+        }
+        let pad = self.scale_u32(28);
         let field = Rect {
-            x: card.x + 28,
-            y: card.y + 124,
-            width: card.width.saturating_sub(56),
-            height: 42,
+            x: card.x + pad as i32,
+            y: card.y + self.scale_i32(184),
+            width: card.width.saturating_sub(pad * 2),
+            height: self.scale_u32(42),
         };
-        painter.rounded_fill(field, 12, tokens.window_2);
+        let field_radius = self.scale_u32(12);
+        painter.rounded_fill(field, field_radius, tokens.window_2);
         let border = if self.lock_screen.as_ref().is_some_and(|l| l.dots > 0) {
             tokens.accent
         } else {
             tokens.edge
         };
-        painter.rounded_border(field, 12, 1, border);
+        painter.rounded_border(field, field_radius, self.scale_u32(1).max(1), border);
     }
 
     /// The app switcher: a blurred backdrop, then one card per app with its

@@ -23,11 +23,19 @@ impl Refract {
             .accounts
             .as_ref()
             .and_then(|accounts| accounts.snapshot.as_ref())
-            .and_then(|snapshot| snapshot.avatar(user));
-        match thumbnail {
-            Some(thumbnail) => thumbnail.node(size / 2.0).width_px(size).height_px(size),
-            None => Node::avatar(Avatar::new(name, size)),
-        }
+            .and_then(|snapshot| snapshot.avatar(user))
+            .cloned()
+            .or_else(|| {
+                let is_me = self
+                    .hardware
+                    .accounts
+                    .as_ref()
+                    .and_then(|accounts| accounts.snapshot.as_ref())
+                    .and_then(|snapshot| snapshot.current())
+                    .map_or(user == self.name, |me| me.user == user);
+                is_me.then(|| self.avatar.image()).flatten()
+            });
+        Node::avatar(Avatar::new(name, size).with_image(thumbnail))
     }
 
     pub(crate) fn users_page(&self) -> Vec<Item> {

@@ -30,10 +30,38 @@ const FINGERPRINT_SERVICE: &str = "crystal-fingerprint";
 /// enrolled finger, so a key press does not start another.
 const FINGERPRINT_UNAVAILABLE: Duration = Duration::from_secs(2);
 
+/// Decoded square profile picture for the lock screen, dropped on unlock.
+#[derive(Clone, Debug)]
+pub struct LockAvatar {
+    pub size: u32,
+    pub pixels: Arc<[u32]>,
+}
+
+impl PartialEq for LockAvatar {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && Arc::ptr_eq(&self.pixels, &other.pixels)
+    }
+}
+
+impl Eq for LockAvatar {}
+
+const LOCK_AVATAR_PIXELS: u32 = 112;
+
+fn load_lock_avatar() -> Option<LockAvatar> {
+    let path = crystal_config::current_user_avatar_path()?;
+    let image = crystal_renderer::open_png(&path).ok()?;
+    let pixels = crystal_renderer::scale_argb_cover(&image, LOCK_AVATAR_PIXELS, LOCK_AVATAR_PIXELS);
+    Some(LockAvatar {
+        size: LOCK_AVATAR_PIXELS,
+        pixels: Arc::from(pixels),
+    })
+}
+
 /// Snapshot of the lock screen passed to `DesktopState` for rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockView {
     pub username: String,
+    pub avatar: Option<LockAvatar>,
     pub time: String,
     pub dots: usize,
     pub checking: bool,
@@ -62,6 +90,7 @@ pub struct LockScreen {
     xkb_state: Option<XkbState>,
     xkb_compose: Option<XkbComposeState>,
     username: String,
+    avatar: Option<LockAvatar>,
     password: Vec<u8>,
     checking: bool,
     error: Option<String>,
@@ -93,6 +122,7 @@ impl LockScreen {
             xkb_state: None,
             xkb_compose: None,
             username: String::new(),
+            avatar: None,
             password: Vec::new(),
             checking: false,
             error: None,
@@ -177,6 +207,7 @@ impl LockScreen {
             compose.reset();
         }
         self.username = crystal_sys::auth::current_username().unwrap_or_else(|_| "User".to_owned());
+        self.avatar = load_lock_avatar();
         self.hint = None;
         self.generation += 1;
         self.active = true;
@@ -363,6 +394,7 @@ impl LockScreen {
 
     fn unlock(&mut self) {
         self.active = false;
+        self.avatar = None;
         self.error = None;
         self.hint = None;
         self.checking = false;
@@ -392,6 +424,7 @@ impl LockScreen {
             .unwrap_or_else(|| "--:--".to_owned());
         Some(LockView {
             username: self.username.clone(),
+            avatar: self.avatar.clone(),
             time,
             // One dot per character, not per UTF-8 byte.
             dots: self
