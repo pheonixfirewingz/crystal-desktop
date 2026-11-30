@@ -288,6 +288,11 @@ pub mod process {
     pub fn launch_origin(_pid: u32) -> crate::process::ProcessOrigin {
         crate::process::ProcessOrigin::default()
     }
+
+    /// Gap: no task-parent query; every process looks parentless.
+    pub fn parent_pid(_pid: u32) -> Option<u32> {
+        None
+    }
 }
 
 pub mod pty {
@@ -913,7 +918,7 @@ pub mod power {
     pub fn platform_profile() -> Option<crate::power::PlatformProfile> {
         luna_gap!("reading the ACPI platform power profile")
     }
-    pub fn set_platform_profile(_low_power: bool) -> io::Result<()> {
+    pub fn set_platform_profile(_profile: &str) -> io::Result<()> {
         luna_gap!("setting the ACPI platform power profile")
     }
     pub fn perform(_action: crate::power::SystemAction) -> io::Result<Option<Child>> {

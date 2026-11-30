@@ -3,9 +3,15 @@
 # (pam_u2f) or a smart card (pam_pkcs11) is asked first; anyone without one
 # goes straight to the password. Fingerprints use crystal-fingerprint, which
 # the greeter runs beside this service. Missing modules are skipped.
+# pam_gnome_keyring keeps the login password and unlocks the user's keyring
+# (Crystal's Secret Service) when the session opens; after a security key,
+# smart card, or fingerprint login the keyring asks for it on first use.
 -auth      sufficient   pam_u2f.so cue nouserok
 -auth      sufficient   pam_pkcs11.so
 auth       include      login
+-auth      optional     pam_gnome_keyring.so
 account    include      login
 password   include      login
+-password  optional     pam_gnome_keyring.so use_authtok
 session    include      login
+-session   optional     pam_gnome_keyring.so auto_start

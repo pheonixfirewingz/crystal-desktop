@@ -11,17 +11,16 @@ unset WAYLAND_DISPLAY DISPLAY GTK_USE_PORTAL
 : "${DBUS_SESSION_BUS_ADDRESS:=unix:path=${XDG_RUNTIME_DIR:?}/bus}"
 export DBUS_SESSION_BUS_ADDRESS
 
-# Keep only D-Bus, PipeWire/PulseAudio, and on-demand Flatpak/portal helpers
-# active in systemd --user during a Crystal session; prevent unrelated
-# desktop/keyring/a11y helpers from waking via D-Bus or socket activation while
-# XDG_CURRENT_DESKTOP=Crystal.
+# Keep only D-Bus, PipeWire/PulseAudio, the keyring, and on-demand
+# Flatpak/portal helpers active in systemd --user during a Crystal session;
+# prevent unrelated desktop/a11y helpers from waking via D-Bus or socket
+# activation while XDG_CURRENT_DESKTOP=Crystal.
 CRYSTAL_STOP_UNITS="
 at-spi-dbus-bus.service
 blueman-applet.service
 blueman-manager.service
 dconf.service
 glib-pacrunner.service
-gnome-keyring-daemon.service
 gvfs-metadata.service
 gvfs-udisks2-volume-monitor.service
 libinput-gestures.service
@@ -34,11 +33,15 @@ xfconfd.service
 # D-Bus/socket-activated only when an app asks, so they cost nothing while idle:
 # Flatpak and document portals (Bazaar and sandboxed apps), desktop portals
 # (crystal-shell's portals and GTK fallback), the permission store (Refract ›
-# Privacy), and GVFS (network shares in Lattice).
+# Privacy), GVFS (network shares in Lattice), and gnome-keyring, Crystal's
+# Secret Service (org.freedesktop.secrets): pam_gnome_keyring unlocks it at
+# login (session/greeter/crystal-greeter.pam), and apps and the Secret portal
+# keep their passwords there.
 CRYSTAL_ALLOW_UNITS="
 flatpak-oci-authenticator.service
 flatpak-portal.service
 flatpak-session-helper.service
+gnome-keyring-daemon.service
 gvfs-daemon.service
 xdg-desktop-portal-gtk.service
 xdg-desktop-portal.service
@@ -46,7 +49,6 @@ xdg-document-portal.service
 xdg-permission-store.service
 "
 CRYSTAL_STOP_SOCKETS="
-gnome-keyring-daemon.socket
 p11-kit-server.socket
 "
 

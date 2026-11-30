@@ -1,6 +1,8 @@
 #%PAM-1.0
-# Automatic login (autologin in /etc/crystal/greeter.conf): no password.
+# Automatic login (autologin in /etc/crystal/greeter.conf): no password, so
+# the keyring starts locked and asks for it on first use.
 auth       required     pam_permit.so
 account    include      login
 password   required     pam_deny.so
 session    include      login
+-session   optional     pam_gnome_keyring.so auto_start

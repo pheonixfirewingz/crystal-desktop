@@ -729,7 +729,7 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+E | Open Lattice (files) | Hyprland |
 | Super+B | Open default web browser | Crystal |
 | Super+C | Close window | Hyprland (`killactive`) |
-| Super+V | Clipboard history (paste, pin, delete, clear all) | Windows 11 |
+| Super+V | Clipboard history (paste, pin, delete, clear all); secrets a password manager marks (`x-kde-passwordManagerHint`) are never recorded and leave the clipboard with their app or after 45 s | Windows 11 |
 | Super+J | Flip the split | Hyprland (`togglesplit`) |
 | Super+F | Fullscreen | common Hyprland binding |
 | Super+Arrows | Move focus | Hyprland (`movefocus`) |

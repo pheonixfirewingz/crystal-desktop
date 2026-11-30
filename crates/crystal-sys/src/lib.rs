@@ -632,6 +632,11 @@ pub mod process {
     pub fn launch_origin(pid: u32) -> ProcessOrigin {
         crate::platform::process::launch_origin(pid)
     }
+
+    /// The parent of process `pid`, or `None` when it is gone or unknown.
+    pub fn parent_pid(pid: u32) -> Option<u32> {
+        crate::platform::process::parent_pid(pid)
+    }
 }
 
 /// Process signals delivered as a readable descriptor.
@@ -1056,6 +1061,8 @@ pub mod power {
         pub active: String,
         /// Whether this process may switch it directly.
         pub writable: bool,
+        /// The modes it offers (`low-power`, `balanced`, `performance`…).
+        pub choices: Vec<String>,
     }
 
     /// A battery charge limit (`charge_types` Long_Life or an 80% end
@@ -2099,6 +2106,7 @@ mod parity {
             let _: fn(&UnixStream) -> Option<String> = b::net::peer_executable;
             let _: fn(&Path) -> io::Result<std::path::PathBuf> = b::fs::root_owned_file;
             let _: fn(u32) -> crate::process::ProcessOrigin = b::process::launch_origin;
+            let _: fn(u32) -> Option<u32> = b::process::parent_pid;
             let _: fn(&str) -> io::Result<File> = b::shm::memfd;
             let _: fn(&str) -> io::Result<File> = b::shm::sealable_memfd;
             let _: fn(&File) -> io::Result<()> = b::shm::seal;
@@ -2163,7 +2171,7 @@ mod parity {
             let _: fn() -> Option<crate::power::ChargeLimit> = b::power::charge_limit;
             let _: fn(bool) -> io::Result<()> = b::power::set_charge_limit;
             let _: fn() -> Option<crate::power::PlatformProfile> = b::power::platform_profile;
-            let _: fn(bool) -> io::Result<()> = b::power::set_platform_profile;
+            let _: fn(&str) -> io::Result<()> = b::power::set_platform_profile;
             let _: fn() -> io::Result<b::rfkill::Rfkill> = b::rfkill::Rfkill::open;
             let _: fn(&mut b::rfkill::Rfkill) -> io::Result<bool> = b::rfkill::Rfkill::read;
             let _: fn(&b::rfkill::Rfkill) -> &[crate::rfkill::Radio] = b::rfkill::Rfkill::radios;

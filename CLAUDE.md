@@ -70,6 +70,7 @@ The specs in `plan/` are the source of truth. Keep code and spec in step.
 - `plan/settings_design_spec.md`, `lattice_design_spec.md`,
   `tray_widgets_design_spec.md`, `onyx_design_spec.md`: the apps
 - `plan/crystal_ui_framework.md`: the app framework
+- `plan/linux_distro.md`: host packages and services Crystal needs or replaces
 
 ## Verify
 

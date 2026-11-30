@@ -1,7 +1,9 @@
 //! Power modes from `power-profiles-daemon`, or from TuneD through its
 //! `tuned-ppd` compatibility service (both answer the same API), with
-//! TuneD's own interface as a fallback. Short-lived connections only: the
-//! modes change when someone picks one, never in the background.
+//! TuneD's own interface as a fallback. Without a daemon Crystal switches
+//! the firmware platform profile and the CPU energy preference itself
+//! ([`crystal_sys::power`]). Short-lived connections only: the modes change
+//! when someone picks one, never in the background.
 use super::BusKind;
 use super::bus::{Bus, PROPERTIES};
 use super::value::Value;
@@ -33,6 +35,9 @@ pub enum Backend {
     Profiles(usize),
     /// TuneD's own profiles (`powersave`, `balanced`, `throughput-performance`…).
     Tuned,
+    /// No daemon: the firmware profile and CPU energy preference
+    /// (`low-power`, `balanced`, `performance`…), written directly.
+    Firmware,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +53,7 @@ impl PowerModes {
         let wanted: &[&str] = match self.backend {
             Backend::Profiles(_) => &["power-saver"],
             Backend::Tuned => &["powersave", "laptop-battery-powersave"],
+            Backend::Firmware => &["low-power", "quiet", "cool"],
         };
         wanted
             .iter()
@@ -60,6 +66,7 @@ impl PowerModes {
         let wanted: &[&str] = match self.backend {
             Backend::Profiles(_) => &["balanced"],
             Backend::Tuned => &["balanced", "desktop"],
+            Backend::Firmware => &["balanced"],
         };
         wanted
             .iter()
@@ -71,7 +78,7 @@ impl PowerModes {
 /// A readable name for a profile.
 pub fn label(profile: &str) -> String {
     match profile {
-        "power-saver" | "powersave" => "Power saver".into(),
+        "power-saver" | "powersave" | "low-power" => "Power saver".into(),
         "balanced" => "Balanced".into(),
         "performance" | "throughput-performance" => "Performance".into(),
         other => {
@@ -84,8 +91,23 @@ pub fn label(profile: &str) -> String {
     }
 }
 
-/// Reads the power modes from whichever daemon runs, or `None`.
+/// The modes Crystal switches itself when no daemon runs, if the firmware or
+/// CPU offers any and this user may write them.
+pub fn firmware() -> Option<PowerModes> {
+    let profile = crystal_sys::power::platform_profile()?;
+    (profile.writable && !profile.choices.is_empty()).then_some(PowerModes {
+        backend: Backend::Firmware,
+        active: profile.active,
+        available: profile.choices,
+    })
+}
+
+/// Reads the power modes from whichever daemon runs, else [`firmware`].
 pub fn read(bus: &mut Bus) -> Option<PowerModes> {
+    read_daemon(bus).or_else(firmware)
+}
+
+fn read_daemon(bus: &mut Bus) -> Option<PowerModes> {
     for (index, (service, path, interface)) in SERVICES.iter().enumerate() {
         let Ok(reply) = bus.call_wait(
             service,
@@ -151,6 +173,7 @@ pub fn read(bus: &mut Bus) -> Option<PowerModes> {
 /// do this without a password; TuneD may ask polkit for one.
 pub fn set(bus: &mut Bus, backend: Backend, profile: &str) -> io::Result<()> {
     match backend {
+        Backend::Firmware => crystal_sys::power::set_platform_profile(profile),
         Backend::Profiles(index) => {
             let (service, path, interface) = SERVICES[index.min(SERVICES.len() - 1)];
             bus.call_wait(
@@ -193,7 +216,7 @@ pub fn set(bus: &mut Bus, backend: Backend, profile: &str) -> io::Result<()> {
 
 /// Follows Crystal's Power saver switch: the saver profile when on, and
 /// back to balanced when off (only if the saver profile is still active,
-/// so a mode picked by hand is kept). Returns whether a daemon handled it.
+/// so a mode picked by hand is kept). Returns whether any modes exist.
 pub fn follow_power_saver(on: bool) -> io::Result<bool> {
     let mut bus = Bus::open(BusKind::System)?;
     let Some(modes) = read(&mut bus) else {
@@ -236,6 +259,14 @@ mod tests {
         };
         assert_eq!(tuned.saver(), Some("laptop-battery-powersave"));
         assert_eq!(tuned.balanced(), Some("desktop"));
+        let firmware = PowerModes {
+            backend: Backend::Firmware,
+            active: "performance".into(),
+            available: vec!["low-power".into(), "balanced".into(), "performance".into()],
+        };
+        assert_eq!(firmware.saver(), Some("low-power"));
+        assert_eq!(firmware.balanced(), Some("balanced"));
+        assert_eq!(label("low-power"), "Power saver");
         assert_eq!(label("power-saver"), "Power saver");
         assert_eq!(label("virtual-guest"), "Virtual guest");
     }

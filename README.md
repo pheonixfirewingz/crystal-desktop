@@ -254,6 +254,12 @@ person's session in `/var/lib/crystal-greeter/state`.
   and lock screen (`crystal-lock`) services ask a registered FIDO2 key
   (`pam_u2f`) or smart card (`pam_pkcs11`) first. Missing modules are
   skipped.
+- **Keyring:** gnome-keyring is Crystal's Secret Service
+  (`org.freedesktop.secrets`) for now. `pam_gnome_keyring` in the
+  `crystal-greeter` service unlocks the login keyring with the password;
+  after a key, card, fingerprint, or automatic login it asks on first use.
+  Under greetd, add the same `pam_gnome_keyring.so` lines to
+  `/etc/pam.d/greetd`.
 - The daemon sleeps in `poll`; the only timer is the restart back-off of a
   login screen that keeps crashing.
 

@@ -13,7 +13,6 @@ use crystal_ui::widgets::Thumbnail;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Accounts the page lists at most.
 pub const MAX_ACCOUNTS: usize = 64;
@@ -405,8 +404,8 @@ fn explain_passwd(reason: &str) -> String {
     }
 }
 
-/// Copies a PNG to `~/.face` and asks the account service to use it, so the
-/// login screen (which cannot read your home folder) shows it too.
+/// Copies a PNG to `~/.face`, then has Crystal's root helper copy it where
+/// the login screen (which cannot read your home folder) looks.
 fn set_avatar(source: &Path) -> io::Result<()> {
     let meta = std::fs::metadata(source)?;
     if meta.len() > MAX_AVATAR_BYTES {
@@ -422,20 +421,15 @@ fn set_avatar(source: &Path) -> io::Result<()> {
     let staging = home.join(".face.crystal-new");
     std::fs::copy(source, &staging)?;
     std::fs::rename(&staging, &face)?;
-    // Best effort: without the account service the picture still shows here.
-    if let Ok(mut bus) = crystal_ui::dbus::Bus::open(crystal_ui::dbus::BusKind::System) {
-        let path = format!(
-            "/org/freedesktop/Accounts/User{}",
-            crystal_sys::process::user_id()
-        );
-        let _ = bus.call_wait(
-            "org.freedesktop.Accounts",
-            &path,
-            "org.freedesktop.Accounts.User",
-            "SetIconFile",
-            &[crystal_ui::dbus::Value::str(face.to_string_lossy())],
-            Duration::from_secs(5),
-        );
+    // Best effort: without the helper the picture still shows in the session.
+    if let Ok(mut command) = admin::elevated("avatar", &[]) {
+        command
+            .stdin(std::fs::File::open(&face)?)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut child) = crystal_sys::process::spawn(&mut command) {
+            let _ = child.wait();
+        }
     }
     Ok(())
 }

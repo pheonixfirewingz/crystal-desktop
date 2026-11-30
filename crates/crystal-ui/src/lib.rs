@@ -25,6 +25,7 @@ pub mod event;
 pub mod geom;
 pub mod gpu;
 pub mod icon;
+pub mod ipp;
 pub mod layout;
 pub mod pipewire;
 pub mod pulse;

@@ -13,7 +13,13 @@
 //! - `org.freedesktop.impl.portal.Screenshot` (`Screenshot` PNG & `PickColor`)
 //! - `org.freedesktop.impl.portal.ScreenCast` (PipeWire monitor stream + approval modal)
 //! - `org.freedesktop.impl.portal.Secret` (per-app keys in the user's keyring, see `keyring`)
+//! - `org.freedesktop.impl.portal.Background` (app states from the compositor's windows)
+//! - `org.freedesktop.impl.portal.Print` (print dialog and CUPS jobs, see `print`)
+//!
+//! Location and Camera have no backend interface: the frontend talks to
+//! GeoClue and PipeWire itself and asks the user through `Access`.
 
+use crate::print::{PrintDialog, PrintMsg, PrintOutcome, PrintRequest, PrintSettings};
 use crate::theme_export::{Look, wants};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::poll::{PollFd, Waker};
@@ -53,10 +59,12 @@ const IFACE_ACCOUNT: &str = "org.freedesktop.impl.portal.Account";
 const IFACE_WALLPAPER: &str = "org.freedesktop.impl.portal.Wallpaper";
 const IFACE_PRINT: &str = "org.freedesktop.impl.portal.Print";
 const IFACE_EMAIL: &str = "org.freedesktop.impl.portal.Email";
-const IFACE_LOCATION: &str = "org.freedesktop.impl.portal.Location";
-const IFACE_CAMERA: &str = "org.freedesktop.impl.portal.Camera";
 const IFACE_DYNAMIC_LAUNCHER: &str = "org.freedesktop.impl.portal.DynamicLauncher";
 const IFACE_SECRET: &str = "org.freedesktop.impl.portal.Secret";
+/// Print requests open or sending at once; more are refused.
+const MAX_PENDING_PRINTS: usize = 4;
+/// Settings `PreparePrint` answered, kept for the `Print` that follows.
+const MAX_PRINT_TOKENS: usize = 16;
 /// Secret requests waiting on the keyring at once; more are refused.
 const MAX_PENDING_SECRETS: usize = 8;
 const IFACE_REQUEST: &str = "org.freedesktop.impl.portal.Request";
@@ -102,7 +110,7 @@ pub struct ScreenCastRequest {
 }
 
 /// Request sent to `crystal-shell` to show a Crystal Glass portal permission
-/// confirmation dialog (`Access`, `Location`, `Camera`, `DynamicLauncher`).
+/// confirmation dialog (`Access`, `DynamicLauncher`).
 #[derive(Clone, Debug)]
 pub struct AccessRequest {
     pub handle: String,
@@ -122,6 +130,7 @@ pub enum PortalEvent {
     },
     ConfirmScreenCast(ScreenCastRequest),
     ConfirmAccess(AccessRequest),
+    OpenPrintDialog(PrintRequest),
     SetWallpaper(PathBuf),
     AddNotification {
         app_id: String,
@@ -177,6 +186,20 @@ enum PortalCommand {
         handle: String,
         outcome: crate::keyring::Outcome,
     },
+    PrintersLoaded {
+        handle: String,
+        printers: Result<Vec<crystal_ui::ipp::Printer>, String>,
+    },
+    PrintDecision {
+        handle: String,
+        settings: Option<PrintSettings>,
+    },
+    PrintDone {
+        handle: String,
+        title: String,
+        result: Result<i32, String>,
+    },
+    AppStates(Vec<(String, u32)>),
 }
 
 /// UI messages for active portal modals in `crystal-shell`.
@@ -187,6 +210,7 @@ pub enum PortalDialogMsg {
     ScreenCastDeny,
     AccessGrant,
     AccessDeny,
+    Print(PrintMsg),
 }
 
 /// Active modal dialog owned by `crystal-shell` on behalf of a portal request.
@@ -202,6 +226,7 @@ pub enum PortalDialog {
         app_id: String,
     },
     Access(AccessRequest),
+    Print(Box<PrintDialog>),
 }
 
 impl PortalDialog {
@@ -235,10 +260,15 @@ impl PortalDialog {
         Self::Access(req)
     }
 
+    pub fn from_print_request(req: PrintRequest) -> Self {
+        Self::Print(Box::new(PrintDialog::new(req)))
+    }
+
     pub fn handle(&self) -> &str {
         match self {
             Self::FileChooser { handle, .. } | Self::ScreenCast { handle, .. } => handle,
             Self::Access(req) => &req.handle,
+            Self::Print(dialog) => &dialog.handle,
         }
     }
 
@@ -263,6 +293,10 @@ impl PortalDialog {
 
     pub fn key(&mut self, event: &KeyEvent) -> DialogOutcome {
         match self {
+            Self::Print(dialog) => {
+                let outcome = dialog.key(event);
+                print_outcome(dialog, outcome)
+            }
             Self::ScreenCast { handle, .. } => match event.key {
                 Key::Escape => DialogOutcome::ScreenCast {
                     handle: handle.clone(),
@@ -414,6 +448,10 @@ impl PortalDialog {
                 handle: req.handle.clone(),
                 approved: false,
             },
+            (Self::Print(dialog), PortalDialogMsg::Print(msg)) => {
+                let outcome = dialog.update(msg);
+                print_outcome(dialog, outcome)
+            }
             _ => DialogOutcome::Unchanged,
         }
     }
@@ -424,6 +462,9 @@ impl PortalDialog {
         breakpoint: Breakpoint,
     ) -> Node<M> {
         match self {
+            Self::Print(dialog) => {
+                dialog.view(viewport, |msg| M::from(PortalDialogMsg::Print(msg)))
+            }
             Self::FileChooser {
                 chooser,
                 kind,
@@ -618,6 +659,17 @@ impl PortalDialog {
     }
 }
 
+fn print_outcome(dialog: &PrintDialog, outcome: PrintOutcome) -> DialogOutcome {
+    match outcome {
+        PrintOutcome::Unchanged => DialogOutcome::Unchanged,
+        PrintOutcome::Changed => DialogOutcome::Changed,
+        PrintOutcome::Done(settings) => DialogOutcome::Print {
+            handle: dialog.handle.clone(),
+            settings,
+        },
+    }
+}
+
 fn map_chooser_event(
     handle: &str,
     chooser: &FileChooser,
@@ -664,6 +716,10 @@ pub enum DialogOutcome {
         handle: String,
         approved: bool,
     },
+    Print {
+        handle: String,
+        settings: Option<PrintSettings>,
+    },
 }
 
 /// Handle to the Crystal XDG Desktop Portal backend thread.
@@ -673,6 +729,8 @@ pub struct Portal {
     cmd_tx: Sender<PortalCommand>,
     shell_waker: Arc<Waker>,
     portal_waker: Arc<Waker>,
+    /// The app states last sent to the portal thread.
+    app_states: Mutex<Vec<(String, u32)>>,
 }
 
 impl Portal {
@@ -702,6 +760,7 @@ impl Portal {
             cmd_tx,
             shell_waker,
             portal_waker,
+            app_states: Mutex::new(Vec::new()),
         })
     }
 
@@ -740,6 +799,37 @@ impl Portal {
             approved,
             output_size,
         });
+        self.portal_waker.wake();
+    }
+
+    /// Reports each app's state for `Background.GetAppState` (0 background,
+    /// 1 running, 2 active); apps without windows are left out. Called when
+    /// the window list or focus changes; the portal hears only real changes.
+    pub fn update_app_states(&self, mut states: Vec<(String, u32)>) {
+        states.sort_unstable();
+        states.dedup_by(|b, a| {
+            if a.0 == b.0 {
+                a.1 = a.1.max(b.1);
+                true
+            } else {
+                false
+            }
+        });
+        let Ok(mut sent) = self.app_states.lock() else {
+            return;
+        };
+        if *sent == states {
+            return;
+        }
+        sent.clone_from(&states);
+        let _ = self.cmd_tx.send(PortalCommand::AppStates(states));
+        self.portal_waker.wake();
+    }
+
+    pub fn finish_print(&self, handle: String, settings: Option<PrintSettings>) {
+        let _ = self
+            .cmd_tx
+            .send(PortalCommand::PrintDecision { handle, settings });
         self.portal_waker.wake();
     }
 
@@ -794,6 +884,16 @@ enum AccessAction {
     DynamicLauncher { name: String, token: String },
 }
 
+/// A Print portal request between its call and its reply.
+struct PendingPrint {
+    call: Message,
+    title: String,
+    app_id: String,
+    /// The document of a `Print` call; `None` for `PreparePrint`.
+    document: Option<OwnedFd>,
+    settings: PrintSettings,
+}
+
 struct PortalState {
     pending_file_choosers: HashMap<String, Message>,
     pending_screencasts: HashMap<String, (String, Message)>, // handle -> (session_handle, call)
@@ -809,6 +909,11 @@ struct PortalState {
     next_screencast_node: u32,
     next_launcher_token: u32,
     pending_secrets: HashMap<String, Message>, // handle -> RetrieveSecret call
+    pending_prints: HashMap<String, PendingPrint>,
+    print_tokens: std::collections::VecDeque<(u32, PrintSettings)>,
+    next_print_token: u32,
+    /// Apps with windows and their `Background` state, sorted by app id.
+    app_states: Vec<(String, u32)>,
     /// Lets keyring workers hand their result back to this thread.
     worker_tx: Sender<PortalCommand>,
     portal_waker: Arc<Waker>,
@@ -831,6 +936,10 @@ impl PortalState {
             next_screencast_node: 1000,
             next_launcher_token: 1,
             pending_secrets: HashMap::new(),
+            pending_prints: HashMap::new(),
+            print_tokens: std::collections::VecDeque::new(),
+            next_print_token: 1,
+            app_states: Vec::new(),
             worker_tx,
             portal_waker,
         }
@@ -907,7 +1016,7 @@ fn run_portal_loop(
             }
 
             while let Ok(cmd) = cmd_rx.try_recv() {
-                handle_command(&mut bus, &mut state, cmd);
+                handle_command(&mut bus, &mut state, cmd, &event_tx, &shell_waker);
             }
         }
 
@@ -939,8 +1048,94 @@ fn run_portal_loop(
     }
 }
 
-fn handle_command(bus: &mut Bus, state: &mut PortalState, cmd: PortalCommand) {
+fn handle_command(
+    bus: &mut Bus,
+    state: &mut PortalState,
+    cmd: PortalCommand,
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) {
     match cmd {
+        PortalCommand::AppStates(states) => {
+            if state.app_states != states {
+                state.app_states = states;
+                let _ = bus.signal(
+                    PORTAL_PATH,
+                    IFACE_BACKGROUND,
+                    "RunningApplicationsChanged",
+                    &[],
+                );
+            }
+        }
+        PortalCommand::PrintersLoaded { handle, printers } => {
+            // Gone if the request was closed meanwhile.
+            if let Some(pending) = state.pending_prints.get(&handle) {
+                let _ = event_tx.send(PortalEvent::OpenPrintDialog(PrintRequest {
+                    handle,
+                    title: pending.title.clone(),
+                    app_id: pending.app_id.clone(),
+                    printers,
+                    settings: pending.settings.clone(),
+                }));
+                shell_waker.wake();
+            }
+        }
+        PortalCommand::PrintDecision { handle, settings } => {
+            let Some(mut pending) = state.pending_prints.remove(&handle) else {
+                return;
+            };
+            let Some(settings) = settings else {
+                let _ = bus.reply(
+                    &pending.call,
+                    &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+                );
+                return;
+            };
+            if pending.document.is_some() {
+                pending.settings = settings;
+                send_print_job(state, bus, handle, pending);
+                return;
+            }
+            let token = state.next_print_token;
+            state.next_print_token = token.wrapping_add(1).max(1);
+            let results = Value::properties([
+                ("settings", settings.settings_value()),
+                ("page-setup", settings.page_setup_value()),
+                ("token", Value::U32(token)),
+            ]);
+            if state.print_tokens.len() >= MAX_PRINT_TOKENS {
+                state.print_tokens.pop_front();
+            }
+            state.print_tokens.push_back((token, settings));
+            let _ = bus.reply(&pending.call, &[Value::U32(RESPONSE_OK), results]);
+        }
+        PortalCommand::PrintDone {
+            handle,
+            title,
+            result,
+        } => {
+            let code = match &result {
+                Ok(_) => RESPONSE_OK,
+                Err(message) => {
+                    eprintln!("crystal-shell: Print portal: {message}");
+                    let _ = event_tx.send(PortalEvent::AddNotification {
+                        app_id: "crystal-print".into(),
+                        id: format!("print-{handle}"),
+                        title: if title.trim().is_empty() {
+                            "Could not print the document".into()
+                        } else {
+                            format!("Could not print “{}”", title.trim())
+                        },
+                        body: message.chars().take(200).collect(),
+                    });
+                    shell_waker.wake();
+                    RESPONSE_OTHER
+                }
+            };
+            if let Some(pending) = state.pending_prints.remove(&handle) {
+                let _ = bus.reply(&pending.call, &[Value::U32(code), Value::properties([])]);
+            }
+        }
         PortalCommand::FileChooserDone { handle, paths } => {
             if let Some(call) = state.pending_file_choosers.remove(&handle) {
                 match paths {
@@ -1146,6 +1341,17 @@ fn handle_call(
         }
         if state.inhibitors.remove(&handle).is_some() {
             state.sync_inhibit(event_tx, shell_waker);
+        }
+        // A job already sending finishes; only its reply is dropped.
+        if let Some(pending) = state.pending_prints.remove(&handle) {
+            let _ = bus.reply(
+                &pending.call,
+                &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+            );
+            let _ = event_tx.send(PortalEvent::CloseDialog {
+                handle: handle.clone(),
+            });
+            shell_waker.wake();
         }
         // The keyring worker finishes on its own; its result is then dropped.
         if let Some(pending) = state.pending_secrets.remove(&handle) {
@@ -1643,14 +1849,9 @@ fn handle_call(
         }
 
         // ---- Background / Autostart ----
-        (IFACE_BACKGROUND, "GetAppState") => bus.reply(
-            call,
-            &[Value::Dict {
-                key: "s".into(),
-                value: "v".into(),
-                entries: Vec::new(),
-            }],
-        ),
+        (IFACE_BACKGROUND, "GetAppState") => {
+            bus.reply(call, &[app_states_value(&state.app_states)])
+        }
         (IFACE_BACKGROUND, "NotifyBackground") => {
             let app_id = call
                 .args
@@ -1729,28 +1930,52 @@ fn handle_call(
 
         // ---- Print ----
         (IFACE_PRINT, "PreparePrint") => {
-            let results = Value::properties([
-                ("settings", Value::properties([])),
-                ("page-setup", Value::properties([])),
-                ("token", Value::U32(1)),
-            ]);
-            bus.reply(call, &[Value::U32(RESPONSE_OK), results])
+            let settings = PrintSettings::from_portal(call.args.get(4), call.args.get(5));
+            start_print(state, bus, call, None, settings);
+            Ok(())
         }
         (IFACE_PRINT, "Print") => {
-            let fd_idx = call
+            let document = match call.args.get(4) {
+                Some(Value::Fd(index)) => fds.into_iter().nth(*index as usize),
+                _ => None,
+            };
+            let Some(document) = document else {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            };
+            let token = call
                 .args
-                .get(4)
-                .and_then(|v| match v {
-                    Value::Fd(i) => Some(*i as usize),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let ok = fds
-                .get(fd_idx)
-                .and_then(|fd| crystal_sys::fs::fd_path(fd.as_fd()).ok())
-                .is_some_and(|path| spawn_detached("lp", &[&path.to_string_lossy()]));
-            let code = if ok { RESPONSE_OK } else { RESPONSE_OTHER };
-            bus.reply(call, &[Value::U32(code), Value::properties([])])
+                .get(5)
+                .and_then(|options| options.get("token"))
+                .and_then(Value::as_u32);
+            let prepared = token.and_then(|token| {
+                let index = state.print_tokens.iter().position(|(t, _)| *t == token)?;
+                state
+                    .print_tokens
+                    .remove(index)
+                    .map(|(_, settings)| settings)
+            });
+            match prepared {
+                Some(settings) => {
+                    let pending = PendingPrint {
+                        call: call.clone(),
+                        title: arg_str(call, 3),
+                        app_id: arg_str(call, 1),
+                        document: Some(document),
+                        settings,
+                    };
+                    send_print_job(state, bus, arg_str(call, 0), pending);
+                }
+                None => {
+                    start_print(
+                        state,
+                        bus,
+                        call,
+                        Some(document),
+                        PrintSettings::from_portal(None, None),
+                    );
+                }
+            }
+            Ok(())
         }
 
         // ---- Secret ----
@@ -1811,75 +2036,6 @@ fn handle_call(
                 RESPONSE_OTHER
             };
             bus.reply(call, &[Value::U32(code), Value::properties([])])
-        }
-
-        // ---- Location ----
-        (IFACE_LOCATION, "CreateSession") => {
-            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
-        }
-        (IFACE_LOCATION, "Start") => {
-            let handle = call
-                .args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let app_id = call
-                .args
-                .get(2)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("An application");
-            queue_access(
-                state,
-                call,
-                AccessRequest {
-                    handle,
-                    title: "Location Access".into(),
-                    subtitle: format!("{app_id} wants to access your location."),
-                    body: "You can revoke location permissions in Refract › Privacy & Security."
-                        .into(),
-                    grant_label: "Allow".into(),
-                    deny_label: "Deny".into(),
-                },
-                AccessAction::Empty,
-                event_tx,
-                shell_waker,
-            );
-            Ok(())
-        }
-
-        // ---- Camera ----
-        (IFACE_CAMERA, "AccessCamera") => {
-            let handle = call
-                .args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let app_id = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("An application");
-            queue_access(
-                state,
-                call,
-                AccessRequest {
-                    handle,
-                    title: "Camera Access".into(),
-                    subtitle: format!("{app_id} wants to use your camera."),
-                    body: "You can revoke camera permissions in Refract › Privacy & Security."
-                        .into(),
-                    grant_label: "Allow".into(),
-                    deny_label: "Deny".into(),
-                },
-                AccessAction::Empty,
-                event_tx,
-                shell_waker,
-            );
-            Ok(())
         }
 
         // ---- DynamicLauncher ----
@@ -1954,10 +2110,7 @@ fn portal_property(iface: &str, prop: &str) -> Option<Value> {
         (IFACE_WALLPAPER, "version") => Some(Value::U32(1)),
         (IFACE_PRINT, "version") => Some(Value::U32(2)),
         (IFACE_EMAIL, "version") => Some(Value::U32(3)),
-        (IFACE_LOCATION, "version") => Some(Value::U32(1)),
-        (IFACE_CAMERA, "version") => Some(Value::U32(1)),
         (IFACE_SECRET, "version") => Some(Value::U32(1)),
-        (IFACE_CAMERA, "IsCameraPresent") => Some(Value::Bool(Path::new("/dev/video0").exists())),
         (IFACE_DYNAMIC_LAUNCHER, "version") => Some(Value::U32(1)),
         (IFACE_DYNAMIC_LAUNCHER, "SupportedLauncherTypes") => Some(Value::U32(3)),
         _ => None,
@@ -1984,14 +2137,6 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
         IFACE_WALLPAPER => vec![("version", Value::U32(1))],
         IFACE_PRINT => vec![("version", Value::U32(2))],
         IFACE_EMAIL => vec![("version", Value::U32(3))],
-        IFACE_LOCATION => vec![("version", Value::U32(1))],
-        IFACE_CAMERA => vec![
-            ("version", Value::U32(1)),
-            (
-                "IsCameraPresent",
-                Value::Bool(Path::new("/dev/video0").exists()),
-            ),
-        ],
         IFACE_DYNAMIC_LAUNCHER => vec![
             ("version", Value::U32(1)),
             ("SupportedLauncherTypes", Value::U32(3)),
@@ -2018,6 +2163,111 @@ fn queue_access(
     );
     let _ = event_tx.send(PortalEvent::ConfirmAccess(req));
     shell_waker.wake();
+}
+
+/// String argument `index` of a call, or empty.
+fn arg_str(call: &Message, index: usize) -> String {
+    call.args
+        .get(index)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// `GetAppState`'s `a{sv}`: app id to its state (`u`).
+fn app_states_value(states: &[(String, u32)]) -> Value {
+    Value::Dict {
+        key: "s".into(),
+        value: "v".into(),
+        entries: states
+            .iter()
+            .map(|(app_id, app_state)| (Value::str(app_id), Value::variant(Value::U32(*app_state))))
+            .collect(),
+    }
+}
+
+/// Lists the printers on a worker, then opens the print dialog.
+fn start_print(
+    state: &mut PortalState,
+    bus: &mut Bus,
+    call: &Message,
+    document: Option<OwnedFd>,
+    settings: PrintSettings,
+) {
+    let handle = arg_str(call, 0);
+    if state.pending_prints.len() >= MAX_PENDING_PRINTS
+        || state.pending_prints.contains_key(&handle)
+    {
+        let _ = bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+        return;
+    }
+    let tx = state.worker_tx.clone();
+    let waker = Arc::clone(&state.portal_waker);
+    let worker_handle = handle.clone();
+    let spawned = std::thread::Builder::new()
+        .name("portal-printers".into())
+        .spawn(move || {
+            let printers = crate::print::load_printers();
+            let _ = tx.send(PortalCommand::PrintersLoaded {
+                handle: worker_handle,
+                printers,
+            });
+            waker.wake();
+        });
+    if spawned.is_err() {
+        let _ = bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+        return;
+    }
+    state.pending_prints.insert(
+        handle,
+        PendingPrint {
+            call: call.clone(),
+            title: arg_str(call, 3),
+            app_id: arg_str(call, 1),
+            document,
+            settings,
+        },
+    );
+}
+
+/// Sends `pending`'s document to CUPS on a worker.
+fn send_print_job(
+    state: &mut PortalState,
+    bus: &mut Bus,
+    handle: String,
+    mut pending: PendingPrint,
+) {
+    let Some(document) = pending.document.take() else {
+        let _ = bus.reply(
+            &pending.call,
+            &[Value::U32(RESPONSE_OTHER), Value::properties([])],
+        );
+        return;
+    };
+    let tx = state.worker_tx.clone();
+    let waker = Arc::clone(&state.portal_waker);
+    let settings = pending.settings.clone();
+    let title = pending.title.clone();
+    let worker_handle = handle.clone();
+    let spawned = std::thread::Builder::new()
+        .name("portal-print".into())
+        .spawn(move || {
+            let result = crate::print::submit(&settings, &title, document);
+            let _ = tx.send(PortalCommand::PrintDone {
+                handle: worker_handle,
+                title,
+                result,
+            });
+            waker.wake();
+        });
+    if spawned.is_err() {
+        let _ = bus.reply(
+            &pending.call,
+            &[Value::U32(RESPONSE_OTHER), Value::properties([])],
+        );
+        return;
+    }
+    state.pending_prints.insert(handle, pending);
 }
 
 fn current_user_info() -> (String, String, Option<String>) {

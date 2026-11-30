@@ -1823,27 +1823,6 @@ mod tests {
     }
 }
 
-/// Whether a power-mode daemon (`power-profiles-daemon`, `tuned-ppd`, or
-/// TuneD) is installed. Crystal then switches modes through it (the shell,
-/// over D-Bus) and leaves the firmware's platform profile alone, so the two
-/// never fight.
-pub fn power_profiles_daemon_installed() -> bool {
-    [
-        "/usr/share/dbus-1/system-services",
-        "/etc/dbus-1/system-services",
-    ]
-    .iter()
-    .flat_map(|dir| {
-        [
-            "org.freedesktop.UPower.PowerProfiles.service",
-            "net.hadess.PowerProfiles.service",
-            "com.redhat.tuned.service",
-        ]
-        .map(|name| std::path::Path::new(dir).join(name))
-    })
-    .any(|path| path.exists())
-}
-
 /// The system keyboard layout `localectl` set, for the login screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemKeyboard {

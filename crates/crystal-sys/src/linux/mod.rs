@@ -811,6 +811,15 @@ pub mod process {
         fuse_fallback
     }
 
+    pub fn parent_pid(pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, _, ppid, _, _) = crate::system::parse_process_stat_full(&stat)?;
+        (ppid != 0).then_some(ppid)
+    }
+
     pub fn launch_origin(pid: u32) -> crate::process::ProcessOrigin {
         let mut origin = crate::process::ProcessOrigin::default();
         if pid == 0 {

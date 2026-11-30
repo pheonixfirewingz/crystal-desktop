@@ -15,50 +15,18 @@ items are removed; history lives in git.
 
 ---
 
-## Flatpak & App Platform
+## Networking
 
-- [ ] **Secret Service / keyring (`org.freedesktop.secrets`)**
-  - `crystal-session` still masks `gnome-keyring-daemon`. Ship or integrate a
-    keyring (`oo7` or `gnome-keyring-daemon`) unlocked by PAM at login, so
-    browsers, mail and chat clients, VS Code, Nextcloud, and Refract Wi-Fi
-    profiles keep their credentials. The Secret portal (`crystal-shell`
-    `keyring.rs`) stores sandboxed apps' keys there and fails until a daemon
-    owns `org.freedesktop.secrets`.
-- [ ] **Portals that are still stubs**
-  - `Background.GetAppState` returns no apps, so the frontend may treat every
-    Flatpak as running in the background and keep showing "running in the
-    background" notifications. It should report each app's window state from
-    the compositor (background / running / active).
-  - `Print`: `PreparePrint` shows no dialog and returns empty settings.
-    `Print` runs `lp` on the `/proc/self/fd` link target, which fails for
-    pipes, memfds, and paths inside the sandbox. It needs a printer/page dialog
-    and should send the fd's contents to CUPS.
-  - `Location` and `Camera` handlers: upstream `xdg-desktop-portal` handles
-    these in the frontend (GeoClue and PipeWire) and asks only `Access`, so
-    these handlers are probably never called. Confirm, then drop them from
-    `crystal.portal`.
-- [ ] **Password managers**
-  - Must work: KeePassXC, Bitwarden, 1Password, browser extensions, and
-    command-line managers (`pass -c`, `gopass`, `rbw`). Without opening the
-    clipboard to every client: no `ext_data_control_v1`, and no reading the
-    clipboard without focus.
-  - Copied secrets today (`crystal-comp/src/inner.rs`, `ClipboardHub`): the
-    compositor records every copied text into the `Super+V` history
-    (`record_text`), passwords included. When the password manager withdraws
-    its offer to clear the clipboard (`wl_data_source.destroy`) or exits,
-    `promote_or_clear_client_selection` keeps serving the captured text, so
-    auto-clear does nothing.
-  - Fix: honour the `x-kde-passwordManagerHint` MIME type (`secret`). Such a
-    selection is never recorded in history, never kept after its source goes
-    away, and Crystal clears it itself after a timeout if the app does not.
-  - Command-line managers: let a client set (never read) the clipboard
-    without focus only when its process descends from the focused window's
-    process (for example `pass -c` typed into the focused Onyx window). The
-    compositor checks the peer's pid against the focused client's process
-    tree. Decide the interface: a set-only `ext_data_control_v1` (no offers
-    ever sent, so `wl-copy` works unchanged) or a Crystal tool.
-  - Credential storage for browsers and apps comes from the keyring item
-    above.
+- [ ] **VPN**
+  - Refract › Network and Quick Settings have no VPN support. Add
+    NetworkManager VPN connections: WireGuard, OpenVPN and other plugins,
+    importing `.conf` / `.ovpn` files, a Quick Settings toggle, and a status
+    icon while connected.
+- [ ] **Hotspot and proxy**
+  - Wi-Fi hotspot (share the wired or mobile connection) with a QR code to
+    join, like Windows Mobile hotspot and GNOME Wi-Fi Hotspot.
+  - System proxy settings (manual and PAC) that apps and the `ProxyResolver`
+    portal follow.
 
 ---
 
@@ -107,6 +75,7 @@ items are removed; history lives in git.
     browsers).
   - An on-screen keyboard for touch, 2-in-1, and phone sessions
     (`zwp_virtual_keyboard_v1` / input-method).
+
 ---
 
 ## Shell & Notifications
@@ -122,9 +91,20 @@ items are removed; history lives in git.
     (`image-data`), urgency, progress, and grouping per app. They are
     text-only now.
   - Notification history that survives a shell restart.
+  - Notifications on the lock screen (count or previews, per the privacy
+    setting).
 - [ ] **Richer clipboard history**
   - Images and copied files in `crystal-shell/src/clipboard.rs` (text-only
     today) and pinned entries.
+- [ ] **End-session dialog**
+  - Log out, restart, and shut down show no list of what blocks them. Show
+    apps holding logind inhibitors or with unsaved work, with "Wait" and
+    "End anyway", like GNOME, KDE, and Windows.
+- [ ] **First-run setup**
+  - A first-boot assistant (language, keyboard, Wi-Fi, time zone, user
+    account and picture, privacy choices), like GNOME Initial Setup, Windows
+    OOBE, and macOS Setup Assistant. Run it from the greeter before the first
+    login unless the distro installer already covers these steps.
 - [ ] **Signed capture binary (the only way to see the screen)**
   - Policy: AI agents and apps operate the desktop through the accessibility
     tree (`crystal_a11y_v1`), never through pixels. Screen pixels leave the
@@ -179,6 +159,14 @@ items are removed; history lives in git.
 
 ## Accessibility
 
+- [ ] **Crystal screen reader**
+  - The broker already serves trees to a `screen_reader` consumer
+    (`crystal-comp/src/a11y.rs`), but no consumer binary exists yet. Build it:
+    speech through speech-dispatcher or espeak-ng via `crystal-sys`, focus
+    and caret tracking, navigation commands, and live-region announcements
+    (`accessibility_agent_spec.md`, "Later stages" 1). Turned on from
+    Refract › Accessibility and a shortcut, like Narrator, VoiceOver, and
+    Orca.
 - [ ] **AT-SPI2**
   - `crystal-session` forces `NO_AT_BRIDGE=1`. Bridge to or run beside
     AT-SPI2 so Orca and other screen readers work with GTK, Qt, Firefox,

@@ -195,41 +195,111 @@ pub fn set_charge_limit(enabled: bool) -> std::io::Result<()> {
     set_charge_limit_in_dir(Path::new("/sys/class/power_supply"), enabled)
 }
 
-fn platform_profile_from_dir(dir: &Path) -> Option<crate::power::PlatformProfile> {
-    let profile = dir.join("platform_profile");
-    let active = std::fs::read_to_string(&profile).ok()?.trim().to_owned();
-    if active.is_empty() {
-        return None;
+/// Power modes Crystal offers when the firmware has no platform profile but
+/// the CPU takes an energy preference (desktops).
+const EPP_ONLY_CHOICES: [&str; 3] = ["low-power", "balanced", "performance"];
+
+/// The CPU energy preference (`energy_performance_preference`) that goes with
+/// a platform profile, as power-profiles-daemon pairs them.
+fn epp_for(profile: &str) -> &'static str {
+    match profile {
+        "low-power" | "quiet" | "cool" => "power",
+        "performance" => "performance",
+        _ => "balance_performance",
     }
+}
+
+fn epp_files(cpu_dir: &Path) -> Vec<PathBuf> {
+    sorted_entries(cpu_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("cpu"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|path| path.join("cpufreq/energy_performance_preference"))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+fn platform_profile_from_dirs(dir: &Path, cpu_dir: &Path) -> Option<crate::power::PlatformProfile> {
+    let profile = dir.join("platform_profile");
+    if let Some(active) = std::fs::read_to_string(&profile)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|active| !active.is_empty())
+    {
+        let choices = std::fs::read_to_string(dir.join("platform_profile_choices"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter(|choice| *choice != "custom")
+            .map(str::to_owned)
+            .collect();
+        return Some(crate::power::PlatformProfile {
+            active,
+            writable: writable(&profile),
+            choices,
+        });
+    }
+    let first = epp_files(cpu_dir).into_iter().next()?;
+    let active = match std::fs::read_to_string(&first).ok()?.trim() {
+        "power" | "balance_power" => "low-power",
+        "performance" => "performance",
+        _ => "balanced",
+    };
     Some(crate::power::PlatformProfile {
-        active,
-        writable: writable(&profile),
+        active: active.to_owned(),
+        writable: writable(&first),
+        choices: EPP_ONLY_CHOICES.map(str::to_owned).to_vec(),
     })
 }
 
-fn set_platform_profile_in_dir(dir: &Path, low_power: bool) -> std::io::Result<()> {
-    let choices = std::fs::read_to_string(dir.join("platform_profile_choices"))?;
-    let desired = if low_power { "low-power" } else { "balanced" };
-    if !choices.split_whitespace().any(|choice| choice == desired) {
+fn set_platform_profile_in_dirs(dir: &Path, cpu_dir: &Path, profile: &str) -> std::io::Result<()> {
+    let current = platform_profile_from_dirs(dir, cpu_dir)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "no power modes"))?;
+    if !current.choices.iter().any(|choice| choice == profile) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            format!("platform profile {desired} is not supported"),
+            format!("power mode {profile} is not supported"),
         ));
     }
-    std::fs::write(dir.join("platform_profile"), desired)
+    let firmware = dir.join("platform_profile");
+    let firmware_result = firmware
+        .is_file()
+        .then(|| std::fs::write(&firmware, profile));
+    // The CPU follows the mode too; with a firmware profile its result is
+    // the one that counts.
+    let epp = epp_for(profile);
+    let mut epp_result = Ok(());
+    for file in epp_files(cpu_dir) {
+        if let Err(error) = std::fs::write(&file, epp) {
+            epp_result = Err(error);
+        }
+    }
+    firmware_result.unwrap_or(epp_result)
 }
 
-/// The active ACPI platform power profile (`/sys/firmware/acpi/platform_profile`),
-/// when the laptop firmware exposes one.
+/// The power mode: the ACPI platform profile
+/// (`/sys/firmware/acpi/platform_profile`) when the firmware has one, or else
+/// the CPU energy preference.
 pub fn platform_profile() -> Option<crate::power::PlatformProfile> {
-    platform_profile_from_dir(Path::new("/sys/firmware/acpi"))
+    platform_profile_from_dirs(
+        Path::new("/sys/firmware/acpi"),
+        Path::new("/sys/devices/system/cpu"),
+    )
 }
 
-/// Switches the ACPI platform power profile between `low-power` and `balanced`.
-/// Writing needs permission on `/sys/firmware/acpi/platform_profile` (for
-/// example a udev rule); failures are returned.
-pub fn set_platform_profile(low_power: bool) -> std::io::Result<()> {
-    set_platform_profile_in_dir(Path::new("/sys/firmware/acpi"), low_power)
+/// Switches the power mode to one of [`platform_profile`]'s choices, and
+/// every CPU's energy preference with it. Needs write access to those files
+/// (`session/90-crystal-power.rules`).
+pub fn set_platform_profile(profile: &str) -> std::io::Result<()> {
+    set_platform_profile_in_dirs(
+        Path::new("/sys/firmware/acpi"),
+        Path::new("/sys/devices/system/cpu"),
+        profile,
+    )
 }
 
 /// Triggers a machine power transition without requiring systemd.
@@ -364,21 +434,36 @@ mod tests {
     #[test]
     fn platform_profile_reads_and_switches() {
         let dir = temp_power_dir("platform-profile");
+        let cpus = dir.join("cpu");
+        std::fs::create_dir_all(cpus.join("cpu0/cpufreq")).unwrap();
+        std::fs::create_dir_all(cpus.join("cpufreq")).unwrap();
+        let epp = cpus.join("cpu0/cpufreq/energy_performance_preference");
+        std::fs::write(&epp, "balance_performance\n").unwrap();
         std::fs::write(dir.join("platform_profile"), "balanced\n").unwrap();
         std::fs::write(
             dir.join("platform_profile_choices"),
-            "low-power balanced performance\n",
+            "low-power balanced performance custom\n",
         )
         .unwrap();
-        let current = platform_profile_from_dir(&dir).unwrap();
+        let current = platform_profile_from_dirs(&dir, &cpus).unwrap();
         assert_eq!(current.active, "balanced");
         assert!(current.writable);
+        assert_eq!(current.choices, ["low-power", "balanced", "performance"]);
 
-        set_platform_profile_in_dir(&dir, true).unwrap();
-        assert_eq!(platform_profile_from_dir(&dir).unwrap().active, "low-power");
+        set_platform_profile_in_dirs(&dir, &cpus, "low-power").unwrap();
+        assert_eq!(
+            platform_profile_from_dirs(&dir, &cpus).unwrap().active,
+            "low-power"
+        );
+        assert_eq!(std::fs::read_to_string(&epp).unwrap(), "power");
+        assert!(set_platform_profile_in_dirs(&dir, &cpus, "custom").is_err());
 
-        set_platform_profile_in_dir(&dir, false).unwrap();
-        assert_eq!(platform_profile_from_dir(&dir).unwrap().active, "balanced");
+        // Without a firmware profile the CPU preference is the mode.
+        std::fs::remove_file(dir.join("platform_profile")).unwrap();
+        set_platform_profile_in_dirs(&dir, &cpus, "performance").unwrap();
+        let current = platform_profile_from_dirs(&dir, &cpus).unwrap();
+        assert_eq!(current.active, "performance");
+        assert_eq!(current.choices, EPP_ONLY_CHOICES);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

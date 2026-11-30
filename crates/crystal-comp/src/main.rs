@@ -1421,13 +1421,6 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         config.current().keyboard_per_window,
     );
     let mut power_saver = config.current().quick.power_saver && !options.deterministic;
-    // With a power-mode daemon the shell switches modes through it instead.
-    let firmware_profile = options.backend == "drm"
-        && !options.deterministic
-        && !crystal_config::power_profiles_daemon_installed();
-    if firmware_profile {
-        let _ = crystal_sys::power::set_platform_profile(power_saver);
-    }
     let mut shell = if options.kiosk.is_some() {
         ShellSupervisor::disabled()
     } else {
@@ -1591,13 +1584,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 let wanted = consumers_wanted(config.current(), consumer.kind);
                 consumer.set_wanted(&inner, wanted);
             }
-            let next_power_saver = config.current().quick.power_saver && !options.deterministic;
-            if next_power_saver != power_saver {
-                power_saver = next_power_saver;
-                if firmware_profile {
-                    let _ = crystal_sys::power::set_platform_profile(power_saver);
-                }
-            }
+            power_saver = config.current().quick.power_saver && !options.deterministic;
         }
         // Night Light's schedule: before rendering, so an HDR re-encode it
         // asks for is drawn in this iteration.

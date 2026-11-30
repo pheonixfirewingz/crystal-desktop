@@ -557,6 +557,14 @@ struct InputHub {
 }
 
 const MAX_CLIPBOARD_HISTORY: usize = 25;
+/// The MIME type password managers offer beside a copied secret (KDE's
+/// convention, used by KeePassXC and others).
+const PASSWORD_MANAGER_HINT: &str = "x-kde-passwordManagerHint";
+/// How long a copied secret stays on the clipboard when its app does not
+/// clear it first.
+const SECRET_CLIPBOARD_LIFETIME: Duration = Duration::from_secs(45);
+/// Process ancestors searched when a client without focus sets the clipboard.
+const MAX_PROCESS_DEPTH: usize = 32;
 const MAX_CLIPBOARD_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_CLIPBOARD_WIRE_BYTES: usize = 4096;
 
@@ -672,9 +680,46 @@ struct ClipboardHub {
     /// Most recently captured text for a client-owned selection, so closing
     /// the copying app preserves the clipboard instead of wiping it.
     last_captured: Option<(u64, u32, Arc<str>)>,
+    /// A selection marked secret (`PASSWORD_MANAGER_HINT`): its client,
+    /// source, and when Crystal withdraws it. A secret is never recorded,
+    /// captured, or kept after its source goes away.
+    secret: Option<(u64, u32, Instant)>,
 }
 
 impl ClipboardHub {
+    /// When the secret selection `client_id` owns must be withdrawn.
+    fn secret_deadline(&self, client_id: u64) -> Option<Instant> {
+        self.secret
+            .filter(|&(client, _, _)| client == client_id)
+            .map(|(_, _, at)| at)
+    }
+
+    /// Withdraws `client_id`'s secret selection once its lifetime is over:
+    /// the source is cancelled and every peer sees an empty clipboard.
+    /// Answers whether peers must be woken.
+    fn expire_secret(&mut self, client_id: u64, now: Instant) -> bool {
+        let Some((client, source, at)) = self.secret else {
+            return false;
+        };
+        if client != client_id || now < at {
+            return false;
+        }
+        self.secret = None;
+        let current = self
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.client == client && s.source == source);
+        if !current {
+            return false;
+        }
+        self.queues
+            .entry(client)
+            .or_default()
+            .push_back(ClipboardEvent::Cancelled { source });
+        self.promote_or_clear_client_selection(client, Some(source));
+        true
+    }
+
     fn record_text(&mut self, text: String) -> Option<u64> {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_ENTRY_BYTES {
             return None;
@@ -746,7 +791,12 @@ impl ClipboardHub {
             return;
         }
         let current_source = current.source;
-        if let Some((cap_client, cap_source, text)) = self.last_captured.as_ref()
+        if self
+            .secret
+            .is_some_and(|(client, source, _)| client == client_id && source == current_source)
+        {
+            self.secret = None;
+        } else if let Some((cap_client, cap_source, text)) = self.last_captured.as_ref()
             && *cap_client == client_id
             && *cap_source == current_source
         {
@@ -5317,6 +5367,15 @@ fn serve_client_with_security(
     let _departure = Departure(&bell, client_id);
     let result = loop {
         waker.drain();
+        // A secret this client copied is withdrawn when its time is up.
+        if context
+            .clipboard
+            .lock()
+            .unwrap()
+            .expire_secret(client_id, Instant::now())
+        {
+            bell.ring_others(client_id);
+        }
         // A consumer that was switched off is disconnected at once.
         if context.a11y.kind.is_some() && a11y_hub.lock().unwrap().consumer_closed(client_id) {
             break Ok(());
@@ -5389,10 +5448,11 @@ fn serve_client_with_security(
             PollFd::readable(connection.as_fd()),
             PollFd::readable(waker.as_fd()),
         ];
-        // Broker deadlines are real and exist only while needed: a
-        // consumer's pending requests, the shell's reading-indicator latch,
-        // and an app's held (rate-limited) change. Otherwise the thread
-        // sleeps until an event.
+        // Deadlines are real and exist only while needed: a consumer's
+        // pending requests, the shell's reading-indicator latch, an app's
+        // held (rate-limited) change, and a copied secret's expiry.
+        // Otherwise the thread sleeps until an event.
+        let secret_deadline = context.clipboard.lock().unwrap().secret_deadline(client_id);
         let timeout = if context.a11y.kind.is_some()
             || client_id == SHELL_CLIENT
             || context.a11y.changes_held
@@ -5415,6 +5475,9 @@ fn serve_client_with_security(
         } else {
             None
         }
+        .into_iter()
+        .chain(secret_deadline)
+        .min()
         .map(|at| at.saturating_duration_since(Instant::now()));
         if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
             break Err(error);
@@ -7681,6 +7744,18 @@ fn dispatch(
                     *used = true;
                     if mime_types.is_empty() {
                         (None, None)
+                    } else if mime_types.iter().any(|mime| mime == PASSWORD_MANAGER_HINT) {
+                        // A secret: offered to peers, never captured.
+                        (
+                            Some(SelectionDescriptor {
+                                client: context.client_id,
+                                source,
+                                mime_types: mime_types.clone(),
+                                actions: 0,
+                                compositor_text: None,
+                            }),
+                            None,
+                        )
                     } else {
                         let capture_mime = [
                             "text/plain;charset=utf-8",
@@ -7703,9 +7778,38 @@ fn dispatch(
                         )
                     }
                 };
+                if !may_set_selection(context) {
+                    // Refused: the app neither has focus nor runs under the
+                    // focused window. Its source is cancelled at once.
+                    if source != 0 {
+                        context
+                            .clipboard
+                            .lock()
+                            .unwrap()
+                            .queues
+                            .entry(context.client_id)
+                            .or_default()
+                            .push_back(ClipboardEvent::Cancelled { source });
+                    }
+                    return Ok(());
+                }
+                let secret = selection.is_some() && capture_mime.is_none() && {
+                    let descriptor = selection.as_ref().unwrap();
+                    descriptor
+                        .mime_types
+                        .iter()
+                        .any(|mime| mime == PASSWORD_MANAGER_HINT)
+                };
                 let shell_ready =
                     capture_mime.is_some() && context.input.lock().unwrap().shell_ready;
                 let mut clipboard = context.clipboard.lock().unwrap();
+                clipboard.secret = secret.then(|| {
+                    (
+                        context.client_id,
+                        source,
+                        Instant::now() + SECRET_CLIPBOARD_LIFETIME,
+                    )
+                });
                 if let Some(previous) = clipboard.selection.as_ref()
                     && previous.client != 0
                     && selection.as_ref().is_none_or(|next| {
@@ -11761,6 +11865,55 @@ fn is_terminal_app_id(app_id: &str) -> bool {
     ]
     .iter()
     .any(|name| lower.contains(name))
+}
+
+/// Whether the client may set the clipboard: it has keyboard focus, already
+/// owns the clipboard (so a password manager can clear its own copy), is
+/// the shell, or runs under the focused window's process (`pass -c` typed
+/// into a focused terminal). Reading always needs focus.
+fn may_set_selection(context: &ClientContext<'_>) -> bool {
+    let client = context.client_id;
+    if client == SHELL_CLIENT
+        || context
+            .clipboard
+            .lock()
+            .unwrap()
+            .selection
+            .as_ref()
+            .is_some_and(|current| current.client == client)
+    {
+        return true;
+    }
+    let (own, focused) = {
+        let input = context.input.lock().unwrap();
+        let Some((focus_client, _)) = input.keyboard_focus else {
+            return false;
+        };
+        if focus_client == client {
+            return true;
+        }
+        (
+            input.client_pids.get(&client).copied(),
+            input.client_pids.get(&focus_client).copied(),
+        )
+    };
+    let (Some(own), Some(focused)) = (own, focused) else {
+        return false;
+    };
+    descends_from(own, focused, crystal_sys::process::parent_pid)
+}
+
+/// Whether process `pid` is a descendant of `ancestor` (not itself).
+fn descends_from(pid: u32, ancestor: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
+    let mut current = pid;
+    for _ in 0..MAX_PROCESS_DEPTH {
+        match parent(current) {
+            Some(next) if next == ancestor => return true,
+            Some(next) if next > 1 && next != current => current = next,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn spawn_clipboard_capture(
@@ -17936,6 +18089,71 @@ mod tests {
         let promoted = hub.selection.as_ref().expect("selection preserved");
         assert_eq!(promoted.client, 0);
         assert_eq!(promoted.compositor_text.as_deref(), Some("survives exit"));
+    }
+
+    #[test]
+    fn secret_selections_expire_and_never_outlive_their_source() {
+        let secret = SelectionDescriptor {
+            client: 1,
+            source: 7,
+            mime_types: vec![
+                "text/plain;charset=utf-8".into(),
+                PASSWORD_MANAGER_HINT.into(),
+            ],
+            actions: 0,
+            compositor_text: None,
+        };
+        let now = Instant::now();
+        let mut hub = ClipboardHub::default();
+        hub.devices.insert(2);
+        hub.selection = Some(secret.clone());
+        hub.secret = Some((1, 7, now + SECRET_CLIPBOARD_LIFETIME));
+        assert_eq!(hub.secret_deadline(2), None);
+        assert_eq!(
+            hub.secret_deadline(1),
+            Some(now + SECRET_CLIPBOARD_LIFETIME)
+        );
+        // Not yet, and never on another client's thread.
+        assert!(!hub.expire_secret(1, now));
+        assert!(!hub.expire_secret(2, now + SECRET_CLIPBOARD_LIFETIME));
+        assert!(hub.expire_secret(1, now + SECRET_CLIPBOARD_LIFETIME));
+        assert!(hub.selection.is_none());
+        assert!(hub.secret.is_none());
+        assert!(matches!(
+            hub.queues[&1].back(),
+            Some(ClipboardEvent::Cancelled { source: 7 })
+        ));
+        assert!(matches!(
+            hub.queues[&2].back(),
+            Some(ClipboardEvent::Selection(None))
+        ));
+
+        // The source going away clears a secret instead of keeping it.
+        hub.selection = Some(secret);
+        hub.secret = Some((1, 7, now + SECRET_CLIPBOARD_LIFETIME));
+        hub.promote_or_clear_client_selection(1, Some(7));
+        assert!(hub.selection.is_none());
+        assert!(hub.secret.is_none());
+        assert!(hub.history.is_empty());
+    }
+
+    #[test]
+    fn clipboard_setters_must_descend_from_the_focused_process() {
+        // 400 (wl-copy) < 300 (pass) < 200 (bash) < 100 (terminal) < 1.
+        let parent = |pid: u32| match pid {
+            400 => Some(300),
+            300 => Some(200),
+            200 => Some(100),
+            100 | 900 => Some(1),
+            _ => None,
+        };
+        assert!(descends_from(400, 100, parent));
+        assert!(descends_from(200, 100, parent));
+        assert!(!descends_from(100, 100, parent));
+        assert!(!descends_from(900, 100, parent));
+        assert!(!descends_from(100, 400, parent));
+        // A loop in a stale process table ends.
+        assert!(!descends_from(5, 100, |pid| Some(pid + 1)));
     }
 
     #[test]

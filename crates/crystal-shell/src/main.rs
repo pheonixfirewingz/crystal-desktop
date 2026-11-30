@@ -20,6 +20,7 @@ mod notify;
 mod osd;
 mod polkit;
 mod portal;
+mod print;
 mod quick;
 mod radios;
 mod recent;
@@ -814,10 +815,10 @@ impl Shell {
         }
     }
 
-    /// Switches the power mode daemon (power-profiles-daemon or TuneD) with
-    /// Power saver. The call runs on a short-lived thread so a slow daemon
-    /// never stalls the shell; without a daemon the compositor sets the
-    /// firmware profile instead.
+    /// Switches the power mode with Power saver: through power-profiles-daemon
+    /// or TuneD when one runs, else the firmware profile and CPU energy
+    /// preference directly. The call runs on a short-lived thread so a slow
+    /// daemon never stalls the shell.
     fn apply_power_mode(&self) {
         let on = self.quick().power_saver;
         if on == self.applied_quick.power_saver || self.deterministic {
@@ -2034,6 +2035,13 @@ impl Shell {
                 }
                 self.sync_modal(cx);
             }
+            portal::DialogOutcome::Print { handle, settings } => {
+                self.portal_dialog = None;
+                if let Some(portal) = &self.portal {
+                    portal.finish_print(handle, settings);
+                }
+                self.sync_modal(cx);
+            }
         }
     }
 
@@ -2090,6 +2098,10 @@ impl Shell {
                 }
                 portal::PortalEvent::ConfirmAccess(req) => {
                     self.portal_dialog = Some(portal::PortalDialog::from_access_request(req));
+                    self.sync_modal(cx);
+                }
+                portal::PortalEvent::OpenPrintDialog(req) => {
+                    self.portal_dialog = Some(portal::PortalDialog::from_print_request(req));
                     self.sync_modal(cx);
                 }
                 portal::PortalEvent::SetWallpaper(path) => {
@@ -2286,6 +2298,7 @@ impl Shell {
         let output_changed = output != self.output;
         self.workspace = workspace;
         self.focus = focus;
+        self.sync_app_states();
         if self.layout != layout && phone == 0 {
             self.persist_layout(layout);
         }
@@ -2378,6 +2391,33 @@ impl Shell {
             }
         }
         Ok(())
+    }
+
+    /// Tells the Background portal which apps have windows and which one
+    /// is focused. A Flatpak window is named by its Flatpak id, which the
+    /// portal frontend matches against its running instances.
+    fn sync_app_states(&self) {
+        let Some(portal) = &self.portal else {
+            return;
+        };
+        let states = self
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let app_id = self
+                    .process_origins
+                    .get(&window.pid)
+                    .and_then(|origin| origin.flatpak_id.clone())
+                    .unwrap_or_else(|| window.app_id.clone());
+                if app_id.is_empty() {
+                    return None;
+                }
+                // 2 active, 1 running.
+                let active = window.id() == self.focus && !window.minimized;
+                Some((app_id, if active { 2 } else { 1 }))
+            })
+            .collect();
+        portal.update_app_states(states);
     }
 
     fn on_window(&mut self, body: &[u8]) -> Result<()> {
@@ -4458,9 +4498,6 @@ fn main() -> Result<()> {
 mod tests;
 
 fn follow_power_saver(on: bool) {
-    if !crystal_config::power_profiles_daemon_installed() {
-        return;
-    }
     let _ = std::thread::Builder::new()
         .name("shell-power-mode".into())
         .spawn(move || {

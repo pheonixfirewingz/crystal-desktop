@@ -24,6 +24,7 @@
 //! crystal-admin disk-password DEVICE       cryptsetup asks on the terminal
 //! crystal-admin system-upgrade
 //! crystal-admin remove-package NAME
+//! crystal-admin avatar                     the caller's own PNG on stdin
 //! ```
 
 use std::io::{self, BufRead, Read, Write};
@@ -43,6 +44,12 @@ const LID_ACTIONS: [&str; 6] = [
     "ignore",
 ];
 const HIBERNATE_DELAYS: [&str; 4] = ["30min", "1h", "2h", "3h"];
+/// Where the login screen reads profile pictures (it cannot read home
+/// folders). The AccountsService layout, so other login managers find them.
+const AVATAR_DIR: &str = "/var/lib/AccountsService/icons";
+/// Largest picture accepted, as in Refract.
+const MAX_AVATAR: usize = 4 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Longest password read from stdin.
 const MAX_SECRET: usize = 1024;
 
@@ -192,8 +199,43 @@ fn run(args: &[&str]) -> Result {
                     .env("DEBIAN_FRONTEND", "noninteractive"),
             )
         }
+        ["avatar"] => {
+            // Only the caller's own picture: the name never comes from an
+            // argument, and the image comes from stdin, not a path root
+            // would follow.
+            let user = caller_name().ok_or(Error::Usage)?;
+            human_account(&user)?;
+            let mut image = Vec::new();
+            io::stdin()
+                .lock()
+                .take(MAX_AVATAR as u64 + 1)
+                .read_to_end(&mut image)?;
+            if !valid_avatar(&image) {
+                return Err(Error::Failed(
+                    "The picture is not a PNG image smaller than 4 MB".into(),
+                ));
+            }
+            write_avatar(&user, &image)
+        }
         _ => Err(Error::Usage),
     }
+}
+
+fn valid_avatar(image: &[u8]) -> bool {
+    image.len() <= MAX_AVATAR && image.starts_with(PNG_SIGNATURE)
+}
+
+/// Replaces `AVATAR_DIR/USER` whole, readable by the login screen.
+fn write_avatar(user: &str, image: &[u8]) -> Result {
+    let dir = Path::new(AVATAR_DIR);
+    std::fs::create_dir_all(dir)?;
+    crystal_sys::fs::set_mode(dir, 0o755)?;
+    let path = dir.join(user);
+    let temp = dir.join(format!(".{user}.new"));
+    std::fs::write(&temp, image)?;
+    crystal_sys::fs::set_mode(&temp, 0o644)?;
+    std::fs::rename(&temp, &path)?;
+    Ok(())
 }
 
 fn no_admin_group() -> Error {
@@ -455,6 +497,17 @@ mod tests {
         assert_eq!(run(&["disk-password", "/etc/shadow"]), Err(Error::Usage));
         assert_eq!(run(&["add-user", "x", "y", "2"]), Err(Error::Usage));
         assert_eq!(run(&["set-admin", "../root", "1"]), Err(Error::Usage));
+        assert_eq!(run(&["avatar", "root"]), Err(Error::Usage));
+    }
+
+    #[test]
+    fn avatars_must_be_small_pngs() {
+        assert!(valid_avatar(b"\x89PNG\r\n\x1a\nIHDR"));
+        assert!(!valid_avatar(b"GIF89a"));
+        assert!(!valid_avatar(b""));
+        let mut huge = PNG_SIGNATURE.to_vec();
+        huge.resize(MAX_AVATAR + 1, 0);
+        assert!(!valid_avatar(&huge));
     }
 
     #[test]

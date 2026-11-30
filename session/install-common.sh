@@ -103,7 +103,7 @@ crystal_install_system_extras() {
     echo "installed the Crystal settings portal backend"
     sudo install -Dm 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true
-    sudo udevadm trigger --subsystem-match=backlight --subsystem-match=power_supply >/dev/null 2>&1 || true
+    sudo udevadm trigger --subsystem-match=backlight --subsystem-match=power_supply --subsystem-match=platform-profile --subsystem-match=cpu >/dev/null 2>&1 || true
     if [ -e /sys/power/state ]; then
         sudo chgrp video /sys/power/state && sudo chmod g+w /sys/power/state
     fi

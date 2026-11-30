@@ -39,6 +39,9 @@ dependencies = [
 [[package]]
 name = "crystal-admin"
 version = "0.1.0"
+dependencies = [
+ "crystal-sys",
+]
 
 [[package]]
 name = "crystal-beryl"
