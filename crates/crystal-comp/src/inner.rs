@@ -64,6 +64,21 @@ const GLOBAL_A11Y_PROVIDER: u32 = 29;
 /// `crystal_a11y_consumer_v1`: announced only on consumer connections.
 const GLOBAL_A11Y_CONSUMER: u32 = 30;
 const GLOBAL_COLOR_MANAGER: u32 = 31;
+/// `wp_security_context_manager_v1`: announced only to unsandboxed clients so
+/// Flatpak can tag sandboxed connections and have privileged protocols refused.
+const GLOBAL_SECURITY_CONTEXT: u32 = 32;
+/// Client IDs allocated to connections arriving through `wp_security_context_v1`
+/// listeners (high bit range so they never collide with primary client IDs).
+static NEXT_SANDBOX_CLIENT_ID: AtomicU64 = AtomicU64::new(1u64 << 48);
+
+/// Sandbox identity attached to clients connecting over a `wp_security_context_v1`
+/// listener (e.g. Flatpak).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityContext {
+    pub sandbox_engine: Option<String>,
+    pub app_id: Option<String>,
+    pub instance_id: Option<String>,
+}
 /// `zwp_linux_dmabuf_v1` version 4 adds format feedback; 3 lists formats.
 const LINUX_DMABUF_VERSION: u32 = 4;
 /// Client dma-bufs are capped like SHM buffers.
@@ -3858,6 +3873,13 @@ enum Object {
     SyncobjTimeline(Arc<crystal_sys::drm::SyncobjTimeline>),
     A11yProvider,
     A11yConsumer,
+    SecurityContextManager,
+    SecurityContext {
+        listen_fd: Option<OwnedFd>,
+        close_fd: Option<OwnedFd>,
+        context: SecurityContext,
+        committed: bool,
+    },
 }
 
 fn object_interface(object: &Object) -> &'static str {
@@ -3940,6 +3962,8 @@ fn object_interface(object: &Object) -> &'static str {
         Object::SyncobjTimeline(_) => "wp_linux_drm_syncobj_timeline_v1",
         Object::A11yProvider => "crystal_a11y_provider_v1",
         Object::A11yConsumer => "crystal_a11y_consumer_v1",
+        Object::SecurityContextManager => "wp_security_context_manager_v1",
+        Object::SecurityContext { .. } => "wp_security_context_v1",
     }
 }
 
@@ -4200,6 +4224,11 @@ struct ClientContext<'a> {
     /// their own (`zxdg_decoration_manager_v1` semantics).
     server_decorated: HashSet<u32>,
     a11y: A11yConn,
+    /// Present when this client connected through a `wp_security_context_v1`
+    /// sandbox listener (privileged globals are refused).
+    security_context: Option<SecurityContext>,
+    /// Shared compositor state, cloned when spawning a security-context listener.
+    shared_state: Option<ClientShared>,
     /// A request in this batch may have changed what other clients see
     /// (see [`content_only_request`]); otherwise only the compositor wakes.
     wake_peers: bool,
@@ -4211,6 +4240,17 @@ fn serve_client(
     trusted_shell: bool,
     shared_state: ClientShared,
 ) -> io::Result<()> {
+    serve_client_with_security(stream, client_id, trusted_shell, shared_state, None)
+}
+
+fn serve_client_with_security(
+    stream: UnixStream,
+    client_id: u64,
+    trusted_shell: bool,
+    shared_state: ClientShared,
+    security_context: Option<SecurityContext>,
+) -> io::Result<()> {
+    let shared_for_ctx = shared_state.clone();
     let ClientShared {
         bell,
         surfaces: shared,
@@ -4294,6 +4334,8 @@ fn serve_client(
         input_regions: HashMap::new(),
         server_decorated: HashSet::new(),
         a11y: a11y_conn,
+        security_context,
+        shared_state: Some(shared_for_ctx),
         wake_peers: false,
     };
     context.last_color_generation = context.gpu.color.lock().unwrap().0;
@@ -4770,10 +4812,11 @@ fn dispatch(
                 announce_globals(
                     connection,
                     id,
-                    context.trusted_shell,
-                    context.a11y.kind.is_some(),
+                    context.trusted_shell && context.security_context.is_none(),
+                    context.a11y.kind.is_some() && context.security_context.is_none(),
                     dmabuf,
                     syncobj,
+                    context.security_context.is_some(),
                 )?;
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
@@ -4877,13 +4920,21 @@ fn dispatch(
                     Object::DataDeviceManager { version }
                 }
                 (GLOBAL_CRYSTAL_SHELL, "crystal_shell_v1")
-                    if context.trusted_shell && version == protocol::CRYSTAL_SHELL_VERSION =>
+                    if context.trusted_shell
+                        && context.security_context.is_none()
+                        && version == protocol::CRYSTAL_SHELL_VERSION =>
                 {
                     Object::CrystalShell {
                         last_state: None,
                         clipboard_generation: 0,
                         wallpaper_luma_generation: 0,
                     }
+                }
+                (GLOBAL_SECURITY_CONTEXT, "wp_security_context_manager_v1")
+                    if context.security_context.is_none() && version == 1 =>
+                {
+                    connection.register_fd_event(id, 1, 2);
+                    Object::SecurityContextManager
                 }
                 (GLOBAL_CRYSTAL_THEME, "crystal_theme_v1")
                     if (1..=protocol::CRYSTAL_THEME_VERSION).contains(&version) =>
@@ -7119,7 +7170,9 @@ fn dispatch(
         | Object::KeyboardShortcutsInhibitor { .. }
         | Object::LinuxDrmSyncobjManager
         | Object::SyncobjSurface { .. }
-        | Object::SyncobjTimeline(_) => {
+        | Object::SyncobjTimeline(_)
+        | Object::SecurityContextManager
+        | Object::SecurityContext { .. } => {
             dispatch_extension(connection, objects, message, context)?;
         }
     }
@@ -7631,6 +7684,98 @@ fn dispatch_extension(
                 let serial_out = *serial;
                 connection.send(id, 5, Arguments::new().uint(serial_out))?;
             }
+        }
+
+        // wp_security_context_manager_v1 & wp_security_context_v1
+        (Some(Object::SecurityContextManager), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::SecurityContextManager), 1) => {
+            let new_id = reader.uint()?;
+            ensure_new_id(objects, new_id)?;
+            if message.fds.len() < 2 {
+                return Err(protocol_error(
+                    "wp_security_context_manager_v1.create_listener requires listen_fd and close_fd",
+                ));
+            }
+            let listen_fd = message.fds.remove(0);
+            let close_fd = message.fds.remove(0);
+            objects.insert(
+                new_id,
+                Object::SecurityContext {
+                    listen_fd: Some(listen_fd),
+                    close_fd: Some(close_fd),
+                    context: SecurityContext::default(),
+                    committed: false,
+                },
+            );
+            connection.register_interface(new_id, "wp_security_context_v1");
+        }
+        (Some(Object::SecurityContext { .. }), 0) => {
+            objects.remove(&id);
+            connection.unregister_interface(id);
+        }
+        (Some(Object::SecurityContext { .. }), 1..=3) => {
+            let value = reader.string()?.to_owned();
+            if let Some(Object::SecurityContext {
+                context: sec,
+                committed,
+                ..
+            }) = objects.get_mut(&id)
+            {
+                if *committed {
+                    return Err(protocol_error("wp_security_context_v1 already committed"));
+                }
+                let slot = match message.opcode {
+                    1 => &mut sec.sandbox_engine,
+                    2 => &mut sec.app_id,
+                    _ => &mut sec.instance_id,
+                };
+                if slot.is_some() {
+                    return Err(protocol_error(
+                        "wp_security_context_v1 metadata already set",
+                    ));
+                }
+                *slot = Some(value);
+            }
+        }
+        (Some(Object::SecurityContext { .. }), 4) => {
+            let (listen_fd, close_fd, sec_ctx) = if let Some(Object::SecurityContext {
+                listen_fd,
+                close_fd,
+                context: sec,
+                committed,
+            }) = objects.get_mut(&id)
+            {
+                if *committed {
+                    return Err(protocol_error("wp_security_context_v1 already committed"));
+                }
+                *committed = true;
+                (
+                    listen_fd
+                        .take()
+                        .ok_or_else(|| protocol_error("missing listen_fd"))?,
+                    close_fd
+                        .take()
+                        .ok_or_else(|| protocol_error("missing close_fd"))?,
+                    sec.clone(),
+                )
+            } else {
+                return Err(protocol_error("missing security context object"));
+            };
+            let listener = crystal_sys::net::listener_from_fd(listen_fd)
+                .map_err(|e| protocol_error(&format!("invalid listen_fd: {e}")))?;
+            let shared_state = context
+                .shared_state
+                .clone()
+                .ok_or_else(|| protocol_error("security context listener unavailable"))?;
+            std::thread::Builder::new()
+                .name("crystal-sec-ctx".into())
+                .spawn(move || {
+                    run_security_context_listener(listener, close_fd, sec_ctx, shared_state);
+                })
+                .map_err(|e| protocol_error(&format!("cannot spawn security listener: {e}")))?;
         }
 
         // zwp_idle_inhibit_manager_v1 & zwp_idle_inhibitor_v1
@@ -9941,6 +10086,49 @@ fn place_subsurfaces(
     }
 }
 
+fn run_security_context_listener(
+    listener: UnixListener,
+    close_fd: OwnedFd,
+    sec_ctx: SecurityContext,
+    shared_state: ClientShared,
+) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let client_id = NEXT_SANDBOX_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+                let shared = shared_state.clone();
+                let ctx = sec_ctx.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("sec-client-{client_id}"))
+                    .spawn(move || {
+                        if let Err(error) =
+                            serve_client_with_security(stream, client_id, false, shared, Some(ctx))
+                            && !peer_shutdown(&error)
+                        {
+                            eprintln!(
+                                "crystal-inner: sandboxed client {client_id} protocol failure: {error}"
+                            );
+                        }
+                    });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut fds = [
+                    PollFd::readable(listener.as_fd()),
+                    PollFd::readable(close_fd.as_fd()),
+                ];
+                if crystal_sys::poll::wait(&mut fds, None).is_err() {
+                    break;
+                }
+                if fds[1].is_ready() {
+                    // close_fd signalled/closed: tear down the sandbox listener.
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn announce_globals(
     connection: &mut Connection,
     registry: u32,
@@ -9948,6 +10136,7 @@ fn announce_globals(
     a11y_consumer: bool,
     dmabuf: bool,
     syncobj: bool,
+    sandboxed: bool,
 ) -> io::Result<()> {
     if dmabuf {
         connection.send(
@@ -10050,6 +10239,16 @@ fn announce_globals(
             registry,
             0,
             Arguments::new().uint(name).string(interface).uint(version),
+        )?;
+    }
+    if !sandboxed {
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_SECURITY_CONTEXT)
+                .string("wp_security_context_manager_v1")
+                .uint(1),
         )?;
     }
     connection.send(
@@ -12042,7 +12241,7 @@ mod a11y_tests;
 #[cfg(test)]
 mod tests {
     /// Globals every client sees (the shell and dma-buf add one each).
-    const PUBLIC_GLOBALS: usize = 27;
+    const PUBLIC_GLOBALS: usize = 28;
     use super::*;
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -13637,6 +13836,8 @@ mod tests {
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
+            security_context: None,
+            shared_state: None,
             wake_peers: false,
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
@@ -16107,6 +16308,8 @@ mod tests {
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
+            security_context: None,
+            shared_state: None,
             wake_peers: false,
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),
@@ -16192,6 +16395,8 @@ mod tests {
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
+            security_context: None,
+            shared_state: None,
             wake_peers: false,
             current_dmabufs: HashMap::new(),
             pending_releases: Vec::new(),

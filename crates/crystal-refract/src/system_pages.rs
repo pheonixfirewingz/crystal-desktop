@@ -129,6 +129,41 @@ impl Refract {
             )
     }
 
+    pub(crate) fn startup_page(&self) -> Vec<Item> {
+        let mut rows = Vec::new();
+        for entry in &self.startup_apps {
+            let source = match entry.source {
+                crystal_ui::autostart::AutostartSource::User => "User",
+                crystal_ui::autostart::AutostartSource::System => "System",
+            };
+            let detail = if entry.comment.is_empty() {
+                format!("{source} · {}", entry.exec)
+            } else {
+                format!("{source} · {}", entry.comment)
+            };
+            let key = format!("startup:{}", entry.id);
+            rows.push(detail_row(
+                device_glyph(IconName::Bolt, entry.enabled),
+                &entry.name,
+                &detail,
+                vec![self.switch(
+                    &key,
+                    entry.enabled,
+                    Msg::ToggleStartup(entry.id.clone(), !entry.enabled),
+                )],
+                None,
+            ));
+        }
+        if rows.is_empty() {
+            rows.push(shown("Startup apps", "No XDG autostart entries found"));
+        }
+        rows.push(action("Autostart list", "Refresh", Msg::RefreshStartup));
+        vec![section(
+            rows,
+            "Applications in ~/.config/autostart and /etc/xdg/autostart run automatically when you sign in to Crystal.",
+        )]
+    }
+
     pub(crate) fn privacy_page(&self) -> Vec<Item> {
         use crate::privacy::Resource;
         let c = self.store.current();
@@ -214,6 +249,11 @@ impl Refract {
                             Resource::Camera => IconName::Camera,
                             Resource::Microphone => IconName::Microphone,
                             Resource::Location => IconName::LocationDot,
+                            Resource::Background => IconName::Bolt,
+                            Resource::Notifications => IconName::Bell,
+                            Resource::ScreenCast => IconName::Display,
+                            Resource::RemoteDesktop => IconName::Display,
+                            Resource::Wallpaper => IconName::Image,
                         },
                         record.allowed,
                     ),
@@ -246,6 +286,11 @@ impl Refract {
                 Resource::Microphone => {
                     "Apps must ask before using the microphone. Forget an answer to be asked again."
                 }
+                Resource::Background => "Apps running in the background or at login.",
+                Resource::Notifications => "Portal notification permissions for sandboxed apps.",
+                Resource::ScreenCast => "Apps allowed to share your screen.",
+                Resource::RemoteDesktop => "Apps allowed to control input remotely.",
+                Resource::Wallpaper => "Apps allowed to change your wallpaper.",
             };
             content.push(section(rows, note));
         }

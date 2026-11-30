@@ -1811,6 +1811,13 @@ impl Shell {
                 }
                 self.sync_modal(cx);
             }
+            portal::DialogOutcome::Access { handle, approved } => {
+                self.portal_dialog = None;
+                if let Some(portal) = &self.portal {
+                    portal.finish_access(handle, approved);
+                }
+                self.sync_modal(cx);
+            }
         }
     }
 
@@ -1864,6 +1871,16 @@ impl Shell {
                 portal::PortalEvent::ConfirmScreenCast(req) => {
                     self.portal_dialog = Some(portal::PortalDialog::from_screencast_request(req));
                     self.sync_modal(cx);
+                }
+                portal::PortalEvent::ConfirmAccess(req) => {
+                    self.portal_dialog = Some(portal::PortalDialog::from_access_request(req));
+                    self.sync_modal(cx);
+                }
+                portal::PortalEvent::SetWallpaper(path) => {
+                    let mut cfg = self.config.current().clone();
+                    cfg.wallpaper = path.to_string_lossy().into_owned();
+                    let _ = self.config.save(cfg);
+                    self.sync_wallpaper(cx);
                 }
                 portal::PortalEvent::CloseDialog { handle } => {
                     if self
@@ -3154,6 +3171,11 @@ impl App for Shell {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             self.track(crystal_sys::process::spawn(&mut cmd), "update-check");
+        }
+        if !self.deterministic && std::env::var_os("CRYSTAL_NO_AUTOSTART").is_none() {
+            for child in crystal_ui::autostart::launch_all() {
+                self.track(Ok(child), "autostart");
+            }
         }
         Redraw::None
     }

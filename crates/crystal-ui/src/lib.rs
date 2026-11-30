@@ -17,6 +17,7 @@ pub mod a11y;
 pub mod anim;
 pub mod appicon;
 pub mod apps;
+pub mod autostart;
 pub mod client;
 pub mod dbus;
 pub mod dnd;

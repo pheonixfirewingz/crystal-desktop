@@ -1,185 +1,270 @@
 # Crystal Desktop 1.0 Roadmap
 
 This document tracks everything still missing for **Crystal Desktop** to reach
-**1.0** — daily-driver parity with KDE Plasma, GNOME, Windows 11, and macOS —
-while preserving Crystal's core priorities from `CLAUDE.md` (**zero idle
-wakeups**, **tight resident memory**, and **strict `crystal-sys` OS boundary**).
+**1.0**: daily-driver parity with KDE Plasma, GNOME, Windows 11, and macOS.
+It keeps Crystal's priorities from `CLAUDE.md`: **zero idle wakeups**, **tight
+resident memory**, and the **`crystal-sys` OS boundary**.
 
-> **Distro assumption:** The target Linux distribution ships **Bazaar**
-> (GTK4/libadwaita Flatpak software center) for app discovery and installation.
-> Crystal does **not** need to build a native app store, but it *must* provide
-> first-class Flatpak, portal, Polkit, and keyring integration so Bazaar and
-> Flathub apps work seamlessly.
+Sections are independent checklists. Pick from them in any order.
 
----
-
-## Current Baseline (0.1)
-
-Already implemented in this workspace:
-
-- **Compositor (`crystal-comp`):** Custom Rust Wayland server (30 globals),
-  DRM/KMS + Vulkan GPU compositing + `zwp_linux_dmabuf_v1` +
-  `wp_linux_drm_syncobj_manager_v1` + software fallback + hardware cursor plane.
-- **Window management:** Dwindle tiling + floating toggle, edge snapping,
-  workspaces 1–9, phone layout (`< 640px`), PAM screen lock (`lock.rs`), and a
-  custom accessibility broker (`a11y.rs`).
-- **Shell (`crystal-shell`):** Floating taskbar, Start launcher, Quick Settings,
-  iOS-style notifications (`org.freedesktop.Notifications`),
-  `StatusNotifierItem` / `dbusmenu` system tray, text clipboard history
-  (`Super+V`), OSD, pure-Rust PipeWire/PulseAudio mixer, and NetworkManager /
-  BlueZ D-Bus clients.
-- **Apps:** Onyx (terminal), Lattice (file manager + desktop icons), Refract
-  (22-page settings), Beryl (notes), and Quartz (task manager).
-- **Login:** `crystal-greeter` (display manager with fast user switching).
-- **App discovery:** `crystal-ui/src/apps.rs` already scans
-  `~/.local/share/flatpak/exports/share/applications` and
-  `/var/lib/flatpak/exports/share/applications`.
+> **Distro assumption:** the target distribution ships **Bazaar**
+> (GTK4/libadwaita Flatpak software center) for app installation. Crystal does
+> not build its own app store, but it must give Flatpak apps working portals,
+> Polkit, and a keyring.
 
 ---
 
-## Flatpak & Bazaar Readiness
+## Current Baseline
 
-Bazaar and every sandboxed Flatpak app installed through it depend on these
-desktop services.
+Already implemented (as of `f7ead97`, 2026-11-30):
 
-- [x] **Session service policy (`session/crystal-session`)**
-  - Remove `GTK_USE_PORTAL=0` and stop masking `flatpak-portal.service`,
-    `flatpak-session-helper.service`, `flatpak-oci-authenticator.service`, and
-    `xdg-document-portal.service` for sessions using Bazaar/Flatpak
-    (`xdg-desktop-portal`, `xdg-desktop-portal-gtk`, `xdg-permission-store`,
-    and `gvfs-daemon` are already allowed).
-  - Keep them **socket-/D-Bus-activated on demand** so idle sessions still
-    maintain zero wakeups.
-- [x] **XDG Desktop Portals (`xdg-desktop-portal`)**
-  - Implemented `org.freedesktop.impl.portal.desktop.crystal` in
-    `crystal-shell` (`portal.rs`) covering `Settings`, `FileChooser`,
-    `OpenURI`, `Notification`, `Inhibit`, `GlobalShortcuts`, `Screenshot`, and
-    `ScreenCast`.
-  - Shipped `session/crystal.portal` and `session/crystal-portals.conf`
-    routing `default=crystal;gtk`.
-- [x] **Graphical Polkit Authentication Agent (`org.freedesktop.PolicyKit1`)**
-  - Registered `/org/crystal/PolkitAgent` in `crystal-shell` (`polkit.rs`)
-    rendering a Crystal Glass authentication modal over the compositor scrim
-    and verifying credentials via `polkit-agent-helper-1`.
-- [ ] **Secret Service / Keyring (`org.freedesktop.secrets`)**
-  - Provide or integrate a standards-compliant keyring (`oo7` /
-    `gnome-keyring-daemon` unlocked via PAM on login) so Bazaar/Flathub apps
-    (browsers, chat, mail, VS Code, Nextcloud) and Refract Wi-Fi profiles can
-    store credentials securely.
-- [x] **Live Flatpak app refresh**
-  - Watches XDG and Flatpak export directories on one inotify descriptor in
-    `crystal-shell` so apps installed or removed in Bazaar appear/disappear
-    immediately in Start and the taskbar without restarting `crystal-shell`.
-
----
-
-## Multi-Monitor, Real HiDPI & Display Pipeline
-
-- [ ] **Multi-monitor DRM/KMS (`crates/crystal-comp/src/drm/mod.rs`)**
-  - Replace single-output selection (`outputs.into_iter().next()`) with dynamic
-    multi-output management (internal panel + HDMI/DP/USB-C docks).
-  - Support display hotplug (udev/DRM events), independent refresh rates,
-    extend/mirror/single modes, rotation/transforms, and persistent per-setup
-    display profiles in `config.json` + Refract › Displays.
-  - Per-output workspaces, floating/tiling bounds, and taskbar placement.
-- [ ] **Gaming & Multi-GPU**
-  - Variable Refresh Rate (VRR / FreeSync / G-Sync) per output.
-  - `wp_tearing_control_v1` (async page flips for fullscreen games).
-  - Hybrid / multi-GPU (PRIME / Optimus) dma-buf import and scan-out fallback.
+- **Compositor (`crystal-comp`):** Rust Wayland server; DRM/KMS with Vulkan
+  compositing, `zwp_linux_dmabuf_v1`, explicit sync
+  (`wp_linux_drm_syncobj_manager_v1`), a software fallback, and a hardware
+  cursor plane. Also implements fractional scaling, viewporter, presentation
+  time, pointer constraints and relative pointer, idle and shortcuts
+  inhibitors, primary selection, cursor shape, xdg-activation, xdg-decoration,
+  xdg-dialog, toplevel drag and icon, single-pixel buffers, and
+  `wp_color_management_v1`.
+- **Display:** fractional output scaling, Night Light, ICC calibration, and HDR
+  output (16F compose + PQ encode).
+- **Input:** full XKB layouts with per-window layout switching; touchpad
+  two-finger scrolling and tap-to-click.
+- **Window management:** dwindle tiling with a floating toggle, edge snapping,
+  workspaces 1–9, phone layout (`< 640px`), a PAM lock screen, and a
+  Crystal accessibility broker (`crystal_a11y_v1`).
+- **Shell (`crystal-shell`):** floating taskbar, Start (All apps, pins, file
+  search), Quick Settings, notifications with Do Not Disturb,
+  `StatusNotifierItem`/`dbusmenu` tray, text clipboard history (`Super+V`),
+  OSD, a PipeWire/PulseAudio mixer, and NetworkManager/BlueZ clients.
+- **Flatpak integration:** session service policy that allows portals on
+  demand; a `crystal` portal backend (`Settings`, `FileChooser`, `OpenURI`,
+  `Notification`, `Inhibit`, `GlobalShortcuts`, `Screenshot`, `ScreenCast`);
+  a graphical Polkit agent; and live app refresh through inotify.
+- **Text:** complex-script shaping, BiDi, and colour emoji in
+  `crystal-renderer`.
+- **Apps:** Onyx (terminal), Lattice (files and desktop icons), Refract
+  (settings), Beryl (notes), and Quartz (task manager).
+- **Login:** `crystal-greeter` with PAM session workers, fast user switching,
+  and a fade handoff into the session.
 
 ---
 
-## App Compatibility, Input & Internationalization
+## Flatpak & App Platform
 
-- [ ] **XWayland Integration**
-  - Spawn rootless `Xwayland` on demand (socket-activated to preserve zero idle
-    cost when unused) and bridge X11 windows, clipboard, DnD, and cursor shape
-    into `crystal-comp`.
-  - Unlocks Steam, older Wine/Proton games, and legacy X11 Flatpaks from
-    Bazaar.
-- [ ] **Input Method Editors (IME)**
-  - Upgrade `zwp_text_input_manager_v3` in `inner.rs` from a compatibility stub
-    to a real IME bridge (`zwp_input_method_v2` / IBus / Fcitx5) for CJK and
-    complex script input.
-- [x] **Complex Text Shaping, BiDi & Emoji (`crystal-renderer/src/font.rs`)**
-  - Add complex script shaping (Arabic, Indic, Thai, combining marks), RTL/BiDi
-    layout, color emoji (`COLRv1`/`CBDT`), and multi-font fallback chains.
-- [ ] **Touchscreen, Stylus & Gestures**
-  - Complete `wl_touch` routing (`inner.rs`) for multi-touch screens and the
-    phone/tablet layout.
-  - Add `zwp_tablet_v2` for stylus/drawing tablets (pressure, tilt, proximity).
-  - Add 3-/4-finger touchpad gestures (workspace swipe, overview pinch).
-  - Add an on-screen virtual keyboard for touch/2-in-1/phone sessions.
+- [ ] **Secret Service / keyring (`org.freedesktop.secrets`)**
+  - `crystal-session` still masks `gnome-keyring-daemon`. Ship or integrate a
+    keyring (`oo7` or `gnome-keyring-daemon`) unlocked by PAM at login, so
+    browsers, mail and chat clients, VS Code, Nextcloud, and Refract Wi-Fi
+    profiles keep their credentials.
+  - Add the `org.freedesktop.portal.Secret` backend for sandboxed apps.
+- [x] **Remaining portals**
+  - Implemented `Access`, `Background` (autostart), `Account`, `Wallpaper`,
+    `Print`, `Email`, `Location`, `Camera`, `RemoteDesktop`, `InputCapture`,
+    `Clipboard`, and `DynamicLauncher` in `crystal-shell` (`portal.rs`), with a
+    Crystal Glass permission dialog (`AccessDialog`) and expanded portal
+    permission management in Refract › Privacy & Security (`xdg-permission-store`).
+- [x] **`wp_security_context_v1`**
+  - Implemented `wp_security_context_manager_v1` and `wp_security_context_v1`
+    in `crystal-comp` (`inner.rs`) so Flatpak can tag sandboxed clients and
+    have privileged globals refused to them.
+- [x] **XDG autostart and session startup**
+  - Implemented XDG autostart discovery, filtering (`OnlyShowIn`, `NotShowIn`,
+    `Hidden`, `X-GNOME-Autostart-enabled`, `TryExec`), and launching in
+    `crystal-ui::autostart` + `crystal-shell`, plus a **Startup Apps** page in
+    Refract.
 
 ---
 
-## Desktop Shell, Workflow & Accessibility
+## Multi-Monitor & Display
 
-- [ ] **Desktop Window Switcher (`Alt+Tab`) & Workspace Overview**
-  - Implement a desktop `Alt+Tab` switcher with live window thumbnails
-    (`Super+Tab` is currently phone-only).
-  - Add a Mission Control / Overview mode showing all windows and workspaces at
-    a glance with drag-between-workspaces.
-- [ ] **Screenshots, Screen Recording & Remote Desktop**
-  - Built-in interactive screenshot/snipping tool (region, window, full screen,
-    delay, copy-to-clipboard, save, basic annotation).
-  - Screen recording backed by `ext-image-copy-capture` / PipeWire screencast.
-  - Remote desktop support (RDP/VNC server or `gnome-remote-desktop` /
-    `wayvnc`-compatible capture protocol).
-- [ ] **Shell & Notification Depth**
-  - **MPRIS media controls** in Quick Settings and the lock screen.
-  - **Calendar / agenda popover** on the taskbar clock.
-  - **Rich notifications:** action buttons, inline replies, and image previews
-    (currently text-only).
-  - **Rich clipboard history:** support images and copied files in
-    `crystal-shell/src/clipboard.rs` (currently text-only).
-  - **Protocol completeness:** `ext_session_lock_v1`, `ext_idle_notify_v1`, and
-    (if third-party bars/widgets are desired) `wlr-layer-shell`.
-- [ ] **Mainstream Accessibility (AT-SPI2 & Vision/Motor Aids)**
-  - Bridge or coexist with **AT-SPI2** (`NO_AT_BRIDGE=1` is currently forced in
-    `crystal-session`) so screen readers work with third-party GTK, Qt,
-    Firefox, Chromium, and Electron apps alongside `crystal_a11y_v1`.
-  - Add compositor-level screen magnifier/zoom, colorblind filters, and
-    sticky/slow/bounce keys in Refract › Accessibility.
+- [ ] **Multiple outputs (`crates/crystal-comp/src/drm/mod.rs`)**
+  - Replace the single-output choice (`outputs.into_iter().next()`) with
+    multi-output management: internal panel plus HDMI, DisplayPort, and USB-C
+    docks.
+  - Hotplug through udev/DRM events, independent refresh rates and scales,
+    extend, mirror, and single-display modes, rotation, and saved profiles per
+    monitor set in `config.json` and Refract › Displays.
+  - Per-output workspaces, tiling bounds, and taskbar placement. Windows move
+    back to their monitor when it returns.
+  - Lid-closed docked mode (no suspend while an external monitor is attached).
+- [ ] **Gaming & multi-GPU**
+  - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
+  - `wp_tearing_control_v1` for async page flips in fullscreen games.
+  - Direct scan-out of fullscreen client buffers.
+  - `wp_content_type_v1` to pick refresh and scan-out policy for video and
+    games.
+  - Hybrid GPU (PRIME / Optimus): import buffers from the second GPU and
+    launch apps on it ("Launch using dedicated GPU" in Start).
+
+---
+
+## App Compatibility & Input
+
+- [ ] **XWayland**
+  - Start rootless `Xwayland` on first X11 connection (socket-activated, no
+    idle cost when unused). Bridge windows, clipboard, drag-and-drop, cursors,
+    and scaling for X11 clients.
+  - Needed for Steam, many Wine/Proton games, and older X11 Flatpaks.
+- [ ] **Input methods**
+  - `zwp_text_input_manager_v3` is a compatibility stub. Add
+    `zwp_input_method_v2` and an IBus / Fcitx5 bridge for CJK and other
+    composed input, with a candidate popup.
+  - An emoji and symbol picker (`Super+.`, like Windows and macOS).
+- [ ] **Touch, stylus & gestures**
+  - Finish `wl_touch` routing (`inner.rs` rejects unsupported touch requests)
+    for touchscreens and the phone layout.
+  - `zwp_tablet_v2` for drawing tablets (pressure, tilt, proximity, pad
+    buttons) with mapping to one output.
+  - Three- and four-finger touchpad gestures: workspace swipe, overview, and
+    `zwp_pointer_gestures_v1` for apps (pinch zoom in image viewers and
+    browsers).
+  - An on-screen keyboard for touch, 2-in-1, and phone sessions
+    (`zwp_virtual_keyboard_v1` / input-method).
+- [ ] **Clipboard and window protocols for third-party tools**
+  - `ext_data_control_v1` (clipboard managers, password managers).
+  - `ext_foreign_toplevel_list_v1` (third-party docks and switchers).
+  - `wp_alpha_modifier_v1`, `xdg_toplevel_tag_v1`, and `xdg_system_bell_v1`.
+
+---
+
+## Window Management & Workflow
+
+- [ ] **Window switcher and overview**
+  - Desktop `Alt+Tab` with live thumbnails (`Super+Tab` is phone-only today).
+  - An overview (GNOME Activities / macOS Mission Control / Windows Task
+    View) with all windows and workspaces, drag between workspaces, and search.
+- [ ] **Window placement controls**
+  - Snap layouts on hovering the maximize button (Windows 11) and quarter
+    tiling.
+  - Always on top, Picture-in-Picture for video, and show desktop.
+  - Window rules: per-app workspace, size, position, floating, and opacity.
+  - Restore window positions and workspaces after logout (session restore,
+    `xdg-session-management`).
+- [ ] **Hot corners and shortcuts**
+  - Configurable hot corners and a keyboard shortcuts editor in Refract with
+    conflict detection.
+
+---
+
+## Shell & Notifications
+
+- [ ] **Media and calendar**
+  - MPRIS media controls in Quick Settings, the lock screen, and the
+    notification area.
+  - Calendar and agenda popover on the taskbar clock (CalDAV, or
+    Evolution Data Server for compatibility).
+  - Weather, world clocks, and a timer/alarm, like the Windows and GNOME panels.
+- [ ] **Richer notifications**
+  - Action buttons (`ActionInvoked`), inline replies, image previews
+    (`image-data`), urgency, progress, and grouping per app. They are
+    text-only now.
+  - Notification history that survives a shell restart.
+- [ ] **Richer clipboard history**
+  - Images and copied files in `crystal-shell/src/clipboard.rs` (text-only
+    today), pinned entries, and clearing items that password managers flag.
+- [ ] **Screenshots, recording & remote desktop**
+  - The portal `Screenshot` and `ScreenCast` paths exist. Add the user-facing
+    tool: region, window, and full-screen capture with delay, copy, save, and
+    basic annotation on `Print`.
+  - Screen recording to a file (PipeWire stream plus encoder) with a stop
+    button in the taskbar.
+  - `ext_image_copy_capture_v1` for third-party capture tools.
+  - Remote desktop (RDP server through the `RemoteDesktop` portal).
+- [ ] **Colour picker**
+  - A screen colour picker exposed through the `Screenshot.PickColor` portal.
+- [ ] **Phone integration**
+  - KDE Connect / GSConnect compatibility (notifications, file send,
+    clipboard sync, media control), or document a supported third-party app.
+
+---
+
+## Accessibility
+
+- [ ] **AT-SPI2**
+  - `crystal-session` forces `NO_AT_BRIDGE=1`. Bridge to or run beside
+    AT-SPI2 so Orca and other screen readers work with GTK, Qt, Firefox,
+    Chromium, and Electron apps alongside `crystal_a11y_v1`.
+- [ ] **Vision aids**
+  - Compositor-level magnifier and full-screen zoom.
+  - Colour filters (colour-blindness correction, greyscale, inversion).
+  - Larger cursor and text size options that apply to third-party toolkits
+    (GTK/Qt settings via the portal).
+- [ ] **Motor aids**
+  - Sticky, slow, and bounce keys. Refract stores a `sticky_keys` flag, but
+    the compositor does not act on it.
+  - Mouse keys, click assist (dwell click), and visual alerts for the bell.
+
+---
+
+## Security & Hardware
+
+- [ ] **Administrator prompts through Polkit**
+  - The Polkit agent exists. Move Refract's account, printer, power, and
+    disk-password changes off `sudo -S` (`crystal-refract/src/admin.rs`,
+    `updates.rs`) to Polkit actions with a shipped `.policy` file.
+- [ ] **Biometrics and smart cards**
+  - Fingerprint login and unlock through `fprintd`, with enrolment in
+    Refract › Users.
+  - Smart card / FIDO2 PAM support in the greeter and lock screen.
+- [ ] **Firmware and devices**
+  - Firmware updates through `fwupd`, in Refract › Updates.
+  - Thunderbolt / USB4 device authorization (`boltd`).
+  - Per-device battery levels for Bluetooth peripherals in Quick Settings.
+- [ ] **Session lock and idle protocols**
+  - `ext_session_lock_v1` and `ext_idle_notify_v1`, so third-party lockers
+    and idle tools work. Crystal's own lock screen stays the default.
+- [ ] **Location and time**
+  - Automatic timezone and Night Light schedule from GeoClue.
+
+---
+
+## System & Data
+
+- [ ] **Backup and restore**
+  - Scheduled home backups (Btrfs/Snapper snapshots or restic) with restore in
+    Lattice, like Time Machine and File History.
+- [ ] **Parental controls and screen time**
+  - App limits and usage time per user (`malcontent`-compatible).
+- [ ] **Crash reporting**
+  - Notify on crashed apps and collect `coredumpctl` traces for Crystal's own
+    processes.
 
 ---
 
 ## System Administration Follow-ups
 
-The section is done (Refract accounts, enterprise and hidden Wi-Fi, disk
-encryption, permission records, printing and scanning, power policy;
-Lattice drives, phones, network shares, thumbnails, and archives;
-recommended Flathub apps; Start file search; theme export; and
-`crystal-greeter` replacing greetd, with fast user switching). Left over:
+Refract accounts, Wi-Fi, encryption, permissions, printing and scanning, power
+policy, Lattice drives, phones, shares, thumbnails, archives, recommended
+Flathub apps, Start file search, theme export, and `crystal-greeter` are done.
+Left over:
 
-- [ ] **Guest sessions:** Refract's Guest user switch is stored, but the
-  greeter offers no guest account (a throwaway user with a tmpfs home).
+- [ ] **Guest sessions:** Refract stores the Guest switch, but the greeter
+  offers no guest account (a throwaway user with a tmpfs home).
 - [ ] **Live print queue:** the Printers page reads CUPS when it opens and
-  after each change; a CUPS D-Bus notifier subscription would update it
-  while a document prints.
-- [ ] **SMB and WebDAV without GVFS:** they mount through `gio mount` and
-  need the GVFS backends (`gvfs-smb`, `gvfs-dav`); SFTP uses sshfs.
-- [ ] **Administrator prompts:** account, printer, power, and disk-password
-  changes ask for the password through `sudo -S`; they move to the Polkit
-  agent once it exists (Flatpak & Bazaar Readiness).
+  after each change. A CUPS D-Bus notifier subscription would update it while
+  a document prints.
+- [ ] **SMB and WebDAV without GVFS:** they mount through `gio mount` and need
+  the GVFS backends (`gvfs-smb`, `gvfs-dav`). SFTP uses sshfs.
 
 ---
 
-## 1.0 Release Gates & Verification
+## 1.0 Release Gates
 
-Before tagging **1.0.0**, all of the following must pass:
+Before tagging **1.0.0**, all of these must pass:
 
-1. **Energy & Memory Budgets:** Idle compositor + shell remain at ~0 wakeups
-   (socket/D-Bus activation only for portals, XWayland, and keyring) and within
-   the documented resident memory ceiling.
-2. **Bazaar & Flathub Smoke Suite:** Fresh install of Bazaar, installing and
-   running GTK4, Qt6, Electron, and XWayland Flatpaks, verifying file chooser,
-   URL open, screen sharing, Polkit prompt, keyring persistence, and adaptive
-   light/dark theme sync.
-3. **Hardware Matrix:** Multi-monitor hotplug, fractional scaling (125%/150%),
-   suspend/resume, VT switching, Bluetooth audio profiles, Wi-Fi join, and
-   Vulkan + software fallback verified on Intel, AMD, and NVIDIA/nouveau or
-   NVK.
-4. **Workspace Checks:** `cargo fmt`, `cargo test --workspace --all-targets`,
+1. **Energy and memory:** an idle compositor and shell make zero wakeups
+   (portals, XWayland, and keyring start only on demand) and stay within the
+   documented resident memory ceiling.
+2. **Bazaar and Flathub smoke suite:** install Bazaar, then install and run
+   GTK4, Qt6, Electron, and X11 Flatpaks. Check the file chooser, opening URLs,
+   screen sharing, the Polkit prompt, keyring persistence, and theme sync.
+3. **Hardware matrix:** multi-monitor hotplug, fractional scaling (125% and
+   150%), suspend and resume, VT switching, Bluetooth audio profiles, Wi-Fi
+   join, touchscreen, and Vulkan plus software fallback on Intel, AMD, and
+   NVIDIA (proprietary and NVK).
+4. **Accessibility:** Orca reads Crystal apps and a GTK and a Qt app;
+   every shell surface works by keyboard alone.
+5. **Workspace checks:** `cargo fmt`, `cargo test --workspace --all-targets`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
-   `crystal-acceptance --audit-lock`, and portability tests all green.
+   `crystal-acceptance --audit-lock`, and the portability tests are green.

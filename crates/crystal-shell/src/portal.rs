@@ -46,6 +46,18 @@ const IFACE_INHIBIT: &str = "org.freedesktop.impl.portal.Inhibit";
 const IFACE_GLOBAL_SHORTCUTS: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
 const IFACE_SCREENSHOT: &str = "org.freedesktop.impl.portal.Screenshot";
 const IFACE_SCREENCAST: &str = "org.freedesktop.impl.portal.ScreenCast";
+const IFACE_ACCESS: &str = "org.freedesktop.impl.portal.Access";
+const IFACE_BACKGROUND: &str = "org.freedesktop.impl.portal.Background";
+const IFACE_ACCOUNT: &str = "org.freedesktop.impl.portal.Account";
+const IFACE_WALLPAPER: &str = "org.freedesktop.impl.portal.Wallpaper";
+const IFACE_PRINT: &str = "org.freedesktop.impl.portal.Print";
+const IFACE_EMAIL: &str = "org.freedesktop.impl.portal.Email";
+const IFACE_LOCATION: &str = "org.freedesktop.impl.portal.Location";
+const IFACE_CAMERA: &str = "org.freedesktop.impl.portal.Camera";
+const IFACE_REMOTE_DESKTOP: &str = "org.freedesktop.impl.portal.RemoteDesktop";
+const IFACE_INPUT_CAPTURE: &str = "org.freedesktop.impl.portal.InputCapture";
+const IFACE_CLIPBOARD: &str = "org.freedesktop.impl.portal.Clipboard";
+const IFACE_DYNAMIC_LAUNCHER: &str = "org.freedesktop.impl.portal.DynamicLauncher";
 const IFACE_REQUEST: &str = "org.freedesktop.impl.portal.Request";
 const IFACE_SESSION: &str = "org.freedesktop.impl.portal.Session";
 
@@ -88,6 +100,19 @@ pub struct ScreenCastRequest {
     pub app_id: String,
 }
 
+/// Request sent to `crystal-shell` to show a Crystal Glass portal permission
+/// confirmation dialog (`Access`, `Location`, `Camera`, `RemoteDesktop`,
+/// `InputCapture`, `DynamicLauncher`).
+#[derive(Clone, Debug)]
+pub struct AccessRequest {
+    pub handle: String,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+    pub grant_label: String,
+    pub deny_label: String,
+}
+
 /// Events delivered from the portal D-Bus thread to `crystal-shell`.
 #[derive(Clone, Debug)]
 pub enum PortalEvent {
@@ -96,6 +121,8 @@ pub enum PortalEvent {
         handle: String,
     },
     ConfirmScreenCast(ScreenCastRequest),
+    ConfirmAccess(AccessRequest),
+    SetWallpaper(PathBuf),
     AddNotification {
         app_id: String,
         id: String,
@@ -132,6 +159,10 @@ enum PortalCommand {
         approved: bool,
         output_size: (u32, u32),
     },
+    AccessDecision {
+        handle: String,
+        approved: bool,
+    },
     CaptureDone {
         id: u32,
         width: u32,
@@ -150,6 +181,8 @@ pub enum PortalDialogMsg {
     File(FileChooserMsg),
     ScreenCastAllow,
     ScreenCastDeny,
+    AccessGrant,
+    AccessDeny,
 }
 
 /// Active modal dialog owned by `crystal-shell` on behalf of a portal request.
@@ -164,6 +197,7 @@ pub enum PortalDialog {
         handle: String,
         app_id: String,
     },
+    Access(AccessRequest),
 }
 
 impl PortalDialog {
@@ -193,9 +227,14 @@ impl PortalDialog {
         }
     }
 
+    pub fn from_access_request(req: AccessRequest) -> Self {
+        Self::Access(req)
+    }
+
     pub fn handle(&self) -> &str {
         match self {
             Self::FileChooser { handle, .. } | Self::ScreenCast { handle, .. } => handle,
+            Self::Access(req) => &req.handle,
         }
     }
 
@@ -227,6 +266,17 @@ impl PortalDialog {
                 },
                 Key::Enter => DialogOutcome::ScreenCast {
                     handle: handle.clone(),
+                    approved: true,
+                },
+                _ => DialogOutcome::Unchanged,
+            },
+            Self::Access(req) => match event.key {
+                Key::Escape => DialogOutcome::Access {
+                    handle: req.handle.clone(),
+                    approved: false,
+                },
+                Key::Enter => DialogOutcome::Access {
+                    handle: req.handle.clone(),
                     approved: true,
                 },
                 _ => DialogOutcome::Unchanged,
@@ -352,6 +402,14 @@ impl PortalDialog {
                     approved: false,
                 }
             }
+            (Self::Access(req), PortalDialogMsg::AccessGrant) => DialogOutcome::Access {
+                handle: req.handle.clone(),
+                approved: true,
+            },
+            (Self::Access(req), PortalDialogMsg::AccessDeny) => DialogOutcome::Access {
+                handle: req.handle.clone(),
+                approved: false,
+            },
             _ => DialogOutcome::Unchanged,
         }
     }
@@ -479,6 +537,79 @@ impl PortalDialog {
                 .width_px(viewport.width)
                 .height_px(viewport.height)
             }
+            Self::Access(req) => {
+                let mut rows: Vec<Node<M>> = vec![
+                    Node::row(
+                        Row::new(vec![
+                            Node::icon(
+                                Icon::new(IconName::ShieldHalved)
+                                    .with_size(20.0)
+                                    .with_color(ColorToken::Accent),
+                            ),
+                            Node::label(Label::new(&req.title).with_style(TextStyle::title())),
+                        ])
+                        .with_gap(10.0)
+                        .with_align(Align::Center),
+                    )
+                    .fill_width(),
+                ];
+                if !req.subtitle.is_empty() {
+                    rows.push(
+                        Node::label(
+                            Label::new(&req.subtitle)
+                                .with_style(TextStyle::body())
+                                .wrap(None),
+                        )
+                        .fill_width(),
+                    );
+                }
+                if !req.body.is_empty() {
+                    rows.push(
+                        Node::label(
+                            Label::new(&req.body)
+                                .with_style(TextStyle::caption())
+                                .with_color(ColorToken::Text2)
+                                .wrap(None),
+                        )
+                        .fill_width(),
+                    );
+                }
+                rows.push(
+                    Node::row(
+                        Row::new(vec![
+                            Node::button(
+                                Button::new(&req.deny_label)
+                                    .on_click(M::from(PortalDialogMsg::AccessDeny)),
+                            ),
+                            Node::button(
+                                Button::new(&req.grant_label)
+                                    .primary()
+                                    .on_click(M::from(PortalDialogMsg::AccessGrant)),
+                            ),
+                        ])
+                        .with_gap(10.0)
+                        .with_justify(Justify::End)
+                        .with_align(Align::Center),
+                    )
+                    .fill_width(),
+                );
+                let card_width =
+                    (SCREENCAST_MODAL_WIDTH as f32).min((viewport.width - 32.0).max(260.0));
+                let card = Node::panel_box(
+                    PanelBox::new(Node::column(Column::new(rows).with_gap(14.0)).fill_width())
+                        .with_glass(WidgetGlass::Glass { floating: true })
+                        .with_radii(Radii::uniform(16.0))
+                        .with_padding(Insets::all(20.0)),
+                )
+                .width_px(card_width);
+                Node::column(
+                    Column::new(vec![card])
+                        .with_align(Align::Center)
+                        .with_justify(Justify::Center),
+                )
+                .width_px(viewport.width)
+                .height_px(viewport.height)
+            }
         }
     }
 }
@@ -522,6 +653,10 @@ pub enum DialogOutcome {
         paths: Option<Vec<PathBuf>>,
     },
     ScreenCast {
+        handle: String,
+        approved: bool,
+    },
+    Access {
         handle: String,
         approved: bool,
     },
@@ -603,6 +738,13 @@ impl Portal {
         self.portal_waker.wake();
     }
 
+    pub fn finish_access(&self, handle: String, approved: bool) {
+        let _ = self
+            .cmd_tx
+            .send(PortalCommand::AccessDecision { handle, approved });
+        self.portal_waker.wake();
+    }
+
     pub fn finish_capture(&self, id: u32, width: u32, height: u32, status: u32) {
         let _ = self.cmd_tx.send(PortalCommand::CaptureDone {
             id,
@@ -637,9 +779,22 @@ struct ScreenCastSession {
     node_id: Option<u32>,
 }
 
+struct PendingAccess {
+    call: Message,
+    on_grant: AccessAction,
+}
+
+enum AccessAction {
+    Empty,
+    RemoteDesktop { devices: u32 },
+    InputCapture,
+    DynamicLauncher { name: String, token: String },
+}
+
 struct PortalState {
     pending_file_choosers: HashMap<String, Message>,
     pending_screencasts: HashMap<String, (String, Message)>, // handle -> (session_handle, call)
+    pending_access: HashMap<String, PendingAccess>,
     pending_captures: HashMap<u32, PendingCapture>,
     next_capture_id: u32,
     inhibitors: HashMap<String, u32>, // handle -> flags
@@ -648,7 +803,9 @@ struct PortalState {
     shortcut_lookup: HashMap<u32, (String, String)>,     // comp_id -> (session_handle, shortcut_id)
     next_shortcut_id: u32,
     screencast_sessions: HashMap<String, ScreenCastSession>,
+    remote_desktop_devices: HashMap<String, u32>,
     next_screencast_node: u32,
+    next_launcher_token: u32,
 }
 
 impl PortalState {
@@ -656,6 +813,7 @@ impl PortalState {
         Self {
             pending_file_choosers: HashMap::new(),
             pending_screencasts: HashMap::new(),
+            pending_access: HashMap::new(),
             pending_captures: HashMap::new(),
             next_capture_id: 1,
             inhibitors: HashMap::new(),
@@ -664,7 +822,9 @@ impl PortalState {
             shortcut_lookup: HashMap::new(),
             next_shortcut_id: 1,
             screencast_sessions: HashMap::new(),
+            remote_desktop_devices: HashMap::new(),
             next_screencast_node: 1000,
+            next_launcher_token: 1,
         }
     }
 
@@ -834,6 +994,31 @@ fn handle_command(bus: &mut Bus, state: &mut PortalState, cmd: PortalCommand) {
                 let _ = bus.reply(&call, &[Value::U32(RESPONSE_OK), results]);
             }
         }
+        PortalCommand::AccessDecision { handle, approved } => {
+            if let Some(pending) = state.pending_access.remove(&handle) {
+                if !approved {
+                    let _ = bus.reply(
+                        &pending.call,
+                        &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+                    );
+                    return;
+                }
+                let results = match pending.on_grant {
+                    AccessAction::Empty => Value::properties([]),
+                    AccessAction::RemoteDesktop { devices } => {
+                        Value::properties([("devices", Value::U32(devices))])
+                    }
+                    AccessAction::InputCapture => {
+                        Value::properties([("capabilities", Value::U32(3))])
+                    }
+                    AccessAction::DynamicLauncher { name, token } => Value::properties([
+                        ("name", Value::str(name)),
+                        ("token", Value::str(token)),
+                    ]),
+                };
+                let _ = bus.reply(&pending.call, &[Value::U32(RESPONSE_OK), results]);
+            }
+        }
         PortalCommand::CaptureDone {
             id,
             width,
@@ -932,6 +1117,16 @@ fn handle_call(
         if let Some((_, pending)) = state.pending_screencasts.remove(&handle) {
             let _ = bus.reply(
                 &pending,
+                &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+            );
+            let _ = event_tx.send(PortalEvent::CloseDialog {
+                handle: handle.clone(),
+            });
+            shell_waker.wake();
+        }
+        if let Some(pending) = state.pending_access.remove(&handle) {
+            let _ = bus.reply(
+                &pending.call,
                 &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
             );
             let _ = event_tx.send(PortalEvent::CloseDialog {
@@ -1372,6 +1567,438 @@ fn handle_call(
             Ok(())
         }
 
+        // ---- Access ----
+        (IFACE_ACCESS, "AccessDialog") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let title = call
+                .args
+                .get(3)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Permission Request")
+                .to_owned();
+            let subtitle = call
+                .args
+                .get(4)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let body = call
+                .args
+                .get(5)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let options = call.args.get(6);
+            let grant_label = options
+                .and_then(|o| o.get("grant_label"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Allow")
+                .to_owned();
+            let deny_label = options
+                .and_then(|o| o.get("deny_label"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Deny")
+                .to_owned();
+            queue_access(
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title,
+                    subtitle,
+                    body,
+                    grant_label,
+                    deny_label,
+                },
+                AccessAction::Empty,
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
+        }
+
+        // ---- Background / Autostart ----
+        (IFACE_BACKGROUND, "GetAppState") => bus.reply(
+            call,
+            &[Value::Dict {
+                key: "s".into(),
+                value: "v".into(),
+                entries: Vec::new(),
+            }],
+        ),
+        (IFACE_BACKGROUND, "NotifyBackground") => {
+            let app_id = call
+                .args
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let name = call
+                .args
+                .get(2)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&app_id)
+                .to_owned();
+            let _ = event_tx.send(PortalEvent::AddNotification {
+                app_id: app_id.clone(),
+                id: format!("bg-{app_id}"),
+                title: format!("{name} is running in the background"),
+                body: "Manage background permissions in Refract › Privacy & Security.".into(),
+            });
+            shell_waker.wake();
+            bus.reply(
+                call,
+                &[
+                    Value::U32(RESPONSE_OK),
+                    Value::properties([("result", Value::U32(2))]),
+                ],
+            )
+        }
+        (IFACE_BACKGROUND, "EnableAutostart") => {
+            let app_id = call.args.first().and_then(Value::as_str).unwrap_or("");
+            let enable = call.args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            let commandline: Vec<String> = call
+                .args
+                .get(2)
+                .map(|v| {
+                    v.items()
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ok = if !app_id.is_empty() && !commandline.is_empty() {
+                crystal_ui::autostart::write_user_entry(app_id, app_id, &commandline, enable)
+                    .is_ok()
+            } else if !app_id.is_empty() {
+                crystal_ui::autostart::set_enabled(app_id, enable).is_ok()
+            } else {
+                false
+            };
+            bus.reply(call, &[Value::Bool(ok && enable)])
+        }
+
+        // ---- Account ----
+        (IFACE_ACCOUNT, "GetUserInformation") => {
+            let (id, name, image) = current_user_info();
+            let mut props = vec![("id", Value::str(id)), ("name", Value::str(name))];
+            if let Some(uri) = image {
+                props.push(("image", Value::str(uri)));
+            }
+            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties(props)])
+        }
+
+        // ---- Wallpaper ----
+        (IFACE_WALLPAPER, "SetWallpaperURI") => {
+            let uri = call.args.get(3).and_then(Value::as_str).unwrap_or("");
+            let code = if let Some(path) = file_uri_to_path(uri).filter(|p| p.is_file()) {
+                let _ = event_tx.send(PortalEvent::SetWallpaper(path));
+                shell_waker.wake();
+                RESPONSE_OK
+            } else {
+                RESPONSE_OTHER
+            };
+            bus.reply(call, &[Value::U32(code), Value::properties([])])
+        }
+
+        // ---- Print ----
+        (IFACE_PRINT, "PreparePrint") => {
+            let results = Value::properties([
+                ("settings", Value::properties([])),
+                ("page-setup", Value::properties([])),
+                ("token", Value::U32(1)),
+            ]);
+            bus.reply(call, &[Value::U32(RESPONSE_OK), results])
+        }
+        (IFACE_PRINT, "Print") => {
+            let fd_idx = call
+                .args
+                .get(4)
+                .and_then(|v| match v {
+                    Value::Fd(i) => Some(*i as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let ok = fds
+                .get(fd_idx)
+                .and_then(|fd| crystal_sys::fs::fd_path(fd.as_fd()).ok())
+                .is_some_and(|path| spawn_detached("lp", &[&path.to_string_lossy()]));
+            let code = if ok { RESPONSE_OK } else { RESPONSE_OTHER };
+            bus.reply(call, &[Value::U32(code), Value::properties([])])
+        }
+
+        // ---- Email ----
+        (IFACE_EMAIL, "ComposeEmail") => {
+            let options = call.args.get(3);
+            let mailto = build_mailto_uri(options);
+            let code = if spawn_detached("xdg-open", &[&mailto]) {
+                RESPONSE_OK
+            } else {
+                RESPONSE_OTHER
+            };
+            bus.reply(call, &[Value::U32(code), Value::properties([])])
+        }
+
+        // ---- Location ----
+        (IFACE_LOCATION, "CreateSession") => {
+            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
+        }
+        (IFACE_LOCATION, "Start") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let app_id = call
+                .args
+                .get(2)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("An application");
+            queue_access(
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Location Access".into(),
+                    subtitle: format!("{app_id} wants to access your location."),
+                    body: "You can revoke location permissions in Refract › Privacy & Security."
+                        .into(),
+                    grant_label: "Allow".into(),
+                    deny_label: "Deny".into(),
+                },
+                AccessAction::Empty,
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
+        }
+
+        // ---- Camera ----
+        (IFACE_CAMERA, "AccessCamera") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let app_id = call
+                .args
+                .get(1)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("An application");
+            queue_access(
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Camera Access".into(),
+                    subtitle: format!("{app_id} wants to use your camera."),
+                    body: "You can revoke camera permissions in Refract › Privacy & Security."
+                        .into(),
+                    grant_label: "Allow".into(),
+                    deny_label: "Deny".into(),
+                },
+                AccessAction::Empty,
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
+        }
+
+        // ---- RemoteDesktop ----
+        (IFACE_REMOTE_DESKTOP, "CreateSession") => {
+            let session_handle = call
+                .args
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            state.remote_desktop_devices.insert(session_handle, 3);
+            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
+        }
+        (IFACE_REMOTE_DESKTOP, "SelectDevices") => {
+            let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
+            if let Some(types) = call
+                .args
+                .get(3)
+                .and_then(|o| o.get("types"))
+                .and_then(Value::as_u32)
+            {
+                state
+                    .remote_desktop_devices
+                    .insert(session_handle.to_owned(), types & 3);
+            }
+            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
+        }
+        (IFACE_REMOTE_DESKTOP, "Start") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
+            let app_id = call
+                .args
+                .get(2)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("An application");
+            let devices = state
+                .remote_desktop_devices
+                .get(session_handle)
+                .copied()
+                .unwrap_or(3);
+            queue_access(
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Remote Desktop".into(),
+                    subtitle: format!("{app_id} wants to control your pointer and keyboard."),
+                    body: "Only allow remote input control for apps you trust.".into(),
+                    grant_label: "Allow".into(),
+                    deny_label: "Deny".into(),
+                },
+                AccessAction::RemoteDesktop { devices },
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
+        }
+        (
+            IFACE_REMOTE_DESKTOP,
+            "NotifyPointerMotion"
+            | "NotifyPointerMotionAbsolute"
+            | "NotifyPointerButton"
+            | "NotifyPointerAxis"
+            | "NotifyPointerAxisDiscrete"
+            | "NotifyKeyboardKeycode"
+            | "NotifyKeyboardKeysym",
+        ) => bus.reply(call, &[]),
+
+        // ---- InputCapture ----
+        (IFACE_INPUT_CAPTURE, "CreateSession") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let app_id = call
+                .args
+                .get(2)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("An application");
+            queue_access(
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Input Capture".into(),
+                    subtitle: format!("{app_id} wants to capture keyboard and pointer input."),
+                    body: "Only allow input capture for trusted KVM/remote tools.".into(),
+                    grant_label: "Allow".into(),
+                    deny_label: "Deny".into(),
+                },
+                AccessAction::InputCapture,
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
+        }
+        (IFACE_INPUT_CAPTURE, "GetZones") => {
+            let zones = Value::Array {
+                item: "(uuii)".into(),
+                items: Vec::new(),
+            };
+            bus.reply(
+                call,
+                &[
+                    Value::U32(RESPONSE_OK),
+                    Value::properties([("zones", zones), ("zone_set", Value::U32(1))]),
+                ],
+            )
+        }
+        (IFACE_INPUT_CAPTURE, "SetPointerBarriers") => {
+            let failed = Value::Array {
+                item: "u".into(),
+                items: Vec::new(),
+            };
+            bus.reply(
+                call,
+                &[
+                    Value::U32(RESPONSE_OK),
+                    Value::properties([("failed_barriers", failed)]),
+                ],
+            )
+        }
+        (IFACE_INPUT_CAPTURE, "Enable" | "Disable" | "Release") => bus.reply(call, &[]),
+
+        // ---- Clipboard ----
+        (IFACE_CLIPBOARD, "RequestClipboard" | "SetSelection" | "SelectionWriteDone") => {
+            bus.reply(call, &[])
+        }
+
+        // ---- DynamicLauncher ----
+        (IFACE_DYNAMIC_LAUNCHER, "PrepareInstall") => {
+            let handle = call
+                .args
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let app_id = call
+                .args
+                .get(1)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("An application");
+            let name = call
+                .args
+                .get(3)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(app_id)
+                .to_owned();
+            let token = format!("crystal-launcher-{}", state.next_launcher_token);
+            state.next_launcher_token = state.next_launcher_token.wrapping_add(1).max(1);
+            queue_access(
+                state,
+                call,
+                AccessRequest {
+                    handle,
+                    title: "Create App Launcher".into(),
+                    subtitle: format!("Add “{name}” to Start?"),
+                    body: format!("Requested by {app_id}."),
+                    grant_label: "Create".into(),
+                    deny_label: "Cancel".into(),
+                },
+                AccessAction::DynamicLauncher { name, token },
+                event_tx,
+                shell_waker,
+            );
+            Ok(())
+        }
+        (IFACE_DYNAMIC_LAUNCHER, "RequestInstallToken") => {
+            let token = format!("crystal-launcher-{}", state.next_launcher_token);
+            state.next_launcher_token = state.next_launcher_token.wrapping_add(1).max(1);
+            bus.reply(call, &[Value::str(token)])
+        }
+
         _ => bus.reply_error(
             call,
             "org.freedesktop.DBus.Error.UnknownMethod",
@@ -1392,6 +2019,22 @@ fn portal_property(iface: &str, prop: &str) -> Option<Value> {
         (IFACE_SCREENCAST, "version") => Some(Value::U32(4)),
         (IFACE_SCREENCAST, "AvailableSourceTypes") => Some(Value::U32(1)),
         (IFACE_SCREENCAST, "AvailableCursorModes") => Some(Value::U32(2)),
+        (IFACE_ACCESS, "version") => Some(Value::U32(1)),
+        (IFACE_BACKGROUND, "version") => Some(Value::U32(2)),
+        (IFACE_ACCOUNT, "version") => Some(Value::U32(1)),
+        (IFACE_WALLPAPER, "version") => Some(Value::U32(1)),
+        (IFACE_PRINT, "version") => Some(Value::U32(2)),
+        (IFACE_EMAIL, "version") => Some(Value::U32(3)),
+        (IFACE_LOCATION, "version") => Some(Value::U32(1)),
+        (IFACE_CAMERA, "version") => Some(Value::U32(1)),
+        (IFACE_CAMERA, "IsCameraPresent") => Some(Value::Bool(Path::new("/dev/video0").exists())),
+        (IFACE_REMOTE_DESKTOP, "version") => Some(Value::U32(2)),
+        (IFACE_REMOTE_DESKTOP, "AvailableDeviceTypes") => Some(Value::U32(3)),
+        (IFACE_INPUT_CAPTURE, "version") => Some(Value::U32(1)),
+        (IFACE_INPUT_CAPTURE, "SupportedCapabilities") => Some(Value::U32(3)),
+        (IFACE_CLIPBOARD, "version") => Some(Value::U32(1)),
+        (IFACE_DYNAMIC_LAUNCHER, "version") => Some(Value::U32(1)),
+        (IFACE_DYNAMIC_LAUNCHER, "SupportedLauncherTypes") => Some(Value::U32(3)),
         _ => None,
     }
 }
@@ -1410,8 +2053,139 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
             ("AvailableSourceTypes", Value::U32(1)),
             ("AvailableCursorModes", Value::U32(2)),
         ],
+        IFACE_ACCESS => vec![("version", Value::U32(1))],
+        IFACE_BACKGROUND => vec![("version", Value::U32(2))],
+        IFACE_ACCOUNT => vec![("version", Value::U32(1))],
+        IFACE_WALLPAPER => vec![("version", Value::U32(1))],
+        IFACE_PRINT => vec![("version", Value::U32(2))],
+        IFACE_EMAIL => vec![("version", Value::U32(3))],
+        IFACE_LOCATION => vec![("version", Value::U32(1))],
+        IFACE_CAMERA => vec![
+            ("version", Value::U32(1)),
+            (
+                "IsCameraPresent",
+                Value::Bool(Path::new("/dev/video0").exists()),
+            ),
+        ],
+        IFACE_REMOTE_DESKTOP => vec![
+            ("version", Value::U32(2)),
+            ("AvailableDeviceTypes", Value::U32(3)),
+        ],
+        IFACE_INPUT_CAPTURE => vec![
+            ("version", Value::U32(1)),
+            ("SupportedCapabilities", Value::U32(3)),
+        ],
+        IFACE_CLIPBOARD => vec![("version", Value::U32(1))],
+        IFACE_DYNAMIC_LAUNCHER => vec![
+            ("version", Value::U32(1)),
+            ("SupportedLauncherTypes", Value::U32(3)),
+        ],
         _ => Vec::new(),
     }
+}
+
+fn queue_access(
+    state: &mut PortalState,
+    call: &Message,
+    req: AccessRequest,
+    on_grant: AccessAction,
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) {
+    state.pending_access.insert(
+        req.handle.clone(),
+        PendingAccess {
+            call: call.clone(),
+            on_grant,
+        },
+    );
+    let _ = event_tx.send(PortalEvent::ConfirmAccess(req));
+    shell_waker.wake();
+}
+
+fn current_user_info() -> (String, String, Option<String>) {
+    let username = crystal_sys::auth::current_username()
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".into());
+    let display = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|passwd| {
+            passwd.lines().find_map(|line| {
+                let mut parts = line.split(':');
+                let user = parts.next()?;
+                if user != username {
+                    return None;
+                }
+                let _pw = parts.next()?;
+                let _uid = parts.next()?;
+                let _gid = parts.next()?;
+                let gecos = parts.next()?.split(',').next()?.trim();
+                (!gecos.is_empty()).then(|| gecos.to_owned())
+            })
+        })
+        .unwrap_or_else(|| username.clone());
+    let avatar = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".face"))
+        .filter(|p| p.is_file())
+        .map(|p| path_to_file_uri(&p));
+    (username, display, avatar)
+}
+
+/// Builds an RFC 6068 `mailto:` URI from `org.freedesktop.impl.portal.Email` options.
+pub fn build_mailto_uri(options: Option<&Value>) -> String {
+    let mut recipients = Vec::new();
+    if let Some(opts) = options {
+        if let Some(addr) = opts.get("address").and_then(Value::as_str)
+            && !addr.is_empty()
+        {
+            recipients.push(addr.to_owned());
+        }
+        if let Some(addrs) = opts.get("addresses") {
+            for item in addrs.items() {
+                if let Some(s) = item.as_str()
+                    && !s.is_empty()
+                {
+                    recipients.push(s.to_owned());
+                }
+            }
+        }
+    }
+    let mut params = Vec::new();
+    if let Some(opts) = options {
+        for key in ["subject", "body"] {
+            if let Some(val) = opts.get(key).and_then(Value::as_str)
+                && !val.is_empty()
+            {
+                params.push(format!("{key}={}", percent_encode_query(val)));
+            }
+        }
+        for key in ["cc", "bcc"] {
+            if let Some(list) = opts.get(key) {
+                let joined: Vec<&str> = list.items().iter().filter_map(Value::as_str).collect();
+                if !joined.is_empty() {
+                    params.push(format!("{key}={}", percent_encode_query(&joined.join(","))));
+                }
+            }
+        }
+    }
+    let mut uri = format!("mailto:{}", recipients.join(","));
+    if !params.is_empty() {
+        uri.push('?');
+        uri.push_str(&params.join("&"));
+    }
+    uri
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Parses `FileChooser` D-Bus options into a [`FileChooserRequest`].

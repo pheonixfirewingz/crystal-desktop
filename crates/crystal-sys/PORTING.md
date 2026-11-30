@@ -188,6 +188,8 @@ leave both paths intact on a destination conflict. `fs::path_from_bytes`
 decodes raw filesystem path bytes for freedesktop Trash metadata without a
 UTF-8 conversion. `fs::fd_path` resolves an open file descriptor to its path (`/proc/self/fd/<n>`
 on Linux; used by `crystal-shell`'s `OpenURI` portal for `OpenFile`/`OpenDirectory`).
+`net::listener_from_fd` adopts a listening socket descriptor as a non-blocking
+`UnixListener` for `wp_security_context_v1` in `crystal-comp`.
 
 `DirectoryWatcher` (`empty`, `add`, `new`, `changed`) also subscribes to
 deletes, moves out, attribute changes, and moves or deletions of watched

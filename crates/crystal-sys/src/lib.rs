@@ -178,6 +178,12 @@ pub mod net {
         Ok(stream)
     }
 
+    /// Converts an owned Unix socket descriptor into a non-blocking
+    /// [`UnixListener`] (used by `wp_security_context_v1` in `crystal-comp`).
+    pub fn listener_from_fd(fd: crate::fd::OwnedFd) -> io::Result<UnixListener> {
+        crate::platform::net::listener_from_fd(fd)
+    }
+
     /// Maximum descriptors one [`recv_with_fds`] call can accept.
     pub const MAX_RECV_FDS: usize = crate::platform::net::MAX_RECV_FDS;
 
@@ -2145,6 +2151,8 @@ mod parity {
             let _: fn(&b::shm::Mapping) -> &[u8] = b::shm::Mapping::bytes;
             let _: fn(&mut b::shm::Mapping) -> &mut [u8] = b::shm::Mapping::bytes_mut;
             let _: fn(&mut b::shm::Mapping) -> &mut [u32] = b::shm::Mapping::pixels_mut;
+            let _: fn(crate::fd::OwnedFd) -> io::Result<crate::net::UnixListener> =
+                b::net::listener_from_fd;
             let _: fn(crate::fd::RawFd) -> io::Result<crate::net::UnixStream> =
                 b::net::take_inherited_stream;
             let _: fn(&mut [u32]) = b::shm::zero_pixels;

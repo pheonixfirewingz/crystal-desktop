@@ -38,6 +38,20 @@ pub fn take_inherited_stream(fd: i32) -> io::Result<UnixStream> {
     Ok(UnixStream::from(OwnedFd::from(file)))
 }
 
+pub fn listener_from_fd(fd: OwnedFd) -> io::Result<UnixListener> {
+    use std::os::unix::fs::FileTypeExt;
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "security context listen_fd is not a socket",
+        ));
+    }
+    let listener = UnixListener::from(OwnedFd::from(file));
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
 pub fn peer_executable(stream: &UnixStream) -> Option<String> {
     let mut raw: i32 = -1;
     let mut len = size_of::<i32>() as u32;

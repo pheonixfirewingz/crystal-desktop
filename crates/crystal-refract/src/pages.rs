@@ -559,6 +559,7 @@ impl Refract {
             "printers" => self.printers_page(),
             "users" => self.users_page(),
             "privacy" => self.privacy_page(),
+            "startup" => self.startup_page(),
             "datetime" => self.datetime_page(c),
             "language" => vec![group(vec![
                 choice(

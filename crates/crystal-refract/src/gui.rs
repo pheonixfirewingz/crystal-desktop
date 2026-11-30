@@ -361,6 +361,13 @@ pub const PAGES: &[&[Category]] = {
                 "terminal files editor browser",
             ),
             (
+                "startup",
+                "Startup Apps",
+                Bolt,
+                IconData(0xf0a01c),
+                "autostart login startup background session",
+            ),
+            (
                 "updates",
                 "Software Update",
                 ArrowsRotate,
@@ -387,6 +394,8 @@ pub enum Msg {
     Set(&'static str, String),
     Select(&'static str),
     Allow(String, bool),
+    ToggleStartup(String, bool),
+    RefreshStartup,
     AppPage(usize),
     Slide(&'static str, u8),
     CommitSlider,
@@ -571,6 +580,7 @@ pub struct Refract {
     query: String,
     searching: bool,
     pub app_page: usize,
+    pub startup_apps: Vec<crystal_ui::autostart::AutostartEntry>,
     pub updates_page: usize,
     pub installed_page: usize,
     pub installed_filter: &'static str,
@@ -656,6 +666,11 @@ impl Refract {
             selected_rule_span: None,
             slider: None,
             app_page: 0,
+            startup_apps: if page == "startup" {
+                crystal_ui::autostart::discover()
+            } else {
+                Vec::new()
+            },
             updates_page: 0,
             installed_page: 0,
             installed_filter: "All",
@@ -2438,8 +2453,21 @@ impl App for Refract {
         let mut needs_sync = false;
         match msg {
             Msg::Go(page) => {
+                if page == "startup" {
+                    self.startup_apps = crystal_ui::autostart::discover();
+                }
                 self.go(page);
                 needs_sync = true;
+            }
+            Msg::ToggleStartup(id, enabled) => {
+                if let Err(error) = crystal_ui::autostart::set_enabled(&id, enabled) {
+                    self.status = Some(format!("Could not update startup app: {error}"));
+                } else {
+                    self.startup_apps = crystal_ui::autostart::discover();
+                }
+            }
+            Msg::RefreshStartup => {
+                self.startup_apps = crystal_ui::autostart::discover();
             }
             Msg::History(step) => {
                 let next = self

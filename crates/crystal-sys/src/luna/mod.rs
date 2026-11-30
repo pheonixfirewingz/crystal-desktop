@@ -143,6 +143,11 @@ pub mod net {
         luna_gap!("SOCKET receive returning transferred handles installed as descriptors")
     }
 
+    pub fn listener_from_fd(fd: OwnedFd) -> io::Result<UnixListener> {
+        let _ = fd;
+        luna_gap!("adopting a listening socket descriptor for wp_security_context_v1")
+    }
+
     pub fn take_inherited_stream(fd: crate::fd::RawFd) -> io::Result<UnixStream> {
         use crate::fd::FromRawFd;
         // Through the unix-family std this module assumes: duplicate the

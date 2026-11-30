@@ -150,10 +150,24 @@ pub enum Resource {
     Camera,
     Microphone,
     Location,
+    Background,
+    Notifications,
+    ScreenCast,
+    RemoteDesktop,
+    Wallpaper,
 }
 
 impl Resource {
-    pub const ALL: [Self; 3] = [Self::Location, Self::Camera, Self::Microphone];
+    pub const ALL: [Self; 8] = [
+        Self::Location,
+        Self::Camera,
+        Self::Microphone,
+        Self::Background,
+        Self::Notifications,
+        Self::ScreenCast,
+        Self::RemoteDesktop,
+        Self::Wallpaper,
+    ];
 
     /// The permission store's table and entry.
     fn key(self) -> (&'static str, &'static str) {
@@ -161,6 +175,11 @@ impl Resource {
             Self::Camera => ("devices", "camera"),
             Self::Microphone => ("devices", "microphone"),
             Self::Location => ("location", "location"),
+            Self::Background => ("background", "background"),
+            Self::Notifications => ("notifications", "notification"),
+            Self::ScreenCast => ("screencast", "screencast"),
+            Self::RemoteDesktop => ("remote-desktop", "remote-desktop"),
+            Self::Wallpaper => ("wallpaper", "wallpaper"),
         }
     }
 
@@ -169,6 +188,11 @@ impl Resource {
             Self::Camera => "Camera",
             Self::Microphone => "Microphone",
             Self::Location => "Location",
+            Self::Background => "Run in background",
+            Self::Notifications => "Notifications",
+            Self::ScreenCast => "Screen sharing",
+            Self::RemoteDesktop => "Remote desktop",
+            Self::Wallpaper => "Wallpaper",
         }
     }
 
