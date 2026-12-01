@@ -1,10 +1,10 @@
 # Crystal Desktop
 
-Crystal is a Linux Wayland desktop written in Rust and designed for laptops
-first: energy efficiency is the top design priority, followed by low memory
-use. An idle desktop makes zero wakeups. It does not use libwayland,
-wlroots, Smithay, a GUI toolkit, or an async runtime; its only third-party
-crates are `png`, `ttf-parser`, and `serde_json`.
+Crystal is a Linux Wayland desktop designed for laptops first: energy
+efficiency is the top design priority, followed by low memory use. An idle
+desktop makes zero wakeups. It does not use libwayland, wlroots, Smithay, a
+GUI toolkit, or an async runtime; its only third-party crates are `png`,
+`ttf-parser`, and `serde_json`.
 
 **Status:** 0.7 alpha, a development build, not a release. Linux x86_64,
 Rust 1.97.1 stable, Edition 2024.
