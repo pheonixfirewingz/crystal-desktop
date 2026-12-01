@@ -17,8 +17,42 @@ same change.
 A minimal Arch base (`base`, `linux`, `linux-firmware`) already provides
 `systemd` (logind, timedated, localed, coredump), `dbus`, `pam`,
 `cryptsetup`, `tzdata`, `hwdata` and `shared-mime-info`. Crystal uses all of
-them: seat, session, VT switching and suspend; time zone and keyboard layout;
-crash reports; disk password changes; GPU names; file types.
+them: login sessions and power; time zone and keyboard layout; crash
+reports; disk password changes; GPU names; file types.
+
+## systemd
+
+The compositor, shell, and apps run without systemd. They open DRM and
+input through the `video` and `input` groups, switch VTs with their own
+ioctls, and suspend by writing `/sys/power/state` (then `zzz`, then
+`systemctl suspend`), with `reboot` and `poweroff` before `systemctl`.
+Everything else Crystal takes from systemd is below.
+
+| Part | What Crystal uses it for | Replacement |
+|---|---|---|
+| logind (`org.freedesktop.login1`) and `pam_systemd` | The greeter registers each session (`XDG_SESSION_ID`, `XDG_RUNTIME_DIR`). The Polkit agent names its subject by session (`GetSessionByPID`). The backlight falls back to `Session.SetBrightness` when sysfs is not writable. Shut down and Restart warn about `ListInhibitors` blockers. Refract › Battery reads `CanHibernate` and `HandleLidSwitch*`. | elogind: same D-Bus API, and `pam_elogind` comes in through `include login`. |
+| logind configuration | `crystal-admin lid` writes `/etc/systemd/logind.conf.d/60-crystal.conf` and sends logind `SIGHUP` through `systemctl kill`. | elogind reads `/etc/elogind/logind.conf.d`; needs code changes (below). |
+| `systemd-sleep` | `crystal-admin hibernate-delay` writes `/etc/systemd/sleep.conf.d/60-crystal.conf` for Sleep, then hibernate. | elogind reads `/etc/elogind/sleep.conf.d`; needs code changes (below). |
+| timedated (`org.freedesktop.timedate1`) | Refract › Date & Time sets the time zone and network time (`SetTimezone`, `SetNTP`). Automatic time zone and first-run setup set the zone. | A standalone `timedate1` service such as `openrc-settingsd`. `SetNTP` needs an NTP service it can switch. Without one these controls fail with an error. |
+| localed (`org.freedesktop.locale1`) | First-run setup sets the language and keyboard (`SetLocale`, `SetX11Keyboard`). The login screen reads the keyboard layout from `/etc/X11/xorg.conf.d/00-keyboard.conf` or `/etc/vconsole.conf`. | A standalone `locale1` service such as `openrc-settingsd`. The login screen only reads files. |
+| `systemd-coredump` and `coredumpctl` | Crash notifications and saved reports (`/var/lib/systemd/coredump`). | None. Without it nothing is reported and nothing wakes. Another store needs a new `crystal_sys::crash` backend. |
+| `systemd-udevd` | Device nodes and their permissions, the `90-crystal-power.rules` rule, and `/run/udev/data` for phone detection in Lattice. | eudev, with the same rule syntax. mdev and smdev lose the power rule and phone names. |
+| The service manager (PID 1) | `crystal-greeter.service` (`Restart=always`, `RuntimeDirectory=crystal-greeter`, alias `display-manager.service`). `systemd-sysusers` and `systemd-tmpfiles` at install. User units for PipeWire and WirePlumber. `crystal-session` imports the session environment with `systemctl --user` and stops conflicting user units; it skips this without `systemctl`. Quartz lists services with `systemctl list-units`. | OpenRC, runit, or s6 need a greeter service that restarts it and creates `/run/crystal-greeter`. Use `opensysusers` and `opentmpfiles`, or create the user and directory by hand. Start PipeWire from the session. Quartz shows no services. |
+
+**Code changes a systemd-free build needs:**
+
+- The greeter's Sleep, Restart, and Shut down buttons run `systemctl
+  suspend|reboot|poweroff` with no fallback. Call logind's `Suspend`,
+  `Reboot`, and `PowerOff` over D-Bus instead, which elogind also serves.
+- `crystal-admin lid` and `hibernate-delay` hard-code the
+  `/etc/systemd/...` drop-in paths and the `systemctl kill` reload.
+- `crystal-greeter-greeter.pam` names `pam_systemd.so`. It is optional
+  (`-session`), so the greeter still runs, but its session is not
+  registered with elogind until it names `pam_elogind.so`.
+
+So the smallest working non-systemd base is elogind, eudev, a
+`timedate1`/`locale1` service, and an init that supervises
+`crystal-greeter`. It has no crash reports.
 
 ## Packages
 
