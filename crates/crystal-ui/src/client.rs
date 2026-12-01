@@ -935,6 +935,7 @@ pub enum WireArg {
 pub struct SurfaceSpec {
     pub role: SurfaceRoleSpec,
     pub initial_size: (u32, u32),
+    pub min_size: Option<(u32, u32)>,
     pub argb: bool,
 }
 
@@ -946,8 +947,15 @@ impl SurfaceSpec {
                 app_id: app_id.into(),
             },
             initial_size: size,
+            min_size: None,
             argb: true,
         }
+    }
+
+    /// Sets the logical minimum content size advertised via `xdg_toplevel.set_min_size`.
+    pub const fn with_min_size(mut self, width: u32, height: u32) -> Self {
+        self.min_size = Some((width, height));
+        self
     }
 }
 
@@ -1861,6 +1869,13 @@ impl WaylandRuntime {
                     .send(toplevel, 2, Arguments::new().string(title))?;
                 self.connection
                     .send(toplevel, 3, Arguments::new().string(app_id))?;
+                if let Some((min_w, min_h)) = spec.min_size {
+                    self.connection.send(
+                        toplevel,
+                        8,
+                        Arguments::new().int(min_w as i32).int(min_h as i32),
+                    )?;
+                }
                 // Crystal draws the title bar: ask for server-side frames.
                 if self.decorations {
                     let object = self.allocate_id();

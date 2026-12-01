@@ -634,7 +634,8 @@ pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         .0;
     let app = Refract::new(store, watch, page_id, page.is_none(), status);
     crystal_ui::run_with_options(
-        SurfaceSpec::toplevel("Refract — Settings", "crystal.refract", (880, 620)),
+        SurfaceSpec::toplevel("Refract — Settings", "crystal.refract", (880, 620))
+            .with_min_size(280, 120),
         crystal_ui::RunOptions {
             ui_font_only: true,
             ..Default::default()

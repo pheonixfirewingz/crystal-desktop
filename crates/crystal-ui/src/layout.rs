@@ -1403,10 +1403,21 @@ fn paint_node<Msg: Clone>(
                     theme,
                 );
             }
-            for child in children {
-                paint_node(
-                    tree, child, canvas, clip_px, theme, text, icons, scale, breakpoint, now,
-                );
+            let child_clip = if props.background.is_some()
+                || props.border.is_some()
+                || props.press.is_some()
+                || surface.glass_kind().is_some()
+            {
+                rect_px.intersect(clip_px)
+            } else {
+                Some(clip_px)
+            };
+            if let Some(child_clip) = child_clip {
+                for child in children {
+                    paint_node(
+                        tree, child, canvas, child_clip, theme, text, icons, scale, breakpoint, now,
+                    );
+                }
             }
             if props.press.is_some() && state.focus_visible {
                 canvas.set_clip(clip_px);
@@ -1944,5 +1955,61 @@ mod tests {
         );
         let item0_reset = tree.rect_of(WidgetId::from_str("item-0")).unwrap();
         assert!((item0_reset.y - item0_before.y).abs() < 0.5);
+    }
+
+    #[test]
+    fn framed_box_and_label_clip_overflowing_text() {
+        let mut tree: Tree<()> = Tree::new();
+        let mut text = TextEngine::open_default().expect("system font");
+        let mut icons = IconCache::new();
+        let theme = Theme::default();
+
+        let card = Node::panel_box(
+            PanelBox::new(Node::label(Label::new(
+                "Wallpaper brightness and adaptive appearance settings",
+            )))
+            .with_glass(crate::theme::WidgetGlass::Panel)
+            .with_padding(Insets::all(4.0)),
+        )
+        .width_px(60.0)
+        .height_px(32.0);
+        tree.reconcile(Node::column(Column::new(vec![card])));
+        layout_tree(
+            &mut tree,
+            Size::new(200.0, 60.0),
+            Scale::ONE,
+            Breakpoint::Desktop,
+            &text,
+            &theme,
+        );
+
+        let mut pixels = vec![0xFF00_0000u32; 200 * 60];
+        let mut canvas = Canvas::new(&mut pixels, 200, 60);
+        paint_tree(
+            &mut tree,
+            &mut canvas,
+            crystal_renderer::Rect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 60,
+            },
+            &theme,
+            &mut text,
+            &mut icons,
+            Scale::ONE,
+            Breakpoint::Desktop,
+            Instant::now(),
+        );
+        // Every pixel strictly to the right of the 60px card must stay untouched.
+        for y in 0..60 {
+            for x in 60..200 {
+                assert_eq!(
+                    pixels[y * 200 + x],
+                    0xFF00_0000,
+                    "text bled outside 60px card at ({x}, {y})"
+                );
+            }
+        }
     }
 }

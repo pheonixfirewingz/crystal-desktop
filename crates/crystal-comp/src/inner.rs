@@ -370,6 +370,8 @@ struct ResizeDrag {
     /// The content rectangle when the drag started.
     start: Rect,
     edges: ResizeEdges,
+    /// Minimum logical content size (`max(MIN_CONTENT_*, set_min_size)`).
+    min_size: (u32, u32),
     /// The size the pointer asks for now.
     desired: (u32, u32),
     /// The size of the last configure sent.
@@ -381,7 +383,13 @@ struct ResizeDrag {
 }
 
 impl ResizeDrag {
-    fn new(id: (u64, u32), pointer: (f64, f64), start: Rect, edges: ResizeEdges) -> Self {
+    fn new(
+        id: (u64, u32),
+        pointer: (f64, f64),
+        start: Rect,
+        edges: ResizeEdges,
+        min_size: (u32, u32),
+    ) -> Self {
         Self {
             client: id.0,
             surface: id.1,
@@ -389,6 +397,10 @@ impl ResizeDrag {
             start_y: pointer.1,
             start,
             edges,
+            min_size: (
+                min_size.0.max(wm::MIN_CONTENT_WIDTH),
+                min_size.1.max(wm::MIN_CONTENT_HEIGHT),
+            ),
             desired: (start.width, start.height),
             sent: (start.width, start.height),
             in_flight: false,
@@ -414,8 +426,8 @@ impl ResizeDrag {
             height += dy;
         }
         (
-            width.max(wm::MIN_CONTENT_WIDTH as i32) as u32,
-            height.max(wm::MIN_CONTENT_HEIGHT as i32) as u32,
+            width.max(self.min_size.0 as i32) as u32,
+            height.max(self.min_size.1 as i32) as u32,
         )
     }
 
@@ -3687,7 +3699,8 @@ fn begin_resize(
     if !edges.any() {
         return;
     }
-    let resize = ResizeDrag::new(id, pointer, start, edges);
+    let min_size = hub.wm.window(id).map_or((0, 0), |w| w.min_content_size);
+    let resize = ResizeDrag::new(id, pointer, start, edges, min_size);
     hub.resize_anchor = Some(resize.anchor());
     hub.resize_hover = None;
     if let Some(w) = hub.wm.window_mut(id) {
@@ -4810,6 +4823,8 @@ enum Object {
         /// `xdg_toplevel_tag_v1.set_toplevel_tag`: a stable, untranslated
         /// name for this kind of window (empty: none), for window rules.
         tag: String,
+        /// `xdg_toplevel.set_min_size`: minimum logical content size (0 = unset).
+        min_size: (u32, u32),
     },
     XdgPopup {
         xdg_surface: u32,
@@ -6653,6 +6668,7 @@ fn dispatch(
                         modal: false,
                         icon: None,
                         tag: String::new(),
+                        min_size: (0, 0),
                     },
                 );
                 // xdg-shell: the first configure answers the client's
@@ -6774,6 +6790,7 @@ fn dispatch(
             maximized,
             fullscreen,
             parent,
+            min_size,
             ..
         } => match message.opcode {
             0 => {
@@ -6859,7 +6876,42 @@ fn dispatch(
                     begin_client_drag(context, surface, message.opcode == 6, edges);
                 }
             }
-            7 | 8 => {}
+            7 => {}
+            8 => {
+                let mut reader = Reader::new(&message.body);
+                let width = reader.int()?;
+                let height = reader.int()?;
+                if width < 0 || height < 0 {
+                    return Err(protocol_error("xdg_toplevel.set_min_size negative size"));
+                }
+                let next = (width as u32, height as u32);
+                *min_size = next;
+                let xdg = *xdg_surface;
+                if let Some(surface) = xdg_role_surface(objects, xdg) {
+                    let id = (context.client_id, surface);
+                    let output = unpack_size(context.output_size.load(Ordering::Acquire));
+                    let now = Instant::now();
+                    let mut surfaces = context.shared.lock().unwrap();
+                    let mut hub = context.input.lock().unwrap();
+                    let area = wm::work_area(output, (hub.reserved_top, hub.reserved_bottom));
+                    let ws = if let Some(w) = hub.wm.window_mut(id) {
+                        w.min_content_size = next;
+                        let min_frame = w.min_frame_size();
+                        w.float_frame =
+                            wm::clamp_floating_frame_with_min(area, w.float_frame, min_frame);
+                        Some(w.workspace)
+                    } else {
+                        None
+                    };
+                    if let Some(ws) = ws {
+                        let reserved = (hub.reserved_top, hub.reserved_bottom);
+                        let active_ws = hub.active_workspace;
+                        hub.wm
+                            .relayout_workspace(ws, output, reserved, now, ws == active_ws);
+                        sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                    }
+                }
+            }
             13 => {
                 let xdg = *xdg_surface;
                 let surface = match objects.get(&xdg) {
@@ -11314,7 +11366,7 @@ fn commit_buffer(
             _ => None,
         })
         .is_some_and(|toplevel| !context.server_decorated.contains(&toplevel));
-    let (title, app_id, maximized, fullscreen) = role
+    let (title, app_id, maximized, fullscreen, min_size) = role
         .and_then(|role| match role {
             SurfaceRole::Xdg(id) => Some(id),
             SurfaceRole::Shell(_)
@@ -11332,8 +11384,15 @@ fn commit_buffer(
                     app_id,
                     maximized,
                     fullscreen,
+                    min_size,
                     ..
-                }) => Some((title.clone(), app_id.clone(), *maximized, *fullscreen)),
+                }) => Some((
+                    title.clone(),
+                    app_id.clone(),
+                    *maximized,
+                    *fullscreen,
+                    *min_size,
+                )),
                 _ => None,
             },
             _ => None,
@@ -11517,6 +11576,12 @@ fn commit_buffer(
                     w.maximized = maximized;
                     w.fullscreen = fullscreen;
                     w.client_decorated = client_decorated;
+                    w.min_content_size = min_size;
+                    if min_size != (0, 0) {
+                        let min_frame = w.min_frame_size();
+                        w.float_frame =
+                            wm::clamp_floating_frame_with_min(area, w.float_frame, min_frame);
+                    }
                     if dragged.is_some() {
                         w.floating = true;
                     }
@@ -11531,7 +11596,7 @@ fn commit_buffer(
                     .iter()
                     .find(|rule| rule.matches(&app_id, toplevel_tag.as_deref()))
                     .cloned();
-                let mut rule_changed = false;
+                let mut rule_changed = min_size != (0, 0);
                 // Restore saved session state (xx_session_manager_v1 first, then fallback)
                 // before applying explicit window rules so rules take precedence.
                 let restored = input.pending_session_restore.remove(&id).or_else(|| {
@@ -15799,6 +15864,7 @@ mod tests {
                     modal: false,
                     icon: None,
                     tag: String::new(),
+                    min_size: (0, 0),
                 },
             ),
         ]);

@@ -721,8 +721,14 @@ pub fn snap_target_at(area: Rect, x: f64, y: f64) -> Option<SnapTarget> {
 
 /// Clamps a floating window's frame to stay reachable inside `area`.
 pub fn clamp_floating_frame(area: Rect, frame: Rect) -> Rect {
-    let min_w = MIN_FRAME_WIDTH.min(area.width);
-    let min_h = MIN_FRAME_HEIGHT.min(area.height);
+    clamp_floating_frame_with_min(area, frame, (MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT))
+}
+
+/// Clamps a floating window's frame to at least `min_frame` (bounded by `area`)
+/// and keeps it reachable inside `area`.
+pub fn clamp_floating_frame_with_min(area: Rect, frame: Rect, min_frame: (u32, u32)) -> Rect {
+    let min_w = min_frame.0.max(MIN_FRAME_WIDTH).min(area.width);
+    let min_h = min_frame.1.max(MIN_FRAME_HEIGHT).min(area.height);
     let width = frame.width.clamp(min_w, area.width).max(1);
     let height = frame.height.clamp(min_h, area.height).max(1);
     let min_x = area.x - width as i32 + 120.min(width as i32);
@@ -732,6 +738,23 @@ pub fn clamp_floating_frame(area: Rect, frame: Rect) -> Rect {
     Rect {
         x: frame.x.clamp(min_x, max_x),
         y: frame.y.clamp(min_y, max_y),
+        width,
+        height,
+    }
+}
+
+/// Ensures a tiled window's frame is at least `min_frame` (bounded by `area`),
+/// shifting it back inside `area` if expanding pushes it past the far edge.
+fn clamp_tile_to_min(area: Rect, tile: Rect, min_frame: (u32, u32)) -> Rect {
+    let min_w = min_frame.0.min(area.width);
+    let min_h = min_frame.1.min(area.height);
+    let width = tile.width.max(min_w).min(area.width).max(1);
+    let height = tile.height.max(min_h).min(area.height).max(1);
+    let max_x = area.x + area.width as i32 - width as i32;
+    let max_y = area.y + area.height as i32 - height as i32;
+    Rect {
+        x: tile.x.min(max_x).max(area.x),
+        y: tile.y.min(max_y).max(area.y),
         width,
         height,
     }
@@ -817,6 +840,9 @@ pub struct ManagedWindow {
     pub pre_pip_frame: Option<Rect>,
     /// Whether the window was explicitly floating before entering PiP.
     pub pre_pip_floating: bool,
+    /// Client-requested minimum logical content size (`xdg_toplevel.set_min_size`).
+    /// Zero in either axis means no client-specified minimum on that axis.
+    pub min_content_size: (u32, u32),
 }
 
 impl ManagedWindow {
@@ -826,6 +852,17 @@ impl ManagedWindow {
 
     pub const fn is_tiled(&self, mode: LayoutMode) -> bool {
         matches!(mode, LayoutMode::Tiling) && !self.floating && !self.fullscreen
+    }
+
+    /// Minimum frame size (including server chrome when present) for this window.
+    pub fn min_frame_size(&self) -> (u32, u32) {
+        let min_cw = self.min_content_size.0.max(MIN_CONTENT_WIDTH);
+        let min_ch = self.min_content_size.1.max(MIN_CONTENT_HEIGHT);
+        if self.client_decorated {
+            (min_cw, min_ch)
+        } else {
+            (min_cw + 2, min_ch + Theme::TITLEBAR_HEIGHT + 2)
+        }
     }
 }
 
@@ -1300,6 +1337,7 @@ impl WindowManager {
             pip: false,
             pre_pip_frame: None,
             pre_pip_floating: false,
+            min_content_size: (0, 0),
         });
         self.focused = Some(id);
         self.relayout_workspace(ws, output, reserved, now, false);
@@ -1343,6 +1381,7 @@ impl WindowManager {
             pip: false,
             pre_pip_frame: None,
             pre_pip_floating: false,
+            min_content_size: (0, 0),
         });
         if self.focused.is_none() && !minimized && workspace == self.active_workspace {
             self.focused = Some(id);
@@ -1478,19 +1517,20 @@ impl WindowManager {
         let now_floating = w.floating;
         let ws = w.workspace;
         if now_floating {
+            let min_frame = w.min_frame_size();
             let gw = w
                 .target_frame
                 .width
                 .min((area.width * 60 + 50) / 100)
-                .max(MIN_FRAME_WIDTH.min(area.width));
+                .max(min_frame.0.min(area.width));
             let gh = w
                 .target_frame
                 .height
                 .min((area.height * 70 + 50) / 100)
-                .max(MIN_FRAME_HEIGHT.min(area.height));
+                .max(min_frame.1.min(area.height));
             let gx = w.target_frame.x + (w.target_frame.width as i32 - gw as i32) / 2;
             let gy = w.target_frame.y + (w.target_frame.height as i32 - gh as i32) / 2;
-            w.float_frame = clamp_floating_frame(
+            w.float_frame = clamp_floating_frame_with_min(
                 area,
                 Rect {
                     x: gx,
@@ -1498,6 +1538,7 @@ impl WindowManager {
                     width: gw,
                     height: gh,
                 },
+                min_frame,
             );
             w.maximized = false;
             w.snapped = None;
@@ -2008,7 +2049,8 @@ impl WindowManager {
 
         for (slot, &win_idx) in tiled_indices.iter().enumerate() {
             let current_displayed = self.display_frame_at(self.windows[win_idx].id, now);
-            let next_target = tile_rects[slot];
+            let min_frame = self.windows[win_idx].min_frame_size();
+            let next_target = clamp_tile_to_min(area, tile_rects[slot], min_frame);
             let win_id = self.windows[win_idx].id;
             self.windows[win_idx].target_frame = next_target;
             if should_glide
@@ -2980,5 +3022,51 @@ mod tests {
         assert!(!wm.toggle_show_desktop(FHD, RESERVE, t0));
         assert!(!wm.window((1, 1)).unwrap().minimized);
         assert!(!wm.window((2, 1)).unwrap().minimized);
+    }
+
+    #[test]
+    fn min_content_size_clamps_tiles_and_floating_frames() {
+        let t0 = Instant::now();
+        let output = (1280, 720);
+        let area = work_area(output, RESERVE);
+        let mut wm = WindowManager::new();
+        let frame = Rect {
+            x: 20,
+            y: 20,
+            width: 880,
+            height: 620,
+        };
+        for i in 1..=8u64 {
+            wm.insert_window((i, 1), frame, output, RESERVE, t0);
+        }
+        // Give the 8th window Refract's minimum content size (280x120).
+        wm.window_mut((8, 1)).unwrap().min_content_size = (280, 120);
+        wm.relayout_workspace(0, output, RESERVE, t0, false);
+
+        for i in 1..=8u64 {
+            let w = wm.window((i, 1)).unwrap();
+            let (min_w, min_h) = w.min_frame_size();
+            assert!(
+                w.target_frame.width >= min_w && w.target_frame.height >= min_h,
+                "window {i} tile {:?} smaller than min {:?}",
+                w.target_frame,
+                (min_w, min_h)
+            );
+            assert!(w.target_frame.x >= area.x && w.target_frame.y >= area.y);
+            assert!(
+                w.target_frame.x + w.target_frame.width as i32 <= area.x + area.width as i32
+                    && w.target_frame.y + w.target_frame.height as i32
+                        <= area.y + area.height as i32,
+                "window {i} tile {:?} escaped work area {:?}",
+                w.target_frame,
+                area
+            );
+        }
+
+        // Floating a tile also respects its min_content_size.
+        assert!(wm.toggle_window_float((8, 1), output, RESERVE, t0));
+        let floated = wm.window((8, 1)).unwrap();
+        assert!(floated.float_frame.width >= 282);
+        assert!(floated.float_frame.height >= 120 + Theme::TITLEBAR_HEIGHT + 2);
     }
 }

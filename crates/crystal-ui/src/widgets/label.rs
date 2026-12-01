@@ -145,6 +145,21 @@ impl Label {
         let max_w = Some(rect.width.max(0.0));
         let layout = get_or_layout_text(cached_text, &self.text, style, max_w, scale, engine);
         let rect_px = scale.to_physical_rect(rect);
+        let clip_bounds = if self.halo {
+            crystal_renderer::Rect {
+                x: rect_px.x.saturating_sub(1),
+                y: rect_px.y.saturating_sub(1),
+                width: rect_px.width.saturating_add(2),
+                height: rect_px.height.saturating_add(2),
+            }
+        } else {
+            rect_px
+        };
+        let prev_clip = canvas.clip();
+        let Some(text_clip) = prev_clip.intersect(clip_bounds) else {
+            return;
+        };
+        canvas.set_clip(text_clip);
         let alpha = if self.dimmed { 0.5 } else { 1.0 };
         let color = |token| crate::theme::with_alpha_factor(theme.color(token), alpha);
         if self.halo {
@@ -161,5 +176,6 @@ impl Label {
         }
         let fg = color(self.color);
         engine.draw_layout(canvas, rect_px, layout, style.align, fg);
+        canvas.set_clip(prev_clip);
     }
 }

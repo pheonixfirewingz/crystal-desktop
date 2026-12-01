@@ -160,6 +160,7 @@ pub(super) fn run(app: Lattice) -> io::Result<()> {
                 position: (0, 0),
             },
             initial_size: (1, 1),
+            min_size: None,
             argb: true,
         },
         RunOptions {

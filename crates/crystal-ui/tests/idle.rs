@@ -832,14 +832,14 @@ fn layout_event_overrides_surface_width_breakpoint() {
     assert_eq!(server.total_commits, 3);
     assert!(observed.lock().unwrap().is_empty());
 
-    // `LAYOUT_DESKTOP` switches both 480px and 800px surfaces to Desktop (2 commits).
+    // `LAYOUT_DESKTOP` switches the 800px surface back to Desktop, while the
+    // 480px surface stays Compact because its own logical width is below 640px (1 commit).
     server.send_layout(false).expect("send desktop layout");
-    wait_commits(&mut server, 5);
-    assert_eq!(server.total_commits, 5);
+    wait_commits(&mut server, 4);
+    assert_eq!(server.total_commits, 4);
     {
         let log = observed.lock().unwrap();
-        assert!(log.contains(&(SurfaceId::PRIMARY, Breakpoint::Desktop, false)));
-        assert!(log.contains(&(wide_id, Breakpoint::Desktop, false)));
+        assert_eq!(log.as_slice(), &[(wide_id, Breakpoint::Desktop, false)]);
     }
 
     quit_waker.wake();

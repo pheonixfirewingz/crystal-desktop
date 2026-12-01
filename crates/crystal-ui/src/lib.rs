@@ -810,8 +810,11 @@ impl<Msg> SurfaceState<Msg> {
     }
 
     pub fn breakpoint(&self) -> Breakpoint {
-        self.output_breakpoint
-            .unwrap_or_else(|| Breakpoint::from_logical_width(self.viewport_logical().width))
+        if self.output_breakpoint == Some(Breakpoint::Compact) {
+            Breakpoint::Compact
+        } else {
+            Breakpoint::from_logical_width(self.viewport_logical().width)
+        }
     }
 
     pub fn set_output_breakpoint(&mut self, breakpoint: Option<Breakpoint>) -> bool {
@@ -1404,9 +1407,13 @@ pub fn run_with_options<A: App>(
                     for st in surfaces.values_mut() {
                         st.set_output_breakpoint(Some(bp));
                     }
+                    let primary_bp = surfaces
+                        .get(&SurfaceId::PRIMARY)
+                        .map(|st| st.breakpoint())
+                        .unwrap_or(bp);
                     let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
-                    cx.breakpoint = Some(bp);
-                    app.on_breakpoint(bp, &mut cx);
+                    cx.breakpoint = Some(primary_bp);
+                    app.on_breakpoint(primary_bp, &mut cx);
                     apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
                 RuntimeEvent::Close { surface } | RuntimeEvent::PopupDone { surface } => {

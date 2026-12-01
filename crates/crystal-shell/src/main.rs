@@ -1020,6 +1020,7 @@ impl Shell {
         SurfaceSpec {
             role: SurfaceRoleSpec::Shell { role, position },
             initial_size: size,
+            min_size: None,
             argb: true,
         }
     }
@@ -3784,6 +3785,7 @@ impl App for Shell {
                     position: (0, 0),
                 },
                 initial_size: (1, 1),
+                min_size: None,
                 argb: false,
             },
         );

@@ -402,6 +402,7 @@ impl OnyxApp {
                     height: surf_h,
                 },
                 initial_size: (surf_w, surf_h),
+                min_size: None,
                 argb: true,
             },
         );

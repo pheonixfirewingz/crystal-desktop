@@ -50,9 +50,15 @@ pub fn row<M>(label: &str, control: Node<M>) -> Node<M> {
 }
 
 pub fn stacked_row<M>(label: &str, control: Node<M>) -> Node<M> {
-    Node::column(Column::new(vec![Node::label(Label::new(label)), control]).with_gap(8.0))
-        .padding(Insets::xy(14.0, 9.0))
-        .fill_width()
+    Node::column(
+        Column::new(vec![
+            Node::label(Label::new(label).with_style(TextStyle::body().with_ellipsis(true))),
+            control,
+        ])
+        .with_gap(8.0),
+    )
+    .padding(Insets::xy(14.0, 9.0))
+    .fill_width()
 }
 
 pub fn footnote<M>(text: &str) -> Node<M> {
@@ -76,7 +82,8 @@ pub fn hero<M>(graphic: Node<M>, title: &str, subtitle: &str) -> Node<M> {
                 Label::new(title).with_style(
                     TextStyle::body()
                         .with_size(24.0)
-                        .with_weight(FontWeight::Bold),
+                        .with_weight(FontWeight::Bold)
+                        .with_ellipsis(true),
                 ),
             ),
             value(subtitle),
@@ -303,7 +310,7 @@ pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> 
     let bar = if compact {
         Node::stack(
             Stack::new(vec![
-                title,
+                title.padding(Insets::xy(88.0, 0.0)),
                 Node::stack(Stack::new(vec![leading]).with_align(Align::Start, Align::Center))
                     .fill_width(),
             ])
@@ -311,7 +318,7 @@ pub fn toolbar<M>(leading: Vec<Node<M>>, title: &str, compact: bool) -> Node<M> 
         )
     } else {
         Node::row(
-            Row::new(vec![leading, title])
+            Row::new(vec![leading, title.grow(1.0)])
                 .with_align(Align::Center)
                 .with_gap(8.0),
         )
