@@ -1,10 +1,17 @@
 # Crystal Desktop 0.7.0-alpha
 
-Crystal is a Wayland desktop for Linux built around battery life and low memory
-use. When nothing is happening, it sits completely idle with zero wakeups and
-stays under 128 MB on a 1080p display. Everything is built in-house without
-libwayland, wlroots, Smithay, a GUI toolkit, or an async runtime — the only
-third-party dependencies are `png`, `ttf-parser`, and `serde_json`.
+Crystal is a portable, self-contained Wayland desktop environment built so
+hobbyist and custom operating systems can ship a modern, user-friendly GUI
+from a single codebase — instead of rebuilding a desktop stack from scratch or
+leaving users in a terminal. Linux is its development and testing ground; all
+OS-specific code lives behind `crystal-sys`, so porting to another OS only
+means implementing that boundary (see [`PORTING.md`](crates/crystal-sys/PORTING.md)).
+
+It is designed around battery life and low memory use: when nothing is
+happening it sits idle with zero wakeups and stays under 128 MB on a 1080p
+display. Everything is built in-house without libwayland, wlroots, Smithay, a
+GUI toolkit, or an async runtime — the only third-party dependencies are `png`,
+`ttf-parser`, and `serde_json`.
 
 Out of the box you get the compositor, shell (taskbar, Start, Quick Settings,
 and notifications), a login manager, and the core apps: Onyx (terminal),
