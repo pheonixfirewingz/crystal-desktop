@@ -1,24 +1,23 @@
 # Crystal Desktop 0.7.0-alpha
 
-Crystal is a Linux Wayland desktop designed for laptops first: energy
-efficiency is the top design priority, followed by low memory use. An idle
-desktop makes zero wakeups. It does not use libwayland, wlroots, Smithay, a
-GUI toolkit, or an async runtime; its only third-party crates are `png`,
-`ttf-parser`, and `serde_json`.
+Crystal is a Wayland desktop for Linux built around battery life and low memory
+use. When nothing is happening, it sits completely idle with zero wakeups and
+stays under 128 MB on a 1080p display. Everything is built in-house without
+libwayland, wlroots, Smithay, a GUI toolkit, or an async runtime — the only
+third-party dependencies are `png`, `ttf-parser`, and `serde_json`.
 
-It includes the compositor, the shell (taskbar, Start, Quick Settings,
-notifications), a login manager, and four apps: Onyx (terminal), Lattice
-(files), Refract (settings), and Beryl (notes).
+Out of the box you get the compositor, shell (taskbar, Start, Quick Settings,
+and notifications), a login manager, and the core apps: Onyx (terminal),
+Lattice (files), Refract (settings), and Beryl (notes).
 
 ## Design
 
-Frosted glass everywhere, with colours that adapt to the wallpaper instead
-of a light or dark mode. Windows 11 shapes with Hyprland behaviour: tiling
-and floating windows, workspaces, and Hyprland's default keys. iOS-style
-notifications, and a phone layout below 640 logical px. Crystal itself
-stays under 128 MB on one 1080p screen.
+The look is frosted glass with colours pulled from your wallpaper instead of a
+fixed light or dark theme. Windows borrow Windows 11's geometry with Hyprland's
+tiling, floating, workspaces, and default keybindings, paired with iOS-style
+notifications and a compact phone layout below 640 logical px.
 
-The specs in `plan/` are the source of truth:
+All design specs live in `plan/`:
 
 | Document | Covers |
 |---|---|
@@ -33,19 +32,19 @@ The specs in `plan/` are the source of truth:
 | [`roadmap_1_0.md`](plan/roadmap_1_0.md) | Remaining work for 1.0 |
 | [`PORTING.md`](crates/crystal-sys/PORTING.md) | The OS boundary and the LunaOS port |
 
-`CLAUDE.md` lists the engineering rules.
+Engineering rules are in `CLAUDE.md`.
 
 ## Build and run
 
-Targets Linux x86_64 with Rust 1.97.1 stable (Edition 2024).
+Needs Linux x86_64 and Rust 1.97.1 stable (Edition 2024).
 
 ```sh
 cargo build --release --workspace
-cargo run --release -p crystal-comp                    # drm from a VT, nested under Wayland
-cargo run --release -p crystal-comp -- --backend drm   # needs the video and input groups
+cargo run --release -p crystal-comp                    # DRM from a VT, or nested under Wayland
+cargo run --release -p crystal-comp -- --backend drm   # requires the video and input groups
 ```
 
-Useful switches:
+Common flags:
 
 ```text
 --backend auto|nested|drm|headless|offscreen
@@ -60,19 +59,19 @@ Useful switches:
 --open start|quick-settings|centre | --open-desktop-menu
 ```
 
-If the GPU shows no picture, force software rendering from a text console:
-`echo software > ~/.local/state/crystal/renderer` (or
+If a GPU gives you a blank screen, switch back to software rendering from a VT
+with `echo software > ~/.local/state/crystal/renderer` (or set
 `CRYSTAL_RENDERER=software`).
 
 ## Install as a login session
 
 ```sh
-session/install.sh             # personal install for greetd or another login manager
-session/install.sh --greeter   # root-owned install with crystal-greeter
+session/install.sh             # user install for greetd or another login manager
+session/install.sh --greeter   # system install with crystal-greeter
 ```
 
-All modes, and what needs a root-owned install:
-[`plan/linux_distro.md`](plan/linux_distro.md#installing-from-the-source-tree).
+See [`plan/linux_distro.md`](plan/linux_distro.md#installing-from-the-source-tree)
+for all install modes and which features require a root-owned install.
 
 ## Test
 
@@ -84,13 +83,12 @@ cargo run -p crystal-acceptance -- --audit-lock
 cargo run -p crystal-acceptance
 ```
 
-The acceptance suite needs a scale-1 Wayland host with DejaVu Sans and
-DejaVu Sans Mono (CI uses a private headless Weston). It measures ten
-seconds of idle wakeups and resident memory with every app open, checks
-damage over a 60-frame window drag, and compares desktop captures at
-1280×720, 1920×1080, and 390×844 with the committed goldens. `--list` shows
-the scenarios, `--case NAME` runs one, `--update` refreshes the goldens,
-and `--no-build` reuses built binaries.
+The acceptance suite expects a scale-1 Wayland host with DejaVu Sans and
+DejaVu Sans Mono (CI runs a private headless Weston). It checks idle wakeups
+and memory over ten seconds with every app open, verifies damage during a
+60-frame drag, and diffs captures at 1280×720, 1920×1080, and 390×844 against
+the goldens. Useful flags: `--list`, `--case NAME`, `--update`, and
+`--no-build`.
 
 ## Licence
 
