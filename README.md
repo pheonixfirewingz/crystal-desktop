@@ -3,9 +3,11 @@
 Crystal is a portable, self-contained Wayland desktop environment built so
 hobbyist and custom operating systems can ship a modern, user-friendly GUI
 from a single codebase — instead of rebuilding a desktop stack from scratch or
-leaving users in a terminal. Linux is its development and testing ground; all
-OS-specific code lives behind `crystal-sys`, so porting to another OS only
-means implementing that boundary (see [`PORTING.md`](crates/crystal-sys/PORTING.md)).
+leaving users in a terminal. Linux is its development and testing ground (with
+an Arch-based distro planned to showcase Crystal, much like KDE and GNOME ship
+their own), while all OS-specific code lives behind `crystal-sys` so porting
+to another OS only means implementing that boundary (see
+[`PORTING.md`](crates/crystal-sys/PORTING.md)).
 
 It is designed around battery life and low memory use: when nothing is
 happening it sits idle with zero wakeups and stays under 128 MB on a 1080p
