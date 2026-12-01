@@ -22,6 +22,13 @@ Onyx is the official terminal emulator for the Crystal Desktop environment.
 - **Cursor**: Block cursor in the system `accent` colour.
 - **Colors**: Standard ANSI colors from Crystal's adaptive palette (e.g., success green for directories, `accent` for prompts).
 
+## Behavior
+- Each tab owns a Linux pseudoterminal running the configured shell, its own terminal state, and bounded scrollback. Window resizes reach the PTY through `TIOCSWINSZ`.
+- Onyx polls its PTYs in the app's one poll set, with no reader threads, and redraws at most once per compositor frame.
+- Dragging selects cells. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste through the Wayland clipboard; `Ctrl+Shift+F` opens incremental search with highlighted matches.
+- `Ctrl+Shift+T` opens a tab, `Ctrl+Shift+W` closes one, and `Ctrl+Tab` cycles.
+- `--command COMMAND` and `--tabs 1..8` give deterministic sessions for debugging and goldens.
+
 ## Phone
 
 On phone screens Onyx fills the screen with no title bar. Tabs stay as pills at the top.

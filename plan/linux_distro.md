@@ -139,3 +139,65 @@ Do not enable `NetworkManager-wait-online.service`.
 - `/etc/geoclue/conf.d/90-crystal.conf`
 
 Users get the `video` and `input` groups.
+
+## Installing from the source tree
+
+```sh
+session/install.sh                    # release build into ~/.local/lib/crystal
+session/install.sh --system           # also wayland-sessions, portals, power udev rules,
+                                      # the Polkit helper, and the unlock PAM services (sudo)
+session/install.sh --greeter          # root-owned install in /usr/lib/crystal (the list above)
+session/install.sh --enable-greeter   # same, then disable the current display manager and
+                                      # enable crystal-greeter.service (reboot to switch)
+session/debug_install.sh              # debug build with session logging, same flags
+```
+
+- The login manager starts `crystal-session`, which runs the DRM backend
+  and logs to `~/.local/state/crystal/session.log` (the previous run is kept
+  as `session.log.old`). The personal install (`~/.local/lib/crystal`) wins
+  over `/usr/lib/crystal`, so development builds keep working under the
+  greeter.
+- On an x86-64-v3 CPU (AVX2, FMA, BMI2) the build targets that level into
+  `target/x86-64-v3`: software frames take about a third less time with
+  identical pixels. The level is saved as `~/.local/lib/crystal/cpu-level`,
+  and `crystal-session` refuses that install on an older CPU.
+  `CRYSTAL_CPU_LEVEL=baseline` builds for any x86-64 CPU.
+- **Root-owned binaries.** `crystal-admin`, `crystal-capture`, and the
+  accessibility consumers work only from a root-owned install whose every
+  parent directory is root-owned and not group- or world-writable
+  (`/usr/lib/crystal`). The personal install gets no consumers and no
+  Crystal-app trust (`accessibility_agent_spec.md`, H1); for development
+  only, `crystal-comp --insecure-dev-consumers` lifts the check with a
+  warning. `--system` and `--greeter` always put `crystal-admin` in
+  `/usr/lib/crystal`; without it Refract's administrator controls say so.
+- Back to greetd: `sudo systemctl disable crystal-greeter.service && sudo
+  systemctl enable greetd.service`. Under greetd, add the
+  `pam_gnome_keyring.so` lines to `/etc/pam.d/greetd`.
+
+## crystal-greeter
+
+A small root daemon (`crystal-greeter.service`, aliased to
+`display-manager.service`). It runs the login screen as the unprivileged
+`crystal-greeter` user in a logind greeter session (`crystal-comp --kiosk
+crystal-greeter --ui` on VT 1), so the screen never sees a person's
+session.
+
+- Passwords go through PAM service `crystal-greeter`, including expired
+  passwords and any other prompt PAM asks. The session opens through
+  `pam_systemd` and starts the chosen `wayland-sessions` entry through the
+  person's login shell. The last person and each person's session are kept
+  in `/var/lib/crystal-greeter/state`.
+- While someone is selected, a second worker runs `crystal-fingerprint`
+  (`pam_fprintd`) beside the password; either logs in. `crystal-greeter`
+  and `crystal-lock` ask a registered FIDO2 key (`pam_u2f`) or smart card
+  (`pam_pkcs11`) first. Missing modules are skipped.
+- `pam_gnome_keyring` unlocks the login keyring with the password; after a
+  key, card, fingerprint, or automatic login, the keyring asks on first use.
+- Automatic login is `autologin = USER` in `/etc/crystal/greeter.conf`, set
+  by Refract through `crystal-admin` (`crystal-greeter --set autologin
+  USER|none`). It applies once per boot.
+- Administrator changes in Refract run `pkexec /usr/lib/crystal/crystal-admin
+  ACTION`; Polkit matches `org.crystal.admin.policy`, the shell's agent
+  asks for an administrator, and the helper checks every argument.
+- The daemon sleeps in `poll`. Its only timer is the restart back-off for a
+  login screen that keeps crashing.

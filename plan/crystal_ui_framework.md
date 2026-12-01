@@ -212,6 +212,31 @@ pub struct Action { label, icon, shortcut, checked, disabled, danger, in_strip, 
 | Right-click menu | Long-press action sheet |
 | Double-click to open | Single tap to open |
 
+## Configuration
+
+`crystal-config` owns the shared schema-version-1 file
+`$XDG_CONFIG_HOME/crystal/config.json`: theme, accent, wallpaper, blur,
+animations, keyboard layout, Quick Settings state, `banner_seconds`,
+`muted_apps`, `taskbar_pins` (app ids or absolute program paths), and
+`runners`.
+
+- Writes go to a same-directory temporary file, then fsync, atomic rename,
+  and a parent-directory fsync.
+- Readers watch the file with inotify and apply changes live. A malformed
+  edit keeps the last valid configuration and shows a configuration-error
+  notification.
+- `crystal-refract` flags edit the same store for scripts and tests, for
+  example `--accent '#00d4ff' --blur 12`, `--banner-seconds 8`,
+  `--notifications crystal.onyx off`, or `--night-light on`.
+- `runners` run program files (`crystal_ui::runner`, used by Lattice and
+  the taskbar). `%f` is the file's path, appended when absent:
+
+  ```json
+  "runners": [
+    { "name": "Wine", "extensions": ["exe", "msi"], "command": ["wine", "%f"] }
+  ]
+  ```
+
 ## Animation
 
 - Only the motions in the spec's motion table, all with one ease-out curve.

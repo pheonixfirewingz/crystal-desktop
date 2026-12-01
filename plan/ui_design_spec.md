@@ -1142,6 +1142,127 @@ All motion uses one ease-out curve, `cubic-bezier(0.2, 0.8, 0.2, 1)`. The
 disable all of it. Animations run only while something changes. Nothing
 loops or idles.
 
+## Sessions and backends
+
+One compositor core drives every output and never branches on the backend
+(`crystal_comp::desktop::Backend`). Nested and DRM outputs look identical at
+equal virtual sizes.
+
+| Backend | Use |
+|---|---|
+| `drm` | The real session, on DRM/KMS and evdev from a VT. `auto` picks it without `WAYLAND_DISPLAY`. |
+| `nested` | A development window in a host Wayland compositor (Hyprland). `auto` picks it with `WAYLAND_DISPLAY`. |
+| `headless` | The deterministic software renderer behind the unit tests and goldens. |
+| `offscreen` | The whole session in Vulkan into an image that is never shown, to test the GPU path and client dma-bufs without a VT. No display pacing. |
+
+The compositor starts its siblings (`crystal-shell`, the apps) from its own
+directory and gives them its inner display, never the host's, so children
+cannot reach the outer compositor by mistake. The shell is a supervised
+process: when it exits unexpectedly it restarts with bounded exponential
+back-off, and the session and its apps carry on. Its private
+`crystal_shell_v1` global is offered only over an inherited socket pair,
+never on the public inner socket.
+
+### Direct session (DRM/KMS)
+
+- The user needs `/dev/dri/card*` (the `video` group or a logind seat ACL)
+  and `/dev/input/event*` (the `input` group). No root, seatd, or logind
+  API.
+- Crystal prefers the built-in panel (eDP, LVDS, or DSI) and drives its
+  preferred mode. Page flips are event driven.
+- The display powers down after `--idle-blank SECONDS` (default 300, `0`
+  disables, Refract › Displays › Turn off screen).
+- Input comes straight from evdev, with hotplug through inotify on
+  `/dev/input`. Touchpads get gentle acceleration, two-finger scrolling,
+  tap-to-click (one finger left, two right, three middle), clickfinger
+  buttons on clickpads, and disable-while-typing.
+- Clients get a full XKB keymap compiled by runtime-loaded
+  `libxkbcommon.so.0` (`crystal_sys::xkb`): international layouts,
+  variants, dead keys, Compose, AltGr, and per-window layout switching
+  (`Super+Space`). Nested sessions pass the host keymap through unchanged.
+- `Ctrl+Alt+F1..F12` switches VTs. A switch releases DRM master and input
+  and sends key releases, so no key sticks. Exiting, `SIGTERM`, `SIGINT`,
+  or `SIGHUP` restores the console's CRTC, gamma table, text mode, and
+  keyboard mode.
+
+### Nested development session
+
+- The last non-fixed window size is kept in
+  `$XDG_STATE_HOME/crystal/nested-size`. Each session has its own
+  `$XDG_RUNTIME_DIR/crystal-wayland-$PID` socket.
+- When the host offers `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `Ctrl+Alt+G` toggles shortcut capture; losing focus releases it. Without
+  it, Right Alt acts as Super.
+- `F11` toggles fullscreen. `F12` (`--debug-overlay`) shows FPS, frame
+  time, damage, surface, focus, workspace, buffer age, and protocol-error
+  counts.
+- `--trace-wayland=outer|inner|all` logs direction, client, object,
+  interface, opcode, byte count, and descriptor count, never payloads:
+  no clipboard data, client pixels, or notification text. `--capture`
+  writes Crystal's own output, not the host desktop.
+
+### Colour, Night Light, and HDR
+
+Refract › Displays sets these, and the compositor applies them live.
+
+- **Night light** warms the white point from 5500 K (warmth 0) to 2000 K
+  (warmth 100). Sunset and sunrise come from the time zone's coordinates in
+  `/usr/share/zoneinfo/zone1970.tab`, with no location service. It is
+  programmed into the CRTC gamma table, so it costs nothing per frame, and
+  the compositor sleeps until the next schedule change.
+- **Colour profile** loads an ICC v2/v4 display profile from
+  `~/.local/share/icc`, `/usr/share/color/icc`, or `/var/lib/colord/icc`.
+  Its `vcgt` calibration goes into the gamma table under Night Light, and
+  its primaries describe the display to colour-managed clients. SDR content
+  is not gamut-mapped through it.
+- **HDR** (Vulkan renderer, a display whose EDID accepts SMPTE ST 2084)
+  switches the connector to BT.2100 PQ at 10 bits per channel
+  (`HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`). Frames compose into a
+  half-float buffer, so SDR content blends exactly as on an SDR display;
+  damage is then encoded as PQ with SDR white at the chosen luminance
+  (203 cd/m² by default). Direct scan-out is off in HDR. Another VT gets an
+  SDR signal and the console's gamma back.
+- `wp_color_management_v1` describes the output (sRGB, or PQ/BT.2020 with
+  the display's gamut and luminance) and accepts parametric surface
+  descriptions: sRGB, gamma 2.2, BT.1886, linear, and PQ transfer with
+  sRGB, BT.2020, or Display P3 primaries. The GPU renderer converts them
+  into the composition space and tone-maps HDR highlights into the output's
+  headroom. Client dma-bufs may be 10-bit (`AR30`, `XR30`, `AB30`, `XB30`).
+  The software renderer offers only sRGB and gamma 2.2. ICC surface
+  descriptions are not offered.
+
+### Wayland protocols
+
+Clients may use `wl_shm` or, with Vulkan, `zwp_linux_dmabuf_v1`. Beyond the
+core and `xdg_shell` roles (validated positioners, configure
+acknowledgement, frame callbacks released only after Crystal presents):
+
+- `wl_subcompositor`, `zxdg_decoration_manager_v1` (server-side only),
+  `wp_viewporter`.
+- `wl_data_device_manager`: clipboard and drag-and-drop. Transfer
+  descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never
+  reads clipboard data. Drags need the compositor-issued grab serial.
+- `wp_presentation`: when each update reached the screen, on
+  `CLOCK_MONOTONIC`, sampled at submission (no vsync or hardware-clock
+  flags).
+- `xdg_wm_dialog_v1` and `xdg_toplevel.set_parent`: see
+  [Dialogs](#dialogs).
+- `xdg_toplevel_icon_manager_v1`: the best-fitting SHM icon is read once
+  and kept at 48px plus a 16px title-bar copy.
+- `xdg_toplevel_drag_manager_v1`: see [Dragging a window with a
+  drop](#dragging-a-window-with-a-drop-xdg_toplevel_drag_v1).
+- `wp_alpha_modifier_v1`: fades the content only, never Crystal's frame; a
+  faded surface is never scanned out directly.
+- `xdg_toplevel_tag_manager_v1`: tags up to 256 bytes for window rules.
+- `xdg_system_bell_v1`: one `system_bell` per shell update, which plays the
+  alert sound unless Do not disturb is on.
+- `wp_color_management_v1`: see above.
+
+XWayland is still to come (`roadmap_1_0.md`). Crystal offers none of `ext_session_lock_v1`,
+`ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
+`ext_data_control_v1`: the lock screen, idle handling, and window switcher
+are Crystal's own.
+
 ## Efficiency budget
 
 These are design targets. The acceptance runner should measure them once
