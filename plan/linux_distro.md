@@ -39,7 +39,8 @@ Everything else Crystal takes from systemd is below.
 | `systemd-udevd` | Device nodes and their permissions, the `90-crystal-power.rules` rule, and `/run/udev/data` for phone detection in Lattice. | eudev, with the same rule syntax. mdev and smdev lose the power rule and phone names. |
 | The service manager (PID 1) | `crystal-greeter.service` (`Restart=always`, `RuntimeDirectory=crystal-greeter`, alias `display-manager.service`). `systemd-sysusers` and `systemd-tmpfiles` at install. User units for PipeWire and WirePlumber. `crystal-session` imports the session environment with `systemctl --user` and stops conflicting user units; it skips this without `systemctl`. Quartz lists services with `systemctl list-units`. | OpenRC, runit, or s6 need a greeter service that restarts it and creates `/run/crystal-greeter`. Use `opensysusers` and `opentmpfiles`, or create the user and directory by hand. Start PipeWire from the session. Quartz shows no services. |
 
-**Code changes a systemd-free build needs:**
+**Code changes a systemd-free build needs** (tracked in `roadmap_1_0.md`,
+Distro Portability):
 
 - The greeter's Sleep, Restart, and Shut down buttons run `systemctl
   suspend|reboot|poweroff` with no fallback. Call logind's `Suspend`,

@@ -104,6 +104,23 @@ items are removed; history lives in git.
 
 ---
 
+## Distro Portability
+
+- [ ] **Run on elogind distros** (`linux_distro.md`, "systemd")
+  - The greeter's Sleep, Restart, and Shut down buttons run `systemctl
+    suspend|reboot|poweroff` with no fallback (`crystal-greeter/src/daemon.rs`).
+    Call logind's `Suspend`, `Reboot`, and `PowerOff` over D-Bus, which
+    elogind also serves.
+  - `crystal-admin lid` and `hibernate-delay` hard-code
+    `/etc/systemd/logind.conf.d` and `/etc/systemd/sleep.conf.d` and reload
+    logind with `systemctl kill`. Write to `/etc/elogind/...` when elogind
+    runs, and reload it with `SIGHUP` without `systemctl`.
+  - `crystal-greeter-greeter.pam` names only `pam_systemd.so`. Add an
+    optional `pam_elogind.so` line so the login screen's session is
+    registered under elogind too.
+
+---
+
 ## 1.0 Release Gates
 
 Before tagging **1.0.0**, all of these must pass:
