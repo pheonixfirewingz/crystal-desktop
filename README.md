@@ -30,7 +30,7 @@ All design specs live in `plan/`:
 | [`accessibility_agent_spec.md`](plan/accessibility_agent_spec.md) | Accessibility tree, screen reader, and agent |
 | [`linux_distro.md`](plan/linux_distro.md) | Host packages, services, installing, and the login manager |
 | [`roadmap_1_0.md`](plan/roadmap_1_0.md) | Remaining work for 1.0 |
-| [`PORTING.md`](crates/crystal-sys/PORTING.md) | The OS boundary and the LunaOS port |
+| [`PORTING.md`](crates/crystal-sys/PORTING.md) | The OS boundary and porting to another OS |
 
 Engineering rules are in `CLAUDE.md`.
 
