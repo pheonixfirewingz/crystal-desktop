@@ -5,13 +5,17 @@
 //! Every call must come from the root-owned `xdg-desktop-portal`, so no app
 //! can skip the frontend; the app id shown in the prompt is the one the
 //! frontend passes. Every call is asked about, whatever the permission
-//! store holds. `PickColor` returns only the colour. The process exits
-//! once it has been idle for a while.
+//! store holds. `PickColor` returns only the colour. `ScreenCast` streams
+//! the screen as a PipeWire video node (see `stream`) after its prompt,
+//! until the session closes. The process exits once it has been idle for a
+//! while with no stream running.
 
 use crate::grab;
+use crate::stream::{Sink, Stream};
 use crate::ui::{Mode, Outcome, Request};
 use crystal_sys::fd::AsFd;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -26,8 +30,60 @@ const FRONTEND: &str = "xdg-desktop-portal";
 const OK: u32 = 0;
 const CANCELLED: u32 = 1;
 const OTHER: u32 = 2;
-/// The backend quits after this long without a call.
+/// The backend quits after this long without a call or a stream.
 const IDLE_EXIT: Duration = Duration::from_secs(60);
+/// Screen shares at once; more are refused.
+const MAX_STREAMS: usize = 4;
+
+/// Live screen shares, by session handle.
+type Streams = HashMap<String, Stream>;
+
+/// `ScreenCast.Start`: ask, start the PipeWire node, reply its id.
+fn screencast(
+    bus: &mut Bus,
+    call: &Message,
+    streams: &mut Streams,
+    serial: &mut u32,
+) -> io::Result<()> {
+    let session = arg(call, 1);
+    if session.is_empty() || streams.contains_key(&session) || streams.len() >= MAX_STREAMS {
+        reply(bus, call, OTHER, empty());
+        return Ok(());
+    }
+    if crate::ask(Request::ScreenCast { app: arg(call, 2) })?.is_none() {
+        reply(bus, call, CANCELLED, empty());
+        return Ok(());
+    }
+    std::thread::sleep(crate::SETTLE);
+    *serial = serial.wrapping_add(1);
+    let name = format!("crystal-capture-{}-{serial}", std::process::id());
+    let stream = Stream::start(Sink::PipeWire(&name))?;
+    let node = crystal_ui::pipewire::wait_for_node(&name, Duration::from_secs(5))?;
+    let (width, height) = stream.size;
+    let props = Value::properties([
+        (
+            "position",
+            Value::Struct(vec![Value::I32(0), Value::I32(0)]),
+        ),
+        (
+            "size",
+            Value::Struct(vec![Value::I32(width as i32), Value::I32(height as i32)]),
+        ),
+        ("source_type", Value::U32(1)),
+    ]);
+    let streams_value = Value::Array {
+        item: "(ua{sv})".into(),
+        items: vec![Value::Struct(vec![Value::U32(node), props])],
+    };
+    streams.insert(session, stream);
+    reply(
+        bus,
+        call,
+        OK,
+        Value::properties([("streams", streams_value)]),
+    );
+    Ok(())
+}
 
 /// Whether `pid` runs a root-owned `xdg-desktop-portal`.
 fn is_frontend(pid: u32) -> bool {
@@ -135,11 +191,23 @@ fn pick_colour(bus: &mut Bus, call: &Message) -> io::Result<()> {
     Ok(())
 }
 
-fn handle(bus: &mut Bus, call: &Message, frontend: &mut Option<String>) -> io::Result<()> {
+fn handle(
+    bus: &mut Bus,
+    call: &Message,
+    frontend: &mut Option<String>,
+    streams: &mut Streams,
+    serial: &mut u32,
+) -> io::Result<()> {
     if call.interface == REQUEST && call.member == "Close" {
         return bus.reply(call, &[]);
     }
     if call.interface == SESSION && call.member == "Close" {
+        // Only the frontend may end a share.
+        if sender_is_frontend(bus, call, frontend)
+            && let Some(stream) = streams.remove(&call.path)
+        {
+            let _ = stream.stop();
+        }
         let _ = bus.signal(&call.path, SESSION, "Closed", &[]);
         return bus.reply(call, &[]);
     }
@@ -194,11 +262,12 @@ fn handle(bus: &mut Bus, call: &Message, frontend: &mut Option<String>) -> io::R
         (SCREENCAST, "CreateSession" | "SelectSources") => {
             bus.reply(call, &[Value::U32(OK), empty()])
         }
-        // Crystal cannot hand out a PipeWire video stream yet, so a share
-        // is refused before asking rather than granted with no picture.
         (SCREENCAST, "Start") => {
-            eprintln!("crystal-capture: screen sharing has no PipeWire stream yet");
-            bus.reply(call, &[Value::U32(OTHER), empty()])
+            if let Err(error) = screencast(bus, call, streams, serial) {
+                eprintln!("crystal-capture: screen share: {error}");
+                reply(bus, call, OTHER, empty());
+            }
+            Ok(())
         }
         _ => bus.reply_error(
             call,
@@ -215,14 +284,18 @@ pub fn run() -> io::Result<()> {
         return Ok(());
     }
     let mut frontend = None;
+    let mut streams = Streams::new();
+    let mut serial = 0;
     loop {
+        // While a share runs, wait for the bus only: no idle exit.
+        let idle = streams.is_empty().then_some(IDLE_EXIT);
         let mut fds = [crystal_sys::poll::PollFd::readable(bus.as_fd())];
-        if crystal_sys::poll::wait(&mut fds, Some(IDLE_EXIT))? == 0 {
+        if crystal_sys::poll::wait(&mut fds, idle)? == 0 {
             return Ok(());
         }
         for message in bus.receive()? {
             if message.kind == Some(Kind::Call) {
-                handle(&mut bus, &message, &mut frontend)?;
+                handle(&mut bus, &message, &mut frontend, &mut streams, &mut serial)?;
             }
         }
     }

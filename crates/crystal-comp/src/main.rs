@@ -1250,13 +1250,16 @@ fn write_capture(
     use std::io::{Seek, Write};
     let mut file = std::fs::File::from(fd);
     file.seek(std::io::SeekFrom::Start(0))?;
-    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-    writer.write_all(&width.to_le_bytes())?;
-    writer.write_all(&height.to_le_bytes())?;
-    for &pixel in pixels {
-        writer.write_all(&pixel.to_le_bytes())?;
+    file.write_all(&width.to_le_bytes())?;
+    file.write_all(&height.to_le_bytes())?;
+    // In 64 KiB pieces: one bounded buffer, few system calls.
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    for chunk in pixels.chunks(16 * 1024) {
+        bytes.clear();
+        bytes.extend(chunk.iter().flat_map(|pixel| pixel.to_le_bytes()));
+        file.write_all(&bytes)?;
     }
-    writer.flush()
+    Ok(())
 }
 
 /// Runs the desktop on `backend` until it closes. The loop sleeps in one
@@ -1472,6 +1475,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
     // Where the pointer is while locked, for the lock screen's media buttons.
     let mut lock_pointer = (0.0_f64, 0.0_f64);
+    // The frame each capture client last got, for changed-only captures.
+    let mut capture_frames: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     lock_screen.set_xkb_config(
         &config.current().keyboard_layout,
         &config.current().keyboard_variant,
@@ -2025,12 +2030,32 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 let requests = inner.take_capture_requests();
                 let (width, height) = backend.size();
                 let pixels = backend.framebuffer();
+                let frame = desktop.frame_count();
                 for request in requests {
+                    use crystal_comp::inner::capture_wire::{
+                        FLAG_CHANGED_ONLY, STATUS_FAILED, STATUS_OK, STATUS_UNCHANGED,
+                    };
+                    let unchanged = request.flags & FLAG_CHANGED_ONLY != 0
+                        && capture_frames.get(&request.client) == Some(&frame);
+                    if unchanged {
+                        inner.complete_capture(
+                            request.client,
+                            request.id,
+                            width,
+                            height,
+                            STATUS_UNCHANGED,
+                        );
+                        continue;
+                    }
+                    if capture_frames.len() >= 16 && !capture_frames.contains_key(&request.client) {
+                        capture_frames.clear();
+                    }
+                    capture_frames.insert(request.client, frame);
                     let status = match write_capture(request.fd, pixels, width, height) {
-                        Ok(()) => 0,
+                        Ok(()) => STATUS_OK,
                         Err(error) => {
                             eprintln!("crystal-comp: capture failed: {error}");
-                            1
+                            STATUS_FAILED
                         }
                     };
                     inner.complete_capture(request.client, request.id, width, height, status);

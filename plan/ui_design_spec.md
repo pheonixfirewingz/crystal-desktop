@@ -557,9 +557,15 @@ capture, and there is no third-party capture protocol.
   for `Screenshot`, `PickColor`, and `ScreenCast`; it serves only the
   root-owned `xdg-desktop-portal` and shows the app id the frontend
   passes. `PickColor` returns only the colour the user clicked.
-  `ScreenCast` is refused until Crystal can publish a PipeWire stream.
-- **Recording** (`crystal-capture --record`): after the prompt, frames go to
-  `ffmpeg` (`~/Videos`); a tray icon in the taskbar stops it.
+  `ScreenCast`, after its prompt, publishes the screen as a PipeWire
+  `Video/Source` node (GStreamer `pipewiresink`) and hands its id to the
+  portal; the share ends when the portal closes the session.
+- **Recording** (`crystal-capture --record`): after the prompt, the same
+  frames go to a GStreamer encoder (VP8/WebM, else H.264/MP4, whichever is
+  installed) in `~/Videos`; a tray icon in the taskbar stops it.
+- Shares and recordings take 15 frames a second, and only frames the
+  compositor redrew are copied (`capture` with the changed-only flag); an
+  unchanged screen costs no copy.
 
 ## Other apps' look
 

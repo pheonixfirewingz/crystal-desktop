@@ -150,42 +150,11 @@ fn receive(connection: &mut Connection, deadline: Instant) -> io::Result<crystal
 
 /// One frame of the whole screen.
 pub fn frame() -> io::Result<Frame> {
-    let mut session = Session::open()?;
-    let mut file = crystal_sys::shm::memfd("crystal-capture")?;
-    session
-        .connection
-        .send_fd(CAPTURE, REQ_CAPTURE, Arguments::new().uint(1), file.as_fd())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let message = receive(&mut session.connection, deadline)?;
-        if message.sender_id != CAPTURE || message.opcode != EVT_DONE {
-            continue;
-        }
-        let mut reader = Reader::new(&message.body);
-        let (_, width, height, status) = (
-            reader.uint()?,
-            reader.uint()?,
-            reader.uint()?,
-            reader.uint()?,
-        );
-        if status != 0 {
-            return Err(io::Error::other(
-                "the compositor could not capture the screen",
-            ));
-        }
-        return read_frame(&mut file, width, height);
-    }
-}
-
-fn read_frame(file: &mut std::fs::File, width: u32, height: u32) -> io::Result<Frame> {
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad frame size"));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut header = [0u8; 8];
-    file.read_exact(&mut header)?;
-    let mut bytes = vec![0u8; (width * height * 4) as usize];
-    file.read_exact(&mut bytes)?;
+    let mut grabber = Grabber::open()?;
+    let mut bytes = Vec::new();
+    let (width, height) = grabber
+        .next(false, &mut bytes)?
+        .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
     let pixels = bytes
         .chunks_exact(4)
         .map(|px| u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
@@ -195,6 +164,91 @@ fn read_frame(file: &mut std::fs::File, width: u32, height: u32) -> io::Result<F
         height,
         pixels,
     })
+}
+
+const FLAG_CHANGED_ONLY: u32 = 1;
+const STATUS_OK: u32 = 0;
+const STATUS_UNCHANGED: u32 = 2;
+
+/// Frames one after another on one connection and one memory file, for
+/// streams and recordings.
+pub struct Grabber {
+    session: Session,
+    file: std::fs::File,
+    next_id: u32,
+}
+
+impl Grabber {
+    pub fn open() -> io::Result<Self> {
+        Ok(Self {
+            session: Session::open()?,
+            file: crystal_sys::shm::memfd("crystal-capture")?,
+            next_id: 1,
+        })
+    }
+
+    /// The next frame as little-endian BGRA bytes in `bytes`, and its size;
+    /// `None` when `changed_only` and nothing was drawn since the last one
+    /// (then `bytes` still holds that one, and nothing was copied).
+    pub fn next(
+        &mut self,
+        changed_only: bool,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Option<(u32, u32)>> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let flags = if changed_only { FLAG_CHANGED_ONLY } else { 0 };
+        self.session.connection.send_fd(
+            CAPTURE,
+            REQ_CAPTURE,
+            Arguments::new().uint(id).uint(flags),
+            self.file.as_fd(),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let message = receive(&mut self.session.connection, deadline)?;
+            if message.sender_id != CAPTURE || message.opcode != EVT_DONE {
+                continue;
+            }
+            let mut reader = Reader::new(&message.body);
+            let (done, width, height, status) = (
+                reader.uint()?,
+                reader.uint()?,
+                reader.uint()?,
+                reader.uint()?,
+            );
+            if done != id {
+                continue;
+            }
+            return match status {
+                STATUS_UNCHANGED => Ok(None),
+                STATUS_OK => {
+                    read_bytes(&mut self.file, width, height, bytes)?;
+                    Ok(Some((width, height)))
+                }
+                _ => Err(io::Error::other(
+                    "the compositor could not capture the screen",
+                )),
+            };
+        }
+    }
+}
+
+fn read_bytes(
+    file: &mut std::fs::File,
+    width: u32,
+    height: u32,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad frame size"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header)?;
+    // Filled in place: one buffer for the whole stream.
+    bytes.resize((width * height * 4) as usize, 0);
+    file.read_exact(bytes)
 }
 
 /// The windows on the current workspace and the output scale (×120).

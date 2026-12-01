@@ -1,0 +1,298 @@
+//! Live frames into GStreamer (`gst-launch-1.0`, from the host): a PipeWire
+//! video node for screen sharing (`pipewiresink`, found by name and handed
+//! to the portal), or an encoder writing a recording.
+//!
+//! One thread pumps frames at a steady rate while the stream runs; a frame
+//! the compositor did not redraw is not copied again (`changed_only`), and
+//! the last one is sent instead. Nothing runs once the stream stops.
+
+use crate::grab::Grabber;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Frames per second shared and recorded.
+pub const RATE: u32 = 15;
+
+/// GStreamer, from root-owned system directories only.
+pub fn gst() -> Option<PathBuf> {
+    ["/usr/bin/gst-launch-1.0", "/bin/gst-launch-1.0"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+/// A video encoder and container GStreamer has, in order of preference.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Encoder {
+    /// Pipeline elements after `videoconvert`, ending in the muxer.
+    pub elements: &'static [&'static str],
+    pub extension: &'static str,
+    /// Elements that must be installed.
+    needs: &'static [&'static str],
+}
+
+const ENCODERS: [Encoder; 4] = [
+    Encoder {
+        elements: &["vp8enc", "deadline=1", "cpu-used=8", "!", "webmmux"],
+        extension: "webm",
+        needs: &["vp8enc", "webmmux"],
+    },
+    Encoder {
+        elements: &["vah264enc", "!", "h264parse", "!", "mp4mux"],
+        extension: "mp4",
+        needs: &["vah264enc", "h264parse", "mp4mux"],
+    },
+    Encoder {
+        elements: &[
+            "x264enc",
+            "speed-preset=veryfast",
+            "tune=zerolatency",
+            "!",
+            "h264parse",
+            "!",
+            "mp4mux",
+        ],
+        extension: "mp4",
+        needs: &["x264enc", "h264parse", "mp4mux"],
+    },
+    Encoder {
+        elements: &["openh264enc", "!", "h264parse", "!", "mp4mux"],
+        extension: "mp4",
+        needs: &["openh264enc", "h264parse", "mp4mux"],
+    },
+];
+
+/// The first encoder whose elements are all installed.
+pub fn encoder() -> Option<&'static Encoder> {
+    let inspect = ["/usr/bin/gst-inspect-1.0", "/bin/gst-inspect-1.0"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.is_file())?;
+    let has = |element: &str| {
+        Command::new(inspect)
+            .args(["--exists", element])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    ENCODERS.iter().find(|e| e.needs.iter().all(|n| has(n)))
+}
+
+#[derive(Clone, Copy)]
+pub enum Sink<'a> {
+    /// A PipeWire `Video/Source` node with this `node.name`.
+    PipeWire(&'a str),
+    /// A recording with the given encoder, finished when the stream stops.
+    File(&'a Path, &'a Encoder),
+}
+
+/// `gst-launch-1.0` arguments: raw BGRA frames on stdin into `sink`.
+fn pipeline_args(width: u32, height: u32, sink: &Sink<'_>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-q".into(),
+        "-e".into(),
+        "fdsrc".into(),
+        "fd=0".into(),
+        "!".into(),
+        "rawvideoparse".into(),
+        format!("width={width}"),
+        format!("height={height}"),
+        "format=bgra".into(),
+        format!("framerate={RATE}/1"),
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+    ];
+    match sink {
+        Sink::PipeWire(name) => {
+            args.extend([
+                "pipewiresink".into(),
+                "mode=provide".into(),
+                format!(
+                    "stream-properties=props,media.class=Video/Source,node.name={name},\
+                     node.description=Crystal-screen,media.role=Screen"
+                ),
+            ]);
+        }
+        Sink::File(path, encoder) => {
+            args.extend(encoder.elements.iter().map(|e| (*e).to_owned()));
+            args.extend([
+                "!".into(),
+                "filesink".into(),
+                format!("location={}", path.display()),
+            ]);
+        }
+    }
+    args
+}
+
+pub struct Stream {
+    /// The frame size in pixels.
+    pub size: (u32, u32),
+    child: Child,
+    pump: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    /// Rung by the pump when it stops (asked to, or the screen or the
+    /// encoder went away).
+    pub ended: Arc<crystal_sys::poll::Waker>,
+}
+
+impl Stream {
+    /// Starts GStreamer and the frame pump.
+    pub fn start(sink: Sink<'_>) -> io::Result<Self> {
+        let gst = gst().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "this needs gst-launch-1.0 in /usr/bin",
+            )
+        })?;
+        let mut grabber = Grabber::open()?;
+        let mut bytes = Vec::new();
+        let (width, height) = grabber
+            .next(false, &mut bytes)?
+            .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
+        let args = pipeline_args(width, height, &sink);
+        let mut child = Command::new(gst)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("no GStreamer input"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(crystal_sys::poll::Waker::new()?);
+        let (pump_stop, pump_ended) = (Arc::clone(&stop), Arc::clone(&ended));
+        let pump = std::thread::Builder::new()
+            .name("capture-pump".into())
+            .spawn(move || {
+                let interval = Duration::from_secs(1) / RATE;
+                let mut next = Instant::now();
+                while !pump_stop.load(Ordering::Relaxed) {
+                    if stdin.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    next += interval;
+                    match next.checked_duration_since(Instant::now()) {
+                        Some(wait) => std::thread::sleep(wait),
+                        None => next = Instant::now(),
+                    }
+                    match grabber.next(true, &mut bytes) {
+                        Ok(None) => {}
+                        Ok(Some(size)) if size == (width, height) => {}
+                        // The output changed size or went away.
+                        _ => break,
+                    }
+                }
+                pump_ended.wake();
+                // Dropping stdin ends the pipeline (end of stream).
+            })?;
+        Ok(Self {
+            size: (width, height),
+            child,
+            pump: Some(pump),
+            stop,
+            ended,
+        })
+    }
+
+    /// Stops the pump and waits for GStreamer to finish (a recording is
+    /// closed properly), reaping it.
+    pub fn stop(mut self) -> io::Result<bool> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        Ok(self.child.wait()?.success())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipelines_name_their_sink() {
+        let args = pipeline_args(64, 32, &Sink::PipeWire("crystal-x"));
+        assert!(args.iter().any(|a| a == "width=64"));
+        assert!(args.iter().any(|a| a.contains("node.name=crystal-x")));
+        let args = pipeline_args(64, 32, &Sink::File(Path::new("/tmp/r.webm"), &ENCODERS[0]));
+        assert!(args.iter().any(|a| a == "location=/tmp/r.webm"));
+        assert!(args.iter().any(|a| a == "webmmux"));
+    }
+
+    /// Needs a running PipeWire and GStreamer: the node a share hands to
+    /// the portal really appears.
+    #[test]
+    #[ignore]
+    fn the_pipewire_node_appears() {
+        let name = format!("crystal-capture-test-{}", std::process::id());
+        let mut child = Command::new(gst().unwrap())
+            .args(pipeline_args(64, 32, &Sink::PipeWire(&name)))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let frame = vec![0u8; 64 * 32 * 4];
+        let writer = std::thread::spawn(move || {
+            for _ in 0..60 {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(66));
+            }
+        });
+        let node = crystal_ui::pipewire::wait_for_node(&name, Duration::from_secs(5));
+        writer.join().unwrap();
+        let _ = child.wait();
+        assert!(node.is_ok(), "{node:?}");
+    }
+
+    /// Needs GStreamer with an encoder: a recording comes out as a file.
+    #[test]
+    #[ignore]
+    fn a_recording_is_written() {
+        let Some(encoder) = encoder() else {
+            eprintln!("no GStreamer video encoder installed; skipped");
+            return;
+        };
+        let path = std::env::temp_dir().join(format!(
+            "crystal-rec-{}.{}",
+            std::process::id(),
+            encoder.extension
+        ));
+        let mut child = Command::new(gst().unwrap())
+            .args(pipeline_args(64, 32, &Sink::File(&path, encoder)))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let frame = vec![0x80u8; 64 * 32 * 4];
+        for _ in 0..30 {
+            stdin.write_all(&frame).unwrap();
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(bytes.len() > 64, "a recording with frames in it");
+    }
+}

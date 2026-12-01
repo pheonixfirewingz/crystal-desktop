@@ -86,6 +86,20 @@ pub mod capture_wire {
     pub const EVT_DONE: u16 = 0;
     pub const EVT_WINDOW: u16 = 1;
     pub const EVT_WINDOWS_DONE: u16 = 2;
+    pub const FLAG_CHANGED_ONLY: u32 = 1;
+    pub const STATUS_OK: u32 = 0;
+    pub const STATUS_FAILED: u32 = 1;
+    pub const STATUS_UNCHANGED: u32 = 2;
+    pub const REQUESTS: &[(u16, &str)] = &[
+        (REQ_DESTROY, "destroy"),
+        (REQ_CAPTURE, "capture"),
+        (REQ_LIST_WINDOWS, "list_windows"),
+    ];
+    pub const EVENTS: &[(u16, &str)] = &[
+        (EVT_DONE, "done"),
+        (EVT_WINDOW, "window"),
+        (EVT_WINDOWS_DONE, "windows_done"),
+    ];
     /// The executable the compositor trusts with pixels.
     pub const EXECUTABLE: &str = "crystal-capture";
 }
@@ -95,6 +109,9 @@ pub mod capture_wire {
 pub struct CaptureRequest {
     pub client: u64,
     pub id: u32,
+    /// [`capture_wire::FLAG_CHANGED_ONLY`]: answer `STATUS_UNCHANGED` without
+    /// copying when nothing was drawn since this client's last frame.
+    pub flags: u32,
     pub fd: OwnedFd,
 }
 /// `xdg_toplevel_tag_v1` tags longer than this are cut at a char boundary.
@@ -8667,7 +8684,9 @@ fn dispatch(
                 connection.unregister_interface(message.sender_id);
             }
             capture_wire::REQ_CAPTURE => {
-                let id = Reader::new(&message.body).uint()?;
+                let mut reader = Reader::new(&message.body);
+                let id = reader.uint()?;
+                let flags = reader.uint()?;
                 let fd = message
                     .fds
                     .pop()
@@ -8677,6 +8696,7 @@ fn dispatch(
                     input.capture_requests.push_back(CaptureRequest {
                         client: context.client_id,
                         id,
+                        flags,
                         fd,
                     });
                 } else {
@@ -17460,6 +17480,58 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_clients_never_see_or_bind_the_capture_global() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let thread = std::thread::spawn(move || {
+            serve_client(
+                server_stream,
+                9,
+                false,
+                ClientShared {
+                    bell: Arc::default(),
+                    surfaces: Arc::default(),
+                    presentation: Arc::new(AtomicU64::new(0)),
+                    presented_at: Arc::new(AtomicU64::new(0)),
+                    keymap: Arc::new(Mutex::new(None)),
+                    output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    physical_output_size: Arc::new(AtomicU64::new((800u64 << 32) | 600)),
+                    output_scale_120: Arc::new(AtomicU32::new(120)),
+                    input: Arc::new(Mutex::new(InputHub::default())),
+                    clipboard: Arc::new(Mutex::new(ClipboardHub::default())),
+                    theme: Arc::default(),
+                    gpu: GpuShared::default(),
+                    a11y: Arc::default(),
+                },
+            )
+        });
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        client.send(1, 0, Arguments::new().new_id(3)).unwrap();
+        loop {
+            let message = client.receive().unwrap();
+            if message.sender_id == 3 {
+                break;
+            }
+            let mut reader = Reader::new(&message.body);
+            let _name = reader.uint().unwrap();
+            assert_ne!(reader.string().unwrap(), "crystal_capture_v1");
+        }
+        // Binding it anyway is a protocol error: the connection ends.
+        client
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(GLOBAL_CRYSTAL_CAPTURE)
+                    .string("crystal_capture_v1")
+                    .uint(capture_wire::VERSION)
+                    .new_id(4),
+            )
+            .unwrap();
+        assert!(thread.join().unwrap().is_err());
+    }
+
+    #[test]
     fn protocol_xml_matches_server_opcode_tables() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols");
         for (file, expected_name, expected_version, expected_reqs, expected_evts) in [
@@ -17497,6 +17569,13 @@ mod tests {
                 a11y::wire::CONSUMER_VERSION,
                 a11y::wire::CONSUMER_REQUESTS,
                 a11y::wire::CONSUMER_EVENTS,
+            ),
+            (
+                "crystal_capture_v1.xml",
+                "crystal_capture_v1",
+                capture_wire::VERSION,
+                capture_wire::REQUESTS,
+                capture_wire::EVENTS,
             ),
         ] {
             let xml = std::fs::read_to_string(root.join(file)).unwrap();

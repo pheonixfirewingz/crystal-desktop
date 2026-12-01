@@ -127,8 +127,7 @@ install gets no consumers.
   capture protocol (`ext_image_copy_capture_v1`, wlr-screencopy), no
   remote-desktop or input-capture portal. The binary asks the user every
   time (each screenshot, recording, screen-sharing stream, and colour
-  pick), and answers are never stored. Open: the ScreenCast PipeWire stream
-  (`roadmap_1_0.md`).
+  pick), and answers are never stored.
 
 ## Configuration (`crystal-config`)
 

@@ -14,6 +14,7 @@
 mod grab;
 mod portal;
 mod record;
+mod stream;
 mod ui;
 
 use crystal_ui::client::SurfaceSpec;

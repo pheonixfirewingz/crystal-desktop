@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="crystal_capture_v1">
+  <copyright>
+    Crystal Desktop screen capture protocol (GPL-3.0-or-later).
+  </copyright>
+  <interface name="crystal_capture_v1" version="1">
+    <description summary="the only way screen pixels leave the compositor">
+      Advertised and bindable only on connections whose peer runs the
+      root-owned crystal-capture installed next to crystal-comp (decided from
+      the peer's process). No other client, the shell included, sees it.
+      crystal-capture asks the user before every capture.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="capture">
+      <description summary="one frame of the whole output">
+        Writes [width: u32][height: u32] then width * height premultiplied
+        ARGB pixels, little-endian, into fd from offset 0, then sends done.
+        With flags bit 0 (changed only), when nothing was drawn since this
+        client's last frame, nothing is written and done has status 2.
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="flags" type="uint"/>
+      <arg name="fd" type="fd"/>
+    </request>
+    <request name="list_windows">
+      <description summary="the windows on the current workspace">
+        Answered with one window event per window, then windows_done.
+      </description>
+    </request>
+    <event name="done">
+      <description summary="a capture finished">
+        status: 0 written, 1 failed, 2 unchanged (nothing written).
+      </description>
+      <arg name="id" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="status" type="uint"/>
+    </event>
+    <event name="window">
+      <description summary="a window, in logical pixels"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="title" type="string"/>
+    </event>
+    <event name="windows_done">
+      <description summary="the window list is complete">
+        scale_120 is the output scale times 120, to turn logical pixels into
+        frame pixels.
+      </description>
+      <arg name="scale_120" type="uint"/>
+    </event>
+  </interface>
+</protocol>

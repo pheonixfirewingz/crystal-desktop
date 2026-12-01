@@ -78,21 +78,6 @@ items are removed; history lives in git.
 
 ---
 
-## Shell & Notifications
-
-- [ ] **Screen sharing stream**
-  - `crystal-capture` serves `ScreenCast` but refuses `Start`: it cannot
-    publish a PipeWire video node yet. Add a PipeWire client-node producer
-    (memfd buffers, damage-driven frames from `crystal_capture_v1`) and hand
-    its node id to the portal after the prompt.
-- [ ] **Recording through PipeWire**
-  - `crystal-capture --record` copies whole frames over
-    `crystal_capture_v1` at 15 fps and pipes them to `ffmpeg`. Move it onto
-    the PipeWire stream above (damage only, dma-buf where the GPU allows)
-    so a recording costs less than a full-frame copy per frame.
-
----
-
 ## Accessibility
 
 - [ ] **Crystal screen reader**

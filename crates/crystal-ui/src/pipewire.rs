@@ -732,6 +732,55 @@ fn collect_globals(conn: &mut PwConn) -> io::Result<Vec<GlobalEntry>> {
     Ok(globals)
 }
 
+/// Waits, up to `timeout`, for a node named `name` to appear and returns its
+/// global id. Blocks on the registry's events; nothing is polled.
+pub fn wait_for_node(name: &str, timeout: Duration) -> io::Result<u32> {
+    let mut conn = PwConn::connect()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no PipeWire node {name}"),
+            ));
+        }
+        conn.stream.set_read_timeout(Some(remaining))?;
+        let msg = match conn.read_msg() {
+            Ok(msg) => msg,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if msg.id == CORE_ID && msg.opcode == CORE_EVENT_PING {
+            if let Some((pod, _)) = read_pod(&msg.body) {
+                let fields = pod.struct_fields();
+                if let (Some(pid), Some(pseq)) = (
+                    fields.first().and_then(|p| p.as_int()),
+                    fields.get(1).and_then(|p| p.as_int()),
+                ) {
+                    let _ = conn.send_pong(pid, pseq);
+                }
+            }
+            continue;
+        }
+        if msg.id == REGISTRY_ID
+            && msg.opcode == REGISTRY_EVENT_GLOBAL
+            && let Some(global) = parse_global(&msg.body)
+            && global.iface == "PipeWire:Interface:Node"
+            && global.props.get("node.name").map(String::as_str) == Some(name)
+        {
+            return Ok(global.id);
+        }
+    }
+}
+
 pub fn read_mixer(detailed: bool) -> io::Result<Mixer> {
     let mut conn = PwConn::connect()?;
     let globals = collect_globals(&mut conn)?;

@@ -414,6 +414,12 @@ pub struct DebugSnapshot {
 }
 
 impl DesktopState {
+    /// Frames rendered so far; a capture skips the copy when it has not
+    /// moved since the asker's last frame.
+    pub fn frame_count(&self) -> u64 {
+        self.frames
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         let tokens = Tokens::default();
         Self {
