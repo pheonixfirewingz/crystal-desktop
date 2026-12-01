@@ -74,6 +74,29 @@ const GLOBAL_ALPHA_MODIFIER: u32 = 33;
 const GLOBAL_TOPLEVEL_TAG: u32 = 34;
 const GLOBAL_SYSTEM_BELL: u32 = 35;
 const GLOBAL_SESSION_MANAGER: u32 = 36;
+const GLOBAL_CRYSTAL_CAPTURE: u32 = 37;
+
+/// `crystal_capture_v1`: the only way pixels leave the compositor, offered
+/// only to the root-owned `crystal-capture` next to the compositor.
+pub mod capture_wire {
+    pub const VERSION: u32 = 1;
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CAPTURE: u16 = 1;
+    pub const REQ_LIST_WINDOWS: u16 = 2;
+    pub const EVT_DONE: u16 = 0;
+    pub const EVT_WINDOW: u16 = 1;
+    pub const EVT_WINDOWS_DONE: u16 = 2;
+    /// The executable the compositor trusts with pixels.
+    pub const EXECUTABLE: &str = "crystal-capture";
+}
+
+/// A frame `crystal-capture` asked for: written to `fd` from offset 0 as
+/// `[width: u32][height: u32]` then premultiplied ARGB pixels, little-endian.
+pub struct CaptureRequest {
+    pub client: u64,
+    pub id: u32,
+    pub fd: OwnedFd,
+}
 /// `xdg_toplevel_tag_v1` tags longer than this are cut at a char boundary.
 const MAX_TOPLEVEL_TAG: usize = 256;
 /// Client IDs allocated to connections arriving through `wp_security_context_v1`
@@ -126,14 +149,14 @@ pub mod protocol {
     pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
     pub const SHELL_REQ_LOCK: u16 = 19;
     pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
-    pub const SHELL_REQ_REQUEST_CAPTURE: u16 = 21;
-    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 22;
-    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 23;
-    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 24;
-    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 25;
-    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 26;
-    pub const SHELL_REQ_SET_PIP: u16 = 27;
-    pub const SHELL_REQ_SNAP_WINDOW: u16 = 28;
+    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 21;
+    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 22;
+    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 23;
+    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 24;
+    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 25;
+    pub const SHELL_REQ_SET_PIP: u16 = 26;
+    pub const SHELL_REQ_SNAP_WINDOW: u16 = 27;
+    pub const SHELL_REQ_SET_LOCK_INFO: u16 = 28;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -148,10 +171,9 @@ pub mod protocol {
     /// I8: which consumer kinds read windows (`kinds` bit 0 screen
     /// reader, bit 1 agent), sent when it changes.
     pub const SHELL_EVT_A11Y_READING: u16 = 10;
-    pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
-    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
-    pub const SHELL_EVT_SYSTEM_BELL: u16 = 13;
-    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 14;
+    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
+    pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
+    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -192,7 +214,6 @@ pub mod protocol {
         (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
         (SHELL_REQ_LOCK, "lock"),
         (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
-        (SHELL_REQ_REQUEST_CAPTURE, "request_capture"),
         (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
         (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
         (SHELL_REQ_OPEN_OVERVIEW, "open_overview"),
@@ -200,6 +221,7 @@ pub mod protocol {
         (SHELL_REQ_SET_ALWAYS_ON_TOP, "set_always_on_top"),
         (SHELL_REQ_SET_PIP, "set_pip"),
         (SHELL_REQ_SNAP_WINDOW, "snap_window"),
+        (SHELL_REQ_SET_LOCK_INFO, "set_lock_info"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -213,7 +235,6 @@ pub mod protocol {
         (SHELL_EVT_MEDIA_KEY, "media_key"),
         (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
         (SHELL_EVT_A11Y_READING, "a11y_reading"),
-        (SHELL_EVT_CAPTURE_DONE, "capture_done"),
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
         (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
@@ -453,6 +474,8 @@ struct InputHub {
     terminal_requested: bool,
     files_requested: bool,
     browser_requested: bool,
+    /// Print was pressed: start `crystal-capture`.
+    capture_requested: bool,
     active_panel: Option<u32>,
     panel_requests: VecDeque<u32>,
     /// Volume, microphone, and backlight key presses for the shell.
@@ -507,10 +530,14 @@ struct InputHub {
     idle_inhibitors: Vec<(u64, u32, u32)>,
     /// Active XDG portal `Inhibit` idle/suspend inhibition reported by `crystal-shell`.
     portal_inhibited: bool,
-    /// Pending framebuffer capture requests `(id, path)` from `crystal-shell`.
-    capture_requests: VecDeque<(u32, String)>,
-    /// Completed capture results `(id, width, height, status)` to deliver to `crystal-shell`.
-    capture_results: VecDeque<(u32, u32, u32, u32)>,
+    /// Pending frame requests from `crystal-capture`.
+    capture_requests: VecDeque<CaptureRequest>,
+    /// What the shell last let the lock screen show `(media, lines)`, until
+    /// the main loop takes it.
+    lock_info: Option<(String, String)>,
+    /// Completed frames `(client, id, width, height, status)` to tell
+    /// `crystal-capture` about.
+    capture_results: VecDeque<(u64, u32, u32, u32, u32)>,
     /// Registered XDG portal `GlobalShortcuts`: `(id, mods, evdev_key)`.
     portal_shortcuts: Vec<(u32, u32, u32)>,
     /// Portal shortcut IDs currently held down.
@@ -566,13 +593,37 @@ const SECRET_CLIPBOARD_LIFETIME: Duration = Duration::from_secs(45);
 /// Process ancestors searched when a client without focus sets the clipboard.
 const MAX_PROCESS_DEPTH: usize = 32;
 const MAX_CLIPBOARD_ENTRY_BYTES: usize = 256 * 1024;
+/// Largest copied image kept (PNG bytes).
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Images kept in the history, pinned ones included; older unpinned
+/// images go first.
+const MAX_CLIPBOARD_IMAGES: usize = 4;
+/// Side of an image entry's thumbnail, in pixels.
+const CLIPBOARD_THUMB: u32 = 96;
+/// What a history entry holds (`clipboard_item`'s `kind`).
+const CLIP_TEXT: u32 = 0;
+const CLIP_FILES: u32 = 1;
+const CLIP_IMAGE: u32 = 2;
 const MAX_CLIPBOARD_WIRE_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClipboardEntry {
     id: u64,
+    /// The text, or for files and images what the panel shows.
     text: Arc<str>,
     pinned: bool,
+    /// [`CLIP_TEXT`], [`CLIP_FILES`], or [`CLIP_IMAGE`].
+    kind: u32,
+    /// Files and images: the types offered when pasted and their bytes.
+    data: Option<ClipboardData>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipboardData {
+    mime_types: Vec<String>,
+    bytes: Arc<[u8]>,
+    /// Images: thumbnail width, height, and premultiplied ARGB pixels.
+    thumb: Option<Arc<(u32, u32, Vec<u8>)>>,
 }
 
 #[derive(Clone)]
@@ -583,6 +634,9 @@ struct SelectionDescriptor {
     mime_types: Vec<String>,
     actions: u32,
     compositor_text: Option<Arc<str>>,
+    /// Bytes served for every offered type when the history holds an image
+    /// or files (`compositor_text` is `None` then).
+    compositor_bytes: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone)]
@@ -724,8 +778,20 @@ impl ClipboardHub {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_ENTRY_BYTES {
             return None;
         }
+        self.record(Arc::from(text), CLIP_TEXT, None)
+    }
+
+    /// Records copied files or an image; an equal entry moves to the top.
+    fn record(&mut self, text: Arc<str>, kind: u32, data: Option<ClipboardData>) -> Option<u64> {
         let mut pinned = false;
-        if let Some(pos) = self.history.iter().position(|e| e.text.as_ref() == text) {
+        if let Some(pos) = self.history.iter().position(|e| {
+            e.kind == kind
+                && match (&e.data, &data) {
+                    (Some(a), Some(b)) => a.bytes == b.bytes,
+                    (None, None) => e.text == text,
+                    _ => false,
+                }
+        }) {
             pinned = self.history.remove(pos).pinned;
         }
         self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
@@ -734,10 +800,22 @@ impl ClipboardHub {
             0,
             ClipboardEntry {
                 id,
-                text: Arc::from(text),
+                text,
                 pinned,
+                kind,
+                data,
             },
         );
+        while self.history.iter().filter(|e| e.kind == CLIP_IMAGE).count() > MAX_CLIPBOARD_IMAGES {
+            let oldest = self
+                .history
+                .iter()
+                .rposition(|e| e.kind == CLIP_IMAGE && !e.pinned)
+                .or_else(|| self.history.iter().rposition(|e| e.kind == CLIP_IMAGE));
+            if let Some(index) = oldest {
+                self.history.remove(index);
+            }
+        }
         while self.history.len() > MAX_CLIPBOARD_HISTORY {
             if let Some(idx) = self.history.iter().rposition(|e| !e.pinned) {
                 self.history.remove(idx);
@@ -747,6 +825,29 @@ impl ClipboardHub {
         }
         self.history_generation = self.history_generation.wrapping_add(1);
         Some(id)
+    }
+
+    /// Puts a history entry back on the clipboard, served by the compositor.
+    fn set_compositor_entry(&mut self, entry: &ClipboardEntry) {
+        match &entry.data {
+            None => self.set_compositor_selection(Arc::clone(&entry.text)),
+            Some(data) => {
+                self.set_compositor_selection(Arc::clone(&entry.text));
+                if let Some(selection) = self.selection.as_mut() {
+                    selection.mime_types.clone_from(&data.mime_types);
+                    selection.compositor_text = None;
+                    selection.compositor_bytes = Some(Arc::clone(&data.bytes));
+                    let selection = selection.clone();
+                    for queue in self.queues.values_mut() {
+                        if let Some(ClipboardEvent::Selection(Some(last))) = queue.back_mut()
+                            && last.client == 0
+                        {
+                            *last = selection.clone();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn set_compositor_selection(&mut self, text: Arc<str>) {
@@ -770,6 +871,7 @@ impl ClipboardHub {
             ],
             actions: 0,
             compositor_text: Some(text),
+            compositor_bytes: None,
         };
         self.selection = Some(selection.clone());
         let peers = self.devices.iter().copied().collect::<Vec<_>>();
@@ -1570,12 +1672,28 @@ impl InnerServer {
         let hub = self.input.lock().unwrap();
         !hub.idle_inhibitors.is_empty() || hub.portal_inhibited
     }
+    /// The lock screen's notification and media lines, when the shell sent
+    /// new ones.
+    pub fn take_lock_info(&self) -> Option<(String, String)> {
+        self.input.lock().unwrap().lock_info.take()
+    }
+    /// Hands a media key to the shell as if it was pressed (the lock
+    /// screen's playback buttons, and media keys while locked).
+    pub fn shell_media_key(&self, key: u32) {
+        {
+            let mut hub = self.input.lock().unwrap();
+            if hub.media_keys.len() < MAX_MEDIA_KEYS {
+                hub.media_keys.push_back(key);
+            }
+        }
+        self.bell.ring_clients();
+    }
     /// Whether `crystal-shell` has any pending framebuffer capture requests.
     pub fn has_capture_requests(&self) -> bool {
         !self.input.lock().unwrap().capture_requests.is_empty()
     }
-    /// Drains pending framebuffer capture requests `(id, path)`.
-    pub fn take_capture_requests(&self) -> Vec<(u32, String)> {
+    /// Drains pending frame requests from `crystal-capture`.
+    pub fn take_capture_requests(&self) -> Vec<CaptureRequest> {
         self.input
             .lock()
             .unwrap()
@@ -1583,13 +1701,13 @@ impl InnerServer {
             .drain(..)
             .collect()
     }
-    /// Queues a `capture_done` event for `crystal-shell` and wakes it.
-    pub fn complete_capture(&self, id: u32, width: u32, height: u32, status: u32) {
+    /// Queues a `done` event for the `crystal-capture` that asked and wakes it.
+    pub fn complete_capture(&self, client: u64, id: u32, width: u32, height: u32, status: u32) {
         self.input
             .lock()
             .unwrap()
             .capture_results
-            .push_back((id, width, height, status));
+            .push_back((client, id, width, height, status));
         self.bell.ring_clients();
     }
     pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
@@ -2069,6 +2187,9 @@ impl InnerServer {
     }
     pub fn take_terminal_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().terminal_requested)
+    }
+    pub fn take_capture_launch(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().capture_requested)
     }
     pub fn take_files_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().files_requested)
@@ -3061,6 +3182,10 @@ impl InnerServer {
                             ShortcutAction::LockScreen => {
                                 close_panel(&mut hub);
                                 hub.lock_requested = true;
+                            }
+                            ShortcutAction::Screenshot => {
+                                close_panel(&mut hub);
+                                hub.capture_requested = true;
                             }
                             ShortcutAction::CloseWindow => {
                                 if let Some((client, surface)) = hub.keyboard_focus {
@@ -4731,6 +4856,7 @@ enum Object {
         dropped: bool,
         finished: bool,
         compositor_text: Option<Arc<str>>,
+        compositor_bytes: Option<Arc<[u8]>>,
     },
     CrystalShell {
         last_state: Option<ShellState>,
@@ -4744,6 +4870,8 @@ enum Object {
         last_layout: Option<bool>,
     },
     CrystalGlass,
+    /// `crystal_capture_v1`, bound only by the verified `crystal-capture`.
+    CrystalCapture,
     LinuxDmabuf {
         version: u32,
     },
@@ -4918,6 +5046,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalShell { .. } => "crystal_shell_v1",
         Object::CrystalTheme { .. } => "crystal_theme_v1",
         Object::CrystalGlass => "crystal_glass_v1",
+        Object::CrystalCapture => "crystal_capture_v1",
         Object::LinuxDmabuf { .. } => "zwp_linux_dmabuf_v1",
         Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
         Object::DmabufFeedback => "zwp_linux_dmabuf_feedback_v1",
@@ -5208,6 +5337,9 @@ struct ClientContext<'a> {
     theme: &'a Mutex<ThemeHub>,
     next_server_id: u32,
     trusted_shell: bool,
+    /// The peer runs the root-owned `crystal-capture` next to the
+    /// compositor: it may bind `crystal_capture_v1`.
+    capture_client: bool,
     /// Positions the trusted shell assigned to its surfaces.
     shell_positions: HashMap<u32, (i32, i32)>,
     gpu: &'a GpuShared,
@@ -5292,6 +5424,7 @@ fn serve_client_with_security(
     // the kernel has SO_PEERPIDFD) and /proc, never from its app_id. See the
     // spec for the limits.
     let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
+    let capture_client;
     {
         let (crystal_dir, insecure) = a11y_hub.lock().unwrap().install_trust();
         let executable = (!trusted_shell && crystal_dir.is_some())
@@ -5299,6 +5432,11 @@ fn serve_client_with_security(
             .flatten();
         let sibling =
             a11y::is_crystal_executable(crystal_dir.as_deref(), insecure, executable.as_deref());
+        capture_client = sibling
+            && executable
+                .as_deref()
+                .and_then(|path| Path::new(path).file_name())
+                .is_some_and(|name| name == capture_wire::EXECUTABLE);
         let crystal_app = trusted_shell || sibling;
         let agent_sensitive = sibling && a11y::agent_sensitive(executable.as_deref());
         let mut hub = a11y_hub.lock().unwrap();
@@ -5338,6 +5476,7 @@ fn serve_client_with_security(
         theme: &theme,
         next_server_id: 0xff00_0000,
         trusted_shell,
+        capture_client,
         shell_positions: HashMap::new(),
         gpu: &gpu,
         current_dmabufs: HashMap::new(),
@@ -5654,6 +5793,7 @@ fn send_pending_state(
     send_pending_input(connection, objects, context)?;
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
+    send_capture_results(connection, objects, context)?;
     send_theme_state(connection, objects, context)?;
     send_a11y_state(connection, objects, context)?;
     let released = context.gpu.released.load(Ordering::Acquire);
@@ -5844,6 +5984,7 @@ fn dispatch(
                     id,
                     context.trusted_shell && context.security_context.is_none(),
                     context.a11y.kind.is_some() && context.security_context.is_none(),
+                    context.capture_client && context.security_context.is_none(),
                     dmabuf,
                     syncobj,
                     context.security_context.is_some(),
@@ -5990,6 +6131,14 @@ fn dispatch(
                     if version == protocol::CRYSTAL_GLASS_VERSION =>
                 {
                     Object::CrystalGlass
+                }
+                (GLOBAL_CRYSTAL_CAPTURE, "crystal_capture_v1")
+                    if context.capture_client
+                        && context.security_context.is_none()
+                        && version == capture_wire::VERSION =>
+                {
+                    connection.register_fd_event(id, capture_wire::REQ_CAPTURE, 1);
+                    Object::CrystalCapture
                 }
                 (GLOBAL_A11Y_PROVIDER, "crystal_a11y_provider_v1")
                     if version == a11y::wire::PROVIDER_VERSION
@@ -7689,6 +7838,7 @@ fn dispatch(
                         mime_types: mime_types.clone(),
                         actions: actions.unwrap_or(1),
                         compositor_text: None,
+                        compositor_bytes: None,
                     })
                 };
                 // A toplevel attached before the drag starts follows it.
@@ -7753,11 +7903,16 @@ fn dispatch(
                                 mime_types: mime_types.clone(),
                                 actions: 0,
                                 compositor_text: None,
+                                compositor_bytes: None,
                             }),
                             None,
                         )
                     } else {
+                        // Files and images first: their apps offer a text
+                        // form too, which would lose what was copied.
                         let capture_mime = [
+                            "text/uri-list",
+                            "image/png",
                             "text/plain;charset=utf-8",
                             "UTF8_STRING",
                             "text/plain",
@@ -7773,6 +7928,7 @@ fn dispatch(
                                 mime_types: mime_types.clone(),
                                 actions: 0,
                                 compositor_text: None,
+                                compositor_bytes: None,
                             }),
                             capture_mime,
                         )
@@ -7844,13 +8000,13 @@ fn dispatch(
                         .or_default()
                         .push_back(ClipboardEvent::Send {
                             source,
-                            mime_type,
+                            mime_type: mime_type.clone(),
                             fd: writer.into(),
                         });
                     spawn_clipboard_capture(
                         reader,
-                        context.client_id,
-                        source,
+                        (context.client_id, source),
+                        mime_type,
                         Arc::clone(context.clipboard),
                         Arc::clone(context.bell),
                     );
@@ -7879,6 +8035,7 @@ fn dispatch(
             dropped,
             finished,
             compositor_text,
+            compositor_bytes,
         } => match message.opcode {
             0 => {
                 let mut reader = Reader::new(&message.body);
@@ -7918,7 +8075,13 @@ fn dispatch(
                     .fds
                     .pop()
                     .ok_or_else(|| protocol_error("data offer receive is missing fd"))?;
-                if let Some(text) = compositor_text.clone() {
+                if let Some(bytes) = compositor_bytes.clone() {
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let mut destination = File::from(fd);
+                        let _ = destination.write_all(&bytes);
+                    });
+                } else if let Some(text) = compositor_text.clone() {
                     std::thread::spawn(move || {
                         use std::io::Write;
                         let mut destination = File::from(fd);
@@ -8182,9 +8345,9 @@ fn dispatch(
                     if let Some(pos) = found {
                         let entry = clipboard.history.remove(pos);
                         let text = Arc::clone(&entry.text);
+                        clipboard.set_compositor_entry(&entry);
                         clipboard.history.insert(0, entry);
                         clipboard.history_generation = clipboard.history_generation.wrapping_add(1);
-                        clipboard.set_compositor_selection(Arc::clone(&text));
                         Some(text)
                     } else {
                         None
@@ -8298,15 +8461,10 @@ fn dispatch(
                 context.input.lock().unwrap().portal_inhibited = inhibited;
                 return Ok(());
             }
-            if message.opcode == protocol::SHELL_REQ_REQUEST_CAPTURE {
-                let capture_id = reader.uint()?;
-                let path = reader.string()?;
-                let mut input = context.input.lock().unwrap();
-                if input.capture_requests.len() < 16 {
-                    input
-                        .capture_requests
-                        .push_back((capture_id, path.to_owned()));
-                }
+            if message.opcode == protocol::SHELL_REQ_SET_LOCK_INFO {
+                let media = reader.string()?.chars().take(256).collect();
+                let lines = reader.string()?.chars().take(1024).collect();
+                context.input.lock().unwrap().lock_info = Some((media, lines));
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_REGISTER_SHORTCUT {
@@ -8502,6 +8660,68 @@ fn dispatch(
                 connection.unregister_interface(message.sender_id);
             }
             _ => return Err(protocol_error("invalid crystal_theme_v1 opcode")),
+        },
+        Object::CrystalCapture => match message.opcode {
+            capture_wire::REQ_DESTROY => {
+                objects.remove(&message.sender_id);
+                connection.unregister_interface(message.sender_id);
+            }
+            capture_wire::REQ_CAPTURE => {
+                let id = Reader::new(&message.body).uint()?;
+                let fd = message
+                    .fds
+                    .pop()
+                    .ok_or_else(|| protocol_error("capture is missing its fd"))?;
+                let mut input = context.input.lock().unwrap();
+                if input.capture_requests.len() < 4 {
+                    input.capture_requests.push_back(CaptureRequest {
+                        client: context.client_id,
+                        id,
+                        fd,
+                    });
+                } else {
+                    input
+                        .capture_results
+                        .push_back((context.client_id, id, 0, 0, 1));
+                }
+            }
+            capture_wire::REQ_LIST_WINDOWS => {
+                let windows: Vec<(i32, i32, u32, u32, String)> = {
+                    let surfaces = context.shared.lock().unwrap();
+                    let workspace = context.input.lock().unwrap().active_workspace;
+                    surfaces
+                        .iter()
+                        .filter(|s| {
+                            s.kind == SurfaceKind::Application
+                                && !s.minimized
+                                && s.workspace == workspace
+                                && s.width > 0
+                                && s.height > 0
+                        })
+                        .take(64)
+                        .map(|s| (s.x, s.y, s.width, s.height, s.title.clone()))
+                        .collect()
+                };
+                let scale = context.output_scale_120.load(Ordering::Acquire);
+                for (x, y, width, height, title) in windows {
+                    connection.send(
+                        message.sender_id,
+                        capture_wire::EVT_WINDOW,
+                        Arguments::new()
+                            .int(x)
+                            .int(y)
+                            .uint(width)
+                            .uint(height)
+                            .string(truncate_utf8(&title, 256)),
+                    )?;
+                }
+                connection.send(
+                    message.sender_id,
+                    capture_wire::EVT_WINDOWS_DONE,
+                    Arguments::new().uint(scale),
+                )?;
+            }
+            _ => return Err(protocol_error("invalid crystal_capture_v1 opcode")),
         },
         Object::CrystalGlass => match message.opcode {
             protocol::GLASS_REQ_SET_REGIONS => {
@@ -8915,6 +9135,7 @@ fn dispatch_extension(
                         mime_types: mime_types.clone(),
                         actions: 0,
                         compositor_text: None,
+                        compositor_bytes: None,
                     })
                 }
             };
@@ -11647,11 +11868,13 @@ fn run_security_context_listener(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn announce_globals(
     connection: &mut Connection,
     registry: u32,
     trusted_shell: bool,
     a11y_consumer: bool,
+    capture: bool,
     dmabuf: bool,
     syncobj: bool,
     sandboxed: bool,
@@ -11833,6 +12056,17 @@ fn announce_globals(
                 .uint(protocol::CRYSTAL_SHELL_VERSION),
         )?;
     }
+    // Pixels go only to the verified capture binary.
+    if capture {
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_CRYSTAL_CAPTURE)
+                .string("crystal_capture_v1")
+                .uint(capture_wire::VERSION),
+        )?;
+    }
     // I1: only on connections the compositor created for a consumer.
     if a11y_consumer {
         connection.send(
@@ -11916,23 +12150,101 @@ fn descends_from(pid: u32, ancestor: u32, parent: impl Fn(u32) -> Option<u32>) -
     false
 }
 
+/// Turns captured `text/uri-list` bytes into a files entry when every URI
+/// is a local file; anything else is kept as its text.
+fn files_entry(text: &str) -> Option<(Arc<str>, ClipboardData)> {
+    let uris: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if uris.is_empty() || !uris.iter().all(|uri| uri.starts_with("file://")) {
+        return None;
+    }
+    let name = |uri: &str| {
+        let leaf = uri.trim_end_matches('/').rsplit('/').next().unwrap_or(uri);
+        percent_decoded(leaf)
+    };
+    let label = match uris.as_slice() {
+        [one] => name(one),
+        [first, rest @ ..] => format!("{} and {} more", name(first), rest.len()),
+        [] => String::new(),
+    };
+    let mut bytes = uris.join("\r\n");
+    bytes.push_str("\r\n");
+    Some((
+        Arc::from(label),
+        ClipboardData {
+            mime_types: vec!["text/uri-list".into(), "text/plain;charset=utf-8".into()],
+            bytes: Arc::from(bytes.into_bytes()),
+            thumb: None,
+        },
+    ))
+}
+
+/// `%XX` escapes decoded; invalid ones and non-UTF-8 results kept as given.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(hex) = bytes.get(index + 1..index + 3)
+            && let Ok(hex) = std::str::from_utf8(hex)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// A copied PNG as an image entry with its thumbnail.
+fn image_entry(bytes: Vec<u8>) -> Option<(Arc<str>, ClipboardData)> {
+    let image = crystal_renderer::decode_png(std::io::Cursor::new(&bytes)).ok()?;
+    let fit = (f64::from(CLIPBOARD_THUMB) / f64::from(image.width.max(1)))
+        .min(f64::from(CLIPBOARD_THUMB) / f64::from(image.height.max(1)))
+        .min(1.0);
+    let width = ((f64::from(image.width) * fit).round() as u32).max(1);
+    let height = ((f64::from(image.height) * fit).round() as u32).max(1);
+    let pixels = crystal_renderer::scale_argb_contain(&image, width, height);
+    let thumb: Vec<u8> = pixels.iter().flat_map(|px| px.to_le_bytes()).collect();
+    Some((
+        Arc::from(format!("Image · {} × {}", image.width, image.height)),
+        ClipboardData {
+            mime_types: vec!["image/png".into()],
+            bytes: Arc::from(bytes),
+            thumb: Some(Arc::new((width, height, thumb))),
+        },
+    ))
+}
+
 fn spawn_clipboard_capture(
     mut reader: File,
-    client_id: u64,
-    source: u32,
+    (client_id, source): (u64, u32),
+    mime_type: String,
     clipboard: Arc<Mutex<ClipboardHub>>,
     bell: Arc<Bell>,
 ) {
     std::thread::spawn(move || {
         use std::io::Read;
         let deadline = Instant::now() + Duration::from_secs(2);
+        let limit = if mime_type == "image/png" {
+            MAX_CLIPBOARD_IMAGE_BYTES
+        } else {
+            MAX_CLIPBOARD_ENTRY_BYTES
+        };
         let mut bytes = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if bytes.len() + n > MAX_CLIPBOARD_ENTRY_BYTES {
+                    if bytes.len() + n > limit {
                         return;
                     }
                     bytes.extend_from_slice(&buf[..n]);
@@ -11950,10 +12262,37 @@ fn spawn_clipboard_capture(
                 Err(_) => return,
             }
         }
+        if mime_type == "image/png" {
+            let Some((label, data)) = image_entry(bytes) else {
+                return;
+            };
+            let recorded = clipboard
+                .lock()
+                .unwrap()
+                .record(label, CLIP_IMAGE, Some(data))
+                .is_some();
+            if recorded {
+                bell.ring_clients();
+            }
+            return;
+        }
         let Ok(text) = String::from_utf8(bytes) else {
             return;
         };
         if text.is_empty() {
+            return;
+        }
+        if mime_type == "text/uri-list"
+            && let Some((label, data)) = files_entry(&text)
+        {
+            let recorded = clipboard
+                .lock()
+                .unwrap()
+                .record(label, CLIP_FILES, Some(data))
+                .is_some();
+            if recorded {
+                bell.ring_clients();
+            }
             return;
         }
         let mut hub = clipboard.lock().unwrap();
@@ -12009,6 +12348,7 @@ fn send_selection_offer(
             dropped: false,
             finished: false,
             compositor_text: selection.compositor_text,
+            compositor_bytes: selection.compositor_bytes,
         },
     );
     connection.send(device, 0, Arguments::new().new_id(offer))?;
@@ -12136,6 +12476,7 @@ fn send_pending_clipboard(
                             dropped: false,
                             finished: false,
                             compositor_text: None,
+                            compositor_bytes: None,
                         },
                     );
                     connection.send(device, 0, Arguments::new().new_id(offer))?;
@@ -12336,6 +12677,44 @@ fn send_window_icon(
     )
 }
 
+/// Tells `crystal-capture` which of its frames are written.
+fn send_capture_results(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+) -> io::Result<()> {
+    if !context.capture_client {
+        return Ok(());
+    }
+    let Some(object) = objects
+        .iter()
+        .find_map(|(id, object)| matches!(object, Object::CrystalCapture).then_some(*id))
+    else {
+        return Ok(());
+    };
+    let results: Vec<_> = {
+        let mut input = context.input.lock().unwrap();
+        let (mine, rest): (VecDeque<_>, VecDeque<_>) = input
+            .capture_results
+            .drain(..)
+            .partition(|result| result.0 == context.client_id);
+        input.capture_results = rest;
+        mine.into_iter().collect()
+    };
+    for (_, id, width, height, status) in results {
+        connection.send(
+            object,
+            capture_wire::EVT_DONE,
+            Arguments::new()
+                .uint(id)
+                .uint(width)
+                .uint(height)
+                .uint(status),
+        )?;
+    }
+    Ok(())
+}
+
 fn send_shell_state(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
@@ -12398,8 +12777,7 @@ fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let (panel_events, menu_events, media_keys, capture_results, shortcut_events, system_bell): (
-        Vec<_>,
+    let (panel_events, menu_events, media_keys, shortcut_events, system_bell): (
         Vec<_>,
         Vec<_>,
         Vec<_>,
@@ -12410,19 +12788,11 @@ fn send_shell_state(
             input.panel_requests.drain(..).collect(),
             input.window_menu_requests.drain(..).collect(),
             input.media_keys.drain(..).collect(),
-            input.capture_results.drain(..).collect(),
             input.shortcut_events.drain(..).collect(),
             input.system_bell.take(),
         )
     } else {
-        (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-        )
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
     };
     drop(input);
     drop(raw_surfaces);
@@ -12550,17 +12920,6 @@ fn send_shell_state(
                     .uint(surface),
             )?;
         }
-        for &(capture_id, width, height, status) in &capture_results {
-            connection.send(
-                *id,
-                protocol::SHELL_EVT_CAPTURE_DONE,
-                Arguments::new()
-                    .uint(capture_id)
-                    .uint(width)
-                    .uint(height)
-                    .uint(status),
-            )?;
-        }
         for &(shortcut_id, pressed) in &shortcut_events {
             connection.send(
                 *id,
@@ -12586,6 +12945,7 @@ fn send_shell_state(
             connection.send(*id, protocol::SHELL_EVT_CLIPBOARD_CLEAR, Arguments::new())?;
             for entry in entries {
                 let preview = truncate_utf8(&entry.text, MAX_CLIPBOARD_WIRE_BYTES);
+                let thumb = entry.data.as_ref().and_then(|data| data.thumb.as_deref());
                 connection.send(
                     *id,
                     protocol::SHELL_EVT_CLIPBOARD_ITEM,
@@ -12593,7 +12953,11 @@ fn send_shell_state(
                         .uint(entry.id as u32)
                         .uint((entry.id >> 32) as u32)
                         .uint(u32::from(entry.pinned))
-                        .string(preview),
+                        .string(preview)
+                        .uint(entry.kind)
+                        .uint(thumb.map_or(0, |t| t.0))
+                        .uint(thumb.map_or(0, |t| t.1))
+                        .array(thumb.map_or(&[][..], |t| &t.2)),
                 )?;
             }
             *clipboard_generation = generation;
@@ -15329,6 +15693,7 @@ mod tests {
                     mime_types: vec!["text/plain".into()],
                     actions: 3,
                     compositor_text: None,
+                    compositor_bytes: None,
                 }),
                 origin_client: 91,
                 origin_surface: 7,
@@ -15454,6 +15819,7 @@ mod tests {
             theme: &theme,
             next_server_id: 0xff00_0000,
             trusted_shell: false,
+            capture_client: false,
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
@@ -18045,6 +18411,40 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_history_keeps_files_and_a_bounded_number_of_images() {
+        let mut hub = ClipboardHub::default();
+        hub.devices.insert(1);
+        let (label, data) =
+            files_entry("file:///home/a/Report%20one.pdf\r\nfile:///b.txt\n").unwrap();
+        assert_eq!(label.as_ref(), "Report one.pdf and 1 more");
+        assert!(
+            files_entry("https://example.org/\n").is_none(),
+            "links stay text"
+        );
+        let id = hub.record(label, CLIP_FILES, Some(data)).unwrap();
+        // Pasting it offers the URI list, served by the compositor.
+        let entry = hub.history.iter().find(|e| e.id == id).unwrap().clone();
+        hub.set_compositor_entry(&entry);
+        let selection = hub.selection.clone().unwrap();
+        assert_eq!(selection.mime_types[0], "text/uri-list");
+        assert!(selection.compositor_bytes.is_some() && selection.compositor_text.is_none());
+
+        let png = crystal_renderer::encode_png(300, 150, &vec![0xff00_ff00; 300 * 150]).unwrap();
+        let (label, data) = image_entry(png).unwrap();
+        assert_eq!(label.as_ref(), "Image · 300 × 150");
+        let thumb = data.thumb.clone().unwrap();
+        assert_eq!((thumb.0, thumb.1), (96, 48));
+        for index in 0..6u8 {
+            let mut data = data.clone();
+            data.bytes = Arc::from(vec![index; 4]);
+            hub.record(Arc::from("img"), CLIP_IMAGE, Some(data));
+        }
+        let images = hub.history.iter().filter(|e| e.kind == CLIP_IMAGE).count();
+        assert_eq!(images, MAX_CLIPBOARD_IMAGES);
+        assert!(hub.history.iter().any(|e| e.kind == CLIP_FILES));
+    }
+
+    #[test]
     fn clipboard_history_deduplicates_pins_caps_and_survives_client_exit() {
         let mut hub = ClipboardHub::default();
         hub.devices.insert(1);
@@ -18087,6 +18487,7 @@ mod tests {
             mime_types: vec!["text/plain;charset=utf-8".into()],
             actions: 0,
             compositor_text: None,
+            compositor_bytes: None,
         });
         hub.last_captured = Some((1, 42, Arc::from("survives exit")));
         hub.promote_or_clear_client_selection(1, None);
@@ -18106,6 +18507,7 @@ mod tests {
             ],
             actions: 0,
             compositor_text: None,
+            compositor_bytes: None,
         };
         let now = Instant::now();
         let mut hub = ClipboardHub::default();
@@ -18236,6 +18638,7 @@ mod tests {
             theme: &theme,
             next_server_id: 0xff00_0000,
             trusted_shell: false,
+            capture_client: false,
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),
@@ -18326,6 +18729,7 @@ mod tests {
             theme: &theme,
             next_server_id: 0xff00_0000,
             trusted_shell: false,
+            capture_client: false,
             shell_positions: HashMap::new(),
             gpu: &gpu,
             a11y: A11yConn::new(Arc::default()),

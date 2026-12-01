@@ -569,6 +569,57 @@ impl Reader<'_> {
             .ok_or_else(|| invalid("truncated D-Bus array"))?;
         Ok(end)
     }
+
+    /// Steps over one value of `ty` without decoding it (arrays jump by
+    /// their length), so a large byte array costs nothing.
+    fn skip(&mut self, ty: &Type, depth: usize) -> io::Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(invalid("D-Bus value nests too deeply"));
+        }
+        match ty {
+            Type::Basic(b'y') => drop(self.take(1, 1)?),
+            Type::Basic(b'n' | b'q') => drop(self.take(2, 2)?),
+            Type::Basic(b'x' | b't' | b'd') => drop(self.take(8, 8)?),
+            Type::Basic(b's' | b'o') => {
+                let length = self.u32()? as usize;
+                self.take(1, length + 1)?;
+            }
+            Type::Basic(b'g') => {
+                let length = usize::from(self.take(1, 1)?[0]);
+                self.take(1, length + 1)?;
+            }
+            Type::Basic(_) => drop(self.take(4, 4)?),
+            Type::Variant => {
+                let signature = self.signature()?;
+                let types = parse_signature(&signature)?;
+                let [inner] = types.as_slice() else {
+                    return Err(invalid("D-Bus variant holds more than one type"));
+                };
+                self.skip(inner, depth + 1)?;
+            }
+            Type::Array(item) => self.offset = self.array_end(item.alignment())?,
+            Type::Dict(..) => self.offset = self.array_end(8)?,
+            Type::Struct(fields) => {
+                self.align(8)?;
+                for field in fields {
+                    self.skip(field, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The offset just past one value of the single complete type `signature`
+/// at `offset`, found without decoding it.
+pub(super) fn skip_at(signature: &str, bytes: &[u8], offset: usize) -> io::Result<usize> {
+    let types = parse_signature(signature)?;
+    let [ty] = types.as_slice() else {
+        return Err(invalid("expected one complete D-Bus type"));
+    };
+    let mut reader = Reader { bytes, offset };
+    reader.skip(ty, 0)?;
+    Ok(reader.offset)
 }
 
 #[cfg(test)]

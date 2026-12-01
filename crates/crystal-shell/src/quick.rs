@@ -95,6 +95,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .disabled(shell.status.sink.is_none()),
     );
     let mut children = vec![tiles, brightness, volume];
+    if let Some(card) = shell.media_card() {
+        children.push(card);
+    }
     let batteries = shell.device_batteries();
     if !batteries.is_empty() {
         let rows = batteries

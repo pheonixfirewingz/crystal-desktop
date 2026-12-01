@@ -8,6 +8,7 @@
 //! ```
 mod config;
 mod daemon;
+mod setup;
 mod ui;
 mod wire;
 mod worker;

@@ -1,10 +1,10 @@
 //! Minimal D-Bus session-bus wire support used by Crystal's shell services.
 use crystal_sys::fd::AsFd;
 use crystal_sys::net::UnixStream;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const METHOD_CALL: u8 = 1;
@@ -20,19 +20,112 @@ const FIELD_DESTINATION: u8 = 6;
 const FIELD_SENDER: u8 = 7;
 const FIELD_SIGNATURE: u8 = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum NotificationEvent {
-    Show {
-        id: u32,
-        /// The sender's `app_name` argument (may be empty).
-        app: String,
-        summary: String,
-        body: String,
-        progress: Option<u8>,
-    },
-    Close {
-        id: u32,
-    },
+    Show(Box<IncomingNotification>),
+    Close { id: u32 },
+}
+
+/// Most actions kept per notification (`default` and `inline-reply` count).
+pub const MAX_ACTIONS: usize = 6;
+/// Largest side of a notification image kept, in pixels (two per point).
+pub const IMAGE_PIXELS: u32 = 128;
+/// Longest action label, reply placeholder, and hint string kept.
+const MAX_HINT: usize = 128;
+/// Senders remembered for addressing `ActionInvoked` and friends.
+const MAX_SENDERS: usize = 256;
+/// Replies waiting for the service thread; more are dropped.
+const MAX_OUTBOX: usize = 64;
+/// Largest `image-path` file read (PNG only).
+const MAX_IMAGE_FILE: u64 = 8 * 1024 * 1024;
+
+/// How urgent a notification says it is (`urgency` hint).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+/// One `Notify` call, with its actions and the hints Crystal shows.
+#[derive(Clone, Debug, Default)]
+pub struct IncomingNotification {
+    pub id: u32,
+    /// The sender's `app_name` argument (may be empty).
+    pub app: String,
+    /// The `desktop-entry` hint (an app id), if given.
+    pub desktop_entry: String,
+    pub summary: String,
+    pub body: String,
+    /// The `value` hint: 0–100.
+    pub progress: Option<u8>,
+    /// `(key, label)` pairs, at most [`MAX_ACTIONS`]. `default` is the
+    /// click on the card; `inline-reply` asks for a reply field.
+    pub actions: Vec<(String, String)>,
+    pub urgency: Urgency,
+    /// `image-data` or a PNG `image-path`, shrunk to [`IMAGE_PIXELS`].
+    pub image: Option<Arc<crate::widgets::Thumbnail>>,
+    /// `x-kde-reply-placeholder-text`.
+    pub reply_placeholder: String,
+    /// Stays after an action is invoked (`resident` hint).
+    pub resident: bool,
+    /// Is not kept once its banner leaves (`transient` hint).
+    pub transient: bool,
+}
+
+impl IncomingNotification {
+    pub fn has_action(&self, key: &str) -> bool {
+        self.actions.iter().any(|(k, _)| k == key)
+    }
+}
+
+/// What the shell tells a notification's sender. Reasons follow the
+/// specification: 1 expired, 2 dismissed by the user, 3 closed by a call,
+/// 4 other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationReply {
+    Action { id: u32, key: String },
+    Replied { id: u32, text: String },
+    Closed { id: u32, reason: u32 },
+}
+
+/// Replies from the shell to the notification service thread, which sleeps
+/// on its waker beside the bus.
+pub struct NotificationOutbox {
+    queue: Mutex<VecDeque<NotificationReply>>,
+    waker: crystal_sys::poll::Waker,
+}
+
+impl NotificationOutbox {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            queue: Mutex::new(VecDeque::new()),
+            waker: crystal_sys::poll::Waker::new()?,
+        })
+    }
+
+    pub fn send(&self, reply: NotificationReply) {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if queue.len() < MAX_OUTBOX {
+            queue.push_back(reply);
+        }
+        drop(queue);
+        self.waker.wake();
+    }
+
+    /// Takes the queued replies (the service thread does this).
+    pub fn take(&self) -> Vec<NotificationReply> {
+        let _ = self.waker.drain();
+        self.queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain(..)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,16 +197,85 @@ impl NotificationFilter {
 /// already waiting on the bus) and when the thread exits, so the receiving
 /// event loop sleeps on it and a burst of `Notify` calls wakes it once.
 /// Notifications from apps `filter` blocks are answered but never sent.
+/// Replies queued on `outbox` become `ActionInvoked`,
+/// `NotificationReplied`, and `NotificationClosed` signals addressed to the
+/// notification's sender.
 pub fn spawn_notification_service(
     sender: Sender<NotificationEvent>,
-    waker: std::sync::Arc<crystal_sys::poll::Waker>,
-    filter: std::sync::Arc<NotificationFilter>,
+    waker: Arc<crystal_sys::poll::Waker>,
+    filter: Arc<NotificationFilter>,
+    outbox: Arc<NotificationOutbox>,
 ) -> std::thread::JoinHandle<io::Result<()>> {
     std::thread::spawn(move || {
-        let result = serve_notifications(&sender, &waker, &filter);
+        let result = serve_notifications(&sender, &waker, &filter, &outbox);
         waker.wake();
         result
     })
+}
+
+/// Who sent each notification, oldest first, so signals reach only it.
+#[derive(Default)]
+struct Senders(VecDeque<(u32, String)>);
+
+impl Senders {
+    fn remember(&mut self, id: u32, sender: &str) {
+        self.0.retain(|(other, _)| *other != id);
+        if self.0.len() == MAX_SENDERS {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, sender.to_owned()));
+    }
+
+    fn get(&self, id: u32) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(other, _)| *other == id)
+            .map(|(_, sender)| sender.as_str())
+    }
+
+    fn forget(&mut self, id: u32) {
+        self.0.retain(|(other, _)| *other != id);
+    }
+}
+
+fn send_reply(
+    stream: &UnixStream,
+    serial: &mut u32,
+    senders: &mut Senders,
+    reply: NotificationReply,
+) -> io::Result<()> {
+    let id = match &reply {
+        NotificationReply::Action { id, .. }
+        | NotificationReply::Replied { id, .. }
+        | NotificationReply::Closed { id, .. } => *id,
+    };
+    let destination = senders.get(id).map(str::to_owned);
+    let (member, signature, body) = match reply {
+        NotificationReply::Action { id, key } => {
+            let mut body = u32_body(id);
+            put_string(&mut body, &key);
+            ("ActionInvoked", "us", body)
+        }
+        NotificationReply::Replied { id, text } => {
+            let mut body = u32_body(id);
+            put_string(&mut body, &text);
+            ("NotificationReplied", "us", body)
+        }
+        NotificationReply::Closed { id, reason } => {
+            senders.forget(id);
+            let mut body = u32_body(id);
+            put_u32(&mut body, 4, reason);
+            ("NotificationClosed", "uu", body)
+        }
+    };
+    send_signal(
+        stream,
+        serial,
+        destination.as_deref(),
+        member,
+        signature,
+        &body,
+    )
 }
 
 /// Whether more bytes already wait on `stream` (a zero-timeout poll).
@@ -126,6 +288,7 @@ fn serve_notifications(
     sender: &Sender<NotificationEvent>,
     waker: &crystal_sys::poll::Waker,
     filter: &NotificationFilter,
+    outbox: &NotificationOutbox,
 ) -> io::Result<()> {
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "session bus address is unset"))?;
@@ -170,10 +333,26 @@ fn serve_notifications(
 
     let mut next_id = 1u32;
     let mut unwoken = false;
+    let mut senders = Senders::default();
     loop {
-        if unwoken && reader.buffer().is_empty() && !more_waiting(stream)? {
-            waker.wake();
-            unwoken = false;
+        if reader.buffer().is_empty() {
+            if unwoken && !more_waiting(stream)? {
+                waker.wake();
+                unwoken = false;
+            }
+            let mut fds = [
+                crystal_sys::poll::PollFd::readable(stream.as_fd()),
+                crystal_sys::poll::PollFd::readable(outbox.waker.as_fd()),
+            ];
+            crystal_sys::poll::wait(&mut fds, None)?;
+            if fds[1].is_ready() {
+                for reply in outbox.take() {
+                    send_reply(stream, &mut serial, &mut senders, reply)?;
+                }
+            }
+            if !fds[0].is_ready() {
+                continue;
+            }
         }
         let message = read_message(&mut reader)?;
         if message.kind != METHOD_CALL
@@ -181,8 +360,15 @@ fn serve_notifications(
         {
             continue;
         }
-        unwoken |=
-            handle_notification_call(stream, &mut serial, &message, sender, filter, &mut next_id)?;
+        unwoken |= handle_notification_call(
+            stream,
+            &mut serial,
+            &message,
+            sender,
+            filter,
+            &mut next_id,
+            &mut senders,
+        )?;
     }
 }
 
@@ -196,6 +382,7 @@ fn handle_notification_call(
     sender: &Sender<NotificationEvent>,
     filter: &NotificationFilter,
     next_id: &mut u32,
+    senders: &mut Senders,
 ) -> io::Result<bool> {
     let destination = message.text(FIELD_SENDER).unwrap_or("");
     let invalid = |stream, serial: &mut u32, what: &str| {
@@ -210,36 +397,25 @@ fn handle_notification_call(
     };
     match message.text(FIELD_MEMBER).unwrap_or("") {
         "Notify" => {
-            let parsed = (|| -> io::Result<_> {
-                let mut body = BodyReader::new(&message.body);
-                let app = body.string()?.to_owned();
-                let replaces = body.uint()?;
-                let _icon = body.string()?;
-                let summary = body.string()?.to_owned();
-                let notification_body = body.string()?.to_owned();
-                Ok((app, replaces, summary, notification_body))
-            })();
-            let Ok((app, replaces, summary, notification_body)) = parsed else {
+            let Some(mut notification) = parse_notify(&message.body) else {
                 invalid(stream, serial, "Malformed Notify arguments")?;
                 return Ok(false);
             };
-            let progress = notification_progress(&message.body);
-            let id = if replaces == 0 {
+            notification.id = if notification.id == 0 {
                 let id = *next_id;
                 *next_id = next_id.wrapping_add(1).max(1);
                 id
             } else {
-                replaces
+                notification.id
             };
+            let id = notification.id;
             let mut queued = false;
-            if filter.allows(&app) {
-                let _ = sender.send(NotificationEvent::Show {
-                    id,
-                    app,
-                    summary,
-                    body: notification_body,
-                    progress,
-                });
+            if filter.allows(&notification.app)
+                && (notification.desktop_entry.is_empty()
+                    || filter.allows(&notification.desktop_entry))
+            {
+                senders.remember(id, destination);
+                let _ = sender.send(NotificationEvent::Show(Box::new(notification)));
                 queued = true;
             }
             send_return(stream, serial, message, destination, "u", &u32_body(id))?;
@@ -252,11 +428,22 @@ fn handle_notification_call(
             };
             let _ = sender.send(NotificationEvent::Close { id });
             send_return(stream, serial, message, destination, "", &[])?;
-            send_notification_closed(stream, serial, id, 3)?;
+            let to = senders.get(id).map(str::to_owned);
+            senders.forget(id);
+            let mut body = u32_body(id);
+            put_u32(&mut body, 4, 3);
+            send_signal(
+                stream,
+                serial,
+                to.as_deref(),
+                "NotificationClosed",
+                "uu",
+                &body,
+            )?;
             Ok(true)
         }
         "GetCapabilities" => {
-            let body = string_array_body(&["body"]);
+            let body = string_array_body(&["actions", "body", "inline-reply", "persistence"]);
             send_return(stream, serial, message, destination, "as", &body)?;
             Ok(false)
         }
@@ -282,27 +469,176 @@ fn handle_notification_call(
     }
 }
 
-fn notification_progress(body: &[u8]) -> Option<u8> {
-    const KEY: &[u8] = b"\x05\0\0\0value\0";
-    for start in 0..=body.len().saturating_sub(KEY.len()) {
-        if body.get(start..start + KEY.len()) != Some(KEY) {
-            continue;
-        }
-        let signature = start + KEY.len();
-        let kind = *body.get(signature + 1)?;
-        if *body.get(signature)? != 1 || *body.get(signature + 2)? != 0 {
-            continue;
-        }
-        let value_offset = align_offset(signature + 3, 4);
-        let raw = read_u32(body, value_offset).ok()?;
-        let value = match kind {
-            b'u' => raw.min(100),
-            b'i' => (raw as i32).clamp(0, 100) as u32,
-            _ => continue,
-        };
-        return Some(value as u8);
+fn bounded(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => text[..end].to_owned(),
+        None => text.to_owned(),
     }
-    None
+}
+
+/// Decodes `Notify(susssasa{sv}i)`; `id` holds `replaces_id`. `None` when
+/// the arguments are malformed. Hints are walked in place: only the ones
+/// Crystal shows are decoded, and image bytes are read straight from the
+/// body, never as one value per byte.
+fn parse_notify(body: &[u8]) -> Option<IncomingNotification> {
+    let mut reader = BodyReader::new(body);
+    let app = reader.string().ok()?.to_owned();
+    let replaces = reader.uint().ok()?;
+    let _icon = reader.string().ok()?;
+    let summary = reader.string().ok()?.to_owned();
+    let text = reader.string().ok()?.to_owned();
+    if reader.offset == body.len() {
+        // Some minimal clients send no actions, hints, or timeout.
+        return Some(IncomingNotification {
+            id: replaces,
+            app,
+            summary,
+            body: text,
+            ..IncomingNotification::default()
+        });
+    }
+    let actions_end = array_end(&mut reader, 4)?;
+    let mut actions = Vec::new();
+    while reader.offset < actions_end {
+        let key = reader.string().ok()?;
+        let label = reader.string().ok()?;
+        if !key.is_empty() && actions.len() < MAX_ACTIONS {
+            actions.push((bounded(key, MAX_HINT), bounded(label, MAX_HINT)));
+        }
+    }
+    let mut notification = IncomingNotification {
+        id: replaces,
+        app,
+        summary,
+        body: text,
+        actions,
+        ..IncomingNotification::default()
+    };
+    let hints_end = array_end(&mut reader, 8)?;
+    while reader.offset < hints_end {
+        reader.offset = align_offset(reader.offset, 8);
+        let key = reader.string().ok()?;
+        let length = usize::from(*body.get(reader.offset)?);
+        let signature = read_text(body, reader.offset + 1, length).ok()?;
+        let at = reader.offset + length + 2;
+        reader.offset = value::skip_at(signature, body, at).ok()?;
+        let decoded = || {
+            value::decode_at(signature, body, at)
+                .ok()
+                .and_then(|mut values| values.pop())
+        };
+        let text = || {
+            decoded()
+                .and_then(|v| v.as_str().map(|t| bounded(t, MAX_HINT)))
+                .unwrap_or_default()
+        };
+        match key {
+            "urgency" => {
+                notification.urgency = match decoded().and_then(|v| v.as_u8()) {
+                    Some(0) => Urgency::Low,
+                    Some(2) => Urgency::Critical,
+                    _ => Urgency::Normal,
+                }
+            }
+            "value" => {
+                notification.progress = decoded().and_then(|value| match value {
+                    Value::I32(v) => Some(v.clamp(0, 100) as u8),
+                    other => other.as_u32().map(|v| v.min(100) as u8),
+                })
+            }
+            "desktop-entry" => notification.desktop_entry = text(),
+            "x-kde-reply-placeholder-text" => notification.reply_placeholder = text(),
+            "resident" => notification.resident = decoded().and_then(|v| v.as_bool()) == Some(true),
+            "transient" => {
+                notification.transient = decoded().and_then(|v| v.as_bool()) == Some(true)
+            }
+            "image-data" | "image_data" | "icon_data"
+                if signature == "(iiibiiay)" && notification.image.is_none() =>
+            {
+                notification.image = image_from_data(body, at);
+            }
+            "image-path" | "image_path" if signature == "s" && notification.image.is_none() => {
+                notification.image = image_from_path(&text());
+            }
+            _ => {}
+        }
+    }
+    if reader.offset != hints_end {
+        return None;
+    }
+    Some(notification)
+}
+
+/// Reads an array's length at the reader and returns where it ends, with
+/// the reader at its first element.
+fn array_end(reader: &mut BodyReader<'_>, alignment: usize) -> Option<usize> {
+    let length = reader.uint().ok()? as usize;
+    reader.offset = align_offset(reader.offset, alignment);
+    let end = reader.offset.checked_add(length)?;
+    (end <= reader.bytes.len()).then_some(end)
+}
+
+/// `image-data` (`iiibiiay`: width, height, rowstride, alpha, bits per
+/// sample, channels, bytes) at `at`, as a premultiplied thumbnail.
+fn image_from_data(body: &[u8], at: usize) -> Option<Arc<crate::widgets::Thumbnail>> {
+    let start = align_offset(at, 8);
+    let int = |index: usize| {
+        read_u32(body, start + index * 4)
+            .ok()
+            .and_then(|v| usize::try_from(v as i32).ok())
+    };
+    let (width, height, stride) = (int(0)?, int(1)?, int(2)?);
+    let alpha = read_u32(body, start + 12).ok()? != 0;
+    let (bits, channels) = (int(4)?, int(5)?);
+    let length = read_u32(body, start + 24).ok()? as usize;
+    let bytes = body.get(start + 28..start.checked_add(28 + length)?)?;
+    if bits != 8
+        || channels != if alpha { 4 } else { 3 }
+        || width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || stride < width * channels
+        || bytes.len() < stride * (height - 1) + width * channels
+    {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let line = &bytes[row * stride..row * stride + width * channels];
+        for px in line.chunks_exact(channels) {
+            let a = if alpha { px[3] } else { 255 };
+            let mul = |c: u8| (u32::from(c) * u32::from(a) + 127) / 255;
+            pixels.push(u32::from(a) << 24 | mul(px[0]) << 16 | mul(px[1]) << 8 | mul(px[2]));
+        }
+    }
+    let image = crystal_renderer::ArgbImage {
+        width: width as u32,
+        height: height as u32,
+        pixels,
+    };
+    Some(Arc::new(crate::widgets::Thumbnail::from_image(
+        &image,
+        IMAGE_PIXELS,
+        IMAGE_PIXELS,
+    )))
+}
+
+/// An `image-path` that names a PNG file of bounded size.
+fn image_from_path(path: &str) -> Option<Arc<crate::widgets::Thumbnail>> {
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    let path = std::path::Path::new(path);
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        || std::fs::metadata(path)
+            .map(|meta| !meta.is_file() || meta.len() > MAX_IMAGE_FILE)
+            .unwrap_or(true)
+    {
+        return None;
+    }
+    crate::widgets::Thumbnail::load_png(path, IMAGE_PIXELS, IMAGE_PIXELS).ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,13 +719,17 @@ fn send_error(
     Ok(())
 }
 
-fn send_notification_closed(
+/// Emits a `org.freedesktop.Notifications` signal, to `destination` only
+/// when given (so other clients are not woken).
+fn send_signal(
     stream: &UnixStream,
     serial: &mut u32,
-    id: u32,
-    reason: u32,
+    destination: Option<&str>,
+    member: &str,
+    signature: &str,
+    body: &[u8],
 ) -> io::Result<()> {
-    let fields = vec![
+    let mut fields = vec![
         (
             FIELD_PATH,
             'o',
@@ -400,17 +740,14 @@ fn send_notification_closed(
             's',
             FieldValue::Text("org.freedesktop.Notifications".into()),
         ),
-        (
-            FIELD_MEMBER,
-            's',
-            FieldValue::Text("NotificationClosed".into()),
-        ),
-        (FIELD_SIGNATURE, 'g', FieldValue::Text("uu".into())),
+        (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
+        (FIELD_SIGNATURE, 'g', FieldValue::Text(signature.into())),
     ];
-    let mut body = u32_body(id);
-    put_u32(&mut body, 4, reason);
+    if let Some(destination) = destination.filter(|d| !d.is_empty()) {
+        fields.push((FIELD_DESTINATION, 's', FieldValue::Text(destination.into())));
+    }
     let mut writer = stream;
-    writer.write_all(&encode_message(SIGNAL, *serial, &fields, &body))?;
+    writer.write_all(&encode_message(SIGNAL, *serial, &fields, body))?;
     *serial = serial.wrapping_add(1).max(1);
     Ok(())
 }
@@ -699,6 +1036,7 @@ mod tests {
                 &sender,
                 &filter,
                 &mut next_id,
+                &mut Senders::default(),
             )
             .unwrap();
             assert!(!queued);
@@ -717,6 +1055,7 @@ mod tests {
                 &sender,
                 &filter,
                 &mut next_id,
+                &mut Senders::default(),
             )
             .is_ok()
         );
@@ -740,12 +1079,13 @@ mod tests {
             &sender,
             &filter,
             &mut next_id,
+            &mut Senders::default(),
         )
         .unwrap();
         assert!(queued);
         assert!(matches!(
             events.try_recv(),
-            Ok(NotificationEvent::Show { id: 1, .. })
+            Ok(NotificationEvent::Show(n)) if n.id == 1
         ));
     }
 
@@ -791,19 +1131,55 @@ mod tests {
     }
 
     #[test]
-    fn extracts_bounded_notification_progress_hint() {
-        let mut body = Vec::new();
-        align(&mut body, 8);
-        put_string(&mut body, "value");
-        put_signature(&mut body, "i");
-        align(&mut body, 4);
-        body.extend(73_i32.to_le_bytes());
-        assert_eq!(notification_progress(&body), Some(73));
-
-        let end = body.len() - 4;
-        body[end..].copy_from_slice(&250_i32.to_le_bytes());
-        assert_eq!(notification_progress(&body), Some(100));
-        assert_eq!(notification_progress(b"not a hint"), None);
+    fn parses_actions_hints_and_image_data() {
+        let image = Value::Struct(vec![
+            Value::I32(2),
+            Value::I32(1),
+            Value::I32(8),
+            Value::Bool(true),
+            Value::I32(8),
+            Value::I32(4),
+            Value::bytes(&[255, 0, 0, 255, 0, 0, 255, 128]),
+        ]);
+        let args = [
+            Value::str("Chat"),
+            Value::U32(0),
+            Value::str(""),
+            Value::str("Ada"),
+            Value::str("Lunch?"),
+            Value::Array {
+                item: "s".into(),
+                items: ["default", "Open", "inline-reply", "Reply", "mute", "Mute"]
+                    .into_iter()
+                    .map(Value::str)
+                    .collect(),
+            },
+            Value::properties([
+                ("urgency", Value::Byte(2)),
+                ("value", Value::I32(250)),
+                ("desktop-entry", Value::str("org.chat")),
+                ("x-kde-reply-placeholder-text", Value::str("Say")),
+                ("big", Value::bytes(&[7; 4096])),
+                ("image-data", image),
+                ("resident", Value::Bool(true)),
+            ]),
+            Value::I32(-1),
+        ];
+        let (signature, body) = value::encode_body(&args);
+        assert_eq!(signature, "susssasa{sv}i");
+        let n = parse_notify(&body).unwrap();
+        assert_eq!(n.summary, "Ada");
+        assert_eq!(n.actions.len(), 3);
+        assert!(n.has_action("inline-reply"));
+        assert_eq!(n.urgency, Urgency::Critical);
+        assert_eq!(n.progress, Some(100));
+        assert_eq!(n.desktop_entry, "org.chat");
+        assert_eq!(n.reply_placeholder, "Say");
+        assert!(n.resident && !n.transient);
+        let image = n.image.unwrap();
+        assert_eq!((image.source_width, image.source_height), (2, 1));
+        // A truncated body is refused, not misread.
+        assert!(parse_notify(&body[..body.len() - 40]).is_none());
     }
 }
 

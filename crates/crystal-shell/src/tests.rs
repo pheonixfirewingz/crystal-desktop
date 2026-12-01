@@ -34,6 +34,10 @@ fn test_shell(name: &str) -> Shell {
     status.date = "Thu 19 Nov".into();
     Shell {
         portal: None,
+        end_session: None,
+        today: None,
+        alarm_rang: None,
+        media: None,
         polkit: None,
         polkit_modal: None,
         portal_dialog: None,
@@ -138,6 +142,10 @@ fn test_shell(name: &str) -> Shell {
         notification_waker: Arc::new(crystal_sys::poll::Waker::new().unwrap()),
         notification_filter: Arc::new(crystal_ui::dbus::NotificationFilter::default()),
         notification_thread: None,
+        notification_outbox: None,
+        history_saved: None,
+        save_history: false,
+        lock_info_sent: None,
         children: Vec::new(),
         crashes: crate::crash::Crashes::default(),
         next_minute: next_minute_boundary(),
@@ -770,13 +778,13 @@ fn fades_are_timed_and_reversible() {
 }
 
 fn show(id: u32, app: &str, summary: &str) -> crystal_ui::dbus::NotificationEvent {
-    crystal_ui::dbus::NotificationEvent::Show {
+    crystal_ui::dbus::NotificationEvent::Show(Box::new(crystal_ui::dbus::IncomingNotification {
         id,
         app: app.into(),
         summary: summary.into(),
         body: "body".into(),
-        progress: None,
-    }
+        ..Default::default()
+    }))
 }
 
 fn labels(surface: &HeadlessSurface<Msg>) -> Vec<String> {
@@ -1400,6 +1408,10 @@ fn clipboard_history_panel_renders_navigates_and_sends_paste_pin_delete_clear() 
         while bytes.len() % 4 != 0 {
             bytes.push(0);
         }
+        // A text entry: kind 0, no thumbnail (an empty array).
+        for value in [0u32, 0, 0, 0] {
+            bytes.extend_from_slice(&value.to_ne_bytes());
+        }
         bytes
     };
     let mut proto_cx = UpdateCx::detached(TASKBAR);
@@ -1416,6 +1428,9 @@ fn clipboard_history_panel_renders_navigates_and_sends_paste_pin_delete_clear() 
     );
     assert_eq!(shell.clipboard.items.len(), 2);
     assert_eq!(shell.clipboard.selected, 0);
+    assert_eq!(shell.clipboard.items[0].kind, crate::clipboard::Kind::Text);
+    assert!(crate::clipboard::thumbnail(2, 1, &[0; 8]).is_some());
+    assert!(crate::clipboard::thumbnail(2, 1, &[0; 7]).is_none());
 
     if let Some(mut s) = surface(
         (shell.popover_surface_width(Panel::Clipboard), 400),
@@ -1915,4 +1930,158 @@ fn reading_indicator_follows_the_compositor() {
         labels(&shell),
         ["Screen reader is reading windows, Assistant is reading windows"]
     );
+}
+
+fn rich_show(
+    id: u32,
+    actions: &[(&str, &str)],
+    urgency: crystal_ui::dbus::Urgency,
+) -> crystal_ui::dbus::NotificationEvent {
+    crystal_ui::dbus::NotificationEvent::Show(Box::new(crystal_ui::dbus::IncomingNotification {
+        id,
+        app: "Chat".into(),
+        summary: "Ada".into(),
+        body: "Lunch?".into(),
+        actions: actions
+            .iter()
+            .map(|(key, label)| ((*key).to_owned(), (*label).to_owned()))
+            .collect(),
+        urgency,
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn notification_actions_replies_and_dismissals_reach_the_sender() {
+    use crystal_ui::dbus::{NotificationReply, Urgency};
+    let mut shell = test_shell("desktop");
+    let outbox = Arc::new(crystal_ui::dbus::NotificationOutbox::new().unwrap());
+    shell.notification_outbox = Some(Arc::clone(&outbox));
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events(
+        [rich_show(
+            7,
+            &[
+                ("default", "Open"),
+                ("mute", "Mute"),
+                ("inline-reply", "Reply"),
+            ],
+            Urgency::Normal,
+        )],
+        &mut cx,
+    );
+    let rich = &shell.notifications.get(7).unwrap().rich;
+    assert_eq!(rich.actions, vec![("mute".to_owned(), "Mute".to_owned())]);
+    assert_eq!(rich.default_action.as_deref(), Some("default"));
+    assert!(rich.reply.is_some());
+
+    // Reply: the centre opens with the keyboard, typing fills the field.
+    shell.update(Msg::ReplyStart(7), &mut cx);
+    assert_eq!(shell.panel(), Some(Panel::Centre));
+    for ch in "ok!".chars() {
+        let key = KeyEvent {
+            key: Key::Raw(0),
+            code: 0,
+            pressed: true,
+            modifiers: Default::default(),
+            text: Some(ch),
+            mapped: Some(ch),
+        };
+        shell.on_key(CENTRE, &key, &mut cx);
+    }
+    assert_eq!(shell.notifications.replying_to(7), Some("ok!"));
+    shell.on_key(
+        CENTRE,
+        &KeyEvent::new(28, true, Default::default()),
+        &mut cx,
+    );
+    assert_eq!(
+        outbox.take(),
+        vec![
+            NotificationReply::Replied {
+                id: 7,
+                text: "ok!".into()
+            },
+            NotificationReply::Closed { id: 7, reason: 2 },
+        ]
+    );
+    assert!(shell.notifications.get(7).is_none());
+
+    // A button invokes its action; the card's click invokes `default`.
+    shell.apply_notification_events(
+        [
+            rich_show(8, &[("mute", "Mute")], Urgency::Normal),
+            rich_show(9, &[("default", "")], Urgency::Normal),
+        ],
+        &mut cx,
+    );
+    shell.update(Msg::NotificationAction(8, 0), &mut cx);
+    shell.update(Msg::CardOpen(9), &mut cx);
+    shell.update(Msg::ClearAll, &mut cx);
+    assert_eq!(
+        outbox.take(),
+        vec![
+            NotificationReply::Action {
+                id: 8,
+                key: "mute".into()
+            },
+            NotificationReply::Closed { id: 8, reason: 2 },
+            NotificationReply::Action {
+                id: 9,
+                key: "default".into()
+            },
+            NotificationReply::Closed { id: 9, reason: 2 },
+        ]
+    );
+}
+
+#[test]
+fn urgency_decides_the_banner() {
+    use crystal_ui::dbus::Urgency;
+    let mut shell = test_shell("desktop");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.apply_notification_events([rich_show(1, &[], Urgency::Low)], &mut cx);
+    assert!(shell.notifications.banner.is_none(), "low is quiet");
+    shell.apply_notification_events([rich_show(2, &[], Urgency::Critical)], &mut cx);
+    let banner = shell.notifications.banner.unwrap();
+    assert_eq!(banner.id, 2);
+    assert!(banner.deadline.is_none(), "critical stays");
+}
+
+#[test]
+fn history_round_trips_without_shell_notifications() {
+    let mut list = std::collections::VecDeque::new();
+    let now = Instant::now();
+    for (id, origin) in [
+        (1, notify::Origin::Bus),
+        (2, notify::Origin::Shell),
+        (
+            3,
+            notify::Origin::Portal {
+                app_id: "a".into(),
+                id: "b".into(),
+            },
+        ),
+    ] {
+        list.push_back(Notification {
+            id,
+            app: "chat".into(),
+            app_name: "Chat".into(),
+            summary: format!("s{id}"),
+            body: "b".into(),
+            at: now - Duration::from_secs(120),
+            rich: notify::Rich {
+                origin,
+                ..Default::default()
+            },
+        });
+    }
+    let restored = notify::parse_history(&notify::history_json(&list));
+    let summaries: Vec<_> = restored.iter().map(|n| n.summary.as_str()).collect();
+    assert_eq!(summaries, ["s1", "s3"]);
+    assert_eq!(restored[0].id, notify::RESTORED_FIRST);
+    assert_eq!(restored[0].rich.origin, notify::Origin::Restored);
+    let age = now.saturating_duration_since(restored[0].at).as_secs();
+    assert!((119..=122).contains(&age), "{age}");
+    assert!(notify::parse_history("not json").is_empty());
 }

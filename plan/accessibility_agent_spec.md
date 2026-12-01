@@ -117,16 +117,18 @@ install gets no consumers.
   backoff. A consumer that breaks the protocol is disconnected. Requests
   cancelled for any reason (lock, switch-off, disconnect, unmap, policy
   change, timeout) are taken back from the app's queue, so they never run.
-- **I11 No pixels for agents (planned, not yet enforced).** Agents and apps
-  read and drive the desktop through the tree, never through screen pixels.
-  Pixels leave the compositor through exactly one capture binary, signed to
-  the compositor, which verifies it before serving a capture (at least as
-  strictly as I2). Nothing else can capture: no third-party capture
-  protocol (`ext_image_copy_capture_v1`, wlr-screencopy), no
+- **I11 No pixels for agents.** Agents and apps read and drive the desktop
+  through the tree, never through screen pixels. Pixels leave the
+  compositor only through `crystal-capture`: `crystal_capture_v1` is
+  advertised and bindable only on connections whose peer runs the
+  root-owned `crystal-capture` next to the compositor (the I2/I4 install
+  check, decided from the peer's process, never from what it says). The
+  shell lost its capture request. Nothing else can capture: no third-party
+  capture protocol (`ext_image_copy_capture_v1`, wlr-screencopy), no
   remote-desktop or input-capture portal. The binary asks the user every
   time (each screenshot, recording, screen-sharing stream, and colour
-  pick), and answers are never stored. Status and migration:
-  `roadmap_1_0.md`, "Signed capture binary".
+  pick), and answers are never stored. Open: the ScreenCast PipeWire stream
+  (`roadmap_1_0.md`).
 
 ## Configuration (`crystal-config`)
 

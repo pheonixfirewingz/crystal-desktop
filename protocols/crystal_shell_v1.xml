@@ -101,14 +101,6 @@
       </description>
       <arg name="inhibited" type="uint"/>
     </request>
-    <request name="request_capture">
-      <description summary="capture the current composited framebuffer">
-        Writes an 8-byte little-endian (width, height) header followed by raw
-        XRGB8888 pixels to path (inside XDG_RUNTIME_DIR) and emits capture_done.
-      </description>
-      <arg name="id" type="uint"/>
-      <arg name="path" type="string"/>
-    </request>
     <request name="register_shortcut">
       <description summary="register a global shortcut for org.freedesktop.impl.portal.GlobalShortcuts">
         mods is a bitmask: 1=Shift, 2=Ctrl, 4=Alt, 8=Super. key is an evdev keycode.
@@ -139,6 +131,15 @@
       <arg name="client_hi" type="uint"/>
       <arg name="surface" type="uint"/>
       <arg name="zone" type="uint"/>
+    </request>
+    <request name="set_lock_info">
+      <description summary="what the lock screen may show">
+        media is empty, or U+0001 (playing) or U+0002 (paused) followed by
+        the track line. lines holds notification lines (a count or
+        previews, per the privacy setting) separated by newlines.
+      </description>
+      <arg name="media" type="string"/>
+      <arg name="lines" type="string"/>
     </request>
     <event name="windows_clear"/>
     <event name="window">
@@ -182,10 +183,20 @@
     </event>
     <event name="clipboard_clear"/>
     <event name="clipboard_item">
+      <description summary="one clipboard history entry">
+        kind is 0 for text, 1 for copied files (text names them), and 2 for
+        an image (text gives its size). An image carries a thumbnail of
+        thumb_width by thumb_height premultiplied ARGB pixels in native
+        byte order; other kinds send 0, 0, and an empty array.
+      </description>
       <arg name="id_lo" type="uint"/>
       <arg name="id_hi" type="uint"/>
       <arg name="pinned" type="uint"/>
       <arg name="text" type="string"/>
+      <arg name="kind" type="uint"/>
+      <arg name="thumb_width" type="uint"/>
+      <arg name="thumb_height" type="uint"/>
+      <arg name="thumb" type="array"/>
     </event>
     <event name="window_icon">
       <description summary="a window's own icon">
@@ -238,15 +249,6 @@
       </description>
       <arg name="active" type="uint"/>
       <arg name="kinds" type="uint"/>
-    </event>
-    <event name="capture_done">
-      <description summary="completion of a request_capture call">
-        status is 0 on success, non-zero on failure.
-      </description>
-      <arg name="id" type="uint"/>
-      <arg name="width" type="uint"/>
-      <arg name="height" type="uint"/>
-      <arg name="status" type="uint"/>
     </event>
     <event name="shortcut_triggered">
       <description summary="a registered portal global shortcut was pressed or released"/>

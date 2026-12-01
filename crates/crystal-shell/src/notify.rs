@@ -1,14 +1,18 @@
 //! Notifications (`plan/ui_design_spec.md`, "Notifications"): one banner at
 //! the top centre and the notification centre.
 //!
-//! A notification is text in a bounded list (app, title, body, arrival
-//! time). The banner shows the newest one on a single surface: a new one
-//! replaces it, so a burst costs one surface and one rebuild. Its only
-//! timer is the banner deadline; hovering clears it. The centre exists only
-//! while open, and its relative times are fixed when it opens.
+//! A notification is an entry in a bounded list (app, title, body, arrival
+//! time, and what its sender offers: actions, an inline reply, a picture,
+//! progress, urgency). The banner shows the newest one on a single surface:
+//! a new one replaces it, so a burst costs one surface and one rebuild. Its
+//! only timer is the banner deadline; hovering clears it, and critical ones
+//! have none. The centre exists only while open, and its relative times are
+//! fixed when it opens. The list is saved on change, text only, so it
+//! survives a shell restart.
 
 use crate::apps::AppEntry;
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle};
+use crystal_ui::dbus::Urgency;
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Scroll};
@@ -16,11 +20,13 @@ use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::WidgetGlass;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
-    CardStyle, Label, NotificationContent, empty_state, notification_card, notification_stack,
-    pill_button, text_button,
+    CardStyle, Label, NotificationContent, NotificationFooter, Thumbnail, empty_state,
+    notification_card_with, notification_stack, pill_button, text_button,
 };
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Banner width (phones: the screen less 8px each side).
 pub const BANNER_WIDTH: u32 = 380;
@@ -42,6 +48,9 @@ pub const LOW_BATTERY: u32 = u32::MAX - 1;
 pub const THUNDERBOLT: u32 = u32::MAX - 64;
 /// Id of the "an app asked for the location" notification.
 pub const LOCATION_ASKED: u32 = u32::MAX - 65;
+/// Ids of the timer's and the alarm's notifications.
+pub const TIMER_DONE: u32 = u32::MAX - 66;
+pub const ALARM: u32 = u32::MAX - 67;
 /// Ids of the "app quit unexpectedly" notifications: one per app, and the
 /// oldest is reused once all are taken.
 pub const CRASH_FIRST: u32 = u32::MAX - 127;
@@ -63,8 +72,95 @@ const CENTRE_HEADER: f32 = 166.0;
 const MAX_APP: usize = 64;
 const MAX_TITLE: usize = 200;
 const MAX_BODY: usize = 600;
+/// Action buttons shown on a card; the rest are dropped.
+pub const MAX_BUTTONS: usize = 3;
+/// Longest inline reply typed.
+pub const MAX_REPLY: usize = 500;
+/// Only the newest this many notifications keep their picture.
+pub const MAX_IMAGES: usize = 8;
+/// Ids of notifications restored from the saved history, below the
+/// portal's (`0x8000_0000`) and above anything D-Bus hands out in practice.
+pub const RESTORED_FIRST: u32 = 0x7000_0000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a notification came from, and so where its answers go.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// Posted by the shell itself.
+    #[default]
+    Shell,
+    /// `org.freedesktop.Notifications`: answers are D-Bus signals.
+    Bus,
+    /// The portal's `AddNotification` (app id and its notification id).
+    Portal { app_id: String, id: String },
+    /// Restored from the saved history; its sender is gone.
+    Restored,
+}
+
+/// What the sender offers beyond text.
+#[derive(Clone, Debug, Default)]
+pub struct Rich {
+    pub origin: Origin,
+    /// `(key, label)` buttons, at most [`MAX_BUTTONS`].
+    pub actions: Vec<(String, String)>,
+    /// The action a click on the card invokes (`default`, or the portal's
+    /// `default-action`).
+    pub default_action: Option<String>,
+    /// The inline reply's placeholder when the sender takes replies.
+    pub reply: Option<String>,
+    pub image: Option<Arc<Thumbnail>>,
+    pub urgency: Urgency,
+    pub progress: Option<u8>,
+    /// Stays after an action.
+    pub resident: bool,
+    /// Gone once its banner leaves.
+    pub transient: bool,
+}
+
+impl Rich {
+    /// From a D-Bus `Notify`.
+    pub fn from_bus(incoming: &mut crystal_ui::dbus::IncomingNotification) -> Self {
+        let mut actions = Vec::new();
+        let mut default_action = None;
+        let mut reply = None;
+        for (key, label) in std::mem::take(&mut incoming.actions) {
+            match key.as_str() {
+                "default" => default_action = Some(key),
+                "inline-reply" => {
+                    reply = Some(if incoming.reply_placeholder.is_empty() {
+                        if label.is_empty() {
+                            "Reply".to_owned()
+                        } else {
+                            label
+                        }
+                    } else {
+                        incoming.reply_placeholder.clone()
+                    });
+                }
+                _ if actions.len() < MAX_BUTTONS && !label.trim().is_empty() => {
+                    actions.push((key, truncated(&label, 24)));
+                }
+                _ => {}
+            }
+        }
+        Self {
+            origin: Origin::Bus,
+            actions,
+            default_action,
+            reply,
+            image: incoming.image.take(),
+            urgency: incoming.urgency,
+            progress: incoming.progress,
+            resident: incoming.resident,
+            transient: incoming.transient,
+        }
+    }
+
+    pub fn critical(&self) -> bool {
+        self.urgency == Urgency::Critical
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Notification {
     pub id: u32,
     /// Grouping and glyph key: the app's id, or the lower-cased app name.
@@ -74,6 +170,19 @@ pub struct Notification {
     pub summary: String,
     pub body: String,
     pub at: Instant,
+    pub rich: Rich,
+}
+
+impl PartialEq for Notification {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.app == other.app
+            && self.app_name == other.app_name
+            && self.summary == other.summary
+            && self.body == other.body
+            && self.at == other.at
+            && self.rich.origin == other.rich.origin
+    }
 }
 
 /// The banner: which notification, and its deadline (`None` while hovered
@@ -101,6 +210,11 @@ pub struct Notifications {
     pub opened_at: Instant,
     /// The centre's date line, read when it opens and on the minute.
     pub date: String,
+    /// The notification being replied to and the text typed so far.
+    pub replying: Option<(u32, String)>,
+    /// The centre shows Today (calendar, agenda, clocks, timer) instead of
+    /// the notifications.
+    pub today_tab: bool,
 }
 
 impl Default for Notifications {
@@ -113,6 +227,8 @@ impl Default for Notifications {
             hovered: None,
             opened_at: Instant::now(),
             date: String::new(),
+            replying: None,
+            today_tab: false,
         }
     }
 }
@@ -208,6 +324,7 @@ pub fn startup_notifications() -> Vec<Notification> {
                     summary: summary.to_owned(),
                     body: "Crystal system notification".into(),
                     at: now,
+                    rich: Rich::default(),
                 })
                 .collect()
         })
@@ -244,6 +361,8 @@ impl Notifications {
         {
             existing.summary = notification.summary;
             existing.body = notification.body;
+            existing.rich = notification.rich;
+            self.trim_images();
             return false;
         }
         if self.list.len() == MAX_HISTORY {
@@ -251,7 +370,23 @@ impl Notifications {
         }
         self.list.push_front(notification);
         self.unread = (self.unread + u32::from(unread)).min(self.list.len() as u32);
+        self.trim_images();
         true
+    }
+
+    /// Drops pictures beyond the newest [`MAX_IMAGES`] (memory).
+    fn trim_images(&mut self) {
+        for notification in self.list.iter_mut().skip(MAX_IMAGES) {
+            notification.rich.image = None;
+        }
+    }
+
+    /// Whether `id` is being replied to.
+    pub fn replying_to(&self, id: u32) -> Option<&str> {
+        self.replying
+            .as_ref()
+            .filter(|(other, _)| *other == id)
+            .map(|(_, text)| text.as_str())
     }
 
     /// Removes one notification. The banner showing it leaves.
@@ -282,6 +417,13 @@ impl Notifications {
             .retain(|app| list.iter().any(|notification| &notification.app == app));
         if self.hovered.is_some_and(|id| self.get(id).is_none()) {
             self.hovered = None;
+        }
+        if self
+            .replying
+            .as_ref()
+            .is_some_and(|(id, _)| self.get(*id).is_none())
+        {
+            self.replying = None;
         }
     }
 
@@ -337,12 +479,177 @@ fn outer(content: Node<Msg>, overhang: f32) -> Node<Msg> {
 fn content<'a>(notification: &'a Notification, when: &'a str) -> NotificationContent<'a> {
     let (glyph, color) = app_glyph(&notification.app);
     NotificationContent {
-        glyph,
-        color,
-        app: &notification.app_name,
-        when,
-        title: &notification.summary,
-        body: &notification.body,
+        image: notification.rich.image.as_ref(),
+        progress: notification.rich.progress,
+        critical: notification.rich.critical(),
+        ..NotificationContent::text(
+            glyph,
+            color,
+            &notification.app_name,
+            when,
+            &notification.summary,
+            &notification.body,
+        )
+    }
+}
+
+/// The card's buttons (actions, then Reply), or its reply line.
+fn footer(state: &Notifications, notification: &Notification) -> Option<NotificationFooter<Msg>> {
+    let id = notification.id;
+    if let Some(typed) = state.replying_to(id) {
+        return Some(NotificationFooter {
+            actions: Vec::new(),
+            reply: Some((
+                typed.to_owned(),
+                notification.rich.reply.clone().unwrap_or_default(),
+                Msg::ReplySend,
+            )),
+        });
+    }
+    let mut actions: Vec<(String, Msg)> = notification
+        .rich
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| (label.clone(), Msg::NotificationAction(id, index)))
+        .collect();
+    if notification.rich.reply.is_some() {
+        actions.push(("Reply".to_owned(), Msg::ReplyStart(id)));
+    }
+    (!actions.is_empty()).then_some(NotificationFooter {
+        actions,
+        reply: None,
+    })
+}
+
+/// The lock screen's notification lines for Refract's choice: `off`
+/// (none), `count` ("3 notifications"), or `previews` (the newest three as
+/// "App: Title").
+pub fn lock_lines(list: &VecDeque<Notification>, mode: &str) -> String {
+    match (mode, list.len()) {
+        ("off", _) | (_, 0) => String::new(),
+        ("previews", _) => list
+            .iter()
+            .take(3)
+            .map(|n| format!("{}: {}", n.app_name, truncated(&n.summary, 60)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (_, 1) => "1 notification".to_owned(),
+        (_, count) => format!("{count} notifications"),
+    }
+}
+
+/// One saved notification (`$XDG_STATE_HOME/crystal/notifications.json`).
+fn history_path() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(state.join("crystal/notifications.json"))
+}
+
+/// Whether a notification belongs in the saved history: those from apps.
+/// The shell's own (battery, configuration, crashes) are posted again when
+/// still true.
+fn kept(notification: &Notification) -> bool {
+    !notification.rich.transient && notification.rich.origin != Origin::Shell
+}
+
+/// The history as JSON: app, names, text, urgency, and wall-clock time.
+pub fn history_json(list: &VecDeque<Notification>) -> String {
+    let now_wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let now = Instant::now();
+    let items: Vec<serde_json::Value> = list
+        .iter()
+        .filter(|n| kept(n))
+        .map(|n| {
+            let at = now_wall.saturating_sub(now.saturating_duration_since(n.at).as_secs());
+            serde_json::json!({
+                "app": n.app,
+                "app_name": n.app_name,
+                "summary": n.summary,
+                "body": n.body,
+                "at": at,
+                "critical": n.rich.critical(),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// Reads history JSON back, newest first, with fresh ids from
+/// [`RESTORED_FIRST`] and no actions (their senders are gone).
+pub fn parse_history(text: &str) -> Vec<Notification> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return Vec::new();
+    };
+    let now_wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let now = Instant::now();
+    items
+        .iter()
+        .take(MAX_HISTORY)
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let text = |key: &str| item.get(key)?.as_str().map(str::to_owned);
+            let age = now_wall.saturating_sub(item.get("at")?.as_u64()?);
+            Some(Notification {
+                id: RESTORED_FIRST + index as u32,
+                app: truncated(&text("app")?, MAX_APP),
+                app_name: truncated(&text("app_name")?, MAX_APP),
+                summary: truncated(&text("summary")?, MAX_TITLE),
+                body: truncated(&text("body")?, MAX_BODY),
+                at: now.checked_sub(Duration::from_secs(age)).unwrap_or(now),
+                rich: Rich {
+                    origin: Origin::Restored,
+                    urgency: if item.get("critical").and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        Urgency::Critical
+                    } else {
+                        Urgency::Normal
+                    },
+                    ..Rich::default()
+                },
+            })
+        })
+        .collect()
+}
+
+/// The saved history, or nothing.
+pub fn load_history() -> Vec<Notification> {
+    history_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_history(&text))
+        .unwrap_or_default()
+}
+
+/// Saves the history when it differs from `last` (the text last written).
+pub fn save_history(list: &VecDeque<Notification>, last: &mut Option<String>) {
+    let json = history_json(list);
+    if last.as_deref() == Some(json.as_str()) {
+        return;
+    }
+    let Some(path) = history_path() else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, &json))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    match written {
+        Ok(()) => *last = Some(json),
+        Err(error) => eprintln!("crystal-shell: cannot save notifications: {error}"),
     }
 }
 
@@ -356,12 +663,13 @@ pub fn banner_view(shell: &Shell) -> Node<Msg> {
     else {
         return Node::column(Column::new(Vec::new()));
     };
-    let card = notification_card(
+    let card = notification_card_with(
         &content(notification, "now"),
         CardStyle::Banner,
         Msg::BannerOpen,
         Some(Msg::BannerSwipe),
         banner.hovered.then_some(Msg::BannerDismiss),
+        footer(state, notification),
     )
     .on_hover(Msg::BannerHover(true), Msg::BannerHover(false))
     .key("banner");
@@ -372,12 +680,13 @@ fn centre_card(shell: &Shell, notification: &Notification, open: Msg) -> Node<Ms
     let state = &shell.notifications;
     let when = ago(state.opened_at.saturating_duration_since(notification.at));
     let id = notification.id;
-    notification_card(
+    notification_card_with(
         &content(notification, &when),
         CardStyle::Centre,
         open,
         None,
         (state.hovered == Some(id)).then_some(Msg::CardDismiss(id)),
+        footer(state, notification),
     )
     .on_hover(Msg::CardHover(id), Msg::CardUnhover(id))
     .key(format!("card-{id}"))
@@ -508,14 +817,47 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
     let mut list = Node::scroll(Scroll::vertical(list))
         .fill_width()
         .key("list");
-    list.layout.max_height = Some((shell.output.1 as f32 - reserve - CENTRE_HEADER).max(120.0));
+    list.layout.max_height =
+        Some((shell.output.1 as f32 - reserve - CENTRE_HEADER - 40.0).max(120.0));
+    let tabs = Node::row(
+        Row::new(vec![
+            pill_button(
+                Some(IconName::Bell),
+                "Notifications",
+                !state.today_tab,
+                Msg::CentreTab(false),
+            ),
+            pill_button(
+                Some(IconName::Calendar),
+                "Today",
+                state.today_tab,
+                Msg::CentreTab(true),
+            ),
+        ])
+        .with_gap(6.0)
+        .with_align(Align::Center)
+        .with_justify(Justify::Center),
+    )
+    .fill_width();
+    let mut rows = vec![header, tabs];
+    if state.today_tab {
+        let mut today = Node::scroll(Scroll::vertical(crate::calendar::today_view(shell)))
+            .fill_width()
+            .key("today");
+        today.layout.max_height =
+            Some((shell.output.1 as f32 - reserve - CENTRE_HEADER - 40.0).max(160.0));
+        rows.extend(shell.media_card());
+        rows.push(today);
+    } else {
+        rows.push(bar);
+        rows.extend(shell.media_card());
+        rows.push(list);
+    }
     let panel = Node::panel_box(
-        PanelBox::new(Node::column(
-            Column::new(vec![header, bar, list]).with_gap(12.0),
-        ))
-        .with_radii(Radii::uniform(26.0))
-        .with_padding(Insets::new(18.0, 14.0, 14.0, 14.0))
-        .with_glass(WidgetGlass::Glass { floating: true }),
+        PanelBox::new(Node::column(Column::new(rows).with_gap(12.0)))
+            .with_radii(Radii::uniform(26.0))
+            .with_padding(Insets::new(18.0, 14.0, 14.0, 14.0))
+            .with_glass(WidgetGlass::Glass { floating: true }),
     )
     .fill_width();
     outer(panel, 0.0)

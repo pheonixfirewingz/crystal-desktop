@@ -25,9 +25,10 @@ pub mod tabs;
 pub use button::{Button, ButtonVariant};
 pub use chip::Chip;
 pub use composite::{
-    AppIcon, app_tile, file_icon, folder_icon, folder_icon_with_halo, icon_chip, list_row, menu,
-    menu_item, menu_separator, popover, radio_cards, section_header, slider_row, status_strip,
-    status_strip_button, taskbar_app, taskbar_button, tile_grid, toggle_tile, workspace_pill,
+    AppIcon, MediaControls, MonthDay, app_tile, file_icon, folder_icon, folder_icon_with_halo,
+    icon_chip, list_row, media_card, menu, menu_item, menu_separator, month_grid, popover,
+    radio_cards, section_header, slider_row, status_strip, status_strip_button, taskbar_app,
+    taskbar_button, tile_grid, toggle_tile, workspace_pill,
 };
 pub use controls::{
     AppLogoView, Avatar, AvatarCache, Badge, Diagram, DiagramKind, DiagramStyle, Indicator, Logo,
@@ -47,8 +48,8 @@ pub use menu::{
     MenuResult, MenuSpec, MenuState,
 };
 pub use notification::{
-    CardStyle, NotificationContent, empty_state, empty_state_with_hint, notification_card,
-    notification_stack, pill_button, text_button,
+    CardStyle, NotificationContent, NotificationFooter, empty_state, empty_state_with_hint,
+    notification_card, notification_card_with, notification_stack, pill_button, text_button,
 };
 pub use overlays::{
     Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field,

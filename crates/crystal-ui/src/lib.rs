@@ -215,6 +215,7 @@ enum SurfaceAction {
     Fit(SurfaceId, Fit),
     ShellRequest(u16, Vec<WireArg>),
     SetClipboard(String),
+    SetClipboardData(Vec<String>, Vec<u8>),
     RequestClipboard,
     CancelClipboard,
     StartDrag {
@@ -418,6 +419,13 @@ impl UpdateCx {
     /// Offers UTF-8 `text` as the Wayland clipboard selection.
     pub fn set_clipboard(&mut self, text: impl Into<String>) {
         self.actions.push(SurfaceAction::SetClipboard(text.into()));
+    }
+
+    /// Offers `bytes` as the clipboard selection under `mime_types` (a PNG
+    /// image as `image/png`).
+    pub fn set_clipboard_data(&mut self, mime_types: Vec<String>, bytes: Vec<u8>) {
+        self.actions
+            .push(SurfaceAction::SetClipboardData(mime_types, bytes));
     }
 
     /// Requests the current Wayland clipboard text, delivered via [`App::on_clipboard`].
@@ -2260,6 +2268,10 @@ fn process_surface_actions<Msg>(
             SurfaceAction::ShellRequest(opcode, args) => runtime.shell_request(opcode, &args)?,
             SurfaceAction::SetClipboard(text) => {
                 let _ = runtime.set_clipboard_text(&text);
+            }
+            SurfaceAction::SetClipboardData(mime_types, bytes) => {
+                let mimes: Vec<&str> = mime_types.iter().map(String::as_str).collect();
+                let _ = runtime.set_clipboard_data(&mimes, bytes);
             }
             SurfaceAction::CancelClipboard => runtime.cancel_clipboard(),
             SurfaceAction::RequestClipboard => {

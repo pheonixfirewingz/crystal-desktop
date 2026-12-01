@@ -524,6 +524,43 @@ and Shut down; bottom left: **Back** while switching users. Enter logs in,
 Escape clears. The screen never sees anyone's session; the root daemon
 checks passwords through PAM and starts the session.
 
+**First-run setup.** While no person's account exists (the distro
+installer made none) and setup has not finished, the card is an
+assistant instead (460px): Welcome (language, from `localectl`),
+Keyboard, Wi-Fi (networks from `nmcli`, a password field for secured
+ones, skippable), Time zone, Your account (full name, user name suggested
+from it, password twice, a picture from `/usr/share/pixmaps/faces`), and
+Privacy (Location services and Weather, both off). Back and Next (or
+Enter, Escape) move between steps; "N of 6" shows where. Finish makes the
+account an administrator through `crystal-admin add-user`, writes the
+privacy choices and keyboard to its Crystal settings, and returns to the
+login card with that person selected. The daemon applies setup requests
+only while setup is still needed, so the login screen can never create
+accounts later.
+
+## Screen capture
+
+Screen pixels leave the compositor only through `crystal-capture`. The
+compositor offers `crystal_capture_v1` (one frame into a memory file, and
+the windows on the current workspace) only to that executable, and only
+when it is the root-owned install next to `crystal-comp` (the check the
+accessibility consumers pass). No other process, the shell included, can
+capture, and there is no third-party capture protocol.
+
+- It asks before every screenshot, recording, screen share, and colour
+  pick, and never remembers the answer (no permission-store grant).
+- **Print** (`Screenshot` shortcut): the prompt offers Screen, Window, or
+  Region and a delay (now, 3 s, 5 s). The frozen frame opens in an editor
+  window: click a window or drag a region, then draw with Pen or Box (red),
+  Undo, and Copy (`image/png`) or Save (`~/Pictures/Screenshots`).
+- **Portal:** `crystal-capture --portal` is the D-Bus-activated backend
+  for `Screenshot`, `PickColor`, and `ScreenCast`; it serves only the
+  root-owned `xdg-desktop-portal` and shows the app id the frontend
+  passes. `PickColor` returns only the colour the user clicked.
+  `ScreenCast` is refused until Crystal can publish a PipeWire stream.
+- **Recording** (`crystal-capture --record`): after the prompt, frames go to
+  `ffmpeg` (`~/Videos`); a tray icon in the taskbar stops it.
+
 ## Other apps' look
 
 Crystal has no light or dark mode, so apps that only know those are told
@@ -787,6 +824,32 @@ wait.
 - A new banner plays the alert sound chosen in Refract › Sound (Crystal,
   Chime, Pop, or None). With Do not disturb on, nothing plays.
 
+### What a notification carries
+
+- **Actions:** up to three buttons under the text, from the sender's
+  actions (`ActionInvoked`, or the portal's `buttons`). The `default`
+  action is a click on the card. After an action the notification goes,
+  unless it is `resident`.
+- **Inline reply:** an `inline-reply` action adds Reply. Reply opens the
+  centre with a reply line on the card (the centre takes the keyboard);
+  Enter or Send sends `NotificationReplied`, Escape cancels.
+- **Picture:** `image-data` or a PNG `image-path` shows as a 44px thumbnail
+  at the card's right, kept at most 128 pixels. Only the newest 8
+  notifications keep their picture.
+- **Progress:** the `value` hint draws a 4px accent bar under the body.
+- **Urgency:** low goes to the centre with no banner or sound; critical
+  shows through Do not disturb, has no banner deadline, and an error
+  ring.
+- **Transient** ones leave when their banner does.
+- The sender hears what happened, addressed to it alone:
+  `NotificationClosed` (dismissed, expired, or closed by a call),
+  `ActionInvoked`, and `NotificationReplied`.
+- **History:** the list (text only, not Crystal's own notices) is saved to
+  `$XDG_STATE_HOME/crystal/notifications.json` on change and read back when
+  the shell starts; restored ones have no actions.
+- **Lock screen:** a count ("3 notifications"), the newest three as "App:
+  Title", or nothing, as Refract › Notifications › On the lock screen says.
+
 ### Level OSD
 
 The volume, microphone-mute, and brightness keys work everywhere. The
@@ -822,8 +885,19 @@ see them.
   radius, glass, and a light scrim behind it (the compositor's `scrim`
   token, 18% black, so no full-screen buffer exists). Opening it clears the
   unread badge.
-- **Header:** a large clock (52px, light weight) over the full date.
+- **Header:** a large clock (52px, light weight) over the full date, then
+  two pills: Notifications and Today.
 - **Bar:** a "Do not disturb" pill toggle and "Clear all".
+- **Now playing:** the current MPRIS player (track, player, previous,
+  play/pause, next), also in Quick Settings and above the lock card.
+  Players are followed through D-Bus signals only; playback keys go to it.
+- **Today:** a month calendar (days with events in accent), the week's
+  agenda from Evolution Data Server (GNOME Calendar, Evolution, and their
+  CalDAV accounts; Evolution's local files when the service is missing),
+  world clocks chosen in Refract › Date & Time, the weather (off until
+  turned on there; Open-Meteo, at most every 30 minutes, when Today opens),
+  a timer (1, 5, 10, 25 minutes; shows its end time, not a countdown), and
+  a daily alarm. Timer and alarm ring as critical notifications.
 - **List:** notifications grouped by app, newest first.
   - A group of one shows a single card.
   - A larger group collapses into a **stack**: the newest card with one or

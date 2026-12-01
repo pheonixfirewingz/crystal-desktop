@@ -237,11 +237,24 @@ impl Refract {
                                 "dnd_hours",
                                 &["22:00 to 07:00", "23:00 to 08:00"],
                             ),
-                            choice(
-                                "Show previews",
-                                "previews",
-                                &["Always", "When unlocked", "Never"],
-                            ),
+                            {
+                                let shown = match c.preference("lock_notifications", "count") {
+                                    "previews" => "Previews",
+                                    "off" => "Nothing",
+                                    _ => "A count",
+                                };
+                                self.choices(
+                                    "On the lock screen",
+                                    "lock_notifications",
+                                    shown,
+                                    [
+                                        ("count", "A count"),
+                                        ("previews", "Previews"),
+                                        ("off", "Nothing"),
+                                    ]
+                                    .into_iter(),
+                                )
+                            },
                             self.choice(
                                 "Banner time",
                                 "banner",

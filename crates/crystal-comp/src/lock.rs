@@ -68,7 +68,15 @@ pub struct LockView {
     pub error: Option<String>,
     /// What PAM last said ("Place your finger on the reader").
     pub hint: Option<String>,
+    /// Notification lines the shell allows here (a count or previews).
+    pub info: Vec<String>,
+    /// The track playing and whether it plays (MPRIS, from the shell).
+    pub media: Option<(String, bool)>,
 }
+
+/// Most notification lines the lock screen shows.
+pub const MAX_INFO_LINES: usize = 4;
+const MAX_INFO_CHARS: usize = 90;
 
 /// What the auth workers report back to the compositor thread. Each result
 /// carries the lock generation it belongs to; stale ones are dropped.
@@ -95,6 +103,8 @@ pub struct LockScreen {
     checking: bool,
     error: Option<String>,
     hint: Option<String>,
+    info: Vec<String>,
+    media: Option<(String, bool)>,
     waker: Arc<Waker>,
     shared: Arc<Mutex<Shared>>,
     /// Bumped on every lock and unlock.
@@ -127,6 +137,8 @@ impl LockScreen {
             checking: false,
             error: None,
             hint: None,
+            info: Vec::new(),
+            media: None,
             waker: Arc::new(Waker::new()?),
             shared: Arc::new(Mutex::new(Shared::default())),
             generation: 0,
@@ -435,7 +447,27 @@ impl LockScreen {
             checking: self.checking,
             error: self.error.clone(),
             hint: self.hint.clone(),
+            info: self.info.clone(),
+            media: self.media.clone(),
         })
+    }
+
+    /// What the shell lets the lock screen show: `media` is "\u{1}" (playing)
+    /// or "\u{2}" (paused) then the track line, or empty; `lines` holds
+    /// notification lines separated by newlines.
+    pub fn set_info(&mut self, media: &str, lines: &str) {
+        let clip = |text: &str| text.chars().take(MAX_INFO_CHARS).collect::<String>();
+        self.info = lines
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .take(MAX_INFO_LINES)
+            .map(clip)
+            .collect();
+        self.media = match media.chars().next() {
+            Some('\u{1}') => Some((clip(&media[1..]), true)),
+            Some('\u{2}') => Some((clip(&media[1..]), false)),
+            _ => None,
+        };
     }
 
     fn start_verify(&mut self) {

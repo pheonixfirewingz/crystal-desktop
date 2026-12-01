@@ -80,80 +80,16 @@ items are removed; history lives in git.
 
 ## Shell & Notifications
 
-- [ ] **Media and calendar**
-  - MPRIS media controls in Quick Settings, the lock screen, and the
-    notification area.
-  - Calendar and agenda popover on the taskbar clock (CalDAV, or
-    Evolution Data Server for compatibility).
-  - Weather, world clocks, and a timer/alarm, like the Windows and GNOME panels.
-- [ ] **Richer notifications**
-  - Action buttons (`ActionInvoked`), inline replies, image previews
-    (`image-data`), urgency, progress, and grouping per app. They are
-    text-only now.
-  - Notification history that survives a shell restart.
-  - Notifications on the lock screen (count or previews, per the privacy
-    setting).
-- [ ] **Richer clipboard history**
-  - Images and copied files in `crystal-shell/src/clipboard.rs` (text-only
-    today) and pinned entries.
-- [ ] **End-session dialog**
-  - Log out, restart, and shut down show no list of what blocks them. Show
-    apps holding logind inhibitors or with unsaved work, with "Wait" and
-    "End anyway", like GNOME, KDE, and Windows.
-- [ ] **First-run setup**
-  - A first-boot assistant (language, keyboard, Wi-Fi, time zone, user
-    account and picture, privacy choices), like GNOME Initial Setup, Windows
-    OOBE, and macOS Setup Assistant. Run it from the greeter before the first
-    login unless the distro installer already covers these steps.
-- [ ] **Signed capture binary (the only way to see the screen)**
-  - Policy: AI agents and apps operate the desktop through the accessibility
-    tree (`crystal_a11y_v1`), never through pixels. Screen pixels leave the
-    compositor through exactly one binary, signed to the compositor. No other
-    process can capture, and there is no third-party capture protocol (no
-    `ext_image_copy_capture_v1`, no wlr-screencopy).
-  - The compositor verifies the binary before it serves any capture (as it
-    does for the root-owned accessibility consumers) and refuses everyone
-    else, including `crystal-shell`.
-  - The binary asks the user every time: each screenshot, each recording, each
-    screen-sharing stream, and each colour pick. Answers are never stored
-    (no "always allow", no `xdg-permission-store` grant).
-  - Screenshots: region, window, and full screen, with delay, copy, save, and
-    basic annotation, on `Print`.
-  - Recording to a file (PipeWire stream plus encoder) with a stop button in
-    the taskbar.
-  - Screen sharing: the portal `ScreenCast` stream comes from the binary,
-    after its prompt.
-  - Colour picker: `Screenshot.PickColor` runs inside the binary and returns
-    only the chosen colour, never pixels.
-  - Migrate the current paths onto it: the portal `Screenshot`, `PickColor`,
-    and `ScreenCast` handlers in `crystal-shell`, and
-    `crystal_shell_v1.request_capture` (removed once the binary exists).
-    Refract's "Screen sharing" permission list goes once nothing stores a
-    grant.
-- [ ] **Close the screenshot portal holes now (before the signed binary)**
-  - Today `crystal-shell` (`portal.rs`, `Screenshot` / `PickColor`) captures
-    the whole screen as soon as it is called: no dialog, and the
-    `interactive` option is ignored. The compositor writes the framebuffer to
-    a file in `XDG_RUNTIME_DIR` (`crystal-comp/src/main.rs`,
-    `write_shell_capture`), the shell saves a PNG to `~/Pictures/Screenshots`
-    and returns its path. `PickColor` takes the same full capture and returns
-    the centre pixel.
-  - Who is asked today: a Flatpak app once (the frontend asks through
-    Crystal's `Access` dialog and stores the answer in the permission store,
-    so later captures are silent); an unsandboxed app never (the frontend
-    skips the permission check without an app id).
-  - Direct-call bypass: the backend does not check the D-Bus sender. Any
-    unsandboxed process of the user can call
-    `org.freedesktop.impl.portal.Screenshot.Screenshot` on `crystal-shell`'s
-    bus name, skip `xdg-desktop-portal`, and get a silent full-screen capture.
-  - Fix: show a shell confirmation before every `Screenshot` and `PickColor`
-    (as `ScreenCast` already does on each `Start`), so a stored grant no
-    longer matters; reject calls whose sender is not the `xdg-desktop-portal`
-    process (`GetConnectionUnixProcessID`, then check the executable); and
-    take the app id shown in the prompt from the frontend, never from the
-    app.
-  - Still interim: the shell keeps holding pixels until the signed binary
-    replaces this path.
+- [ ] **Screen sharing stream**
+  - `crystal-capture` serves `ScreenCast` but refuses `Start`: it cannot
+    publish a PipeWire video node yet. Add a PipeWire client-node producer
+    (memfd buffers, damage-driven frames from `crystal_capture_v1`) and hand
+    its node id to the portal after the prompt.
+- [ ] **Recording through PipeWire**
+  - `crystal-capture --record` copies whole frames over
+    `crystal_capture_v1` at 15 fps and pipes them to `ffmpeg`. Move it onto
+    the PipeWire stream above (damage only, dma-buf where the GPU allows)
+    so a recording costs less than a full-frame copy per frame.
 
 ---
 

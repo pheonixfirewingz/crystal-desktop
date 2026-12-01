@@ -26,6 +26,7 @@
 //!   someone already logged in returns to their VT after their password.
 
 use crate::config::{self, Config, Session, State};
+use crate::setup;
 use crate::wire;
 use crate::worker;
 use crystal_sys::fd::{AsFd, OwnedFd};
@@ -638,9 +639,23 @@ impl Daemon {
         }
     }
 
+    /// First-run setup is offered only while no person's account exists
+    /// and the setup has not finished.
+    fn setup_needed(&self) -> bool {
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        setup::needed(config::people(&read("/etc/passwd"), &read("/etc/login.defs")).len())
+    }
+
     fn hello(&mut self) {
         let switching = self.greeter.as_ref().is_some_and(|g| g.back_to.is_some());
-        self.send(&["mode", if switching { "switch" } else { "login" }]);
+        let mode = if switching {
+            "switch"
+        } else if self.setup_needed() {
+            "setup"
+        } else {
+            "login"
+        };
+        self.send(&["mode", mode]);
         if let Some(user) = self.state.last_user.clone() {
             let session = self.state.session_of(&user).unwrap_or("").to_owned();
             self.send(&["last", &user, &session]);
@@ -658,6 +673,17 @@ impl Daemon {
     fn greeter_message(&mut self, message: Vec<String>) {
         let fields: Vec<&str> = message.iter().map(String::as_str).collect();
         match fields.as_slice() {
+            [kind, ..] if kind.starts_with("setup-") => {
+                if !self.setup_needed() {
+                    log("ignored a setup request: the computer is set up");
+                    return;
+                }
+                let admin = self.crystal_home().join("crystal-admin");
+                if let Some(reply) = setup::apply(&fields, &admin) {
+                    let reply: Vec<&str> = reply.iter().map(String::as_str).collect();
+                    self.send(&reply);
+                }
+            }
             ["hello"] => {
                 self.hello();
                 if let Some(user) = self.state.last_user.clone() {

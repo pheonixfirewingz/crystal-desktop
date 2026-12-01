@@ -49,6 +49,7 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-config` | Shared configuration |
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract`, `crystal-beryl` | Terminal, files, settings, notes |
+| `crystal-capture` | The only program given screen pixels (`crystal_capture_v1`): prompt, screenshots, colour pick, recording, Screenshot/ScreenCast portal |
 | `crystal-acceptance` | Goldens, lock audit, portability checks |
 
 - New OS APIs: declare in `crystal-sys/src/lib.rs`, implement in `linux/`,

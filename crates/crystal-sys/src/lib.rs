@@ -934,15 +934,26 @@ pub mod input {
     pub const KEY_BRIGHTNESSDOWN: u16 = 224;
     pub const KEY_BRIGHTNESSUP: u16 = 225;
     pub const KEY_MICMUTE: u16 = 248;
-    /// Volume, microphone, and backlight keys. The compositor hands them
-    /// to the shell instead of the focused window.
-    pub const MEDIA_KEYS: [u16; 6] = [
+    pub const KEY_NEXTSONG: u16 = 163;
+    pub const KEY_PLAYPAUSE: u16 = 164;
+    pub const KEY_PREVIOUSSONG: u16 = 165;
+    pub const KEY_PLAYCD: u16 = 200;
+    pub const KEY_PAUSECD: u16 = 201;
+    /// Volume, microphone, backlight, and playback keys. The compositor
+    /// hands them to the shell instead of the focused window; the shell
+    /// sends playback keys to the current MPRIS player.
+    pub const MEDIA_KEYS: [u16; 11] = [
         KEY_MUTE,
         KEY_VOLUMEDOWN,
         KEY_VOLUMEUP,
         KEY_BRIGHTNESSDOWN,
         KEY_BRIGHTNESSUP,
         KEY_MICMUTE,
+        KEY_NEXTSONG,
+        KEY_PLAYPAUSE,
+        KEY_PREVIOUSSONG,
+        KEY_PLAYCD,
+        KEY_PAUSECD,
     ];
     /// The media keys that step a level and so repeat while held. The mute
     /// keys toggle: repeating them would flip the mute on every repeat and

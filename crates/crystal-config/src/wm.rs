@@ -294,6 +294,7 @@ pub enum ShortcutAction {
     ToggleAlwaysOnTop,
     TogglePip,
     LockScreen,
+    Screenshot,
     SwitchKeyboardLayout,
     FocusLeft,
     FocusRight,
@@ -309,7 +310,7 @@ pub enum ShortcutAction {
     SnapBottomRight,
 }
 
-pub const SHORTCUT_ACTIONS: [ShortcutAction; 30] = [
+pub const SHORTCUT_ACTIONS: [ShortcutAction; 31] = [
     ShortcutAction::StartSearch,
     ShortcutAction::OpenTerminal,
     ShortcutAction::OpenTerminalAlt,
@@ -327,6 +328,7 @@ pub const SHORTCUT_ACTIONS: [ShortcutAction; 30] = [
     ShortcutAction::ToggleAlwaysOnTop,
     ShortcutAction::TogglePip,
     ShortcutAction::LockScreen,
+    ShortcutAction::Screenshot,
     ShortcutAction::SwitchKeyboardLayout,
     ShortcutAction::FocusLeft,
     ShortcutAction::FocusRight,
@@ -362,6 +364,7 @@ impl ShortcutAction {
             Self::ToggleAlwaysOnTop => "toggle_always_on_top",
             Self::TogglePip => "toggle_pip",
             Self::LockScreen => "lock_screen",
+            Self::Screenshot => "screenshot",
             Self::SwitchKeyboardLayout => "switch_keyboard_layout",
             Self::FocusLeft => "focus_left",
             Self::FocusRight => "focus_right",
@@ -397,6 +400,7 @@ impl ShortcutAction {
             Self::ToggleAlwaysOnTop => "Always on top",
             Self::TogglePip => "Picture-in-Picture",
             Self::LockScreen => "Lock screen",
+            Self::Screenshot => "Take a screenshot",
             Self::SwitchKeyboardLayout => "Switch keyboard layout",
             Self::FocusLeft => "Focus left",
             Self::FocusRight => "Focus right",
@@ -422,6 +426,7 @@ impl ShortcutAction {
             | Self::ShowDesktop
             | Self::ClipboardHistory
             | Self::LockScreen
+            | Self::Screenshot
             | Self::SwitchKeyboardLayout => "Desktop & Shell",
             Self::OpenTerminal | Self::OpenTerminalAlt | Self::OpenFiles | Self::OpenBrowser => {
                 "Applications"
@@ -466,6 +471,7 @@ impl ShortcutAction {
             Self::ToggleAlwaysOnTop => KeyCombo::new(MOD_SUPER, 25), // P
             Self::TogglePip => KeyCombo::new(MOD_SUPER | MOD_SHIFT, 25), // P
             Self::LockScreen => KeyCombo::new(MOD_SUPER, 38),  // L
+            Self::Screenshot => KeyCombo::new(0, 99),          // Print
             Self::SwitchKeyboardLayout => KeyCombo::new(MOD_SUPER, 57), // Space
             Self::FocusLeft => KeyCombo::new(MOD_SUPER, 105),
             Self::FocusRight => KeyCombo::new(MOD_SUPER, 106),

@@ -2134,6 +2134,63 @@ impl DesktopState {
         }
     }
 
+    /// The now-playing pill above the lock card, when a track is known.
+    fn lock_media_rect(&self, card: Rect) -> Option<Rect> {
+        self.lock_screen.as_ref()?.media.as_ref()?;
+        let height = self.scale_u32(56);
+        let y = (card.y - self.scale_i32(16) - height as i32).max(self.scale_i32(8));
+        Some(Rect {
+            x: card.x,
+            y,
+            width: card.width,
+            height,
+        })
+    }
+
+    /// Previous, play/pause, and next buttons in the pill, with the media
+    /// key each sends to the shell.
+    fn lock_media_buttons(&self, pill: Rect) -> [(Rect, u32); 3] {
+        let size = self.scale_u32(36);
+        let gap = self.scale_i32(4);
+        let right = pill.x + pill.width as i32 - self.scale_i32(10);
+        let y = pill.y + (pill.height.saturating_sub(size) / 2) as i32;
+        let at = |index: i32| Rect {
+            x: right - (3 - index) * size as i32 - (2 - index) * gap,
+            y,
+            width: size,
+            height: size,
+        };
+        [(at(0), 165), (at(1), 164), (at(2), 163)]
+    }
+
+    /// The media key under `(x, y)` on the lock screen's controls.
+    pub fn lock_media_key_at(&self, x: f64, y: f64) -> Option<u32> {
+        let pill = self.lock_media_rect(self.lock_card_rect())?;
+        self.lock_media_buttons(pill)
+            .into_iter()
+            .find_map(|(rect, key)| {
+                let inside = x >= f64::from(rect.x)
+                    && y >= f64::from(rect.y)
+                    && x < f64::from(rect.x) + f64::from(rect.width)
+                    && y < f64::from(rect.y) + f64::from(rect.height);
+                inside.then_some(key)
+            })
+    }
+
+    /// The panel of notification lines below the lock card.
+    fn lock_info_rect(&self, card: Rect) -> Option<Rect> {
+        let lines = self.lock_screen.as_ref()?.info.len() as u32;
+        if lines == 0 {
+            return None;
+        }
+        Some(Rect {
+            x: card.x,
+            y: card.y + card.height as i32 + self.scale_i32(16),
+            width: card.width,
+            height: self.scale_u32(20 + lines * 22),
+        })
+    }
+
     fn lock_avatar_rect(&self, card: Rect) -> Rect {
         let size = self.scale_u32(56);
         Rect {
@@ -2207,6 +2264,31 @@ impl DesktopState {
             color,
             self.scale_u32(13).max(1) as u16,
         ));
+        if let (Some(pill), Some((line, _))) = (self.lock_media_rect(card), lock.media.as_ref()) {
+            let shown: String = if line.chars().count() > 34 {
+                line.chars().take(33).chain(['…']).collect()
+            } else {
+                line.clone()
+            };
+            labels.push((
+                Some(pill.x + self.scale_i32(16)),
+                pill.y + self.scale_i32(19),
+                shown,
+                tokens.text,
+                self.scale_u32(14).max(1) as u16,
+            ));
+        }
+        if let Some(panel) = self.lock_info_rect(card) {
+            for (index, line) in lock.info.iter().enumerate() {
+                labels.push((
+                    None,
+                    panel.y + self.scale_i32(10 + 22 * index as i32),
+                    line.clone(),
+                    tokens.text_2,
+                    self.scale_u32(13).max(1) as u16,
+                ));
+            }
+        }
         labels
     }
 
@@ -2272,6 +2354,49 @@ impl DesktopState {
             tokens.edge
         };
         painter.rounded_border(field, field_radius, self.scale_u32(1).max(1), border);
+        let edge = self.scale_u32(1).max(1);
+        if let Some(panel) = self.lock_info_rect(card) {
+            let radius = self.scale_u32(14);
+            painter.glass_tint(
+                panel,
+                CornerRadii::uniform(radius as f32),
+                tokens.glass_colors(true),
+            );
+            painter.rounded_border(panel, radius, edge, tokens.edge);
+        }
+        let playing = self
+            .lock_screen
+            .as_ref()
+            .and_then(|lock| lock.media.as_ref())
+            .is_some_and(|(_, playing)| *playing);
+        if let Some(pill) = self.lock_media_rect(card) {
+            let radius = self.scale_u32(16);
+            painter.glass_tint(
+                pill,
+                CornerRadii::uniform(radius as f32),
+                tokens.glass_colors(true),
+            );
+            painter.rounded_border(pill, radius, edge, tokens.edge);
+            let glyph = self.scale_u32(16);
+            for (index, (rect, _)) in self.lock_media_buttons(pill).into_iter().enumerate() {
+                painter.rounded_fill(rect, rect.width / 2, tokens.hover);
+                let (gx, gy) = (
+                    rect.x + (rect.width.saturating_sub(glyph) / 2) as i32,
+                    rect.y + (rect.height.saturating_sub(glyph) / 2) as i32,
+                );
+                let color = tokens.text;
+                let key = hash(&("lock-media", index, playing, glyph, color));
+                painter.patch(rect, key, &mut |canvas, dx, dy| {
+                    let (x, y) = (gx + dx, gy + dy);
+                    match index {
+                        0 => icon::media_previous(canvas, x, y, glyph, color),
+                        1 if playing => icon::media_pause(canvas, x, y, glyph, color),
+                        1 => icon::media_play(canvas, x, y, glyph, color),
+                        _ => icon::media_next(canvas, x, y, glyph, color),
+                    }
+                });
+            }
+        }
     }
 
     /// The app switcher: a blurred backdrop, then one card per app with its

@@ -9,7 +9,8 @@ use crate::layout::{Align, Column, PanelBox, PressStyle, Row, Stack};
 use crate::text::{FontWeight, TextAlign, TextStyle, TextWrap};
 use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
-use crate::widgets::{Icon, Label};
+use crate::widgets::{Icon, Label, Thumbnail};
+use std::sync::Arc;
 
 /// The ✕ overhangs the card's top-left corner by this much; the card's
 /// wrapper keeps that margin on its top and sides.
@@ -27,6 +28,48 @@ pub struct NotificationContent<'a> {
     pub when: &'a str,
     pub title: &'a str,
     pub body: &'a str,
+    /// A picture the sender attached, shown at the card's right.
+    pub image: Option<&'a Arc<Thumbnail>>,
+    /// A progress bar under the body, 0–100.
+    pub progress: Option<u8>,
+    /// Critical urgency: an error-coloured ring.
+    pub critical: bool,
+}
+
+impl<'a> NotificationContent<'a> {
+    /// Text-only content.
+    pub fn text(
+        glyph: IconName,
+        color: ColorToken,
+        app: &'a str,
+        when: &'a str,
+        title: &'a str,
+        body: &'a str,
+    ) -> Self {
+        Self {
+            glyph,
+            color,
+            app,
+            when,
+            title,
+            body,
+            image: None,
+            progress: None,
+            critical: false,
+        }
+    }
+}
+
+/// Side of an attached picture on a card, in points.
+pub const IMAGE_SIZE: f32 = 44.0;
+
+/// What a notification offers under its text: action buttons and, while
+/// the user replies, a reply line with Send.
+pub struct NotificationFooter<Msg> {
+    /// `(label, message)`, shown as small buttons in order.
+    pub actions: Vec<(String, Msg)>,
+    /// `(typed text, placeholder, send)` while a reply is being typed.
+    pub reply: Option<(String, String, Msg)>,
 }
 
 /// Where a card sits: the banner is floating glass with a 20px radius; a
@@ -52,6 +95,19 @@ pub fn notification_card<Msg>(
     swipe: Option<fn(f32, f32) -> Msg>,
     close: Option<Msg>,
 ) -> Node<Msg> {
+    notification_card_with(content, style, open, swipe, close, None)
+}
+
+/// [`notification_card`] with action buttons or a reply line under the
+/// text. Clicks on them reach their own messages, not `open`.
+pub fn notification_card_with<Msg>(
+    content: &NotificationContent<'_>,
+    style: CardStyle,
+    open: Msg,
+    swipe: Option<fn(f32, f32) -> Msg>,
+    close: Option<Msg>,
+    footer: Option<NotificationFooter<Msg>>,
+) -> Node<Msg> {
     let head = Node::row(
         Row::new(vec![
             Node::label(
@@ -74,27 +130,32 @@ pub fn notification_card<Msg>(
         .with_gap(8.0)
         .with_align(Align::Center),
     );
-    let text = Node::column(
-        Column::new(vec![
-            head,
-            Node::label(
-                Label::new(content.title).with_style(
-                    TextStyle::body()
-                        .with_size(13.0)
-                        .with_weight(FontWeight::Semibold)
-                        .with_ellipsis(true),
-                ),
+    let mut lines = vec![
+        head,
+        Node::label(
+            Label::new(content.title).with_style(
+                TextStyle::body()
+                    .with_size(13.0)
+                    .with_weight(FontWeight::Semibold)
+                    .with_ellipsis(true),
             ),
-            Node::label(
-                Label::new(content.body)
-                    .with_style(TextStyle::body().with_size(13.0))
-                    .wrap(Some(2))
-                    .ellipsis(true)
-                    .secondary(),
-            ),
-        ])
-        .with_gap(if style == CardStyle::Banner { 2.0 } else { 1.0 }),
-    )
+        ),
+        Node::label(
+            Label::new(content.body)
+                .with_style(TextStyle::body().with_size(13.0))
+                .wrap(Some(2))
+                .ellipsis(true)
+                .secondary(),
+        ),
+    ];
+    if let Some(progress) = content.progress {
+        lines.push(progress_bar(progress));
+    }
+    let text = Node::column(Column::new(lines).with_gap(if style == CardStyle::Banner {
+        2.0
+    } else {
+        1.0
+    }))
     .grow(1.0);
     let glyph = Node::icon(
         Icon::new(content.glyph)
@@ -102,12 +163,16 @@ pub fn notification_card<Msg>(
             .with_box_size(44.0)
             .with_color(content.color),
     );
-    let mut panel = PanelBox::new(Node::row(
-        Row::new(vec![glyph, text])
-            .with_gap(12.0)
-            .with_align(Align::Start),
-    ))
-    .with_padding(Insets::xy(14.0, 12.0));
+    let mut row = vec![glyph, text];
+    if let Some(image) = content.image {
+        row.push(image.node(8.0).width_px(IMAGE_SIZE).height_px(IMAGE_SIZE));
+    }
+    let row = Node::row(Row::new(row).with_gap(12.0).with_align(Align::Start)).fill_width();
+    let inner = match footer.map(footer_view) {
+        Some(footer) => Node::column(Column::new(vec![row, footer]).with_gap(10.0)).fill_width(),
+        None => row,
+    };
+    let mut panel = PanelBox::new(inner).with_padding(Insets::xy(14.0, 12.0));
     panel = match style {
         CardStyle::Banner => panel
             .with_radii(Radii::uniform(20.0))
@@ -117,6 +182,9 @@ pub fn notification_card<Msg>(
             .with_background(ColorToken::GlassHi)
             .with_border(ColorToken::Edge),
     };
+    if content.critical {
+        panel = panel.with_border(ColorToken::Error);
+    }
     let mut card = Node::panel_box(panel).fill_width().on_click(open);
     if let Some(swipe) = swipe {
         card = card.on_swipe(swipe);
@@ -134,6 +202,81 @@ pub fn notification_card<Msg>(
         layers.push(close_button(close));
     }
     Node::stack(Stack::new(layers).with_align(Align::Start, Align::Start)).fill_width()
+}
+
+/// A 4px accent bar filled to `percent`.
+fn progress_bar<Msg>(percent: u8) -> Node<Msg> {
+    let percent = f32::from(percent.min(100));
+    let part = |fill: ColorToken, weight: f32| {
+        Node::panel_box(
+            PanelBox::new(Node::column(Column::new(Vec::new())))
+                .with_background(fill)
+                .with_radii(Radii::uniform(2.0)),
+        )
+        .height_px(4.0)
+        .grow(weight.max(0.001))
+    };
+    let bar = Node::row(Row::new(vec![
+        part(ColorToken::Accent, percent),
+        part(ColorToken::Hover, 100.0 - percent),
+    ]))
+    .fill_width();
+    Node::column(Column::new(vec![bar]).with_padding(Insets::new(6.0, 0.0, 2.0, 0.0))).fill_width()
+}
+
+/// Action buttons on one line, or the reply line: the typed text (or the
+/// placeholder) in a field, then Send.
+fn footer_view<Msg>(footer: NotificationFooter<Msg>) -> Node<Msg> {
+    if let Some((typed, placeholder, send)) = footer.reply {
+        let empty = typed.is_empty();
+        let field = Node::panel_box(
+            PanelBox::new(Node::label(
+                Label::new(if empty { placeholder } else { typed })
+                    .with_style(TextStyle::body().with_size(13.0).with_ellipsis(true))
+                    .with_color(if empty {
+                        ColorToken::Text3
+                    } else {
+                        ColorToken::Text
+                    }),
+            ))
+            .with_background(ColorToken::Hover)
+            .with_border(ColorToken::Accent)
+            .with_radii(Radii::uniform(10.0))
+            .with_padding(Insets::xy(10.0, 6.0)),
+        )
+        .grow(1.0);
+        return Node::row(
+            Row::new(vec![field, pill_button(None, "Send", !empty, send)])
+                .with_gap(8.0)
+                .with_align(Align::Center),
+        )
+        .fill_width();
+    }
+    let buttons = footer
+        .actions
+        .into_iter()
+        .map(|(label, msg)| {
+            Node::panel_box(
+                PanelBox::new(Node::label(
+                    Label::new(label)
+                        .with_style(
+                            TextStyle::caption()
+                                .with_size(12.0)
+                                .with_weight(FontWeight::Medium)
+                                .with_align(TextAlign::Center)
+                                .with_ellipsis(true),
+                        )
+                        .align(TextAlign::Center),
+                ))
+                .pressable(PressStyle::Field)
+                .with_radii(Radii::uniform(10.0))
+                .with_padding(Insets::xy(8.0, 6.0)),
+            )
+            .grow(1.0)
+            .on_click(msg)
+        })
+        .collect();
+    Node::row(Row::new(buttons).with_gap(6.0)).fill_width()
 }
 
 /// The ✕ (`.n-x`): a 22px `glass strong` circle with an `edge` ring.

@@ -152,18 +152,18 @@ pub enum Resource {
     Location,
     Background,
     Notifications,
-    ScreenCast,
     Wallpaper,
 }
 
 impl Resource {
-    pub const ALL: [Self; 7] = [
+    /// No screen-sharing entry: every capture is asked about, so nothing
+    /// stores a grant.
+    pub const ALL: [Self; 6] = [
         Self::Location,
         Self::Camera,
         Self::Microphone,
         Self::Background,
         Self::Notifications,
-        Self::ScreenCast,
         Self::Wallpaper,
     ];
 
@@ -175,7 +175,6 @@ impl Resource {
             Self::Location => ("location", "location"),
             Self::Background => ("background", "background"),
             Self::Notifications => ("notifications", "notification"),
-            Self::ScreenCast => ("screencast", "screencast"),
             Self::Wallpaper => ("wallpaper", "wallpaper"),
         }
     }
@@ -187,7 +186,6 @@ impl Resource {
             Self::Location => "Location",
             Self::Background => "Run in background",
             Self::Notifications => "Notifications",
-            Self::ScreenCast => "Screen sharing",
             Self::Wallpaper => "Wallpaper",
         }
     }

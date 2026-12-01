@@ -1,8 +1,10 @@
 //! Windows 11-style Clipboard History popover (`Super+V`).
 //!
-//! Displays up to 25 recent copied text entries received from the compositor
-//! over `crystal_shell_v1`. Clicking an entry (or pressing Enter) puts it on
-//! the clipboard, restores focus to the app underneath, and pastes it.
+//! Displays up to 25 recent copied entries received from the compositor
+//! over `crystal_shell_v1`: text, copied files, and images (with a
+//! thumbnail). Pinned entries stay through Clear all. Clicking an entry (or
+//! pressing Enter) puts it on the clipboard, restores focus to the app
+//! underneath, and pastes it.
 
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
 use crystal_ui::geom::{Insets, Radii};
@@ -11,18 +13,74 @@ use crystal_ui::layout::{Align, Column, PanelBox, PressStyle, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextStyle, TextWrap};
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::{Button, Icon, IconButton, Label, empty_state_with_hint, popover};
+use crystal_ui::widgets::{
+    Button, Icon, IconButton, Label, Thumbnail, empty_state_with_hint, popover,
+};
+use std::sync::Arc;
 
 /// Width of the clipboard history popover's glass card.
 pub const WIDTH: u32 = 340;
 /// Maximum height of the scrollable item list.
 const MAX_LIST_HEIGHT: f32 = 340.0;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a history entry holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Text,
+    Files,
+    Image,
+}
+
+impl Kind {
+    pub fn from_wire(kind: u32) -> Self {
+        match kind {
+            1 => Self::Files,
+            2 => Self::Image,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// Largest thumbnail side accepted from the compositor.
+const MAX_THUMB: u32 = 128;
+
+/// A thumbnail from `clipboard_item`'s premultiplied ARGB bytes.
+pub fn thumbnail(width: u32, height: u32, bytes: &[u8]) -> Option<Arc<Thumbnail>> {
+    if width == 0 || height == 0 || width > MAX_THUMB || height > MAX_THUMB {
+        return None;
+    }
+    if bytes.len() != (width * height * 4) as usize {
+        return None;
+    }
+    let pixels = bytes
+        .chunks_exact(4)
+        .map(|px| u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
+        .collect();
+    let image = crystal_renderer::ArgbImage {
+        width,
+        height,
+        pixels,
+    };
+    Some(Arc::new(Thumbnail::from_image(&image, width, height)))
+}
+
+#[derive(Clone, Debug)]
 pub struct ClipboardItem {
     pub id: u64,
     pub text: String,
     pub pinned: bool,
+    pub kind: Kind,
+    pub thumb: Option<Arc<Thumbnail>>,
+}
+
+impl PartialEq for ClipboardItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.text == other.text
+            && self.pinned == other.pinned
+            && self.kind == other.kind
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +131,15 @@ fn preview_text(raw: &str) -> String {
     out
 }
 
+fn kind_icon(icon: IconName) -> Node<Msg> {
+    Node::icon(
+        Icon::new(icon)
+            .with_size(18.0)
+            .with_box_size(28.0)
+            .with_color(ColorToken::Text2),
+    )
+}
+
 fn item_card(item: &ClipboardItem, selected: bool) -> Node<Msg> {
     let pin_label = if item.pinned { "Unpin" } else { "Pin" };
     let mut pin = IconButton::new(IconName::Star, pin_label).with_size(28.0);
@@ -88,11 +155,25 @@ fn item_card(item: &ClipboardItem, selected: bool) -> Node<Msg> {
         .with_gap(2.0)
         .with_align(Align::Center),
     );
-    let text = Node::label(
+    let label = Node::label(
         Label::new(preview_text(&item.text))
             .with_style(TextStyle::body().with_size(13.0).with_wrap(TextWrap::Word))
             .wrap(Some(3)),
-    )
+    );
+    let lead = match (item.kind, &item.thumb) {
+        (Kind::Image, Some(thumb)) => Some(thumb.node(8.0).width_px(48.0).height_px(48.0)),
+        (Kind::Image, None) => Some(kind_icon(IconName::Image)),
+        (Kind::Files, _) => Some(kind_icon(IconName::File)),
+        (Kind::Text, _) => None,
+    };
+    let text = match lead {
+        Some(lead) => Node::row(
+            Row::new(vec![lead, label.grow(1.0)])
+                .with_gap(10.0)
+                .with_align(Align::Center),
+        ),
+        None => label,
+    }
     .grow(1.0);
     Node::panel_box(
         PanelBox::new(
@@ -171,7 +252,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         empty_state_with_hint(
             IconName::Paste,
             "Nothing here",
-            Some("Copy text with Ctrl+C to see your clipboard history."),
+            Some("Copy text, images, or files with Ctrl+C to see your clipboard history."),
         )
     } else {
         let cards: Vec<_> = state

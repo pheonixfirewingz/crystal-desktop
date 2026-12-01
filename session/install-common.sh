@@ -2,7 +2,7 @@
 # Shared helpers for session/install.sh and session/debug_install.sh.
 # Sourced with cwd at the crystal-desktop workspace root.
 
-CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz crystal-greeter crystal-admin"
+CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz crystal-greeter crystal-admin crystal-capture"
 
 crystal_install_usage() {
     script="$1"
@@ -100,6 +100,9 @@ crystal_install_unlock_pam() {
 crystal_install_system_extras() {
     sudo install -Dm 644 session/crystal.portal /usr/share/xdg-desktop-portal/portals/crystal.portal
     sudo install -Dm 644 session/crystal-portals.conf /usr/share/xdg-desktop-portal/crystal-portals.conf
+    sudo install -Dm 644 session/crystal-capture.portal /usr/share/xdg-desktop-portal/portals/crystal-capture.portal
+    sudo install -Dm 644 session/org.freedesktop.impl.portal.desktop.crystal.capture.service \
+        /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service
     echo "installed the Crystal settings portal backend"
     sudo install -Dm 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true

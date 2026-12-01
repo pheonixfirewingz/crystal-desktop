@@ -279,6 +279,43 @@ pub mod icon {
         canvas.line(p(13.0, 3.0), p(3.0, 13.0), stroke, color);
     }
 
+    /// Playback glyphs on a 16-unit grid: previous (bar and left
+    /// triangle), play (right triangle), pause (two bars), next.
+    pub fn media_previous(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
+        let p = unit(x, y, size);
+        canvas.polygon(
+            &[p(3.0, 3.0), p(5.0, 3.0), p(5.0, 13.0), p(3.0, 13.0)],
+            color,
+        );
+        canvas.polygon(&[p(13.0, 3.0), p(13.0, 13.0), p(5.5, 8.0)], color);
+    }
+
+    pub fn media_next(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
+        let p = unit(x, y, size);
+        canvas.polygon(
+            &[p(11.0, 3.0), p(13.0, 3.0), p(13.0, 13.0), p(11.0, 13.0)],
+            color,
+        );
+        canvas.polygon(&[p(3.0, 3.0), p(10.5, 8.0), p(3.0, 13.0)], color);
+    }
+
+    pub fn media_play(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
+        let p = unit(x, y, size);
+        canvas.polygon(&[p(4.0, 2.5), p(13.0, 8.0), p(4.0, 13.5)], color);
+    }
+
+    pub fn media_pause(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
+        let p = unit(x, y, size);
+        canvas.polygon(
+            &[p(4.0, 3.0), p(7.0, 3.0), p(7.0, 13.0), p(4.0, 13.0)],
+            color,
+        );
+        canvas.polygon(
+            &[p(9.0, 3.0), p(12.0, 3.0), p(12.0, 13.0), p(9.0, 13.0)],
+            color,
+        );
+    }
+
     /// Tiling layout diagram: three tiles (left column + two stacked right tiles).
     pub fn layout_tiling(canvas: &mut Canvas<'_>, x: i32, y: i32, size: u32, color: u32) {
         let s = size as f32 / 24.0;

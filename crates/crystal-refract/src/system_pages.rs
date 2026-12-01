@@ -334,7 +334,6 @@ impl Refract {
                             Resource::Location => IconName::LocationDot,
                             Resource::Background => IconName::Bolt,
                             Resource::Notifications => IconName::Bell,
-                            Resource::ScreenCast => IconName::Display,
                             Resource::Wallpaper => IconName::Image,
                         },
                         record.allowed,
@@ -370,7 +369,6 @@ impl Refract {
                 }
                 Resource::Background => "Apps running in the background or at login.",
                 Resource::Notifications => "Portal notification permissions for sandboxed apps.",
-                Resource::ScreenCast => "Apps allowed to share your screen.",
                 Resource::Wallpaper => "Apps allowed to change your wallpaper.",
             };
             content.push(section(rows, note));

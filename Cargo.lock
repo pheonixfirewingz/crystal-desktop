@@ -54,6 +54,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crystal-capture"
+version = "0.1.0"
+dependencies = [
+ "crystal-config",
+ "crystal-renderer",
+ "crystal-sys",
+ "crystal-ui",
+ "crystal-wayland",
+]
+
+[[package]]
 name = "crystal-comp"
 version = "0.1.0"
 dependencies = [
@@ -148,6 +159,7 @@ dependencies = [
  "crystal-ui",
  "crystal-wayland",
  "png",
+ "serde_json",
 ]
 
 [[package]]

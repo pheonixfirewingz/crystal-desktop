@@ -142,6 +142,194 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
     .semantics(Semantics::role(Role::Toggle).with_checked(on))
 }
 
+/// What a [`media_card`] shows and sends.
+pub struct MediaControls<Msg> {
+    /// "Title — Artist".
+    pub line: String,
+    /// The player's name ("Firefox").
+    pub player: String,
+    pub playing: bool,
+    /// `None` when the player cannot go that way.
+    pub previous: Option<Msg>,
+    pub toggle: Msg,
+    pub next: Option<Msg>,
+}
+
+/// Now-playing card: a music chip, the track line over the player name,
+/// and previous, play/pause, and next buttons.
+pub fn media_card<Msg>(controls: MediaControls<Msg>) -> Node<Msg> {
+    let chip = Node::panel_box(
+        PanelBox::new(Node::icon(
+            Icon::new(IconName::Music)
+                .with_size(14.0)
+                .with_box_size(30.0)
+                .with_color(ColorToken::OnAccent),
+        ))
+        .with_background(ColorToken::Accent)
+        .with_radii(Radii::uniform(15.0)),
+    )
+    .width_px(30.0)
+    .height_px(30.0);
+    let text = Node::column(Column::new(vec![
+        Node::label(
+            Label::new(controls.line).with_style(
+                TextStyle::caption()
+                    .with_size(12.0)
+                    .with_weight(FontWeight::Semibold)
+                    .with_ellipsis(true),
+            ),
+        ),
+        Node::label(
+            Label::new(controls.player)
+                .with_style(TextStyle::caption().with_ellipsis(true))
+                .secondary(),
+        ),
+    ]))
+    .grow(1.0);
+    let button = |icon: IconName, label: &str, msg: Option<Msg>| {
+        let disabled = msg.is_none();
+        let mut button = crate::widgets::IconButton::new(icon, label)
+            .with_icon_size(13.0)
+            .disabled(disabled);
+        if let Some(msg) = msg {
+            button = button.on_click(msg);
+        }
+        Node::icon_button(button)
+    };
+    let (toggle_icon, toggle_label) = if controls.playing {
+        (IconName::Pause, "Pause")
+    } else {
+        (IconName::Play, "Play")
+    };
+    Node::panel_box(
+        PanelBox::new(Node::row(
+            Row::new(vec![
+                chip,
+                text,
+                button(IconName::BackwardStep, "Previous track", controls.previous),
+                button(toggle_icon, toggle_label, Some(controls.toggle)),
+                button(IconName::ForwardStep, "Next track", controls.next),
+            ])
+            .with_gap(6.0)
+            .with_align(Align::Center),
+        ))
+        .with_background(ColorToken::GlassHi)
+        .with_border(ColorToken::Edge)
+        .with_radii(Radii::uniform(14.0))
+        .with_padding(Insets::xy(12.0, 10.0)),
+    )
+    .fill_width()
+}
+
+/// One day in a [`month_grid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonthDay {
+    pub day: u32,
+    pub today: bool,
+    /// Has events: semibold, accent-coloured.
+    pub marked: bool,
+}
+
+/// A month calendar: the title between previous and next buttons, the
+/// weekday initials, then six rows of days (blank before the first and
+/// after the last). Today is an accent disc.
+pub fn month_grid<Msg: Clone>(
+    title: &str,
+    weekdays: [&str; 7],
+    weeks: Vec<[Option<MonthDay>; 7]>,
+    previous: Msg,
+    next: Msg,
+) -> Node<Msg> {
+    let head = Node::row(
+        Row::new(vec![
+            Node::icon_button(
+                crate::widgets::IconButton::new(IconName::ChevronLeft, "Previous month")
+                    .with_icon_size(12.0)
+                    .on_click(previous),
+            ),
+            Node::label(
+                Label::new(title)
+                    .with_style(
+                        TextStyle::body()
+                            .with_size(13.0)
+                            .with_weight(FontWeight::Semibold)
+                            .with_align(crate::text::TextAlign::Center),
+                    )
+                    .align(crate::text::TextAlign::Center),
+            )
+            .grow(1.0),
+            Node::icon_button(
+                crate::widgets::IconButton::new(IconName::ChevronRight, "Next month")
+                    .with_icon_size(12.0)
+                    .on_click(next),
+            ),
+        ])
+        .with_align(Align::Center),
+    )
+    .fill_width();
+    let cell = |child: Node<Msg>| {
+        Node::column(
+            Column::new(vec![child])
+                .with_align(Align::Center)
+                .with_justify(crate::layout::Justify::Center),
+        )
+        .height_px(28.0)
+        .fill_width()
+    };
+    let caption = TextStyle::caption().with_size(11.0).with_tabular(true);
+    let mut cells: Vec<Node<Msg>> = weekdays
+        .iter()
+        .map(|name| cell(Node::label(Label::new(*name).with_style(caption).muted())))
+        .collect();
+    for week in weeks {
+        for day in week {
+            let Some(day) = day else {
+                cells.push(cell(Node::column(Column::new(Vec::new()))));
+                continue;
+            };
+            let mut style = TextStyle::caption().with_size(12.0).with_tabular(true);
+            if day.marked || day.today {
+                style = style.with_weight(FontWeight::Semibold);
+            }
+            let color = match (day.today, day.marked) {
+                (true, _) => ColorToken::OnAccent,
+                (false, true) => ColorToken::Accent,
+                _ => ColorToken::Text,
+            };
+            let label = Node::label(
+                Label::new(day.day.to_string())
+                    .with_style(style)
+                    .with_color(color),
+            );
+            cells.push(cell(if day.today {
+                Node::panel_box(
+                    PanelBox::new(
+                        Node::column(
+                            Column::new(vec![label])
+                                .with_align(Align::Center)
+                                .with_justify(crate::layout::Justify::Center),
+                        )
+                        .width_px(26.0)
+                        .height_px(26.0),
+                    )
+                    .with_background(ColorToken::Accent)
+                    .with_radii(Radii::uniform(13.0)),
+                )
+            } else {
+                label
+            }));
+        }
+    }
+    Node::column(
+        Column::new(vec![
+            head,
+            Node::grid(Grid::fixed(7, cells).with_gap(2.0)).fill_width(),
+        ])
+        .with_gap(6.0),
+    )
+    .fill_width()
+}
+
 /// A slider row (`.slider-row`): a 16px `text 2` icon, then the slider.
 pub fn slider_row<Msg>(icon: IconName, slider: Slider<Msg>) -> Node<Msg> {
     Node::row(

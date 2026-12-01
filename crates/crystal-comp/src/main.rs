@@ -1239,41 +1239,24 @@ fn provisional_wallpaper_luma(configured: &str) -> Option<f32> {
 /// Writes a raw XRGB8888 capture (8-byte LE width/height header + pixel bytes)
 /// for `crystal-shell`'s Screenshot and ScreenCast portals. The destination
 /// path must live inside `XDG_RUNTIME_DIR`.
-fn write_shell_capture(
-    path: &std::path::Path,
+/// Writes one frame for `crystal-capture` into its file from offset 0:
+/// `[width: u32][height: u32]` then the pixels, little-endian.
+fn write_capture(
+    fd: crystal_sys::fd::OwnedFd,
     pixels: &[u32],
     width: u32,
     height: u32,
 ) -> std::io::Result<()> {
-    use std::io::Write;
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "XDG_RUNTIME_DIR unset")
-        })?;
-    if !path.starts_with(&runtime_dir)
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "capture path must be inside XDG_RUNTIME_DIR",
-        ));
-    }
-    let tmp = path.with_extension("tmp");
-    let file = std::fs::File::create(&tmp)?;
-    let _ = crystal_sys::fs::set_mode(&tmp, 0o600);
-    let mut writer = std::io::BufWriter::new(file);
+    use std::io::{Seek, Write};
+    let mut file = std::fs::File::from(fd);
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
     writer.write_all(&width.to_le_bytes())?;
     writer.write_all(&height.to_le_bytes())?;
     for &pixel in pixels {
         writer.write_all(&pixel.to_le_bytes())?;
     }
-    writer.flush()?;
-    drop(writer);
-    std::fs::rename(&tmp, path)
+    writer.flush()
 }
 
 /// Runs the desktop on `backend` until it closes. The loop sleeps in one
@@ -1487,6 +1470,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         None => InputScript::default(),
     };
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
+    // Where the pointer is while locked, for the lock screen's media buttons.
+    let mut lock_pointer = (0.0_f64, 0.0_f64);
     lock_screen.set_xkb_config(
         &config.current().keyboard_layout,
         &config.current().keyboard_variant,
@@ -1621,6 +1606,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_lock_screen(lock_screen.view());
             surfaces_changed = true;
         }
+        if let Some((media, lines)) = inner.take_lock_info() {
+            lock_screen.set_info(&media, &lines);
+            if lock_screen.is_active() {
+                desktop.set_lock_screen(lock_screen.view());
+                surfaces_changed = true;
+            }
+        }
         if lock_screen.poll_auth() {
             desktop.set_lock_screen(lock_screen.view());
             surfaces_changed = true;
@@ -1635,6 +1627,16 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             match crystal_sys::process::spawn(&mut command) {
                 Ok(child) => launched.push(with_exit_notifier(child)),
                 Err(error) => eprintln!("failed to launch terminal for Super+Q/T: {error}"),
+            }
+        }
+        if inner.take_capture_launch() {
+            // The compositor gives it pixels only if it is the root-owned
+            // install beside this one.
+            let mut command = Command::new(sibling_executable("crystal-capture"));
+            command.envs(client_env(&inner));
+            match crystal_sys::process::spawn(&mut command) {
+                Ok(child) => launched.push(with_exit_notifier(child)),
+                Err(error) => eprintln!("failed to launch crystal-capture for Print: {error}"),
             }
         }
         if inner.take_files_request() {
@@ -1666,8 +1668,24 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             if lock_screen.is_active() {
                 match event {
                     InputEvent::Close => running = false,
+                    // Volume, brightness, and playback keys still work.
+                    InputEvent::Key { key, pressed }
+                        if u16::try_from(key)
+                            .is_ok_and(|key| crystal_sys::input::MEDIA_KEYS.contains(&key)) =>
+                    {
+                        if pressed {
+                            inner.shell_media_key(key);
+                        }
+                    }
                     InputEvent::Key { key, pressed } if lock_screen.handle_key(key, pressed) => {
                         desktop.set_lock_screen(lock_screen.view());
+                    }
+                    InputEvent::PointerMotion { x, y } => lock_pointer = (x, y),
+                    InputEvent::PointerButton { pressed: true, .. } => {
+                        if let Some(key) = desktop.lock_media_key_at(lock_pointer.0, lock_pointer.1)
+                        {
+                            inner.shell_media_key(key);
+                        }
                     }
                     _ => {}
                 }
@@ -2007,20 +2025,15 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 let requests = inner.take_capture_requests();
                 let (width, height) = backend.size();
                 let pixels = backend.framebuffer();
-                for (id, path_str) in requests {
-                    let status = match write_shell_capture(
-                        std::path::Path::new(&path_str),
-                        pixels,
-                        width,
-                        height,
-                    ) {
+                for request in requests {
+                    let status = match write_capture(request.fd, pixels, width, height) {
                         Ok(()) => 0,
                         Err(error) => {
-                            eprintln!("crystal-comp: shell capture failed: {error}");
+                            eprintln!("crystal-comp: capture failed: {error}");
                             1
                         }
                     };
-                    inner.complete_capture(id, width, height, status);
+                    inner.complete_capture(request.client, request.id, width, height, status);
                 }
             }
             if transition.is_fading() && !backend.frame_pending() && backend.output_active() {

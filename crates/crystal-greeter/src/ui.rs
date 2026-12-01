@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DAEMON: u32 = 1;
+const SETUP: u32 = 2;
 const CARD_WIDTH: f32 = 400.0;
 const AVATAR: f32 = 72.0;
 
@@ -43,6 +44,15 @@ pub enum Msg {
     FieldPress(Point),
     FieldDrag(Point),
     Noop,
+    /// First-run setup: a row of the current step's list, Next, Back,
+    /// a privacy switch, a press in field `n`, Wi-Fi.
+    SetupPick(usize),
+    SetupNext,
+    SetupBack,
+    SetupPrivacy(&'static str),
+    SetupPress(usize, Point),
+    SetupJoin,
+    SetupScan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +180,8 @@ pub struct Greeter {
     clock: (String, String),
     next_minute: Option<Instant>,
     focused: bool,
+    /// The first-run assistant, while the computer has no account yet.
+    setup: Option<crate::setup::Setup>,
 }
 
 fn format_time(hour: u32, minute: u32, clock_24h: bool) -> String {
@@ -322,6 +334,31 @@ impl Greeter {
             clock,
             next_minute,
             focused: true,
+            setup: None,
+        }
+    }
+
+    /// Re-reads the people who can log in (after setup made the first).
+    fn reload_people(&mut self) {
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        self.people = config::people(&read("/etc/passwd"), &read("/etc/login.defs"));
+        self.avatars = self
+            .people
+            .iter()
+            .map(|person| {
+                person
+                    .avatar
+                    .as_deref()
+                    .and_then(|path| Thumbnail::load_square_png(path, 2 * AVATAR as u32).ok())
+            })
+            .collect();
+    }
+
+    fn setup_send(daemon: &mut Option<UnixStream>, fields: &[&str]) {
+        if let Some(stream) = daemon
+            && wire::send(stream, fields).is_err()
+        {
+            *daemon = None;
         }
     }
 
@@ -418,7 +455,26 @@ impl Greeter {
     fn daemon_message(&mut self, message: &[String]) {
         let fields: Vec<&str> = message.iter().map(String::as_str).collect();
         match fields.as_slice() {
-            ["mode", mode] => self.switching = *mode == "switch",
+            ["mode", mode] => {
+                self.switching = *mode == "switch";
+                if *mode == "setup" && self.setup.is_none() {
+                    self.setup = crate::setup::Setup::new().ok();
+                }
+            }
+            ["setup-done", user] => {
+                self.setup = None;
+                self.reload_people();
+                if let Some(index) = self.people.iter().position(|p| p.user == *user) {
+                    self.selected = index;
+                }
+                self.message = Some(("Welcome! Log in with your new password.".into(), false));
+                self.reset_field(true);
+            }
+            ["setup-failed", reason] => {
+                if let Some(setup) = &mut self.setup {
+                    setup.failed(reason);
+                }
+            }
             ["last", user, session] => {
                 if let Some(index) = self.people.iter().position(|p| p.user == *user) {
                     self.selected = index;
@@ -818,8 +874,12 @@ impl App for Greeter {
             .with_radii(Radii::uniform(20.0))
             .with_padding(Insets::xy(28.0, 14.0)),
         );
+        let card = match &self.setup {
+            Some(setup) => setup.view(),
+            None => self.card(),
+        };
         let middle = Node::column(
-            Column::new(vec![clock, self.card()])
+            Column::new(vec![clock, card])
                 .with_gap(24.0)
                 .with_align(Align::Center)
                 .with_justify(Justify::Center),
@@ -877,6 +937,21 @@ impl App for Greeter {
 
     fn update(&mut self, msg: Msg, cx: &mut UpdateCx) -> Redraw {
         self.caps_lock = cx.modifiers().caps_lock;
+        if let Some(setup) = &mut self.setup
+            && matches!(
+                msg,
+                Msg::SetupPick(_)
+                    | Msg::SetupNext
+                    | Msg::SetupBack
+                    | Msg::SetupPrivacy(_)
+                    | Msg::SetupPress(..)
+                    | Msg::SetupJoin
+                    | Msg::SetupScan
+            )
+        {
+            let daemon = &mut self.daemon;
+            return setup.update(&msg, &mut |fields| Self::setup_send(daemon, fields));
+        }
         match msg {
             Msg::Person(index) => self.select(index),
             Msg::Session(index) => {
@@ -930,7 +1005,14 @@ impl App for Greeter {
                 };
                 return self.field.pointer(event, cx.modifiers().shift);
             }
-            Msg::Noop => return Redraw::None,
+            Msg::Noop
+            | Msg::SetupPick(_)
+            | Msg::SetupNext
+            | Msg::SetupBack
+            | Msg::SetupPrivacy(_)
+            | Msg::SetupPress(..)
+            | Msg::SetupJoin
+            | Msg::SetupScan => return Redraw::None,
         }
         Redraw::View
     }
@@ -981,6 +1063,10 @@ impl App for Greeter {
         if !key.pressed {
             return caps_changed.then_some(Redraw::View);
         }
+        if let Some(setup) = &mut self.setup {
+            let daemon = &mut self.daemon;
+            return Some(setup.key(key, cx, &mut |fields| Self::setup_send(daemon, fields)));
+        }
         match key.key {
             Key::Enter => Some(self.update(Msg::Submit, cx)),
             Key::Escape => {
@@ -1005,6 +1091,9 @@ impl App for Greeter {
     }
 
     fn on_clipboard(&mut self, text: String, _: &mut UpdateCx) -> Redraw {
+        if let Some(setup) = &mut self.setup {
+            return setup.paste(&text);
+        }
         self.field.paste(&text).redraw()
     }
 
@@ -1013,10 +1102,19 @@ impl App for Greeter {
         if let Some(stream) = &self.daemon {
             sources.push(Source::new(DAEMON, stream.as_fd()));
         }
+        if let Some(setup) = &self.setup {
+            sources.push(Source::new(SETUP, setup.fd()));
+        }
         sources
     }
 
     fn on_source(&mut self, id: u32, _: &mut UpdateCx) -> Redraw {
+        if id == SETUP {
+            return self
+                .setup
+                .as_mut()
+                .map_or(Redraw::None, crate::setup::Setup::collect);
+        }
         if id != DAEMON {
             return Redraw::None;
         }

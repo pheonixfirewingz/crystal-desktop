@@ -15,6 +15,7 @@ members = [
     "crates/crystal-comp",
     "crates/crystal-greeter",
     "crates/crystal-admin",
+    "crates/crystal-capture",
     "crates/crystal-acceptance",
 ]
 resolver = "3"

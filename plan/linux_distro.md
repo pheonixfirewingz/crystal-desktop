@@ -32,9 +32,12 @@ crash reports; disk password changes; GPU names; file types.
 | `vulkan-icd-loader` | GPU composition (loaded at runtime) |
 | `vulkan-intel` / `vulkan-radeon` / `nvidia-utils` | The GPU's Vulkan driver. Pick by the detected GPU. Without one, Crystal renders in software |
 | `polkit` | Admin actions through `pkexec /usr/lib/crystal/crystal-admin` |
-| `xdg-desktop-portal` | Portal frontend; `crystal-shell` is the backend |
+| `xdg-desktop-portal` | Portal frontend; `crystal-shell` is the backend, and `crystal-capture` for Screenshot and ScreenCast |
 | `xdg-desktop-portal-gtk` | Portal fallback for interfaces Crystal does not serve yet (app chooser) |
 | `xdg-utils` | `xdg-open` for links and files |
+| `ffmpeg` | Encoder for `crystal-capture --record`. Without it, recording is unavailable |
+| `curl` | The Today view's weather (Open-Meteo over HTTPS; Crystal has no TLS of its own). Only used when weather is turned on |
+| `evolution-data-server` | Calendar agenda in Today (GNOME Calendar, Evolution, and CalDAV accounts). Optional: Evolution's local `.ics` files are read without it |
 
 ### Fonts and themes
 
@@ -116,7 +119,13 @@ Do not enable `NetworkManager-wait-online.service`.
 - PAM services `crystal-greeter`, `crystal-greeter-greeter`,
   `crystal-greeter-autologin`, `crystal-lock`, `crystal-fingerprint`
 - `crystal-greeter` sysusers, tmpfiles and systemd unit
-- `/usr/share/xdg-desktop-portal/{portals/crystal.portal,crystal-portals.conf}`
+- `/usr/share/xdg-desktop-portal/{portals/crystal.portal,portals/crystal-capture.portal,crystal-portals.conf}`
+  and `/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service`
+- `/usr/lib/crystal/crystal-capture` must stay root-owned: the compositor
+  offers `crystal_capture_v1` (screen pixels) to no other executable
+- `/var/lib/crystal-greeter/setup-done`: written once first-run setup has
+  made the first account (the greeter offers setup only while no person's
+  account exists and this file is missing)
 - `/etc/udev/rules.d/90-crystal-power.rules`: lets the `video` group write
   backlight, charge limit, suspend, and the power mode (the ACPI
   `platform_profile` and each CPU's `energy_performance_preference`), which

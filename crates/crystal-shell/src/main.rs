@@ -10,11 +10,13 @@
 //! popover or the banner moves.
 
 use crystal_ui::apps;
+mod calendar;
 mod clipboard;
 mod crash;
 mod geo_agent;
 mod keyring;
 mod location;
+mod media;
 mod menu;
 mod notify;
 mod osd;
@@ -25,6 +27,7 @@ mod quick;
 mod radios;
 mod recent;
 mod search;
+mod session_end;
 mod start;
 mod status;
 mod taskbar;
@@ -81,14 +84,14 @@ pub mod protocol {
     pub const SHELL_REQ_CLIPBOARD_CLEAR: u16 = 18;
     pub const SHELL_REQ_LOCK: u16 = 19;
     pub const SHELL_REQ_SET_PORTAL_INHIBIT: u16 = 20;
-    pub const SHELL_REQ_REQUEST_CAPTURE: u16 = 21;
-    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 22;
-    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 23;
-    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 24;
-    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 25;
-    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 26;
-    pub const SHELL_REQ_SET_PIP: u16 = 27;
-    pub const SHELL_REQ_SNAP_WINDOW: u16 = 28;
+    pub const SHELL_REQ_REGISTER_SHORTCUT: u16 = 21;
+    pub const SHELL_REQ_UNREGISTER_SHORTCUT: u16 = 22;
+    pub const SHELL_REQ_OPEN_OVERVIEW: u16 = 23;
+    pub const SHELL_REQ_SHOW_DESKTOP: u16 = 24;
+    pub const SHELL_REQ_SET_ALWAYS_ON_TOP: u16 = 25;
+    pub const SHELL_REQ_SET_PIP: u16 = 26;
+    pub const SHELL_REQ_SNAP_WINDOW: u16 = 27;
+    pub const SHELL_REQ_SET_LOCK_INFO: u16 = 28;
 
     pub const SHELL_EVT_WINDOWS_CLEAR: u16 = 0;
     pub const SHELL_EVT_WINDOW: u16 = 1;
@@ -102,10 +105,9 @@ pub mod protocol {
     pub const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
     /// Which accessibility consumers read windows (I8 reading indicator).
     pub const SHELL_EVT_A11Y_READING: u16 = 10;
-    pub const SHELL_EVT_CAPTURE_DONE: u16 = 11;
-    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 12;
-    pub const SHELL_EVT_SYSTEM_BELL: u16 = 13;
-    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 14;
+    pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
+    pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
+    pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -129,7 +131,6 @@ pub mod protocol {
         (SHELL_REQ_CLIPBOARD_CLEAR, "clipboard_clear"),
         (SHELL_REQ_LOCK, "lock"),
         (SHELL_REQ_SET_PORTAL_INHIBIT, "set_portal_inhibit"),
-        (SHELL_REQ_REQUEST_CAPTURE, "request_capture"),
         (SHELL_REQ_REGISTER_SHORTCUT, "register_shortcut"),
         (SHELL_REQ_UNREGISTER_SHORTCUT, "unregister_shortcut"),
         (SHELL_REQ_OPEN_OVERVIEW, "open_overview"),
@@ -137,6 +138,7 @@ pub mod protocol {
         (SHELL_REQ_SET_ALWAYS_ON_TOP, "set_always_on_top"),
         (SHELL_REQ_SET_PIP, "set_pip"),
         (SHELL_REQ_SNAP_WINDOW, "snap_window"),
+        (SHELL_REQ_SET_LOCK_INFO, "set_lock_info"),
     ];
     pub const SHELL_EVENTS: &[(u16, &str)] = &[
         (SHELL_EVT_WINDOWS_CLEAR, "windows_clear"),
@@ -150,7 +152,6 @@ pub mod protocol {
         (SHELL_EVT_MEDIA_KEY, "media_key"),
         (SHELL_EVT_WALLPAPER_LUMA, "wallpaper_luma"),
         (SHELL_EVT_A11Y_READING, "a11y_reading"),
-        (SHELL_EVT_CAPTURE_DONE, "capture_done"),
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
         (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
@@ -259,6 +260,8 @@ const SOURCE_LOCATION: u32 = 12;
 const SOURCE_GEO_AGENT: u32 = 13;
 const SOURCE_CRASH: u32 = 14;
 const SOURCE_CRASH_REPORT: u32 = 15;
+const SOURCE_MEDIA: u32 = 16;
+const SOURCE_TODAY: u32 = 17;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
@@ -356,6 +359,23 @@ pub enum Msg {
     Collapse(String),
     ClearApp(String),
     ClearAll,
+    /// The centre's tabs: notifications (`false`) or Today (`true`).
+    CentreTab(bool),
+    /// The Today calendar's previous (`false`) and next month buttons.
+    MonthStep(bool),
+    /// Starts a timer of so many minutes, or cancels it.
+    Timer(Option<u32>),
+    /// Turns the alarm on or off (`None`) or moves it by minutes.
+    Alarm(Option<i32>),
+    /// The end-session dialog's buttons.
+    EndSession(session_end::EndMsg),
+    /// A playback command for the current media player.
+    Media(media::Command),
+    /// A notification's action button, by index into its actions.
+    NotificationAction(u32, usize),
+    /// Starts an inline reply to a notification; sends the typed reply.
+    ReplyStart(u32),
+    ReplySend,
     /// Clipboard history actions (`Super+V`).
     ClipboardPaste(u64),
     ClipboardPin(u64, bool),
@@ -521,11 +541,20 @@ pub struct Shell {
     /// XDG Desktop Portal backend (Settings, FileChooser, OpenURI, Notification,
     /// Inhibit, GlobalShortcuts, Screenshot, ScreenCast).
     portal: Option<portal::Portal>,
+    /// The end-session dialog, while something blocks logging out,
+    /// restarting, or shutting down.
+    end_session: Option<session_end::EndSession>,
+    /// The Today view's calendar, agenda, weather, and timer.
+    pub today: Option<calendar::Today>,
+    /// The day the alarm last rang (days since the epoch).
+    alarm_rang: Option<i64>,
+    /// MPRIS players (`None` without a session bus, and in goldens).
+    pub media: Option<media::Media>,
     /// Graphical Polkit authentication agent (`org.freedesktop.PolicyKit1`).
     polkit: Option<polkit::PolkitAgent>,
     /// Active Polkit authentication modal (takes priority over portal dialogs).
     polkit_modal: Option<polkit::PolkitModal>,
-    /// Active portal modal dialog (FileChooser or ScreenCast confirmation).
+    /// Active portal modal dialog (FileChooser, capture confirmation, ...).
     portal_dialog: Option<portal::PortalDialog>,
     /// Whether `MODAL` overlay surface is currently open.
     modal_mapped: bool,
@@ -614,6 +643,14 @@ pub struct Shell {
     notification_waker: Arc<crystal_sys::poll::Waker>,
     notification_filter: Arc<crystal_ui::dbus::NotificationFilter>,
     notification_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    /// Answers (actions, replies, closes) for the notification service.
+    notification_outbox: Option<Arc<crystal_ui::dbus::NotificationOutbox>>,
+    /// The notification history JSON last saved.
+    history_saved: Option<String>,
+    /// Whether the history is saved at all (off for goldens).
+    save_history: bool,
+    /// The lock screen's media and notification lines last sent.
+    lock_info_sent: Option<(String, String)>,
     children: Vec<(std::process::Child, Option<OwnedFd>)>,
     /// Crashed apps from the core dump store, and Crystal crash reports.
     crashes: crash::Crashes,
@@ -965,6 +1002,7 @@ impl Shell {
         cx.set_motion_policy(self.motion_policy());
         cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
+        self.sync_lock_info(cx);
         self.sync_config_error(cx);
         if self.panel() == Some(Panel::Centre) {
             cx.invalidate_surface(CENTRE, Redraw::View);
@@ -1118,6 +1156,9 @@ impl Shell {
     }
 
     fn set_panel(&mut self, panel: Option<Panel>, cx: &mut UpdateCx) {
+        if panel != Some(Panel::Centre) {
+            self.notifications.replying = None;
+        }
         let now = Instant::now();
         let duration = if self.animations() {
             POPOVER_DURATION
@@ -1202,6 +1243,12 @@ impl Shell {
         if notifications.banner.is_some() {
             notifications.banner = None;
             self.banner_fade = Fade::settled(0.0);
+        }
+        if let Some(today) = &mut self.today {
+            today.reset_month();
+        }
+        if self.notifications.today_tab {
+            self.refresh_today();
         }
         cx.invalidate_surface(CENTRE, Redraw::View);
         self.invalidate_chrome(cx);
@@ -1289,7 +1336,8 @@ impl Shell {
             .is_some_and(|banner| banner.hovered && !banner.leaving);
         self.notifications.banner = Some(Banner {
             id,
-            deadline: (!hovered).then(|| now + self.banner_time()),
+            // A critical notification stays until the user dismisses it.
+            deadline: (!hovered && !self.is_critical(id)).then(|| now + self.banner_time()),
             hovered,
             leaving: false,
         });
@@ -1324,6 +1372,19 @@ impl Shell {
         }
         banner.leaving = true;
         banner.deadline = None;
+        let id = banner.id;
+        if self
+            .notifications
+            .get(id)
+            .is_some_and(|notification| notification.rich.transient)
+            && let Some(notification) = self.notifications.remove(id)
+        {
+            self.answer(
+                &notification,
+                crystal_ui::dbus::NotificationReply::Closed { id, reason: 1 },
+            );
+            self.invalidate_chrome(cx);
+        }
         self.banner_fade.retarget(0.0, now, duration);
         self.animate(now, cx);
     }
@@ -1390,6 +1451,12 @@ impl Shell {
 
     /// A volume, microphone, or brightness key the compositor forwarded.
     fn on_media_key(&mut self, key: u32, cx: &mut UpdateCx) {
+        if let Some(command) = media::Command::from_key(key) {
+            if let Some(media) = &mut self.media {
+                media.send(command);
+            }
+            return;
+        }
         let (kind, level, muted) = match key {
             osd::KEY_MUTE | osd::KEY_VOLUME_DOWN | osd::KEY_VOLUME_UP => self.volume_key(key),
             osd::KEY_MIC_MUTE => self.microphone_key(),
@@ -1594,18 +1661,30 @@ impl Shell {
         let mut changed = false;
         for event in events {
             match event {
-                crystal_ui::dbus::NotificationEvent::Show {
-                    id,
-                    app,
-                    summary,
-                    body,
-                    ..
-                } => {
-                    let (app, app_name) = notify::resolve_app(&self.apps, &app);
+                crystal_ui::dbus::NotificationEvent::Show(mut incoming) => {
+                    let rich = notify::Rich::from_bus(&mut incoming);
+                    let crystal_ui::dbus::IncomingNotification {
+                        id,
+                        app,
+                        desktop_entry,
+                        summary,
+                        body,
+                        ..
+                    } = *incoming;
+                    // The `desktop-entry` hint names the app better than
+                    // `app_name` does.
+                    let (app, app_name) = match notify::resolve_app(&self.apps, &desktop_entry) {
+                        (key, name) if !desktop_entry.is_empty() && key != "system" => {
+                            (key, if app.trim().is_empty() { name } else { app })
+                        }
+                        _ => notify::resolve_app(&self.apps, &app),
+                    };
                     if !self.config.current().notifications.allowed(&app) {
                         continue;
                     }
+                    let urgency = rich.urgency;
                     let notification = Notification {
+                        rich,
                         id,
                         app,
                         app_name,
@@ -1614,7 +1693,10 @@ impl Shell {
                         at: now,
                     };
                     let unread = self.panel() != Some(Panel::Centre);
-                    if self.notifications.push(notification, unread) {
+                    // Low urgency goes to the centre quietly.
+                    if self.notifications.push(notification, unread)
+                        && urgency != crystal_ui::dbus::Urgency::Low
+                    {
                         newest = Some(id);
                     }
                     changed = true;
@@ -1630,10 +1712,250 @@ impl Shell {
         self.after_list_change(cx);
         if let Some(id) = newest
             && self.panel() != Some(Panel::Centre)
-            && !self.quick().do_not_disturb
+            && (!self.quick().do_not_disturb || self.is_critical(id))
         {
             self.show_banner(id, cx);
         }
+    }
+
+    /// The player shown in Quick Settings, the centre, and the lock screen.
+    pub fn now_playing(&self) -> Option<&media::Player> {
+        self.media.as_ref().and_then(media::Media::current)
+    }
+
+    /// The media card for the current player, if any.
+    pub fn media_card(&self) -> Option<Node<Msg>> {
+        let player = self.now_playing()?;
+        Some(crystal_ui::widgets::media_card(
+            crystal_ui::widgets::MediaControls {
+                line: player.line(),
+                player: player.identity.clone(),
+                playing: player.status == media::Status::Playing,
+                previous: (player.can_control && player.can_previous)
+                    .then_some(Msg::Media(media::Command::Previous)),
+                toggle: Msg::Media(media::Command::PlayPause),
+                next: (player.can_control && player.can_next)
+                    .then_some(Msg::Media(media::Command::Next)),
+            },
+        ))
+    }
+
+    /// Redraws what shows the player.
+    fn after_media_change(&mut self, cx: &mut UpdateCx) {
+        match self.panel() {
+            Some(Panel::Quick) => cx.invalidate_surface(QUICK, Redraw::View),
+            Some(Panel::Centre) => cx.invalidate_surface(CENTRE, Redraw::View),
+            _ => {}
+        }
+        self.sync_lock_info(cx);
+    }
+
+    /// Tells the compositor what the lock screen may show: the track
+    /// playing, and notifications as Refract › Notifications allows (off,
+    /// a count, or previews).
+    fn sync_lock_info(&mut self, cx: &mut UpdateCx) {
+        let media = self
+            .now_playing()
+            .map(|player| {
+                let mark = if player.status == media::Status::Playing {
+                    '\u{1}'
+                } else {
+                    '\u{2}'
+                };
+                format!("{mark}{}", player.line())
+            })
+            .unwrap_or_default();
+        let mode = self
+            .config
+            .current()
+            .preference("lock_notifications", "count")
+            .to_owned();
+        let lines = notify::lock_lines(&self.notifications.list, &mode);
+        let info = (media, lines);
+        if self.lock_info_sent.as_ref() == Some(&info) {
+            return;
+        }
+        self.request(
+            cx,
+            protocol::SHELL_REQ_SET_LOCK_INFO,
+            vec![WireArg::Str(info.0.clone()), WireArg::Str(info.1.clone())],
+        );
+        self.lock_info_sent = Some(info);
+    }
+
+    /// Reads the agenda and weather for the Today view when stale.
+    fn refresh_today(&mut self) {
+        if self.deterministic {
+            return;
+        }
+        let config = self.config.current();
+        let weather_place = (config.preference("weather", "off") == "on")
+            .then(|| {
+                let place = config.preference("night_light_location", "");
+                if !place.is_empty() {
+                    return Some(place.to_owned());
+                }
+                let zone = crystal_config::timezone_name()?;
+                let table = crystal_config::zone_table()?;
+                crystal_config::zone_coordinates(&table, &zone)
+                    .map(|(lat, lon)| location::rounded(lat, lon))
+            })
+            .flatten();
+        if let Some(today) = &mut self.today {
+            today.refresh(weather_place);
+        }
+    }
+
+    /// Rings the alarm once on its minute.
+    fn check_alarm(&mut self, cx: &mut UpdateCx) {
+        let config = self.config.current();
+        if config.preference("alarm", "off") != "on" {
+            return;
+        }
+        let Some((hour, minute)) = calendar::parse_alarm(config.preference("alarm_time", ""))
+        else {
+            return;
+        };
+        let Some(now) = crystal_sys::time::local_time() else {
+            return;
+        };
+        let day = calendar::days_from_civil(now.year, now.month, now.day);
+        if (now.hour, now.minute) != (hour, minute) || self.alarm_rang == Some(day) {
+            return;
+        }
+        self.alarm_rang = Some(day);
+        let h24 = config.preference("clock_24h", "on") == "on";
+        let time = calendar::clock_text(i64::from(hour * 3600 + minute * 60), 0, h24);
+        self.ring(notify::ALARM, "Alarm".into(), format!("It is {time}."), cx);
+    }
+
+    /// A timer or alarm notification: critical, so it shows through Do not
+    /// disturb and stays until dismissed, with the alert sound.
+    fn ring(&mut self, id: u32, summary: String, body: String, cx: &mut UpdateCx) {
+        self.notifications.remove(id);
+        self.post(
+            Notification {
+                rich: notify::Rich {
+                    urgency: crystal_ui::dbus::Urgency::Critical,
+                    ..notify::Rich::default()
+                },
+                id,
+                app: "system".into(),
+                app_name: "Clock".into(),
+                summary,
+                body,
+                at: Instant::now(),
+            },
+            cx,
+        );
+    }
+
+    fn is_critical(&self, id: u32) -> bool {
+        self.notifications
+            .get(id)
+            .is_some_and(|notification| notification.rich.critical())
+    }
+
+    /// Tells a notification's sender what the user did with it.
+    fn answer(&self, notification: &Notification, reply: crystal_ui::dbus::NotificationReply) {
+        match &notification.rich.origin {
+            notify::Origin::Bus => {
+                if let Some(outbox) = &self.notification_outbox {
+                    outbox.send(reply);
+                }
+            }
+            notify::Origin::Portal { app_id, id } => {
+                if let (crystal_ui::dbus::NotificationReply::Action { key, .. }, Some(portal)) =
+                    (reply, &self.portal)
+                {
+                    portal.notification_action(app_id.clone(), id.clone(), key);
+                }
+            }
+            notify::Origin::Shell | notify::Origin::Restored => {}
+        }
+    }
+
+    /// Removes notifications the user dismissed, telling their senders.
+    fn dismiss(&mut self, ids: Vec<u32>, cx: &mut UpdateCx) {
+        for id in ids {
+            if let Some(notification) = self.notifications.remove(id) {
+                self.answer(
+                    &notification,
+                    crystal_ui::dbus::NotificationReply::Closed { id, reason: 2 },
+                );
+            }
+        }
+        self.after_list_change(cx);
+    }
+
+    /// Runs a notification's action: the sender hears it, and the
+    /// notification goes unless it is resident.
+    fn invoke_action(&mut self, id: u32, key: String, cx: &mut UpdateCx) {
+        let Some(notification) = self.notifications.get(id).cloned() else {
+            return;
+        };
+        self.answer(
+            &notification,
+            crystal_ui::dbus::NotificationReply::Action { id, key },
+        );
+        if !notification.rich.resident {
+            self.dismiss(vec![id], cx);
+        }
+        self.close_all(cx);
+    }
+
+    /// Sends the typed inline reply and ends replying.
+    fn send_reply(&mut self, cx: &mut UpdateCx) {
+        let Some((id, text)) = self.notifications.replying.take() else {
+            return;
+        };
+        let text = text.trim().to_owned();
+        if let Some(notification) = self.notifications.get(id).cloned()
+            && !text.is_empty()
+        {
+            self.answer(
+                &notification,
+                crystal_ui::dbus::NotificationReply::Replied { id, text },
+            );
+            if !notification.rich.resident {
+                self.dismiss(vec![id], cx);
+                return;
+            }
+        }
+        self.after_list_change(cx);
+    }
+
+    /// Keys while an inline reply is typed in the centre.
+    fn on_reply_key(&mut self, key: &KeyEvent, cx: &mut UpdateCx) {
+        let Some((_, text)) = self.notifications.replying.as_mut() else {
+            return;
+        };
+        match key.key {
+            Key::Escape => {
+                self.notifications.replying = None;
+                self.sync_panel(cx, false);
+            }
+            Key::Enter => {
+                self.send_reply(cx);
+                return;
+            }
+            Key::Backspace => {
+                text.pop();
+            }
+            Key::Raw(47) if key.modifiers.ctrl => {
+                cx.request_clipboard();
+                return;
+            }
+            _ => {
+                if let Some(ch) = key.text
+                    && !ch.is_control()
+                    && text.chars().count() < notify::MAX_REPLY
+                {
+                    text.push(ch);
+                }
+            }
+        }
+        cx.invalidate_surface(CENTRE, Redraw::View);
     }
 
     /// Stores where the computer is for Night Light's sunset schedule and,
@@ -1678,6 +2000,7 @@ impl Shell {
         self.notifications.remove(notify::LOCATION_ASKED);
         self.post(
             Notification {
+                rich: notify::Rich::default(),
                 id: notify::LOCATION_ASKED,
                 app: "crystal.refract".into(),
                 app_name: "Settings".into(),
@@ -1706,6 +2029,7 @@ impl Shell {
         self.notifications.remove(notify::THUNDERBOLT);
         self.post(
             Notification {
+                rich: notify::Rich::default(),
                 id: notify::THUNDERBOLT,
                 app: "crystal.refract".into(),
                 app_name: "Settings".into(),
@@ -1774,6 +2098,7 @@ impl Shell {
             };
             self.post(
                 Notification {
+                    rich: notify::Rich::default(),
                     id,
                     app: key,
                     app_name,
@@ -1792,7 +2117,7 @@ impl Shell {
         let centre = self.panel() == Some(Panel::Centre);
         self.notifications.push(notification, !centre);
         self.after_list_change(cx);
-        if !centre && !self.quick().do_not_disturb {
+        if !centre && (!self.quick().do_not_disturb || self.is_critical(id)) {
             self.show_banner(id, cx);
         }
     }
@@ -1800,6 +2125,11 @@ impl Shell {
     /// Redraws what shows the list: the badge, the centre while open, and
     /// the banner (which leaves when its notification is gone).
     fn after_list_change(&mut self, cx: &mut UpdateCx) {
+        if self.save_history {
+            notify::save_history(&self.notifications.list, &mut self.history_saved);
+        }
+        self.sync_lock_info(cx);
+        self.sync_panel(cx, false);
         self.invalidate_chrome(cx);
         if self.panel() == Some(Panel::Centre) {
             cx.invalidate_surface(CENTRE, Redraw::View);
@@ -1824,6 +2154,7 @@ impl Shell {
                 self.notifications.remove(notify::CONFIG_ERROR);
                 self.post(
                     Notification {
+                        rich: notify::Rich::default(),
                         id: notify::CONFIG_ERROR,
                         app: "system".into(),
                         app_name: "Crystal".into(),
@@ -1853,9 +2184,21 @@ impl Shell {
     /// Opens the app a notification came from: its newest window, or a new
     /// one. Notifications from no known app open Refract.
     fn open_notification(&mut self, id: u32, cx: &mut UpdateCx) {
+        if let Some(key) = self
+            .notifications
+            .get(id)
+            .and_then(|notification| notification.rich.default_action.clone())
+        {
+            self.invoke_action(id, key, cx);
+            return;
+        }
         let Some(notification) = self.notifications.remove(id) else {
             return;
         };
+        self.answer(
+            &notification,
+            crystal_ui::dbus::NotificationReply::Closed { id, reason: 2 },
+        );
         self.after_list_change(cx);
         self.close_all(cx);
         let key = notification.app;
@@ -1919,7 +2262,9 @@ impl Shell {
     /// Tells the compositor which panel is open and whether it takes the
     /// keyboard (Start's search does).
     fn sync_panel(&mut self, cx: &mut UpdateCx, force: bool) {
-        let modal_open = self.polkit_modal.is_some() || self.portal_dialog.is_some();
+        let modal_open = self.polkit_modal.is_some()
+            || self.portal_dialog.is_some()
+            || self.end_session.is_some();
         let (panel, keyboard) = if modal_open {
             (protocol::PANEL_MODAL, true)
         } else {
@@ -1927,7 +2272,10 @@ impl Shell {
                 (true, _) => (protocol::PANEL_MENU, true),
                 (false, Some(Panel::Start)) => (protocol::PANEL_START, true),
                 (false, Some(Panel::Quick)) => (protocol::PANEL_QUICK_SETTINGS, false),
-                (false, Some(Panel::Centre)) => (protocol::PANEL_NOTIFICATION_CENTRE, false),
+                (false, Some(Panel::Centre)) => (
+                    protocol::PANEL_NOTIFICATION_CENTRE,
+                    self.notifications.replying.is_some(),
+                ),
                 (false, Some(Panel::Usage)) => (protocol::PANEL_USAGE, false),
                 (false, Some(Panel::Clipboard)) => (protocol::PANEL_CLIPBOARD, true),
                 (false, None) => (protocol::PANEL_CLOSE, false),
@@ -1943,6 +2291,7 @@ impl Shell {
                 protocol::PANEL_MODAL => MODAL,
                 protocol::PANEL_MENU => MENU,
                 protocol::PANEL_CLIPBOARD => CLIPBOARD,
+                protocol::PANEL_NOTIFICATION_CENTRE => CENTRE,
                 _ => START,
             })
         } else {
@@ -1954,7 +2303,9 @@ impl Shell {
     /// Opens, updates, or closes the shared `MODAL` overlay surface whenever
     /// Polkit or a portal dialog becomes active or finishes.
     fn sync_modal(&mut self, cx: &mut UpdateCx) {
-        let want_open = self.polkit_modal.is_some() || self.portal_dialog.is_some();
+        let want_open = self.polkit_modal.is_some()
+            || self.portal_dialog.is_some()
+            || self.end_session.is_some();
         if want_open {
             if self.menu.take().is_some() {
                 cx.close_surface(MENU);
@@ -2018,13 +2369,6 @@ impl Shell {
                 self.portal_dialog = None;
                 if let Some(portal) = &self.portal {
                     portal.finish_file_chooser(handle, paths);
-                }
-                self.sync_modal(cx);
-            }
-            portal::DialogOutcome::ScreenCast { handle, approved } => {
-                self.portal_dialog = None;
-                if let Some(portal) = &self.portal {
-                    portal.finish_screencast(handle, approved, self.output);
                 }
                 self.sync_modal(cx);
             }
@@ -2092,10 +2436,6 @@ impl Shell {
                     self.portal_dialog = Some(portal::PortalDialog::from_file_request(req));
                     self.sync_modal(cx);
                 }
-                portal::PortalEvent::ConfirmScreenCast(req) => {
-                    self.portal_dialog = Some(portal::PortalDialog::from_screencast_request(req));
-                    self.sync_modal(cx);
-                }
                 portal::PortalEvent::ConfirmAccess(req) => {
                     self.portal_dialog = Some(portal::PortalDialog::from_access_request(req));
                     self.sync_modal(cx);
@@ -2125,24 +2465,45 @@ impl Shell {
                     id,
                     title,
                     body,
+                    buttons,
+                    default_action,
+                    critical,
                 } => {
-                    let key = (app_id.clone(), id);
+                    let key = (app_id.clone(), id.clone());
                     let notif_id = *self.portal_notif_ids.entry(key).or_insert_with(|| {
                         let next = self.next_portal_notif_id;
                         self.next_portal_notif_id =
                             self.next_portal_notif_id.wrapping_add(1).max(0x8000_0000);
                         next
                     });
+                    let incoming = crystal_ui::dbus::IncomingNotification {
+                        id: notif_id,
+                        app: app_id.clone(),
+                        summary: title,
+                        body,
+                        actions: buttons,
+                        urgency: if critical {
+                            crystal_ui::dbus::Urgency::Critical
+                        } else {
+                            crystal_ui::dbus::Urgency::Normal
+                        },
+                        ..Default::default()
+                    };
                     self.apply_notification_events(
-                        [crystal_ui::dbus::NotificationEvent::Show {
-                            id: notif_id,
-                            app: app_id,
-                            summary: title,
-                            body,
-                            progress: None,
-                        }],
+                        [crystal_ui::dbus::NotificationEvent::Show(Box::new(
+                            incoming,
+                        ))],
                         cx,
                     );
+                    if let Some(notification) = self
+                        .notifications
+                        .list
+                        .iter_mut()
+                        .find(|notification| notification.id == notif_id)
+                    {
+                        notification.rich.origin = notify::Origin::Portal { app_id, id };
+                        notification.rich.default_action = default_action;
+                    }
                 }
                 portal::PortalEvent::RemoveNotification { app_id, id } => {
                     if let Some(notif_id) = self.portal_notif_ids.remove(&(app_id, id)) {
@@ -2171,13 +2532,6 @@ impl Shell {
                         cx,
                         protocol::SHELL_REQ_UNREGISTER_SHORTCUT,
                         vec![WireArg::Uint(id)],
-                    );
-                }
-                portal::PortalEvent::RequestCapture { id, path } => {
-                    self.request(
-                        cx,
-                        protocol::SHELL_REQ_REQUEST_CAPTURE,
-                        vec![WireArg::Uint(id), WireArg::Str(path)],
                     );
                 }
             }
@@ -2891,7 +3245,47 @@ impl Shell {
         );
     }
 
+    /// Logging out, restarting, and shutting down first check what would
+    /// lose work; the end-session dialog lists it.
     fn power(&mut self, action: Power, cx: &mut UpdateCx) {
+        if matches!(action, Power::LogOut | Power::Restart | Power::ShutDown) {
+            let apps = self
+                .portal
+                .as_ref()
+                .map(portal::Portal::logout_inhibitors)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|inhibitor| session_end::Blocker {
+                    who: taskbar::display_name(self, &inhibitor.app_id).to_owned(),
+                    why: inhibitor.reason,
+                })
+                .collect();
+            let blockers = if self.deterministic {
+                apps
+            } else {
+                session_end::EndSession::blockers(action, apps)
+            };
+            if !blockers.is_empty() {
+                self.close_all(cx);
+                self.end_session = Some(session_end::EndSession { action, blockers });
+                self.sync_modal(cx);
+                return;
+            }
+        }
+        self.power_now(action, cx);
+    }
+
+    fn on_end_session(&mut self, msg: session_end::EndMsg, cx: &mut UpdateCx) {
+        let Some(dialog) = self.end_session.take() else {
+            return;
+        };
+        self.sync_modal(cx);
+        if msg == session_end::EndMsg::Anyway {
+            self.power_now(dialog.action, cx);
+        }
+    }
+
+    fn power_now(&mut self, action: Power, cx: &mut UpdateCx) {
         self.close_all(cx);
         if action == Power::LogOut {
             self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
@@ -3069,6 +3463,7 @@ impl Shell {
                     let centre = self.panel() == Some(Panel::Centre);
                     self.notifications.push(
                         Notification {
+                            rich: notify::Rich::default(),
                             id: notify::LOW_BATTERY,
                             app: "battery".into(),
                             app_name: "Battery".into(),
@@ -3136,6 +3531,7 @@ impl Shell {
                     let centre = self.panel() == Some(Panel::Centre);
                     self.notifications.push(
                         Notification {
+                            rich: notify::Rich::default(),
                             id: notify::LOW_BATTERY,
                             app: "battery".into(),
                             app_name: "Battery".into(),
@@ -3304,10 +3700,17 @@ impl Shell {
         let id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
         let pinned = reader.uint()? != 0;
         let text = reader.string()?.to_owned();
+        let kind = clipboard::Kind::from_wire(reader.uint()?);
+        let (width, height) = (reader.uint()?, reader.uint()?);
+        let thumb = clipboard::thumbnail(width, height, reader.array()?);
         if self.clipboard.items.len() < 64 {
-            self.clipboard
-                .items
-                .push(clipboard::ClipboardItem { id, text, pinned });
+            self.clipboard.items.push(clipboard::ClipboardItem {
+                id,
+                text,
+                pinned,
+                kind,
+                thumb,
+            });
             self.clipboard.clamp_selection();
         }
         Ok(())
@@ -3347,6 +3750,8 @@ impl App for Shell {
                 let viewport = Size::new(self.output.0 as f32, self.output.1 as f32);
                 if let Some(modal) = &self.polkit_modal {
                     modal.view(viewport)
+                } else if let Some(dialog) = &self.end_session {
+                    dialog.view(viewport)
                 } else if let Some(dialog) = &self.portal_dialog {
                     let bp = if self.compact() {
                         crystal_ui::Breakpoint::Compact
@@ -3402,6 +3807,13 @@ impl App for Shell {
         cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
         self.load_pin_logos();
+        // The history from before a shell restart, unread counts aside.
+        if self.save_history && self.notifications.list.is_empty() {
+            for notification in notify::load_history().into_iter().rev() {
+                self.notifications.push(notification, false);
+            }
+            self.history_saved = Some(notify::history_json(&self.notifications.list));
+        }
         // Notifications passed by `crystal-comp --notification` (goldens).
         let startup = notify::startup_notifications();
         if self.pending_open.as_deref() == Some("centre") {
@@ -3664,6 +4076,10 @@ impl App for Shell {
             }
             Msg::BannerHover(hovered) => {
                 let time = self.banner_time();
+                let critical = self
+                    .notifications
+                    .banner
+                    .is_some_and(|banner| self.is_critical(banner.id));
                 let Some(banner) = self.notifications.banner.as_mut() else {
                     return Redraw::None;
                 };
@@ -3671,7 +4087,7 @@ impl App for Shell {
                     return Redraw::None;
                 }
                 banner.hovered = hovered;
-                if !banner.leaving {
+                if !banner.leaving && !critical {
                     // Hover pauses the deadline; leaving restarts it.
                     banner.deadline = (!hovered).then(|| Instant::now() + time);
                 }
@@ -3682,10 +4098,7 @@ impl App for Shell {
                 self.open_notification(id, cx);
                 return Redraw::None;
             }
-            Msg::CardDismiss(id) => {
-                self.notifications.remove(id);
-                self.after_list_change(cx);
-            }
+            Msg::CardDismiss(id) => self.dismiss(vec![id], cx),
             Msg::CardHover(id) => self.notifications.hovered = Some(id),
             Msg::CardUnhover(id) => {
                 if self.notifications.hovered == Some(id) {
@@ -3695,12 +4108,105 @@ impl App for Shell {
             Msg::Expand(app) => self.notifications.toggle_expanded(&app, true),
             Msg::Collapse(app) => self.notifications.toggle_expanded(&app, false),
             Msg::ClearApp(app) => {
-                self.notifications.clear_app(&app);
-                self.after_list_change(cx);
+                let ids = self
+                    .notifications
+                    .list
+                    .iter()
+                    .filter(|notification| notification.app == app)
+                    .map(|notification| notification.id)
+                    .collect();
+                self.dismiss(ids, cx);
             }
             Msg::ClearAll => {
-                self.notifications.clear();
-                self.after_list_change(cx);
+                let ids = self.notifications.list.iter().map(|n| n.id).collect();
+                self.dismiss(ids, cx);
+            }
+            Msg::CentreTab(today) => {
+                self.notifications.today_tab = today;
+                if today {
+                    if let Some(state) = &mut self.today {
+                        state.reset_month();
+                    }
+                    self.refresh_today();
+                }
+            }
+            Msg::MonthStep(forward) => {
+                if let Some(state) = &mut self.today {
+                    state.step_month(forward);
+                }
+            }
+            Msg::Timer(minutes) => {
+                if let Some(state) = &mut self.today {
+                    match minutes {
+                        Some(minutes) => state.start_timer(minutes),
+                        None => state.timer = None,
+                    }
+                }
+            }
+            Msg::Alarm(change) => {
+                let current = self.config.current();
+                let (hour, minute) =
+                    calendar::parse_alarm(current.preference("alarm_time", "07:00"))
+                        .unwrap_or((7, 0));
+                let mut config = current.clone();
+                match change {
+                    None => {
+                        let on = current.preference("alarm", "off") == "on";
+                        config
+                            .preferences
+                            .insert("alarm".into(), if on { "off" } else { "on" }.into());
+                        config
+                            .preferences
+                            .insert("alarm_time".into(), format!("{hour:02}:{minute:02}"));
+                    }
+                    Some(delta) => {
+                        let total =
+                            (i64::from(hour * 60 + minute) + i64::from(delta)).rem_euclid(1440);
+                        config.preferences.insert(
+                            "alarm_time".into(),
+                            format!("{:02}:{:02}", total / 60, total % 60),
+                        );
+                    }
+                }
+                if let Err(error) = self.config.save(config) {
+                    eprintln!("crystal-shell: cannot save the alarm: {error}");
+                }
+                self.alarm_rang = None;
+            }
+            Msg::EndSession(msg) => {
+                self.on_end_session(msg, cx);
+                return Redraw::None;
+            }
+            Msg::Media(command) => {
+                if let Some(media) = &mut self.media {
+                    media.send(command);
+                }
+                return Redraw::None;
+            }
+            Msg::NotificationAction(id, index) => {
+                let key = self
+                    .notifications
+                    .get(id)
+                    .and_then(|notification| notification.rich.actions.get(index))
+                    .map(|(key, _)| key.clone());
+                if let Some(key) = key {
+                    self.invoke_action(id, key, cx);
+                }
+                return Redraw::None;
+            }
+            Msg::ReplyStart(id) => {
+                self.notifications.replying = Some((id, String::new()));
+                // Replies are typed in the centre, which takes the keyboard.
+                if self.panel() != Some(Panel::Centre) {
+                    self.set_panel(Some(Panel::Centre), cx);
+                }
+                self.sync_panel(cx, false);
+                cx.invalidate_surface(CENTRE, Redraw::View);
+                return Redraw::None;
+            }
+            Msg::ReplySend => {
+                self.send_reply(cx);
+                return Redraw::None;
             }
             Msg::ClipboardPaste(id) => {
                 self.paste_clipboard_item(id, cx);
@@ -3846,18 +4352,6 @@ impl App for Shell {
                 }
                 res
             }
-            protocol::SHELL_EVT_CAPTURE_DONE => {
-                let mut reader = crystal_wayland::Reader::new(body);
-                reader
-                    .uint()
-                    .and_then(|id| Ok((id, reader.uint()?, reader.uint()?, reader.uint()?)))
-                    .map(|(id, width, height, status)| {
-                        if let Some(portal) = &self.portal {
-                            portal.finish_capture(id, width, height, status);
-                        }
-                    })
-                    .map_err(Into::into)
-            }
             protocol::SHELL_EVT_SHORTCUT_TRIGGERED => {
                 let mut reader = crystal_wayland::Reader::new(body);
                 reader
@@ -3905,6 +4399,13 @@ impl App for Shell {
                 }
                 return Some(Redraw::None);
             }
+            if let Some(msg) = self.end_session.as_ref().and_then(|d| d.key(key)) {
+                self.on_end_session(msg, cx);
+                return Some(Redraw::None);
+            }
+            if self.end_session.is_some() {
+                return Some(Redraw::None);
+            }
             if let Some(dialog) = &mut self.portal_dialog {
                 let outcome = dialog.key(key);
                 self.apply_portal_dialog_outcome(outcome, cx);
@@ -3921,6 +4422,13 @@ impl App for Shell {
         if surface == START && self.panel() == Some(Panel::Start) {
             let redraw = self.on_start_key(key, cx);
             cx.invalidate_surface(START, redraw);
+            return Some(Redraw::None);
+        }
+        if surface == CENTRE
+            && self.panel() == Some(Panel::Centre)
+            && self.notifications.replying.is_some()
+        {
+            self.on_reply_key(key, cx);
             return Some(Redraw::None);
         }
         if surface == CLIPBOARD && self.panel() == Some(Panel::Clipboard) {
@@ -3944,6 +4452,17 @@ impl App for Shell {
             if dialog.type_text(&text) {
                 cx.invalidate_surface(MODAL, Redraw::View);
             }
+            return Redraw::None;
+        }
+        if self.panel() == Some(Panel::Centre)
+            && let Some((_, typed)) = self.notifications.replying.as_mut()
+        {
+            for ch in text.chars().take_while(|ch| *ch != '\n' && *ch != '\r') {
+                if !ch.is_control() && typed.chars().count() < notify::MAX_REPLY {
+                    typed.push(ch);
+                }
+            }
+            cx.invalidate_surface(CENTRE, Redraw::View);
             return Redraw::None;
         }
         if self.panel() == Some(Panel::Start) {
@@ -3978,6 +4497,12 @@ impl App for Shell {
             sources.push(Source::new(SOURCE_LOCATION, fd));
         }
         sources.push(Source::new(SOURCE_NOTIFY, self.notification_waker.as_fd()));
+        if let Some(media) = &self.media {
+            sources.push(Source::new(SOURCE_MEDIA, media.fd()));
+        }
+        if let Some(today) = &self.today {
+            sources.push(Source::new(SOURCE_TODAY, today.fd()));
+        }
         if let Some(fd) = self.crashes.fd() {
             sources.push(Source::new(SOURCE_CRASH, fd));
         }
@@ -4184,6 +4709,29 @@ impl App for Shell {
                 }
                 Redraw::None
             }
+            SOURCE_TODAY => {
+                if self.today.as_mut().is_some_and(calendar::Today::collect)
+                    && self.panel() == Some(Panel::Centre)
+                {
+                    cx.invalidate_surface(CENTRE, Redraw::View);
+                }
+                Redraw::None
+            }
+            SOURCE_MEDIA => {
+                let changed = match self.media.as_mut().map(media::Media::dispatch) {
+                    Some(Ok(changed)) => changed,
+                    Some(Err(error)) => {
+                        eprintln!("crystal-shell: media players unavailable: {error}");
+                        self.media = None;
+                        true
+                    }
+                    None => false,
+                };
+                if changed {
+                    self.after_media_change(cx);
+                }
+                Redraw::None
+            }
             SOURCE_CRASH => {
                 let crashes = self.crashes.take_new(true);
                 self.on_crashes(crashes, cx);
@@ -4213,6 +4761,10 @@ impl App for Shell {
                 self.crashes.next_deadline(),
                 banner,
                 osd,
+                self.today
+                    .as_ref()
+                    .and_then(|today| today.timer)
+                    .map(|(at, _)| at),
                 self.menu
                     .as_ref()
                     .and_then(|menu| menu.next_deadline(self.motion_policy())),
@@ -4235,6 +4787,17 @@ impl App for Shell {
         }
         if self.osd.is_some_and(|osd| osd.due(now)) {
             self.retire_osd(now, cx);
+        }
+        if let Some(today) = &mut self.today
+            && today.timer_due(now)
+        {
+            let minutes = today.timer.take().map_or(0, |(_, minutes)| minutes);
+            self.ring(
+                notify::TIMER_DONE,
+                "Timer done".into(),
+                format!("Your {minutes}-minute timer has ended."),
+                cx,
+            );
         }
         self.crashes.on_deadline(now);
         if self.critical_shutdown_at.is_some_and(|due| now >= due) {
@@ -4288,6 +4851,7 @@ impl App for Shell {
             return Redraw::None;
         }
         self.next_minute = next_minute_boundary();
+        self.check_alarm(cx);
         self.reap_children();
         taskbar::forget_path_lookups();
         let mut changed = self
@@ -4372,11 +4936,16 @@ fn main() -> Result<()> {
     let notification_waker = Arc::new(crystal_sys::poll::Waker::new()?);
     let notification_filter = Arc::new(crystal_ui::dbus::NotificationFilter::default());
     let (notification_tx, notification_rx) = std::sync::mpsc::channel();
-    let notification_thread = (!deterministic).then(|| {
+    let notification_outbox = (!deterministic)
+        .then(|| crystal_ui::dbus::NotificationOutbox::new().ok())
+        .flatten()
+        .map(Arc::new);
+    let notification_thread = notification_outbox.as_ref().map(|outbox| {
         crystal_ui::dbus::spawn_notification_service(
             notification_tx,
             Arc::clone(&notification_waker),
             Arc::clone(&notification_filter),
+            Arc::clone(outbox),
         )
     });
     let applied_quick = config.current().quick;
@@ -4388,6 +4957,12 @@ fn main() -> Result<()> {
     let polkit = (!deterministic).then(polkit::PolkitAgent::start).flatten();
     let shell = Shell {
         portal,
+        end_session: None,
+        today: calendar::Today::new().ok(),
+        alarm_rang: None,
+        media: (!deterministic)
+            .then(|| media::Media::start().ok())
+            .flatten(),
         polkit,
         polkit_modal: None,
         portal_dialog: None,
@@ -4461,6 +5036,10 @@ fn main() -> Result<()> {
         notification_waker,
         notification_filter,
         notification_thread,
+        notification_outbox,
+        history_saved: None,
+        save_history: !deterministic,
+        lock_info_sent: None,
         children: Vec::new(),
         crashes: if deterministic {
             crash::Crashes::default()

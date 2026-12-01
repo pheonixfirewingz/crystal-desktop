@@ -787,6 +787,15 @@ impl Window {
     }
 
     pub fn set_clipboard_text(&mut self, text: &str) -> io::Result<bool> {
+        self.set_clipboard_data(
+            &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            text.as_bytes().to_vec(),
+        )
+    }
+
+    /// Offers `bytes` as the clipboard selection under each of `mime_types`
+    /// (an image as `image/png`, for example).
+    pub fn set_clipboard_data(&mut self, mime_types: &[&str], bytes: Vec<u8>) -> io::Result<bool> {
         if !self.data_device {
             return Ok(false);
         }
@@ -794,21 +803,16 @@ impl Window {
         self.connection
             .send(DATA_DEVICE_MANAGER, 0, Arguments::new().new_id(source))?;
         self.connection.register_fd_event(source, 1, 1);
-        self.connection.send(
-            source,
-            0,
-            Arguments::new().string("text/plain;charset=utf-8"),
-        )?;
-        self.connection
-            .send(source, 0, Arguments::new().string("UTF8_STRING"))?;
-        self.connection
-            .send(source, 0, Arguments::new().string("text/plain"))?;
+        for mime in mime_types {
+            self.connection
+                .send(source, 0, Arguments::new().string(mime))?;
+        }
         self.connection.send(
             DATA_DEVICE,
             1,
             Arguments::new().object(source).uint(self.last_serial),
         )?;
-        self.data_sources.insert(source, text.as_bytes().to_vec());
+        self.data_sources.insert(source, bytes);
         Ok(true)
     }
 
@@ -2397,6 +2401,15 @@ impl WaylandRuntime {
     }
 
     pub fn set_clipboard_text(&mut self, text: &str) -> io::Result<bool> {
+        self.set_clipboard_data(
+            &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            text.as_bytes().to_vec(),
+        )
+    }
+
+    /// Offers `bytes` as the clipboard selection under each of `mime_types`
+    /// (an image as `image/png`, for example).
+    pub fn set_clipboard_data(&mut self, mime_types: &[&str], bytes: Vec<u8>) -> io::Result<bool> {
         if !self.data_device {
             return Ok(false);
         }
@@ -2404,21 +2417,16 @@ impl WaylandRuntime {
         self.connection
             .send(DATA_DEVICE_MANAGER, 0, Arguments::new().new_id(source))?;
         self.connection.register_fd_event(source, 1, 1);
-        self.connection.send(
-            source,
-            0,
-            Arguments::new().string("text/plain;charset=utf-8"),
-        )?;
-        self.connection
-            .send(source, 0, Arguments::new().string("UTF8_STRING"))?;
-        self.connection
-            .send(source, 0, Arguments::new().string("text/plain"))?;
+        for mime in mime_types {
+            self.connection
+                .send(source, 0, Arguments::new().string(mime))?;
+        }
         self.connection.send(
             DATA_DEVICE,
             1,
             Arguments::new().object(source).uint(self.last_serial),
         )?;
-        self.data_sources.insert(source, text.as_bytes().to_vec());
+        self.data_sources.insert(source, bytes);
         Ok(true)
     }
 

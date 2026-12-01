@@ -10,11 +10,13 @@
 //! - `org.freedesktop.impl.portal.Notification` (Crystal banner & centre)
 //! - `org.freedesktop.impl.portal.Inhibit` (compositor idle/suspend inhibition)
 //! - `org.freedesktop.impl.portal.GlobalShortcuts` (compositor key bindings)
-//! - `org.freedesktop.impl.portal.Screenshot` (`Screenshot` PNG & `PickColor`)
-//! - `org.freedesktop.impl.portal.ScreenCast` (PipeWire monitor stream + approval modal)
 //! - `org.freedesktop.impl.portal.Secret` (per-app keys in the user's keyring, see `keyring`)
 //! - `org.freedesktop.impl.portal.Background` (app states from the compositor's windows)
 //! - `org.freedesktop.impl.portal.Print` (print dialog and CUPS jobs, see `print`)
+//!
+//! `Screenshot`, `PickColor`, and `ScreenCast` are not here: screen pixels
+//! leave the compositor only through `crystal-capture`, which serves those
+//! interfaces itself (`crystal-portals.conf`).
 //!
 //! Location and Camera have no backend interface: the frontend talks to
 //! GeoClue and PipeWire itself and asks the user through `Access`.
@@ -51,8 +53,6 @@ const IFACE_OPEN_URI: &str = "org.freedesktop.impl.portal.OpenURI";
 const IFACE_NOTIFICATION: &str = "org.freedesktop.impl.portal.Notification";
 const IFACE_INHIBIT: &str = "org.freedesktop.impl.portal.Inhibit";
 const IFACE_GLOBAL_SHORTCUTS: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
-const IFACE_SCREENSHOT: &str = "org.freedesktop.impl.portal.Screenshot";
-const IFACE_SCREENCAST: &str = "org.freedesktop.impl.portal.ScreenCast";
 const IFACE_ACCESS: &str = "org.freedesktop.impl.portal.Access";
 const IFACE_BACKGROUND: &str = "org.freedesktop.impl.portal.Background";
 const IFACE_ACCOUNT: &str = "org.freedesktop.impl.portal.Account";
@@ -81,7 +81,7 @@ const RESPONSE_OTHER: u32 = 2;
 const INHIBIT_SUSPEND: u32 = 4;
 const INHIBIT_IDLE: u32 = 8;
 
-/// Width of the ScreenCast confirmation modal card.
+/// Width of the confirmation modal cards.
 pub const SCREENCAST_MODAL_WIDTH: u32 = 420;
 
 /// Kind of FileChooser portal request.
@@ -100,13 +100,6 @@ pub struct FileChooserRequest {
     pub accept_label: String,
     pub start_dir: PathBuf,
     pub kind: FileChooserKind,
-}
-
-/// Request sent to `crystal-shell` to ask the user before sharing the screen.
-#[derive(Clone, Debug)]
-pub struct ScreenCastRequest {
-    pub handle: String,
-    pub app_id: String,
 }
 
 /// Request sent to `crystal-shell` to show a Crystal Glass portal permission
@@ -128,7 +121,6 @@ pub enum PortalEvent {
     CloseDialog {
         handle: String,
     },
-    ConfirmScreenCast(ScreenCastRequest),
     ConfirmAccess(AccessRequest),
     OpenPrintDialog(PrintRequest),
     SetWallpaper(PathBuf),
@@ -137,6 +129,12 @@ pub enum PortalEvent {
         id: String,
         title: String,
         body: String,
+        /// `(action, label)` from the `buttons` option.
+        buttons: Vec<(String, String)>,
+        /// The `default-action` option.
+        default_action: Option<String>,
+        /// `priority` is `urgent`.
+        critical: bool,
     },
     RemoveNotification {
         app_id: String,
@@ -151,10 +149,6 @@ pub enum PortalEvent {
     UnregisterShortcut {
         id: u32,
     },
-    RequestCapture {
-        id: u32,
-        path: String,
-    },
 }
 
 /// Commands sent from `crystal-shell` back to the portal D-Bus thread.
@@ -163,24 +157,18 @@ enum PortalCommand {
         handle: String,
         paths: Option<Vec<PathBuf>>,
     },
-    ScreenCastDecision {
-        handle: String,
-        approved: bool,
-        output_size: (u32, u32),
-    },
     AccessDecision {
         handle: String,
         approved: bool,
     },
-    CaptureDone {
-        id: u32,
-        width: u32,
-        height: u32,
-        status: u32,
-    },
     ShortcutTriggered {
         id: u32,
         pressed: bool,
+    },
+    NotificationAction {
+        app_id: String,
+        id: String,
+        action: String,
     },
     SecretDone {
         handle: String,
@@ -206,8 +194,6 @@ enum PortalCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PortalDialogMsg {
     File(FileChooserMsg),
-    ScreenCastAllow,
-    ScreenCastDeny,
     AccessGrant,
     AccessDeny,
     Print(PrintMsg),
@@ -220,10 +206,6 @@ pub enum PortalDialog {
         chooser: Box<FileChooser>,
         kind: FileChooserKind,
         save_name: String,
-    },
-    ScreenCast {
-        handle: String,
-        app_id: String,
     },
     Access(AccessRequest),
     Print(Box<PrintDialog>),
@@ -249,13 +231,6 @@ impl PortalDialog {
         }
     }
 
-    pub fn from_screencast_request(req: ScreenCastRequest) -> Self {
-        Self::ScreenCast {
-            handle: req.handle,
-            app_id: req.app_id,
-        }
-    }
-
     pub fn from_access_request(req: AccessRequest) -> Self {
         Self::Access(req)
     }
@@ -266,7 +241,7 @@ impl PortalDialog {
 
     pub fn handle(&self) -> &str {
         match self {
-            Self::FileChooser { handle, .. } | Self::ScreenCast { handle, .. } => handle,
+            Self::FileChooser { handle, .. } => handle,
             Self::Access(req) => &req.handle,
             Self::Print(dialog) => &dialog.handle,
         }
@@ -297,17 +272,6 @@ impl PortalDialog {
                 let outcome = dialog.key(event);
                 print_outcome(dialog, outcome)
             }
-            Self::ScreenCast { handle, .. } => match event.key {
-                Key::Escape => DialogOutcome::ScreenCast {
-                    handle: handle.clone(),
-                    approved: false,
-                },
-                Key::Enter => DialogOutcome::ScreenCast {
-                    handle: handle.clone(),
-                    approved: true,
-                },
-                _ => DialogOutcome::Unchanged,
-            },
             Self::Access(req) => match event.key {
                 Key::Escape => DialogOutcome::Access {
                     handle: req.handle.clone(),
@@ -428,18 +392,6 @@ impl PortalDialog {
                 let ev = chooser.update(fmsg);
                 map_chooser_event(handle, chooser, kind, save_name, ev)
             }
-            (Self::ScreenCast { handle, .. }, PortalDialogMsg::ScreenCastAllow) => {
-                DialogOutcome::ScreenCast {
-                    handle: handle.clone(),
-                    approved: true,
-                }
-            }
-            (Self::ScreenCast { handle, .. }, PortalDialogMsg::ScreenCastDeny) => {
-                DialogOutcome::ScreenCast {
-                    handle: handle.clone(),
-                    approved: false,
-                }
-            }
             (Self::Access(req), PortalDialogMsg::AccessGrant) => DialogOutcome::Access {
                 handle: req.handle.clone(),
                 approved: true,
@@ -512,75 +464,6 @@ impl PortalDialog {
                 } else {
                     inner
                 }
-            }
-            Self::ScreenCast { app_id, .. } => {
-                let app_label = if app_id.is_empty() {
-                    "An application"
-                } else {
-                    app_id.as_str()
-                };
-                let body = Node::column(
-                    Column::new(vec![
-                        Node::row(
-                            Row::new(vec![
-                                Node::icon(
-                                    Icon::new(IconName::Display)
-                                        .with_size(20.0)
-                                        .with_color(ColorToken::Accent),
-                                ),
-                                Node::label(
-                                    Label::new("Share Screen").with_style(TextStyle::title()),
-                                ),
-                            ])
-                            .with_gap(10.0)
-                            .with_align(Align::Center),
-                        )
-                        .fill_width(),
-                        Node::label(
-                            Label::new(format!(
-                                "{app_label} wants to view your entire screen. Only allow apps you trust."
-                            ))
-                            .with_style(TextStyle::body())
-                            .wrap(None),
-                        )
-                        .fill_width(),
-                        Node::row(
-                            Row::new(vec![
-                                Node::button(
-                                    Button::new("Deny")
-                                        .on_click(M::from(PortalDialogMsg::ScreenCastDeny)),
-                                ),
-                                Node::button(
-                                    Button::new("Share Screen")
-                                        .primary()
-                                        .on_click(M::from(PortalDialogMsg::ScreenCastAllow)),
-                                ),
-                            ])
-                            .with_gap(10.0)
-                            .with_justify(Justify::End)
-                            .with_align(Align::Center),
-                        )
-                        .fill_width(),
-                    ])
-                    .with_gap(14.0),
-                )
-                .fill_width();
-                let card_width =
-                    (SCREENCAST_MODAL_WIDTH as f32).min((viewport.width - 32.0).max(260.0));
-                let card = Node::panel_box(
-                    PanelBox::new(body)
-                        .with_glass(WidgetGlass::Glass { floating: true })
-                        .with_radii(Radii::uniform(16.0))
-                        .with_padding(Insets::all(20.0)),
-                )
-                .width_px(card_width);
-                Node::column(
-                    Column::new(vec![card])
-                        .with_align(Align::Center)
-                        .with_justify(Justify::Center),
-                )
-                .width_px(viewport.width)
-                .height_px(viewport.height)
             }
             Self::Access(req) => {
                 let mut rows: Vec<Node<M>> = vec![
@@ -708,10 +591,6 @@ pub enum DialogOutcome {
         handle: String,
         paths: Option<Vec<PathBuf>>,
     },
-    ScreenCast {
-        handle: String,
-        approved: bool,
-    },
     Access {
         handle: String,
         approved: bool,
@@ -731,13 +610,31 @@ pub struct Portal {
     portal_waker: Arc<Waker>,
     /// The app states last sent to the portal thread.
     app_states: Mutex<Vec<(String, u32)>>,
+    /// Apps that asked not to be logged out (`Inhibit` flag 1), shared
+    /// with the portal thread.
+    logout_inhibitors: Arc<Mutex<Vec<LogoutInhibitor>>>,
 }
+
+/// An app's `Inhibit` of logging out: its request handle, app id, and the
+/// reason it gave.
+#[derive(Clone, Debug)]
+pub struct LogoutInhibitor {
+    handle: String,
+    pub app_id: String,
+    pub reason: String,
+}
+
+/// Logout inhibitors kept; more are ignored.
+const MAX_LOGOUT_INHIBITORS: usize = 32;
+const INHIBIT_LOGOUT: u32 = 1;
 
 impl Portal {
     /// Claims `org.freedesktop.impl.portal.desktop.crystal` on the session bus
     /// and serves all Crystal portal interfaces until the shell exits.
     pub fn start() -> Option<Self> {
         let look = Arc::new(Mutex::new(None::<Look>));
+        let logout_inhibitors = Arc::new(Mutex::new(Vec::new()));
+        let shared_logout = Arc::clone(&logout_inhibitors);
         let shell_waker = Arc::new(Waker::new().ok()?);
         let portal_waker = Arc::new(Waker::new().ok()?);
         let (event_tx, event_rx) = mpsc::channel();
@@ -750,7 +647,14 @@ impl Portal {
         std::thread::Builder::new()
             .name("shell-xdg-portal".into())
             .spawn(move || {
-                run_portal_loop(shared_look, event_tx, (loop_tx, cmd_rx), sw, pw);
+                run_portal_loop(
+                    shared_look,
+                    event_tx,
+                    (loop_tx, cmd_rx),
+                    sw,
+                    pw,
+                    shared_logout,
+                );
             })
             .ok()?;
 
@@ -761,7 +665,16 @@ impl Portal {
             shell_waker,
             portal_waker,
             app_states: Mutex::new(Vec::new()),
+            logout_inhibitors,
         })
+    }
+
+    /// Apps that asked the portal not to be logged out, with their reasons.
+    pub fn logout_inhibitors(&self) -> Vec<LogoutInhibitor> {
+        self.logout_inhibitors
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default()
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -790,15 +703,6 @@ impl Portal {
         let _ = self
             .cmd_tx
             .send(PortalCommand::FileChooserDone { handle, paths });
-        self.portal_waker.wake();
-    }
-
-    pub fn finish_screencast(&self, handle: String, approved: bool, output_size: (u32, u32)) {
-        let _ = self.cmd_tx.send(PortalCommand::ScreenCastDecision {
-            handle,
-            approved,
-            output_size,
-        });
         self.portal_waker.wake();
     }
 
@@ -840,13 +744,12 @@ impl Portal {
         self.portal_waker.wake();
     }
 
-    pub fn finish_capture(&self, id: u32, width: u32, height: u32, status: u32) {
-        let _ = self.cmd_tx.send(PortalCommand::CaptureDone {
-            id,
-            width,
-            height,
-            status,
-        });
+    /// The user chose `action` on a portal notification (a button, or the
+    /// card for its default action).
+    pub fn notification_action(&self, app_id: String, id: String, action: String) {
+        let _ = self
+            .cmd_tx
+            .send(PortalCommand::NotificationAction { app_id, id, action });
         self.portal_waker.wake();
     }
 
@@ -858,20 +761,8 @@ impl Portal {
     }
 }
 
-struct PendingCapture {
-    call: Message,
-    path: PathBuf,
-    pick_color: bool,
-}
-
 struct ShortcutSession {
     shortcuts: Vec<(String, String, u32)>, // (shortcut_id, description, comp_id)
-}
-
-struct ScreenCastSession {
-    source_types: u32,
-    cursor_mode: u32,
-    node_id: Option<u32>,
 }
 
 struct PendingAccess {
@@ -896,17 +787,12 @@ struct PendingPrint {
 
 struct PortalState {
     pending_file_choosers: HashMap<String, Message>,
-    pending_screencasts: HashMap<String, (String, Message)>, // handle -> (session_handle, call)
     pending_access: HashMap<String, PendingAccess>,
-    pending_captures: HashMap<u32, PendingCapture>,
-    next_capture_id: u32,
     inhibitors: HashMap<String, u32>, // handle -> flags
     inhibit_active: bool,
     shortcut_sessions: HashMap<String, ShortcutSession>, // session_handle -> session
     shortcut_lookup: HashMap<u32, (String, String)>,     // comp_id -> (session_handle, shortcut_id)
     next_shortcut_id: u32,
-    screencast_sessions: HashMap<String, ScreenCastSession>,
-    next_screencast_node: u32,
     next_launcher_token: u32,
     pending_secrets: HashMap<String, Message>, // handle -> RetrieveSecret call
     pending_prints: HashMap<String, PendingPrint>,
@@ -914,6 +800,7 @@ struct PortalState {
     next_print_token: u32,
     /// Apps with windows and their `Background` state, sorted by app id.
     app_states: Vec<(String, u32)>,
+    logout_inhibitors: Arc<Mutex<Vec<LogoutInhibitor>>>,
     /// Lets keyring workers hand their result back to this thread.
     worker_tx: Sender<PortalCommand>,
     portal_waker: Arc<Waker>,
@@ -923,23 +810,19 @@ impl PortalState {
     fn new(worker_tx: Sender<PortalCommand>, portal_waker: Arc<Waker>) -> Self {
         Self {
             pending_file_choosers: HashMap::new(),
-            pending_screencasts: HashMap::new(),
             pending_access: HashMap::new(),
-            pending_captures: HashMap::new(),
-            next_capture_id: 1,
             inhibitors: HashMap::new(),
             inhibit_active: false,
             shortcut_sessions: HashMap::new(),
             shortcut_lookup: HashMap::new(),
             next_shortcut_id: 1,
-            screencast_sessions: HashMap::new(),
-            next_screencast_node: 1000,
             next_launcher_token: 1,
             pending_secrets: HashMap::new(),
             pending_prints: HashMap::new(),
             print_tokens: std::collections::VecDeque::new(),
             next_print_token: 1,
             app_states: Vec::new(),
+            logout_inhibitors: Arc::new(Mutex::new(Vec::new())),
             worker_tx,
             portal_waker,
         }
@@ -964,6 +847,7 @@ fn run_portal_loop(
     (cmd_tx, cmd_rx): (Sender<PortalCommand>, Receiver<PortalCommand>),
     shell_waker: Arc<Waker>,
     portal_waker: Arc<Waker>,
+    logout_inhibitors: Arc<Mutex<Vec<LogoutInhibitor>>>,
 ) {
     let Ok(mut bus) = Bus::open_with_fds(BusKind::Session).or_else(|_| Bus::open(BusKind::Session))
     else {
@@ -976,6 +860,7 @@ fn run_portal_loop(
 
     let mut sent_look: Option<Look> = None;
     let mut state = PortalState::new(cmd_tx, Arc::clone(&portal_waker));
+    state.logout_inhibitors = logout_inhibitors;
 
     loop {
         let (bus_ready, woken) = {
@@ -1127,6 +1012,9 @@ fn handle_command(
                             format!("Could not print “{}”", title.trim())
                         },
                         body: message.chars().take(200).collect(),
+                        buttons: Vec::new(),
+                        default_action: None,
+                        critical: false,
                     });
                     shell_waker.wake();
                     RESPONSE_OTHER
@@ -1162,41 +1050,6 @@ fn handle_command(
                 }
             }
         }
-        PortalCommand::ScreenCastDecision {
-            handle,
-            approved,
-            output_size,
-        } => {
-            if let Some((session_handle, call)) = state.pending_screencasts.remove(&handle) {
-                if !approved {
-                    let _ = bus.reply(
-                        &call,
-                        &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
-                    );
-                    return;
-                }
-                let node_id = state.next_screencast_node;
-                state.next_screencast_node = state.next_screencast_node.wrapping_add(1).max(1000);
-                if let Some(session) = state.screencast_sessions.get_mut(&session_handle) {
-                    session.node_id = Some(node_id);
-                }
-                let (w, h) = (output_size.0.max(1) as i32, output_size.1.max(1) as i32);
-                let stream_props = Value::properties([
-                    (
-                        "position",
-                        Value::Struct(vec![Value::I32(0), Value::I32(0)]),
-                    ),
-                    ("size", Value::Struct(vec![Value::I32(w), Value::I32(h)])),
-                    ("source_type", Value::U32(1)),
-                ]);
-                let streams = Value::Array {
-                    item: "(ua{sv})".into(),
-                    items: vec![Value::Struct(vec![Value::U32(node_id), stream_props])],
-                };
-                let results = Value::properties([("streams", streams)]);
-                let _ = bus.reply(&call, &[Value::U32(RESPONSE_OK), results]);
-            }
-        }
         PortalCommand::AccessDecision { handle, approved } => {
             if let Some(pending) = state.pending_access.remove(&handle) {
                 if !approved {
@@ -1216,56 +1069,6 @@ fn handle_command(
                 let _ = bus.reply(&pending.call, &[Value::U32(RESPONSE_OK), results]);
             }
         }
-        PortalCommand::CaptureDone {
-            id,
-            width,
-            height,
-            status,
-        } => {
-            let Some(pending) = state.pending_captures.remove(&id) else {
-                return;
-            };
-            let raw = std::fs::read(&pending.path);
-            let _ = std::fs::remove_file(&pending.path);
-            if status != 0 {
-                let _ = bus.reply(
-                    &pending.call,
-                    &[Value::U32(RESPONSE_OTHER), Value::properties([])],
-                );
-                return;
-            }
-            let Ok(bytes) = raw else {
-                let _ = bus.reply(
-                    &pending.call,
-                    &[Value::U32(RESPONSE_OTHER), Value::properties([])],
-                );
-                return;
-            };
-            if pending.pick_color {
-                let (r, g, b) =
-                    sample_center_pixel(&bytes, width, height).unwrap_or((0.0, 0.0, 0.0));
-                let results = Value::properties([(
-                    "color",
-                    Value::Struct(vec![Value::F64(r), Value::F64(g), Value::F64(b)]),
-                )]);
-                let _ = bus.reply(&pending.call, &[Value::U32(RESPONSE_OK), results]);
-            } else {
-                match save_screenshot_png(&bytes, width, height) {
-                    Ok(out_path) => {
-                        let results =
-                            Value::properties([("uri", Value::str(path_to_file_uri(&out_path)))]);
-                        let _ = bus.reply(&pending.call, &[Value::U32(RESPONSE_OK), results]);
-                    }
-                    Err(error) => {
-                        eprintln!("crystal-shell: screenshot PNG encode failed: {error}");
-                        let _ = bus.reply(
-                            &pending.call,
-                            &[Value::U32(RESPONSE_OTHER), Value::properties([])],
-                        );
-                    }
-                }
-            }
-        }
         PortalCommand::SecretDone { handle, outcome } => {
             if let Some(call) = state.pending_secrets.remove(&handle) {
                 let _ = bus.reply(
@@ -1273,6 +1076,22 @@ fn handle_command(
                     &[Value::U32(outcome.response()), Value::properties([])],
                 );
             }
+        }
+        PortalCommand::NotificationAction { app_id, id, action } => {
+            let _ = bus.signal(
+                PORTAL_PATH,
+                IFACE_NOTIFICATION,
+                "ActionInvoked",
+                &[
+                    Value::str(app_id),
+                    Value::str(id),
+                    Value::str(action),
+                    Value::Array {
+                        item: "v".into(),
+                        items: Vec::new(),
+                    },
+                ],
+            );
         }
         PortalCommand::ShortcutTriggered { id, pressed } => {
             if let Some((session_handle, shortcut_id)) = state.shortcut_lookup.get(&id) {
@@ -1319,16 +1138,6 @@ fn handle_call(
             });
             shell_waker.wake();
         }
-        if let Some((_, pending)) = state.pending_screencasts.remove(&handle) {
-            let _ = bus.reply(
-                &pending,
-                &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
-            );
-            let _ = event_tx.send(PortalEvent::CloseDialog {
-                handle: handle.clone(),
-            });
-            shell_waker.wake();
-        }
         if let Some(pending) = state.pending_access.remove(&handle) {
             let _ = bus.reply(
                 &pending.call,
@@ -1340,6 +1149,9 @@ fn handle_call(
             shell_waker.wake();
         }
         if state.inhibitors.remove(&handle).is_some() {
+            if let Ok(mut list) = state.logout_inhibitors.lock() {
+                list.retain(|inhibitor| inhibitor.handle != handle);
+            }
             state.sync_inhibit(event_tx, shell_waker);
         }
         // A job already sending finishes; only its reply is dropped.
@@ -1372,7 +1184,6 @@ fn handle_call(
             }
             shell_waker.wake();
         }
-        state.screencast_sessions.remove(&session_handle);
         let _ = bus.signal(&session_handle, IFACE_SESSION, "Closed", &[]);
         return bus.reply(call, &[]);
     }
@@ -1538,11 +1349,35 @@ fn handle_call(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let buttons = dict
+                .and_then(|d| d.get("buttons"))
+                .map(|list| {
+                    list.items()
+                        .iter()
+                        .filter_map(|button| {
+                            let label = button.get("label")?.as_str()?;
+                            let action = button.get("action")?.as_str()?;
+                            Some((action.to_owned(), label.to_owned()))
+                        })
+                        .take(crate::notify::MAX_BUTTONS)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_action = dict
+                .and_then(|d| d.get("default-action"))
+                .and_then(Value::as_str)
+                .filter(|action| !action.is_empty())
+                .map(str::to_owned);
+            let critical =
+                dict.and_then(|d| d.get("priority")).and_then(Value::as_str) == Some("urgent");
             let _ = event_tx.send(PortalEvent::AddNotification {
                 app_id,
                 id,
                 title,
                 body,
+                buttons,
+                default_action,
+                critical,
             });
             shell_waker.wake();
             bus.reply(call, &[])
@@ -1575,6 +1410,24 @@ fn handle_call(
                 .to_owned();
             let flags = call.args.get(3).and_then(Value::as_u32).unwrap_or(0);
             if !handle.is_empty() {
+                if flags & INHIBIT_LOGOUT != 0
+                    && let Ok(mut list) = state.logout_inhibitors.lock()
+                    && list.len() < MAX_LOGOUT_INHIBITORS
+                {
+                    list.push(LogoutInhibitor {
+                        handle: handle.clone(),
+                        app_id: arg_str(call, 1).chars().take(64).collect(),
+                        reason: call
+                            .args
+                            .get(4)
+                            .and_then(|o| o.get("reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(120)
+                            .collect(),
+                    });
+                }
                 state.inhibitors.insert(handle, flags);
                 state.sync_inhibit(event_tx, shell_waker);
             }
@@ -1704,92 +1557,6 @@ fn handle_call(
         }
 
         // ---- Screenshot ----
-        (IFACE_SCREENSHOT, "Screenshot" | "PickColor") => {
-            let pick_color = call.member == "PickColor";
-            let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
-                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
-            };
-            let id = state.next_capture_id;
-            state.next_capture_id = state.next_capture_id.wrapping_add(1).max(1);
-            let capture_path = runtime_dir.join(format!("crystal-portal-capture-{id}.raw"));
-            let path_str = capture_path.to_string_lossy().into_owned();
-            state.pending_captures.insert(
-                id,
-                PendingCapture {
-                    call: call.clone(),
-                    path: capture_path,
-                    pick_color,
-                },
-            );
-            let _ = event_tx.send(PortalEvent::RequestCapture { id, path: path_str });
-            shell_waker.wake();
-            Ok(())
-        }
-
-        // ---- ScreenCast ----
-        (IFACE_SCREENCAST, "CreateSession") => {
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            state.screencast_sessions.insert(
-                session_handle,
-                ScreenCastSession {
-                    source_types: 1,
-                    cursor_mode: 2,
-                    node_id: None,
-                },
-            );
-            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
-        }
-        (IFACE_SCREENCAST, "SelectSources") => {
-            let session_handle = call.args.get(1).and_then(Value::as_str).unwrap_or("");
-            let options = call.args.get(3);
-            if let Some(session) = state.screencast_sessions.get_mut(session_handle) {
-                if let Some(types) = options.and_then(|o| o.get("types")).and_then(Value::as_u32) {
-                    session.source_types = types;
-                }
-                if let Some(mode) = options
-                    .and_then(|o| o.get("cursor_mode"))
-                    .and_then(Value::as_u32)
-                {
-                    session.cursor_mode = mode;
-                }
-            }
-            bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
-        }
-        (IFACE_SCREENCAST, "Start") => {
-            let handle = call
-                .args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let session_handle = call
-                .args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let app_id = call
-                .args
-                .get(2)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            state
-                .pending_screencasts
-                .insert(handle.clone(), (session_handle.clone(), call.clone()));
-            let _ = event_tx.send(PortalEvent::ConfirmScreenCast(ScreenCastRequest {
-                handle,
-                app_id,
-            }));
-            shell_waker.wake();
-            Ok(())
-        }
-
         // ---- Access ----
         (IFACE_ACCESS, "AccessDialog") => {
             let handle = call
@@ -1871,6 +1638,9 @@ fn handle_call(
                 id: format!("bg-{app_id}"),
                 title: format!("{name} is running in the background"),
                 body: "Manage background permissions in Refract › Privacy & Security.".into(),
+                buttons: Vec::new(),
+                default_action: None,
+                critical: false,
             });
             shell_waker.wake();
             bus.reply(
@@ -2100,10 +1870,6 @@ fn portal_property(iface: &str, prop: &str) -> Option<Value> {
         (IFACE_NOTIFICATION, "version") => Some(Value::U32(1)),
         (IFACE_INHIBIT, "version") => Some(Value::U32(3)),
         (IFACE_GLOBAL_SHORTCUTS, "version") => Some(Value::U32(1)),
-        (IFACE_SCREENSHOT, "version") => Some(Value::U32(2)),
-        (IFACE_SCREENCAST, "version") => Some(Value::U32(4)),
-        (IFACE_SCREENCAST, "AvailableSourceTypes") => Some(Value::U32(1)),
-        (IFACE_SCREENCAST, "AvailableCursorModes") => Some(Value::U32(2)),
         (IFACE_ACCESS, "version") => Some(Value::U32(1)),
         (IFACE_BACKGROUND, "version") => Some(Value::U32(2)),
         (IFACE_ACCOUNT, "version") => Some(Value::U32(1)),
@@ -2125,12 +1891,6 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
         IFACE_NOTIFICATION => vec![("version", Value::U32(1))],
         IFACE_INHIBIT => vec![("version", Value::U32(3))],
         IFACE_GLOBAL_SHORTCUTS => vec![("version", Value::U32(1))],
-        IFACE_SCREENSHOT => vec![("version", Value::U32(2))],
-        IFACE_SCREENCAST => vec![
-            ("version", Value::U32(4)),
-            ("AvailableSourceTypes", Value::U32(1)),
-            ("AvailableCursorModes", Value::U32(2)),
-        ],
         IFACE_ACCESS => vec![("version", Value::U32(1))],
         IFACE_BACKGROUND => vec![("version", Value::U32(2))],
         IFACE_ACCOUNT => vec![("version", Value::U32(1))],
@@ -2636,76 +2396,6 @@ fn evdev_key_from_name(name: &str) -> Option<u32> {
     }
 }
 
-/// Samples the centre pixel of a raw capture buffer (`[w:u32, h:u32, XRGB8888...]`).
-pub fn sample_center_pixel(raw: &[u8], width: u32, height: u32) -> Option<(f64, f64, f64)> {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 || raw.len() < 8 + w * h * 4 {
-        return None;
-    }
-    let idx = (h / 2) * w + (w / 2);
-    let offset = 8 + idx * 4;
-    let pixel = u32::from_le_bytes(raw[offset..offset + 4].try_into().ok()?);
-    let r = ((pixel >> 16) & 0xff) as f64 / 255.0;
-    let g = ((pixel >> 8) & 0xff) as f64 / 255.0;
-    let b = (pixel & 0xff) as f64 / 255.0;
-    Some((r, g, b))
-}
-
-/// Encodes a raw capture buffer (`[w:u32, h:u32, XRGB8888...]`) to a PNG file.
-pub fn save_screenshot_png(raw: &[u8], width: u32, height: u32) -> io::Result<PathBuf> {
-    let dir = screenshot_directory();
-    std::fs::create_dir_all(&dir)?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let path = dir.join(format!("screenshot-{ts}.png"));
-    encode_raw_to_png(raw, width, height, &path)?;
-    Ok(path)
-}
-
-fn screenshot_directory() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join("Pictures").join("Screenshots");
-    }
-    std::env::temp_dir()
-}
-
-pub fn encode_raw_to_png(raw: &[u8], width: u32, height: u32, dest: &Path) -> io::Result<()> {
-    let w = width as usize;
-    let h = height as usize;
-    let expected = w
-        .checked_mul(h)
-        .and_then(|n| n.checked_mul(4))
-        .and_then(|n| n.checked_add(8))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "capture size overflow"))?;
-    if w == 0 || h == 0 || raw.len() < expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated capture buffer",
-        ));
-    }
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for chunk in raw[8..expected].chunks_exact(4) {
-        let pixel = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        rgb.push(((pixel >> 16) & 0xff) as u8);
-        rgb.push(((pixel >> 8) & 0xff) as u8);
-        rgb.push((pixel & 0xff) as u8);
-    }
-    let file = std::fs::File::create(dest)?;
-    let writer = io::BufWriter::new(file);
-    let mut encoder = png::Encoder::new(writer, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut png_writer = encoder
-        .write_header()
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    png_writer
-        .write_image_data(&rgb)
-        .map_err(|e| io::Error::other(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2727,27 +2417,6 @@ mod tests {
         );
         assert_eq!(parse_shortcut_trigger("LOGO+Space"), Some((8, 57)));
         assert_eq!(parse_shortcut_trigger(""), None);
-    }
-
-    #[test]
-    fn encodes_capture_to_png_and_samples_color() {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&2u32.to_le_bytes());
-        raw.extend_from_slice(&2u32.to_le_bytes());
-        // 4 pixels of pure red (0x00FF0000)
-        for _ in 0..4 {
-            raw.extend_from_slice(&0x00ff_0000u32.to_le_bytes());
-        }
-        let (r, g, b) = sample_center_pixel(&raw, 2, 2).unwrap();
-        assert!((r - 1.0).abs() < 1e-6);
-        assert!(g.abs() < 1e-6);
-        assert!(b.abs() < 1e-6);
-
-        let dest = std::env::temp_dir().join("crystal-portal-test-shot.png");
-        encode_raw_to_png(&raw, 2, 2, &dest).unwrap();
-        let bytes = std::fs::read(&dest).unwrap();
-        let _ = std::fs::remove_file(&dest);
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]

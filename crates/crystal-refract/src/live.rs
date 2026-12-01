@@ -1542,6 +1542,50 @@ impl Refract {
             rows,
             "The clock never shows seconds: that would wake the processor every second.",
         )];
+        // World clocks for the clock's Today view.
+        let clocks: Vec<&str> = c
+            .preference("world_clocks", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|zone| !zone.is_empty())
+            .collect();
+        let mut clock_rows: Vec<Item> = clocks
+            .iter()
+            .map(|zone| {
+                let rest: Vec<&str> = clocks.iter().copied().filter(|z| z != zone).collect();
+                action(
+                    &zone.rsplit('/').next().unwrap_or(zone).replace('_', " "),
+                    "Remove",
+                    Msg::Set("world_clocks", rest.join(",")),
+                )
+            })
+            .collect();
+        if clocks.len() < 4 {
+            let offered: Vec<(&str, String)> = TIME_ZONES
+                .iter()
+                .copied()
+                .filter(|zone| !clocks.contains(zone))
+                .map(|zone| {
+                    let mut next = clocks.clone();
+                    next.push(zone);
+                    (zone, next.join(","))
+                })
+                .collect();
+            clock_rows.push(self.choices(
+                "Add a world clock",
+                "world_clocks",
+                "Choose a city",
+                offered.iter().map(|(zone, value)| (value.as_str(), *zone)),
+            ));
+        }
+        content.push(section(
+            clock_rows,
+            "World clocks show in Today, under the clock in the taskbar.",
+        ));
+        content.push(section(
+            vec![self.flag(c, "Show the weather", "weather", false)],
+            "Today shows the current weather from Open-Meteo. Turning it on sends your approximate location (rounded to about 10 km) to Open-Meteo when Today opens, at most every 30 minutes.",
+        ));
         if let Some(error) = hw
             .timedate
             .as_ref()
