@@ -31,21 +31,21 @@ dependencies = [
 
 [[package]]
 name = "crystal-acceptance"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "png",
 ]
 
 [[package]]
 name = "crystal-admin"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-sys",
 ]
 
 [[package]]
 name = "crystal-beryl"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-sys",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-capture"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-renderer",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-comp"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-protocol-gen",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-config"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-sys",
  "serde_json",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-greeter"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-renderer",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-lattice"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-renderer",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-onyx"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-renderer",
@@ -117,11 +117,11 @@ dependencies = [
 
 [[package]]
 name = "crystal-protocol-gen"
-version = "0.1.0"
+version = "0.7.0-alpha"
 
 [[package]]
 name = "crystal-quartz"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-renderer",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-refract"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-renderer",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-renderer"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-sys",
  "png",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-shell"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-protocol-gen",
@@ -164,11 +164,11 @@ dependencies = [
 
 [[package]]
 name = "crystal-sys"
-version = "0.1.0"
+version = "0.7.0-alpha"
 
 [[package]]
 name = "crystal-ui"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-config",
  "crystal-protocol-gen",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-wayland"
-version = "0.1.0"
+version = "0.7.0-alpha"
 dependencies = [
  "crystal-sys",
 ]

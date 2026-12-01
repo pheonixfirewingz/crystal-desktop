@@ -6,7 +6,7 @@ use. An idle desktop makes zero wakeups. It does not use libwayland,
 wlroots, Smithay, a GUI toolkit, or an async runtime; its only third-party
 crates are `png`, `ttf-parser`, and `serde_json`.
 
-**Status:** 0.1, a development build, not a release. Linux x86_64,
+**Status:** 0.7 alpha, a development build, not a release. Linux x86_64,
 Rust 1.97.1 stable, Edition 2024.
 
 It includes the compositor, the shell (taskbar, Start, Quick Settings,

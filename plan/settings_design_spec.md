@@ -295,7 +295,7 @@ and where it matters, how the setting saves energy.
 - **Scanners** (SANE) with Scan, saved to Pictures as PNG.
 
 ### Software Update
-- Hero: update glyph, "Crystal 0.1.1 is ready", size. **Restart now** and
+- Hero: update glyph, "Crystal 0.7.1 is ready", size. **Restart now** and
   **Last checked**.
 - **Firmware** (only when fwupd has updatable devices): each device with a
   newer release, "current → new", and **Update** (fwupdmgr downloads it;
