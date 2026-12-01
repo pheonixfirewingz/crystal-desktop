@@ -19,6 +19,7 @@ pub mod label;
 pub mod menu;
 pub mod notification;
 pub mod overlays;
+pub mod picture;
 pub mod scrollbar;
 pub mod tabs;
 
@@ -54,6 +55,7 @@ pub use notification::{
 pub use overlays::{
     Dialog, Drawer, OSD_DURATION, OsdToast, Prompt, PushStack, Tooltip, prompt_field,
 };
+pub use picture::{MAX_ZOOM, MIN_ZOOM, PictureView, Zoom};
 pub use scrollbar::{SCROLLBAR_HIT_WIDTH, Scrollbar};
 pub use tabs::{PILL_BAR_HEIGHT_COMPACT, PILL_BAR_HEIGHT_DESKTOP, TabItem, TabStyle, Tabs};
 

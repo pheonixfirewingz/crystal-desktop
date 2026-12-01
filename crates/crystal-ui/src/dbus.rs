@@ -449,7 +449,12 @@ fn handle_notification_call(
         }
         "GetServerInformation" => {
             let mut body = Vec::new();
-            for value in ["Crystal", "Crystal Desktop", env!("CARGO_PKG_VERSION"), "1.2"] {
+            for value in [
+                "Crystal",
+                "Crystal Desktop",
+                env!("CARGO_PKG_VERSION"),
+                "1.2",
+            ] {
                 put_string(&mut body, value);
             }
             send_return(stream, serial, message, destination, "ssss", &body)?;

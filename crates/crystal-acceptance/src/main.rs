@@ -33,6 +33,87 @@ const ALLOWED_REGISTRY_PACKAGES: &[(&str, &str)] = &[
     ("zmij", "1.0.23"),
 ];
 
+/// Registry packages only Opal (`crystal-opal`) may use, for the picture
+/// formats not reasonable to write in-house: WebP (`image-webp`), JPEG XL
+/// (`jxl-oxide`), and SVG (`resvg`). The audit checks that no other crate
+/// reaches them.
+const OPAL_ONLY_PACKAGES: &[(&str, &str)] = &[
+    ("alloc-no-stdlib", "2.0.4"),
+    ("alloc-stdlib", "0.2.4"),
+    ("arrayref", "0.3.9"),
+    ("arrayvec", "0.7.9"),
+    ("autocfg", "1.5.1"),
+    ("base64", "0.23.1"),
+    ("brotli-decompressor", "5.0.3"),
+    ("bytemuck", "1.25.2"),
+    ("bytemuck_derive", "1.12.1"),
+    ("byteorder-lite", "0.1.0"),
+    ("data-url", "0.3.2"),
+    ("euclid", "0.22.14"),
+    ("float-cmp", "0.9.0"),
+    ("foldhash", "0.2.0"),
+    ("font-types", "0.12.7"),
+    ("fontconfig-parser", "0.5.8"),
+    ("fontdb", "0.24.0"),
+    ("harfrust", "0.15.0"),
+    ("image-webp", "0.2.4"),
+    ("imagesize", "0.15.0"),
+    ("jxl-bitstream", "1.1.0"),
+    ("jxl-coding", "1.0.1"),
+    ("jxl-color", "0.11.0"),
+    ("jxl-frame", "0.13.3"),
+    ("jxl-grid", "0.6.2"),
+    ("jxl-image", "0.13.0"),
+    ("jxl-jbr", "0.2.1"),
+    ("jxl-modular", "0.11.3"),
+    ("jxl-oxide", "0.12.6"),
+    ("jxl-oxide-common", "1.0.0"),
+    ("jxl-render", "0.12.4"),
+    ("jxl-threadpool", "1.0.0"),
+    ("jxl-vardct", "0.11.1"),
+    ("kurbo", "0.13.1"),
+    ("libc", "0.2.191"),
+    ("log", "0.4.35"),
+    ("memmap2", "0.9.12"),
+    ("num-traits", "0.2.19"),
+    ("once_cell", "1.21.4"),
+    ("pico-args", "0.5.0"),
+    ("pin-project-lite", "0.2.18"),
+    ("polycool", "0.4.0"),
+    ("quick-error", "2.0.1"),
+    ("read-fonts", "0.46.0"),
+    ("resvg", "0.50.0"),
+    ("rgb", "0.8.53"),
+    ("roxmltree", "0.20.0"),
+    ("roxmltree", "0.21.2"),
+    ("simplecss", "0.2.2"),
+    ("siphasher", "1.0.4"),
+    ("skrifa", "0.49.0"),
+    ("slotmap", "1.1.1"),
+    ("smallvec", "1.16.6"),
+    ("stable_deref_trait", "1.2.1"),
+    ("strict-num", "0.1.1"),
+    ("svgtypes", "0.16.2"),
+    ("synstructure", "0.14.0"),
+    ("tiny-skia", "0.12.0"),
+    ("tiny-skia-path", "0.12.0"),
+    ("tinyvec", "1.13.3"),
+    ("tracing", "0.1.44"),
+    ("tracing-core", "0.1.36"),
+    ("unicode-bidi", "0.3.18"),
+    ("unicode-script", "0.5.9"),
+    ("unicode-vo", "0.1.0"),
+    ("usvg", "0.50.0"),
+    ("version_check", "0.9.5"),
+    ("xmlwriter", "0.1.0"),
+    ("yoke", "0.8.4"),
+    ("yoke-derive", "0.8.4"),
+    ("zerofrom", "0.1.8"),
+    ("zerofrom-derive", "0.1.8"),
+];
+/// The one workspace crate allowed [`OPAL_ONLY_PACKAGES`].
+const OPAL_CRATE: &str = "crystal-opal";
+
 struct Case {
     name: &'static str,
     arguments: &'static [&'static str],
@@ -205,6 +286,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "crystal-onyx",
                 "-p",
                 "crystal-beryl",
+                "-p",
+                "crystal-opal",
             ])
             .status()?;
         if !status.success() {
@@ -531,44 +614,115 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 fn audit_cargo_lock(path: &Path) -> io::Result<()> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
     let lock = fs::read_to_string(path)?;
-    let mut actual = BTreeSet::new();
+    // Every package: its version, whether it comes from the registry, and
+    // its dependencies as written ("name" or "name version").
+    let mut packages: Vec<(String, String, bool, Vec<String>)> = Vec::new();
     for package in lock.split("[[package]]").skip(1) {
         let mut name = None;
         let mut version = None;
         let mut registry = false;
+        let mut dependencies = Vec::new();
+        let mut in_dependencies = false;
         for line in package.lines() {
-            if let Some(value) = lock_value(line, "name") {
+            if in_dependencies {
+                if line.trim() == "]" {
+                    in_dependencies = false;
+                } else if let Some(dependency) = line.trim().strip_prefix('"') {
+                    dependencies.push(
+                        dependency
+                            .trim_end_matches(',')
+                            .trim_end_matches('"')
+                            .to_owned(),
+                    );
+                }
+            } else if let Some(value) = lock_value(line, "name") {
                 name = Some(value);
             } else if let Some(value) = lock_value(line, "version") {
                 version = Some(value);
             } else if let Some(value) = lock_value(line, "source") {
                 registry = value.starts_with("registry+");
+            } else if line.starts_with("dependencies = [") {
+                in_dependencies = true;
             }
         }
-        if registry {
-            actual.insert((
-                name.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "package has no name")
-                })?,
-                version.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "package has no version")
-                })?,
-            ));
-        }
+        packages.push((
+            name.ok_or_else(|| invalid("package has no name".into()))?,
+            version.ok_or_else(|| invalid("package has no version".into()))?,
+            registry,
+            dependencies,
+        ));
     }
-    let expected = ALLOWED_REGISTRY_PACKAGES
+    let actual: BTreeSet<(String, String)> = packages
         .iter()
-        .map(|(name, version)| ((*name).to_owned(), (*version).to_owned()))
+        .filter(|(_, _, registry, _)| *registry)
+        .map(|(name, version, _, _)| (name.clone(), version.clone()))
+        .collect();
+    let to_set = |list: &[(&str, &str)]| {
+        list.iter()
+            .map(|(name, version)| ((*name).to_owned(), (*version).to_owned()))
+            .collect::<BTreeSet<_>>()
+    };
+    let shared = to_set(ALLOWED_REGISTRY_PACKAGES);
+    let expected = shared
+        .union(&to_set(OPAL_ONLY_PACKAGES))
+        .cloned()
         .collect::<BTreeSet<_>>();
     if actual != expected {
         let added = actual.difference(&expected).cloned().collect::<Vec<_>>();
         let removed = expected.difference(&actual).cloned().collect::<Vec<_>>();
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Cargo.lock allowlist mismatch; added={added:?} removed={removed:?}"),
-        ));
+        return Err(invalid(format!(
+            "Cargo.lock allowlist mismatch; added={added:?} removed={removed:?}"
+        )));
+    }
+    // Walk the dependency graph from every workspace crate but Opal: it
+    // may reach only the shared allowlist.
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, (name, ..)) in packages.iter().enumerate() {
+        by_name.entry(name.as_str()).or_default().push(index);
+    }
+    let resolve = |dependency: &str| -> Option<usize> {
+        let mut parts = dependency.split_whitespace();
+        let name = parts.next()?;
+        let candidates = by_name.get(name)?;
+        match parts.next() {
+            Some(version) => candidates
+                .iter()
+                .copied()
+                .find(|&index| packages[index].1 == version),
+            None => candidates.first().copied(),
+        }
+    };
+    let mut stack: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _, registry, _))| !registry && name != OPAL_CRATE)
+        .map(|(index, _)| index)
+        .collect();
+    let mut seen: BTreeSet<usize> = stack.iter().copied().collect();
+    while let Some(index) = stack.pop() {
+        for dependency in &packages[index].3 {
+            let target = resolve(dependency)
+                .ok_or_else(|| invalid(format!("Cargo.lock names unknown {dependency}")))?;
+            let (name, version, registry, _) = &packages[target];
+            if !registry && name == OPAL_CRATE {
+                return Err(invalid(format!(
+                    "{} depends on {OPAL_CRATE}",
+                    packages[index].0
+                )));
+            }
+            if *registry && !shared.contains(&(name.clone(), version.clone())) {
+                return Err(invalid(format!(
+                    "{} reaches Opal-only package {name} {version}",
+                    packages[index].0
+                )));
+            }
+            if seen.insert(target) {
+                stack.push(target);
+            }
+        }
     }
     Ok(())
 }
@@ -606,6 +760,29 @@ mod tests {
     fn frame_hash_is_stable_and_content_sensitive() {
         assert_eq!(hash(b"Crystal"), hash(b"Crystal"));
         assert_ne!(hash(b"Crystal"), hash(b"crystal"));
+    }
+
+    #[test]
+    fn opal_only_packages_are_refused_elsewhere() {
+        let lock =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"))
+                .unwrap();
+        // Make Beryl depend on resvg.
+        let tampered = lock.replacen(
+            "name = \"crystal-beryl\"\nversion = \"0.7.0-alpha\"\ndependencies = [\n",
+            "name = \"crystal-beryl\"\nversion = \"0.7.0-alpha\"\ndependencies = [\n \"resvg\",\n",
+            1,
+        );
+        assert_ne!(tampered, lock);
+        let path = std::env::temp_dir().join(format!("crystal-lock-audit-{}", std::process::id()));
+        fs::write(&path, tampered).unwrap();
+        let error = audit_cargo_lock(&path).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert!(
+            error
+                .to_string()
+                .contains("crystal-beryl reaches Opal-only package resvg")
+        );
     }
 
     #[test]

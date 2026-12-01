@@ -101,6 +101,7 @@ define_icons!(
     (LocationDot, "location-dot"),
     (Lock, "lock"),
     (MagnifyingGlass, "magnifying-glass"),
+    (Minus, "minus"),
     (Memory, "memory"),
     (Microchip, "microchip"),
     (Microphone, "microphone"),
@@ -117,6 +118,7 @@ define_icons!(
     (Quartz, "quartz"),
     (RightFromBracket, "right-from-bracket"),
     (RotateLeft, "rotate-left"),
+    (RotateRight, "rotate-right"),
     (Scissors, "scissors"),
     (Server, "server"),
     (ShareNodes, "share-nodes"),
@@ -157,6 +159,8 @@ pub fn app_glyph(app_id: &str) -> (IconName, crate::theme::ColorToken) {
         (IconName::Gear, ColorToken::Text2)
     } else if id.contains("beryl") || id.contains("notes") {
         (IconName::PenToSquare, ColorToken::IconData(0xf0a01c))
+    } else if id.contains("opal") {
+        (IconName::Image, ColorToken::IconData(0xa855f7))
     } else if id.contains("quartz") || id.contains("task") {
         (IconName::Quartz, ColorToken::IconData(0x22a8a0))
     } else if id == "system" || id == "crystal" {

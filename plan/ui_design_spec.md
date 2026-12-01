@@ -332,6 +332,7 @@ and no gloss.
 | Lattice | `folder` | `#3d8bf2` |
 | Refract | `gear` | `text 2` |
 | Beryl | `pen-to-square` | `#f0a01c` |
+| Opal | `image` | `#a855f7` |
 | Appearance | `circle-half-stroke` | `text` |
 | Desktop & Windows | `table-columns` | `text` |
 | Wallpaper | `image` | `#17a2e6` |

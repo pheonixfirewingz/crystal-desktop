@@ -23,6 +23,10 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     content.push_str(&line[..MIB as usize % line.len()]);
     fs::write(&note, content)?;
 
+    // A full-HD picture for Opal: 8 MB decoded.
+    let picture = root.join("picture.bmp");
+    fs::write(&picture, gradient_bmp(1920, 1080))?;
+
     let mut command = session(root, SIZE, "aurora")?;
     let capture = root.join("idle-ready.ppm");
     command
@@ -33,6 +37,8 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         .arg("--debug-app").arg(binary("crystal-refract"))
         .arg("--debug-app").arg(binary("crystal-beryl"))
         .arg("--debug-app-arg").arg(note)
+        .arg("--debug-app").arg(binary("crystal-opal"))
+        .arg("--debug-app-arg").arg(picture)
         .arg("--debug-app").arg(binary("crystal-onyx"))
         .args(["--debug-app-arg", "--no-animations", "--debug-app-arg", "--command",
             "--debug-app-arg", "i=0; while [ \"$i\" -lt 10060 ]; do printf 'Crystal acceptance line %s\\n' \"$i\"; i=$((i+1)); done"])
@@ -124,6 +130,8 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
             ("crystal-lattice", 16),
             ("crystal-refract", 12),
             ("crystal-beryl", 10),
+            // 8.3 MB of it is the picture (15.8 MB measured, release).
+            ("crystal-opal", 20),
         ] {
             let mut found = false;
             for (pid, process) in after.iter().filter(|(_, process)| process.name == name) {
@@ -359,4 +367,32 @@ fn rectangles<const N: usize>(line: &str) -> Result<[[i32; 4]; N]> {
         .into());
     }
     Ok(rects.try_into()?)
+}
+
+/// An uncompressed 24-bit bottom-up BMP with a diagonal colour gradient.
+fn gradient_bmp(width: u32, height: u32) -> Vec<u8> {
+    let stride = (width * 3).div_ceil(4) * 4;
+    let size = 54 + stride * height;
+    let mut data = Vec::with_capacity(size as usize);
+    data.extend_from_slice(b"BM");
+    data.extend_from_slice(&size.to_le_bytes());
+    data.extend_from_slice(&[0; 4]);
+    data.extend_from_slice(&54u32.to_le_bytes());
+    data.extend_from_slice(&40u32.to_le_bytes());
+    data.extend_from_slice(&width.to_le_bytes());
+    data.extend_from_slice(&height.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&24u16.to_le_bytes());
+    data.extend_from_slice(&[0; 24]);
+    for y in 0..height {
+        for x in 0..width {
+            data.extend_from_slice(&[
+                (x * 255 / width) as u8,
+                (y * 255 / height) as u8,
+                ((x + y) * 255 / (width + height)) as u8,
+            ]);
+        }
+        data.resize(54 + ((y + 1) * stride) as usize, 0);
+    }
+    data
 }

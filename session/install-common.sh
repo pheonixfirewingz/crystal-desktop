@@ -2,7 +2,7 @@
 # Shared helpers for session/install.sh and session/debug_install.sh.
 # Sourced with cwd at the crystal-desktop workspace root.
 
-CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-quartz crystal-greeter crystal-admin crystal-capture"
+CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-opal crystal-quartz crystal-greeter crystal-admin crystal-capture"
 
 crystal_install_usage() {
     script="$1"
@@ -71,6 +71,16 @@ crystal_install_user() {
     rm -rf "$lib.old"
     install -m 755 session/crystal-session "$HOME/.local/bin/crystal-session"
     install -m 755 session/crystal-vt-test "$HOME/.local/bin/crystal-vt-test"
+    crystal_install_opal_entry "$lib" "$HOME/.local/share/applications" ""
+}
+
+# Opal's desktop entry, so xdg-open and Refract's Default Apps can open
+# pictures with it. $1 is the binary's directory, $2 the applications
+# directory, $3 "sudo" for a system install.
+crystal_install_opal_entry() {
+    sed "s|@LIB@|$1|g" session/crystal.opal.desktop >"${TMPDIR:-/tmp}/crystal.opal.desktop.$$"
+    $3 install -Dm 644 "${TMPDIR:-/tmp}/crystal.opal.desktop.$$" "$2/crystal.opal.desktop"
+    rm -f "${TMPDIR:-/tmp}/crystal.opal.desktop.$$"
 }
 
 # Installs Refract's root helper and its Polkit actions. pkexec trusts only a
@@ -146,6 +156,7 @@ crystal_install_greeter() {
     fi
 
     sudo install -m 755 session/crystal-session /usr/bin/crystal-session
+    crystal_install_opal_entry /usr/lib/crystal /usr/share/applications sudo
     # `crystal-greeter --set` (run by Refract's root helper) from a trusted path.
     sudo ln -sf /usr/lib/crystal/crystal-greeter /usr/bin/crystal-greeter
     crystal_install_wayland_session /usr/bin/crystal-session

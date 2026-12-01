@@ -62,30 +62,42 @@ impl Lattice {
                         ));
                     }
                 }
-                rows.push(submenu(
-                    "Open with",
-                    I::Folder,
-                    vec![
-                        if directory {
-                            row(
-                                "Lattice",
-                                I::Folder,
-                                action(Launch("crystal-lattice", path.clone())),
-                            )
-                        } else {
-                            row(
-                                "Beryl",
-                                I::PenToSquare,
-                                action(Launch("crystal-beryl", path.clone())),
-                            )
-                        },
-                        row(
-                            "Onyx",
-                            I::Terminal,
-                            action(Launch("crystal-onyx", path.clone())),
-                        ),
-                    ],
+                let picture = !directory
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            crystal_renderer::PictureFormat::EXTENSIONS
+                                .iter()
+                                .any(|known| known.eq_ignore_ascii_case(ext))
+                        });
+                let mut open_with = Vec::new();
+                if picture {
+                    open_with.push(row(
+                        "Opal",
+                        I::Image,
+                        action(Launch("crystal-opal", path.clone())),
+                    ));
+                }
+                open_with.push(if directory {
+                    row(
+                        "Lattice",
+                        I::Folder,
+                        action(Launch("crystal-lattice", path.clone())),
+                    )
+                } else {
+                    row(
+                        "Beryl",
+                        I::PenToSquare,
+                        action(Launch("crystal-beryl", path.clone())),
+                    )
+                });
+                open_with.push(row(
+                    "Onyx",
+                    I::Terminal,
+                    action(Launch("crystal-onyx", path.clone())),
                 ));
+                rows.push(submenu("Open with", I::Folder, open_with));
                 if !directory && super::archive::kind_of(&path).is_some() {
                     rows.push(row(
                         "Extract here",

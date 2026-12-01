@@ -36,6 +36,11 @@ The higher priority wins a trade-off. Say so in the change description.
 - Never `mmap` peer memory. Read client `wl_shm` pools with positioned I/O.
 - No new third-party crates. The allowlist (`png`, `ttf-parser`,
   `serde_json`) is closed and enforced by `crystal-acceptance --audit-lock`.
+  The one exception is `crystal-opal`, which may use `image-webp`,
+  `jxl-oxide`, and `resvg` (with their dependencies, listed in
+  `OPAL_ONLY_PACKAGES`) for formats not reasonable to write in-house. The
+  audit fails if any other crate reaches them. JPEG and BMP stay in-house
+  (`crystal-renderer`).
 
 ## Crates
 
@@ -49,6 +54,7 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-config` | Shared configuration |
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract`, `crystal-beryl` | Terminal, files, settings, notes |
+| `crystal-opal` | Image viewer (PNG, JPEG, BMP, WebP, JPEG XL, SVG) |
 | `crystal-capture` | The only program given screen pixels (`crystal_capture_v1`): prompt, screenshots, colour pick, recording, Screenshot/ScreenCast portal |
 | `crystal-acceptance` | Goldens, lock audit, portability checks |
 
@@ -69,7 +75,8 @@ The specs in `plan/` are the source of truth. Keep code and spec in step.
 - `plan/ui_design_spec.md`: look, adaptive colours, windows, shell, phone
   layout, menus, budgets
 - `plan/settings_design_spec.md`, `lattice_design_spec.md`,
-  `tray_widgets_design_spec.md`, `onyx_design_spec.md`: the apps
+  `tray_widgets_design_spec.md`, `onyx_design_spec.md`,
+  `opal_design_spec.md`: the apps
 - `plan/crystal_ui_framework.md`: the app framework
 - `plan/linux_distro.md`: host packages and services Crystal needs or replaces
 

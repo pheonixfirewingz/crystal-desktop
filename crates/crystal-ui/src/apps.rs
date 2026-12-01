@@ -193,15 +193,20 @@ pub fn discover_apps() -> Vec<AppEntry> {
     if std::env::var_os("CRYSTAL_DETERMINISTIC").is_some() {
         return apps;
     }
-    apps.push(AppEntry {
-        id: "crystal.quartz".into(),
-        name: "Quartz".into(),
-        kind: "Task Manager".into(),
-        command: vec!["crystal-quartz".into()],
-        icon: None,
-        terminal: false,
-        working_dir: None,
-    });
+    for (id, name, kind, binary) in [
+        ("crystal.quartz", "Quartz", "Task Manager", "crystal-quartz"),
+        ("crystal.opal", "Opal", "Image Viewer", "crystal-opal"),
+    ] {
+        apps.push(AppEntry {
+            id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+            command: vec![binary.into()],
+            icon: None,
+            terminal: false,
+            working_dir: None,
+        });
+    }
     let directories = application_directories();
 
     let mut seen = std::collections::HashSet::new();

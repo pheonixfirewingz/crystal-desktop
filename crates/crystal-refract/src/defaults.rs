@@ -1,12 +1,14 @@
 //! Default Apps: which installed app opens each kind of file, and
 //! Crystal's recommended apps for the jobs it does not do natively.
 //!
-//! Crystal 1.0 ships no image viewer, document viewer, media player,
-//! calculator, calendar, or mail app of its own: well-maintained GNOME
-//! apps from Flathub do these jobs, cost nothing until opened, and Bazaar
-//! (the distribution's store) keeps them updated. Writing them natively
-//! would mean image, PDF, and video decoders that the closed dependency
-//! allowlist cannot provide. Refract offers each one with a single Install
+//! Crystal's own image viewer, Opal, reads PNG, JPEG, BMP, WebP, JPEG XL,
+//! and SVG; its desktop file lists only those, so choosing it for Images
+//! leaves GIF, HEIF, AVIF, and TIFF with the apps that read them. Crystal
+//! 1.0 ships no document viewer, media player, calculator, calendar, or
+//! mail app of its own: well-maintained GNOME apps from Flathub do these
+//! jobs, cost nothing until opened, and Bazaar (the distribution's store)
+//! keeps them updated. Writing them natively would mean PDF and video
+//! decoders that the closed dependency allowlist cannot provide. Refract offers each one with a single Install
 //! button (`flatpak install --user`, no administrator needed) and sets it as
 //! the default when it arrives.
 //!
@@ -314,10 +316,25 @@ fn read_snapshot() -> Snapshot {
     }
 }
 
-pub fn write_default(role: &Role, app: &str) -> std::io::Result<()> {
+/// The role's types `app` takes: those its desktop file lists, or all of
+/// them when it lists none (or is not known), so choosing a viewer that
+/// reads only some image formats leaves the others with their own apps.
+pub fn types_for<'a>(role: &'a Role, handler: Option<&Handler>) -> Vec<&'a str> {
+    match handler {
+        Some(handler) if !handler.mime_types.is_empty() => role
+            .mime_types
+            .iter()
+            .copied()
+            .filter(|mime| handler.mime_types.iter().any(|m| m == mime))
+            .collect(),
+        _ => role.mime_types.to_vec(),
+    }
+}
+
+pub fn write_default(app: &str, mime_types: &[&str]) -> std::io::Result<()> {
     let path = mimeapps_path().ok_or_else(|| std::io::Error::other("No config folder"))?;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let updated = set_defaults(&text, role.mime_types, app);
+    let updated = set_defaults(&text, mime_types, app);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -354,7 +371,7 @@ fn install(role: usize) -> Result<String, String> {
         Err(error) => return Err(error.to_string()),
     }
     if !role.mime_types.is_empty() {
-        write_default(role, &format!("{id}.desktop")).map_err(|e| e.to_string())?;
+        write_default(&format!("{id}.desktop"), role.mime_types).map_err(|e| e.to_string())?;
     }
     Ok(format!("Installed {name}."))
 }
@@ -390,7 +407,11 @@ impl Defaults {
         let Some(role) = ROLES.get(role) else {
             return;
         };
-        match write_default(role, app) {
+        let handler = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.handlers.iter().find(|handler| handler.id == app));
+        match write_default(app, &types_for(role, handler)) {
             Ok(()) => self.reload(),
             Err(error) => self.status = Some(error.to_string()),
         }
@@ -436,6 +457,20 @@ impl Defaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewer_takes_only_the_types_it_reads() {
+        let viewer = parse_handler(
+            "crystal.opal.desktop",
+            "[Desktop Entry]\nName=Opal\nMimeType=image/png;image/jpeg;image/webp;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            types_for(&ROLES[0], Some(&viewer)),
+            ["image/png", "image/jpeg", "image/webp"]
+        );
+        assert_eq!(types_for(&ROLES[0], None).len(), ROLES[0].mime_types.len());
+    }
 
     #[test]
     fn reads_handlers_from_desktop_files() {

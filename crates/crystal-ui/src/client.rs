@@ -2053,6 +2053,24 @@ impl WaylandRuntime {
         Ok(())
     }
 
+    /// `xdg_toplevel.set_fullscreen` (on the compositor's choice of
+    /// output) or `unset_fullscreen`.
+    pub(crate) fn set_fullscreen(&mut self, id: SurfaceId, fullscreen: bool) -> io::Result<()> {
+        if let Some(toplevel) = self
+            .surfaces
+            .get(&id)
+            .and_then(|surface| surface.xdg_toplevel)
+        {
+            if fullscreen {
+                self.connection
+                    .send(toplevel, 11, Arguments::new().object(0))?;
+            } else {
+                self.connection.send(toplevel, 12, Arguments::new())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn wl_surface_id(&self, id: SurfaceId) -> Option<u32> {
         self.surfaces.get(&id).map(|s| s.wl_surface)
     }

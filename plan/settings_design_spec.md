@@ -280,7 +280,10 @@ and where it matters, how the setting saves energy.
   **Calendar**, and **Calculator**: a select of installed apps, or Get
   *App* for Crystal's recommendation from Flathub (Loupe, Papers, Showtime,
   Decibels, Thunderbird, GNOME Calendar, GNOME Calculator), installed for
-  this user and made the default. Defaults go to `mimeapps.list`.
+  this user and made the default. Defaults go to `mimeapps.list`. Choosing
+  an app sets only the role's types its desktop file lists: Opal (installed
+  with Crystal) takes PNG, JPEG, BMP, WebP, JPEG XL, and SVG, and GIF,
+  HEIF, AVIF, and TIFF keep their own app.
 
 ### Printers & Scanners
 - **Printers** from CUPS: name, state (Ready, Printing, Paused), Default,

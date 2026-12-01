@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Opal
+GenericName=Image Viewer
+Comment=View pictures
+Exec=@LIB@/crystal-opal %f
+TryExec=@LIB@/crystal-opal
+Terminal=false
+NoDisplay=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/bmp;image/x-bmp;image/webp;image/jxl;image/svg+xml;image/svg+xml-compressed;

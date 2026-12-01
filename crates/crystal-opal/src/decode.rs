@@ -1,0 +1,398 @@
+//! Reading a picture file into premultiplied ARGB.
+//!
+//! PNG, JPEG, and BMP go through `crystal-renderer` (JPEG and BMP are
+//! Crystal's own decoders). WebP, JPEG XL, and SVG use registry crates
+//! that only Opal may depend on: `image-webp`, `jxl-oxide` (single
+//! threaded, no thread pool left behind), and `resvg` (no embedded raster
+//! images, so an SVG cannot make Opal read other files).
+
+use crystal_renderer::{ArgbImage, Frame, Orientation, Picture, PictureFormat, frame_delay};
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+/// Largest picture decoded, in pixels: 64 MP is 256 MiB as ARGB.
+pub const MAX_PIXELS: usize = 64 * 1024 * 1024;
+/// Largest file read.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// An SVG is drawn so its longer side is at least this many pixels (and
+/// at most [`SVG_MAX_SIDE`]), so it stays sharp when shown large.
+const SVG_MIN_SIDE: f32 = 2048.0;
+const SVG_MAX_SIDE: f32 = 4096.0;
+
+/// A decoded picture and what it was.
+#[derive(Debug)]
+pub struct Decoded {
+    pub picture: Picture,
+    pub format: PictureFormat,
+    /// For SVG, its own size in CSS pixels (the raster is larger).
+    pub vector_size: Option<(f32, f32)>,
+}
+
+fn unsupported(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message.into())
+}
+
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// Whether `path` looks like a picture Opal reads, by extension.
+pub fn is_picture_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            PictureFormat::EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+        })
+}
+
+pub fn decode_file(path: &Path) -> io::Result<Decoded> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_FILE_BYTES {
+        return Err(unsupported("The file is larger than 256 MB."));
+    }
+    let mut data = Vec::new();
+    file.take(MAX_FILE_BYTES).read_to_end(&mut data)?;
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    decode_bytes(&data, extension)
+}
+
+pub fn decode_bytes(data: &[u8], extension: Option<&str>) -> io::Result<Decoded> {
+    let head = &data[..data.len().min(512)];
+    let format = PictureFormat::sniff(head, extension)
+        .ok_or_else(|| unsupported("This is not a picture Opal can read."))?;
+    let mut vector_size = None;
+    let picture = match format {
+        PictureFormat::Png | PictureFormat::Jpeg | PictureFormat::Bmp => {
+            crystal_renderer::decode_picture(data, MAX_PIXELS)?
+        }
+        PictureFormat::WebP => animation(decode_webp(data)?),
+        PictureFormat::JpegXl => animation(decode_jxl(data)?),
+        PictureFormat::Svg => {
+            let (image, size) = decode_svg(data)?;
+            vector_size = Some(size);
+            upright(image)
+        }
+    };
+    Ok(Decoded {
+        picture,
+        format,
+        vector_size,
+    })
+}
+
+fn upright(image: ArgbImage) -> Picture {
+    Picture::still(image, Orientation::UPRIGHT)
+}
+
+fn animation((frames, loops): (Vec<Frame>, u32)) -> Picture {
+    Picture {
+        frames,
+        loops,
+        orientation: Orientation::UPRIGHT,
+    }
+}
+
+/// Whether one more `width`×`height` frame fits Opal's pixel budget after
+/// `frames` (all frames of an animation together share [`MAX_PIXELS`]).
+fn frame_fits(frames: &[Frame], pixels: usize) -> bool {
+    frames.len().saturating_add(1).saturating_mul(pixels) <= MAX_PIXELS
+}
+
+fn check_size(width: u32, height: u32) -> io::Result<usize> {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    if pixels == 0 {
+        return Err(invalid("The picture has no pixels."));
+    }
+    if pixels > MAX_PIXELS {
+        return Err(unsupported(format!(
+            "The picture is {width} × {height}, larger than Opal's 64 megapixel limit."
+        )));
+    }
+    Ok(pixels)
+}
+
+/// Straight-alpha 8-bit samples to premultiplied ARGB.
+fn premultiplied(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let a32 = u32::from(a);
+    let scale = |c: u8| (u32::from(c) * a32 + 127) / 255;
+    a32 << 24 | scale(r) << 16 | scale(g) << 8 | scale(b)
+}
+
+fn opaque(r: u8, g: u8, b: u8) -> u32 {
+    0xff00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
+}
+
+/// A WebP picture, or every frame of an animated one (composited by the
+/// decoder) and its loop count (0: forever).
+fn decode_webp(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
+    let mut decoder = image_webp::WebPDecoder::new(io::Cursor::new(data)).map_err(invalid)?;
+    let (width, height) = decoder.dimensions();
+    let pixels = check_size(width, height)?;
+    decoder.set_memory_limit(MAX_PIXELS * 4);
+    let size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| invalid("The WebP picture is too large."))?;
+    let alpha = decoder.has_alpha();
+    let convert = |bytes: &[u8]| -> ArgbImage {
+        let pixels = if alpha {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| premultiplied(p[0], p[1], p[2], p[3]))
+                .collect()
+        } else {
+            bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| opaque(p[0], p[1], p[2]))
+                .collect()
+        };
+        ArgbImage {
+            width,
+            height,
+            pixels,
+        }
+    };
+    let mut bytes = vec![0u8; size];
+    if !decoder.is_animated() {
+        decoder.read_image(&mut bytes).map_err(invalid)?;
+        return Ok((
+            vec![Frame {
+                image: convert(&bytes),
+                delay: std::time::Duration::ZERO,
+            }],
+            0,
+        ));
+    }
+    let loops = match decoder.loop_count() {
+        image_webp::LoopCount::Forever => 0,
+        image_webp::LoopCount::Times(times) => u32::from(times.get()),
+    };
+    let mut frames = Vec::new();
+    while frames.len() < decoder.num_frames() as usize {
+        if !frame_fits(&frames, pixels) {
+            // Too long to keep in memory: the first frame alone.
+            frames.truncate(1);
+            return Ok((frames, 0));
+        }
+        match decoder.read_frame(&mut bytes) {
+            Ok(milliseconds) => frames.push(Frame {
+                image: convert(&bytes),
+                delay: frame_delay(u64::from(milliseconds)),
+            }),
+            Err(_) if !frames.is_empty() => break,
+            Err(error) => return Err(invalid(error)),
+        }
+    }
+    if frames.is_empty() {
+        return Err(invalid("The WebP animation has no frames."));
+    }
+    Ok((frames, loops))
+}
+
+/// A JPEG XL picture, or every keyframe of an animated one and its loop
+/// count (0: forever).
+fn decode_jxl(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
+    use jxl_oxide::{AllocTracker, EnumColourEncoding, JxlImage, PixelFormat, RenderingIntent};
+    let mut image = JxlImage::builder()
+        .alloc_tracker(AllocTracker::with_limit(MAX_PIXELS * 16))
+        .read(io::Cursor::new(data))
+        .map_err(invalid)?;
+    let (width, height) = (image.width(), image.height());
+    let pixels = check_size(width, height)?;
+    image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+    let format = image.pixel_format();
+    // (ticks per second numerator, denominator, loops)
+    let animation = image
+        .image_header()
+        .metadata
+        .animation
+        .as_ref()
+        .map(|header| {
+            (
+                header.tps_numerator,
+                header.tps_denominator,
+                header.num_loops,
+            )
+        });
+    let keyframes = if animation.is_some() {
+        image.num_loaded_keyframes().max(1)
+    } else {
+        1
+    };
+    let mut frames = Vec::new();
+    for index in 0..keyframes {
+        if !frame_fits(&frames, pixels) {
+            frames.truncate(1);
+            return Ok((frames, 0));
+        }
+        let render = match image.render_frame(index) {
+            Ok(render) => render,
+            Err(_) if !frames.is_empty() => break,
+            Err(error) => return Err(invalid(error)),
+        };
+        let mut stream = render.stream();
+        let channels = stream.channels() as usize;
+        let mut bytes = vec![0u8; pixels * channels];
+        stream.write_to_buffer::<u8>(&mut bytes);
+        let out: Vec<u32> = match (format, channels) {
+            (PixelFormat::Gray, 1) => bytes.iter().map(|&g| opaque(g, g, g)).collect(),
+            (PixelFormat::Graya, 2) => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| premultiplied(p[0], p[0], p[0], p[1]))
+                .collect(),
+            (PixelFormat::Rgb, 3) => bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|p| opaque(p[0], p[1], p[2]))
+                .collect(),
+            (PixelFormat::Rgba, 4) => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| premultiplied(p[0], p[1], p[2], p[3]))
+                .collect(),
+            _ => return Err(unsupported("CMYK JPEG XL pictures are not supported.")),
+        };
+        // Ticks per second come from the animation header.
+        let milliseconds = animation.map_or(0, |(numerator, denominator, _)| {
+            u64::from(render.duration()) * 1000 * u64::from(denominator)
+                / u64::from(numerator.max(1))
+        });
+        frames.push(Frame {
+            image: ArgbImage {
+                width,
+                height,
+                pixels: out,
+            },
+            delay: if keyframes > 1 {
+                frame_delay(milliseconds)
+            } else {
+                std::time::Duration::ZERO
+            },
+        });
+    }
+    let loops = animation.map_or(0, |(_, _, loops)| loops);
+    Ok((frames, loops))
+}
+
+/// The system fonts, read once, the first time an SVG has text.
+fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
+    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut database = resvg::usvg::fontdb::Database::new();
+            database.load_system_fonts();
+            // fontdb's generic families default to Windows fonts; point
+            // them at fonts a Linux system has.
+            let pick = |names: &[&str]| -> Option<String> {
+                names
+                    .iter()
+                    .find(|name| {
+                        database
+                            .faces()
+                            .any(|face| face.families.iter().any(|(family, _)| family == *name))
+                    })
+                    .map(|name| (*name).to_owned())
+            };
+            let sans = pick(&["DejaVu Sans", "Noto Sans", "Liberation Sans", "Cantarell"]);
+            let serif = pick(&["DejaVu Serif", "Noto Serif", "Liberation Serif"]);
+            let mono = pick(&["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono"]);
+            if let Some(sans) = &sans {
+                database.set_sans_serif_family(sans.clone());
+            }
+            if let Some(serif) = serif.as_ref().or(sans.as_ref()) {
+                database.set_serif_family(serif.clone());
+            }
+            if let Some(mono) = mono {
+                database.set_monospace_family(mono);
+            }
+            Arc::new(database)
+        })
+        .clone()
+}
+
+fn decode_svg(data: &[u8]) -> io::Result<(ArgbImage, (f32, f32))> {
+    use resvg::{tiny_skia, usvg};
+    let mut options = usvg::Options {
+        resources_dir: None,
+        ..usvg::Options::default()
+    };
+    // Only pay for the font scan when the drawing has text.
+    if data.windows(5).any(|w| w == b"<text") {
+        options.fontdb = fonts();
+        // Text without a font-family gets the serif face, as in browsers.
+        options.font_family = "serif".into();
+    }
+    let tree = usvg::Tree::from_data(data, &options).map_err(invalid)?;
+    let size = tree.size();
+    let (svg_width, svg_height) = (size.width(), size.height());
+    let longest = svg_width.max(svg_height).max(1.0);
+    let factor = longest.clamp(SVG_MIN_SIDE, SVG_MAX_SIDE) / longest;
+    let width = (svg_width * factor).round().max(1.0) as u32;
+    let height = (svg_height * factor).round().max(1.0) as u32;
+    check_size(width, height)?;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| invalid("The SVG picture has no area."))?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(factor, factor),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia pixels are premultiplied RGBA.
+    let pixels = pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            u32::from(p[3]) << 24 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])
+        })
+        .collect();
+    Ok((
+        ArgbImage {
+            width,
+            height,
+            pixels,
+        },
+        (svg_width, svg_height),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_an_svg_sharp_and_premultiplied() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+            <rect width="10" height="10" fill="#ff0000"/>
+            <rect x="10" width="10" height="10" fill="#0000ff" fill-opacity="0.5"/>
+        </svg>"##;
+        let decoded = decode_bytes(svg, Some("svg")).unwrap();
+        assert_eq!(decoded.format, PictureFormat::Svg);
+        assert_eq!(decoded.vector_size, Some((20.0, 10.0)));
+        let image = decoded.picture.image();
+        assert_eq!((image.width, image.height), (2048, 1024));
+        assert_eq!(image.pixels[0], 0xffff_0000);
+        let right = image.pixels[(image.width - 1) as usize];
+        assert_eq!(right >> 24, 0x80);
+        assert_eq!(right & 0xff, 0x80);
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_picture() {
+        let error = decode_bytes(b"plain text", Some("png")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(is_picture_path(Path::new("/a/B.JPG")));
+        assert!(!is_picture_path(Path::new("/a/notes.txt")));
+    }
+}

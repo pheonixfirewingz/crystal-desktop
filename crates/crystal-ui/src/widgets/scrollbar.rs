@@ -180,7 +180,8 @@ pub(crate) fn thumb_rect(
     Some(match axis {
         Axis::Vertical => {
             let track = (track_rect.height - margin * 2.0).max(16.0);
-            let thumb_len = (track * ratio).clamp(SCROLLBAR_MIN_THUMB, track);
+            // A track shorter than the minimum thumb is all thumb.
+            let thumb_len = (track * ratio).clamp(SCROLLBAR_MIN_THUMB.min(track), track);
             let thumb_y = track_rect.y + margin + (track - thumb_len) * scroll_frac;
             Rect::new(
                 track_rect.right() - thickness - margin,
@@ -191,7 +192,8 @@ pub(crate) fn thumb_rect(
         }
         Axis::Horizontal => {
             let track = (track_rect.width - margin * 2.0).max(16.0);
-            let thumb_len = (track * ratio).clamp(SCROLLBAR_MIN_THUMB, track);
+            // A track shorter than the minimum thumb is all thumb.
+            let thumb_len = (track * ratio).clamp(SCROLLBAR_MIN_THUMB.min(track), track);
             let thumb_x = track_rect.x + margin + (track - thumb_len) * scroll_frac;
             Rect::new(
                 thumb_x,
@@ -252,6 +254,20 @@ mod tests {
     use crate::tree::{Node, WidgetId};
     use crystal_renderer::{SoftwareFont, Tokens};
     use std::time::Duration;
+
+    #[test]
+    fn a_track_shorter_than_the_minimum_thumb_is_all_thumb() {
+        // A 16px track (a short tiled window) once panicked in `clamp`.
+        for axis in [Axis::Vertical, Axis::Horizontal] {
+            let thumb =
+                thumb_rect(Rect::new(0.0, 0.0, 10.0, 10.0), axis, 5.0, 10.0, 400.0, 4.0).unwrap();
+            let length = match axis {
+                Axis::Vertical => thumb.height,
+                Axis::Horizontal => thumb.width,
+            };
+            assert!(length <= 16.0 && length > 0.0);
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq)]
     enum Msg {

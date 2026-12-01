@@ -212,6 +212,7 @@ enum SurfaceAction {
     Resize(SurfaceId, u32, u32),
     Opacity(SurfaceId, f32),
     Title(SurfaceId, String),
+    Fullscreen(SurfaceId, bool),
     Fit(SurfaceId, Fit),
     ShellRequest(u16, Vec<WireArg>),
     SetClipboard(String),
@@ -297,6 +298,13 @@ impl UpdateCx {
     pub fn set_title(&mut self, title: impl Into<String>) {
         self.actions
             .push(SurfaceAction::Title(self.surface, title.into()));
+    }
+
+    /// Asks the compositor to show this surface's window fullscreen, or
+    /// to stop.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.actions
+            .push(SurfaceAction::Fullscreen(self.surface, fullscreen));
     }
 
     pub fn modifiers(&self) -> Modifiers {
@@ -2259,6 +2267,7 @@ fn process_surface_actions<Msg>(
                 }
             }
             SurfaceAction::Title(id, title) => runtime.set_title(id, &title)?,
+            SurfaceAction::Fullscreen(id, fullscreen) => runtime.set_fullscreen(id, fullscreen)?,
             SurfaceAction::Opacity(id, opacity) => {
                 if let Some(st) = surfaces.get_mut(&id) {
                     st.set_opacity(opacity);
