@@ -594,7 +594,10 @@ fn read_weather(place: &str) -> Option<Weather> {
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.1}&longitude={lon:.1}\
          &current=temperature_2m,weather_code"
     );
-    let output = std::process::Command::new("curl")
+    let mut curl = std::process::Command::new("curl");
+    // The weather follows the system proxy like the apps do.
+    crystal_sys::process::apply_child_environment(&mut curl);
+    let output = curl
         .args([
             "--silent",
             "--fail",

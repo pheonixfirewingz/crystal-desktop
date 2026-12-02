@@ -43,6 +43,7 @@ const FIRMWARE_JOB: u32 = 25;
 const THUNDERBOLT: u32 = 26;
 const THUNDERBOLT_JOB: u32 = 27;
 const PRINTING_BUS: u32 = 28;
+const VPN_IMPORT: u32 = 29;
 
 /// App volume sliders and card profile choices the Sound page shows at
 /// most. Their keys name a position in [`pulse::Mixer::streams`] and
@@ -99,6 +100,95 @@ impl Drop for AppsLoader {
     }
 }
 
+/// Imports a VPN file with `nmcli` on a short-lived thread: NetworkManager
+/// has no D-Bus call for it, and each VPN plugin parses its own format.
+struct VpnImport {
+    waker: Arc<Waker>,
+    result: Arc<Mutex<Option<Result<String, String>>>>,
+}
+
+impl VpnImport {
+    fn start(path: std::path::PathBuf) -> io::Result<Self> {
+        let kind = vpn_file_kind(&path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a WireGuard (.conf), OpenVPN (.ovpn), or Cisco (.pcf) file",
+            )
+        })?;
+        let waker = Arc::new(Waker::new()?);
+        let result = Arc::new(Mutex::new(None));
+        let (waker_bg, result_bg) = (Arc::clone(&waker), Arc::clone(&result));
+        std::thread::Builder::new()
+            .name("refract-vpn-import".into())
+            .spawn(move || {
+                let outcome = run_import(kind, &path);
+                if let Ok(mut slot) = result_bg.lock() {
+                    *slot = Some(outcome);
+                }
+                waker_bg.wake();
+            })?;
+        Ok(Self { waker, result })
+    }
+
+    fn take(&self) -> Option<Result<String, String>> {
+        let _ = self.waker.drain();
+        self.result.lock().ok()?.take()
+    }
+}
+
+/// The `nmcli connection import` type of a VPN file.
+pub fn vpn_file_kind(path: &std::path::Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "conf" => Some("wireguard"),
+        "ovpn" => Some("openvpn"),
+        "pcf" => Some("vpnc"),
+        _ => None,
+    }
+}
+
+fn run_import(kind: &str, path: &std::path::Path) -> Result<String, String> {
+    let mut command = std::process::Command::new("nmcli");
+    command
+        .args(["connection", "import", "type", kind, "file"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crystal_sys::process::spawn(&mut command)
+        .and_then(std::process::Child::wait_with_output)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => "nmcli is not installed".to_owned(),
+            _ => format!("Could not import the VPN: {error}"),
+        })?;
+    let text = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>()
+    };
+    if output.status.success() {
+        // "Connection 'name' (uuid) successfully added."
+        let out = text(&output.stdout);
+        let name = out.split('\'').nth(1).unwrap_or("the VPN");
+        Ok(format!("Added {name}."))
+    } else {
+        let error = text(&output.stderr);
+        let error = error.strip_prefix("Error: ").unwrap_or(&error);
+        Err(if error.is_empty() {
+            "Could not import the VPN".into()
+        } else if kind != "wireguard" && error.contains("plugin") {
+            format!("{error}. Install the NetworkManager {kind} plugin.")
+        } else {
+            error.to_owned()
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Hardware {
     page: &'static str,
@@ -151,6 +241,9 @@ pub struct Hardware {
     pub printing: Option<crate::printing::Printing>,
     pub power: Option<crate::power::Power>,
     pub defaults: Option<crate::defaults::Defaults>,
+    vpn_import: Option<VpnImport>,
+    /// The last VPN import's outcome, for the Network page.
+    pub vpn_status: Option<String>,
 }
 
 fn deterministic() -> bool {
@@ -202,7 +295,7 @@ impl Hardware {
                 self.links = route::links().unwrap_or_default();
                 self.hostname = route::hostname().unwrap_or_else(|_| "Unavailable".into());
                 self.open_bus(|bus, hardware| {
-                    let mut nm = NetworkManager::light();
+                    let mut nm = NetworkManager::network();
                     nm.start(bus)?;
                     hardware.wifi = Some(nm);
                     Ok(())
@@ -570,6 +663,62 @@ impl Hardware {
         })
     }
 
+    fn with_nm(
+        &mut self,
+        action: impl FnOnce(&mut Bus, &mut NetworkManager) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if deterministic() {
+            return Ok(());
+        }
+        self.with_bus(|bus, hardware| match &mut hardware.wifi {
+            Some(nm) => action(bus, nm),
+            None => Err(io::Error::other("NetworkManager is unavailable")),
+        })
+    }
+
+    pub fn set_vpn(&mut self, path: &str, on: bool) -> io::Result<()> {
+        self.with_nm(|bus, nm| nm.set_vpn(bus, path, on))
+    }
+
+    pub fn remove_vpn(&mut self, path: &str) -> io::Result<()> {
+        self.with_nm(|bus, nm| nm.remove_vpn(bus, path))
+    }
+
+    pub fn sign_in_vpn(&mut self, path: &str, user: &str, password: &str) -> io::Result<()> {
+        self.with_nm(|bus, nm| nm.sign_in_vpn(bus, path, user, password))
+    }
+
+    /// Turns the hotspot on, named after the computer the first time.
+    pub fn set_hotspot(&mut self, on: bool) -> io::Result<()> {
+        let name: String = match self.hostname.trim() {
+            "" | "Unavailable" | "localhost" => "Crystal".into(),
+            name => name.chars().take(32).collect(),
+        };
+        self.with_nm(|bus, nm| nm.set_hotspot(bus, on, &name))
+    }
+
+    pub fn configure_hotspot(&mut self, name: &str, password: &str) -> io::Result<()> {
+        self.with_nm(|bus, nm| nm.configure_hotspot(bus, name, password))
+    }
+
+    /// Imports a WireGuard, OpenVPN, or Cisco file in the background.
+    pub fn import_vpn(&mut self, path: std::path::PathBuf) -> io::Result<()> {
+        if self.vpn_import.is_some() {
+            return Ok(());
+        }
+        self.vpn_status = Some("Adding the VPN…".into());
+        match VpnImport::start(path) {
+            Ok(import) => {
+                self.vpn_import = Some(import);
+                Ok(())
+            }
+            Err(error) => {
+                self.vpn_status = None;
+                Err(error)
+            }
+        }
+    }
+
     pub fn disconnect_wifi(&mut self) -> io::Result<()> {
         self.with_bus(|bus, hardware| match &mut hardware.wifi {
             Some(nm) => nm.disconnect(bus),
@@ -738,6 +887,9 @@ impl Hardware {
         }
         if let Some(loader) = &self.apps_loader {
             sources.push(Source::new(APPS, loader.waker.as_fd()));
+        }
+        if let Some(import) = &self.vpn_import {
+            sources.push(Source::new(VPN_IMPORT, import.waker.as_fd()));
         }
         if let Some(meter) = &self.meter {
             sources.push(Source::new(METER, meter.as_fd()));
@@ -970,6 +1122,14 @@ impl Hardware {
                         self.updates_status = status;
                     }
                     changed
+                }
+                None => false,
+            },
+            VPN_IMPORT => match self.vpn_import.as_ref().and_then(VpnImport::take) {
+                Some(outcome) => {
+                    self.vpn_import = None;
+                    self.vpn_status = Some(outcome.unwrap_or_else(|error| error));
+                    true
                 }
                 None => false,
             },

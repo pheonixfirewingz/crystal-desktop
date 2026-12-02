@@ -17,13 +17,19 @@ See `ui_design_spec.md` for tokens and the glass material.
 
 ## Layout, top to bottom
 
-1. **Toggle tiles**, a 2×2 grid of 14px-radius tiles. Each has a 30px
-   round icon chip, a bold label, and a state line. The chip turns
+1. **Toggle tiles**, a grid of 14px-radius tiles, two per row. Each has a
+   30px round icon chip, a bold label, and a state line. The chip turns
    `accent` when the tile is on.
    - **Wi-Fi:** the network name, or "Off".
    - **Bluetooth:** "On" or "Off".
    - **Do not disturb:** "Banners muted" or "Off".
    - **Power saver:** "No blur or motion" or "Off".
+   - **VPN** (shield; only once a VPN is saved): the VPN's name while it
+     is up, "Connecting…", "Off", or "Sign in from Settings" when it
+     needs a user name and password. It switches the VPN that is up, else
+     the one used last (`vpn` in `config.json`), else the first by name.
+   - **Hotspot** (share icon; only once Refract › Network made one): the
+     hotspot's name, "Starting…", or "Off".
 2. **Sliders:** brightness (sun icon) and volume (speaker icon; it changes
    to a muted speaker at 0).
    **Device batteries:** under the sliders, one 12px caption row per
@@ -48,9 +54,10 @@ See `ui_design_spec.md` for tokens and the glass material.
   PulseAudio subscribe events, and the toggles from inotify on
   `config.json`. After a burst of uevents the shell stops listening until
   the next minute boundary and then catches up, because some battery
-  drivers report twice a second. Network state has no event source; it is
-  sampled once a minute, on the clock's minute boundary, and when the panel
-  opens.
+  drivers report twice a second. Network state follows NetworkManager's
+  manager object, active connections' `StateChanged`, and profile
+  additions and removals on the system bus; access-point chatter never
+  reaches the shell.
 - Device batteries come from BlueZ `Battery1` property signals. The shell
   keeps only connected devices, and signal-strength changes do not redraw.
 - Wi-Fi, Bluetooth, volume, brightness, Do not disturb, and Power saver

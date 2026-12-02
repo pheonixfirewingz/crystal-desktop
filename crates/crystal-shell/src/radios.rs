@@ -10,7 +10,7 @@
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::rfkill::{RadioKind, Rfkill};
 use crystal_ui::dbus::bluez::Bluetooth;
-use crystal_ui::dbus::nm::{NetworkManager, Primary};
+use crystal_ui::dbus::nm::{Hotspot, LinkState, NetworkManager, Primary, Vpn};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Value};
 use std::io;
 
@@ -149,6 +149,50 @@ impl Radios {
         match &mut self.bus {
             Some(bus) if self.wifi.present => self.wifi.set_enabled(bus, on),
             _ => Ok(()),
+        }
+    }
+
+    /// The VPN Quick Settings switches: the one that is up, else the one
+    /// named `preferred` (the last turned on), else the first.
+    pub fn vpn(&self, preferred: &str) -> Option<&Vpn> {
+        let vpns = self.wifi.vpns();
+        self.wifi
+            .vpn_active()
+            .or_else(|| vpns.iter().find(|vpn| vpn.id == preferred))
+            .or_else(|| vpns.first())
+    }
+
+    /// The VPN is up or coming up.
+    pub fn vpn_on(&self) -> bool {
+        self.wifi.vpn_active().is_some()
+    }
+
+    /// Turns the VPN Quick Settings shows on or off; returns its name when
+    /// it was turned on.
+    pub fn toggle_vpn(&mut self, preferred: &str) -> io::Result<Option<String>> {
+        let Some(vpn) = self.vpn(preferred).cloned() else {
+            return Ok(None);
+        };
+        let Some(bus) = &mut self.bus else {
+            return Ok(None);
+        };
+        let on = vpn.state == LinkState::Off;
+        self.wifi.set_vpn(bus, &vpn.path, on)?;
+        Ok(on.then_some(vpn.id))
+    }
+
+    pub fn hotspot(&self) -> Option<&Hotspot> {
+        self.wifi.hotspot()
+    }
+
+    pub fn toggle_hotspot(&mut self) -> io::Result<()> {
+        let on = self
+            .wifi
+            .hotspot()
+            .is_some_and(|hotspot| hotspot.state == LinkState::Off);
+        match &mut self.bus {
+            Some(bus) => self.wifi.set_hotspot(bus, on, ""),
+            None => Ok(()),
         }
     }
 

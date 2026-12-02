@@ -539,9 +539,42 @@ pub mod process {
     use std::io;
     use std::process::{Child, Command};
 
+    /// Variables every later child gets (`Some`) or loses (`None`) on top of
+    /// this process's environment, for settings that change while it runs
+    /// (the system proxy). The process's own environment is left alone:
+    /// changing it is unsound once threads run.
+    static CHILD_ENVIRONMENT: std::sync::Mutex<Vec<(String, Option<String>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Replaces the variables [`spawn`] and [`spawn_with_fd`] give children.
+    pub fn set_child_environment(variables: Vec<(String, Option<String>)>) {
+        if let Ok(mut current) = CHILD_ENVIRONMENT.lock() {
+            *current = variables;
+        }
+    }
+
+    /// Applies [`set_child_environment`]'s variables to `command`, for
+    /// children started another way (`Command::output`). A variable the
+    /// command sets itself wins.
+    pub fn apply_child_environment(command: &mut Command) {
+        let Ok(variables) = CHILD_ENVIRONMENT.lock() else {
+            return;
+        };
+        for (name, value) in variables.iter() {
+            if command.get_envs().any(|(set, _)| set == name.as_str()) {
+                continue;
+            }
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+    }
+
     /// Spawns `command` with an unblocked signal mask so children never inherit
     /// [`crate::signal::SignalStream`]'s blocked signals.
     pub fn spawn(command: &mut Command) -> io::Result<Child> {
+        apply_child_environment(command);
         crate::platform::process::spawn(command)
     }
 
@@ -553,6 +586,7 @@ pub mod process {
         fd: BorrowedFd<'_>,
         target: RawFd,
     ) -> io::Result<Child> {
+        apply_child_environment(command);
         crate::platform::process::spawn_with_fd(command, fd, target)
     }
 

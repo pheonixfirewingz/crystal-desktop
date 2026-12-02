@@ -156,3 +156,73 @@ impl TimeDate {
         true
     }
 }
+
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
+
+/// Sets and unsets variables in the session's activation environment, so
+/// services D-Bus or systemd start from now on see them, and restarts
+/// the portal frontend when `restart_portal` so the ProxyResolver portal
+/// follows. Each step is best effort: without systemd only the D-Bus
+/// daemon's environment changes.
+pub fn update_session_environment(
+    set: &[(String, String)],
+    unset: &[String],
+    restart_portal: bool,
+) -> io::Result<()> {
+    let timeout = std::time::Duration::from_secs(3);
+    let mut bus = Bus::open(super::BusKind::Session)?;
+    let strings = |items: Vec<String>| Value::Array {
+        item: "s".into(),
+        items: items.into_iter().map(Value::Str).collect(),
+    };
+    let systemd = bus.call_wait(
+        SYSTEMD,
+        SYSTEMD_PATH,
+        SYSTEMD_MANAGER,
+        "UnsetAndSetEnvironment",
+        &[
+            strings(unset.to_vec()),
+            strings(
+                set.iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect(),
+            ),
+        ],
+        timeout,
+    );
+    // dbus-daemon cannot unset a variable; an empty value is the nearest.
+    let entries = set
+        .iter()
+        .cloned()
+        .chain(unset.iter().map(|name| (name.clone(), String::new())))
+        .map(|(name, value)| (Value::Str(name), Value::Str(value)))
+        .collect();
+    let daemon = bus.call_wait(
+        super::bus::DBUS,
+        "/org/freedesktop/DBus",
+        super::bus::DBUS,
+        "UpdateActivationEnvironment",
+        &[Value::Dict {
+            key: "s".into(),
+            value: "s".into(),
+            entries,
+        }],
+        timeout,
+    );
+    if systemd.is_ok() && restart_portal {
+        bus.call_wait(
+            SYSTEMD,
+            SYSTEMD_PATH,
+            SYSTEMD_MANAGER,
+            "TryRestartUnit",
+            &[
+                Value::str("xdg-desktop-portal.service"),
+                Value::str("replace"),
+            ],
+            timeout,
+        )?;
+    }
+    systemd.or(daemon).map(|_| ())
+}

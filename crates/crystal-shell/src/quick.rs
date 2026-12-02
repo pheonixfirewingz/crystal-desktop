@@ -1,4 +1,5 @@
-//! Quick Settings (`plan/tray_widgets_design_spec.md`): four toggle tiles,
+//! Quick Settings (`plan/tray_widgets_design_spec.md`): four toggle tiles
+//! (six with a VPN and the hotspot),
 //! brightness and volume sliders, the Tiling/Floating radio cards (not on
 //! phones), and the battery line with settings and power buttons. The
 //! toggles and sliders share state with Refract through crystal-config.
@@ -6,6 +7,7 @@
 use crate::{
     LAYOUT_FLOATING, LAYOUT_TILING, Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle,
 };
+use crystal_ui::dbus::nm::LinkState;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Grid, Justify, Row};
@@ -15,6 +17,54 @@ use crystal_ui::tree::Node;
 use crystal_ui::widgets::{
     DiagramKind, Icon, IconButton, Label, Slider, popover, radio_cards, slider_row, toggle_tile,
 };
+
+/// VPN and Hotspot tiles, shown once a profile exists (Refract ›
+/// Network makes them).
+fn connection_tiles(shell: &Shell) -> Vec<Node<Msg>> {
+    let Some(radios) = &shell.radios else {
+        return Vec::new();
+    };
+    let mut tiles = Vec::new();
+    let preferred = shell.config.current().preference("vpn", "");
+    if let Some(vpn) = radios.vpn(preferred) {
+        let failure = radios
+            .wifi
+            .vpn_failure
+            .as_ref()
+            .filter(|failure| failure.path == vpn.path);
+        let state = match (vpn.state, failure) {
+            (LinkState::On, _) => vpn.id.clone(),
+            (LinkState::Connecting, _) => "Connecting…".into(),
+            (LinkState::Off, Some(failure)) if failure.needs_sign_in => {
+                "Sign in from Settings".into()
+            }
+            (LinkState::Off, Some(_)) => "Could not connect".into(),
+            (LinkState::Off, None) => "Off".into(),
+        };
+        tiles.push(toggle_tile(
+            IconName::ShieldHalved,
+            "VPN",
+            &state,
+            vpn.state != LinkState::Off,
+            Msg::Toggle(Toggle::Vpn),
+        ));
+    }
+    if let Some(hotspot) = radios.hotspot() {
+        let state = match hotspot.state {
+            LinkState::On => hotspot.ssid.as_str(),
+            LinkState::Connecting => "Starting…",
+            LinkState::Off => "Off",
+        };
+        tiles.push(toggle_tile(
+            IconName::ShareNodes,
+            "Hotspot",
+            state,
+            hotspot.state != LinkState::Off,
+            Msg::Toggle(Toggle::Hotspot),
+        ));
+    }
+    tiles
+}
 
 pub fn view(shell: &Shell) -> Node<Msg> {
     let quick = shell.quick();
@@ -30,50 +80,46 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .unwrap_or_else(|| "Not connected".into())
     };
     let on_off = |on: bool| if on { "On" } else { "Off" };
-    let tiles = Node::grid(
-        Grid::fixed(
-            2,
-            vec![
-                toggle_tile(
-                    IconName::Wifi,
-                    "Wi-Fi",
-                    &wifi_state,
-                    wifi_on,
-                    Msg::Toggle(Toggle::Wifi),
-                ),
-                toggle_tile(
-                    IconName::Bluetooth,
-                    "Bluetooth",
-                    bluetooth_on.map_or("Unavailable", on_off),
-                    bluetooth_on == Some(true),
-                    Msg::Toggle(Toggle::Bluetooth),
-                ),
-                toggle_tile(
-                    IconName::Moon,
-                    "Do not disturb",
-                    if quick.do_not_disturb {
-                        "Banners muted"
-                    } else {
-                        "Off"
-                    },
-                    quick.do_not_disturb,
-                    Msg::Toggle(Toggle::DoNotDisturb),
-                ),
-                toggle_tile(
-                    IconName::Leaf,
-                    "Power saver",
-                    if quick.power_saver {
-                        "No blur or motion"
-                    } else {
-                        "Off"
-                    },
-                    quick.power_saver,
-                    Msg::Toggle(Toggle::PowerSaver),
-                ),
-            ],
-        )
-        .with_gap(8.0),
-    );
+    let mut tiles = vec![
+        toggle_tile(
+            IconName::Wifi,
+            "Wi-Fi",
+            &wifi_state,
+            wifi_on,
+            Msg::Toggle(Toggle::Wifi),
+        ),
+        toggle_tile(
+            IconName::Bluetooth,
+            "Bluetooth",
+            bluetooth_on.map_or("Unavailable", on_off),
+            bluetooth_on == Some(true),
+            Msg::Toggle(Toggle::Bluetooth),
+        ),
+        toggle_tile(
+            IconName::Moon,
+            "Do not disturb",
+            if quick.do_not_disturb {
+                "Banners muted"
+            } else {
+                "Off"
+            },
+            quick.do_not_disturb,
+            Msg::Toggle(Toggle::DoNotDisturb),
+        ),
+        toggle_tile(
+            IconName::Leaf,
+            "Power saver",
+            if quick.power_saver {
+                "No blur or motion"
+            } else {
+                "Off"
+            },
+            quick.power_saver,
+            Msg::Toggle(Toggle::PowerSaver),
+        ),
+    ];
+    tiles.extend(connection_tiles(shell));
+    let tiles = Node::grid(Grid::fixed(2, tiles).with_gap(8.0));
     let min = f32::from(crystal_config::MIN_BRIGHTNESS);
     let brightness = slider_row(
         IconName::Sun,

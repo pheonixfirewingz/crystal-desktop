@@ -15,21 +15,6 @@ items are removed; history lives in git.
 
 ---
 
-## Networking
-
-- [ ] **VPN**
-  - Refract › Network and Quick Settings have no VPN support. Add
-    NetworkManager VPN connections: WireGuard, OpenVPN and other plugins,
-    importing `.conf` / `.ovpn` files, a Quick Settings toggle, and a status
-    icon while connected.
-- [ ] **Hotspot and proxy**
-  - Wi-Fi hotspot (share the wired or mobile connection) with a QR code to
-    join, like Windows Mobile hotspot and GNOME Wi-Fi Hotspot.
-  - System proxy settings (manual and PAC) that apps and the `ProxyResolver`
-    portal follow.
-
----
-
 ## Multi-Monitor & Display
 
 - [ ] **Multiple outputs (`crates/crystal-comp/src/drm/mod.rs`)**
@@ -114,7 +99,10 @@ items are removed; history lives in git.
   - `crystal-admin lid` and `hibernate-delay` hard-code
     `/etc/systemd/logind.conf.d` and `/etc/systemd/sleep.conf.d` and reload
     logind with `systemctl kill`. Write to `/etc/elogind/...` when elogind
-    runs, and reload it with `SIGHUP` without `systemctl`.
+    runs, and reload it with `SIGHUP` without `systemctl`. Refract › Battery
+    reads the hibernate delay back from the same hard-coded
+    `/etc/systemd/sleep.conf.d` path (`crystal-refract/src/power.rs`), so it
+    must follow too.
   - `crystal-greeter-greeter.pam` names only `pam_systemd.so`. Add an
     optional `pam_elogind.so` line so the login screen's session is
     registered under elogind too.

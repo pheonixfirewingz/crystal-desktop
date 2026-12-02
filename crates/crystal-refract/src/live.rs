@@ -6,6 +6,8 @@ use crate::pages::{Item, action, action_sub, graphic, percent, section, shown};
 use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
+use crystal_ui::a11y::Semantics;
+use crystal_ui::dbus::nm::LinkState;
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Row};
 use crystal_ui::sound::Alert;
@@ -387,7 +389,177 @@ impl Refract {
                 shown("Host name", &hw.hostname),
                 shown("IP address", hw.address()),
             ]),
+            self.vpn_section(),
+            self.hotspot_section(),
+            self.proxy_section(c),
         ]
+    }
+
+    fn vpn_section(&self) -> Item {
+        let hw = &self.hardware;
+        let nm = hw.wifi.as_ref().filter(|nm| nm.present);
+        let mut rows: Vec<Item> = nm
+            .map(|nm| nm.vpns())
+            .unwrap_or_default()
+            .iter()
+            .map(|vpn| {
+                let failure = nm
+                    .and_then(|nm| nm.vpn_failure.as_ref())
+                    .filter(|failure| failure.path == vpn.path);
+                let status = match (vpn.state, failure) {
+                    (LinkState::On, _) => "Connected".to_owned(),
+                    (LinkState::Connecting, _) => "Connecting…".to_owned(),
+                    (LinkState::Off, Some(failure)) => failure.message.clone(),
+                    (LinkState::Off, None) => vpn.kind(),
+                };
+                let on = vpn.state != LinkState::Off;
+                detail_row(
+                    icon(
+                        IconName::ShieldHalved,
+                        if vpn.state == LinkState::On {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::Text2
+                        },
+                    ),
+                    &vpn.id,
+                    &status,
+                    vec![
+                        small("Remove", Msg::RemoveVpn(vpn.path.clone())),
+                        self.switch(
+                            &format!("vpn:{}", vpn.path),
+                            on,
+                            Msg::Vpn(vpn.path.clone(), !on),
+                        ),
+                    ],
+                    None,
+                )
+            })
+            .collect();
+        rows.push(action("Add VPN…", "Import", Msg::AddVpn));
+        for note in hw
+            .vpn_status
+            .iter()
+            .chain(nm.and_then(|nm| nm.error.as_ref()))
+        {
+            rows.push(footnote(note));
+        }
+        if nm.is_none() {
+            rows.push(footnote("VPNs appear here when NetworkManager is running."));
+        }
+        section(
+            rows,
+            "Import a WireGuard (.conf), OpenVPN (.ovpn), or Cisco (.pcf) file. OpenVPN and others need their NetworkManager plugin. Quick Settings switches the VPN you used last.",
+        )
+    }
+
+    fn hotspot_section(&self) -> Item {
+        let hw = &self.hardware;
+        let Some(nm) = hw.wifi.as_ref().filter(|nm| nm.present) else {
+            return group(vec![shown("Hotspot", "Unavailable")]);
+        };
+        let hotspot = nm.hotspot();
+        let on = hotspot.is_some_and(|hotspot| hotspot.state != LinkState::Off);
+        let mut rows = vec![row(
+            "Hotspot",
+            self.switch("hotspot", on, Msg::Hotspot(!on)),
+        )];
+        if let Some(hotspot) = hotspot {
+            rows.push(shown("Network name", &hotspot.ssid));
+            // Screen readers may read the password out; the agent may not.
+            rows.push(
+                action_sub(
+                    "Password",
+                    hotspot.password.as_deref().unwrap_or("Hidden"),
+                    "Change…",
+                    Msg::EditHotspot,
+                )
+                .semantics(Semantics::private()),
+            );
+            if hotspot.state == LinkState::On
+                && let Some(password) = &hotspot.password
+                && let Some(code) = crystal_ui::widgets::QrCode::encode(
+                    crystal_ui::widgets::wifi_join_text(&hotspot.ssid, password).as_bytes(),
+                )
+            {
+                rows.push(
+                    Node::row(
+                        Row::new(vec![
+                            crystal_ui::widgets::QrView::new(code, 168).node(),
+                            Node::label(
+                                crystal_ui::widgets::Label::new(
+                                    "Point a phone's camera at the code to join.",
+                                )
+                                .secondary(),
+                            ),
+                        ])
+                        .with_gap(16.0)
+                        .with_align(Align::Center),
+                    )
+                    .semantics(Semantics::private().with_label("Hotspot join code")),
+                );
+            }
+        } else {
+            rows.push(action("Name and password", "Set…", Msg::EditHotspot));
+        }
+        if hotspot.is_some_and(|hotspot| hotspot.state == LinkState::Connecting) {
+            rows.push(shown("Status", "Starting…"));
+        }
+        section(
+            rows,
+            "Shares this computer's wired or mobile connection over Wi-Fi. Most adapters cannot join a network and host one at once, so Wi-Fi disconnects while the hotspot runs.",
+        )
+    }
+
+    fn proxy_section(&self, c: &Config) -> Item {
+        use crystal_config::ProxyMode;
+        let mode = c.proxy_mode();
+        let mut rows = vec![self.choices(
+            "Proxy",
+            "proxy",
+            mode.label(),
+            ProxyMode::CHOICES.iter().copied(),
+        )];
+        let field = |label: &str, key: &'static str, empty: &str| {
+            let value = c.preference(key, "");
+            action_sub(
+                label,
+                if value.is_empty() { empty } else { value },
+                "Edit…",
+                Msg::EditProxy(key),
+            )
+        };
+        match mode {
+            ProxyMode::Off => {}
+            ProxyMode::Manual => {
+                rows.push(field("Web proxy", "proxy_http", "None"));
+                rows.push(field("Secure web proxy", "proxy_https", "Same as web"));
+                rows.push(field("SOCKS proxy", "proxy_socks", "None"));
+                let ignore = c.preference("proxy_ignore", crystal_config::DEFAULT_PROXY_IGNORE);
+                rows.push(action_sub(
+                    "Bypass for",
+                    ignore,
+                    "Edit…",
+                    Msg::EditProxy("proxy_ignore"),
+                ));
+            }
+            ProxyMode::Automatic => {
+                rows.push(field(
+                    "Configuration URL",
+                    "proxy_pac",
+                    "Find on the network",
+                ));
+            }
+        }
+        section(
+            rows,
+            match mode {
+                ProxyMode::Off => "Apps connect directly, or as your shell profile sets.",
+                _ => {
+                    "Apps you open from now on use it, and so does the proxy portal of sandboxed apps. Crystal sets http_proxy and its kin; GLib apps read a PAC file through libproxy."
+                }
+            },
+        )
     }
 
     /// Alert sound and volume feedback, kept in the configuration and

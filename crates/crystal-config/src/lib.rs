@@ -1,10 +1,12 @@
 //! Crystal's validated schema-v1 configuration and atomic persistence.
 mod avatar;
 mod display_color;
+mod proxy;
 mod schedule;
 mod wm;
 pub use avatar::*;
 pub use display_color::*;
+pub use proxy::*;
 pub use schedule::*;
 pub use wm::*;
 

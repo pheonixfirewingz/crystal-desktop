@@ -99,9 +99,28 @@ and where it matters, how the setting saves energy.
 
 ### Network
 - **Airplane mode** (turns Wi-Fi and Bluetooth off together), **Ethernet**
-  status, **VPN** switch per profile.
+  status, **Connection**.
 - **Metered connection** ("Pauses updates and background syncing"), **Host
   name**, **IP address**.
+- **VPN:** one row per saved VPN (shield glyph, name, "Connected",
+  "Connecting…", the reason it stopped, or its protocol), with **Remove**
+  and a switch. **Add VPN…** imports a WireGuard `.conf`, OpenVPN `.ovpn`,
+  or Cisco `.pcf` file. A plugin VPN that stops for want of a user name and
+  password asks for them ("Sign in to “Work”") and keeps them in its
+  profile. Footnote: OpenVPN and others need their NetworkManager plugin;
+  Quick Settings switches the VPN used last.
+- **Hotspot:** a switch, then **Network name**, **Password** (shown, with
+  **Change…**), and while it runs a QR code to join ("Point a phone's
+  camera at the code to join."). The first time it is named after the
+  computer with a random twelve-character password. Footnote: shares the
+  wired or mobile connection; Wi-Fi disconnects while it runs on adapters
+  that cannot do both.
+- **Proxy:** Off, Manual, or Automatic. Manual: **Web proxy**, **Secure
+  web proxy** ("Same as web" when empty), **SOCKS proxy**, and **Bypass
+  for** (default `localhost,127.0.0.0/8,::1`), each with **Edit…**.
+  Automatic: **Configuration URL** (a PAC file; empty finds one with WPAD).
+  Footnote: apps opened from now on use it, and so does the ProxyResolver
+  portal.
 
 ### Notifications
 - **Do not disturb**, **Turn on automatically** (with the schedule as its
@@ -360,7 +379,27 @@ subscribe only to NetworkManager's manager object and BlueZ's adapter so they
 stay in sync with Refract without waking on access-point or device chatter.
 
 Network exposes live Airplane mode (rfkill), Ethernet link state, primary
-connection, host name, and IP address (netlink). Sound uses the PulseAudio /
+connection, host name, and IP address (netlink). VPNs and the hotspot are
+NetworkManager profiles: the page lists `vpn` and `wireguard` profiles and
+the `802-11-wireless` profile in `ap` mode, follows active connections'
+`StateChanged`, and brings them up and down with `ActivateConnection` and
+`DeactivateConnection`. Files are imported with `nmcli connection import`
+(NetworkManager has no D-Bus call for it; each plugin parses its own
+format) on a short-lived thread. A plugin VPN that fails with
+`NO_SECRETS` or `LOGIN_FAILED` gets the user name and password written into
+`vpn.data`/`vpn.secrets` with `password-flags` 0 through `Update`. The
+hotspot profile (`Hotspot`) is WPA2-PSK with CCMP on 2.4 GHz and
+`ipv4.method shared`; its password is read back with `GetSecrets` while the
+page is open, and the QR code (`WIFI:T:WPA;S:…;P:…;;`) comes from
+`crystal-ui`'s own encoder. The proxy is the `proxy`, `proxy_http`,
+`proxy_https`, `proxy_socks`, `proxy_ignore`, and `proxy_pac`
+preferences. The shell turns them into `http_proxy`, `https_proxy`,
+`ftp_proxy`, `all_proxy`, `no_proxy` (and upper case), or
+`PX_FORCE_CONFIG=pac+URL` (`wpad://` without one), which libproxy, and with
+it GLib and the ProxyResolver portal, reads. It gives them to every child
+it starts and to the systemd and D-Bus activation environment, and restarts
+`xdg-desktop-portal.service` when they change during a session. Off leaves
+the environment alone. Sound uses the PulseAudio /
 PipeWire-Pulse mixer live for output volume, output mute, balance, output
 device selection, input device selection, input volume, microphone mute, app
 stream volumes, the apps recording, and card profiles, reacting to server

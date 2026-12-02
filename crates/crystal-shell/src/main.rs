@@ -295,6 +295,9 @@ impl Window {
 pub enum Toggle {
     Wifi,
     Bluetooth,
+    /// The last VPN used, or the only one.
+    Vpn,
+    Hotspot,
     DoNotDisturb,
     PowerSaver,
     BlockSleep,
@@ -569,6 +572,8 @@ pub struct Shell {
     apps_watcher: Option<AppWatcher>,
     config_error: Option<String>,
     applied_quick: QuickSettings,
+    /// The proxy variables handed to children and the session, once set.
+    applied_proxy: Option<Vec<(&'static str, Option<String>)>>,
     deterministic: bool,
     animations_env: bool,
     system_session: bool,
@@ -734,6 +739,11 @@ impl Shell {
             .as_ref()
             .and_then(radios::Radios::wifi_on)
             .unwrap_or(self.quick().wifi)
+    }
+
+    /// A VPN is up or coming up (the taskbar's shield).
+    pub fn vpn_on(&self) -> bool {
+        self.radios.as_ref().is_some_and(radios::Radios::vpn_on)
     }
 
     /// Connected Bluetooth devices with a battery: kind, name, percent.
@@ -961,8 +971,55 @@ impl Shell {
             });
     }
 
+    /// Hands the system proxy (Refract › Network › Proxy) to the apps the
+    /// shell starts and to D-Bus and systemd activation. A change during
+    /// the session restarts the portal frontend, so the ProxyResolver
+    /// portal follows; proxy changes are rare and made by hand, which
+    /// outweighs the portal's brief absence.
+    fn apply_proxy(&mut self) {
+        if self.deterministic {
+            return;
+        }
+        let env = self.config.current().proxy_environment();
+        if self.applied_proxy.as_ref() == Some(&env) {
+            return;
+        }
+        let first = self.applied_proxy.is_none();
+        let previous = self.applied_proxy.replace(env.clone()).unwrap_or_default();
+        crystal_sys::process::set_child_environment(
+            env.iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+        );
+        let set: Vec<(String, String)> = env
+            .iter()
+            .filter_map(|(name, value)| Some(((*name).to_owned(), value.clone()?)))
+            .collect();
+        let unset: Vec<String> = env
+            .iter()
+            .chain(&previous)
+            .filter(|(name, _)| !set.iter().any(|(set, _)| set == name))
+            .map(|(name, _)| (*name).to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if set.is_empty() && unset.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("shell-proxy".into())
+            .spawn(move || {
+                if let Err(error) =
+                    crystal_ui::dbus::system::update_session_environment(&set, &unset, !first)
+                {
+                    eprintln!("crystal-shell: cannot hand the proxy to the session: {error}");
+                }
+            });
+    }
+
     fn reload_config(&mut self, cx: &mut UpdateCx) {
         self.export_look();
+        self.apply_proxy();
         let layout_before = self
             .config
             .current()
@@ -3777,6 +3834,7 @@ impl App for Shell {
         self.theme_tokens
             .get_or_insert_with(crystal_renderer::Tokens::default);
         self.export_look();
+        self.apply_proxy();
         cx.open_buffer_surface(
             WALLPAPER,
             SurfaceSpec {
@@ -3974,6 +4032,30 @@ impl App for Shell {
             }
             Msg::StartPower => self.power_menu(Panel::Start, cx),
             Msg::QuickPower => self.power_menu(Panel::Quick, cx),
+            Msg::Toggle(toggle @ (Toggle::Vpn | Toggle::Hotspot)) => {
+                let preferred = self.config.current().preference("vpn", "").to_owned();
+                let Some(radios) = &mut self.radios else {
+                    return Redraw::None;
+                };
+                let result = if toggle == Toggle::Vpn {
+                    radios.toggle_vpn(&preferred).map(|on| {
+                        // Remember the VPN for the next time.
+                        if let Some(id) = on.filter(|id| *id != preferred) {
+                            let mut config = self.config.current().clone();
+                            config.preferences.insert("vpn".into(), id);
+                            if let Err(error) = self.config.save(config) {
+                                eprintln!("crystal-shell: cannot save the configuration: {error}");
+                            }
+                        }
+                    })
+                } else {
+                    radios.toggle_hotspot()
+                };
+                if let Err(error) = result {
+                    eprintln!("crystal-shell: cannot switch the connection: {error}");
+                }
+                self.invalidate_chrome(cx);
+            }
             Msg::Toggle(toggle) => {
                 let wifi = !self.wifi_on();
                 let bluetooth = !self.bluetooth_on().unwrap_or(self.quick().bluetooth);
@@ -3990,6 +4072,7 @@ impl App for Shell {
                 self.save_quick(|quick| match toggle {
                     Toggle::Wifi => quick.wifi = wifi,
                     Toggle::Bluetooth => quick.bluetooth = bluetooth,
+                    Toggle::Vpn | Toggle::Hotspot => {}
                     Toggle::DoNotDisturb => quick.do_not_disturb = !quick.do_not_disturb,
                     Toggle::PowerSaver => quick.power_saver = !quick.power_saver,
                     Toggle::BlockSleep => quick.block_sleep = !quick.block_sleep,
@@ -4973,6 +5056,7 @@ fn main() -> Result<()> {
         next_portal_notif_id: 0x8000_0000,
         theme_tokens: None,
         exported_look: None,
+        applied_proxy: None,
         config,
         config_watcher,
         apps_watcher: (!deterministic).then(AppWatcher::open).flatten(),

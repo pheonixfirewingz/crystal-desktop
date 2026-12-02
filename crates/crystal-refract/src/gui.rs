@@ -229,7 +229,7 @@ pub const PAGES: &[&[Category]] = {
                 "Network",
                 Globe,
                 IconData(0x16a072),
-                "internet ethernet vpn airplane metered ip",
+                "internet ethernet vpn wireguard openvpn hotspot tethering proxy pac socks airplane metered ip",
             ),
         ],
         &[
@@ -480,6 +480,14 @@ pub enum Msg {
     InstallApp(usize),
     AddPrinter,
     RefreshPrinters,
+    /// Turns the VPN with this profile path on or off.
+    Vpn(String, bool),
+    RemoveVpn(String),
+    AddVpn,
+    Hotspot(bool),
+    EditHotspot,
+    /// Edits a proxy preference (`proxy_http`, `proxy_pac`, …).
+    EditProxy(&'static str),
 }
 
 impl From<FileChooserMsg> for Msg {
@@ -552,6 +560,21 @@ enum Dialog {
     AddTimeRule { error: Option<String> },
     /// Add a window placement rule matched on app ID and/or xdg_toplevel_tag_v1.
     AddWindowRule { error: Option<String> },
+    /// Confirm deleting a VPN profile.
+    RemoveVpn { path: String, id: String },
+    /// A plugin VPN's user name and password, saved into its profile.
+    VpnSignIn {
+        path: String,
+        id: String,
+        error: Option<String>,
+    },
+    /// The hotspot's name and password.
+    Hotspot { error: Option<String> },
+    /// One proxy setting.
+    Proxy {
+        key: &'static str,
+        error: Option<String>,
+    },
     /// Edit a keyboard shortcut with conflict detection.
     EditShortcut {
         action: crystal_config::ShortcutAction,
@@ -570,7 +593,14 @@ enum ChooserTarget {
         name: String,
         when: crystal_config::WallpaperWindow,
     },
+    /// A VPN file to import.
+    Vpn,
 }
+
+const VPN_FILES: FileFilter = FileFilter {
+    name: "VPN files",
+    extensions: &["conf", "ovpn", "pcf"],
+};
 
 pub struct Refract {
     pub store: ConfigStore,
@@ -1093,6 +1123,70 @@ impl Refract {
         }
     }
 
+    /// Asks for a plugin VPN's user name and password when it stopped
+    /// for want of them.
+    fn sync_vpn_failure(&mut self) {
+        let Some(nm) = &mut self.hardware.wifi else {
+            return;
+        };
+        let Some(failure) = nm.vpn_failure.as_ref().filter(|f| f.needs_sign_in) else {
+            return;
+        };
+        if self.dialog.is_some() {
+            return;
+        }
+        let (path, id, message) = (
+            failure.path.clone(),
+            failure.id.clone(),
+            failure.message.clone(),
+        );
+        nm.vpn_failure = None;
+        self.open_vpn_sign_in(path, id, Some(message));
+    }
+
+    fn open_vpn_sign_in(&mut self, path: String, id: String, error: Option<String>) {
+        self.open_form(
+            Dialog::VpnSignIn { path, id, error },
+            vec![
+                ("User name", TextField::new(String::new())),
+                ("Password", TextField::password()),
+            ],
+        );
+    }
+
+    fn open_hotspot(&mut self, error: Option<String>, name: Option<String>) {
+        let hotspot = self.hardware.wifi.as_ref().and_then(|nm| nm.hotspot());
+        let name = name
+            .or_else(|| hotspot.map(|hotspot| hotspot.ssid.clone()))
+            .unwrap_or_else(|| self.hardware.hostname.clone());
+        let password = TextField::new(
+            hotspot
+                .and_then(|hotspot| hotspot.password.clone())
+                .or_else(|| crystal_ui::dbus::nm::hotspot_password().ok())
+                .unwrap_or_default(),
+        );
+        self.open_form(
+            Dialog::Hotspot { error },
+            vec![
+                ("Network name", TextField::new(name)),
+                ("Password", password),
+            ],
+        );
+    }
+
+    fn open_proxy(&mut self, key: &'static str, error: Option<String>, text: Option<String>) {
+        let current = text.unwrap_or_else(|| {
+            let config = self.store.current();
+            match key {
+                "proxy_ignore" => config
+                    .preference(key, crystal_config::DEFAULT_PROXY_IGNORE)
+                    .to_owned(),
+                _ => config.preference(key, "").to_owned(),
+            }
+        });
+        self.open_dialog(Dialog::Proxy { key, error }, Some(TextField::new(current)));
+    }
+
     fn join(&mut self, ssid: String, secret: Secret<'_>, hidden: bool, hint: Option<Security>) {
         self.status = None;
         let password_dialog = |error: Option<String>| Dialog::WifiPassword {
@@ -1245,6 +1339,46 @@ impl Refract {
                         Some(TextField::password()),
                     ),
                 }
+            }
+            Dialog::RemoveVpn { path, .. } => {
+                self.status = self.hardware.remove_vpn(&path).err().map(|e| e.to_string());
+            }
+            Dialog::VpnSignIn { path, id, .. } => {
+                let mut texts = self.take_form().into_iter();
+                let user = texts.next().unwrap_or_default().trim().to_owned();
+                let password = SecretString::new(texts.next().unwrap_or_default());
+                if password.as_str().is_empty() {
+                    self.open_vpn_sign_in(path, id, Some("Enter the password".into()));
+                    return;
+                }
+                self.status = self
+                    .hardware
+                    .sign_in_vpn(&path, &user, password.as_str())
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            Dialog::Hotspot { .. } => {
+                let mut texts = self.take_form().into_iter();
+                let name = texts.next().unwrap_or_default().trim().to_owned();
+                let password = SecretString::new(texts.next().unwrap_or_default());
+                if let Err(error) = crystal_ui::dbus::nm::hotspot_settings(&name, password.as_str())
+                {
+                    self.open_hotspot(Some(error.to_string()), Some(name));
+                    return;
+                }
+                self.status = self
+                    .hardware
+                    .configure_hotspot(&name, password.as_str())
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            Dialog::Proxy { key, .. } => {
+                let text = text.unwrap_or_default().trim().to_owned();
+                if let Err(error) = check_proxy(key, &text) {
+                    self.open_proxy(key, Some(error.into()), Some(text));
+                    return;
+                }
+                self.save(key, text, cx);
             }
             Dialog::Pairing => {
                 self.status = self
@@ -1835,6 +1969,44 @@ impl Refract {
                     IconName::Display,
                     Some("Add rule"),
                 ),
+                Dialog::RemoveVpn { id, .. } => (
+                    format!("Remove “{id}”?"),
+                    Some("Its settings and saved password are deleted. Import the file again to use it.".into()),
+                    IconName::ShieldHalved,
+                    Some("Remove"),
+                ),
+                Dialog::VpnSignIn { id, error, .. } => (
+                    format!("Sign in to “{id}”"),
+                    Some(error.clone().map_or_else(
+                        || "Enter the account your VPN provider gave you.".into(),
+                        |error| format!("{error}. Enter the account your VPN provider gave you."),
+                    )),
+                    IconName::ShieldHalved,
+                    Some("Connect"),
+                ),
+                Dialog::Hotspot { error } => (
+                    "Hotspot".into(),
+                    Some(error.clone().unwrap_or_else(|| {
+                        "Phones join with this name and password, or by scanning the code.".into()
+                    })),
+                    IconName::ShareNodes,
+                    Some("Save"),
+                ),
+                Dialog::Proxy { key, error } => {
+                    let (title, hint) = match *key {
+                        "proxy_http" => ("Web proxy", "Host and port, such as proxy.example.org:3128. Leave empty for none."),
+                        "proxy_https" => ("Secure web proxy", "Host and port. Leave empty to use the web proxy."),
+                        "proxy_socks" => ("SOCKS proxy", "Host and port of a SOCKS5 proxy, such as 127.0.0.1:1080."),
+                        "proxy_ignore" => ("Bypass the proxy for", "Hosts and networks, separated by commas, such as localhost, .example.org, 10.0.0.0/8."),
+                        _ => ("Configuration URL", "The address of a PAC file. Leave empty to find one on the network (WPAD)."),
+                    };
+                    (
+                        title.into(),
+                        Some(error.clone().unwrap_or_else(|| hint.into())),
+                        IconName::Globe,
+                        Some("Save"),
+                    )
+                }
                 Dialog::EditShortcut {
                     action,
                     conflict_names,
@@ -2129,19 +2301,15 @@ impl Refract {
                     |rule| format!("Choose wallpaper for {}", rule.name),
                 ),
             ChooserTarget::NewRule { name, .. } => format!("Choose wallpaper for {name}"),
+            ChooserTarget::Vpn => "Choose a VPN file".to_owned(),
         };
-        let confirm = if matches!(target, ChooserTarget::Avatar) {
-            "Set Picture"
-        } else {
-            "Set Wallpaper"
+        let (confirm, filter, start) = match target {
+            ChooserTarget::Avatar => ("Set Picture", FileFilter::PNG, start),
+            ChooserTarget::Vpn => ("Import", VPN_FILES, None),
+            _ => ("Set Wallpaper", FileFilter::PNG, start),
         };
         self.chooser_target = target;
-        self.chooser = Some(FileChooser::new(
-            &title,
-            confirm,
-            FileFilter::PNG,
-            start.as_deref(),
-        ));
+        self.chooser = Some(FileChooser::new(&title, confirm, filter, start.as_deref()));
     }
 
     fn chooser_event(&mut self, event: FileChooserEvent, cx: &mut UpdateCx) -> Redraw {
@@ -2155,6 +2323,10 @@ impl Refract {
                 let target =
                     std::mem::replace(&mut self.chooser_target, ChooserTarget::DefaultWallpaper);
                 match target {
+                    ChooserTarget::Vpn => {
+                        self.status = self.hardware.import_vpn(path).err().map(|e| e.to_string());
+                        return Redraw::View;
+                    }
                     ChooserTarget::Avatar => {
                         if let Some(accounts) = &mut self.hardware.accounts {
                             accounts.start(crate::accounts::Job::Avatar(path));
@@ -2295,6 +2467,34 @@ impl Refract {
         if is_theme_key(key) {
             self.apply_theme(cx);
         }
+    }
+}
+
+/// Checks a proxy setting typed into its dialog.
+fn check_proxy(key: &str, text: &str) -> Result<(), &'static str> {
+    if text.is_empty() || key == "proxy_ignore" {
+        return Ok(());
+    }
+    if text.chars().any(char::is_whitespace) {
+        return Err("Remove the spaces");
+    }
+    if key == "proxy_pac" {
+        return ["http://", "https://", "file://"]
+            .iter()
+            .any(|scheme| text.starts_with(scheme))
+            .then_some(())
+            .ok_or("Enter an address that starts with http://, https://, or file://");
+    }
+    let host_port = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let host_port = host_port.trim_end_matches('/');
+    let host_port = host_port
+        .rsplit_once('@')
+        .map_or(host_port, |(_, rest)| rest);
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0) => {
+            Ok(())
+        }
+        _ => Err("Enter a host and port, such as proxy.example.org:3128"),
     }
 }
 
@@ -2780,6 +2980,43 @@ impl App for Refract {
                 self.status = self.hardware.disconnect_wifi().err().map(|e| e.to_string())
             }
             Msg::Forget(ssid) => self.open_dialog(Dialog::Forget(ssid), None),
+            Msg::Vpn(path, on) => {
+                self.animate_switch(&format!("vpn:{path}"), on);
+                self.status = self
+                    .hardware
+                    .set_vpn(&path, on)
+                    .err()
+                    .map(|e| e.to_string());
+                // Quick Settings switches the VPN used last.
+                let id = self
+                    .hardware
+                    .wifi
+                    .as_ref()
+                    .and_then(|nm| nm.vpns().iter().find(|vpn| vpn.path == path))
+                    .map(|vpn| vpn.id.clone());
+                if on
+                    && let Some(id) = id
+                    && self.store.current().preference("vpn", "") != id
+                {
+                    self.save("vpn", id, cx);
+                }
+            }
+            Msg::RemoveVpn(path) => {
+                let id = self
+                    .hardware
+                    .wifi
+                    .as_ref()
+                    .and_then(|nm| nm.vpns().iter().find(|vpn| vpn.path == path))
+                    .map_or_else(|| "this VPN".to_owned(), |vpn| vpn.id.clone());
+                self.open_dialog(Dialog::RemoveVpn { path, id }, None);
+            }
+            Msg::AddVpn => self.open_chooser(ChooserTarget::Vpn, None),
+            Msg::Hotspot(on) => {
+                self.animate_switch("hotspot", on);
+                self.status = self.hardware.set_hotspot(on).err().map(|e| e.to_string());
+            }
+            Msg::EditHotspot => self.open_hotspot(None, None),
+            Msg::EditProxy(key) => self.open_proxy(key, None, None),
             Msg::BluetoothDevice(path) => {
                 self.status = self
                     .hardware
@@ -3208,6 +3445,7 @@ impl App for Refract {
                 }
                 self.sync_pairing();
                 self.sync_wifi_failure();
+                self.sync_vpn_failure();
                 self.sync_accounts();
                 self.sync_printing();
                 self.sync_power();

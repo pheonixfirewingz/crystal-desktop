@@ -488,6 +488,9 @@ fn status_button(shell: &Shell) -> Node<Msg> {
         ColorToken::Text,
         !shell.wifi_on() || shell.status.network.is_none(),
     ));
+    if shell.vpn_on() {
+        icons.push(small_icon(IconName::ShieldHalved, ColorToken::Text, false));
+    }
     let volume = if shell.status.muted() || shell.volume() == 0 {
         IconName::VolumeXmark
     } else {
@@ -770,6 +773,9 @@ pub fn status_strip_view(shell: &Shell) -> Node<Msg> {
         ColorToken::Text,
         !shell.wifi_on() || shell.status.network.is_none(),
     ));
+    if shell.vpn_on() {
+        right_icons.push(small_icon(IconName::ShieldHalved, ColorToken::Text, false));
+    }
     if let Some(battery) = shell.status.battery {
         right_icons.push(battery_indicator(battery, quick.power_saver));
     }

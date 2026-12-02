@@ -468,8 +468,8 @@ choices don't block it.
 - **Right:** the usage applet (microchip icon and CPU percent, memory icon
   and memory in use, `7%` / `5.7 GB`) that opens the usage panel
   (`tray_widgets_design_spec.md`, "Usage panel"; not on phones). Then a
-  status button (Do not disturb moon when on, Wi-Fi, volume, battery icon,
-  and percentage) that opens Quick Settings. Then the clock
+  status button (Do not disturb moon when on, Wi-Fi, a shield while a VPN
+  is up, volume, battery icon, and percentage) that opens Quick Settings. Then the clock
   button: time over a short date (`12:57` / `Thu 19 Nov`), with an unread
   count badge on its left. The clock button opens the notification centre.
 
