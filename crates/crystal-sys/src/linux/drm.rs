@@ -10,6 +10,9 @@
 //! property its colour matrix (colour filters), and connector
 //! properties set through `OBJ_SETPROPERTY` switch the signal to HDR
 //! (`HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`).
+//!
+//! The one atomic request is a refresh change ([`Card::set_refresh`]): only
+//! an atomic commit can ask for one that does not blank the display.
 
 use super::ffi::{self, IOC_READ, IOC_WRITE, ioc, ioctl_ptr};
 use crate::shm::Mapping;
@@ -53,6 +56,10 @@ const GET_GAMMA: usize = drm_iowr::<CrtcLut>(0xa4);
 const SET_GAMMA: usize = drm_iowr::<CrtcLut>(0xa5);
 const GET_PROPERTY: usize = drm_iowr::<GetProperty>(0xaa);
 const GET_PROP_BLOB: usize = drm_iowr::<GetBlob>(0xac);
+const GET_PLANE_RESOURCES: usize = drm_iowr::<PlaneResources>(0xb5);
+const GET_PLANE: usize = drm_iowr::<GetPlane>(0xb6);
+const ATOMIC: usize = drm_iowr::<Atomic>(0xbc);
+const SET_CLIENT_CAP: usize = ioc(IOC_WRITE, b'd', 0x0d, std::mem::size_of::<GetCap>());
 const OBJ_GET_PROPERTIES: usize = drm_iowr::<ObjGetProperties>(0xb9);
 const OBJ_SET_PROPERTY: usize = drm_iowr::<ObjSetProperty>(0xba);
 const CREATE_PROP_BLOB: usize = drm_iowr::<CreateBlob>(0xbd);
@@ -60,6 +67,7 @@ const DESTROY_PROP_BLOB: usize = drm_iowr::<u32>(0xbe);
 const FB_MODIFIERS: u32 = 2;
 const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 const OBJECT_CRTC: u32 = 0xcccc_cccc;
+const OBJECT_PLANE: u32 = 0xeeee_eeee;
 const PROP_RANGE: u32 = 1 << 1;
 const PROP_ENUM: u32 = 1 << 3;
 /// `HDMI_STATIC_METADATA_TYPE1` and the SMPTE ST 2084 EOTF.
@@ -81,7 +89,16 @@ const CURSOR_MOVE: u32 = 0x02;
 
 const CONNECTED: u32 = 1;
 const MODE_TYPE_PREFERRED: u32 = 1 << 3;
+const MODE_FLAG_INTERLACE: u32 = 1 << 4;
+const MODE_FLAG_DOUBLE_SCAN: u32 = 1 << 5;
 const PAGE_FLIP_EVENT: u32 = 1;
+const PAGE_FLIP_ASYNC: u32 = 2;
+const CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
+const CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const CLIENT_CAP_ATOMIC: u64 = 3;
+const PLANE_TYPE_PRIMARY: u64 = 1;
+/// Largest `IN_FORMATS` blob read (a few KiB in practice).
+const MAX_FORMATS_BYTES: u32 = 64 << 10;
 const EVENT_FLIP_COMPLETE: u32 = 2;
 const CONNECTOR_LVDS: u32 = 7;
 const CONNECTOR_EDP: u32 = 14;
@@ -102,6 +119,38 @@ struct CardResources {
     max_width: u32,
     min_height: u32,
     max_height: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PlaneResources {
+    plane_ids: u64,
+    count_planes: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GetPlane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_types: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Atomic {
+    flags: u32,
+    count_objs: u32,
+    objs: u64,
+    count_props: u64,
+    props: u64,
+    prop_values: u64,
+    reserved: u64,
+    user_data: u64,
 }
 
 #[repr(C)]
@@ -362,6 +411,73 @@ pub struct Output {
     /// Built-in laptop panel (eDP, LVDS, or DSI).
     pub internal: bool,
     mode: ModeInfo,
+    /// Modes of the same size: the preferred one, then every progressive one.
+    modes: Vec<ModeInfo>,
+}
+
+impl ModeInfo {
+    /// The exact vertical refresh in mHz.
+    fn refresh_mhz(&self) -> u32 {
+        let total = u64::from(self.htotal) * u64::from(self.vtotal);
+        if total == 0 {
+            return self.vrefresh * 1000;
+        }
+        ((u64::from(self.clock) * 1_000_000 + total / 2) / total) as u32
+    }
+}
+
+impl Output {
+    /// The current refresh rate in mHz.
+    pub fn refresh_mhz(&self) -> u32 {
+        self.mode.refresh_mhz()
+    }
+
+    /// Refresh rates in mHz the display offers at the current size.
+    pub fn refresh_rates(&self) -> Vec<u32> {
+        let mut rates: Vec<u32> = self.modes.iter().map(ModeInfo::refresh_mhz).collect();
+        rates.sort_unstable();
+        rates.dedup();
+        rates
+    }
+}
+
+/// The (fourcc, modifier) pairs of a `struct drm_format_modifier_blob`.
+fn parse_in_formats(blob: &[u8]) -> Vec<(u32, u64)> {
+    let u32_at = |offset: usize| {
+        let bytes = blob.get(offset..offset.checked_add(4)?)?;
+        Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+    };
+    let u64_at = |offset: usize| {
+        let bytes = blob.get(offset..offset.checked_add(8)?)?;
+        Some(u64::from_ne_bytes(bytes.try_into().ok()?))
+    };
+    let header = |index: usize| u32_at(index * 4).map(|value| value as usize);
+    let (Some(formats), Some(formats_at), Some(modifiers), Some(modifiers_at)) =
+        (header(2), header(3), header(4), header(5))
+    else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for index in 0..modifiers.min(blob.len() / 24) {
+        let entry = modifiers_at.saturating_add(index * 24);
+        // `struct drm_format_modifier`: a mask over 64 formats from `first`.
+        let (Some(mask), Some(first), Some(modifier)) = (
+            u64_at(entry),
+            u32_at(entry.saturating_add(8)),
+            u64_at(entry.saturating_add(16)),
+        ) else {
+            break;
+        };
+        for bit in (0..64).filter(|bit| mask & (1 << bit) != 0) {
+            let format = first as usize + bit;
+            if format < formats
+                && let Some(fourcc) = u32_at(formats_at.saturating_add(format * 4))
+            {
+                pairs.push((fourcc, modifier));
+            }
+        }
+    }
+    pairs
 }
 
 /// The CRTC configuration found before Crystal took over, restored on exit
@@ -515,6 +631,12 @@ impl Card {
                 CONNECTOR_LVDS | CONNECTOR_EDP | CONNECTOR_DSI
             ),
             mode,
+            modes: std::iter::once(mode)
+                .chain(modes.into_iter().filter(|other| {
+                    (other.hdisplay, other.vdisplay) == (mode.hdisplay, mode.vdisplay)
+                        && other.flags & (MODE_FLAG_INTERLACE | MODE_FLAG_DOUBLE_SCAN) == 0
+                }))
+                .collect(),
         }))
     }
 
@@ -888,7 +1010,11 @@ impl Card {
         let Some(property) = self.connector_property(output, "EDID")? else {
             return Ok(None);
         };
-        let blob_id = property.value as u32;
+        self.read_blob(property.value as u32, MAX_EDID_BYTES)
+    }
+
+    /// A property blob, cut to `limit` bytes; blob 0 is none.
+    fn read_blob(&self, blob_id: u32, limit: u32) -> io::Result<Option<Vec<u8>>> {
         if blob_id == 0 {
             return Ok(None);
         }
@@ -897,7 +1023,7 @@ impl Card {
             ..GetBlob::default()
         };
         ioctl_ptr(self.fd(), GET_PROP_BLOB, &mut probe)?;
-        let length = probe.length.min(MAX_EDID_BYTES);
+        let length = probe.length.min(limit);
         let mut data = vec![0u8; length as usize];
         let mut read = GetBlob {
             blob_id,
@@ -1143,13 +1269,149 @@ impl Card {
     /// Queues `framebuffer` for the next vblank. Completion arrives as a
     /// readable event on the card descriptor; see [`Self::read_flip_events`].
     pub fn page_flip(&self, output: &Output, framebuffer: &Framebuffer) -> io::Result<()> {
+        self.queue_flip(output, framebuffer, PAGE_FLIP_EVENT)
+    }
+
+    /// Shows `framebuffer` at once, in the middle of a refresh (the image
+    /// may tear); completion arrives as for [`Self::page_flip`]. Fails with
+    /// `InvalidInput` when the hardware cannot switch to this buffer so.
+    pub fn page_flip_async(&self, output: &Output, framebuffer: &Framebuffer) -> io::Result<()> {
+        self.queue_flip(output, framebuffer, PAGE_FLIP_EVENT | PAGE_FLIP_ASYNC)
+    }
+
+    /// The driver takes [`Self::page_flip_async`].
+    pub fn async_flips(&self) -> bool {
+        self.capability(CAP_ASYNC_PAGE_FLIP) == Some(1)
+    }
+
+    fn queue_flip(&self, output: &Output, framebuffer: &Framebuffer, flags: u32) -> io::Result<()> {
         let mut request = PageFlip {
             crtc_id: output.crtc,
             fb_id: framebuffer.fb_id,
-            flags: PAGE_FLIP_EVENT,
+            flags,
             ..PageFlip::default()
         };
         ioctl_ptr(self.fd(), PAGE_FLIP, &mut request)
+    }
+
+    /// Runs `body` with a client capability on. The rest of the driver
+    /// interface stays the legacy one.
+    fn with_client_cap<T>(
+        &self,
+        capability: u64,
+        body: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let set = |value| {
+            let mut request = GetCap { capability, value };
+            ioctl_ptr(self.fd(), SET_CLIENT_CAP, &mut request)
+        };
+        set(1)?;
+        let result = body();
+        let _ = set(0);
+        result
+    }
+
+    /// The (fourcc, modifier) pairs the output's primary plane scans out;
+    /// empty when the driver does not say.
+    pub fn scanout_formats(&self, output: &Output) -> io::Result<Vec<(u32, u64)>> {
+        self.with_client_cap(CLIENT_CAP_UNIVERSAL_PLANES, || {
+            let mut resources = CardResources::default();
+            ioctl_ptr(self.fd(), GET_RESOURCES, &mut resources)?;
+            let mut crtcs = vec![0u32; resources.count_crtcs as usize];
+            let mut listed = CardResources {
+                crtc_ids: crtcs.as_mut_ptr() as u64,
+                count_crtcs: resources.count_crtcs,
+                ..CardResources::default()
+            };
+            ioctl_ptr(self.fd(), GET_RESOURCES, &mut listed)?;
+            let crtc_bit = crtcs
+                .iter()
+                .position(|&crtc| crtc == output.crtc)
+                .filter(|&index| index < 32)
+                .map_or(0, |index| 1u32 << index);
+            let mut probe = PlaneResources::default();
+            ioctl_ptr(self.fd(), GET_PLANE_RESOURCES, &mut probe)?;
+            let mut planes = vec![0u32; probe.count_planes as usize];
+            let mut listed = PlaneResources {
+                plane_ids: planes.as_mut_ptr() as u64,
+                count_planes: probe.count_planes,
+            };
+            ioctl_ptr(self.fd(), GET_PLANE_RESOURCES, &mut listed)?;
+            planes.truncate(listed.count_planes.min(probe.count_planes) as usize);
+            let mut primary = None;
+            for plane_id in planes {
+                let mut plane = GetPlane {
+                    plane_id,
+                    ..GetPlane::default()
+                };
+                ioctl_ptr(self.fd(), GET_PLANE, &mut plane)?;
+                let kind = self.object_property(plane_id, OBJECT_PLANE, "type")?;
+                if kind.is_none_or(|kind| kind.value != PLANE_TYPE_PRIMARY) {
+                    continue;
+                }
+                if plane.crtc_id == output.crtc {
+                    primary = Some(plane_id);
+                    break;
+                }
+                if primary.is_none() && plane.possible_crtcs & crtc_bit != 0 {
+                    primary = Some(plane_id);
+                }
+            }
+            let Some(primary) = primary else {
+                return Ok(Vec::new());
+            };
+            let Some(property) = self.object_property(primary, OBJECT_PLANE, "IN_FORMATS")? else {
+                return Ok(Vec::new());
+            };
+            Ok(self
+                .read_blob(property.value as u32, MAX_FORMATS_BYTES)?
+                .map(|blob| parse_in_formats(&blob))
+                .unwrap_or_default())
+        })
+    }
+
+    /// Changes the refresh rate to one of [`Output::refresh_rates`], only
+    /// if the display can do it without blanking. Call with no flip in
+    /// flight; blocks until the next vblank.
+    pub fn set_refresh(&self, output: &mut Output, refresh_mhz: u32) -> io::Result<()> {
+        let mode = output
+            .modes
+            .iter()
+            .find(|mode| mode.refresh_mhz() == refresh_mhz)
+            .copied()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mode at that refresh"))?;
+        self.with_client_cap(CLIENT_CAP_ATOMIC, || {
+            let property = self
+                .object_property(output.crtc, OBJECT_CRTC, "MODE_ID")?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "the CRTC has no MODE_ID")
+                })?;
+            let mut create = CreateBlob {
+                data: (&raw const mode) as u64,
+                length: std::mem::size_of::<ModeInfo>() as u32,
+                blob_id: 0,
+            };
+            ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create)?;
+            let (object, count) = (output.crtc, 1u32);
+            let value = u64::from(create.blob_id);
+            // Without `ALLOW_MODESET` the kernel refuses a change that
+            // would blank the display.
+            let mut request = Atomic {
+                count_objs: 1,
+                objs: (&raw const object) as u64,
+                count_props: (&raw const count) as u64,
+                props: (&raw const property.id) as u64,
+                prop_values: (&raw const value) as u64,
+                ..Atomic::default()
+            };
+            let result = ioctl_ptr(self.fd(), ATOMIC, &mut request);
+            // The CRTC state keeps its own reference.
+            let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id);
+            result
+        })?;
+        output.mode = mode;
+        output.refresh_hz = mode.vrefresh;
+        Ok(())
     }
 
     /// Drains pending DRM events and returns how many flips completed.
@@ -1492,6 +1754,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn in_formats_blob_lists_every_pair_and_survives_truncation() {
+        let mut blob = Vec::new();
+        // version, flags, formats, their offset, modifiers, their offset.
+        for value in [1u32, 0, 2, 24, 2, 32] {
+            blob.extend(value.to_ne_bytes());
+        }
+        for format in [100u32, 200] {
+            blob.extend(format.to_ne_bytes());
+        }
+        for (mask, modifier) in [(0b11u64, 7u64), (0b10, 9)] {
+            blob.extend(mask.to_ne_bytes());
+            blob.extend([0u8; 8]);
+            blob.extend(modifier.to_ne_bytes());
+        }
+        assert_eq!(parse_in_formats(&blob), [(100, 7), (200, 7), (200, 9)]);
+        for length in 0..blob.len() {
+            assert!(parse_in_formats(&blob[..length]).len() < 3);
+        }
+    }
+
+    #[test]
+    fn refresh_is_exact_and_rates_are_distinct() {
+        let mode = |clock| ModeInfo {
+            clock,
+            htotal: 2200,
+            vtotal: 1125,
+            vrefresh: 60,
+            ..ModeInfo::default()
+        };
+        let output = Output {
+            connector: 1,
+            crtc: 1,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            internal: true,
+            mode: mode(148_500),
+            modes: [148_500, 148_500, 148_352, 118_800].map(mode).to_vec(),
+        };
+        assert_eq!(output.refresh_mhz(), 60_000);
+        assert_eq!(output.refresh_rates(), [48_000, 59_940, 60_000]);
+    }
+
+    #[test]
     fn uapi_layouts_match_the_kernel() {
         assert_eq!(std::mem::size_of::<CardResources>(), 64);
         assert_eq!(std::mem::size_of::<ModeInfo>(), 68);
@@ -1515,6 +1821,10 @@ mod tests {
         assert_eq!(SET_CRTC, 0xc068_64a2);
         assert_eq!(GET_CONNECTOR, 0xc050_64a7);
         assert_eq!(PAGE_FLIP, 0xc018_64b0);
+        assert_eq!(SET_CLIENT_CAP, 0x4010_640d);
+        assert_eq!(GET_PLANE_RESOURCES, 0xc010_64b5);
+        assert_eq!(GET_PLANE, 0xc020_64b6);
+        assert_eq!(ATOMIC, 0xc038_64bc);
         assert_eq!(CREATE_DUMB, 0xc020_64b2);
         assert_eq!(SET_MASTER, 0x641e);
         assert_eq!(std::mem::size_of::<SyncobjCreate>(), 8);

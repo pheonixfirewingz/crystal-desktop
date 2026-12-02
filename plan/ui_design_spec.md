@@ -1265,6 +1265,29 @@ Refract › Accessibility sets both, and the compositor applies them live.
   too large for the plane is drawn into frames until it fits again.
 - Captures, recordings, and screen shares show the desktop without either.
 
+### Fullscreen games and video
+
+Only the DRM backend does any of this.
+
+- **Direct scan-out.** An opaque XRGB8888 dma-buf that fills the screen (a
+  window's, or a subsurface's) is flipped onto the display with no
+  composition, while nothing is drawn over it, its content is sRGB, and the
+  pointer is on the cursor plane. The flip waits for the client's
+  implicit or explicit fence. A fullscreen window's dma-buf feedback first
+  lists the layouts the display scans out, so clients allocate those.
+- **Tearing.** A fullscreen window that sets `wp_tearing_control_v1` to
+  `async` is flipped without waiting for vblank, composed or not, while
+  nothing is drawn over it. Where the hardware refuses, the flip waits.
+  Content of type `video` never tears.
+- **Refresh rate.** `wp_content_type_v1` picks it: the highest for a `game`;
+  for a `video`, the lowest multiple (two or more) of its frame rate, so
+  that every frame lasts equally long; the display's preferred rate
+  otherwise. The frame rate is measured over 48 committed frames, without a
+  timer. Only a change the display makes without blanking is made, and
+  `wl_output.mode` tells clients. `photo` changes nothing.
+- The hints are the topmost window's, or those of its subsurface. They are
+  ignored unless it is fullscreen, and in Power saver.
+
 ### Wayland protocols
 
 Clients may use `wl_shm` or, with Vulkan, `zwp_linux_dmabuf_v1`. Beyond the
@@ -1294,6 +1317,8 @@ acknowledgement, frame callbacks released only after Crystal presents):
   150 ms, at most twice a second (also unless Do not disturb is on). It
   does not fade, so it works with animations off.
 - `wp_color_management_v1`: see above.
+- `wp_content_type_v1`, `wp_tearing_control_v1`: see
+  [Fullscreen games and video](#fullscreen-games-and-video).
 
 XWayland is still to come (`roadmap_1_0.md`). Crystal offers none of `ext_session_lock_v1`,
 `ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
@@ -1441,8 +1466,8 @@ includes the memory they would save.
   and glass cache while a screen is blanked or the lid is closed.
 - **Hardware cursor plane.** Done: the DRM backend uses the cursor plane
   where the device has one.
-- **Direct scan-out.** Put a fullscreen client's dma-buf on the primary
-  plane and skip composition.
+- **Direct scan-out.** Done for the DRM backend (see [Fullscreen games and
+  video](#fullscreen-games-and-video)).
 - **One poll set in the inner server.** Clients are still served by one
   thread each. They sleep in `poll`, so an idle desktop stays at zero
   wakeups, but every presented frame wakes every client thread.

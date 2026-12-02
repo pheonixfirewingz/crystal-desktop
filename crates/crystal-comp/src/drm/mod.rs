@@ -15,6 +15,9 @@
 //!   so the compositor does not wake up just to see the GPU finish;
 //! - an opaque full-screen client dma-buf with no overlays is flipped onto
 //!   the display directly, skipping composition altogether;
+//! - a fullscreen window that asks for it is flipped without waiting for
+//!   vblank, and the refresh rate follows fullscreen video and games where
+//!   the display can change it without blanking;
 //! - the pointer lives on the cursor plane, so moving it renders nothing;
 //! - after an idle timeout the CRTC is switched off (panel and backlight
 //!   power down) and no frames are produced until input arrives;
@@ -32,7 +35,10 @@ mod input;
 pub mod keymap;
 mod motor;
 
-use crate::desktop::{Backend, ClientBuffer, InputEvent, Keymap, OutputColor, OutputColorInfo};
+use crate::desktop::{
+    Backend, ClientBuffer, InputEvent, Keymap, OutputColor, OutputColorInfo, Presentation,
+    RefreshPolicy,
+};
 use crate::gpu::{GpuPainter, HdrEncoding};
 use crate::paint::Painter;
 use crystal_renderer::color::{ColorFilter, EdidInfo, GammaRamp};
@@ -127,6 +133,83 @@ struct DirectFb {
     fb: Option<Framebuffer>,
 }
 
+/// What the hardware takes of [`Presentation`], and what is in use.
+struct Pacing {
+    presentation: Presentation,
+    async_flips: bool,
+    /// Immediate flips refused in a row while this window tears.
+    async_refusals: u32,
+    /// The refresh rate at start, in mHz.
+    preferred: u32,
+    /// The refresh rate `presentation` asks for.
+    wanted: u32,
+    /// Rates the display cannot change to without blanking.
+    refused_rates: Vec<u32>,
+    /// (fourcc, modifier) pairs a client buffer may be scanned out in.
+    formats: Vec<(u32, u64)>,
+}
+
+impl Pacing {
+    /// The first immediate flip to a new buffer layout may be refused; a
+    /// driver that refuses this many never takes them.
+    const MAX_REFUSALS: u32 = 8;
+
+    fn probe(card: &Card, output: &Output) -> Self {
+        // Page flips keep the mode set's pixel format.
+        let mut formats = card.scanout_formats(output).unwrap_or_default();
+        formats.retain(|&(fourcc, _)| fourcc == Format::Xrgb8888.fourcc());
+        Self {
+            presentation: Presentation::default(),
+            async_flips: card.async_flips(),
+            async_refusals: 0,
+            preferred: output.refresh_mhz(),
+            wanted: output.refresh_mhz(),
+            refused_rates: Vec::new(),
+            formats,
+        }
+    }
+
+    /// Queues a flip, immediate when frames may tear.
+    fn flip(&mut self, card: &Card, output: &Output, framebuffer: &Framebuffer) -> io::Result<()> {
+        if self.presentation.tearing && self.async_flips && self.async_refusals < Self::MAX_REFUSALS
+        {
+            match card.page_flip_async(output, framebuffer) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    self.async_refusals += 1;
+                }
+                result => {
+                    self.async_refusals = 0;
+                    return result;
+                }
+            }
+        }
+        card.page_flip(output, framebuffer)
+    }
+}
+
+/// The refresh rate for `policy` among `rates` (all mHz). A video needs a
+/// rate at least twice its own: at exactly its rate, a faster video could
+/// not be told from one that fills every refresh.
+fn refresh_for(policy: RefreshPolicy, rates: &[u32], preferred: u32) -> u32 {
+    match policy {
+        RefreshPolicy::Preferred => preferred,
+        RefreshPolicy::Highest => rates.iter().copied().max().unwrap_or(preferred),
+        RefreshPolicy::MultipleOf(rate) => rates
+            .iter()
+            .copied()
+            .filter(|&refresh| {
+                let ratio = f64::from(refresh) / f64::from(rate);
+                // 1000/1001 rates differ by 0.1%.
+                ratio > 1.9 && (ratio / ratio.round() - 1.0).abs() < 0.002
+            })
+            .min_by_key(|&refresh| {
+                let multiple = (f64::from(refresh) / f64::from(rate)).round() as u32;
+                (multiple, refresh != preferred, refresh)
+            })
+            .unwrap_or(preferred),
+    }
+}
+
 enum InputSource {
     /// Seat-wide input session (`libinput` on Linux).
     Session(InputSession),
@@ -161,6 +244,9 @@ pub struct DrmBackend {
     direct_front: Option<Arc<ClientBuffer>>,
     /// The client buffer queued in an in-flight flip.
     direct_pending: Option<Arc<ClientBuffer>>,
+    /// The framebuffers are older than the client buffer flipped last.
+    composed_stale: bool,
+    pacing: Pacing,
     /// The kernel accepts fences on scan-out buffers (Linux 6.0+); without
     /// that, the flip waits for `render_fence` to be readable.
     fenced_flips: bool,
@@ -335,6 +421,7 @@ impl DrmBackend {
         let (card, output) = open_card(options.device.as_deref())?;
         let saved_crtc = card.save_crtc(&output).ok();
         let color = ColorState::probe(&card, &output);
+        let pacing = Pacing::probe(&card, &output);
         let (gpu, framebuffers, scanout) = match options.renderer {
             RendererChoice::Software => (None, dumb_framebuffers(&card, &output)?, Vec::new()),
             // Runs before any other thread starts, so only the GPU's own
@@ -413,6 +500,8 @@ impl DrmBackend {
             direct_fbs: HashMap::new(),
             direct_front: None,
             direct_pending: None,
+            composed_stale: false,
+            pacing,
             fenced_flips: true,
             cursor,
             cursor_position: (0, 0),
@@ -469,6 +558,7 @@ impl DrmBackend {
         let framebuffer = self.framebuffers[self.front].as_ref();
         self.card.set_crtc(&self.output, framebuffer)?;
         self.crtc_set = true;
+        self.full_redraw |= std::mem::take(&mut self.composed_stale);
         // A mode set (or another VT) may have reset the gamma table.
         self.color.applied_gamma = None;
         self.apply_gamma();
@@ -1076,10 +1166,11 @@ impl DrmBackend {
         let Some(framebuffer) = self.framebuffers[back].as_ref() else {
             return Ok(());
         };
-        match self.card.page_flip(&self.output, framebuffer) {
+        match self.pacing.flip(&self.card, &self.output, framebuffer) {
             Ok(()) => {
                 self.flip_pending = true;
                 self.direct_pending = None;
+                self.composed_stale = false;
                 self.front = back;
                 Ok(())
             }
@@ -1309,9 +1400,57 @@ impl Backend for DrmBackend {
         std::mem::take(&mut self.full_redraw)
     }
 
+    fn set_presentation(&mut self, presentation: Presentation) {
+        if self.pacing.presentation != presentation {
+            if self.pacing.presentation.tearing != presentation.tearing {
+                self.pacing.async_refusals = 0;
+            }
+            self.pacing.presentation = presentation;
+            self.pacing.wanted = refresh_for(
+                presentation.refresh,
+                &self.output.refresh_rates(),
+                self.pacing.preferred,
+            );
+        }
+        // A refresh change waits for a mode to change and no flip in flight.
+        if !self.session_active || self.blanked || !self.crtc_set || self.frame_pending() {
+            return;
+        }
+        let refresh = self.pacing.wanted;
+        if refresh == self.output.refresh_mhz() || self.pacing.refused_rates.contains(&refresh) {
+            return;
+        }
+        match self.card.set_refresh(&mut self.output, refresh) {
+            Ok(()) => eprintln!(
+                "crystal-drm: refresh {}.{:03} Hz",
+                refresh / 1000,
+                refresh % 1000
+            ),
+            // Lost DRM master mid-switch: tried again with a later frame.
+            Err(error) if error.raw_os_error() == Some(13) => {}
+            Err(error) => {
+                eprintln!(
+                    "crystal-drm: no seamless change to {}.{:03} Hz ({error})",
+                    refresh / 1000,
+                    refresh % 1000,
+                );
+                self.pacing.refused_rates.push(refresh);
+            }
+        }
+    }
+
+    fn refresh_mhz(&self) -> u32 {
+        self.output.refresh_mhz()
+    }
+
+    fn scanout_formats(&self) -> &[(u32, u64)] {
+        &self.pacing.formats
+    }
+
     fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {
-        // Legacy page flips keep the CRTC's pixel format (XRGB8888), and the
-        // client's dma-buf carries its own implicit render fence for the kernel.
+        // Legacy page flips keep the CRTC's pixel format (XRGB8888). The
+        // kernel waits for the fences the dma-buf carries: the client's
+        // implicit one, or its explicit one, attached below.
         if !self.session_active
             || self.blanked
             || !self.crtc_set
@@ -1330,9 +1469,24 @@ impl Backend for DrmBackend {
         let Some(fb) = entry.fb.as_ref() else {
             return Ok(false);
         };
-        match self.card.page_flip(&self.output, fb) {
+        if let Some(fence) = buffer.take_acquire_fence() {
+            let attached = match buffer.dmabuf.planes.first() {
+                Some(plane) => fence
+                    .try_clone()
+                    .and_then(|copy| crystal_sys::gpu::write_fence(plane.fd.as_fd(), copy))
+                    .is_ok(),
+                None => false,
+            };
+            if !attached {
+                // The renderer waits for it.
+                buffer.set_acquire_fence(Some(fence));
+                return Ok(false);
+            }
+        }
+        match self.pacing.flip(&self.card, &self.output, fb) {
             Ok(()) => {
                 self.flip_pending = true;
+                self.composed_stale = true;
                 self.direct_pending = Some(Arc::clone(buffer));
                 self.gpu_time = None;
                 if let Some(gpu) = self.gpu.as_mut() {
@@ -1712,6 +1866,38 @@ fn keymap_from_text(text: &str) -> io::Result<Keymap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_follows_the_content() {
+        let rates = [48_000, 59_940, 60_000, 120_000, 144_000];
+        let refresh = |policy| refresh_for(policy, &rates, 60_000);
+        assert_eq!(refresh(RefreshPolicy::Preferred), 60_000);
+        assert_eq!(refresh(RefreshPolicy::Highest), 144_000);
+        assert_eq!(refresh(RefreshPolicy::MultipleOf(24_000)), 48_000);
+        // 59.94 Hz would do too, but needs a change.
+        assert_eq!(refresh(RefreshPolicy::MultipleOf(30_000)), 60_000);
+        assert_eq!(refresh(RefreshPolicy::MultipleOf(60_000)), 120_000);
+        // Nothing fits 25 fps.
+        assert_eq!(refresh(RefreshPolicy::MultipleOf(25_000)), 60_000);
+        assert_eq!(refresh_for(RefreshPolicy::Highest, &[], 60_000), 60_000);
+    }
+
+    /// Needs a card, not DRM master.
+    #[test]
+    fn pacing_probe_reads_the_primary_plane() {
+        let Ok((card, output)) = open_card(None) else {
+            eprintln!("skipping: no DRM output");
+            return;
+        };
+        let pacing = Pacing::probe(&card, &output);
+        eprintln!(
+            "{} layouts, async flips {}, rates {:?}",
+            pacing.formats.len(),
+            pacing.async_flips,
+            output.refresh_rates()
+        );
+        assert!(output.refresh_rates().contains(&pacing.preferred));
+    }
 
     #[test]
     fn function_keys_map_to_virtual_terminals() {

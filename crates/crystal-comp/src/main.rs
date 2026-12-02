@@ -1025,6 +1025,7 @@ fn layer(surface: SurfaceSnapshot, scale_120: u32) -> SurfaceLayer {
         scale_buffer,
         color: surface.color,
         alpha_multiplier: surface.alpha_multiplier,
+        hints: surface.hints,
     }
 }
 
@@ -1192,7 +1193,9 @@ fn client_env(inner: &InnerServer) -> Vec<(&'static str, String)> {
 /// Offers client dma-bufs while the backend's renderer can draw them.
 fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io::Result<()> {
     match backend.client_buffer_formats() {
-        Some((device, formats)) if !inner.dmabuf_enabled() => inner.enable_dmabuf(device, formats),
+        Some((device, formats)) if !inner.dmabuf_enabled() => {
+            inner.enable_dmabuf(device, formats, backend.scanout_formats())
+        }
         None if inner.dmabuf_enabled() => {
             inner.disable_dmabuf();
             Ok(())
@@ -1429,6 +1432,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         config.current().keyboard_per_window,
     );
     let mut power_saver = config.current().quick.power_saver && !options.deterministic;
+    desktop.set_power_saver(power_saver);
     let mut shell = if options.kiosk.is_some() {
         ShellSupervisor::disabled()
     } else {
@@ -1599,6 +1603,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 consumer.set_wanted(&inner, wanted);
             }
             power_saver = config.current().quick.power_saver && !options.deterministic;
+            desktop.set_power_saver(power_saver);
         }
         // Night Light's schedule: before rendering, so an HDR re-encode it
         // asks for is drawn in this iteration.
@@ -2149,6 +2154,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 frame_tick_at = Some(at);
             }
         }
+        // The refresh rate follows fullscreen content.
+        inner.set_output_refresh(backend.refresh_mhz());
         // A renderer that fell back to software stops taking dma-bufs.
         sync_client_buffers(&inner, &backend)?;
         // HDR can turn on or off (a VT switch, a renderer fallback): clients

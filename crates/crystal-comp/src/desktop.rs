@@ -157,6 +157,100 @@ pub struct SurfaceLayer {
     /// `wp_alpha_modifier_v1`: the content's opacity, `u32::MAX` opaque.
     /// Crystal's own frame (title bar, border, shadow) is not affected.
     pub alpha_multiplier: u32,
+    pub hints: PresentationHints,
+}
+
+/// What a surface shows (`wp_content_type_v1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContentType {
+    #[default]
+    None,
+    Photo,
+    Video,
+    Game,
+}
+
+/// How a surface asks to be presented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PresentationHints {
+    pub content: ContentType,
+    /// New frames may replace the shown one in the middle of a refresh
+    /// (`wp_tearing_control_v1`).
+    pub tearing: bool,
+}
+
+/// The refresh rate the shown content wants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshPolicy {
+    /// The display's preferred mode.
+    #[default]
+    Preferred,
+    /// A fullscreen game.
+    Highest,
+    /// A fullscreen video at this frame rate, in mHz: the lowest refresh
+    /// that shows every frame equally long.
+    MultipleOf(u32),
+}
+
+/// How the next frames are presented ([`Backend::set_presentation`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Presentation {
+    /// Frames may tear.
+    pub tearing: bool,
+    pub refresh: RefreshPolicy,
+}
+
+/// Measures a fullscreen video's frame rate from the frames it commits, so
+/// that takes no timer.
+#[derive(Debug, Default)]
+struct VideoRate {
+    surface: (u64, u32),
+    /// The last frame's buffer (its address: only compared).
+    frame: usize,
+    started: Option<Instant>,
+    last: Option<Instant>,
+    frames: u32,
+    rate: Option<u32>,
+}
+
+impl VideoRate {
+    /// Frames one measurement spans (2 s at 24 fps).
+    const FRAMES: u32 = 48;
+    /// A longer gap is a pause or a stall.
+    const GAP: Duration = Duration::from_millis(250);
+    /// Rates video comes in, in mHz. 1000/1001 variants count as these.
+    const RATES: [u32; 6] = [24_000, 25_000, 30_000, 48_000, 50_000, 60_000];
+
+    fn update(&mut self, surface: (u64, u32), frame: usize, now: Instant) {
+        if self.surface != surface {
+            *self = Self {
+                surface,
+                ..Self::default()
+            };
+        }
+        if std::mem::replace(&mut self.frame, frame) == frame {
+            return;
+        }
+        let stalled = self
+            .last
+            .replace(now)
+            .is_none_or(|last| now.saturating_duration_since(last) > Self::GAP);
+        let Some(started) = self.started.filter(|_| !stalled) else {
+            self.started = Some(now);
+            self.frames = 0;
+            return;
+        };
+        self.frames += 1;
+        if self.frames == Self::FRAMES {
+            let elapsed = now.saturating_duration_since(started).as_secs_f64();
+            let measured = f64::from(self.frames) * 1000.0 / elapsed.max(1e-6);
+            self.rate = Self::RATES
+                .into_iter()
+                .find(|&rate| (measured / f64::from(rate) - 1.0).abs() < 0.02);
+            self.started = Some(now);
+            self.frames = 0;
+        }
+    }
 }
 
 /// The colour an output should show (Refract › Displays).
@@ -243,6 +337,14 @@ impl SurfaceLayer {
     /// buffer drawn at full opacity.
     pub fn opaque_content(&self) -> bool {
         !self.argb && self.alpha_multiplier == u32::MAX
+    }
+
+    /// Identifies the shown buffer, to tell one frame from the next.
+    fn frame(&self) -> usize {
+        match &self.dmabuf {
+            Some(buffer) => Arc::as_ptr(buffer) as usize,
+            None => Arc::as_ptr(&self.pixels) as *const u32 as usize,
+        }
     }
 
     /// The alpha multiplier as an 8-bit opacity, rounded to nearest.
@@ -410,6 +512,8 @@ pub struct DesktopState {
     osd_pill: Option<(OsdKind, String)>,
     /// Dims everything below the shell's popovers (notification centre).
     scrim: bool,
+    power_saver: bool,
+    video_rate: VideoRate,
     /// The phone home bar pill at the bottom edge.
     home_bar: bool,
     /// The phone app switcher, drawn over everything instead of the layers.
@@ -561,6 +665,8 @@ impl DesktopState {
             bell_flash: false,
             osd_pill: None,
             scrim: false,
+            power_saver: false,
+            video_rate: VideoRate::default(),
         }
     }
     pub fn set_kiosk_mode(&mut self, kiosk: bool) {
@@ -1161,6 +1267,8 @@ impl DesktopState {
         let now = Instant::now();
         self.frame_time = now.saturating_duration_since(self.last_frame_at);
         self.last_frame_at = now;
+        let presentation = self.presentation(now);
+        backend.set_presentation(presentation);
         if let Some(buffer) = self.direct_scanout_candidate(w, h) {
             let present_started = Instant::now();
             let timestamp = backend.monotonic();
@@ -1456,12 +1564,79 @@ impl DesktopState {
         }
     }
 
-    /// The topmost client dma-buf when it fills the output opaquely with no
-    /// overlays or software cursor above it, so a display backend can flip
-    /// straight to it without composing.
-    fn direct_scanout_candidate(&self, w: u32, h: u32) -> Option<Arc<ClientBuffer>> {
-        if self.hardware_cursor != Some(true)
-            || self.lock_screen.is_some()
+    /// How to present the next frames, from what the fullscreen window on
+    /// top asks for. Video never tears. Power saver ignores the hints.
+    fn presentation(&mut self, now: Instant) -> Presentation {
+        let content = self.fullscreen_content().map(|layer| {
+            (
+                layer.client_id,
+                layer.surface_id,
+                layer.hints,
+                layer.frame(),
+            )
+        });
+        let Some((client, surface, hints, frame)) = content else {
+            self.video_rate = VideoRate::default();
+            return Presentation::default();
+        };
+        let refresh = if hints.content == ContentType::Video {
+            self.video_rate.update((client, surface), frame, now);
+            self.video_rate
+                .rate
+                .map_or(RefreshPolicy::Preferred, RefreshPolicy::MultipleOf)
+        } else {
+            self.video_rate = VideoRate::default();
+            if hints.content == ContentType::Game {
+                RefreshPolicy::Highest
+            } else {
+                RefreshPolicy::Preferred
+            }
+        };
+        Presentation {
+            tearing: hints.tearing && hints.content != ContentType::Video && !self.overlaid(),
+            refresh,
+        }
+    }
+
+    /// The layer whose hints count: the topmost window when it is
+    /// fullscreen, or the subsurface it shows its video or game in.
+    fn fullscreen_content(&self) -> Option<&SurfaceLayer> {
+        if self.power_saver || self.lock_screen.is_some() || self.switcher.is_some() {
+            return None;
+        }
+        let index = self
+            .layers
+            .iter()
+            .rposition(|layer| layer.kind == LayerKind::Application)?;
+        let window = &self.layers[index];
+        if !window
+            .decoration
+            .as_ref()
+            .is_some_and(|decoration| decoration.fullscreen)
+        {
+            return None;
+        }
+        if window.hints != PresentationHints::default() {
+            return Some(window);
+        }
+        self.layers[index + 1..]
+            .iter()
+            .find(|layer| {
+                layer.kind == LayerKind::Subsurface
+                    && layer.client_id == window.client_id
+                    && layer.hints != PresentationHints::default()
+            })
+            .or(Some(window))
+    }
+
+    /// Power saver ignores presentation hints.
+    pub fn set_power_saver(&mut self, on: bool) {
+        self.power_saver = on;
+    }
+
+    /// Crystal draws something over the windows.
+    fn overlaid(&self) -> bool {
+        self.lock_screen.is_some()
             || self.switcher.is_some()
             || self.osd_pill.is_some()
             || self.snap_preview.is_some()
@@ -1473,12 +1648,23 @@ impl DesktopState {
             || self.transition_veil > 0
             || self.bell_flash
             || !self.view().is_identity()
-        {
+            || self.layers.last().is_none_or(|layer| {
+                !matches!(layer.kind, LayerKind::Application | LayerKind::Subsurface)
+            })
+    }
+
+    /// The topmost client dma-buf when it fills the output opaquely with no
+    /// overlays or software cursor above it, so a display backend can flip
+    /// straight to it without composing.
+    fn direct_scanout_candidate(&self, w: u32, h: u32) -> Option<Arc<ClientBuffer>> {
+        if self.hardware_cursor != Some(true) || self.overlaid() {
             return None;
         }
         let top = self.layers.last()?;
-        if top.kind != LayerKind::Application
-            || !top.opaque_content()
+        if !top.opaque_content()
+            || top.color.is_some_and(|color| !color.is_srgb())
+            || top.scale_buffer
+            || top.buffer_dimensions() != (w, h)
             || top.x != 0
             || top.y != 0
             || top.width != w
@@ -3570,6 +3756,16 @@ pub trait Backend {
     fn needs_full_redraw(&mut self) -> bool {
         false
     }
+    /// How frames from now on are presented. Called before each frame.
+    fn set_presentation(&mut self, _presentation: Presentation) {}
+    /// The refresh rate in mHz.
+    fn refresh_mhz(&self) -> u32 {
+        60_000
+    }
+    /// The (fourcc, modifier) pairs [`Self::try_direct_scanout`] can take.
+    fn scanout_formats(&self) -> &[(u32, u64)] {
+        &[]
+    }
     /// Scans out a full-screen opaque client dma-buf directly on the
     /// display, skipping composition. Returning `false` falls back to
     /// normal composition for this frame.
@@ -3860,6 +4056,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 1,
@@ -3880,6 +4077,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ]);
         let mut backend = HeadlessBackend::new(64, 64).unwrap();
@@ -3951,6 +4149,7 @@ mod tests {
                     scale_buffer: false,
                     color: None,
                     alpha_multiplier: u32::MAX,
+                    hints: Default::default(),
                 }
             };
             vec![
@@ -4185,6 +4384,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4208,6 +4408,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 1,
@@ -4228,6 +4429,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ]
     }
@@ -4276,6 +4478,7 @@ mod tests {
                     scale_buffer: false,
                     color: None,
                     alpha_multiplier: u32::MAX,
+                    hints: Default::default(),
                 },
                 SurfaceLayer {
                     client_id: 2,
@@ -4301,6 +4504,7 @@ mod tests {
                     scale_buffer: false,
                     color: None,
                     alpha_multiplier: u32::MAX,
+                    hints: Default::default(),
                 },
             ]
         };
@@ -4450,6 +4654,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let history = DamageHistory::default().after(Rect {
             x: 0,
@@ -4516,6 +4721,7 @@ mod tests {
                     scale_buffer: false,
                     color: None,
                     alpha_multiplier: u32::MAX,
+                    hints: Default::default(),
                 },
             ]);
             let mut backend = HeadlessBackend::new(200, 200).unwrap();
@@ -4548,6 +4754,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }
     }
 
@@ -4599,6 +4806,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ];
         desktop.set_layers(layers.clone());
@@ -4648,6 +4856,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let bottom_panel = SurfaceLayer {
             client_id: 1,
@@ -4668,6 +4877,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -4689,6 +4899,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             top_panel,
             bottom_panel,
@@ -4744,6 +4955,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         desktop.set_layers(vec![
             SurfaceLayer {
@@ -4765,6 +4977,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             make_layer(10, LayerKind::Overlay, 4),
             make_layer(11, LayerKind::Notification, 4),
@@ -4815,6 +5028,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4835,6 +5049,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ]);
         let mut backend = HeadlessBackend::new(128, 128).unwrap();
@@ -4868,6 +5083,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 4,
@@ -4888,6 +5104,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4908,6 +5125,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -4936,6 +5154,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 3,
@@ -4956,6 +5175,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceLayer {
                 client_id: 2,
@@ -4976,6 +5196,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -5013,6 +5234,7 @@ mod tests {
                 scale_buffer: false,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ];
         desktop.set_layers(layers.clone());
@@ -5083,6 +5305,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         desktop.set_layers(vec![wp.clone(), make_app(Arc::clone(&app_pixels))]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -5157,6 +5380,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }]);
         let card_rect = Rect {
             x: 80,
@@ -5222,6 +5446,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         desktop.set_layers(vec![wp, app]);
         let mut backend = HeadlessBackend::new(390, 844).unwrap();
@@ -5335,6 +5560,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
 
         let mut desktop = DesktopState::new(w, h);
@@ -5373,12 +5599,103 @@ mod tests {
         assert_eq!(backend.composed_frames, 3);
 
         // So can an opaque one faded by wp_alpha_modifier_v1.
-        let mut faded = fullscreen;
+        let mut faded = fullscreen.clone();
         faded.alpha_multiplier = u32::MAX / 2;
         desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), faded]);
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.direct_flips, 1);
         assert_eq!(backend.composed_frames, 4);
+
+        // Nor can content the display would show in the wrong colours.
+        let mut wide = fullscreen.clone();
+        wide.color = Some(SurfaceColor {
+            transfer: Transfer::Pq,
+            primaries: ColorPrimaries::Bt2020,
+            max_nits: 1000,
+        });
+        desktop.set_layers(vec![solid_wallpaper(w, h, 0xff11_2233), wide]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 1);
+
+        // An opaque subsurface that covers everything can.
+        let mut video = fullscreen.clone();
+        video.kind = LayerKind::Subsurface;
+        video.decoration = None;
+        desktop.set_layers(vec![fullscreen.clone(), video]);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.direct_flips, 2);
+    }
+
+    #[test]
+    fn presentation_follows_the_fullscreen_window() {
+        let (w, h) = (320, 240);
+        let window = |hints| SurfaceLayer {
+            client_id: 2,
+            kind: LayerKind::Application,
+            decoration: Some(DecorationMetadata {
+                fullscreen: true,
+                ..DecorationMetadata::default()
+            }),
+            hints,
+            ..solid_wallpaper(w, h, 0xff00_0000)
+        };
+        let hints = |content, tearing| PresentationHints { content, tearing };
+        let now = Instant::now();
+        let mut desktop = DesktopState::new(w, h);
+        let shown = |desktop: &mut DesktopState, layers| {
+            desktop.set_layers(layers);
+            desktop.presentation(now)
+        };
+        let game = window(hints(ContentType::Game, true));
+        let playing = Presentation {
+            tearing: true,
+            refresh: RefreshPolicy::Highest,
+        };
+        assert_eq!(shown(&mut desktop, vec![game.clone()]), playing);
+        // Asking to tear is needed, and a video never does.
+        let vsync = window(hints(ContentType::Game, false));
+        assert!(!shown(&mut desktop, vec![vsync]).tearing);
+        let video = window(hints(ContentType::Video, true));
+        assert_eq!(shown(&mut desktop, vec![video]), Presentation::default());
+        // So is being on top and fullscreen.
+        let popup = SurfaceLayer {
+            kind: LayerKind::Popup,
+            ..window(PresentationHints::default())
+        };
+        assert!(!shown(&mut desktop, vec![game.clone(), popup]).tearing);
+        let mut windowed = game.clone();
+        windowed.decoration.as_mut().unwrap().fullscreen = false;
+        assert_eq!(shown(&mut desktop, vec![windowed]), Presentation::default());
+        // The hints may be on the subsurface that shows the game.
+        let subsurface = SurfaceLayer {
+            kind: LayerKind::Subsurface,
+            decoration: None,
+            ..game.clone()
+        };
+        let plain = window(PresentationHints::default());
+        assert_eq!(shown(&mut desktop, vec![plain, subsurface]), playing);
+        desktop.set_power_saver(true);
+        assert_eq!(shown(&mut desktop, vec![game]), Presentation::default());
+    }
+
+    #[test]
+    fn video_rate_is_measured_from_its_frames() {
+        let start = Instant::now();
+        let mut rate = VideoRate::default();
+        // 24 fps on a 60 Hz display: frames last two or three refreshes.
+        let shown = |frame: u64| Duration::from_micros((frame * 60 / 24) * 16_667);
+        for frame in 0..=48 {
+            assert_eq!(rate.rate, None);
+            rate.update((1, 1), frame as usize + 1, start + shown(frame));
+            // The same frame again is not counted.
+            rate.update((1, 1), frame as usize + 1, start + shown(frame));
+        }
+        assert_eq!(rate.rate, Some(24_000));
+        // A pause keeps the rate; another surface starts over.
+        rate.update((1, 1), 100, start + Duration::from_secs(60));
+        assert_eq!(rate.rate, Some(24_000));
+        rate.update((1, 2), 101, start + Duration::from_secs(61));
+        assert_eq!(rate.rate, None);
     }
 
     #[test]
@@ -5402,6 +5719,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let titlebar = Rect {
             x: 0,
@@ -5452,6 +5770,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let mut desktop = DesktopState::new(w, h);
         desktop.set_layers(vec![split_wp.clone()]);
@@ -5484,6 +5803,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         desktop.set_layers(vec![split_wp.clone(), app]);
         desktop.set_blur_radius(12);
@@ -5534,6 +5854,7 @@ mod tests {
             scale_buffer: true,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         desktop.set_layers(vec![solid_wallpaper(w, h, 0xff10_141c), app]);
         assert!(desktop.render(&mut backend).unwrap());
@@ -5702,6 +6023,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }]);
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.framebuffer()[0], 0xff00_0000);

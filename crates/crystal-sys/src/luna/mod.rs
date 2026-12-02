@@ -501,6 +501,16 @@ pub mod drm {
         pub internal: bool,
     }
 
+    impl Output {
+        pub fn refresh_mhz(&self) -> u32 {
+            luna_gap!("the display's exact refresh rate")
+        }
+
+        pub fn refresh_rates(&self) -> Vec<u32> {
+            luna_gap!("the refresh rates a display offers at its current size")
+        }
+    }
+
     pub struct CrtcState {
         _private: (),
     }
@@ -680,6 +690,26 @@ pub mod drm {
 
         pub fn page_flip(&self, output: &Output, framebuffer: &Framebuffer) -> io::Result<()> {
             luna_gap!("vblank-synchronized page flip")
+        }
+
+        pub fn page_flip_async(
+            &self,
+            output: &Output,
+            framebuffer: &Framebuffer,
+        ) -> io::Result<()> {
+            luna_gap!("an immediate (tearing) page flip")
+        }
+
+        pub fn async_flips(&self) -> bool {
+            luna_gap!("immediate page flip support")
+        }
+
+        pub fn scanout_formats(&self, output: &Output) -> io::Result<Vec<(u32, u64)>> {
+            luna_gap!("the buffer layouts a display pipe scans out")
+        }
+
+        pub fn set_refresh(&self, output: &mut Output, refresh_mhz: u32) -> io::Result<()> {
+            luna_gap!("a seamless refresh-rate change")
         }
 
         pub fn read_flip_events(&self) -> io::Result<usize> {

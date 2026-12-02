@@ -27,6 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod color_management;
+mod presentation_hints;
 pub use color_management::OutputDescription;
 
 const MAX_OBJECTS: usize = 4096;
@@ -75,6 +76,8 @@ const GLOBAL_TOPLEVEL_TAG: u32 = 34;
 const GLOBAL_SYSTEM_BELL: u32 = 35;
 const GLOBAL_SESSION_MANAGER: u32 = 36;
 const GLOBAL_CRYSTAL_CAPTURE: u32 = 37;
+const GLOBAL_CONTENT_TYPE: u32 = 38;
+const GLOBAL_TEARING_CONTROL: u32 = 39;
 
 /// `crystal_capture_v1`: the only way pixels leave the compositor, offered
 /// only to the root-owned `crystal-capture` next to the compositor.
@@ -1026,6 +1029,8 @@ pub struct SurfaceSnapshot {
     /// The committed `wp_alpha_modifier_surface_v1` multiplier
     /// (`u32::MAX`: opaque, the default).
     pub alpha_multiplier: u32,
+    /// Committed `wp_content_type_v1` and `wp_tearing_control_v1` state.
+    pub hints: crate::desktop::PresentationHints,
 }
 
 /// Rectangles `(x, y, width, height)` a surface takes input in.
@@ -1246,7 +1251,13 @@ impl InnerServer {
     /// Offers `zwp_linux_dmabuf_v1` to clients that bind from now on:
     /// buffers on `main_device` (a `dev_t`) in the given format and
     /// modifier pairs. Only a renderer that can import them calls this.
-    pub fn enable_dmabuf(&self, main_device: u64, formats: &[(u32, u64)]) -> io::Result<()> {
+    /// Fullscreen windows are asked for one of the `scanout` pairs.
+    pub fn enable_dmabuf(
+        &self,
+        main_device: u64,
+        formats: &[(u32, u64)],
+        scanout: &[(u32, u64)],
+    ) -> io::Result<()> {
         let mut table = crystal_sys::shm::memfd("crystal-dmabuf-formats")?;
         let mut bytes = Vec::with_capacity(formats.len() * 16);
         for &(format, modifier) in formats {
@@ -1261,6 +1272,11 @@ impl InnerServer {
         *self.gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
             main_device,
             formats: formats.to_vec(),
+            scanout: (0u16..)
+                .zip(formats)
+                .filter(|(_, pair)| scanout.contains(pair))
+                .map(|(index, _)| index)
+                .collect(),
             table,
             syncobj,
         }));
@@ -2081,6 +2097,13 @@ impl InnerServer {
         *color = (color.0 + 1, description);
         drop(color);
         self.bell.ring_clients();
+    }
+
+    /// Publishes the output's refresh rate (`wl_output.mode`).
+    pub fn set_output_refresh(&self, refresh_mhz: u32) {
+        if self.gpu.refresh.swap(refresh_mhz, Ordering::AcqRel) != refresh_mhz {
+            self.bell.ring_clients();
+        }
     }
 
     pub fn set_output_geometry(&self, phys_w: u32, phys_h: u32, scale_120: u32) {
@@ -4936,7 +4959,12 @@ enum Object {
         planes: Vec<DmabufPlane>,
         used: bool,
     },
-    DmabufFeedback,
+    DmabufFeedback {
+        /// The surface the feedback is for (`get_surface_feedback`).
+        surface: Option<u32>,
+        /// The scan-out tranche was sent last.
+        scanout: bool,
+    },
     DmabufBuffer(Arc<ClientBuffer>),
     Presentation,
     PresentationFeedback,
@@ -5043,6 +5071,14 @@ enum Object {
     SyncobjTimeline(Arc<crystal_sys::drm::SyncobjTimeline>),
     A11yProvider,
     A11yConsumer,
+    ContentTypeManager,
+    ContentType {
+        surface: u32,
+    },
+    TearingControlManager,
+    TearingControl {
+        surface: u32,
+    },
     AlphaModifier,
     AlphaModifierSurface {
         /// `None` once the surface is destroyed (`no_surface`).
@@ -5106,7 +5142,7 @@ fn object_interface(object: &Object) -> &'static str {
         Object::CrystalCapture => "crystal_capture_v1",
         Object::LinuxDmabuf { .. } => "zwp_linux_dmabuf_v1",
         Object::DmabufParams { .. } => "zwp_linux_buffer_params_v1",
-        Object::DmabufFeedback => "zwp_linux_dmabuf_feedback_v1",
+        Object::DmabufFeedback { .. } => "zwp_linux_dmabuf_feedback_v1",
         Object::Presentation => "wp_presentation",
         Object::PresentationFeedback => "wp_presentation_feedback",
         Object::WmDialog => "xdg_wm_dialog_v1",
@@ -5144,6 +5180,10 @@ fn object_interface(object: &Object) -> &'static str {
         Object::KeyboardShortcutsInhibitManager => "zwp_keyboard_shortcuts_inhibit_manager_v1",
         Object::KeyboardShortcutsInhibitor { .. } => "zwp_keyboard_shortcuts_inhibitor_v1",
         Object::LinuxDrmSyncobjManager => "wp_linux_drm_syncobj_manager_v1",
+        Object::ContentTypeManager => "wp_content_type_manager_v1",
+        Object::ContentType { .. } => "wp_content_type_v1",
+        Object::TearingControlManager => "wp_tearing_control_manager_v1",
+        Object::TearingControl { .. } => "wp_tearing_control_v1",
         Object::AlphaModifier => "wp_alpha_modifier_v1",
         Object::AlphaModifierSurface { .. } => "wp_alpha_modifier_surface_v1",
         Object::ToplevelTagManager => "xdg_toplevel_tag_manager_v1",
@@ -5317,11 +5357,18 @@ struct GpuShared {
     /// The output's `wp_color_management_v1` description and a generation
     /// bumped when it changes.
     color: Arc<Mutex<(u64, OutputDescription)>>,
+    /// The output's refresh in mHz; 0 is [`DEFAULT_REFRESH_MHZ`].
+    refresh: Arc<AtomicU32>,
 }
+
+const DEFAULT_REFRESH_MHZ: u32 = 60_000;
 
 struct DmabufSupport {
     main_device: u64,
     formats: Vec<(u32, u64)>,
+    /// Indices into `formats` the display scans out from a fullscreen
+    /// window without composing.
+    scanout: Vec<u16>,
     /// `format_table` contents: (format, padding, modifier) entries.
     table: File,
     /// Open DRM render/primary node supporting `DRM_CAP_SYNCOBJ_TIMELINE`, when
@@ -5383,6 +5430,9 @@ struct ClientContext<'a> {
     surface_alpha: HashMap<u32, u32>,
     /// `set_multiplier` waiting for the surface's commit.
     pending_alpha: HashMap<u32, u32>,
+    hints: presentation_hints::Hints,
+    /// The output refresh last sent, in mHz (0: the default).
+    last_refresh: u32,
     /// The output description generation last sent.
     last_color_generation: u64,
     output_size: &'a AtomicU64,
@@ -5523,6 +5573,8 @@ fn serve_client_with_security(
         alpha_modifiers: HashMap::new(),
         surface_alpha: HashMap::new(),
         pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
         last_color_generation: 0,
         output_size: &output_size,
         physical_output_size: &physical_output_size,
@@ -5551,6 +5603,7 @@ fn serve_client_with_security(
         wake_peers: false,
     };
     context.last_color_generation = context.gpu.color.lock().unwrap().0;
+    context.last_refresh = context.gpu.refresh.load(Ordering::Acquire);
     let waker = bell.register(client_id)?;
     // Unregister on every exit path, then wake peers for the cleanup below.
     struct Departure<'a>(&'a Bell, u64);
@@ -5791,6 +5844,8 @@ fn content_only_request(objects: &HashMap<u32, Object>, message: &Message) -> bo
             | Object::DmabufBuffer(_)
             | Object::Viewport { .. }
             | Object::AlphaModifierSurface { .. }
+            | Object::ContentType { .. }
+            | Object::TearingControl { .. }
             | Object::Presentation
             | Object::PresentationFeedback
             | Object::SyncobjSurface { .. }
@@ -5853,6 +5908,7 @@ fn send_pending_state(
     send_capture_results(connection, objects, context)?;
     send_theme_state(connection, objects, context)?;
     send_a11y_state(connection, objects, context)?;
+    send_pending_dmabuf_feedback(connection, objects, context)?;
     let released = context.gpu.released.load(Ordering::Acquire);
     let mut index = 0;
     while index < context.pending_releases.len() {
@@ -6081,6 +6137,12 @@ fn dispatch(
                 (GLOBAL_VIEWPORTER, "wp_viewporter") if version == 1 => Object::Viewporter,
                 (GLOBAL_PRESENTATION, "wp_presentation") if version == 1 => Object::Presentation,
                 (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1") if version == 1 => Object::WmDialog,
+                (GLOBAL_CONTENT_TYPE, "wp_content_type_manager_v1") if version == 1 => {
+                    Object::ContentTypeManager
+                }
+                (GLOBAL_TEARING_CONTROL, "wp_tearing_control_manager_v1") if version == 1 => {
+                    Object::TearingControlManager
+                }
                 (GLOBAL_ALPHA_MODIFIER, "wp_alpha_modifier_v1") if version == 1 => {
                     Object::AlphaModifier
                 }
@@ -6247,6 +6309,7 @@ fn dispatch(
                     id,
                     context.physical_output_size.load(Ordering::Acquire),
                     context.output_scale_120.load(Ordering::Acquire),
+                    context.gpu.refresh.load(Ordering::Acquire),
                     *version,
                 )?,
                 Some(Object::ColorManager) => {
@@ -6425,6 +6488,7 @@ fn dispatch(
                 context.pending_surface_colors.remove(&id);
                 context.surface_alpha.remove(&id);
                 context.pending_alpha.remove(&id);
+                context.hints.surface_gone(id);
                 if let Some(modifier) = context.alpha_modifiers.remove(&id)
                     && let Some(Object::AlphaModifierSurface { surface }) =
                         objects.get_mut(&modifier)
@@ -7265,6 +7329,12 @@ fn dispatch(
             return Err(protocol_error(
                 "wp_presentation_feedback accepts no requests",
             ));
+        }
+        Object::ContentTypeManager
+        | Object::ContentType { .. }
+        | Object::TearingControlManager
+        | Object::TearingControl { .. } => {
+            presentation_hints::dispatch(connection, objects, &message, &mut context.hints)?;
         }
         Object::AlphaModifier => match message.opcode {
             0 => {
@@ -8852,7 +8922,7 @@ fn dispatch(
         },
         Object::LinuxDmabuf { .. }
         | Object::DmabufParams { .. }
-        | Object::DmabufFeedback
+        | Object::DmabufFeedback { .. }
         | Object::DmabufBuffer(_) => dispatch_dmabuf(connection, objects, message, context)?,
         Object::ColorManager
         | Object::ColorOutput
@@ -9790,7 +9860,7 @@ fn dispatch_dmabuf(
             Some(
                 Object::LinuxDmabuf { .. }
                 | Object::DmabufParams { .. }
-                | Object::DmabufFeedback
+                | Object::DmabufFeedback { .. }
                 | Object::DmabufBuffer(_),
             ),
             0,
@@ -9812,15 +9882,20 @@ fn dispatch_dmabuf(
         }
         (Some(Object::LinuxDmabuf { version }), 2 | 3) if *version >= 4 => {
             let feedback = reader.uint()?;
-            if message.opcode == 3
-                && !matches!(objects.get(&reader.uint()?), Some(Object::Surface { .. }))
-            {
-                return Err(protocol_error("dma-buf feedback target is not a surface"));
-            }
+            let surface = if message.opcode == 3 {
+                let surface = reader.uint()?;
+                if !matches!(objects.get(&surface), Some(Object::Surface { .. })) {
+                    return Err(protocol_error("dma-buf feedback target is not a surface"));
+                }
+                Some(surface)
+            } else {
+                None
+            };
             ensure_new_id(objects, feedback)?;
-            objects.insert(feedback, Object::DmabufFeedback);
+            let scanout = surface.is_some_and(|surface| shown_fullscreen(context, surface));
+            objects.insert(feedback, Object::DmabufFeedback { surface, scanout });
             connection.register_interface(feedback, "zwp_linux_dmabuf_feedback_v1");
-            send_dmabuf_feedback(connection, feedback, context)?;
+            send_dmabuf_feedback(connection, feedback, scanout, context)?;
         }
         (Some(Object::DmabufParams { planes, used }), 1) => {
             let fd = message
@@ -9938,10 +10013,59 @@ fn client_dmabuf(
     }))
 }
 
-/// One feedback tranche: every format and modifier, on the main device.
+/// The surface is a fullscreen window.
+fn shown_fullscreen(context: &ClientContext<'_>, surface: u32) -> bool {
+    context.shared.lock().unwrap().iter().any(|snapshot| {
+        (snapshot.client_id, snapshot.surface_id) == (context.client_id, surface)
+            && snapshot.kind == SurfaceKind::Application
+            && snapshot.fullscreen
+    })
+}
+
+/// Tells windows that became fullscreen, or stopped being so, which buffers
+/// suit them now.
+fn send_pending_dmabuf_feedback(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+) -> io::Result<()> {
+    let mut changed = Vec::new();
+    for (&id, object) in objects.iter_mut() {
+        if let Object::DmabufFeedback {
+            surface: Some(surface),
+            scanout,
+        } = object
+        {
+            let wanted = shown_fullscreen(context, *surface);
+            if std::mem::replace(scanout, wanted) != wanted {
+                changed.push((id, wanted));
+            }
+        }
+    }
+    let scans_out = |support: &Arc<DmabufSupport>| !support.scanout.is_empty();
+    if changed.is_empty()
+        || !context
+            .gpu
+            .dmabuf
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(scans_out)
+    {
+        return Ok(());
+    }
+    for (id, scanout) in changed {
+        send_dmabuf_feedback(connection, id, scanout, context)?;
+    }
+    Ok(())
+}
+
+/// Feedback tranches: what the display scans out first, when `scanout`,
+/// then every format and modifier; all on the main device.
 fn send_dmabuf_feedback(
     connection: &mut Connection,
     feedback: u32,
+    scanout: bool,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
     let support = context.gpu.dmabuf.lock().unwrap().clone();
@@ -9957,13 +10081,20 @@ fn send_dmabuf_feedback(
     )?;
     let device = support.main_device.to_ne_bytes();
     connection.send(feedback, 2, Arguments::new().array(&device))?;
-    connection.send(feedback, 4, Arguments::new().array(&device))?;
-    let indices: Vec<u8> = (0..support.formats.len() as u16)
-        .flat_map(u16::to_ne_bytes)
-        .collect();
-    connection.send(feedback, 5, Arguments::new().array(&indices))?;
-    connection.send(feedback, 6, Arguments::new().uint(0))?;
-    connection.send(feedback, 3, Arguments::new())?;
+    const FLAG_SCANOUT: u32 = 1;
+    let all: Vec<u16> = (0..support.formats.len() as u16).collect();
+    let preferred = (scanout && !support.scanout.is_empty())
+        .then_some((support.scanout.as_slice(), FLAG_SCANOUT));
+    for (indices, flags) in preferred.into_iter().chain([(all.as_slice(), 0)]) {
+        let indices: Vec<u8> = indices
+            .iter()
+            .flat_map(|index| index.to_ne_bytes())
+            .collect();
+        connection.send(feedback, 4, Arguments::new().array(&device))?;
+        connection.send(feedback, 5, Arguments::new().array(&indices))?;
+        connection.send(feedback, 6, Arguments::new().uint(flags))?;
+        connection.send(feedback, 3, Arguments::new())?;
+    }
     connection.send(feedback, 0, Arguments::new())
 }
 
@@ -10968,6 +11099,13 @@ fn commit_surface(
             snapshot.alpha_multiplier = alpha;
         }
     }
+    if let Some(hints) = context.hints.commit(surface_id)
+        && let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+            snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
+        })
+    {
+        snapshot.hints = hints;
+    }
     if let Some(region) = context.pending_input_regions.remove(&surface_id) {
         match region {
             Some(region) => context.input_regions.insert(surface_id, region),
@@ -11846,6 +11984,7 @@ fn commit_buffer(
             .get(&surface_id)
             .copied()
             .unwrap_or(u32::MAX),
+        hints: context.hints.committed(surface_id),
     };
     let inserted = if let Some(old) = surfaces
         .iter_mut()
@@ -12058,6 +12197,8 @@ fn announce_globals(
     for (name, interface, version) in [
         (GLOBAL_PRESENTATION, "wp_presentation", 1),
         (GLOBAL_WM_DIALOG, "xdg_wm_dialog_v1", 1),
+        (GLOBAL_CONTENT_TYPE, "wp_content_type_manager_v1", 1),
+        (GLOBAL_TEARING_CONTROL, "wp_tearing_control_manager_v1", 1),
         (GLOBAL_ALPHA_MODIFIER, "wp_alpha_modifier_v1", 1),
         (GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1", 1),
         (GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1", 1),
@@ -13672,8 +13813,13 @@ fn send_output(
     id: u32,
     physical_size: u64,
     scale_120: u32,
+    refresh_mhz: u32,
     version: u32,
 ) -> io::Result<()> {
+    let refresh_mhz = match refresh_mhz {
+        0 => DEFAULT_REFRESH_MHZ,
+        refresh => refresh,
+    };
     let width = (physical_size >> 32) as i32;
     let height = physical_size as u32 as i32;
     let int_scale = integer_output_scale(scale_120);
@@ -13693,7 +13839,11 @@ fn send_output(
     connection.send(
         id,
         1,
-        Arguments::new().uint(3).int(width).int(height).int(60_000),
+        Arguments::new()
+            .uint(3)
+            .int(width)
+            .int(height)
+            .int(refresh_mhz as i32),
     )?;
     if version >= 2 {
         connection.send(id, 3, Arguments::new().int(int_scale))?;
@@ -13724,7 +13874,9 @@ fn send_pending_output(
     let size_changed = size != context.last_output_size;
     let phys_changed = phys_size != context.last_physical_output_size;
     let scale_changed = scale_120 != context.last_output_scale_120;
-    if !size_changed && !phys_changed && !scale_changed {
+    let refresh = context.gpu.refresh.load(Ordering::Acquire);
+    let refresh_changed = std::mem::replace(&mut context.last_refresh, refresh) != refresh;
+    if !size_changed && !phys_changed && !scale_changed && !refresh_changed {
         return Ok(());
     }
     let outputs = objects
@@ -13735,7 +13887,7 @@ fn send_pending_output(
         })
         .collect::<Vec<_>>();
     for (id, version) in outputs {
-        send_output(connection, id, phys_size, scale_120, version)?;
+        send_output(connection, id, phys_size, scale_120, refresh, version)?;
     }
     if scale_changed {
         let fractional_ids: Vec<u32> = objects
@@ -14328,7 +14480,7 @@ mod a11y_tests;
 #[cfg(test)]
 mod tests {
     /// Globals every client sees (the shell and dma-buf add one each).
-    const PUBLIC_GLOBALS: usize = 32;
+    const PUBLIC_GLOBALS: usize = 34;
     use super::*;
     use crystal_sys::fd::AsFd;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -14877,6 +15029,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -15090,6 +15243,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         });
         server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
         server.forward_input(InputEvent::PointerButton {
@@ -15148,6 +15302,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -15283,6 +15438,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         // Window 3 is stacked above window 2 and covers its right border.
         let surfaces = vec![surface(2, 100), surface(3, 305)];
@@ -15520,6 +15676,7 @@ mod tests {
                 input_region: None,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
             SurfaceSnapshot {
                 client_id: 82,
@@ -15554,6 +15711,7 @@ mod tests {
                 input_region: None,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             },
         ]));
         let presentation = Arc::new(AtomicU64::new(0));
@@ -15926,6 +16084,8 @@ mod tests {
             alpha_modifiers: HashMap::new(),
             surface_alpha: HashMap::new(),
             pending_alpha: HashMap::new(),
+            hints: Default::default(),
+            last_refresh: 0,
             last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
@@ -16024,6 +16184,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }]));
         let server_shared = Arc::clone(&shared);
         let input = Arc::new(Mutex::new(InputHub::default()));
@@ -16447,6 +16608,7 @@ mod tests {
                 input_region: None,
                 color: None,
                 alpha_multiplier: u32::MAX,
+                hints: Default::default(),
             }
         }
         let surfaces = Arc::new(Mutex::new(vec![window(82, 200), window(81, 0)]));
@@ -16777,6 +16939,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }
     }
 
@@ -17004,7 +17167,7 @@ mod tests {
         let server = test_server(Vec::new());
         let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
         let device = (226u64 << 8) | 128;
-        server.enable_dmabuf(device, &[(argb, 0)]).unwrap();
+        server.enable_dmabuf(device, &[(argb, 0)], &[]).unwrap();
         let (server_stream, client_stream) = UnixStream::pair().unwrap();
         let shared = server.client_shared();
         let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
@@ -17219,6 +17382,191 @@ mod tests {
         }
         drop(client);
         let _ = thread.join();
+    }
+
+    #[test]
+    fn fullscreen_windows_are_told_what_the_display_scans_out() {
+        let server = test_server(Vec::new());
+        let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
+        let xrgb = crystal_sys::gpu::Format::Xrgb8888.fourcc();
+        let device = (226u64 << 8) | 128;
+        server
+            .enable_dmabuf(device, &[(argb, 0), (xrgb, 5), (xrgb, 0)], &[(xrgb, 0)])
+            .unwrap();
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 31, false, shared));
+        let extra = 1 + usize::from(crystal_sys::drm::SyncobjDevice::open_device(device).is_ok());
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS + extra {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [("wl_compositor", 3, 4), ("zwp_linux_dmabuf_v1", 4, 4)] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        client.register_fd_event(5, 1, 1);
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        client
+            .send(4, 3, Arguments::new().new_id(5).object(6))
+            .unwrap();
+        // The tranches sent: (indices, flags).
+        let feedback = |client: &mut Connection| {
+            let mut tranches = Vec::new();
+            let mut indices = Vec::new();
+            loop {
+                let event = client.receive().unwrap();
+                assert_eq!(event.sender_id, 5);
+                match event.opcode {
+                    5 => {
+                        indices = Reader::new(&event.body).array().unwrap().to_vec();
+                    }
+                    6 => {
+                        let flags = Reader::new(&event.body).uint().unwrap();
+                        tranches.push((std::mem::take(&mut indices), flags));
+                    }
+                    0 => break tranches,
+                    _ => {}
+                }
+            }
+        };
+        let everything = (vec![0, 0, 1, 0, 2, 0], 0);
+        assert_eq!(feedback(&mut client), std::slice::from_ref(&everything));
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut window = shell_surface(6, SurfaceKind::Application, rect, Vec::new());
+        window.client_id = 31;
+        window.fullscreen = true;
+        server.surfaces.lock().unwrap().push(window);
+        client.send(1, 0, Arguments::new().new_id(7)).unwrap();
+        let mut tranches = Vec::new();
+        // The callback may come first.
+        loop {
+            let event = client.receive().unwrap();
+            match (event.sender_id, event.opcode) {
+                (5, 5) => tranches.push(Reader::new(&event.body).array().unwrap().to_vec()),
+                (5, 6) => assert_eq!(
+                    Reader::new(&event.body).uint().unwrap(),
+                    u32::from(tranches.len() == 1)
+                ),
+                (5, 0) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(tranches, [vec![2, 0], everything.0]);
+        drop(client);
+        let _ = thread.join().unwrap();
+    }
+
+    #[test]
+    fn presentation_hints_are_double_buffered_and_unique() {
+        let server = test_server(Vec::new());
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 34, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [
+            ("wl_compositor", 3, 4),
+            ("wp_content_type_manager_v1", 4, 1),
+            ("wp_tearing_control_manager_v1", 5, 1),
+        ] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        let mut next_callback = 100;
+        let mut roundtrip = |client: &mut Connection| {
+            next_callback += 1;
+            client
+                .send(1, 0, Arguments::new().new_id(next_callback))
+                .unwrap();
+            while client.receive().unwrap().sender_id != next_callback {}
+        };
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut window = shell_surface(6, SurfaceKind::Application, rect, Vec::new());
+        window.client_id = 34;
+        server.surfaces.lock().unwrap().push(window);
+        let hints = || {
+            let hints = server.surfaces.lock().unwrap()[0].hints;
+            (hints.content, hints.tearing)
+        };
+        use crate::desktop::ContentType;
+        client
+            .send(4, 1, Arguments::new().new_id(7).object(6))
+            .unwrap();
+        client
+            .send(5, 1, Arguments::new().new_id(8).object(6))
+            .unwrap();
+        client.send(7, 1, Arguments::new().uint(3)).unwrap();
+        client.send(8, 0, Arguments::new().uint(1)).unwrap();
+        roundtrip(&mut client);
+        assert_eq!(hints(), (ContentType::None, false));
+        client.send(6, 6, Arguments::new()).unwrap();
+        roundtrip(&mut client);
+        assert_eq!(hints(), (ContentType::Game, true));
+        // Destroying an object resets its hint on commit, and frees the
+        // surface for a new one.
+        client.send(8, 1, Arguments::new()).unwrap();
+        client.send(7, 0, Arguments::new()).unwrap();
+        roundtrip(&mut client);
+        assert_eq!(hints(), (ContentType::Game, true));
+        client.send(6, 6, Arguments::new()).unwrap();
+        roundtrip(&mut client);
+        assert_eq!(hints(), (ContentType::None, false));
+        client
+            .send(5, 1, Arguments::new().new_id(9).object(6))
+            .unwrap();
+        roundtrip(&mut client);
+        client
+            .send(5, 1, Arguments::new().new_id(10).object(6))
+            .unwrap();
+        assert!(thread.join().unwrap().is_err());
     }
 
     #[test]
@@ -18019,6 +18367,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let server = test_server(vec![
             window(1, "Alpha", "crystal.onyx", 11),
@@ -18108,6 +18457,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let win2 = SurfaceSnapshot {
             client_id: 2,
@@ -18142,6 +18492,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let server = test_server(vec![win1, win2]);
         server.set_animations_enabled(false);
@@ -18367,6 +18718,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let beta = SurfaceSnapshot {
             client_id: 2,
@@ -18401,6 +18753,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         };
         let server = test_server(vec![alpha, beta]);
         server.set_output_size(1280, 720);
@@ -18811,6 +19164,8 @@ mod tests {
             alpha_modifiers: HashMap::new(),
             surface_alpha: HashMap::new(),
             pending_alpha: HashMap::new(),
+            hints: Default::default(),
+            last_refresh: 0,
             last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
@@ -18902,6 +19257,8 @@ mod tests {
             alpha_modifiers: HashMap::new(),
             surface_alpha: HashMap::new(),
             pending_alpha: HashMap::new(),
+            hints: Default::default(),
+            last_refresh: 0,
             last_color_generation: 0,
             output_size: &output_size,
             physical_output_size: &output_size,
@@ -18948,7 +19305,7 @@ mod tests {
         let server = test_server(Vec::new());
         let argb = crystal_sys::gpu::Format::Argb8888.fourcc();
         server
-            .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)])
+            .enable_dmabuf((226u64 << 8) | 128, &[(argb, 0)], &[])
             .unwrap();
         let (server_stream, client_stream) = UnixStream::pair().unwrap();
         let shared = server.client_shared();
@@ -19570,6 +19927,7 @@ mod tests {
             *gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
                 main_device: 0,
                 formats: vec![(crystal_sys::gpu::Format::Argb8888.fourcc(), 0)],
+                scanout: Vec::new(),
                 table: memfd().unwrap(),
                 syncobj: None,
             }));

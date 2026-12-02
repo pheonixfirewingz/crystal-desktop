@@ -1915,6 +1915,7 @@ mod tests {
             input_region: None,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }
     }
 

@@ -1909,6 +1909,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }
     }
 
@@ -2252,6 +2253,7 @@ mod tests {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }]);
         let mut history = DamageHistory::default();
         for color in [0xff20_cc40u32, 0xff20_40ccu32] {
@@ -2827,6 +2829,7 @@ mod bench {
             scale_buffer: false,
             color: None,
             alpha_multiplier: u32::MAX,
+            hints: Default::default(),
         }
     }
 

@@ -29,10 +29,6 @@ items are removed; history lives in git.
   - Lid-closed docked mode (no suspend while an external monitor is attached).
 - [ ] **Gaming & multi-GPU**
   - Variable refresh rate (VRR / FreeSync / G-Sync) per output.
-  - `wp_tearing_control_v1` for async page flips in fullscreen games.
-  - Direct scan-out of fullscreen client buffers.
-  - `wp_content_type_v1` to pick refresh and scan-out policy for video and
-    games.
   - Hybrid GPU (PRIME / Optimus): import buffers from the second GPU and
     launch apps on it ("Launch using dedicated GPU" in Start).
 

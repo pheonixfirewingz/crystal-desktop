@@ -2270,6 +2270,15 @@ mod parity {
                 b::drm::Card::set_crtc;
             let _: fn(&b::drm::Card, &b::drm::Output, &b::drm::Framebuffer) -> io::Result<()> =
                 b::drm::Card::page_flip;
+            let _: fn(&b::drm::Card, &b::drm::Output, &b::drm::Framebuffer) -> io::Result<()> =
+                b::drm::Card::page_flip_async;
+            let _: fn(&b::drm::Card) -> bool = b::drm::Card::async_flips;
+            let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<Vec<(u32, u64)>> =
+                b::drm::Card::scanout_formats;
+            let _: fn(&b::drm::Card, &mut b::drm::Output, u32) -> io::Result<()> =
+                b::drm::Card::set_refresh;
+            let _: fn(&b::drm::Output) -> u32 = b::drm::Output::refresh_mhz;
+            let _: fn(&b::drm::Output) -> Vec<u32> = b::drm::Output::refresh_rates;
             let _: fn(&b::drm::Card) -> io::Result<usize> = b::drm::Card::read_flip_events;
             let _: fn(&b::drm::Card, bool) -> io::Result<()> = b::drm::Card::set_master;
             let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<b::drm::CrtcState> =
