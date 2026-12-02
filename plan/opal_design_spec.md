@@ -1,7 +1,8 @@
 # Opal (Image Viewer) — UI Design Specification
 
 Opal is Crystal's image viewer: one picture at a time, fast to open, quiet
-when idle. Its glyph is `image` in `#a855f7`; its app ID is `crystal.opal`.
+when idle. Its glyph is `opal`, Crystal's own (an oval opal
+cabochon framing a landscape, with a glint), in `#a855f7`; its app ID is `crystal.opal`.
 
 ## Formats
 - **PNG** (and animated PNG), **JPEG**, and **BMP** are decoded by

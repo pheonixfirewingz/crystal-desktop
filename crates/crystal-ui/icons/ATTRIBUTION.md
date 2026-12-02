@@ -12,3 +12,7 @@ from **Font Awesome Free 6.5.2** (Solid style, plus `bluetooth-b.svg` and
 Each SVG path is redistributed unmodified under CC BY 4.0, which is
 compatible with Crystal Desktop's GPL-3.0-or-later license. Attribution is
 also surfaced in Refract -> About (`plan/ui_design_spec.md`).
+
+Exceptions: `quartz.svg` (Quartz) and `opal.svg` (Opal) are Crystal's own
+app glyphs, drawn in the same solid style, and are covered by Crystal
+Desktop's GPL-3.0-or-later license.

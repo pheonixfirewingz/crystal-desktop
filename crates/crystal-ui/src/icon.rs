@@ -107,6 +107,7 @@ define_icons!(
     (Microphone, "microphone"),
     (MobileScreen, "mobile-screen"),
     (Moon, "moon"),
+    (Opal, "opal"),
     (Music, "music"),
     (Paste, "paste"),
     (Pause, "pause"),
@@ -160,7 +161,7 @@ pub fn app_glyph(app_id: &str) -> (IconName, crate::theme::ColorToken) {
     } else if id.contains("beryl") || id.contains("notes") {
         (IconName::PenToSquare, ColorToken::IconData(0xf0a01c))
     } else if id.contains("opal") {
-        (IconName::Image, ColorToken::IconData(0xa855f7))
+        (IconName::Opal, ColorToken::IconData(0xa855f7))
     } else if id.contains("quartz") || id.contains("task") {
         (IconName::Quartz, ColorToken::IconData(0x22a8a0))
     } else if id == "system" || id == "crystal" {
