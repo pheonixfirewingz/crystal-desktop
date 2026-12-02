@@ -576,6 +576,10 @@ struct InputHub {
     /// The latest `xdg_system_bell_v1.ring` `(client_id, surface_id or 0)`
     /// not yet sent to `crystal-shell`.
     system_bell: Option<(u64, u32)>,
+    /// Bells also flash the screen (Refract › Accessibility).
+    visual_bell: bool,
+    /// A bell rang that the main loop has not flashed yet.
+    bell_flash: bool,
     /// Surfaces inhibiting compositor keyboard shortcuts: `(client_id, surface_id)`.
     shortcut_inhibitors: HashSet<(u64, u32)>,
     /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
@@ -2209,6 +2213,17 @@ impl InnerServer {
     /// The shell asked to end the session.
     pub fn take_logout_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().logout_requested)
+    }
+
+    /// Whether bells flash the screen.
+    pub fn set_visual_bell(&self, on: bool) {
+        let mut hub = self.input.lock().unwrap();
+        hub.visual_bell = on;
+        hub.bell_flash &= on;
+    }
+    /// A bell rang since the last call, with the visual bell on.
+    pub fn take_bell_flash(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().bell_flash)
     }
 
     pub fn take_lock_request(&self) -> bool {
@@ -7337,7 +7352,13 @@ fn dispatch(
                     ));
                 }
                 // Rings between two shell updates sound once.
-                context.input.lock().unwrap().system_bell = Some((context.client_id, surface));
+                let mut hub = context.input.lock().unwrap();
+                hub.system_bell = Some((context.client_id, surface));
+                if hub.visual_bell {
+                    hub.bell_flash = true;
+                    drop(hub);
+                    context.bell.ring_compositor();
+                }
             }
             _ => return Err(protocol_error("invalid xdg_system_bell_v1 opcode")),
         },
@@ -17313,6 +17334,13 @@ mod tests {
         client.send(13, 1, Arguments::new().object(6)).unwrap();
         roundtrip(&mut client);
         assert_eq!(server.input.lock().unwrap().system_bell, Some((34, 6)));
+        // Only with the visual bell on do they also flash the screen, once.
+        assert!(!server.take_bell_flash());
+        server.set_visual_bell(true);
+        client.send(13, 1, Arguments::new().object(6)).unwrap();
+        roundtrip(&mut client);
+        assert!(server.take_bell_flash());
+        assert!(!server.take_bell_flash());
 
         // A second modifier for the same surface is a protocol error.
         client

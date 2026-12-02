@@ -102,6 +102,11 @@ impl Radios {
                 message,
             );
         }
+        // A hotspot with nothing left to share would keep Wi-Fi from its
+        // network.
+        if changed && let Err(error) = self.wifi.stop_stranded_hotspot(bus) {
+            eprintln!("crystal-shell: cannot stop the hotspot: {error}");
+        }
         changed
     }
 

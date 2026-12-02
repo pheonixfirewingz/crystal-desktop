@@ -411,6 +411,30 @@ pub fn screen_off(choice: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_secs(minutes * 60))
 }
 
+/// Refract › Accessibility choices for slow and bounce keys.
+pub const KEY_DELAY_CHOICES: [&str; 5] = [
+    "Off",
+    "0.2 seconds",
+    "0.5 seconds",
+    "1 second",
+    "1.5 seconds",
+];
+/// Refract › Accessibility choices for dwell click.
+pub const DWELL_CHOICES: [&str; 5] = ["Off", "0.5 seconds", "1 second", "1.5 seconds", "2 seconds"];
+
+/// The delay behind a [`KEY_DELAY_CHOICES`] or [`DWELL_CHOICES`] choice;
+/// `None` for Off and anything else.
+pub fn aid_delay(choice: &str) -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_millis(match choice {
+        "0.2 seconds" => 200,
+        "0.5 seconds" => 500,
+        "1 second" => 1000,
+        "1.5 seconds" => 1500,
+        "2 seconds" => 2000,
+        _ => return None,
+    }))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {

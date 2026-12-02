@@ -107,6 +107,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 | Package | Used for |
 |---|---|
 | `networkmanager` | Wi-Fi, wired, airplane mode, VPNs, the hotspot (`nmcli` imports VPN files) |
+| `dnsmasq` | The hotspot: NetworkManager runs it for addresses and DNS. Do not enable its service |
 | `networkmanager-openvpn`, `networkmanager-openconnect`, `networkmanager-vpnc`, … | Optional: the VPN plugins for the protocols people use. WireGuard needs none |
 | `libproxy`, `glib-networking` | GLib apps and the ProxyResolver portal follow Crystal's proxy (Refract › Network) |
 | `bluez` | Bluetooth |

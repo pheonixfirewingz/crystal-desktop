@@ -53,7 +53,14 @@ fn connection_tiles(shell: &Shell) -> Vec<Node<Msg>> {
         let state = match hotspot.state {
             LinkState::On => hotspot.ssid.as_str(),
             LinkState::Connecting => "Starting…",
-            LinkState::Off => "Off",
+            LinkState::Off => radios.wifi.hotspot_blocker().map_or(
+                if radios.wifi.hotspot_error.is_some() {
+                    "Could not start"
+                } else {
+                    "Off"
+                },
+                |blocker| blocker.short(),
+            ),
         };
         tiles.push(toggle_tile(
             IconName::ShareNodes,

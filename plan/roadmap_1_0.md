@@ -82,30 +82,6 @@ items are removed; history lives in git.
   - Colour filters (colour-blindness correction, greyscale, inversion).
   - Larger cursor and text size options that apply to third-party toolkits
     (GTK/Qt settings via the portal).
-- [ ] **Motor aids**
-  - Sticky, slow, and bounce keys. Refract stores a `sticky_keys` flag, but
-    the compositor does not act on it.
-  - Mouse keys, click assist (dwell click), and visual alerts for the bell.
-
----
-
-## Distro Portability
-
-- [ ] **Run on elogind distros** (`linux_distro.md`, "systemd")
-  - The greeter's Sleep, Restart, and Shut down buttons run `systemctl
-    suspend|reboot|poweroff` with no fallback (`crystal-greeter/src/daemon.rs`).
-    Call logind's `Suspend`, `Reboot`, and `PowerOff` over D-Bus, which
-    elogind also serves.
-  - `crystal-admin lid` and `hibernate-delay` hard-code
-    `/etc/systemd/logind.conf.d` and `/etc/systemd/sleep.conf.d` and reload
-    logind with `systemctl kill`. Write to `/etc/elogind/...` when elogind
-    runs, and reload it with `SIGHUP` without `systemctl`. Refract › Battery
-    reads the hibernate delay back from the same hard-coded
-    `/etc/systemd/sleep.conf.d` path (`crystal-refract/src/power.rs`), so it
-    must follow too.
-  - `crystal-greeter-greeter.pam` names only `pam_systemd.so`. Add an
-    optional `pam_elogind.so` line so the login screen's session is
-    registered under elogind too.
 
 ---
 

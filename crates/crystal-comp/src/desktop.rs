@@ -403,6 +403,8 @@ pub struct DesktopState {
     /// Full-screen black fade veil (`0` = transparent, `255` = opaque black)
     /// used for smooth greeter/session entrance and exit transitions.
     transition_veil: u8,
+    /// The visual bell is showing: the screen is tinted with the accent.
+    bell_flash: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -471,6 +473,7 @@ impl DesktopState {
             lock_screen: None,
             kiosk_mode: false,
             transition_veil: 0,
+            bell_flash: false,
             osd_pill: None,
             scrim: false,
         }
@@ -482,6 +485,14 @@ impl DesktopState {
     pub fn set_transition_veil(&mut self, alpha: u8) {
         if self.transition_veil != alpha {
             self.transition_veil = alpha;
+            self.invalidate_full();
+        }
+    }
+
+    /// Tints the screen for the visual bell, or ends the tint.
+    pub fn set_bell_flash(&mut self, on: bool) {
+        if self.bell_flash != on {
+            self.bell_flash = on;
             self.invalidate_full();
         }
     }
@@ -1195,6 +1206,14 @@ impl DesktopState {
                 }
             }
         }
+        if self.bell_flash {
+            let color = crystal_renderer::rgba(self.tokens.accent & 0xff_ffff, 0x99);
+            for rect in &damage {
+                painter.set_clip(*rect);
+                painter.blend(*rect, color);
+            }
+            painter.set_clip(full);
+        }
         if self.transition_veil > 0 {
             let color = u32::from(self.transition_veil) << 24;
             for rect in &damage {
@@ -1330,6 +1349,7 @@ impl DesktopState {
             || self.debug_overlay
             || self.damage_overlay
             || self.transition_veil > 0
+            || self.bell_flash
         {
             return None;
         }
@@ -3321,6 +3341,21 @@ pub enum CapsLockKey {
     Control,
 }
 
+/// Keyboard and pointer aids (Refract › Accessibility).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MotorSettings {
+    /// A tapped modifier holds until the next key or click.
+    pub sticky_keys: bool,
+    /// Keys count only once held this long.
+    pub slow_keys: Option<Duration>,
+    /// A key pressed again this soon after its release is ignored.
+    pub bounce_keys: Option<Duration>,
+    /// The number pad moves and clicks the pointer while Num Lock is off.
+    pub mouse_keys: bool,
+    /// The pointer clicks after resting this long.
+    pub dwell_click: Option<Duration>,
+}
+
 /// The user's keyboard and pointer preferences, for backends that read
 /// input devices themselves. Backends fed by a host (nested) ignore them.
 #[derive(Clone, Debug, PartialEq)]
@@ -3344,6 +3379,7 @@ pub struct InputSettings {
     /// Two- and three-finger clicks on a clickpad press the right and middle
     /// buttons instead of using the bottom button areas.
     pub clickfinger: bool,
+    pub motor: MotorSettings,
 }
 
 impl Default for InputSettings {
@@ -3359,6 +3395,7 @@ impl Default for InputSettings {
             two_finger_scroll: false,
             tap_to_click: true,
             clickfinger: false,
+            motor: MotorSettings::default(),
         }
     }
 }
@@ -5392,6 +5429,23 @@ mod tests {
         desktop.set_transition_veil(0);
         assert!(desktop.render(&mut backend).unwrap());
         assert_eq!(backend.framebuffer()[0], 0xff80_a0c0);
+    }
+
+    #[test]
+    fn bell_flash_tints_the_screen_and_clears() {
+        let mut backend = HeadlessBackend::new(64, 64).unwrap();
+        let mut desktop = DesktopState::new(64, 64);
+        desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
+        assert!(desktop.render(&mut backend).unwrap());
+        desktop.set_bell_flash(true);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_ne!(backend.framebuffer()[0], 0xff80_a0c0);
+        desktop.set_bell_flash(false);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff80_a0c0);
+        // Nothing changed: no frame.
+        desktop.set_bell_flash(false);
+        assert!(!desktop.render(&mut backend).unwrap());
     }
 
     #[test]

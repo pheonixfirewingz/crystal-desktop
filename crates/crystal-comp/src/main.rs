@@ -20,6 +20,10 @@ const SHELL_BACKOFF_START: Duration = Duration::from_millis(100);
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// 30 Hz frame pacing when Power saver is enabled.
 const POWER_SAVER_FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
+/// How long the visual bell tints the screen, and the least time between
+/// two (photosensitivity: at most two flashes a second).
+const BELL_FLASH_TIME: Duration = Duration::from_millis(150);
+const BELL_FLASH_INTERVAL: Duration = Duration::from_millis(500);
 const SHELL_BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// Fallback deadline for waiting on the initial shell or kiosk frame so a
 /// broken child can never leave the display permanently blank.
@@ -1298,6 +1302,13 @@ fn apply_input_config<B: Backend>(
         two_finger_scroll: flag("two_finger_scroll", "off"),
         tap_to_click: flag("tap_click", "on"),
         clickfinger: flag("two_finger", "off"),
+        motor: crystal_comp::desktop::MotorSettings {
+            sticky_keys: flag("sticky_keys", "off"),
+            slow_keys: crystal_config::aid_delay(config.preference("slow_keys", "Off")),
+            bounce_keys: crystal_config::aid_delay(config.preference("bounce_keys", "Off")),
+            mouse_keys: flag("mouse_keys", "off"),
+            dwell_click: crystal_config::aid_delay(config.preference("dwell_click", "Off")),
+        },
     });
     // Block sleep or a client zwp_idle_inhibitor_v1 disables idle blanking;
     // otherwise Refract's screen_off or the command line's --idle-blank holds.
@@ -1373,6 +1384,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 "repeat_delay",
                 crystal_config::DEFAULT_REPEAT_DELAY,
             )) as i32,
+        );
+        inner.set_visual_bell(
+            config.preference("visual_bell", "off") == "on" && !config.quick.do_not_disturb,
         );
         inner.set_right_alt_super(config.preference("right_alt_super", "on") == "on");
         inner.set_wm_config(
@@ -1475,6 +1489,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
     // Where the pointer is while locked, for the lock screen's media buttons.
     let mut lock_pointer = (0.0_f64, 0.0_f64);
+    let mut bell_flash_started: Option<Instant> = None;
+    let mut bell_flash_until: Option<Instant> = None;
     // The frame each capture client last got, for changed-only captures.
     let mut capture_frames: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     lock_screen.set_xkb_config(
@@ -1739,6 +1755,22 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if inner.tick_animations(Instant::now()) {
             surfaces_changed = true;
+        }
+        // The visual bell shows and clears without a fade, so it works with
+        // animations off. It never flashes more than twice a second.
+        let now = Instant::now();
+        if inner.take_bell_flash()
+            && !options.deterministic
+            && backend.output_active()
+            && bell_flash_started.is_none_or(|at| now - at >= BELL_FLASH_INTERVAL)
+        {
+            desktop.set_bell_flash(true);
+            bell_flash_started = Some(now);
+            bell_flash_until = Some(now + BELL_FLASH_TIME);
+        }
+        if bell_flash_until.is_some_and(|until| now >= until) {
+            desktop.set_bell_flash(false);
+            bell_flash_until = None;
         }
         let idle_inhibited = inner.idle_inhibited();
         if idle_inhibited != last_idle_inhibited {
@@ -2151,6 +2183,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             transition_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
             frame_tick_at.map(|at| at.saturating_duration_since(Instant::now())),
             color.timeout(),
+            bell_flash_until.map(|at| at.saturating_duration_since(Instant::now())),
         ]
         .into_iter()
         .flatten()

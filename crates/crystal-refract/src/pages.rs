@@ -644,9 +644,32 @@ impl Refract {
                         "pointer_size",
                         &["Normal", "Large", "Extra large"],
                     ),
-                    flag("Sticky keys", "sticky_keys", false),
+                    flag("Flash the screen for alerts", "visual_bell", false),
                     shown("Screen reader", "Not installed"),
                 ]),
+                section(
+                    vec![
+                        flag("Sticky keys", "sticky_keys", false),
+                        choice("Slow keys", "slow_keys", &crystal_config::KEY_DELAY_CHOICES),
+                        choice(
+                            "Bounce keys",
+                            "bounce_keys",
+                            &crystal_config::KEY_DELAY_CHOICES,
+                        ),
+                    ],
+                    "Sticky keys: tap Shift, Ctrl, Alt, or Super to hold it for the next key or click; tap Shift, Ctrl, or left Alt twice to lock it. Slow keys: hold a key this long for it to count. Bounce keys: ignore a key pressed again this soon.",
+                ),
+                section(
+                    vec![
+                        flag("Mouse keys", "mouse_keys", false),
+                        choice(
+                            "Click by resting the pointer",
+                            "dwell_click",
+                            &crystal_config::DWELL_CHOICES,
+                        ),
+                    ],
+                    "Mouse keys use the number pad while Num Lock is off: 5 clicks, + double-clicks, 0 holds, . lets go, and /, *, and - choose the left, middle, or right button. The keyboard and mouse aids apply when Crystal runs on its own VT; a nested session follows its host.",
+                ),
             ],
             "battery" => self.battery_page(c),
             "storage" => self.storage_page(),

@@ -1256,7 +1256,10 @@ acknowledgement, frame callbacks released only after Crystal presents):
   faded surface is never scanned out directly.
 - `xdg_toplevel_tag_manager_v1`: tags up to 256 bytes for window rules.
 - `xdg_system_bell_v1`: one `system_bell` per shell update, which plays the
-  alert sound unless Do not disturb is on.
+  alert sound unless Do not disturb is on. With **Flash the screen for
+  alerts** on, the compositor also tints the screen with `accent` for
+  150 ms, at most twice a second (also unless Do not disturb is on). It
+  does not fade, so it works with animations off.
 - `wp_color_management_v1`: see above.
 
 XWayland is still to come (`roadmap_1_0.md`). Crystal offers none of `ext_session_lock_v1`,

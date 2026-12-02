@@ -505,10 +505,14 @@ impl Refract {
         if hotspot.is_some_and(|hotspot| hotspot.state == LinkState::Connecting) {
             rows.push(shown("Status", "Starting…"));
         }
-        section(
-            rows,
-            "Shares this computer's wired or mobile connection over Wi-Fi. Most adapters cannot join a network and host one at once, so Wi-Fi disconnects while the hotspot runs.",
-        )
+        if let Some(error) = &nm.hotspot_error {
+            rows.push(footnote(error));
+        }
+        let note = nm.hotspot_blocker().filter(|_| !on).map_or(
+            "Shares this computer's wired or mobile connection over Wi-Fi. Wi-Fi leaves its network while the hotspot runs.",
+            |blocker| blocker.message(),
+        );
+        section(rows, note)
     }
 
     fn proxy_section(&self, c: &Config) -> Item {

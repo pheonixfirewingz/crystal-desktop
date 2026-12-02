@@ -29,7 +29,10 @@ See `ui_design_spec.md` for tokens and the glass material.
      needs a user name and password. It switches the VPN that is up, else
      the one used last (`vpn` in `config.json`), else the first by name.
    - **Hotspot** (share icon; only once Refract › Network made one): the
-     hotspot's name, "Starting…", or "Off".
+     hotspot's name, "Starting…", "Off", or why it cannot start ("Wi-Fi is
+     off", "Needs a cable or modem", "No internet to share", "Checking…",
+     "Could not start"). The shell stops it when the connection it shares
+     goes away.
 2. **Sliders:** brightness (sun icon) and volume (speaker icon; it changes
    to a muted speaker at 0).
    **Device batteries:** under the sliders, one 12px caption row per

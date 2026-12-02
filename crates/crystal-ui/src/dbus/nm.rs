@@ -39,6 +39,17 @@ const ACTIVE_DEACTIVATED: u32 = 4;
 /// gave, or rejected the one it got.
 const REASON_NO_SECRETS: u32 = 9;
 const REASON_LOGIN_FAILED: u32 = 10;
+/// Connection types that can bring internet without Wi-Fi.
+const UPLINKS: [&str; 8] = [
+    "802-3-ethernet",
+    "gsm",
+    "cdma",
+    "bluetooth",
+    "pppoe",
+    "adsl",
+    "infiniband",
+    "vlan",
+];
 /// The name the hotspot profile is saved under.
 pub const HOTSPOT_ID: &str = "Hotspot";
 
@@ -147,11 +158,60 @@ pub struct Hotspot {
     pub state: LinkState,
 }
 
+/// Why the hotspot cannot be turned on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotspotBlocker {
+    WifiOff,
+    /// The internet comes over Wi-Fi. NetworkManager would give the adapter
+    /// to the hotspot and leave it nothing to share.
+    WifiIsUplink,
+    /// Nothing brings internet, so there is nothing to share.
+    NoUplink,
+    /// NetworkManager has not said yet what brings the internet.
+    Checking,
+}
+
+/// Where the internet comes from, as far as the hotspot cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Uplink {
+    Unknown,
+    None,
+    Wifi,
+    Shareable,
+}
+
+impl HotspotBlocker {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::WifiOff => "Turn on Wi-Fi to use the hotspot.",
+            Self::WifiIsUplink => {
+                "This computer's internet comes over Wi-Fi, which the hotspot would turn off. Connect a network cable or a mobile modem first."
+            }
+            Self::NoUplink => {
+                "There is no internet to share. Connect a network cable or a mobile modem first."
+            }
+            Self::Checking => "Checking the internet connection…",
+        }
+    }
+
+    /// For a Quick Settings tile.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::WifiOff => "Wi-Fi is off",
+            Self::WifiIsUplink => "Needs a cable or modem",
+            Self::NoUplink => "No internet to share",
+            Self::Checking => "Checking…",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Active {
     path: String,
     /// The profile it runs.
     profile: String,
+    /// Its connection type (`802-11-wireless`).
+    kind: String,
     state: u32,
 }
 
@@ -415,6 +475,49 @@ pub fn hotspot_settings(ssid: &str, password: &str) -> io::Result<Sections> {
     ])
 }
 
+/// `settings` (as read with `GetSettings`) with the hotspot's name and
+/// password changed and the rest kept. `Update` replaces the whole profile.
+pub fn with_hotspot(settings: &Value, ssid: &str, password: &str) -> io::Result<Value> {
+    let Value::Dict {
+        key,
+        value,
+        entries,
+    } = settings
+    else {
+        return Err(io::Error::other("The hotspot could not be read"));
+    };
+    let mut entries = entries.clone();
+    for (name, section) in hotspot_settings(ssid, password)? {
+        if !matches!(name, "802-11-wireless" | "802-11-wireless-security") {
+            continue;
+        }
+        let Value::Dict { entries: new, .. } = &section else {
+            continue;
+        };
+        match entries
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == Some(name))
+        {
+            Some((_, Value::Dict { entries: old, .. })) => {
+                for (key, value) in new {
+                    // The band is the profile's own business.
+                    if key.as_str() == Some("band") {
+                        continue;
+                    }
+                    old.retain(|(name, _)| name.as_str() != key.as_str());
+                    old.push((key.clone(), value.clone()));
+                }
+            }
+            _ => entries.push((Value::str(name), section)),
+        }
+    }
+    Ok(Value::Dict {
+        key: key.clone(),
+        value: value.clone(),
+        entries,
+    })
+}
+
 /// A random hotspot password: twelve letters and digits without the ones
 /// that are easy to mistake (0/O, 1/l/I).
 pub fn hotspot_password() -> io::Result<String> {
@@ -448,8 +551,14 @@ fn sign_in_keys(service: &str) -> (&'static str, &'static str) {
 
 /// Saves a user name and password into a plugin VPN profile's settings
 /// (as read with `GetSettings`): the password is kept by NetworkManager
-/// (`password-flags` 0) so the VPN connects again without asking.
-pub fn with_vpn_sign_in(settings: &Value, user: &str, password: &str) -> io::Result<Value> {
+/// (`password-flags` 0) so the VPN connects again without asking. `stored`
+/// is what `GetSecrets` returned: `Update` drops the secrets it leaves out.
+pub fn with_vpn_sign_in(
+    settings: &Value,
+    stored: Option<&Value>,
+    user: &str,
+    password: &str,
+) -> io::Result<Value> {
     let Value::Dict {
         key,
         value,
@@ -486,7 +595,11 @@ pub fn with_vpn_sign_in(settings: &Value, user: &str, password: &str) -> io::Res
         data.insert(user_key.to_owned(), user.to_owned());
     }
     data.insert(flags_key, "0".into());
-    let mut secrets = BTreeMap::new();
+    let mut secrets = stored
+        .and_then(|stored| stored.get("vpn"))
+        .and_then(|section| section.get("secrets"))
+        .and_then(string_map)
+        .unwrap_or_default();
     secrets.insert(password_key.to_owned(), password.to_owned());
     fields.retain(|(name, _)| !matches!(name.as_str(), Some("data" | "secrets")));
     fields.push((Value::str("data"), Value::variant(string_dict(data))));
@@ -549,12 +662,31 @@ enum Pending {
         user: String,
         password: String,
     },
+    /// Its stored secrets, read to keep them.
+    SignInSecrets {
+        path: String,
+        settings: Value,
+        user: String,
+        password: String,
+    },
     /// Saved after a sign-in: connect.
     Connect(String),
     HotspotSecrets(String),
     /// A new hotspot profile, brought up when `activate`.
     AddHotspot {
         activate: bool,
+    },
+    /// The hotspot's settings, read to change its name and password.
+    EditHotspot {
+        path: String,
+        name: String,
+        password: String,
+    },
+    /// Saved with a new name and password.
+    HotspotSaved {
+        path: String,
+        name: String,
+        password: String,
     },
     Ignore,
 }
@@ -570,6 +702,8 @@ pub struct NetworkManager {
     pub hardware_enabled: bool,
     pub primary: Primary,
     primary_path: String,
+    /// The primary connection's type.
+    primary_kind: String,
     device: Option<String>,
     pub device_state: u32,
     pub interface: String,
@@ -587,6 +721,12 @@ pub struct NetworkManager {
     /// `ActiveConnections`, and what is known of each.
     active_paths: Vec<String>,
     active: Vec<Active>,
+    /// A profile told to stop before its active connection was known.
+    cancel: Option<String>,
+    /// The hotspot's active connection stopped for want of an uplink.
+    stranded: Option<String>,
+    /// Why the hotspot did not start or change.
+    pub hotspot_error: Option<String>,
     /// The last VPN that failed to connect, until taken.
     pub vpn_failure: Option<VpnFailure>,
 }
@@ -893,6 +1033,7 @@ impl NetworkManager {
         self.error = None;
         if on {
             self.vpn_failure = None;
+            self.cancel = None;
             let serial = bus.call(
                 SERVICE,
                 ROOT,
@@ -914,16 +1055,25 @@ impl NetworkManager {
             .filter(|active| active.profile == profile)
             .map(|active| active.path.clone())
             .collect();
-        for active in actives {
-            let serial = bus.call(
-                SERVICE,
-                ROOT,
-                SERVICE,
-                "DeactivateConnection",
-                &[Value::path(active)],
-            )?;
-            self.expect(serial, Pending::Action("Could not disconnect"));
+        if actives.is_empty() {
+            // Still on its way up: stop it as soon as it has a path.
+            self.cancel = Some(profile.into());
         }
+        for active in actives {
+            self.deactivate_path(bus, &active)?;
+        }
+        Ok(())
+    }
+
+    fn deactivate_path(&mut self, bus: &mut Bus, active: &str) -> io::Result<()> {
+        let serial = bus.call(
+            SERVICE,
+            ROOT,
+            SERVICE,
+            "DeactivateConnection",
+            &[Value::path(active)],
+        )?;
+        self.expect(serial, Pending::Action("Could not disconnect"));
         Ok(())
     }
 
@@ -948,6 +1098,7 @@ impl NetworkManager {
     ) -> io::Result<()> {
         self.error = None;
         self.vpn_failure = None;
+        self.cancel = None;
         let serial = bus.call(SERVICE, path, CONNECTION, "GetSettings", &[])?;
         self.expect(
             serial,
@@ -961,18 +1112,113 @@ impl NetworkManager {
         Ok(())
     }
 
+    /// Why the hotspot cannot be turned on now.
+    pub fn hotspot_blocker(&self) -> Option<HotspotBlocker> {
+        if !self.enabled() {
+            return Some(HotspotBlocker::WifiOff);
+        }
+        match self.uplink() {
+            Uplink::Unknown => Some(HotspotBlocker::Checking),
+            Uplink::None => Some(HotspotBlocker::NoUplink),
+            Uplink::Wifi => Some(HotspotBlocker::WifiIsUplink),
+            Uplink::Shareable => None,
+        }
+    }
+
+    fn uplink(&self) -> Uplink {
+        match &self.primary {
+            _ if self.primary_path == "/" => Uplink::None,
+            Primary::None => Uplink::Unknown,
+            Primary::Wifi(_) => Uplink::Wifi,
+            Primary::Wired => Uplink::Shareable,
+            Primary::Other(_) if UPLINKS.contains(&self.primary_kind.as_str()) => Uplink::Shareable,
+            // A tunnel or a bridge: what it runs over decides.
+            Primary::Other(_) => {
+                let hotspot = self.hotspot.as_ref().map(|hotspot| hotspot.path.as_str());
+                if self.active.iter().any(|active| {
+                    active.kind == "802-11-wireless"
+                        && Some(active.profile.as_str()) != hotspot
+                        && matches!(active.state, ACTIVE_ACTIVATING | ACTIVE_ACTIVATED)
+                }) {
+                    Uplink::Wifi
+                } else if self
+                    .active_paths
+                    .iter()
+                    .any(|path| !self.active.iter().any(|active| active.path == *path))
+                {
+                    Uplink::Unknown
+                } else if self.active.iter().any(|active| {
+                    UPLINKS.contains(&active.kind.as_str()) && active.state == ACTIVE_ACTIVATED
+                }) {
+                    Uplink::Shareable
+                } else {
+                    Uplink::None
+                }
+            }
+        }
+    }
+
+    /// Stops a running hotspot that has lost the connection it shared, so
+    /// NetworkManager can take Wi-Fi back to a known network. The shell
+    /// calls this after each change. Asks once per activation.
+    pub fn stop_stranded_hotspot(&mut self, bus: &mut Bus) -> io::Result<()> {
+        if self.uplink() != Uplink::None {
+            return Ok(());
+        }
+        let Some(hotspot) = &self.hotspot else {
+            return Ok(());
+        };
+        let Some(active) = self
+            .active
+            .iter()
+            .find(|active| {
+                active.profile == hotspot.path
+                    && matches!(active.state, ACTIVE_ACTIVATING | ACTIVE_ACTIVATED)
+                    && self.stranded.as_ref() != Some(&active.path)
+            })
+            .map(|active| active.path.clone())
+        else {
+            return Ok(());
+        };
+        self.stranded = Some(active.clone());
+        self.deactivate_path(bus, &active)
+    }
+
+    /// Every saved profile has been read.
+    fn profiles_known(&self) -> bool {
+        self.present
+            && !self
+                .pending
+                .iter()
+                .any(|(_, pending)| matches!(pending, Pending::Connections | Pending::Settings(_)))
+    }
+
+    /// The hotspot profile is being made.
+    fn adding_hotspot(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|(_, pending)| matches!(pending, Pending::AddHotspot { .. }))
+    }
+
     /// Turns the hotspot on or off. The first time, a profile named after
     /// `name` with a random password is made.
     pub fn set_hotspot(&mut self, bus: &mut Bus, on: bool, name: &str) -> io::Result<()> {
         self.error = None;
+        self.hotspot_error = None;
         if !on {
             if let Some(path) = self.hotspot.as_ref().map(|hotspot| hotspot.path.clone()) {
                 self.deactivate(bus, &path)?;
             }
             return Ok(());
         }
+        if let Some(blocker) = self.hotspot_blocker() {
+            return Err(io::Error::other(blocker.message()));
+        }
         if let Some(path) = self.hotspot.as_ref().map(|hotspot| hotspot.path.clone()) {
             return self.activate_hotspot(bus, &path);
+        }
+        if self.adding_hotspot() {
+            return Ok(());
         }
         let password = hotspot_password()?;
         self.add_hotspot(bus, name, &password, true)
@@ -987,25 +1233,20 @@ impl NetworkManager {
         password: &str,
     ) -> io::Result<()> {
         self.error = None;
-        let sections = hotspot_settings(name, password)?;
-        let Some(hotspot) = self.hotspot.clone() else {
+        self.hotspot_error = None;
+        hotspot_settings(name, password)?;
+        let Some(path) = self.hotspot.as_ref().map(|hotspot| hotspot.path.clone()) else {
             return self.add_hotspot(bus, name, password, false);
         };
-        let serial = bus.call(
-            SERVICE,
-            &hotspot.path,
-            CONNECTION,
-            "Update",
-            &[Value::settings(sections)],
-        )?;
-        self.expect(serial, Pending::Action("Could not change the hotspot"));
-        if let Some(saved) = &mut self.hotspot {
-            saved.ssid = name.into();
-            saved.password = Some(password.into());
-        }
-        if hotspot.state != LinkState::Off {
-            self.activate_hotspot(bus, &hotspot.path)?;
-        }
+        let serial = bus.call(SERVICE, &path, CONNECTION, "GetSettings", &[])?;
+        self.expect(
+            serial,
+            Pending::EditHotspot {
+                path,
+                name: name.into(),
+                password: password.into(),
+            },
+        );
         Ok(())
     }
 
@@ -1016,6 +1257,13 @@ impl NetworkManager {
         password: &str,
         activate: bool,
     ) -> io::Result<()> {
+        // One hotspot profile: never add a second while the first may be
+        // unknown or on its way.
+        if self.adding_hotspot() || !self.profiles_known() {
+            return Err(io::Error::other(
+                "Saved connections are still being read. Try again in a moment.",
+            ));
+        }
         let sections = hotspot_settings(name, password)?;
         let serial = bus.call(
             SERVICE,
@@ -1029,6 +1277,7 @@ impl NetworkManager {
     }
 
     fn activate_hotspot(&mut self, bus: &mut Bus, path: &str) -> io::Result<()> {
+        self.cancel = None;
         let device = self.device.clone().unwrap_or_else(|| "/".into());
         let serial = bus.call(
             SERVICE,
@@ -1103,6 +1352,15 @@ impl NetworkManager {
                 needs_sign_in,
             });
         }
+        if state == ACTIVE_DEACTIVATED
+            && was == ACTIVE_ACTIVATING
+            && reason.is_some_and(|reason| reason > 2)
+            && self.hotspot.as_ref().is_some_and(|h| h.path == profile)
+        {
+            self.hotspot_error = Some(
+                "The hotspot could not start. The Wi-Fi adapter may not support one, or dnsmasq is not installed.".into(),
+            );
+        }
         self.link_states();
         true
     }
@@ -1160,7 +1418,32 @@ impl NetworkManager {
                 self.error = Some(format!("{context}: {}", error_of(message)));
                 true
             }
+            Pending::SignInSecrets {
+                path,
+                settings,
+                user,
+                password,
+            } => {
+                // Nothing stored, or nothing this session may read.
+                match self.save_sign_in(bus, path, &settings, None, &user, &password) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        true
+                    }
+                }
+            }
+            Pending::EditHotspot { .. } | Pending::HotspotSaved { .. } => {
+                self.hotspot_error = Some(format!(
+                    "Could not change the hotspot: {}",
+                    error_of(message)
+                ));
+                true
+            }
             Pending::Link(path) | Pending::SignIn { path, .. } | Pending::Connect(path) => {
+                if self.cancel.as_ref() == Some(&path) {
+                    self.cancel = None;
+                }
                 let id = self
                     .vpns
                     .iter()
@@ -1183,12 +1466,15 @@ impl NetworkManager {
                             needs_sign_in,
                         });
                     }
-                    None => self.error = Some(format!("Could not start the hotspot: {error}")),
+                    None => {
+                        self.hotspot_error = Some(format!("Could not start the hotspot: {error}"));
+                    }
                 }
                 true
             }
             Pending::AddHotspot { .. } => {
-                self.error = Some(format!("Could not make the hotspot: {}", error_of(message)));
+                self.hotspot_error =
+                    Some(format!("Could not make the hotspot: {}", error_of(message)));
                 true
             }
             _ => false,
@@ -1268,6 +1554,7 @@ impl NetworkManager {
                     .get("Type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                self.primary_kind = kind.into();
                 self.primary = match kind {
                     "802-11-wireless" => {
                         if let Some(ap) = properties
@@ -1321,12 +1608,22 @@ impl NetworkManager {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let kind = properties
+                    .get("Type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 let state = properties.get("State").and_then(Value::as_u32).unwrap_or(0);
+                if self.cancel.as_ref() == Some(&profile) {
+                    self.cancel = None;
+                    self.deactivate_path(bus, &path)?;
+                }
                 self.active.retain(|active| active.path != path);
                 if self.active.len() < MAX_ACTIVE {
                     self.active.push(Active {
                         path,
                         profile,
+                        kind,
                         state,
                     });
                 }
@@ -1340,17 +1637,72 @@ impl NetworkManager {
                 let Some(settings) = first else {
                     return Ok(false);
                 };
-                let updated = match with_vpn_sign_in(settings, &user, &password) {
-                    Ok(updated) => updated,
-                    Err(error) => {
-                        self.set_link_state(&path, LinkState::Off);
-                        self.error = Some(error.to_string());
-                        return Ok(true);
-                    }
-                };
-                let serial = bus.call(SERVICE, &path, CONNECTION, "Update", &[updated])?;
-                self.expect(serial, Pending::Connect(path));
+                let settings = settings.clone();
+                let serial = bus.call(
+                    SERVICE,
+                    &path,
+                    CONNECTION,
+                    "GetSecrets",
+                    &[Value::str("vpn")],
+                )?;
+                self.expect(
+                    serial,
+                    Pending::SignInSecrets {
+                        path,
+                        settings,
+                        user,
+                        password,
+                    },
+                );
                 return Ok(false);
+            }
+            Pending::SignInSecrets {
+                path,
+                settings,
+                user,
+                password,
+            } => {
+                return self.save_sign_in(bus, path, &settings, first, &user, &password);
+            }
+            Pending::EditHotspot {
+                path,
+                name,
+                password,
+            } => {
+                let updated = first
+                    .ok_or_else(|| io::Error::other("The hotspot could not be read"))
+                    .and_then(|settings| with_hotspot(settings, &name, &password));
+                match updated {
+                    Ok(updated) => {
+                        let serial = bus.call(SERVICE, &path, CONNECTION, "Update", &[updated])?;
+                        self.expect(
+                            serial,
+                            Pending::HotspotSaved {
+                                path,
+                                name,
+                                password,
+                            },
+                        );
+                        return Ok(false);
+                    }
+                    Err(error) => self.hotspot_error = Some(error.to_string()),
+                }
+            }
+            Pending::HotspotSaved {
+                path,
+                name,
+                password,
+            } => {
+                let Some(saved) = self.hotspot.as_mut().filter(|h| h.path == path) else {
+                    return Ok(false);
+                };
+                saved.ssid = name;
+                saved.password = Some(password);
+                // A running hotspot restarts with them. It already has the
+                // adapter, so nothing new is taken.
+                if saved.state != LinkState::Off {
+                    self.activate_hotspot(bus, &path)?;
+                }
             }
             Pending::Connect(path) => {
                 let serial = bus.call(
@@ -1385,7 +1737,11 @@ impl NetworkManager {
                     self.request_settings(bus, &path)?;
                 }
                 if activate {
-                    self.activate_hotspot(bus, &path)?;
+                    // The uplink may have gone while the profile was made.
+                    match self.hotspot_blocker() {
+                        Some(blocker) => self.hotspot_error = Some(blocker.message().into()),
+                        None => self.activate_hotspot(bus, &path)?,
+                    }
                 }
             }
             Pending::HotspotSecrets(path) => {
@@ -1409,9 +1765,41 @@ impl NetworkManager {
                 }
                 return Ok(false);
             }
-            Pending::Link(_) | Pending::Action(_) | Pending::Ignore => return Ok(false),
+            Pending::Link(profile) => {
+                if self.cancel.as_ref() == Some(&profile)
+                    && let Some(active) = first.and_then(Value::as_str)
+                {
+                    self.cancel = None;
+                    self.deactivate_path(bus, active)?;
+                }
+                return Ok(false);
+            }
+            Pending::Action(_) | Pending::Ignore => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Saves a sign-in with the secrets the profile already had.
+    fn save_sign_in(
+        &mut self,
+        bus: &mut Bus,
+        path: String,
+        settings: &Value,
+        stored: Option<&Value>,
+        user: &str,
+        password: &str,
+    ) -> io::Result<bool> {
+        let updated = match with_vpn_sign_in(settings, stored, user, password) {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.set_link_state(&path, LinkState::Off);
+                self.error = Some(error.to_string());
+                return Ok(true);
+            }
+        };
+        let serial = bus.call(SERVICE, &path, CONNECTION, "Update", &[updated])?;
+        self.expect(serial, Pending::Connect(path));
+        Ok(false)
     }
 
     fn active_paths_contain(&self, path: &str) -> bool {
@@ -1444,13 +1832,9 @@ impl NetworkManager {
                     .and_then(Value::as_bytes)
                     .unwrap_or_default();
                 if text(wireless, "mode") == "ap" {
-                    // One hotspot: Crystal's own profile wins over others.
-                    if self
-                        .hotspot
-                        .as_ref()
-                        .is_some_and(|hotspot| hotspot.path != path && !hotspot.ssid.is_empty())
-                        && id != HOTSPOT_ID
-                    {
+                    // One hotspot, and only the one made under its name:
+                    // others are not Crystal's to change or stop.
+                    if id != HOTSPOT_ID || self.hotspot.is_some() {
                         return Ok(had);
                     }
                     self.hotspot = Some(Hotspot {
@@ -1553,6 +1937,7 @@ impl NetworkManager {
         {
             self.primary_path = path.into();
             self.primary = Primary::None;
+            self.primary_kind.clear();
             if path != "/" {
                 let serial = bus.get_all(SERVICE, path, ACTIVE)?;
                 self.expect(serial, Pending::Primary(path.into()));
@@ -2007,6 +2392,255 @@ mod link_tests {
         assert!(hotspot_settings("crystal", &a).is_ok());
     }
 
+    fn test_bus() -> (Bus, crystal_sys::net::UnixStream) {
+        let (a, b) = crystal_sys::net::UnixStream::pair().unwrap();
+        (Bus::for_test(a), b)
+    }
+
+    fn active(path: &str, profile: &str, kind: &str, state: u32) -> Active {
+        Active {
+            path: path.into(),
+            profile: profile.into(),
+            kind: kind.into(),
+            state,
+        }
+    }
+
+    /// Wi-Fi on, the cable carrying the internet, every profile read.
+    fn wired() -> NetworkManager {
+        let mut nm = NetworkManager::network();
+        nm.present = true;
+        nm.wireless_enabled = Some(true);
+        nm.hardware_enabled = true;
+        nm.primary_path = "/a/1".into();
+        nm.primary = Primary::Wired;
+        nm
+    }
+
+    fn hotspot(state: LinkState) -> Hotspot {
+        Hotspot {
+            path: "/s/9".into(),
+            ssid: "crystal".into(),
+            password: Some("old password".into()),
+            state,
+        }
+    }
+
+    fn hotspot_profile(id: &str, ssid: &str) -> Value {
+        Value::settings([
+            (
+                "connection",
+                properties(vec![
+                    ("id", Value::str(id)),
+                    ("uuid", Value::str("0-1-2")),
+                    ("type", Value::str("802-11-wireless")),
+                ]),
+            ),
+            (
+                "802-11-wireless",
+                properties(vec![
+                    ("ssid", Value::bytes(ssid.as_bytes())),
+                    ("mode", Value::str("ap")),
+                    ("band", Value::str("a")),
+                ]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn the_hotspot_never_takes_the_only_internet_connection() {
+        let (mut bus, _peer) = test_bus();
+        let mut nm = NetworkManager::network();
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::WifiOff));
+        nm.wireless_enabled = Some(true);
+        nm.hardware_enabled = true;
+        nm.present = true;
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::Checking));
+        nm.primary_path = "/".into();
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::NoUplink));
+        nm.primary_path = "/a/1".into();
+        nm.primary = Primary::Wifi("Home".into());
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::WifiIsUplink));
+        assert!(nm.set_hotspot(&mut bus, true, "crystal").is_err());
+        assert!(nm.pending.is_empty());
+        assert!(nm.set_hotspot(&mut bus, false, "").is_ok());
+        nm.primary = Primary::Other("LTE".into());
+        nm.primary_kind = "gsm".into();
+        assert_eq!(nm.hotspot_blocker(), None);
+        nm.primary = Primary::Wired;
+        assert_eq!(nm.hotspot_blocker(), None);
+        assert!(nm.set_hotspot(&mut bus, true, "crystal").is_ok());
+        assert_eq!(nm.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_tunnel_is_shared_only_over_a_wire() {
+        let mut nm = wired();
+        nm.primary = Primary::Other("Home tunnel".into());
+        nm.primary_kind = "wireguard".into();
+        nm.active_paths = vec!["/a/1".into(), "/a/2".into()];
+        nm.active
+            .push(active("/a/1", "/s/1", "wireguard", ACTIVE_ACTIVATED));
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::Checking));
+        nm.active
+            .push(active("/a/2", "/s/2", "802-11-wireless", ACTIVE_ACTIVATED));
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::WifiIsUplink));
+        nm.active[1].kind = "802-3-ethernet".into();
+        assert_eq!(nm.hotspot_blocker(), None);
+        nm.active[1].kind = "loopback".into();
+        assert_eq!(nm.hotspot_blocker(), Some(HotspotBlocker::NoUplink));
+    }
+
+    #[test]
+    fn a_hotspot_with_nothing_to_share_is_stopped_once() {
+        let (mut bus, _peer) = test_bus();
+        let mut nm = wired();
+        nm.hotspot = Some(hotspot(LinkState::On));
+        nm.active_paths = vec!["/a/9".into()];
+        nm.active
+            .push(active("/a/9", "/s/9", "802-11-wireless", ACTIVE_ACTIVATED));
+        nm.stop_stranded_hotspot(&mut bus).unwrap();
+        assert!(nm.pending.is_empty());
+        // The cable is out, and what replaces it is not known yet.
+        nm.primary = Primary::None;
+        nm.primary_path = "/a/3".into();
+        nm.stop_stranded_hotspot(&mut bus).unwrap();
+        assert!(nm.pending.is_empty());
+        nm.primary_path = "/".into();
+        nm.stop_stranded_hotspot(&mut bus).unwrap();
+        nm.stop_stranded_hotspot(&mut bus).unwrap();
+        assert_eq!(nm.pending.len(), 1);
+    }
+
+    #[test]
+    fn only_one_hotspot_profile_is_made() {
+        let (mut bus, _peer) = test_bus();
+        let mut nm = wired();
+        nm.pending.push((1, Pending::Connections));
+        assert!(nm.set_hotspot(&mut bus, true, "crystal").is_err());
+        nm.pending.clear();
+        nm.set_hotspot(&mut bus, true, "crystal").unwrap();
+        nm.set_hotspot(&mut bus, true, "crystal").unwrap();
+        assert_eq!(nm.pending.len(), 1);
+        // The cable goes before the profile is made.
+        nm.primary_path = "/".into();
+        let (_, pending) = nm.pending.remove(0);
+        nm.reply(&mut bus, pending, &[Value::path("/s/9")]).unwrap();
+        assert!(nm.hotspot_error.is_some());
+        assert!(
+            !nm.pending
+                .iter()
+                .any(|(_, pending)| matches!(pending, Pending::Link(_)))
+        );
+        // Neither a namesake nor someone else's access point replaces it.
+        for (path, id) in [("/s/10", HOTSPOT_ID), ("/s/11", "Office AP")] {
+            let other = hotspot_profile(id, "other");
+            assert!(!nm.profile(&mut bus, path.into(), &other).unwrap());
+        }
+        assert_eq!(nm.hotspot().map(|h| h.path.as_str()), Some("/s/9"));
+        nm.hotspot = None;
+        let office = hotspot_profile("Office AP", "other");
+        assert!(!nm.profile(&mut bus, "/s/11".into(), &office).unwrap());
+        assert!(nm.hotspot().is_none());
+    }
+
+    #[test]
+    fn changing_the_hotspot_keeps_its_profile() {
+        let updated = with_hotspot(
+            &hotspot_profile(HOTSPOT_ID, "crystal"),
+            "den",
+            "new password",
+        )
+        .unwrap();
+        let text = |section: &str, key: &str| {
+            updated
+                .get(section)
+                .and_then(|section| section.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(text("connection", "uuid").as_deref(), Some("0-1-2"));
+        assert_eq!(text("802-11-wireless", "band").as_deref(), Some("a"));
+        assert_eq!(
+            text("802-11-wireless-security", "psk").as_deref(),
+            Some("new password")
+        );
+        assert_eq!(
+            updated
+                .get("802-11-wireless")
+                .and_then(|wireless| wireless.get("ssid"))
+                .and_then(Value::as_bytes),
+            Some(b"den".to_vec())
+        );
+        assert_eq!(updated.signature(), "a{sa{sv}}");
+    }
+
+    #[test]
+    fn a_refused_hotspot_change_is_not_shown() {
+        let (mut bus, _peer) = test_bus();
+        let mut nm = wired();
+        nm.hotspot = Some(hotspot(LinkState::On));
+        nm.configure_hotspot(&mut bus, "den", "new password")
+            .unwrap();
+        let (_, edit) = nm.pending.remove(0);
+        let current = hotspot_profile(HOTSPOT_ID, "crystal");
+        nm.reply(&mut bus, edit, &[current]).unwrap();
+        let (_, saved) = nm.pending.remove(0);
+        let refused = Message {
+            kind: Some(Kind::Error),
+            ..Message::default()
+        };
+        assert!(nm.failed(&mut bus, saved.clone(), &refused));
+        assert_eq!(nm.hotspot(), Some(&hotspot(LinkState::On)));
+        assert!(nm.hotspot_error.is_some());
+        assert!(nm.pending.is_empty());
+        // Accepted, it restarts with them.
+        nm.reply(&mut bus, saved, &[]).unwrap();
+        assert_eq!(nm.hotspot().map(|h| h.ssid.as_str()), Some("den"));
+        assert!(matches!(nm.pending[..], [(_, Pending::Link(_))]));
+    }
+
+    #[test]
+    fn a_hotspot_stopped_while_starting_stays_off() {
+        let (mut bus, _peer) = test_bus();
+        let mut nm = wired();
+        nm.hotspot = Some(hotspot(LinkState::Off));
+        nm.set_hotspot(&mut bus, true, "").unwrap();
+        nm.set_hotspot(&mut bus, false, "").unwrap();
+        let (_, link) = nm.pending.remove(0);
+        assert!(nm.pending.is_empty());
+        nm.reply(&mut bus, link, &[Value::path("/a/9")]).unwrap();
+        assert!(matches!(nm.pending[..], [(_, Pending::Action(_))]));
+        assert!(nm.cancel.is_none());
+    }
+
+    #[test]
+    fn a_hotspot_that_never_comes_up_says_so() {
+        let mut nm = wired();
+        nm.hotspot = Some(hotspot(LinkState::Connecting));
+        nm.active
+            .push(active("/a/9", "/s/9", "802-11-wireless", ACTIVE_ACTIVATING));
+        assert!(nm.active_state("/a/9", ACTIVE_DEACTIVATED, Some(3)));
+        assert!(nm.hotspot_error.is_some());
+        assert_eq!(nm.hotspot().map(|h| h.state), Some(LinkState::Off));
+    }
+
+    #[test]
+    fn a_sign_in_goes_on_without_stored_secrets() {
+        let (mut bus, _peer) = test_bus();
+        let mut nm = NetworkManager::light();
+        let settings =
+            Value::settings([("vpn", properties(vec![("service-type", Value::str("x"))]))]);
+        let pending = Pending::SignInSecrets {
+            path: "/s/7".into(),
+            settings,
+            user: "ada".into(),
+            password: "secret".into(),
+        };
+        nm.failed(&mut bus, pending, &Message::default());
+        assert!(matches!(nm.pending[..], [(_, Pending::Connect(_))]));
+    }
+
     #[test]
     fn names_vpn_protocols() {
         assert_eq!(vpn_kind("wireguard"), "WireGuard");
@@ -2048,7 +2682,17 @@ mod link_tests {
                 ]),
             ),
         ]);
-        let updated = with_vpn_sign_in(&settings, "ada", "secret").unwrap();
+        let stored = Value::settings([(
+            "vpn",
+            properties(vec![(
+                "secrets",
+                string_dict(BTreeMap::from([
+                    ("password".to_owned(), "old".to_owned()),
+                    ("cert-pass".to_owned(), "kept".to_owned()),
+                ])),
+            )]),
+        )]);
+        let updated = with_vpn_sign_in(&settings, Some(&stored), "ada", "secret").unwrap();
         let vpn = updated.get("vpn").unwrap();
         let data = string_map(vpn.get("data").unwrap()).unwrap();
         assert_eq!(data["remote"], "vpn.example.org");
@@ -2056,6 +2700,7 @@ mod link_tests {
         assert_eq!(data["password-flags"], "0");
         let secrets = string_map(vpn.get("secrets").unwrap()).unwrap();
         assert_eq!(secrets["password"], "secret");
+        assert_eq!(secrets["cert-pass"], "kept");
         assert_eq!(
             updated
                 .get("connection")
@@ -2080,6 +2725,7 @@ mod link_tests {
         nm.active.push(Active {
             path: "/a/1".into(),
             profile: "/s/7".into(),
+            kind: "vpn".into(),
             state: ACTIVE_ACTIVATING,
         });
         nm.link_states();

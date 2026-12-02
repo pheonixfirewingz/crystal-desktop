@@ -282,7 +282,7 @@ pub const PAGES: &[&[Category]] = {
                 "Accessibility",
                 UniversalAccess,
                 IconData(0x2f7cf0),
-                "text size bold contrast transparency motion sticky",
+                "text size bold contrast transparency motion sticky slow bounce mouse keys dwell click bell flash",
             ),
         ],
         &[
@@ -2981,12 +2981,14 @@ impl App for Refract {
             }
             Msg::Forget(ssid) => self.open_dialog(Dialog::Forget(ssid), None),
             Msg::Vpn(path, on) => {
-                self.animate_switch(&format!("vpn:{path}"), on);
                 self.status = self
                     .hardware
                     .set_vpn(&path, on)
                     .err()
                     .map(|e| e.to_string());
+                if self.status.is_none() {
+                    self.animate_switch(&format!("vpn:{path}"), on);
+                }
                 // Quick Settings switches the VPN used last.
                 let id = self
                     .hardware
@@ -3012,8 +3014,10 @@ impl App for Refract {
             }
             Msg::AddVpn => self.open_chooser(ChooserTarget::Vpn, None),
             Msg::Hotspot(on) => {
-                self.animate_switch("hotspot", on);
                 self.status = self.hardware.set_hotspot(on).err().map(|e| e.to_string());
+                if self.status.is_none() {
+                    self.animate_switch("hotspot", on);
+                }
             }
             Msg::EditHotspot => self.open_hotspot(None, None),
             Msg::EditProxy(key) => self.open_proxy(key, None, None),

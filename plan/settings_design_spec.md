@@ -113,8 +113,12 @@ and where it matters, how the setting saves energy.
   **Change…**), and while it runs a QR code to join ("Point a phone's
   camera at the code to join."). The first time it is named after the
   computer with a random twelve-character password. Footnote: shares the
-  wired or mobile connection; Wi-Fi disconnects while it runs on adapters
-  that cannot do both.
+  wired or mobile connection; Wi-Fi leaves its network while it runs. It
+  does not start while Wi-Fi is off or carries this computer's internet
+  (also under a tunnel), or while there is no internet (it would have
+  nothing to share); the footnote says why. It stops by itself when the
+  connection it shares goes away. A failed start or change is named under
+  the rows.
 - **Proxy:** Off, Manual, or Automatic. Manual: **Web proxy**, **Secure
   web proxy** ("Same as web" when empty), **SOCKS proxy**, and **Bypass
   for** (default `localhost,127.0.0.0/8,::1`), each with **Edit…**.
@@ -203,7 +207,23 @@ and where it matters, how the setting saves energy.
 - **Reduce transparency** (turns frosted glass off) and **Reduce motion**
   (turns animations off). Both are the inverse of the Appearance switches
   and also save energy.
-- **Pointer size**, **Sticky keys**, **Screen reader**.
+- **Pointer size**, **Flash the screen for alerts** (the visual bell),
+  **Screen reader**.
+- **Sticky keys** (a tapped Shift, Ctrl, Alt, or Super holds for the next
+  key or click; a second tap locks Shift, Ctrl, and left Alt until a
+  third; Super and Right Alt release on the second tap, so Start stays
+  reachable), **Slow keys** and **Bounce keys** (Off, 0.2, 0.5, 1, or 1.5
+  seconds).
+- **Mouse keys** (the number pad while Num Lock is off: directions move
+  with acceleration, 5 clicks, + double-clicks, 0 holds, . lets go, and
+  /, *, and - choose the left, middle, or right button) and **Click by
+  resting the pointer** (dwell click: Off, 0.5, 1, 1.5, or 2 seconds; a
+  left click once the pointer rests after a move; never while a button is
+  held).
+- The keyboard and mouse aids run in the DRM backend before XKB, so apps,
+  Crystal's shortcuts, and the lock screen all follow them. They use a timer
+  only while a key is held or a dwell is pending. A nested session follows
+  its host.
 
 ### Battery
 - Hero: battery glyph, percentage, time left.
@@ -381,13 +401,20 @@ stay in sync with Refract without waking on access-point or device chatter.
 Network exposes live Airplane mode (rfkill), Ethernet link state, primary
 connection, host name, and IP address (netlink). VPNs and the hotspot are
 NetworkManager profiles: the page lists `vpn` and `wireguard` profiles and
-the `802-11-wireless` profile in `ap` mode, follows active connections'
+the `802-11-wireless` profile in `ap` mode named `Hotspot` (others are left
+alone), follows active connections'
 `StateChanged`, and brings them up and down with `ActivateConnection` and
 `DeactivateConnection`. Files are imported with `nmcli connection import`
 (NetworkManager has no D-Bus call for it; each plugin parses its own
 format) on a short-lived thread. A plugin VPN that fails with
 `NO_SECRETS` or `LOGIN_FAILED` gets the user name and password written into
-`vpn.data`/`vpn.secrets` with `password-flags` 0 through `Update`. The
+`vpn.data`/`vpn.secrets` with `password-flags` 0 through `Update`, next to
+the secrets it already had (`GetSecrets`). Changing the hotspot likewise
+reads the profile with `GetSettings` and changes only its name and
+security; a running hotspot restarts once `Update` succeeds. No hotspot
+profile is made before all saved profiles are read or while one is being
+made. The shell (not Refract) sends `DeactivateConnection` for the hotspot
+once its uplink is gone, so NetworkManager can rejoin Wi-Fi. The
 hotspot profile (`Hotspot`) is WPA2-PSK with CCMP on 2.4 GHz and
 `ipv4.method shared`; its password is read back with `GetSecrets` while the
 page is open, and the QR code (`WIFI:T:WPA;S:…;P:…;;`) comes from

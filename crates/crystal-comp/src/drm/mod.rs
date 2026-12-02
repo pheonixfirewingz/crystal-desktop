@@ -30,6 +30,7 @@
 
 mod input;
 pub mod keymap;
+mod motor;
 
 use crate::desktop::{Backend, ClientBuffer, InputEvent, Keymap, OutputColor, OutputColorInfo};
 use crate::gpu::{GpuPainter, HdrEncoding};
@@ -194,6 +195,7 @@ pub struct DrmBackend {
     events: VecDeque<InputEvent>,
     keymap: Option<Keymap>,
     modifiers: keymap::Modifiers,
+    motor: motor::Motor,
     pressed_keys: BTreeSet<u16>,
     pointer: (f64, f64),
     last_typing: Option<Instant>,
@@ -404,6 +406,7 @@ impl DrmBackend {
             events: VecDeque::new(),
             keymap: Some(keymap_from_text(&initial.text)?),
             modifiers: keymap::Modifiers::new(initial.state, initial.num_layouts),
+            motor: motor::Motor::default(),
             pressed_keys: BTreeSet::new(),
             last_typing: None,
             last_media_repeat: None,
@@ -726,6 +729,8 @@ impl DrmBackend {
 
     /// Sends releases for every held key so clients never see stuck keys.
     fn release_held_input(&mut self) {
+        let released = self.motor.reset();
+        self.motor_output(released, Instant::now());
         for key in std::mem::take(&mut self.pressed_keys) {
             self.events.push_back(InputEvent::Key {
                 key: u32::from(key),
@@ -819,26 +824,81 @@ impl DrmBackend {
             }
         }
         for (key, pressed) in keys {
-            self.key(key, pressed, now);
+            self.device_key(key, pressed, now);
         }
         if frame.motion != (0.0, 0.0) {
-            let speed = self.input_settings.pointer_speed;
-            frame.motion = (frame.motion.0 * speed, frame.motion.1 * speed);
-            let max_x = f64::from(self.output.width.saturating_sub(1));
-            let max_y = f64::from(self.output.height.saturating_sub(1));
-            self.pointer = (
-                (self.pointer.0 + frame.motion.0).clamp(0.0, max_x),
-                (self.pointer.1 + frame.motion.1).clamp(0.0, max_y),
-            );
-            self.events.push_back(InputEvent::PointerMotion {
-                x: self.pointer.0,
-                y: self.pointer.1,
-            });
+            self.move_pointer(frame.motion, now);
         }
-        self.events.extend(frame.events);
+        for event in frame.events {
+            match event {
+                InputEvent::PointerButton { button, pressed } => {
+                    let out = self.motor.button(button, pressed);
+                    self.motor_output(out, now);
+                }
+                event => {
+                    self.motor.cancel_dwell();
+                    self.events.push_back(event);
+                }
+            }
+        }
     }
 
-    fn key(&mut self, key: u16, pressed: bool, now: Instant) {
+    /// Runs the motor aids' deadlines: slow keys, mouse keys, dwell click.
+    fn tick_motor(&mut self) {
+        let now = Instant::now();
+        if !self.session_active || self.motor.deadline().is_none_or(|at| at > now) {
+            return;
+        }
+        let out = self.motor.tick(self.modifiers.leds().num_lock, now);
+        if !out.is_empty() {
+            self.last_activity = now;
+        }
+        self.filtered_output(out, now);
+    }
+
+    /// Output of a key or a deadline. Its clicks pass the filter like a
+    /// device's, so they end a latch too.
+    fn filtered_output(&mut self, out: Vec<motor::Output>, now: Instant) {
+        for output in out {
+            let out = match output {
+                motor::Output::Button(button, pressed) => self.motor.button(button, pressed),
+                output => vec![output],
+            };
+            self.motor_output(out, now);
+        }
+    }
+
+    fn motor_output(&mut self, out: Vec<motor::Output>, now: Instant) {
+        for output in out {
+            match output {
+                motor::Output::Key(key, pressed) => self.key(key, pressed, now),
+                motor::Output::Button(button, pressed) => self
+                    .events
+                    .push_back(InputEvent::PointerButton { button, pressed }),
+                motor::Output::Motion(dx, dy) => self.move_pointer((dx, dy), now),
+            }
+        }
+    }
+
+    fn move_pointer(&mut self, (dx, dy): (f64, f64), now: Instant) {
+        let speed = self.input_settings.pointer_speed;
+        let max_x = f64::from(self.output.width.saturating_sub(1));
+        let max_y = f64::from(self.output.height.saturating_sub(1));
+        self.pointer = (
+            (self.pointer.0 + dx * speed).clamp(0.0, max_x),
+            (self.pointer.1 + dy * speed).clamp(0.0, max_y),
+        );
+        self.events.push_back(InputEvent::PointerMotion {
+            x: self.pointer.0,
+            y: self.pointer.1,
+        });
+        // About 12 pixels at 1080p, more on denser screens.
+        let radius = (f64::from(self.output.height) / 90.0).max(10.0);
+        self.motor.moved(self.pointer, radius, now);
+    }
+
+    /// A key from a device, before the motor aids and modifier tracking.
+    fn device_key(&mut self, key: u16, pressed: bool, now: Instant) {
         // Remap before modifier tracking so a Caps Lock acting as Control
         // is a real Control for clients.
         let key = match (key, self.input_settings.caps_lock) {
@@ -846,6 +906,12 @@ impl DrmBackend {
             (KEY_CAPSLOCK, crate::desktop::CapsLockKey::Control) => KEY_LEFTCTRL,
             (key, _) => key,
         };
+        let num_lock = self.modifiers.leds().num_lock;
+        let out = self.motor.key(key, pressed, num_lock, now);
+        self.filtered_output(out, now);
+    }
+
+    fn key(&mut self, key: u16, pressed: bool, now: Instant) {
         if pressed
             && self.modifiers.control_alt()
             && let Some(vt) = vt_for_key(key)
@@ -1282,6 +1348,7 @@ impl Backend for DrmBackend {
                 self.rescan_devices();
             }
             self.read_input();
+            self.tick_motor();
             self.check_idle();
         }
         Ok(self.events.pop_front())
@@ -1313,9 +1380,18 @@ impl Backend for DrmBackend {
     }
 
     fn wake_timeout(&self) -> Option<Duration> {
-        let timeout = self.idle_blank?;
-        (self.session_active && !self.blanked)
-            .then(|| timeout.saturating_sub(self.last_activity.elapsed()))
+        if !self.session_active {
+            return None;
+        }
+        let blank = self
+            .idle_blank
+            .filter(|_| !self.blanked)
+            .map(|timeout| timeout.saturating_sub(self.last_activity.elapsed()));
+        let motor = self
+            .motor
+            .deadline()
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        blank.into_iter().chain(motor).min()
     }
 
     fn has_buffered_work(&self) -> bool {
@@ -1335,11 +1411,16 @@ impl Backend for DrmBackend {
     }
 
     fn configure_input(&mut self, settings: &crate::desktop::InputSettings) {
+        let released = self.motor.configure(settings.motor);
+        self.motor_output(released, Instant::now());
         let xkb_changed = settings.layout != self.input_settings.layout
             || settings.variant != self.input_settings.variant
             || settings.options != self.input_settings.options
             || settings.model != self.input_settings.model;
         if xkb_changed {
+            // The new keymap's state starts with nothing latched.
+            let released = self.motor.reset();
+            self.motor_output(released, Instant::now());
             match keymap::compile(&keymap::KeymapSpec {
                 layout: &settings.layout,
                 variant: &settings.variant,
