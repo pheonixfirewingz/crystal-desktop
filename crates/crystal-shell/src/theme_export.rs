@@ -2,17 +2,22 @@
 //!
 //! Crystal has no light or dark mode: the glass follows the wallpaper. Apps
 //! that only know light and dark get the side Crystal is on (smoked glass
-//! is dark), the accent colour, the pointer theme and size, and high
-//! contrast:
+//! is dark), the accent colour, the pointer theme and size, the text size,
+//! and high contrast:
 //!
 //! - **`org.freedesktop.impl.portal.Settings`** on the session bus
 //!   (`org.freedesktop.appearance`: `color-scheme`, `accent-color`,
 //!   `contrast`), which libadwaita, Qt 6, Firefox, Chromium, and Electron read
-//!   through `xdg-desktop-portal` and follow live, Flatpaks included.
+//!   through `xdg-desktop-portal` and follow live, Flatpaks included; and
+//!   GNOME's own `org.gnome.desktop.interface` (`cursor-theme`,
+//!   `cursor-size`, `text-scaling-factor`), which GTK reads the same way.
 //! - **Config files** for apps that read them at start-up: GTK 3/4
-//!   `settings.ini` (dark preference, cursor), a `crystal-colors.css`
+//!   `settings.ini` (dark preference, cursor, text size), a `crystal-colors.css`
 //!   imported from `gtk.css` (accent), `kdeglobals` (Qt/KDE colour scheme and
 //!   accent), and `~/.icons/default/index.theme` (the X cursor theme).
+//!
+//! Qt takes the sizes from its environment
+//! (`Config::toolkit_environment`).
 //!
 //! Files are rewritten only when what Crystal manages in them changed, and
 //! every other line in them is kept. The portal thread sleeps in `poll` on
@@ -24,6 +29,8 @@ use crystal_ui::dbus::Value;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub const APPEARANCE: &str = "org.freedesktop.appearance";
+pub const INTERFACE: &str = "org.gnome.desktop.interface";
 const MARKER: &str = "# Managed by Crystal (crystal-shell theme export).";
 
 /// What apps are told about Crystal's look.
@@ -35,6 +42,7 @@ pub struct Look {
     pub contrast: bool,
     pub cursor_theme: String,
     pub cursor_size: u32,
+    pub text_scale: f32,
 }
 
 impl Look {
@@ -44,11 +52,8 @@ impl Look {
             accent: tokens.accent & 0x00ff_ffff,
             contrast: config.preference("contrast", "off") == "on",
             cursor_theme: config.preference("cursor_theme", "Adwaita").to_owned(),
-            cursor_size: match config.preference("pointer_size", "Normal") {
-                "Large" => 32,
-                "Extra large" => 48,
-                _ => 24,
-            },
+            cursor_size: crystal_config::pointer_size(config.preference("pointer_size", "Normal")),
+            text_scale: crystal_config::text_scale(config.preference("text_size", "Default")),
         }
     }
 
@@ -67,16 +72,26 @@ impl Look {
         if luma > 150.0 { "#000000" } else { "#ffffff" }
     }
 
+    /// The text scale without the noise of widening it.
+    fn text_factor(&self) -> f64 {
+        (f64::from(self.text_scale) * 100.0).round() / 100.0
+    }
+
     fn hex(&self) -> String {
         format!("#{:06x}", self.accent)
     }
 
-    /// The portal's `org.freedesktop.appearance` values.
-    pub(crate) fn appearance(&self) -> Vec<(&'static str, Value)> {
+    /// The portal's settings: namespace, key, and value.
+    pub(crate) fn settings(&self) -> Vec<(&'static str, &'static str, Value)> {
         let (r, g, b) = self.rgb();
         vec![
-            ("color-scheme", Value::U32(if self.dark { 1 } else { 2 })),
             (
+                APPEARANCE,
+                "color-scheme",
+                Value::U32(if self.dark { 1 } else { 2 }),
+            ),
+            (
+                APPEARANCE,
                 "accent-color",
                 Value::Struct(vec![
                     Value::F64(f64::from(r) / 255.0),
@@ -84,7 +99,22 @@ impl Look {
                     Value::F64(f64::from(b) / 255.0),
                 ]),
             ),
-            ("contrast", Value::U32(u32::from(self.contrast))),
+            (APPEARANCE, "contrast", Value::U32(u32::from(self.contrast))),
+            (
+                INTERFACE,
+                "cursor-theme",
+                Value::Str(self.cursor_theme.clone()),
+            ),
+            (
+                INTERFACE,
+                "cursor-size",
+                Value::I32(self.cursor_size as i32),
+            ),
+            (
+                INTERFACE,
+                "text-scaling-factor",
+                Value::F64(self.text_factor()),
+            ),
         ]
     }
 }
@@ -200,6 +230,11 @@ pub fn export_files(look: &Look) -> io::Result<()> {
                 ),
                 ("gtk-cursor-theme-name", look.cursor_theme.clone()),
                 ("gtk-cursor-theme-size", look.cursor_size.to_string()),
+                // 1024ths of a dot per inch.
+                (
+                    "gtk-xft-dpi",
+                    format!("{:.0}", 96.0 * 1024.0 * look.text_factor()),
+                ),
             ],
         );
         write_if_changed(&settings, &updated)?;
@@ -261,7 +296,6 @@ pub fn wants(namespaces: &[String], namespace: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const APPEARANCE: &str = "org.freedesktop.appearance";
 
     #[test]
     fn edits_ini_sections_in_place() {
@@ -302,14 +336,17 @@ mod tests {
             accent: 0xff_0000,
             contrast: false,
             cursor_theme: "Adwaita".into(),
-            cursor_size: 24,
+            cursor_size: 48,
+            text_scale: 1.15,
         };
-        let appearance = look.appearance();
-        assert_eq!(appearance[0], ("color-scheme", Value::U32(1)));
+        let settings = look.settings();
+        assert_eq!(settings[0], (APPEARANCE, "color-scheme", Value::U32(1)));
         assert_eq!(
-            appearance[1].1,
+            settings[1].2,
             Value::Struct(vec![Value::F64(1.0), Value::F64(0.0), Value::F64(0.0)])
         );
+        assert!(settings.contains(&(INTERFACE, "cursor-size", Value::I32(48))));
+        assert!(settings.contains(&(INTERFACE, "text-scaling-factor", Value::F64(1.15))));
         assert_eq!(look.on_accent(), "#ffffff");
         assert!(wants(&[], APPEARANCE));
         assert!(wants(&["org.freedesktop.*".into()], APPEARANCE));

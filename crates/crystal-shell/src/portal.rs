@@ -4,7 +4,8 @@
 //! one poll thread (blocking in `crystal_sys::poll::wait` with `None` while
 //! idle — zero idle wakeups):
 //!
-//! - `org.freedesktop.impl.portal.Settings` (colour scheme, accent, contrast)
+//! - `org.freedesktop.impl.portal.Settings` (colour scheme, accent, contrast,
+//!   pointer and text size)
 //! - `org.freedesktop.impl.portal.FileChooser` (native `FileChooser` modal)
 //! - `org.freedesktop.impl.portal.OpenURI` (Lattice for folders, `xdg-open` for URIs/files)
 //! - `org.freedesktop.impl.portal.Notification` (Crystal banner & centre)
@@ -22,7 +23,7 @@
 //! GeoClue and PipeWire itself and asks the user through `Access`.
 
 use crate::print::{PrintDialog, PrintMsg, PrintOutcome, PrintRequest, PrintSettings};
-use crate::theme_export::{Look, wants};
+use crate::theme_export::{APPEARANCE, INTERFACE, Look, wants};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
@@ -69,8 +70,6 @@ const MAX_PRINT_TOKENS: usize = 16;
 const MAX_PENDING_SECRETS: usize = 8;
 const IFACE_REQUEST: &str = "org.freedesktop.impl.portal.Request";
 const IFACE_SESSION: &str = "org.freedesktop.impl.portal.Session";
-
-const APPEARANCE: &str = "org.freedesktop.appearance";
 
 /// Portal response codes per the XDG Desktop Portal specification.
 const RESPONSE_OK: u32 = 0;
@@ -881,17 +880,18 @@ fn run_portal_loop(
             if let Some(look) = &current_look
                 && sent_look.as_ref() != Some(look)
             {
-                let old = sent_look.as_ref().map(Look::appearance).unwrap_or_default();
-                for (key, value) in look.appearance() {
-                    if old.iter().any(|(k, v)| *k == key && *v == value) {
+                let old = sent_look.as_ref().map(Look::settings).unwrap_or_default();
+                for setting in look.settings() {
+                    if old.contains(&setting) {
                         continue;
                     }
+                    let (namespace, key, value) = setting;
                     let _ = bus.signal(
                         PORTAL_PATH,
                         IFACE_SETTINGS,
                         "SettingChanged",
                         &[
-                            Value::str(APPEARANCE),
+                            Value::str(namespace),
                             Value::str(key),
                             Value::variant(value),
                         ],
@@ -915,6 +915,7 @@ fn run_portal_loop(
                 contrast: false,
                 cursor_theme: "Adwaita".into(),
                 cursor_size: 24,
+                text_scale: 1.0,
             });
             for (message, fds) in messages {
                 if message.kind == Some(Kind::Call) {
@@ -1233,8 +1234,16 @@ fn handle_call(
                 })
                 .unwrap_or_default();
             let mut entries = Vec::new();
-            if wants(&namespaces, APPEARANCE) {
-                entries.push((Value::str(APPEARANCE), Value::properties(look.appearance())));
+            for namespace in [APPEARANCE, INTERFACE] {
+                if wants(&namespaces, namespace) {
+                    let values: Vec<_> = look
+                        .settings()
+                        .into_iter()
+                        .filter(|(group, ..)| *group == namespace)
+                        .map(|(_, key, value)| (key, value))
+                        .collect();
+                    entries.push((Value::str(namespace), Value::properties(values)));
+                }
             }
             bus.reply(
                 call,
@@ -1249,11 +1258,11 @@ fn handle_call(
             let namespace = call.args.first().and_then(Value::as_str).unwrap_or("");
             let key = call.args.get(1).and_then(Value::as_str).unwrap_or("");
             match look
-                .appearance()
+                .settings()
                 .into_iter()
-                .find(|(name, _)| namespace == APPEARANCE && *name == key)
+                .find(|(group, name, _)| namespace == *group && *name == key)
             {
-                Some((_, value)) => {
+                Some((.., value)) => {
                     let wrapped = if call.member == "ReadOne" {
                         Value::variant(value)
                     } else {

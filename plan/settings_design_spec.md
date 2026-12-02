@@ -204,9 +204,16 @@ and where it matters, how the setting saves energy.
 ### Accessibility
 - **Text size** (Default, Large, Larger), **Bold text**, **Increase
   contrast**.
+- **Magnifier** (Off, Full screen, Lens), **Magnification** (1.5×, 2×, 3×,
+  4×, 6×, 8×), and **Colour filter** (Off, Greyscale, Inverted, Greyscale
+  inverted, and corrections for red-, green-, and blue-weak sight). Super+=
+  and Super+- step the magnification for the session. See
+  `ui_design_spec.md`, "Magnifier and colour filter".
 - **Reduce transparency** (turns frosted glass off) and **Reduce motion**
   (turns animations off). Both are the inverse of the Appearance switches
   and also save energy.
+- **Text size** and **Pointer size** also reach other apps
+  (`ui_design_spec.md`, "Other apps' look").
 - **Pointer size**, **Flash the screen for alerts** (the visual bell),
   **Screen reader**.
 - **Sticky keys** (a tapped Shift, Ctrl, Alt, or Super holds for the next

@@ -77,11 +77,6 @@ items are removed; history lives in git.
   - `crystal-session` forces `NO_AT_BRIDGE=1`. Bridge to or run beside
     AT-SPI2 so Orca and other screen readers work with GTK, Qt, Firefox,
     Chromium, and Electron apps alongside `crystal_a11y_v1`.
-- [ ] **Vision aids**
-  - Compositor-level magnifier and full-screen zoom.
-  - Colour filters (colour-blindness correction, greyscale, inversion).
-  - Larger cursor and text size options that apply to third-party toolkits
-    (GTK/Qt settings via the portal).
 
 ---
 

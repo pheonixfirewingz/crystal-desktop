@@ -228,6 +228,17 @@ impl GammaRamp {
     /// Light). The ramp acts on encoded values, so the gains are taken to
     /// the display's 2.2 encoding power.
     pub fn new(size: usize, calibration: Option<&Vcgt>, gains: [f64; 3]) -> Self {
+        Self::with_inversion(size, calibration, gains, false)
+    }
+
+    /// [`Self::new`], with the picture inverted first (see
+    /// [`ColorFilter::inverts`]).
+    pub fn with_inversion(
+        size: usize,
+        calibration: Option<&Vcgt>,
+        gains: [f64; 3],
+        invert: bool,
+    ) -> Self {
         let encoded = gains.map(|gain| gain.clamp(0.0, 1.0).powf(1.0 / 2.2));
         let curve = |channel: usize| -> Vec<u16> {
             (0..size)
@@ -237,6 +248,7 @@ impl GammaRamp {
                     } else {
                         0.0
                     };
+                    let x = if invert { 1.0 - x } else { x };
                     let calibrated = calibration.map_or(x, |vcgt| vcgt.eval(channel, x));
                     (calibrated.clamp(0.0, 1.0) * encoded[channel] * 65535.0).round() as u16
                 })
@@ -252,6 +264,101 @@ impl GammaRamp {
     /// Passes every value through unchanged.
     pub fn is_identity(&self) -> bool {
         *self == Self::new(self.red.len(), None, [1.0; 3])
+    }
+}
+
+/// A screen-wide colour filter (Refract › Accessibility). It acts on
+/// encoded sRGB values: [`Self::matrix`], then inversion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorFilter {
+    #[default]
+    Off,
+    Greyscale,
+    Inverted,
+    InvertedGreyscale,
+    /// Correction for red-weak sight.
+    Protanopia,
+    /// Correction for green-weak sight.
+    Deuteranopia,
+    /// Correction for blue-weak sight.
+    Tritanopia,
+}
+
+impl ColorFilter {
+    /// Rows give red, green, and blue out of red, green, and blue in.
+    ///
+    /// The corrections shift what the eye misses (the difference from the
+    /// simulated view of Machado et al. 2009) into channels it can see.
+    /// Greys are kept.
+    pub fn matrix(self) -> [[f64; 3]; 3] {
+        const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
+        const TO_GREEN_BLUE: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [0.7, 1.0, 0.0], [0.7, 0.0, 1.0]];
+        const TO_RED_GREEN: [[f64; 3]; 3] = [[1.0, 0.0, 0.7], [0.0, 1.0, 0.7], [0.0, 0.0, 0.0]];
+        let correct = |seen: [[f64; 3]; 3], shift: [[f64; 3]; 3]| {
+            let missed: [[f64; 3]; 3] = std::array::from_fn(|row| {
+                std::array::from_fn(|column| IDENTITY[row][column] - seen[row][column])
+            });
+            let shifted = mul(shift, missed);
+            std::array::from_fn(|row| {
+                std::array::from_fn(|column| IDENTITY[row][column] + shifted[row][column])
+            })
+        };
+        match self {
+            Self::Off | Self::Inverted => IDENTITY,
+            Self::Greyscale | Self::InvertedGreyscale => [LUMA; 3],
+            Self::Protanopia => correct(
+                [
+                    [0.152286, 1.052583, -0.204868],
+                    [0.114503, 0.786281, 0.099216],
+                    [-0.003882, -0.048116, 1.051998],
+                ],
+                TO_GREEN_BLUE,
+            ),
+            Self::Deuteranopia => correct(
+                [
+                    [0.367322, 0.860646, -0.227968],
+                    [0.280085, 0.672501, 0.047413],
+                    [-0.011820, 0.042940, 0.968881],
+                ],
+                TO_GREEN_BLUE,
+            ),
+            Self::Tritanopia => correct(
+                [
+                    [1.255528, -0.076749, -0.178779],
+                    [-0.078411, 0.930809, 0.147602],
+                    [0.004733, 0.691367, 0.303900],
+                ],
+                TO_RED_GREEN,
+            ),
+        }
+    }
+
+    /// Whether the result of [`Self::matrix`] is inverted.
+    pub fn inverts(self) -> bool {
+        matches!(self, Self::Inverted | Self::InvertedGreyscale)
+    }
+
+    /// Filters `pixels` (premultiplied ARGB) in place.
+    pub fn apply(self, pixels: &mut [u32]) {
+        if self == Self::Off {
+            return;
+        }
+        // 12-bit fixed point; the rows sum to one, so no overflow.
+        let matrix = self
+            .matrix()
+            .map(|row| row.map(|value| (value * 4096.0).round() as i32));
+        let invert = self.inverts();
+        for pixel in pixels {
+            let alpha = (*pixel >> 24) as i32;
+            let channels = [16, 8, 0].map(|shift| ((*pixel >> shift) & 255) as i32);
+            let [r, g, b] = matrix.map(|row| {
+                let sum = row[0] * channels[0] + row[1] * channels[1] + row[2] * channels[2];
+                let value = ((sum + 2048) >> 12).clamp(0, alpha);
+                (if invert { alpha - value } else { value }) as u32
+            });
+            *pixel = (*pixel & 0xff00_0000) | (r << 16) | (g << 8) | b;
+        }
     }
 }
 
@@ -753,6 +860,43 @@ mod tests {
         assert_eq!(calibrated.red, vec![0, 16384, 32768]);
         assert_eq!(calibrated.green, vec![0, 32768, 65535]);
         assert_eq!(calibrated.blue, vec![0, 16384, 65535]);
+        let inverted = GammaRamp::with_inversion(3, None, [1.0; 3], true);
+        assert_eq!(inverted.red, vec![65535, 32768, 0]);
+    }
+
+    #[test]
+    fn colour_filters_keep_greys_and_change_colours() {
+        let filtered = |filter: ColorFilter, pixel: u32| {
+            let mut pixels = [pixel];
+            filter.apply(&mut pixels);
+            pixels[0]
+        };
+        assert_eq!(filtered(ColorFilter::Off, 0xff12_3456), 0xff12_3456);
+        assert_eq!(filtered(ColorFilter::Inverted, 0xff12_3456), 0xffed_cba9);
+        assert_eq!(filtered(ColorFilter::Greyscale, 0xffff_0000), 0xff36_3636);
+        assert_eq!(
+            filtered(ColorFilter::InvertedGreyscale, 0xffff_ffff),
+            0xff00_0000
+        );
+        // Premultiplied: transparent stays transparent.
+        assert_eq!(filtered(ColorFilter::Inverted, 0), 0);
+        assert_eq!(filtered(ColorFilter::Inverted, 0x8000_0000), 0x8080_8080);
+        for filter in [
+            ColorFilter::Protanopia,
+            ColorFilter::Deuteranopia,
+            ColorFilter::Tritanopia,
+        ] {
+            for grey in [0xff00_0000, 0xff80_8080, 0xffff_ffff] {
+                assert_eq!(filtered(filter, grey), grey, "{filter:?}");
+            }
+        }
+        // Red and green of one brightness, which red-green colour-blind
+        // sight confuses, differ in blue afterwards.
+        for filter in [ColorFilter::Protanopia, ColorFilter::Deuteranopia] {
+            let red = filtered(filter, 0xffc0_4040) & 255;
+            let green = filtered(filter, 0xff40_8040) & 255;
+            assert!(red.abs_diff(green) > 24, "{filter:?}: {red} {green}");
+        }
     }
 
     /// A small v2 display profile: sRGB colorants, gamma 2.2, a vcgt table.

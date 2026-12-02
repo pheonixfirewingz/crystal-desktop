@@ -577,6 +577,14 @@ accent: live through `org.freedesktop.portal.Settings` (`color-scheme`,
 GTK 3/4 `settings.ini` and a `crystal-colors.css` imported from
 `gtk.css`, `kdeglobals`, and the X cursor theme (`~/.icons/default`).
 
+The pointer and text sizes (Refract › Accessibility) go the same way: live
+as `org.gnome.desktop.interface` (`cursor-theme`, `cursor-size`,
+`text-scaling-factor`) on the portal, and at start-up in `settings.ini`
+(`gtk-cursor-theme-size`, `gtk-xft-dpi`). Qt and X11 apps read no such
+setting, so apps started from then on get `XCURSOR_SIZE` and `QT_FONT_DPI`
+when the size is not the default. Crystal's own pointer follows the size at
+once.
+
 ## Window management
 
 ### Two layouts, one switch
@@ -791,6 +799,7 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+D | Show desktop (also via right-edge taskbar strip) | Windows |
 | Super+P | Toggle always on top | Crystal |
 | Super+Shift+P | Toggle Picture-in-Picture | Crystal |
+| Super+= / Super+- | Magnifier: zoom in, zoom out | Windows |
 | Super+Ctrl+1…4 | Snap to top-left, top-right, bottom-left, bottom-right quarter | Crystal |
 | Esc | Close the open panel | — |
 
@@ -1232,6 +1241,30 @@ Refract › Displays sets these, and the compositor applies them live.
   The software renderer offers only sRGB and gamma 2.2. ICC surface
   descriptions are not offered.
 
+### Magnifier and colour filter
+
+Refract › Accessibility sets both, and the compositor applies them live.
+
+- **Full screen** zooms the whole screen around the pointer: the point under
+  it stays in place, and the view reaches each screen edge as the pointer
+  does. **Lens** enlarges a 480×300 rectangle (at most half the screen)
+  centred on the pointer, framed in 2px of `accent`. Input needs no mapping,
+  and neither animates. Both work on the lock screen.
+- Windows are composed at their own size into one extra buffer; a last pass
+  copies the changed part to the screen, enlarged and filtered. Moving the
+  view runs only that pass. While both are off, the buffer and the pass do
+  not exist. Direct scan-out is off while they run.
+- **Colour filters** are a matrix on sRGB values, then an inversion for the
+  inverted ones. The corrections shift what the eye misses (Machado et al.
+  2009) into channels it sees. Where the display can (a CRTC with a gamma
+  table and colour matrix, in SDR), it filters by itself: matrix in `CTM`,
+  inversion in the gamma table, at no cost per frame and with direct
+  scan-out still on. Otherwise (HDR, nested sessions, or a driver that
+  refuses) the last pass filters.
+- The cursor plane's image is enlarged and filtered with the rest. A pointer
+  too large for the plane is drawn into frames until it fits again.
+- Captures, recordings, and screen shares show the desktop without either.
+
 ### Wayland protocols
 
 Clients may use `wl_shm` or, with Vulkan, `zwp_linux_dmabuf_v1`. Beyond the
@@ -1309,7 +1342,7 @@ which renderer runs them (`crystal-comp/src/paint.rs`).
   fence is polled with the other descriptors, never waited on. An idle
   desktop submits nothing.
 - **Pointer.** The DRM cursor plane shows the pointer, so motion alone
-  redraws nothing.
+  redraws nothing (with the magnifier on, only its last pass).
 - **Client GPU buffers.** With Vulkan, `zwp_linux_dmabuf_v1` (version 4
   feedback) is offered. Client dma-bufs are imported once per buffer and
   sampled in place. The compositor's GPU waits on the client's fence, so

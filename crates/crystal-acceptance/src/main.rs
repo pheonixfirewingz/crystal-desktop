@@ -401,6 +401,8 @@ fn session(temporary: &Path, size: (u32, u32), wallpaper: &str) -> io::Result<Co
         ])
         .env("HOME", temporary.join("home"))
         .env("XDG_CONFIG_HOME", config_home)
+        // The host's login programs are not under test and outlive the session.
+        .env("CRYSTAL_NO_AUTOSTART", "1")
         .env("XDG_DATA_HOME", temporary.join("data"))
         .env("LC_ALL", "C.UTF-8")
         .env("TZ", "UTC")

@@ -1,7 +1,9 @@
 use crate::lock::LockView;
 use crate::paint::{Mask, Painter, hash};
 use crate::phone::{self, SwitcherScene};
+use crate::view::{Magnifier, ScreenView};
 use crate::wm::OsdKind;
+use crystal_renderer::color::ColorFilter;
 use crystal_renderer::icon::CursorShape;
 use crystal_renderer::{
     BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassKind,
@@ -167,6 +169,9 @@ pub struct OutputColor {
     /// Send an HDR signal (when the display and renderer can), with SDR
     /// white at this luminance in cd/m².
     pub hdr_sdr_white: Option<u32>,
+    /// The screen-wide colour filter, for a display that can apply it
+    /// itself ([`Backend::filters_color`]).
+    pub filter: ColorFilter,
 }
 
 impl Default for OutputColor {
@@ -175,6 +180,7 @@ impl Default for OutputColor {
             gains: [1.0; 3],
             calibration: None,
             hdr_sdr_white: None,
+            filter: ColorFilter::Off,
         }
     }
 }
@@ -358,6 +364,18 @@ pub struct DesktopState {
     cursor_shape: CursorShape,
     /// `cursor_shape` changed since the cursor plane image was drawn.
     cursor_shape_changed: bool,
+    /// The user's pointer size, relative to the normal one.
+    pointer_scale: f32,
+    magnifier: Magnifier,
+    /// The colour filter the composed frame goes through.
+    filter: ColorFilter,
+    /// What the last frame showed of the scene.
+    shown_view: ScreenView,
+    /// The composed frame while the software renderer shows it through a
+    /// view; empty otherwise.
+    scene: Vec<u32>,
+    /// Frames that composed something (not only moved the view).
+    scene_frames: u64,
     /// Pixels composed by the last frame.
     last_damaged_pixels: u64,
     blur_enabled: bool,
@@ -416,10 +434,71 @@ pub struct DebugSnapshot {
 }
 
 impl DesktopState {
-    /// Frames rendered so far; a capture skips the copy when it has not
-    /// moved since the asker's last frame.
+    /// Frames whose content changed so far; a capture skips the copy when
+    /// it has not moved since the asker's last frame. Moving the magnifier
+    /// changes nothing a capture shows.
     pub fn frame_count(&self) -> u64 {
-        self.frames
+        self.scene_frames
+    }
+
+    /// The composed frame, without the magnifier and colour filter: what a
+    /// capture records.
+    pub fn captured<'a, B: Backend>(&'a self, backend: &'a mut B) -> &'a [u32] {
+        if self.scene.is_empty() {
+            backend.framebuffer()
+        } else {
+            &self.scene
+        }
+    }
+
+    /// Changes the magnifier (its settings, or a zoom shortcut).
+    pub fn update_magnifier(&mut self, change: impl FnOnce(&mut Magnifier)) {
+        let before = self.magnifier.zoom();
+        change(&mut self.magnifier);
+        if self.magnifier.zoom() != before {
+            self.cursor_shape_changed = true;
+        }
+    }
+
+    /// The colour filter frames go through (a display that filters by
+    /// itself needs none here).
+    pub fn set_color_filter(&mut self, filter: ColorFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.cursor_shape_changed = true;
+        }
+    }
+
+    /// The pointer's size relative to the normal one.
+    pub fn set_pointer_scale(&mut self, scale: f32) {
+        if self.pointer_scale != scale {
+            let drawn = self.hardware_cursor != Some(true);
+            if drawn {
+                self.damage_cursor();
+            }
+            self.pointer_scale = scale;
+            if drawn {
+                self.damage_cursor();
+            }
+            self.cursor_shape_changed = true;
+        }
+    }
+
+    /// What the next frame shows of the scene.
+    fn view(&self) -> ScreenView {
+        ScreenView::new(
+            &self.magnifier,
+            self.filter,
+            (self.pointer_x, self.pointer_y),
+            self.output_size,
+            self.scale_factor(),
+            self.tokens.accent,
+        )
+    }
+
+    /// The scale the pointer is drawn at into frames.
+    fn cursor_scale(&self) -> f32 {
+        self.scale_factor() * self.pointer_scale
     }
 
     pub fn new(width: u32, height: u32) -> Self {
@@ -436,6 +515,12 @@ impl DesktopState {
             cursor_moved: true,
             cursor_shape: CursorShape::Arrow,
             cursor_shape_changed: false,
+            pointer_scale: 1.0,
+            magnifier: Magnifier::default(),
+            filter: ColorFilter::Off,
+            shown_view: ScreenView::default(),
+            scene: Vec::new(),
+            scene_frames: 0,
             last_damaged_pixels: 0,
             blur_enabled: true,
             blur_radius: Theme::BLUR_RADIUS,
@@ -563,7 +648,7 @@ impl DesktopState {
         if self.output_size != (width, height) || scale_changed {
             self.output_size = (width, height);
             self.output_scale_120 = scale_120;
-            if scale_changed && self.hardware_cursor == Some(true) {
+            if scale_changed {
                 self.cursor_shape_changed = true;
             }
             self.blur_cache.clear();
@@ -638,7 +723,7 @@ impl DesktopState {
     }
 
     pub fn has_pending_damage(&self) -> bool {
-        !self.pending_damage.is_empty()
+        !self.pending_damage.is_empty() || self.view() != self.shown_view
     }
     pub fn blur_cache_hits(&self) -> u64 {
         self.blur_cache.hits()
@@ -864,9 +949,9 @@ impl DesktopState {
         if self.cursor_shape == shape {
             return;
         }
+        self.cursor_shape_changed = true;
         if self.hardware_cursor == Some(true) {
             self.cursor_shape = shape;
-            self.cursor_shape_changed = true;
         } else {
             self.damage_cursor();
             self.cursor_shape = shape;
@@ -878,7 +963,7 @@ impl DesktopState {
         self.pending_damage.push(icon::pointer_bounds(
             self.pointer_x as i32,
             self.pointer_y as i32,
-            self.scale_factor(),
+            self.cursor_scale(),
             self.cursor_shape,
         ));
     }
@@ -1069,7 +1154,8 @@ impl DesktopState {
                 height: h.min(132),
             });
         }
-        if self.pending_damage.is_empty() {
+        let view = self.view();
+        if self.pending_damage.is_empty() && view == self.shown_view {
             return Ok(false);
         }
         let now = Instant::now();
@@ -1080,6 +1166,8 @@ impl DesktopState {
             let timestamp = backend.monotonic();
             if backend.try_direct_scanout(&buffer, timestamp)? {
                 self.pending_damage.clear();
+                self.shown_view = view;
+                self.scene_frames += 1;
                 self.last_damaged_pixels = 0;
                 if self.frame_stats {
                     let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
@@ -1094,6 +1182,12 @@ impl DesktopState {
                 return Ok(true);
             }
         }
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
         let live_blur_regions = self.collect_live_blur_regions();
         let damage = coalesce_damage(std::mem::take(&mut self.pending_damage), w, h);
         let buffer_age = backend.buffer_age();
@@ -1125,19 +1219,38 @@ impl DesktopState {
             })
             .unwrap_or_default();
         let compose_started = Instant::now();
-        let mut painter = backend.painter();
+        // The software renderer draws the view from the scene itself.
+        let mut scene = std::mem::take(&mut self.scene);
+        let scene_length = w as usize * h as usize;
+        let mut damage = damage;
+        if view.is_identity() || !backend.painter().is_software() {
+            if !scene.is_empty() {
+                scene = Vec::new();
+                damage = vec![full];
+            }
+        } else if scene.len() != scene_length {
+            scene = vec![0; scene_length];
+            damage = vec![full];
+        }
+        let mut painter = if scene.is_empty() {
+            backend.painter()
+        } else {
+            Painter::Software(Canvas::new(&mut scene, w, h))
+        };
+        let prepared = painter.set_view(view).and_then(|()| {
+            painter.prepare(&damage, &self.layers, &self.glass_cache, &switcher_dmabufs)
+        });
         // A GPU target may have missed earlier frames (buffer age).
-        let damage =
-            match painter.prepare(&damage, &self.layers, &self.glass_cache, &switcher_dmabufs) {
-                Ok(Some(grown)) => coalesce_damage(grown, w, h),
-                Ok(None) => damage,
-                Err(error) => {
-                    drop(painter);
-                    backend.renderer_failed(error)?;
-                    self.invalidate_full();
-                    return Ok(false);
-                }
-            };
+        let damage = match prepared {
+            Ok(Some(grown)) => coalesce_damage(grown, w, h),
+            Ok(None) => damage,
+            Err(error) => {
+                drop(painter);
+                backend.renderer_failed(error)?;
+                self.invalidate_full();
+                return Ok(false);
+            }
+        };
         let partial = painter.is_software();
         let blur_cache = &self.blur_cache;
         let radius = self.effective_blur_radius();
@@ -1156,12 +1269,6 @@ impl DesktopState {
             .map(|rect| u64::from(rect.width) * u64::from(rect.height))
             .sum::<u64>();
         self.last_damaged_pixels = damaged_pixels;
-        let full = Rect {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        };
         painter.set_clip(full);
         let title_size = self.scale_u32(u32::from(TITLE_SIZE)).max(1) as u16;
         let osd_size = self.scale_u32(14).max(1) as u16;
@@ -1278,7 +1385,20 @@ impl DesktopState {
         let text_time = compose_started.elapsed() - compose_time;
         let timestamp = backend.monotonic();
         let present_started = Instant::now();
-        backend.present(&damage, timestamp)?;
+        if scene.is_empty() {
+            backend.present(&damage, timestamp)?;
+        } else {
+            // The first frame through a view redraws the whole screen (the
+            // scene was new, so it is all damage).
+            let mut shown = view.output_damage(&damage, (w, h));
+            shown.extend(view.change_damage(&self.shown_view, (w, h)));
+            let shown = coalesce_damage(shown, w, h);
+            view.draw(&scene, backend.framebuffer(), (w, h), &shown);
+            backend.present(&shown, timestamp)?;
+        }
+        self.scene = scene;
+        self.shown_view = view;
+        self.scene_frames += u64::from(!damage.is_empty());
         if self.frame_stats {
             let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
             eprintln!(
@@ -1308,22 +1428,24 @@ impl DesktopState {
         Ok(true)
     }
 
-    /// Hands the pointer to the backend's cursor plane once, then keeps the
+    /// Hands the pointer to the backend's cursor plane, then keeps the
     /// plane on the pointer. Plane moves need no frame, so they happen even
-    /// while a page flip is pending.
+    /// while a page flip is pending. A pointer too large for the plane is
+    /// drawn into frames until it fits again.
     pub fn sync_cursor_plane<B: Backend>(&mut self, backend: &mut B) {
-        let scale = self.scale_factor();
-        if self.hardware_cursor.is_none() {
-            let plane = upload_cursor_image(backend, self.cursor_shape, scale);
-            self.hardware_cursor = Some(plane);
-            self.cursor_shape_changed = false;
-            if plane {
-                // Frames drawn so far may contain the software cursor.
+        if self.hardware_cursor.is_none() || self.cursor_shape_changed {
+            // The plane lies over the view, so its image is enlarged and
+            // filtered here.
+            let scale = self.cursor_scale() * self.magnifier.zoom() as f32;
+            let plane = upload_cursor_image(backend, self.cursor_shape, scale, self.filter);
+            if self.hardware_cursor != Some(plane) {
+                // Frames may contain the software cursor, or lack it now.
                 self.damage_cursor();
+                if self.hardware_cursor == Some(true) {
+                    hide_cursor_plane(backend);
+                }
+                self.hardware_cursor = Some(plane);
             }
-        } else if self.cursor_shape_changed && self.hardware_cursor == Some(true) {
-            // A shape that does not fit the plane keeps the old image.
-            upload_cursor_image(backend, self.cursor_shape, scale);
             self.cursor_shape_changed = false;
             // The hotspot moved with the image.
             self.cursor_moved = true;
@@ -1350,6 +1472,7 @@ impl DesktopState {
             || self.damage_overlay
             || self.transition_veil > 0
             || self.bell_flash
+            || !self.view().is_identity()
         {
             return None;
         }
@@ -2087,11 +2210,11 @@ impl DesktopState {
         }
         let (x, y) = (self.pointer_x as i32, self.pointer_y as i32);
         let shape = self.cursor_shape;
-        let scale = self.scale_factor();
+        let scale = self.cursor_scale();
         let bounds = icon::pointer_bounds(x, y, scale, shape);
         painter.patch(
             bounds,
-            hash(&("cursor", shape, self.output_scale_120)),
+            hash(&("cursor", shape, scale.to_bits())),
             &mut |canvas, dx, dy| {
                 icon::pointer(canvas, x + dx, y + dy, scale, shape);
             },
@@ -2101,7 +2224,12 @@ impl DesktopState {
 
 /// Draws `shape` into the backend's cursor plane. `false` when the backend
 /// has no plane or the image does not fit it.
-fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape, scale: f32) -> bool {
+fn upload_cursor_image<B: Backend>(
+    backend: &mut B,
+    shape: CursorShape,
+    scale: f32,
+    filter: ColorFilter,
+) -> bool {
     let Some((width, height)) = backend.cursor_plane() else {
         return false;
     };
@@ -2123,7 +2251,15 @@ fn upload_cursor_image<B: Backend>(backend: &mut B, shape: CursorShape, scale: f
         scale,
         shape,
     );
+    filter.apply(&mut image);
     backend.set_cursor_image(&image, (hx, hy)).is_ok()
+}
+
+fn hide_cursor_plane<B: Backend>(backend: &mut B) {
+    if let Some((width, height)) = backend.cursor_plane() {
+        let clear = vec![0; width as usize * height as usize];
+        let _ = backend.set_cursor_image(&clear, (0, 0));
+    }
 }
 
 impl DesktopState {
@@ -3488,6 +3624,11 @@ pub trait Backend {
     /// Applies Night Light, the display's calibration, and HDR. Backends
     /// that cannot (nested, headless) ignore it: the host does its own.
     fn set_color(&mut self, _color: &OutputColor) {}
+    /// The display applies [`OutputColor::filter`] itself, to everything it
+    /// shows, so frames need no filtering.
+    fn filters_color(&self) -> bool {
+        false
+    }
     /// What the output can show and is showing.
     fn color_info(&self) -> OutputColorInfo {
         OutputColorInfo::default()
@@ -5446,6 +5587,95 @@ mod tests {
         // Nothing changed: no frame.
         desktop.set_bell_flash(false);
         assert!(!desktop.render(&mut backend).unwrap());
+    }
+
+    fn magnifier_config(mode: &str) -> crystal_config::Config {
+        let mut config = crystal_config::Config::default();
+        config.preferences.insert("magnifier".into(), mode.into());
+        config
+    }
+
+    #[test]
+    fn the_magnifier_moves_without_composing_and_captures_stay_plain() {
+        let (w, h) = (640, 400);
+        let mut plain_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut plain = DesktopState::new(w, h);
+        plain.set_layers(scene());
+        assert!(plain.render(&mut plain_backend).unwrap());
+
+        let mut backend = HeadlessBackend::new(w, h).unwrap();
+        let mut desktop = DesktopState::new(w, h);
+        desktop.set_layers(scene());
+        assert!(desktop.render(&mut backend).unwrap());
+        desktop.update_magnifier(|m| m.configure(&magnifier_config("Full screen")));
+        assert!(desktop.has_pending_damage());
+        assert!(desktop.render(&mut backend).unwrap());
+        assert!(backend.framebuffer() != plain_backend.framebuffer());
+        assert!(desktop.captured(&mut backend) == plain_backend.framebuffer());
+        assert!(!desktop.render(&mut backend).unwrap());
+
+        // With the cursor on a plane, panning composes nothing.
+        desktop.hardware_cursor = Some(true);
+        let composed = desktop.frame_count();
+        desktop.handle_input(InputEvent::PointerMotion { x: 5.0, y: 5.0 });
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(desktop.frame_count(), composed);
+        assert_eq!(desktop.last_damaged_pixels(), 0);
+        desktop.hardware_cursor = Some(false);
+
+        // Off: the extra buffer goes and the screen is as composed.
+        desktop.handle_input(InputEvent::PointerMotion {
+            x: f64::from(w) / 2.0,
+            y: f64::from(h) / 2.0,
+        });
+        desktop.update_magnifier(|m| m.configure(&magnifier_config("Off")));
+        assert!(desktop.render(&mut backend).unwrap());
+        assert!(desktop.scene.is_empty());
+        assert!(backend.framebuffer() == plain_backend.framebuffer());
+    }
+
+    #[test]
+    fn the_colour_filter_changes_the_screen_but_not_captures() {
+        let mut backend = HeadlessBackend::new(64, 64).unwrap();
+        let mut desktop = DesktopState::new(64, 64);
+        desktop.set_layers(vec![solid_wallpaper(64, 64, 0xff80_a0c0)]);
+        desktop.set_color_filter(ColorFilter::Inverted);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff7f_5f3f);
+        assert_eq!(desktop.captured(&mut backend)[0], 0xff80_a0c0);
+        desktop.set_color_filter(ColorFilter::Off);
+        assert!(desktop.render(&mut backend).unwrap());
+        assert_eq!(backend.framebuffer()[0], 0xff80_a0c0);
+    }
+
+    #[test]
+    fn a_pointer_too_large_for_the_plane_is_drawn_into_frames() {
+        let mut backend = PlaneBackend {
+            inner: HeadlessBackend::new(200, 200).unwrap(),
+            image: None,
+            moves: Vec::new(),
+        };
+        let mut desktop = DesktopState::new(200, 200);
+        desktop.set_layers(vec![solid_wallpaper(200, 200, 0xff80_a0c0)]);
+        desktop.render(&mut backend).unwrap();
+        assert_eq!(desktop.hardware_cursor, Some(true));
+        desktop.set_pointer_scale(2.0);
+        desktop.update_magnifier(|m| m.configure(&magnifier_config("Lens")));
+        for _ in 0..4 {
+            desktop.update_magnifier(|m| m.step(true));
+        }
+        desktop.render(&mut backend).unwrap();
+        assert_eq!(desktop.hardware_cursor, Some(false));
+        desktop.update_magnifier(|m| m.configure(&magnifier_config("Off")));
+        desktop.render(&mut backend).unwrap();
+        assert_eq!(desktop.hardware_cursor, Some(true));
+        assert!(
+            backend
+                .inner
+                .framebuffer()
+                .iter()
+                .all(|p| *p == 0xff80_a0c0)
+        );
     }
 
     #[test]

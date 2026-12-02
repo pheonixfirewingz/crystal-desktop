@@ -12,6 +12,7 @@
 
 use crate::desktop::SurfaceLayer;
 use crate::gpu::GpuPainter;
+use crate::view::ScreenView;
 use crystal_renderer::{
     BlurCache, Canvas, CornerRadii, GlassCache, GlassColors, GlassMask, Rect, SoftwareFont,
 };
@@ -65,6 +66,15 @@ impl Painter<'_> {
             Self::Gpu(gpu) => gpu
                 .prepare(damage.to_vec(), layers, glass, extra_dmabufs)
                 .map(Some),
+        }
+    }
+
+    /// What the screen shows of the frame. The software canvas always shows
+    /// it as composed; the core draws the view from it.
+    pub fn set_view(&mut self, view: ScreenView) -> std::io::Result<()> {
+        match self {
+            Self::Software(_) => Ok(()),
+            Self::Gpu(gpu) => gpu.set_view(view),
         }
     }
 

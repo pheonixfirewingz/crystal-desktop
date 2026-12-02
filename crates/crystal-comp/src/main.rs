@@ -1396,6 +1396,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             config.session_restore,
         );
         inner.set_a11y_policy(config.accessibility.screen_reader, config.assistant.clone());
+        if !options.deterministic {
+            desktop.update_magnifier(|magnifier| magnifier.configure(config));
+            let size = |choice: &str| crystal_config::pointer_size(choice) as f32;
+            desktop.set_pointer_scale(
+                size(config.preference("pointer_size", "Normal")) / size("Normal"),
+            );
+        }
         inner.set_theme(desktop.theme_wire());
         inner.set_surface_themes(desktop.surface_theme_wires());
     };
@@ -1413,8 +1420,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                        config: &crystal_config::Config| {
         let wanted = color.update(config, options.deterministic);
         backend.set_color(&wanted);
+        wanted.filter
     };
-    apply_color(&mut color, &mut backend, config.current());
+    let mut color_filter = apply_color(&mut color, &mut backend, config.current());
     let mut published_color = None;
     inner.set_keyboard_layout_config(
         backend.num_keyboard_layouts(),
@@ -1569,7 +1577,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
-            apply_color(&mut color, &mut backend, config.current());
+            color_filter = apply_color(&mut color, &mut backend, config.current());
             inner.set_keyboard_layout_config(
                 backend.num_keyboard_layouts(),
                 config.current().keyboard_per_window,
@@ -1595,7 +1603,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         // Night Light's schedule: before rendering, so an HDR re-encode it
         // asks for is drawn in this iteration.
         if color.due() {
-            apply_color(&mut color, &mut backend, config.current());
+            color_filter = apply_color(&mut color, &mut backend, config.current());
         }
         shell.supervise(&inner, options);
         for consumer in &mut consumers {
@@ -1645,6 +1653,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     .preference("default_terminal", "crystal.onyx"),
             );
             command.envs(client_env(&inner));
+            command.envs(config.current().toolkit_environment());
             match crystal_sys::process::spawn(&mut command) {
                 Ok(child) => launched.push(with_exit_notifier(child)),
                 Err(error) => eprintln!("failed to launch terminal for Super+Q/T: {error}"),
@@ -1674,6 +1683,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if inner.take_browser_request() {
             let mut command = browser_command(config.current().preference("default_browser", ""));
             command.envs(client_env(&inner));
+            command.envs(config.current().toolkit_environment());
             match crystal_sys::process::spawn(&mut command) {
                 Ok(child) => launched.push(with_exit_notifier(child)),
                 Err(error) => eprintln!("failed to launch default browser for Super+B: {error}"),
@@ -1701,7 +1711,11 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                     InputEvent::Key { key, pressed } if lock_screen.handle_key(key, pressed) => {
                         desktop.set_lock_screen(lock_screen.view());
                     }
-                    InputEvent::PointerMotion { x, y } => lock_pointer = (x, y),
+                    InputEvent::PointerMotion { x, y } => {
+                        lock_pointer = (x, y);
+                        // The magnifier follows the pointer here too.
+                        desktop.handle_input(event);
+                    }
                     InputEvent::PointerButton { pressed: true, .. } => {
                         if let Some(key) = desktop.lock_media_key_at(lock_pointer.0, lock_pointer.1)
                         {
@@ -1772,6 +1786,17 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             desktop.set_bell_flash(false);
             bell_flash_until = None;
         }
+        let zoom_steps = inner.take_zoom_steps();
+        for _ in 0..zoom_steps.unsigned_abs() {
+            desktop.update_magnifier(|magnifier| magnifier.step(zoom_steps > 0));
+        }
+        // A display that filters by itself leaves the frames alone; HDR
+        // and driver errors change which it is.
+        desktop.set_color_filter(if backend.filters_color() {
+            crystal_renderer::color::ColorFilter::Off
+        } else {
+            color_filter
+        });
         let idle_inhibited = inner.idle_inhibited();
         if idle_inhibited != last_idle_inhibited {
             last_idle_inhibited = idle_inhibited;
@@ -2061,7 +2086,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             if inner.has_capture_requests() {
                 let requests = inner.take_capture_requests();
                 let (width, height) = backend.size();
-                let pixels = backend.framebuffer();
+                let pixels = desktop.captured(&mut backend);
                 let frame = desktop.frame_count();
                 for request in requests {
                     use crystal_comp::inner::capture_wire::{

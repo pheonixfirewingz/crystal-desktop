@@ -296,6 +296,8 @@ pub enum ShortcutAction {
     LockScreen,
     Screenshot,
     SwitchKeyboardLayout,
+    ZoomIn,
+    ZoomOut,
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -310,7 +312,7 @@ pub enum ShortcutAction {
     SnapBottomRight,
 }
 
-pub const SHORTCUT_ACTIONS: [ShortcutAction; 31] = [
+pub const SHORTCUT_ACTIONS: [ShortcutAction; 33] = [
     ShortcutAction::StartSearch,
     ShortcutAction::OpenTerminal,
     ShortcutAction::OpenTerminalAlt,
@@ -330,6 +332,8 @@ pub const SHORTCUT_ACTIONS: [ShortcutAction; 31] = [
     ShortcutAction::LockScreen,
     ShortcutAction::Screenshot,
     ShortcutAction::SwitchKeyboardLayout,
+    ShortcutAction::ZoomIn,
+    ShortcutAction::ZoomOut,
     ShortcutAction::FocusLeft,
     ShortcutAction::FocusRight,
     ShortcutAction::FocusUp,
@@ -366,6 +370,8 @@ impl ShortcutAction {
             Self::LockScreen => "lock_screen",
             Self::Screenshot => "screenshot",
             Self::SwitchKeyboardLayout => "switch_keyboard_layout",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
             Self::FocusLeft => "focus_left",
             Self::FocusRight => "focus_right",
             Self::FocusUp => "focus_up",
@@ -402,6 +408,8 @@ impl ShortcutAction {
             Self::LockScreen => "Lock screen",
             Self::Screenshot => "Take a screenshot",
             Self::SwitchKeyboardLayout => "Switch keyboard layout",
+            Self::ZoomIn => "Magnifier: zoom in",
+            Self::ZoomOut => "Magnifier: zoom out",
             Self::FocusLeft => "Focus left",
             Self::FocusRight => "Focus right",
             Self::FocusUp => "Focus up",
@@ -427,7 +435,9 @@ impl ShortcutAction {
             | Self::ClipboardHistory
             | Self::LockScreen
             | Self::Screenshot
-            | Self::SwitchKeyboardLayout => "Desktop & Shell",
+            | Self::SwitchKeyboardLayout
+            | Self::ZoomIn
+            | Self::ZoomOut => "Desktop & Shell",
             Self::OpenTerminal | Self::OpenTerminalAlt | Self::OpenFiles | Self::OpenBrowser => {
                 "Applications"
             }
@@ -473,6 +483,8 @@ impl ShortcutAction {
             Self::LockScreen => KeyCombo::new(MOD_SUPER, 38),  // L
             Self::Screenshot => KeyCombo::new(0, 99),          // Print
             Self::SwitchKeyboardLayout => KeyCombo::new(MOD_SUPER, 57), // Space
+            Self::ZoomIn => KeyCombo::new(MOD_SUPER, 13),      // =
+            Self::ZoomOut => KeyCombo::new(MOD_SUPER, 12),     // -
             Self::FocusLeft => KeyCombo::new(MOD_SUPER, 105),
             Self::FocusRight => KeyCombo::new(MOD_SUPER, 106),
             Self::FocusUp => KeyCombo::new(MOD_SUPER, 103),

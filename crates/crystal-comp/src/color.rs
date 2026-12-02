@@ -1,6 +1,6 @@
 //! Turns Refract's display colour preferences into what the backend shows:
 //! Night Light's white point on its schedule, the ICC profile's
-//! calibration, and HDR.
+//! calibration, HDR, and the colour filter.
 //!
 //! The schedule needs no polling: [`ColorController::deadline`] is the
 //! wall-clock time of the next change, which the event loop sleeps
@@ -10,7 +10,7 @@
 
 use crate::desktop::OutputColor;
 use crystal_config::{Config, DisplayColor, NightLight};
-use crystal_renderer::color::{IccProfile, MAX_ICC_BYTES, parse_icc, white_balance};
+use crystal_renderer::color::{ColorFilter, IccProfile, MAX_ICC_BYTES, parse_icc, white_balance};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -56,6 +56,15 @@ impl ColorController {
             gains,
             calibration,
             hdr_sdr_white: display.hdr.then_some(display.sdr_white_nits),
+            filter: match config.preference("color_filter", "Off") {
+                "Greyscale" => ColorFilter::Greyscale,
+                "Inverted" => ColorFilter::Inverted,
+                "Greyscale inverted" => ColorFilter::InvertedGreyscale,
+                "Red-weak (protanopia)" => ColorFilter::Protanopia,
+                "Green-weak (deuteranopia)" => ColorFilter::Deuteranopia,
+                "Blue-weak (tritanopia)" => ColorFilter::Tritanopia,
+                _ => ColorFilter::Off,
+            },
         }
     }
 
@@ -202,6 +211,20 @@ mod tests {
             .timeout()
             .expect("a custom schedule changes daily");
         assert!(timeout <= Duration::from_secs(24 * 3600));
+    }
+
+    #[test]
+    fn every_filter_choice_is_a_filter_of_its_own() {
+        let mut controller = ColorController::default();
+        let mut seen = Vec::new();
+        for choice in crystal_config::COLOR_FILTER_CHOICES {
+            let filter = controller
+                .update(&config(&[("color_filter", choice)]), false)
+                .filter;
+            assert_eq!(filter == ColorFilter::Off, choice == "Off");
+            assert!(!seen.contains(&filter), "{choice}");
+            seen.push(filter);
+        }
     }
 
     #[test]

@@ -580,6 +580,8 @@ struct InputHub {
     visual_bell: bool,
     /// A bell rang that the main loop has not flashed yet.
     bell_flash: bool,
+    /// Magnifier steps asked for and not yet taken (positive: in).
+    zoom_steps: i32,
     /// Surfaces inhibiting compositor keyboard shortcuts: `(client_id, surface_id)`.
     shortcut_inhibitors: HashSet<(u64, u32)>,
     /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
@@ -2226,6 +2228,12 @@ impl InnerServer {
         std::mem::take(&mut self.input.lock().unwrap().bell_flash)
     }
 
+    /// Magnifier steps the zoom shortcuts asked for since the last call
+    /// (positive: in).
+    pub fn take_zoom_steps(&self) -> i32 {
+        std::mem::take(&mut self.input.lock().unwrap().zoom_steps)
+    }
+
     pub fn take_lock_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().lock_requested)
     }
@@ -3315,6 +3323,8 @@ impl InnerServer {
                                     }
                                 }
                             }
+                            ShortcutAction::ZoomIn => hub.zoom_steps += 1,
+                            ShortcutAction::ZoomOut => hub.zoom_steps -= 1,
                             ShortcutAction::QuickSettings => {
                                 hub.active_panel = (hub.active_panel
                                     != Some(protocol::PANEL_QUICK_SETTINGS))

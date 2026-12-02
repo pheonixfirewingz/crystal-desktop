@@ -282,7 +282,7 @@ pub const PAGES: &[&[Category]] = {
                 "Accessibility",
                 UniversalAccess,
                 IconData(0x2f7cf0),
-                "text size bold contrast transparency motion sticky slow bounce mouse keys dwell click bell flash",
+                "text size bold contrast magnifier zoom lens colour color filter greyscale invert blind transparency motion sticky slow bounce mouse keys dwell click bell flash",
             ),
         ],
         &[

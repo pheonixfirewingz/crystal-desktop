@@ -517,11 +517,9 @@ impl UpdateCx {
 
     /// Apply the shared text and transparency preferences to all app surfaces.
     pub fn apply_accessibility(&mut self, config: &crystal_config::Config) {
-        self.set_text_scale(match config.preference("text_size", "Default") {
-            "Large" => 1.15,
-            "Larger" => 1.30,
-            _ => 1.0,
-        });
+        self.set_text_scale(crystal_config::text_scale(
+            config.preference("text_size", "Default"),
+        ));
         self.set_bold_text(config.preference("bold_text", "off") == "on");
         self.set_reduce_transparency(config.blur == 0 || config.quick.power_saver);
     }

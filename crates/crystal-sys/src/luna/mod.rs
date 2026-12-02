@@ -618,6 +618,18 @@ pub mod drm {
             luna_gap!("programming a display pipe's gamma table")
         }
 
+        pub fn has_color_matrix(&self, output: &Output) -> bool {
+            luna_gap!("colour-matrix support on a display pipe")
+        }
+
+        pub fn set_color_matrix(
+            &self,
+            output: &Output,
+            matrix: Option<[[f64; 3]; 3]>,
+        ) -> io::Result<()> {
+            luna_gap!("programming a display pipe's colour matrix")
+        }
+
         pub fn edid(&self, output: &Output) -> io::Result<Option<Vec<u8>>> {
             luna_gap!("the connected display's EDID")
         }

@@ -2287,6 +2287,9 @@ mod parity {
                 b::drm::Card::gamma;
             let _: fn(&b::drm::Card, &b::drm::Output, &[u16], &[u16], &[u16]) -> io::Result<()> =
                 b::drm::Card::set_gamma;
+            let _: fn(&b::drm::Card, &b::drm::Output) -> bool = b::drm::Card::has_color_matrix;
+            let _: fn(&b::drm::Card, &b::drm::Output, Option<[[f64; 3]; 3]>) -> io::Result<()> =
+                b::drm::Card::set_color_matrix;
             let _: fn(&b::drm::Card, &b::drm::Output) -> io::Result<Option<Vec<u8>>> =
                 b::drm::Card::edid;
             let _: fn(&b::drm::Card, &b::drm::Output) -> bool = b::drm::Card::hdr_capable;

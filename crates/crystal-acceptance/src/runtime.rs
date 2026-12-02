@@ -57,7 +57,8 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let pings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
     let reader_pings = std::sync::Arc::clone(&pings);
-    let reader = std::thread::spawn(move || {
+    // Not joined: a process that outlives the session may hold the pipe open.
+    std::thread::spawn(move || {
         let mut ready = Some(ready_tx);
         for line in BufReader::new(stdout).lines().map_while(io::Result::ok) {
             if line == "host-ping" {
@@ -159,7 +160,6 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     })();
     // Startup, settling, and the sample fit inside `--exit-delay-ms` (40 s).
     let status = wait_with_timeout(&mut child, Duration::from_secs(45))?;
-    let _ = reader.join();
     measured?;
     if !status.success() {
         return Err(format!("idle session exited with {status}").into());

@@ -35,7 +35,7 @@ mod motor;
 use crate::desktop::{Backend, ClientBuffer, InputEvent, Keymap, OutputColor, OutputColorInfo};
 use crate::gpu::{GpuPainter, HdrEncoding};
 use crate::paint::Painter;
-use crystal_renderer::color::{EdidInfo, GammaRamp};
+use crystal_renderer::color::{ColorFilter, EdidInfo, GammaRamp};
 use crystal_renderer::{Canvas, Rect};
 use crystal_sys::drm::{Card, CrtcState, Cursor, Framebuffer, Output};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -225,6 +225,10 @@ struct ColorState {
     saved_gamma: Option<[Vec<u16>; 3]>,
     /// The ramp last programmed, to skip identical ioctls.
     applied_gamma: Option<GammaRamp>,
+    /// The CRTC has a colour matrix, and programming it has not failed.
+    color_matrix: bool,
+    /// The filter whose matrix is programmed (the gamma ioctl removes it).
+    applied_matrix: Option<ColorFilter>,
     edid: Option<EdidInfo>,
     /// The connector and display accept HDR (the renderer is checked
     /// separately: HDR needs Vulkan).
@@ -257,10 +261,27 @@ impl ColorState {
             gamma_size,
             saved_gamma,
             applied_gamma: None,
+            color_matrix: card.has_color_matrix(output),
+            applied_matrix: None,
             edid,
             hdr_capable,
             hdr_active: false,
             hdr_switch_pending: false,
+        }
+    }
+
+    /// The CRTC applies the colour filter: its matrix, and the inversion
+    /// in the gamma table. Not to an HDR signal, whose values are PQ.
+    fn filters(&self) -> bool {
+        self.color_matrix && self.gamma_size > 0 && !self.hdr_active
+    }
+
+    /// The filter the CRTC should apply now.
+    fn filter_in_use(&self) -> ColorFilter {
+        if self.filters() {
+            self.wanted.filter
+        } else {
+            ColorFilter::Off
         }
     }
 
@@ -602,34 +623,76 @@ impl DrmBackend {
         Ok(())
     }
 
-    /// Programs the gamma table: calibration and Night Light in SDR; in
-    /// HDR the renderer applies Night Light and the table stays linear.
+    /// Programs the gamma table and colour matrix: calibration, Night
+    /// Light, and the colour filter in SDR. In HDR the renderer applies
+    /// Night Light and the filter, and the table stays linear.
     fn apply_gamma(&mut self) {
-        let size = self.color.gamma_size as usize;
         // Unblanking and VT switches show the front buffer again, which
         // programs the table then.
-        if size == 0 || !self.session_active || self.blanked {
+        if self.color.gamma_size == 0 || !self.session_active || self.blanked {
             return;
         }
+        let filter = self.color.filter_in_use();
+        let programmed = self.program_gamma(filter);
+        if filter != ColorFilter::Off && !(programmed && self.program_matrix(filter)) {
+            // The renderer filters instead.
+            self.color.color_matrix = false;
+            self.program_gamma(ColorFilter::Off);
+        }
+        if self.color.filter_in_use() == ColorFilter::Off {
+            self.program_matrix(ColorFilter::Off);
+        }
+    }
+
+    /// Programs the gamma table. `false`: the driver refused.
+    fn program_gamma(&mut self, filter: ColorFilter) -> bool {
+        let size = self.color.gamma_size as usize;
         let ramp = if self.color.hdr_active {
             GammaRamp::new(size, None, [1.0; 3])
         } else {
-            GammaRamp::new(
+            GammaRamp::with_inversion(
                 size,
                 self.color.wanted.calibration.as_deref(),
                 self.color.wanted.gains,
+                filter.inverts(),
             )
         };
         if self.color.applied_gamma.as_ref() == Some(&ramp) {
-            return;
+            return true;
         }
         match self
             .card
             .set_gamma(&self.output, &ramp.red, &ramp.green, &ramp.blue)
         {
-            Ok(()) => self.color.applied_gamma = Some(ramp),
+            Ok(()) => {
+                self.color.applied_gamma = Some(ramp);
+                self.color.applied_matrix = None;
+                true
+            }
             Err(error) => {
                 eprintln!("crystal-drm: gamma table update failed ({error})");
+                false
+            }
+        }
+    }
+
+    /// Programs the filter's colour matrix. `false`: the driver refused.
+    fn program_matrix(&mut self, filter: ColorFilter) -> bool {
+        // An inversion alone is all in the gamma table.
+        let matrix = Some(filter.matrix()).filter(|matrix| *matrix != ColorFilter::Off.matrix());
+        let wanted = matrix.map(|_| filter);
+        if self.color.applied_matrix == wanted {
+            return true;
+        }
+        match self.card.set_color_matrix(&self.output, matrix) {
+            Ok(()) => {
+                self.color.applied_matrix = wanted;
+                true
+            }
+            Err(error) => {
+                eprintln!("crystal-drm: colour matrix update failed ({error})");
+                self.color.applied_matrix = None;
+                false
             }
         }
     }
@@ -638,9 +701,13 @@ impl DrmBackend {
         if let Some([red, green, blue]) = &self.color.saved_gamma
             && self.color.applied_gamma.is_some()
         {
-            let _ = self.card.set_gamma(&self.output, red, green, blue);
+            let restored = self.card.set_gamma(&self.output, red, green, blue);
+            if restored.is_ok() {
+                self.color.applied_matrix = None;
+            }
         }
         self.color.applied_gamma = None;
+        self.program_matrix(ColorFilter::Off);
     }
 
     /// HDR is wanted, possible, and not yet on (or the reverse).
@@ -1488,6 +1555,10 @@ impl Backend for DrmBackend {
             }
         }
         self.apply_gamma();
+    }
+
+    fn filters_color(&self) -> bool {
+        self.color.filters()
     }
 
     fn color_info(&self) -> OutputColorInfo {

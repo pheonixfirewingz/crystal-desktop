@@ -13,4 +13,5 @@ pub mod overview;
 pub mod paint;
 pub mod phone;
 pub mod session;
+pub mod view;
 pub mod wm;

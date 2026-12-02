@@ -20,6 +20,9 @@
 //!   extended sRGB, so SDR content blends exactly as on an SDR display,
 //!   then encodes the damaged part into 10-bit scan-out images. The
 //!   buffer exists only while HDR is on.
+//! - The magnifier and colour filter work the same way (with a plain
+//!   buffer in SDR): the last pass enlarges and filters, and moving the
+//!   magnifier runs only that pass. Also only while they are on.
 //! - Colour-managed client surfaces (`wp_color_management_v1`) are
 //!   converted into the composition space as they are sampled, with HDR
 //!   highlights compressed into what the output can show.
@@ -30,6 +33,8 @@ use crate::desktop::{
     ClientBuffer, ColorPrimaries, DamageHistory, SurfaceColor, SurfaceLayer, Transfer,
 };
 use crate::paint::Mask;
+use crate::view::ScreenView;
+use crystal_renderer::color::ColorFilter;
 use crystal_renderer::{Canvas, CornerRadii, GlassCache, Rect};
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::gpu::{Blend, Device, Dmabuf, Format, Frame, Image, Pipeline};
@@ -75,17 +80,16 @@ struct Pipelines {
     blur: Pipeline,
 }
 
-/// The composition pipelines for the HDR buffer and the encode pass.
+/// The composition pipelines for the HDR buffer.
 struct HdrPipelines {
     solid: Pipeline,
     texture: Pipeline,
     opaque: Pipeline,
     glass: Pipeline,
-    encode: Pipeline,
 }
 
 impl HdrPipelines {
-    fn new(device: &Device, scanout: Format) -> io::Result<Self> {
+    fn new(device: &Device) -> io::Result<Self> {
         let quad = words(QUAD);
         let pipeline = |fragment: &[u8], blend, target| {
             device.create_pipeline_for(&quad, &words(fragment), blend, target)
@@ -96,7 +100,6 @@ impl HdrPipelines {
             texture: pipeline(TEXTURE, Blend::Over, compose)?,
             opaque: pipeline(TEXTURE, Blend::Replace, compose)?,
             glass: pipeline(GLASS, Blend::Over, compose)?,
-            encode: pipeline(ENCODE, Blend::Replace, scanout)?,
         })
     }
 }
@@ -112,15 +115,43 @@ pub struct HdrEncoding {
     pub gains: [f32; 3],
 }
 
-/// HDR composition state: the half-float buffer every draw goes to, and
-/// what the encode pass must copy into the scan-out image this frame.
 struct Hdr {
     encoding: HdrEncoding,
-    compose: Target,
     pipelines: HdrPipelines,
     /// The scan-out format the encode pipeline writes.
     scanout: Format,
+}
+
+/// Composition into a buffer of its own (HDR, or a [`ScreenView`] that
+/// changes the picture): the buffer every draw goes to, and what the
+/// encode pass must bring to the scan-out image this frame.
+struct Post {
+    compose: Target,
+    pipeline: Pipeline,
     encode: Vec<Rect>,
+}
+
+impl Post {
+    fn new(
+        device: &Device,
+        (width, height): (u32, u32),
+        compose: Format,
+        scanout: Format,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            compose: Target {
+                image: device.create_image(width, height, compose)?,
+                fresh: true,
+            },
+            pipeline: device.create_pipeline_for(
+                &words(QUAD),
+                &words(ENCODE),
+                Blend::Replace,
+                scanout,
+            )?,
+            encode: Vec::new(),
+        })
+    }
 }
 
 impl Pipelines {
@@ -308,6 +339,12 @@ pub struct GpuPainter {
     client_formats: Vec<(u32, u64)>,
     /// Set while the output shows HDR.
     hdr: Option<Hdr>,
+    /// Set while HDR or `view` needs the composed frame in its own buffer.
+    post: Option<Post>,
+    /// What the screen shows of the composed frame.
+    view: ScreenView,
+    /// Output pixels to bring up to date because `view` changed.
+    view_damage: Vec<Rect>,
 }
 
 impl GpuPainter {
@@ -351,6 +388,9 @@ impl GpuPainter {
             error: None,
             client_formats,
             hdr: None,
+            post: None,
+            view: ScreenView::default(),
+            view_damage: Vec::new(),
         })
     }
 
@@ -360,7 +400,9 @@ impl GpuPainter {
     /// the whole frame.
     pub fn set_hdr(&mut self, encoding: Option<HdrEncoding>, scanout: Format) -> io::Result<()> {
         let Some(encoding) = encoding else {
-            if self.hdr.take().is_some() {
+            if self.hdr.is_some() {
+                self.post = self.sdr_post()?;
+                self.hdr = None;
                 self.invalidate_targets();
             }
             return Ok(());
@@ -373,25 +415,52 @@ impl GpuPainter {
                 // The scan-out images must be encoded again; the composed
                 // frame itself is unchanged unless colour-managed surfaces
                 // depend on the new white or peak.
-                hdr.compose.fresh = true;
+                if let Some(post) = self.post.as_mut() {
+                    post.compose.fresh = true;
+                }
                 for target in &mut self.targets {
                     target.fresh = true;
                 }
             }
             return Ok(());
         }
-        let image = self
-            .device
-            .create_image(self.size.0, self.size.1, Format::Abgr16161616f)?;
-        let pipelines = HdrPipelines::new(&self.device, scanout)?;
+        let post = Post::new(&self.device, self.size, Format::Abgr16161616f, scanout)?;
+        let pipelines = HdrPipelines::new(&self.device)?;
         self.hdr = Some(Hdr {
             encoding,
-            compose: Target { image, fresh: true },
             pipelines,
             scanout,
-            encode: Vec::new(),
         });
+        self.post = Some(post);
         self.invalidate_targets();
+        Ok(())
+    }
+
+    /// The buffer `view` needs without HDR.
+    fn sdr_post(&self) -> io::Result<Option<Post>> {
+        if self.view.is_identity() {
+            return Ok(None);
+        }
+        Post::new(&self.device, self.size, Format::Argb8888, Format::Argb8888).map(Some)
+    }
+
+    /// What the screen shows of the frames from the next one on.
+    pub fn set_view(&mut self, view: ScreenView) -> io::Result<()> {
+        if self.view == view {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut self.view, view);
+        self.view_damage.extend(view.change_damage(&old, self.size));
+        if self.hdr.is_none() && self.post.is_some() == view.is_identity() {
+            self.post = match self.sdr_post() {
+                Ok(post) => post,
+                Err(error) => {
+                    self.view = old;
+                    return Err(error);
+                }
+            };
+            self.invalidate_targets();
+        }
         Ok(())
     }
 
@@ -401,8 +470,8 @@ impl GpuPainter {
 
     /// Where draws go this frame: the HDR buffer, or the selected target.
     fn compose_image(&self) -> &Image {
-        match &self.hdr {
-            Some(hdr) => &hdr.compose.image,
+        match &self.post {
+            Some(post) => &post.compose.image,
             None => &self.targets[self.current].image,
         }
     }
@@ -461,8 +530,8 @@ impl GpuPainter {
         for target in &mut self.targets {
             target.fresh = true;
         }
-        if let Some(hdr) = self.hdr.as_mut() {
-            hdr.compose.fresh = true;
+        if let Some(post) = self.post.as_mut() {
+            post.compose.fresh = true;
         }
         self.history.clear();
     }
@@ -476,8 +545,41 @@ impl GpuPainter {
         self.current = index.min(self.targets.len().saturating_sub(1));
     }
 
-    /// Reads a target back (blocking): for tests and diagnostics.
-    /// An HDR target is converted back to sRGB.
+    /// Reads the composed frame back (blocking), without the magnifier
+    /// and colour filter: for captures. `index` is the target it was shown
+    /// with.
+    pub fn read_scene(&self, index: usize) -> io::Result<Vec<u32>> {
+        let Some(post) = self.post.as_ref().filter(|_| !self.view.is_identity()) else {
+            return self.read_target(index);
+        };
+        if self.hdr.is_none() {
+            return self.device.read_pixels(&post.compose.image);
+        }
+        // Extended sRGB, clamped to the range captures hold.
+        let (width, height) = self.size;
+        let image = self.device.create_image(width, height, Format::Argb8888)?;
+        let mut frame = self.device.begin_frame()?;
+        frame.render(&image, (0, 0, width, height), None);
+        frame.scissor(0, 0, width, height);
+        let mut push = self.base(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        push.params[0] = 1.0;
+        push.extra = [width as f32, height as f32, 0.0, 0.0];
+        frame.draw(
+            &self.pipelines.opaque,
+            &[&post.compose.image],
+            &push.bytes(),
+        );
+        frame.submit()?;
+        self.device.read_pixels(&image)
+    }
+
+    /// Reads a target, what the screen shows, back (blocking): for tests
+    /// and diagnostics. An HDR target is converted back to sRGB.
     pub fn read_target(&self, index: usize) -> io::Result<Vec<u32>> {
         let mut pixels = self.device.read_pixels(&self.targets[index].image)?;
         if let Some(hdr) = &self.hdr {
@@ -514,8 +616,15 @@ impl GpuPainter {
             width: self.size.0,
             height: self.size.1,
         };
+        // Targets hold what the screen shows, so their history does too.
+        let mut shown = damage.clone();
+        if self.post.is_some() {
+            shown = self.view.output_damage(&damage, self.size);
+            shown.append(&mut self.view_damage);
+        }
+        self.view_damage.clear();
         let target = &mut self.targets[self.current];
-        let mut composed = damage.clone();
+        let mut composed = shown.clone();
         if target.fresh {
             composed = vec![full];
             target.fresh = false;
@@ -529,15 +638,15 @@ impl GpuPainter {
                 }
             }
         }
-        self.history.push_front(damage.clone());
+        self.history.push_front(shown);
         self.history.truncate(self.targets.len());
-        // With HDR the buffer drawn into is always current (it is the only
-        // one), so only this frame's damage is drawn; the scan-out image
-        // catches up in the encode pass.
-        if let Some(hdr) = self.hdr.as_mut() {
-            hdr.encode = composed;
-            composed = if std::mem::take(&mut hdr.compose.fresh) {
-                hdr.encode = vec![full];
+        // A composition buffer is always current (there is only one), so
+        // only this frame's damage is drawn; the scan-out image catches up
+        // in the encode pass.
+        if let Some(post) = self.post.as_mut() {
+            post.encode = composed;
+            composed = if std::mem::take(&mut post.compose.fresh) {
+                post.encode = vec![full];
                 vec![full]
             } else {
                 damage
@@ -598,25 +707,69 @@ impl GpuPainter {
             return Err(error);
         }
         let mut frame = frame;
-        if let Some(hdr) = &self.hdr {
-            let (width, height) = self.size;
-            frame.render(
-                &self.targets[self.current].image,
-                (0, 0, width, height),
-                None,
-            );
-            frame.scissor(0, 0, width, height);
-            let encoding = hdr.encoding;
-            for rect in &hdr.encode {
-                let mut push = self.base(*rect);
-                push.params = [encoding.sdr_white_nits, 0.0, 0.0, 0.0];
-                push.extra = [encoding.gains[0], encoding.gains[1], encoding.gains[2], 0.0];
-                frame.draw(&hdr.pipelines.encode, &[&hdr.compose.image], &push.bytes());
-            }
+        if let Some(post) = &self.post {
+            self.encode(&mut frame, post);
         }
         let fence = frame.submit()?;
         self.evict();
         Ok(fence)
+    }
+
+    /// The last pass: the composed frame, as `view` shows it, into the
+    /// scan-out image.
+    fn encode(&self, frame: &mut Frame, post: &Post) {
+        let (width, height) = self.size;
+        frame.render(
+            &self.targets[self.current].image,
+            (0, 0, width, height),
+            None,
+        );
+        let view = &self.view;
+        let matrix = view.filter.matrix();
+        let row = |index: usize| {
+            let [r, g, b] = matrix[index].map(|value| value as f32);
+            [r, g, b, 0.0]
+        };
+        let mut push = self.base(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        push.color = row(0);
+        push.radii = row(1);
+        push.shape = row(2);
+        push.params[1] = match view.filter {
+            ColorFilter::Off => 0.0,
+            filter if filter.inverts() => 2.0,
+            _ => 1.0,
+        };
+        push.params[2] = 1.0;
+        push.extra = [1.0, 1.0, 1.0, 0.0];
+        if let Some(hdr) = &self.hdr {
+            let [r, g, b] = hdr.encoding.gains;
+            push.params[0] = hdr.encoding.sdr_white_nits;
+            push.extra = [r, g, b, 0.0];
+        }
+        let textures = [&post.compose.image];
+        let mut enlarged = push;
+        enlarged.params[2] = view.zoom;
+        enlarged.extra2 = [view.origin.0, view.origin.1, 0.0, 0.0];
+        if let Some(lens) = view.lens {
+            enlarged.rect = rect4(lens.rect);
+            enlarged.params[3] = lens.border as f32;
+            enlarged.extra[3] = lens.color as f32;
+        }
+        let zoomed = view.zoom > 1.0;
+        for rect in &post.encode {
+            frame.scissor(rect.x, rect.y, rect.width, rect.height);
+            if !zoomed || view.lens.is_some() {
+                frame.draw(&post.pipeline, &textures, &push.bytes());
+            }
+            if zoomed {
+                frame.draw(&post.pipeline, &textures, &enlarged.bytes());
+            }
+        }
     }
 
     /// Fills every target with black (before the first frame is shown).
@@ -644,8 +797,8 @@ impl GpuPainter {
         for target in &mut self.targets {
             target.fresh = true;
         }
-        if let Some(hdr) = self.hdr.as_mut() {
-            hdr.compose.fresh = true;
+        if let Some(post) = self.post.as_mut() {
+            post.compose.fresh = true;
         }
         // Its uploads never ran, so no cached texture can be trusted.
         self.surfaces.clear();
@@ -1426,8 +1579,8 @@ impl GpuPainter {
         let Some(frame) = self.frame.as_mut() else {
             return;
         };
-        let target = match &self.hdr {
-            Some(hdr) => &hdr.compose.image,
+        let target = match &self.post {
+            Some(post) => &post.compose.image,
             None => &self.targets[self.current].image,
         };
         let first = &self.blur[pair].image;
@@ -1657,7 +1810,7 @@ impl crate::desktop::Backend for OffscreenBackend {
     }
     /// Reads the target back, blocking: for captures, never per frame.
     fn framebuffer(&mut self) -> &mut [u32] {
-        self.readback = self.gpu.read_target(0).unwrap_or_default();
+        self.readback = self.gpu.read_scene(0).unwrap_or_default();
         &mut self.readback
     }
     fn painter(&mut self) -> crate::paint::Painter<'_> {
@@ -2216,6 +2369,99 @@ mod tests {
         };
         assert!(blue(&warm) * 10 < blue(neutral) * 9, "blue is reduced");
         assert!(red(&warm) * 100 > red(neutral) * 97, "red is kept");
+    }
+
+    /// The magnifier and colour filter on the GPU match the software
+    /// renderer's, when they turn on, pan, meet new damage, and turn off,
+    /// and captures read the plain frame.
+    /// Two targets alternate, so each frame also catches up on the last.
+    fn views_match_the_software_reference(hdr: bool) {
+        let device = match Device::open(None, false) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+        };
+        let (w, h) = (480, 320);
+        let mut gpu = GpuPainter::new(device, w, h).unwrap();
+        for _ in 0..2 {
+            if hdr {
+                gpu.add_offscreen_target_in(Format::Xrgb2101010).unwrap();
+            } else {
+                gpu.add_offscreen_target().unwrap();
+            }
+        }
+        if hdr {
+            let encoding = HdrEncoding {
+                sdr_white_nits: 203.0,
+                peak_nits: None,
+                gains: [1.0; 3],
+            };
+            gpu.set_hdr(Some(encoding), Format::Xrgb2101010).unwrap();
+        }
+        let mut gpu_backend = OffscreenBackend::new(gpu);
+        let mut software_backend = HeadlessBackend::new(w, h).unwrap();
+        let mut on_gpu = DesktopState::new(w, h);
+        let mut on_cpu = DesktopState::new(w, h);
+        let mut target = 0;
+        let mut frame = |window_x: i32, pointer: (f64, f64), mode: &str, filter: ColorFilter| {
+            let mut config = crystal_config::Config::default();
+            config.preferences.insert("magnifier".into(), mode.into());
+            for desktop in [&mut on_cpu, &mut on_gpu] {
+                desktop.set_layers(scene(w, h, window_x));
+                desktop.update_magnifier(|m| m.configure(&config));
+                desktop.set_color_filter(filter);
+                desktop.handle_input(crate::desktop::InputEvent::PointerMotion {
+                    x: pointer.0,
+                    y: pointer.1,
+                });
+            }
+            target = 1 - target;
+            gpu_backend.gpu.select_target(target);
+            assert!(on_cpu.render(&mut software_backend).unwrap());
+            assert!(on_gpu.render(&mut gpu_backend).unwrap());
+            let close = |software: &[u32], gpu: &[u32], what: &str| {
+                let (mean, far, worst) = compare(software, gpu);
+                eprintln!(
+                    "{what} {mode} {filter:?}: mean {mean:.3}, {:.3}% far, worst {worst}",
+                    far * 100.0
+                );
+                assert!(mean < 1.5, "{what} {mode} {filter:?}: mean {mean}");
+                assert!(far < 0.015, "{what} {mode} {filter:?}: {far} far");
+            };
+            close(
+                software_backend.framebuffer(),
+                &gpu_backend.gpu.read_target(target).unwrap(),
+                "screen",
+            );
+            close(
+                on_cpu.captured(&mut software_backend),
+                &gpu_backend.gpu.read_scene(target).unwrap(),
+                "capture",
+            );
+        };
+        frame(100, (200.0, 100.0), "Off", ColorFilter::Off);
+        frame(100, (200.0, 100.0), "Full screen", ColorFilter::Off);
+        frame(100, (300.0, 250.0), "Full screen", ColorFilter::Off);
+        frame(140, (300.0, 250.0), "Full screen", ColorFilter::Off);
+        frame(140, (300.0, 250.0), "Lens", ColorFilter::Off);
+        frame(140, (20.0, 250.0), "Lens", ColorFilter::Off);
+        frame(120, (90.0, 60.0), "Lens", ColorFilter::Inverted);
+        frame(120, (90.0, 60.0), "Off", ColorFilter::Greyscale);
+        frame(100, (90.0, 60.0), "Off", ColorFilter::Deuteranopia);
+        frame(100, (90.0, 60.0), "Off", ColorFilter::Off);
+        frame(140, (90.0, 60.0), "Off", ColorFilter::Off);
+    }
+
+    #[test]
+    fn magnifier_and_filters_match_the_software_reference() {
+        views_match_the_software_reference(false);
+    }
+
+    #[test]
+    fn magnifier_and_filters_match_in_hdr() {
+        views_match_the_software_reference(true);
     }
 
     /// A PQ surface on an SDR output: reference white maps to white,

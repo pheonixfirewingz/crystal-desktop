@@ -572,8 +572,8 @@ pub struct Shell {
     apps_watcher: Option<AppWatcher>,
     config_error: Option<String>,
     applied_quick: QuickSettings,
-    /// The proxy variables handed to children and the session, once set.
-    applied_proxy: Option<Vec<(&'static str, Option<String>)>>,
+    /// The variables handed to children and the session, once set.
+    applied_environment: Option<Vec<(&'static str, Option<String>)>>,
     deterministic: bool,
     animations_env: bool,
     system_session: bool,
@@ -971,21 +971,37 @@ impl Shell {
             });
     }
 
-    /// Hands the system proxy (Refract › Network › Proxy) to the apps the
-    /// shell starts and to D-Bus and systemd activation. A change during
-    /// the session restarts the portal frontend, so the ProxyResolver
+    /// Hands the system proxy (Refract › Network › Proxy) and the pointer
+    /// and text sizes to the apps the shell starts and to D-Bus and systemd
+    /// activation. A proxy change during the session restarts the portal frontend, so the ProxyResolver
     /// portal follows; proxy changes are rare and made by hand, which
     /// outweighs the portal's brief absence.
-    fn apply_proxy(&mut self) {
+    fn apply_environment(&mut self) {
         if self.deterministic {
             return;
         }
-        let env = self.config.current().proxy_environment();
-        if self.applied_proxy.as_ref() == Some(&env) {
+        let config = self.config.current();
+        let proxy = config.proxy_environment();
+        let mut env = proxy.clone();
+        env.extend(
+            config
+                .toolkit_environment()
+                .into_iter()
+                .map(|(name, value)| (name, Some(value))),
+        );
+        if self.applied_environment.as_ref() == Some(&env) {
             return;
         }
-        let first = self.applied_proxy.is_none();
-        let previous = self.applied_proxy.replace(env.clone()).unwrap_or_default();
+        let first = self.applied_environment.is_none();
+        let previous = self
+            .applied_environment
+            .replace(env.clone())
+            .unwrap_or_default();
+        let restart_portal = !first
+            && !previous
+                .iter()
+                .filter(|(name, _)| crystal_config::PROXY_VARIABLES.contains(name))
+                .eq(&proxy);
         crystal_sys::process::set_child_environment(
             env.iter()
                 .map(|(name, value)| ((*name).to_owned(), value.clone()))
@@ -1007,19 +1023,19 @@ impl Shell {
             return;
         }
         let _ = std::thread::Builder::new()
-            .name("shell-proxy".into())
+            .name("shell-environment".into())
             .spawn(move || {
-                if let Err(error) =
-                    crystal_ui::dbus::system::update_session_environment(&set, &unset, !first)
-                {
-                    eprintln!("crystal-shell: cannot hand the proxy to the session: {error}");
+                if let Err(error) = crystal_ui::dbus::system::update_session_environment(
+                    &set,
+                    &unset,
+                    restart_portal,
+                ) {
+                    eprintln!("crystal-shell: cannot update the session environment: {error}");
                 }
             });
     }
 
     fn reload_config(&mut self, cx: &mut UpdateCx) {
-        self.export_look();
-        self.apply_proxy();
         let layout_before = self
             .config
             .current()
@@ -1056,6 +1072,9 @@ impl Shell {
                 ));
             }
         }
+        // After the reload: both follow the new values.
+        self.export_look();
+        self.apply_environment();
         cx.set_motion_policy(self.motion_policy());
         cx.apply_accessibility(self.config.current());
         self.apply_notification_filter();
@@ -3834,7 +3853,7 @@ impl App for Shell {
         self.theme_tokens
             .get_or_insert_with(crystal_renderer::Tokens::default);
         self.export_look();
-        self.apply_proxy();
+        self.apply_environment();
         cx.open_buffer_surface(
             WALLPAPER,
             SurfaceSpec {
@@ -5056,7 +5075,7 @@ fn main() -> Result<()> {
         next_portal_notif_id: 0x8000_0000,
         theme_tokens: None,
         exported_look: None,
-        applied_proxy: None,
+        applied_environment: None,
         config,
         config_watcher,
         apps_watcher: (!deterministic).then(AppWatcher::open).flatten(),

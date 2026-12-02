@@ -435,6 +435,50 @@ pub fn aid_delay(choice: &str) -> Option<std::time::Duration> {
     }))
 }
 
+/// Refract › Accessibility choices for the magnifier.
+pub const MAGNIFIER_CHOICES: [&str; 3] = ["Off", "Full screen", "Lens"];
+/// Refract › Accessibility choices for how much the magnifier enlarges.
+pub const MAGNIFICATION_CHOICES: [&str; 6] = ["1.5×", "2×", "3×", "4×", "6×", "8×"];
+/// Refract › Accessibility choices for the screen-wide colour filter.
+pub const COLOR_FILTER_CHOICES: [&str; 7] = [
+    "Off",
+    "Greyscale",
+    "Inverted",
+    "Greyscale inverted",
+    "Red-weak (protanopia)",
+    "Green-weak (deuteranopia)",
+    "Blue-weak (tritanopia)",
+];
+
+/// The factor behind a [`MAGNIFICATION_CHOICES`] choice (2 for anything
+/// else).
+pub fn magnification(choice: &str) -> f64 {
+    choice
+        .strip_suffix('×')
+        .filter(|_| MAGNIFICATION_CHOICES.contains(&choice))
+        .and_then(|factor| factor.parse().ok())
+        .unwrap_or(2.0)
+}
+
+/// How much larger text is (Refract › Accessibility › Text size).
+pub fn text_scale(choice: &str) -> f32 {
+    match choice {
+        "Large" => 1.15,
+        "Larger" => 1.30,
+        _ => 1.0,
+    }
+}
+
+/// The pointer's size in pixels at scale 1 (Refract › Accessibility ›
+/// Pointer size).
+pub fn pointer_size(choice: &str) -> u32 {
+    match choice {
+        "Large" => 32,
+        "Extra large" => 48,
+        _ => 24,
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -1234,6 +1278,22 @@ impl Config {
         self.preferences.get(key).map_or(default, String::as_str)
     }
 
+    /// Variables that give apps without a settings portal (Qt, X11, and
+    /// anything drawing its own pointer) the pointer and text size. Empty
+    /// at the default sizes, so the user's own values stay.
+    pub fn toolkit_environment(&self) -> Vec<(&'static str, String)> {
+        let mut env = Vec::new();
+        let pointer = pointer_size(self.preference("pointer_size", "Normal"));
+        if pointer != pointer_size("Normal") {
+            env.push(("XCURSOR_SIZE", pointer.to_string()));
+        }
+        let text = text_scale(self.preference("text_size", "Default"));
+        if text != 1.0 {
+            env.push(("QT_FONT_DPI", format!("{:.0}", 96.0 * text)));
+        }
+        env
+    }
+
     /// Whether the desktop renders in software (Refract › Displays ›
     /// Rendering). Read by the compositor when the session starts.
     pub fn software_rendering(&self) -> bool {
@@ -1468,6 +1528,30 @@ impl crystal_sys::fd::AsFd for ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_choices_resolve_to_factors_and_toolkit_variables() {
+        assert_eq!(
+            MAGNIFICATION_CHOICES.map(magnification),
+            [1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
+        );
+        assert_eq!(magnification("900×"), 2.0);
+        let mut config = Config::default();
+        assert!(config.toolkit_environment().is_empty());
+        config
+            .preferences
+            .insert("pointer_size".into(), "Extra large".into());
+        config
+            .preferences
+            .insert("text_size".into(), "Larger".into());
+        assert_eq!(
+            config.toolkit_environment(),
+            [
+                ("XCURSOR_SIZE", "48".to_owned()),
+                ("QT_FONT_DPI", "125".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn software_rendering_round_trips_through_preferences() {

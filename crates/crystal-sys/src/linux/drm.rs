@@ -6,7 +6,8 @@
 //! motion moves a plane instead of redrawing anything.
 //!
 //! Colour goes through the same legacy interface: `SETGAMMA` programs the
-//! CRTC's gamma table (Night Light, ICC calibration), and connector
+//! CRTC's gamma table (Night Light, ICC calibration), the CRTC's `CTM`
+//! property its colour matrix (colour filters), and connector
 //! properties set through `OBJ_SETPROPERTY` switch the signal to HDR
 //! (`HDR_OUTPUT_METADATA`, `Colorspace`, `max bpc`).
 
@@ -58,6 +59,7 @@ const CREATE_PROP_BLOB: usize = drm_iowr::<CreateBlob>(0xbd);
 const DESTROY_PROP_BLOB: usize = drm_iowr::<u32>(0xbe);
 const FB_MODIFIERS: u32 = 2;
 const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+const OBJECT_CRTC: u32 = 0xcccc_cccc;
 const PROP_RANGE: u32 = 1 << 1;
 const PROP_ENUM: u32 = 1 << 3;
 /// `HDMI_STATIC_METADATA_TYPE1` and the SMPTE ST 2084 EOTF.
@@ -340,7 +342,7 @@ struct HdrOutputMetadata {
     max_fall: u16,
 }
 
-/// One connector property: its id, current value, and (for enums) the
+/// One connector or CRTC property: its id, current value, and (for enums) the
 /// value of each name.
 struct Property {
     id: u32,
@@ -723,10 +725,10 @@ impl Card {
         ioctl_ptr(self.fd(), SET_GAMMA, &mut lut)
     }
 
-    fn connector_properties(&self, output: &Output) -> io::Result<Vec<(u32, u64)>> {
+    fn object_properties(&self, obj_id: u32, obj_type: u32) -> io::Result<Vec<(u32, u64)>> {
         let mut probe = ObjGetProperties {
-            obj_id: output.connector,
-            obj_type: OBJECT_CONNECTOR,
+            obj_id,
+            obj_type,
             ..ObjGetProperties::default()
         };
         ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut probe)?;
@@ -737,8 +739,8 @@ impl Card {
             props: ids.as_mut_ptr() as u64,
             prop_values: values.as_mut_ptr() as u64,
             count_props: count as u32,
-            obj_id: output.connector,
-            obj_type: OBJECT_CONNECTOR,
+            obj_id,
+            obj_type,
         };
         ioctl_ptr(self.fd(), OBJ_GET_PROPERTIES, &mut listed)?;
         let filled = (listed.count_props as usize).min(count);
@@ -747,7 +749,16 @@ impl Card {
 
     /// The connector property called `name`, when the driver has it.
     fn connector_property(&self, output: &Output, name: &str) -> io::Result<Option<Property>> {
-        for (id, value) in self.connector_properties(output)? {
+        self.object_property(output.connector, OBJECT_CONNECTOR, name)
+    }
+
+    fn object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        name: &str,
+    ) -> io::Result<Option<Property>> {
+        for (id, value) in self.object_properties(obj_id, obj_type)? {
             let mut probe = GetProperty {
                 prop_id: id,
                 ..GetProperty::default()
@@ -818,6 +829,58 @@ impl Card {
             obj_type: OBJECT_CONNECTOR,
         };
         ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request)
+    }
+
+    /// The CRTC can apply a colour matrix ([`Self::set_color_matrix`]).
+    pub fn has_color_matrix(&self, output: &Output) -> bool {
+        matches!(
+            self.object_property(output.crtc, OBJECT_CRTC, "CTM"),
+            Ok(Some(_))
+        )
+    }
+
+    /// Sets the matrix the CRTC applies to everything it shows, cursor
+    /// plane included, before the gamma table; `None` removes it. Rows give
+    /// red, green, and blue out. Programming the gamma table removes the
+    /// matrix, so it is set after that.
+    pub fn set_color_matrix(
+        &self,
+        output: &Output,
+        matrix: Option<[[f64; 3]; 3]>,
+    ) -> io::Result<()> {
+        let property = self
+            .object_property(output.crtc, OBJECT_CRTC, "CTM")?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "the CRTC has no colour matrix")
+            })?;
+        let set = |value: u64| {
+            let mut request = ObjSetProperty {
+                value,
+                prop_id: property.id,
+                obj_id: output.crtc,
+                obj_type: OBJECT_CRTC,
+            };
+            ioctl_ptr(self.fd(), OBJ_SET_PROPERTY, &mut request)
+        };
+        let Some(matrix) = matrix else {
+            return set(0);
+        };
+        // `struct drm_color_ctm`: S31.32 sign-magnitude, row-major.
+        let mut blob = [0u64; 9];
+        for (entry, value) in blob.iter_mut().zip(matrix.iter().flatten()) {
+            let magnitude = (value.abs() * (1u64 << 32) as f64).round() as u64;
+            *entry = magnitude | (u64::from(*value < 0.0) << 63);
+        }
+        let mut create = CreateBlob {
+            data: (&raw const blob) as u64,
+            length: std::mem::size_of_val(&blob) as u32,
+            blob_id: 0,
+        };
+        ioctl_ptr(self.fd(), CREATE_PROP_BLOB, &mut create)?;
+        let result = set(u64::from(create.blob_id));
+        // The CRTC state keeps its own reference.
+        let _ = ioctl_ptr(self.fd(), DESTROY_PROP_BLOB, &mut create.blob_id);
+        result
     }
 
     /// The display's EDID, when the connector exposes one.

@@ -623,6 +623,23 @@ impl Refract {
                 ]),
                 section(
                     vec![
+                        choice("Magnifier", "magnifier", &crystal_config::MAGNIFIER_CHOICES),
+                        self.choice(
+                            "Magnification",
+                            "magnification",
+                            c.preference("magnification", "2×"),
+                            &crystal_config::MAGNIFICATION_CHOICES,
+                        ),
+                        choice(
+                            "Colour filter",
+                            "color_filter",
+                            &crystal_config::COLOR_FILTER_CHOICES,
+                        ),
+                    ],
+                    "Full screen zooms around the pointer; the lens enlarges what is under it. Super+= and Super+- zoom in and out at any time. Screenshots and recordings show neither the magnifier nor the filter.",
+                ),
+                section(
+                    vec![
                         row(
                             "Reduce transparency",
                             self.switch("reduce_glass", c.blur == 0, change("glass", c.blur == 0)),

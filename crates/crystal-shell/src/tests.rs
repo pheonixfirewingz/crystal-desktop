@@ -51,7 +51,7 @@ fn test_shell(name: &str) -> Shell {
         apps_watcher: None,
         config_error: None,
         applied_quick,
-        applied_proxy: None,
+        applied_environment: None,
         deterministic: true,
         animations_env: false,
         system_session: false,
