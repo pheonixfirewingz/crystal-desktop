@@ -15,3 +15,7 @@ pub mod phone;
 pub mod session;
 pub mod view;
 pub mod wm;
+/// X11 apps through `xwayland-satellite`. Linux only: X11 is Linux's
+/// legacy, so LunaOS builds none of it.
+#[cfg(target_os = "linux")]
+pub mod xwayland;

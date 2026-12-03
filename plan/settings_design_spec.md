@@ -168,6 +168,11 @@ and where it matters, how the setting saves energy.
 - **Window rules:** list of rules matched on `app_id` and/or
   `xdg_toplevel_tag_v1` (workspace, floating/tiled, always-on-top, PiP,
   opacity) with Add… and Remove controls.
+- **X11 apps** (`xwayland`, on by default; Linux only, absent on LunaOS):
+  whether the session offers an X11 display. Crystal holds the sockets and
+  starts `xwayland-satellite` only when the first X11 client connects.
+  Applies at the next sign-in (apps keep the `DISPLAY` they started with);
+  `--no-xwayland` overrides it.
 
 ### Wallpaper
 - Hero with the currently active wallpaper (scheduled or default) and its resulting look, then six

@@ -81,7 +81,7 @@ const USAGE: &str = "crystal-comp [--backend auto|nested|drm|headless|offscreen]
 [--floating] [--exit-delay-ms N] [--maximize-debug-app] [--unfocus-debug-app] [--decoration-hover minimize|maximize|close] \
 [--trace-wayland=outer|inner|all] [--damage-overlay] [--frame-stats] [--debug-overlay] \
 [--open start|quick-settings|centre|usage|switcher|home|overview] [--open-desktop-menu] \
-[--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--deterministic] \
+[--notification SUMMARY] [--wait-for-notification] [--no-blur] [--no-animations] [--no-xwayland (Linux)] [--deterministic] \
 [--log-host-pings] [--input-script FILE] [--insecure-dev-consumers]";
 
 #[derive(Default)]
@@ -103,6 +103,9 @@ struct Options {
     debug_overlay: bool,
     no_blur: bool,
     no_animations: bool,
+    /// `--no-xwayland`: no X11 display, whatever the setting (Linux).
+    #[cfg(target_os = "linux")]
+    no_xwayland: bool,
     deterministic: bool,
     open_desktop_menu: bool,
     /// Panel or view opened at startup for goldens (`start`,
@@ -248,6 +251,8 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             "--debug-overlay" => options.debug_overlay = true,
             "--no-blur" => options.no_blur = true,
             "--no-animations" => options.no_animations = true,
+            #[cfg(target_os = "linux")]
+            "--no-xwayland" => options.no_xwayland = true,
             "--deterministic" => options.deterministic = true,
             "--open" => {
                 let panel = value("--open")?;
@@ -1190,6 +1195,37 @@ fn client_env(inner: &InnerServer) -> Vec<(&'static str, String)> {
     env
 }
 
+/// Claims an X11 display for X11 apps when `xwayland` is on (the default)
+/// and `xwayland-satellite` is installed. Nothing runs until an X11 client
+/// connects. Read once per session: apps keep the `DISPLAY` they started
+/// with. Linux only: LunaOS has no X11 legacy.
+#[cfg(target_os = "linux")]
+fn start_xwayland(
+    options: &Options,
+    config: &crystal_config::Config,
+) -> Option<crystal_comp::xwayland::Xwayland> {
+    if options.no_xwayland || options.deterministic || config.preference("xwayland", "on") != "on" {
+        return None;
+    }
+    let Some(executable) = crystal_comp::xwayland::Xwayland::find_executable() else {
+        eprintln!(
+            "X11 apps need the {} package",
+            crystal_comp::xwayland::EXECUTABLE
+        );
+        return None;
+    };
+    match crystal_comp::xwayland::Xwayland::bind(executable) {
+        Ok(xwayland) => {
+            println!("X11 display: {}", xwayland.display_name());
+            Some(xwayland)
+        }
+        Err(error) => {
+            eprintln!("no X11 display: {error}");
+            None
+        }
+    }
+}
+
 /// Offers client dma-bufs while the backend's renderer can draw them.
 fn sync_client_buffers<B: Backend>(inner: &InnerServer, backend: &B) -> std::io::Result<()> {
     match backend.client_buffer_formats() {
@@ -1433,6 +1469,17 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     );
     let mut power_saver = config.current().quick.power_saver && !options.deterministic;
     desktop.set_power_saver(power_saver);
+    // Before any child starts: they all get its DISPLAY, or none at all
+    // (a nested session must not send X11 apps to the host's display).
+    #[cfg(target_os = "linux")]
+    let mut xwayland = start_xwayland(options, config.current());
+    #[cfg(target_os = "linux")]
+    crystal_sys::process::set_child_environment(vec![(
+        "DISPLAY".to_owned(),
+        xwayland
+            .as_ref()
+            .map(crystal_comp::xwayland::Xwayland::display_name),
+    )]);
     let mut shell = if options.kiosk.is_some() {
         ShellSupervisor::disabled()
     } else {
@@ -1611,6 +1658,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             color_filter = apply_color(&mut color, &mut backend, config.current());
         }
         shell.supervise(&inner, options);
+        #[cfg(target_os = "linux")]
+        if let Some(xwayland) = xwayland.as_mut() {
+            xwayland.supervise(Instant::now(), &client_env(&inner));
+        }
         for consumer in &mut consumers {
             consumer.supervise(&inner);
         }
@@ -2220,6 +2271,15 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         .into_iter()
         .flatten()
         .min();
+        #[cfg(target_os = "linux")]
+        let timeout = timeout
+            .into_iter()
+            .chain(
+                xwayland
+                    .as_ref()
+                    .and_then(|xwayland| xwayland.timeout(Instant::now())),
+            )
+            .min();
         let backend_fds = backend.wait_fds();
         let mut fds = backend_fds
             .into_iter()
@@ -2228,6 +2288,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         fds.push(PollFd::readable(inner.wakeup_fd()));
         fds.push(PollFd::readable(lock_screen.wakeup_fd()));
         fds.push(PollFd::readable(config_watcher.as_fd()));
+        #[cfg(target_os = "linux")]
+        fds.extend(
+            xwayland
+                .iter()
+                .flat_map(|xwayland| xwayland.wait_fds())
+                .map(PollFd::readable),
+        );
         for process in [
             shell.process.as_ref(),
             desktop_client.as_ref(),

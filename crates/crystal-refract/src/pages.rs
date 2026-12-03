@@ -351,7 +351,8 @@ impl Refract {
                     rule_rows.push(shown("No window rules", "Matches app ID or toplevel tag"));
                 }
                 rule_rows.push(action("Add window rule", "Add…", Msg::AddWindowRule));
-                vec![
+                #[allow(unused_mut)]
+                let mut items = vec![
                     section(
                         vec![stacked_row(
                             "Window layout",
@@ -420,7 +421,17 @@ impl Refract {
                         rule_rows,
                         "Rules match an app ID or xdg_toplevel_tag_v1 tag when a window opens.",
                     ),
-                ]
+                ];
+                // X11 is Linux's legacy; LunaOS has no XWayland to switch.
+                #[cfg(target_os = "linux")]
+                items.insert(
+                    items.len() - 1,
+                    section(
+                        vec![flag("X11 apps", "xwayland", true)],
+                        "Older X11 apps and games, such as Steam, run through XWayland, which starts only when one opens. Needs the xwayland-satellite package. Applies at next sign-in.",
+                    ),
+                );
+                items
             }
             "wallpaper" => {
                 let now = self.hardware.time();

@@ -1,0 +1,157 @@
+//! X11 display sockets held for an X server started on demand.
+//!
+//! A display `:N` is claimed with the lock file `/tmp/.XN-lock` (the pid,
+//! right-aligned in ten columns, as X servers write it), then listened on at
+//! `/tmp/.X11-unix/XN` and at the same name in the abstract namespace.
+
+use std::io::{self, Write};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::path::{Path, PathBuf};
+
+/// Displays tried, from `:0` up.
+const MAX_DISPLAY: u32 = 32;
+const SOCKET_DIR: &str = "/tmp/.X11-unix";
+
+#[derive(Debug)]
+pub struct X11Sockets {
+    display: u32,
+    listeners: Vec<UnixListener>,
+    lock: PathBuf,
+    socket: PathBuf,
+}
+
+impl X11Sockets {
+    pub fn bind() -> io::Result<Self> {
+        ensure_socket_dir(Path::new(SOCKET_DIR))?;
+        let mut last = io::Error::new(io::ErrorKind::AddrInUse, "no free X11 display");
+        for display in 0..=MAX_DISPLAY {
+            match claim(display) {
+                Ok(Some(sockets)) => return Ok(sockets),
+                Ok(None) => {}
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    pub fn display(&self) -> u32 {
+        self.display
+    }
+
+    pub fn listeners(&self) -> &[UnixListener] {
+        &self.listeners
+    }
+}
+
+impl Drop for X11Sockets {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.lock);
+    }
+}
+
+/// The socket directory is shared by every user: sticky and world-writable.
+fn ensure_socket_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Takes display `display`, or `None` when another server holds it.
+fn claim(display: u32) -> io::Result<Option<X11Sockets>> {
+    let lock = PathBuf::from(format!("/tmp/.X{display}-lock"));
+    if !take_lock(&lock)? {
+        return Ok(None);
+    }
+    let socket = PathBuf::from(format!("{SOCKET_DIR}/X{display}"));
+    let release = |error: io::Error| {
+        let _ = std::fs::remove_file(&lock);
+        error
+    };
+    // The abstract name first: it cannot be stale, so a taken one means a
+    // live server without a lock file (another user's, in a container).
+    let address =
+        SocketAddr::from_abstract_name(socket.as_os_str().as_encoded_bytes()).map_err(release)?;
+    let abstract_listener = match UnixListener::bind_addr(&address) {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            let _ = std::fs::remove_file(&lock);
+            return Ok(None);
+        }
+        Err(error) => return Err(release(error)),
+    };
+    // We hold the lock, so a socket file left here is stale.
+    let _ = std::fs::remove_file(&socket);
+    let path_listener = UnixListener::bind(&socket).map_err(release)?;
+    Ok(Some(X11Sockets {
+        display,
+        listeners: vec![path_listener, abstract_listener],
+        lock,
+        socket,
+    }))
+}
+
+/// Creates the lock file, replacing one whose server is gone. `false`: a
+/// running process holds it.
+fn take_lock(lock: &Path) -> io::Result<bool> {
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock)
+        {
+            Ok(mut file) => {
+                let written = writeln!(file, "{:>10}", std::process::id())
+                    .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(0o444)));
+                if let Err(error) = written {
+                    let _ = std::fs::remove_file(lock);
+                    return Err(error);
+                }
+                return Ok(true);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let holder = std::fs::read_to_string(lock)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok());
+                match holder {
+                    Some(pid) if pid > 0 && !Path::new(&format!("/proc/{pid}")).exists() => {
+                        // Stale; a failed removal (another user's file)
+                        // leaves the display to its owner.
+                        if std::fs::remove_file(lock).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_lock_is_replaced_and_live_lock_kept() {
+        let dir = std::env::temp_dir().join(format!("crystal-sys-x11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("lock");
+        let _ = std::fs::remove_file(&lock);
+        // No process has pid 0x7fff_fff0.
+        std::fs::write(&lock, format!("{:>10}\n", 0x7fff_fff0u32)).unwrap();
+        assert!(take_lock(&lock).unwrap());
+        let text = std::fs::read_to_string(&lock).unwrap();
+        assert_eq!(text, format!("{:>10}\n", std::process::id()));
+        // Ours, and we are alive.
+        assert!(!take_lock(&lock).unwrap());
+        let _ = std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

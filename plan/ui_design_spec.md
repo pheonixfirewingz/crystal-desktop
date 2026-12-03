@@ -1320,7 +1320,10 @@ acknowledgement, frame callbacks released only after Crystal presents):
 - `wp_content_type_v1`, `wp_tearing_control_v1`: see
   [Fullscreen games and video](#fullscreen-games-and-video).
 
-XWayland is still to come (`roadmap_1_0.md`). Crystal offers none of `ext_session_lock_v1`,
+On Linux, X11 apps run through `xwayland-satellite`, which Crystal starts when the
+first X11 client connects to the display it holds (`DISPLAY`, Refract ›
+Desktop & Windows › X11 apps); their windows arrive as ordinary
+`xdg_toplevel`s and popups and get Crystal's frame. Crystal offers none of `ext_session_lock_v1`,
 `ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
 `ext_data_control_v1`: the lock screen, idle handling, and window switcher
 are Crystal's own.

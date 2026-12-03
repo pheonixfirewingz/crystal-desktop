@@ -590,6 +590,15 @@ pub mod process {
         crate::platform::process::spawn_with_fd(command, fd, target)
     }
 
+    /// Spawns `command` with an unblocked signal mask and `fds` duplicated
+    /// into the child at descriptors 3, 4, and on, in order, inheritable
+    /// across `exec`. At most 16. Linux only: its one user is XWayland.
+    #[cfg(target_os = "linux")]
+    pub fn spawn_with_fds(command: &mut Command, fds: &[BorrowedFd<'_>]) -> io::Result<Child> {
+        apply_child_environment(command);
+        crate::platform::process::spawn_with_fds(command, fds)
+    }
+
     /// Real user ID of the calling process.
     pub fn user_id() -> u32 {
         crate::platform::process::user_id()
@@ -671,6 +680,23 @@ pub mod process {
     pub fn parent_pid(pid: u32) -> Option<u32> {
         crate::platform::process::parent_pid(pid)
     }
+}
+
+/// X11 display sockets, held until an X server started on demand takes
+/// them over (`-listenfd`). Linux only: X11 is Linux's legacy, and LunaOS
+/// builds none of this (no stub, nothing to port).
+#[cfg(target_os = "linux")]
+pub mod x11 {
+    /// A claimed display `:N`: its lock file and listening sockets (a path
+    /// in `/tmp/.X11-unix` and, where the OS has one, an abstract name).
+    /// Dropping it removes the lock and socket files.
+    ///
+    /// - `bind() -> io::Result<X11Sockets>` claims the lowest free display,
+    ///   replacing a lock whose server is gone.
+    /// - `display(&self) -> u32` is `N`.
+    /// - `listeners(&self) -> &[UnixListener]` are readable once a client
+    ///   connects; nothing accepts on them here.
+    pub use crate::platform::x11::X11Sockets;
 }
 
 /// Process signals delivered as a readable descriptor.
@@ -2419,6 +2445,19 @@ mod parity {
     #[test]
     fn luna_stub_mirrors_every_linux_signature() {
         assert_backend_signatures!(linux, luna);
+    }
+
+    /// Linux-only APIs (X11 apps): pinned here, absent from the LunaOS
+    /// stub on purpose.
+    #[test]
+    fn linux_only_signatures() {
+        use crate::linux as b;
+        use b::fd::BorrowedFd;
+        let _: fn(&mut Command, &[BorrowedFd<'_>]) -> io::Result<Child> =
+            b::process::spawn_with_fds;
+        let _: fn() -> io::Result<b::x11::X11Sockets> = b::x11::X11Sockets::bind;
+        let _: fn(&b::x11::X11Sockets) -> u32 = b::x11::X11Sockets::display;
+        let _: fn(&b::x11::X11Sockets) -> &[b::net::UnixListener] = b::x11::X11Sockets::listeners;
     }
 }
 

@@ -36,11 +36,6 @@ items are removed; history lives in git.
 
 ## App Compatibility & Input
 
-- [ ] **XWayland**
-  - Start rootless `Xwayland` on first X11 connection (socket-activated, no
-    idle cost when unused). Bridge windows, clipboard, drag-and-drop, cursors,
-    and scaling for X11 clients.
-  - Needed for Steam, many Wine/Proton games, and older X11 Flatpaks.
 - [ ] **Input methods**
   - `zwp_text_input_manager_v3` is a compatibility stub. Add
     `zwp_input_method_v2` and an IBus / Fcitx5 bridge for CJK and other

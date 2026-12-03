@@ -80,6 +80,14 @@ other crate needs to change either way.
 | `session::{Pam, user, spawn, release_tty, free_vt, activate_vt, active_vt}` | greeter | `libpam.so.0`, NSS, `setsid`/`TIOCSCTTY`/`setresuid`, VT ioctls | Login authentication, user/group lookup, session spawning with credentials and controlling terminal, and VT allocation |
 | `alsa::{cards, set_playback_*, set_capture_*, ControlMonitor}` | shell, refract | `/dev/snd/controlC*` | Direct kernel audio mixer fallback when PipeWire/PulseAudio are not running (optional) |
 
+### Linux only
+
+`process::spawn_with_fds` and `x11::X11Sockets` exist only on Linux. They
+serve X11 apps (XWayland through `xwayland-satellite`), a Linux legacy
+LunaOS does not carry: the LunaOS backend has no stub for them and
+`crystal-comp` builds no XWayland code there. The `linux_only_signatures`
+test pins them instead of the parity test.
+
 ## Key architectural constraints
 
 ### Event loops and zero-wakeup idle

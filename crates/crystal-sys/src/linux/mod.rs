@@ -9,6 +9,7 @@ pub mod net;
 pub mod pty;
 mod vk;
 pub mod vt;
+pub mod x11;
 pub mod xkb;
 
 pub mod fd {
@@ -616,6 +617,38 @@ pub mod process {
                 } else {
                     ffi::dup2(source, target).map(|_| ())
                 }
+            });
+        }
+        command.spawn()
+    }
+
+    pub fn spawn_with_fds(command: &mut Command, fds: &[BorrowedFd<'_>]) -> io::Result<Child> {
+        let sources = fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
+        let first = 3;
+        let above = first + sources.len() as RawFd;
+        // SAFETY: the closure only calls async-signal-safe functions on
+        // descriptors that `fds` keeps open until `spawn` below returns.
+        unsafe {
+            command.pre_exec(move || {
+                reset_signal_mask();
+                reset_cpu_affinity();
+                // Move every source above the targets first, so placing one
+                // never overwrites another that is still to be placed.
+                let mut moved = [0 as RawFd; 16];
+                if sources.len() > moved.len() {
+                    return Err(io::Error::from_raw_os_error(ffi::EINVAL));
+                }
+                for (slot, &source) in moved.iter_mut().zip(&sources) {
+                    // SAFETY: `source` is live in the child.
+                    *slot = ffi::fcntl(source, ffi::F_DUPFD_CLOEXEC, above as usize)?;
+                }
+                for (index, &source) in moved[..sources.len()].iter().enumerate() {
+                    // SAFETY: `source` is a fresh duplicate; the target is
+                    // private to the not-yet-executed child. dup2 leaves the
+                    // new descriptor inheritable.
+                    ffi::dup2(source, first + index as RawFd)?;
+                }
+                Ok(())
             });
         }
         command.spawn()
@@ -1378,6 +1411,23 @@ mod tests {
             .wait()
             .unwrap();
         assert!(status.success(), "descriptor {raw} was closed at exec");
+    }
+
+    #[test]
+    fn spawn_with_fds_places_descriptors_from_three_up() {
+        let (a, _a) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (b, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        // Both are sockets, and nothing else is passed.
+        command
+            .arg("-c")
+            .arg("[ -S /proc/self/fd/3 ] && [ -S /proc/self/fd/4 ] && ! [ -e /proc/self/fd/5 ]");
+        let fds = [fd::AsFd::as_fd(&b), fd::AsFd::as_fd(&a)];
+        let status = process::spawn_with_fds(&mut command, &fds)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(status.success(), "descriptors 3 and 4 were not passed");
     }
 
     #[test]

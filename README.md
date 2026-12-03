@@ -65,7 +65,7 @@ Common flags:
 --size WIDTHxHEIGHT | --fixed-size WIDTHxHEIGHT
 --debug-overlay | --damage-overlay | --frame-stats
 --trace-wayland=outer|inner|all
---no-blur | --no-animations
+--no-blur | --no-animations | --no-xwayland
 --capture FILE.ppm --exit-after-capture
 --open start|quick-settings|centre | --open-desktop-menu
 ```
