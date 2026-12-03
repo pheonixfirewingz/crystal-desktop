@@ -1031,6 +1031,18 @@ pub struct SurfaceSnapshot {
     pub alpha_multiplier: u32,
     /// Committed `wp_content_type_v1` and `wp_tearing_control_v1` state.
     pub hints: crate::desktop::PresentationHints,
+    /// For a subsurface: the window it belongs to. It moves, stacks, and
+    /// hides with that window.
+    pub anchor: Option<SubsurfaceAnchor>,
+}
+
+/// Where a subsurface sits on the surface at the root of its tree (a
+/// window, popup, or shell surface of the same client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubsurfaceAnchor {
+    pub root: u32,
+    /// From the root's `(x, y)`.
+    pub offset: (i32, i32),
 }
 
 /// Rectangles `(x, y, width, height)` a surface takes input in.
@@ -1537,7 +1549,22 @@ impl InnerServer {
                 .flatten();
             surfaces.push(snapshot);
         }
-        surfaces.sort_by_key(|surface| surface_stack_key(&input.wm, surface));
+        // Subsurfaces of hidden windows are hidden too.
+        let roots = surfaces
+            .iter()
+            .filter(|surface| surface.anchor.is_none())
+            .map(|surface| (surface.client_id, surface.surface_id))
+            .collect::<Vec<_>>();
+        surfaces.retain(|surface| {
+            surface
+                .anchor
+                .is_none_or(|anchor| roots.contains(&(surface.client_id, anchor.root)))
+        });
+        follow_anchors(&mut surfaces);
+        let keys = stack_keys(&input.wm, &surfaces);
+        let mut keyed = surfaces.into_iter().zip(keys).collect::<Vec<_>>();
+        keyed.sort_by_key(|(_, key)| *key);
+        let surfaces = keyed.into_iter().map(|(surface, _)| surface).collect();
         drop(input);
         drop(raw_surfaces);
         surfaces
@@ -2523,6 +2550,7 @@ impl InnerServer {
                         size = (window.width, window.height);
                         client_decorated = window.client_decorated;
                     }
+                    follow_anchors(&mut surfaces);
                     let frame = frame_of(
                         Rect {
                             x: new_x,
@@ -3695,12 +3723,15 @@ fn sync_wm_to_surfaces_and_configure(hub: &mut InputHub, surfaces: &mut [Surface
             }
         }
     }
+    follow_anchors(surfaces);
 }
 
 /// Stacking rank shared by rendering (`InnerServer::surfaces`) and hit
 /// testing, so the pointer always reaches what is drawn on top.
 /// In tiling mode, per-window floating windows sit above tiled windows,
-/// and fullscreen windows sit above the taskbar panel.
+/// and fullscreen windows sit above the taskbar panel. Window popups
+/// (menus, submenus, tooltips) sit above both, so a menu that reaches the
+/// taskbar, or one opened from a fullscreen window, is not hidden.
 fn surface_stack_key(wm: &WindowManager, surface: &SurfaceSnapshot) -> (u8, u8, u64) {
     match surface.kind {
         SurfaceKind::Wallpaper => (0, 0, 0),
@@ -3714,11 +3745,97 @@ fn surface_stack_key(wm: &WindowManager, surface: &SurfaceSnapshot) -> (u8, u8, 
             }
         }
         SurfaceKind::Subsurface => (3, 0, 0),
-        SurfaceKind::Popup => (4, 0, 0),
         SurfaceKind::Panel => (5, 0, 0),
+        SurfaceKind::Popup => (5, 2, 0),
         SurfaceKind::TrayPopup => (6, 0, 0),
         SurfaceKind::Notification => (7, 0, 0),
         SurfaceKind::Overlay => (8, 0, 0),
+    }
+}
+
+/// The root a subsurface is anchored to, when it is in `surfaces`.
+fn anchor_root<'a>(
+    surfaces: &'a [SurfaceSnapshot],
+    surface: &SurfaceSnapshot,
+) -> Option<&'a SurfaceSnapshot> {
+    let anchor = surface.anchor?;
+    surfaces.iter().find(|candidate| {
+        candidate.anchor.is_none()
+            && candidate.client_id == surface.client_id
+            && candidate.surface_id == anchor.root
+    })
+}
+
+/// [`surface_stack_key`] for each of `surfaces`: a subsurface stacks just
+/// above its root window instead of above every window.
+fn stack_keys(wm: &WindowManager, surfaces: &[SurfaceSnapshot]) -> Vec<((u8, u8, u64), bool)> {
+    surfaces
+        .iter()
+        .map(|surface| match anchor_root(surfaces, surface) {
+            Some(root) => (surface_stack_key(wm, root), true),
+            None => (surface_stack_key(wm, surface), false),
+        })
+        .collect()
+}
+
+/// Moves anchored subsurfaces to their offsets from their roots.
+fn follow_anchors(surfaces: &mut [SurfaceSnapshot]) {
+    for index in 0..surfaces.len() {
+        let Some(anchor) = surfaces[index].anchor else {
+            continue;
+        };
+        let Some((x, y)) = anchor_root(surfaces, &surfaces[index]).map(|root| (root.x, root.y))
+        else {
+            continue;
+        };
+        surfaces[index].x = x + anchor.offset.0;
+        surfaces[index].y = y + anchor.offset.1;
+    }
+}
+
+/// The surface at the root of `surface`'s subsurface tree, when it has one.
+fn subsurface_root(objects: &HashMap<u32, Object>, mut surface: u32) -> Option<u32> {
+    const MAX_DEPTH: u32 = 8;
+    let mut root = None;
+    for _ in 0..=MAX_DEPTH {
+        let Some(Object::Surface {
+            role: Some(SurfaceRole::Subsurface(id)),
+            ..
+        }) = objects.get(&surface)
+        else {
+            return root;
+        };
+        let Some(&Object::Subsurface { parent, .. }) = objects.get(id) else {
+            return root;
+        };
+        surface = parent;
+        root = Some(parent);
+    }
+    None
+}
+
+/// Records where the subsurface `surface` sits on its root, so it follows
+/// the root without a commit of its own.
+fn anchor_subsurface(
+    objects: &HashMap<u32, Object>,
+    client: u64,
+    surfaces: &mut [SurfaceSnapshot],
+    surface: u32,
+) {
+    let root = subsurface_root(objects, surface).and_then(|root| {
+        surfaces
+            .iter()
+            .find(|candidate| candidate.client_id == client && candidate.surface_id == root)
+            .map(|candidate| (root, candidate.x, candidate.y))
+    });
+    if let Some(snapshot) = surfaces
+        .iter_mut()
+        .find(|candidate| candidate.client_id == client && candidate.surface_id == surface)
+    {
+        snapshot.anchor = root.map(|(root, x, y)| SubsurfaceAnchor {
+            root,
+            offset: (snapshot.x - x, snapshot.y - y),
+        });
     }
 }
 
@@ -3917,35 +4034,45 @@ fn stacked_candidates<'a>(
     workspace: u8,
     modal: bool,
 ) -> impl Iterator<Item = &'a SurfaceSnapshot> {
+    let takes_input = |surface: &SurfaceSnapshot| match surface.kind {
+        SurfaceKind::Application => {
+            let id = (surface.client_id, surface.surface_id);
+            !modal
+                && !surface.minimized
+                && if wm.is_phone() {
+                    wm.shows_window(id, surface.workspace)
+                } else {
+                    surface.workspace == workspace
+                }
+        }
+        SurfaceKind::Popup => !modal,
+        SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
+        // While a shell panel is open only the shell's popovers and
+        // menus take input.
+        SurfaceKind::TrayPopup => !modal || surface.client_id == SHELL_CLIENT,
+        // Drag icons are overlays too, but only the shell's take input.
+        SurfaceKind::Overlay => surface.client_id == SHELL_CLIENT,
+        // The wallpaper takes clicks on empty desktop (deselect, menus).
+        SurfaceKind::Wallpaper => !modal,
+        SurfaceKind::Subsurface => !modal,
+    };
     let mut candidates = surfaces
         .iter()
         .enumerate()
-        .filter(|(_, surface)| match surface.kind {
-            SurfaceKind::Application => {
-                let id = (surface.client_id, surface.surface_id);
-                !modal
-                    && !surface.minimized
-                    && if wm.is_phone() {
-                        wm.shows_window(id, surface.workspace)
-                    } else {
-                        surface.workspace == workspace
-                    }
-            }
-            SurfaceKind::Popup => !modal,
-            SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
-            // While a shell panel is open only the shell's popovers and
-            // menus take input.
-            SurfaceKind::TrayPopup => !modal || surface.client_id == SHELL_CLIENT,
-            // Drag icons are overlays too, but only the shell's take input.
-            SurfaceKind::Overlay => surface.client_id == SHELL_CLIENT,
-            // The wallpaper takes clicks on empty desktop (deselect, menus).
-            SurfaceKind::Wallpaper => !modal,
-            // Sub-surfaces take input like any surface: Chromium draws its
-            // in-window menus and bubbles in them.
-            SurfaceKind::Subsurface => !modal,
+        .filter(|(_, surface)| {
+            // Sub-surfaces take input like any surface (Chromium draws its
+            // in-window menus and bubbles in them), but only while their
+            // window does.
+            takes_input(surface) && anchor_root(surfaces, surface).is_none_or(takes_input)
         })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|(index, surface)| (surface_stack_key(wm, surface), *index));
+    candidates.sort_by_key(|(index, surface)| {
+        let key = match anchor_root(surfaces, surface) {
+            Some(root) => (surface_stack_key(wm, root), true),
+            None => (surface_stack_key(wm, surface), false),
+        };
+        (key, *index)
+    });
     candidates.into_iter().rev().map(|(_, surface)| surface)
 }
 
@@ -4878,6 +5005,9 @@ enum Object {
         xdg_surface: u32,
         parent: Option<u32>,
         positioner: PositionerState,
+        /// `(x, y, width, height)` from the parent's window geometry, after
+        /// the positioner's constraint adjustments.
+        geometry: (i32, i32, i32, i32),
     },
     Seat {
         version: u32,
@@ -6042,7 +6172,9 @@ fn dispatch(
         if parent != 0 && !matches!(objects.get(&parent), Some(Object::XdgSurface { .. })) {
             return Err(protocol_error("popup parent is not an xdg_surface"));
         }
-        Some((id, parent, positioner))
+        let bounds = popup_bounds(objects, context, (parent != 0).then_some(parent));
+        let geometry = popup_geometry(&positioner, bounds);
+        Some((id, parent, positioner, geometry))
     } else {
         None
     };
@@ -6062,7 +6194,12 @@ fn dispatch(
             }
             _ => return Err(protocol_error("popup repositioner is invalid")),
         };
-        Some((positioner, token))
+        let parent = match objects.get(&message.sender_id) {
+            Some(Object::XdgPopup { parent, .. }) => *parent,
+            _ => None,
+        };
+        let geometry = popup_geometry(&positioner, popup_bounds(objects, context, parent));
+        Some((positioner, token, geometry))
     } else {
         None
     };
@@ -6767,7 +6904,7 @@ fn dispatch(
                     .insert(xdg_surface, (id, configured));
             }
             2 => {
-                let (id, parent, positioner) = prepared_popup
+                let (id, parent, positioner, geometry) = prepared_popup
                     .take()
                     .ok_or_else(|| protocol_error("invalid popup request"))?;
                 if toplevel.is_some() || popup.is_some() {
@@ -6775,7 +6912,7 @@ fn dispatch(
                 }
                 *popup = Some(id);
                 let xdg_surface = message.sender_id;
-                let (x, y, width, height) = popup_geometry(&positioner);
+                let (x, y, width, height) = geometry;
                 let configured = context.serial;
                 context.serial = context.serial.wrapping_add(1).max(1);
                 *configure_serial = Some(configured);
@@ -6786,6 +6923,7 @@ fn dispatch(
                         xdg_surface,
                         parent: (parent != 0).then_some(parent),
                         positioner,
+                        geometry,
                     },
                 );
                 connection.send(id, 0, Arguments::new().int(x).int(y).int(width).int(height))?;
@@ -7064,6 +7202,7 @@ fn dispatch(
             xdg_surface,
             parent: _,
             positioner,
+            geometry,
         } => match message.opcode {
             0 => {
                 let xdg = *xdg_surface;
@@ -7085,11 +7224,12 @@ fn dispatch(
                 }
             }
             2 => {
-                let (replacement, token) = prepared_reposition
+                let (replacement, token, constrained) = prepared_reposition
                     .take()
                     .ok_or_else(|| protocol_error("invalid popup reposition request"))?;
                 *positioner = replacement;
-                let (x, y, width, height) = popup_geometry(positioner);
+                *geometry = constrained;
+                let (x, y, width, height) = constrained;
                 let xdg = *xdg_surface;
                 connection.send(
                     message.sender_id,
@@ -10386,6 +10526,7 @@ fn move_dragged_toplevel(
         w.target_frame = frame;
         w.snapped = None;
     }
+    follow_anchors(surfaces);
 }
 
 /// A window's frame for its content rectangle: client-decorated windows
@@ -10556,6 +10697,7 @@ fn configure_window(
             window.y = y;
         }
     }
+    follow_anchors(&mut surfaces);
     Ok(())
 }
 
@@ -10628,35 +10770,151 @@ fn centered_position(area: Rect, size: (u32, u32), index: i32) -> (i32, i32) {
     (x.max(area.x), y.max(area.y) + Theme::TITLEBAR_HEIGHT as i32)
 }
 
-/// Popup `(x, y, width, height)` from its positioner. Every value is the
-/// client's, so the sums saturate instead of overflowing.
-fn popup_geometry(positioner: &PositionerState) -> (i32, i32, i32, i32) {
+/// The output in `parent`'s coordinates (from its window geometry): the
+/// area a popup of it must stay in. `None` when the parent is not placed.
+fn popup_bounds(
+    objects: &HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+    parent: Option<u32>,
+) -> Option<Rect> {
+    let surface = xdg_role_surface(objects, parent?)?;
+    let (x, y) = context
+        .shared
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|candidate| {
+            candidate.client_id == context.client_id && candidate.surface_id == surface
+        })
+        .map(|parent| (parent.x, parent.y))?;
+    let (width, height) = unpack_size(context.output_size.load(Ordering::Acquire));
+    Some(Rect {
+        x: -x,
+        y: -y,
+        width,
+        height,
+    })
+}
+
+/// An `xdg_positioner` anchor or gravity as edges on each axis: `-1` left
+/// or top, `0` centre, `1` right or bottom.
+fn positioner_edges(value: u32) -> (i32, i32) {
+    match value {
+        1 => (0, -1),
+        2 => (0, 1),
+        3 => (-1, 0),
+        4 => (1, 0),
+        5 => (-1, -1),
+        6 => (-1, 1),
+        7 => (1, -1),
+        8 => (1, 1),
+        _ => (0, 0),
+    }
+}
+
+/// One axis of a popup: where it starts and how long it is.
+struct PopupAxis {
+    /// The anchor rectangle's start and length.
+    rect: (i32, i32),
+    anchor: i32,
+    gravity: i32,
+    size: i32,
+    offset: i32,
+    /// The allowed `[start, end)`, when known.
+    bounds: Option<(i32, i32)>,
+    flip: bool,
+    slide: bool,
+    resize: bool,
+}
+
+impl PopupAxis {
+    fn place(&self, anchor: i32, gravity: i32, offset: i32) -> i32 {
+        let (start, length) = self.rect;
+        let point = match anchor {
+            -1 => start,
+            0 => start.saturating_add(length / 2),
+            _ => start.saturating_add(length),
+        };
+        match gravity {
+            -1 => point.saturating_sub(self.size),
+            0 => point.saturating_sub(self.size / 2),
+            _ => point,
+        }
+        .saturating_add(offset)
+    }
+
+    /// Applies the positioner's constraint adjustments, in the protocol's
+    /// order: flip, then slide, then resize.
+    fn solve(&self) -> (i32, i32) {
+        let mut position = self.place(self.anchor, self.gravity, self.offset);
+        let mut size = self.size;
+        let Some((low, high)) = self.bounds else {
+            return (position, size);
+        };
+        let fits =
+            |position: i32, size: i32| position >= low && position.saturating_add(size) <= high;
+        if fits(position, size) {
+            return (position, size);
+        }
+        if self.flip {
+            let flipped = self.place(-self.anchor, -self.gravity, -self.offset);
+            if fits(flipped, size) {
+                return (flipped, size);
+            }
+        }
+        if self.slide {
+            if position.saturating_add(size) > high {
+                position = high.saturating_sub(size);
+            }
+            // When it cannot fit, the start stays visible.
+            position = position.max(low);
+        }
+        if self.resize {
+            let start = position.max(low);
+            let end = position.saturating_add(size).min(high);
+            if end > start {
+                (position, size) = (start, end - start);
+            }
+        }
+        (position, size)
+    }
+}
+
+/// Popup `(x, y, width, height)` from its positioner, kept inside `bounds`
+/// (the output, in the same coordinates) as far as the client's
+/// constraint adjustments allow. Every value is the client's, so the sums
+/// saturate instead of overflowing.
+fn popup_geometry(positioner: &PositionerState, bounds: Option<Rect>) -> (i32, i32, i32, i32) {
     let (width, height) = positioner.size.unwrap_or((1, 1));
     let (rect_x, rect_y, rect_width, rect_height) = positioner.anchor_rect.unwrap_or((0, 0, 1, 1));
-    let anchor_x = match positioner.anchor {
-        1 | 4 | 6 => rect_x,
-        2 | 7 => rect_x.saturating_add(rect_width / 2),
-        3 | 5 | 8 => rect_x.saturating_add(rect_width),
-        _ => rect_x,
-    };
-    let anchor_y = match positioner.anchor {
-        1..=3 => rect_y,
-        4 | 5 => rect_y.saturating_add(rect_height / 2),
-        6..=8 => rect_y.saturating_add(rect_height),
-        _ => rect_y,
-    };
-    let x = match positioner.gravity {
-        1 | 4 | 6 => anchor_x.saturating_sub(width),
-        2 | 7 => anchor_x.saturating_sub(width / 2),
-        _ => anchor_x,
+    let anchor = positioner_edges(positioner.anchor);
+    let gravity = positioner_edges(positioner.gravity);
+    let adjust = positioner.constraint_adjustment;
+    let span = |start: i32, length: u32| (start, start.saturating_add(length as i32));
+    let (x, width) = PopupAxis {
+        rect: (rect_x, rect_width),
+        anchor: anchor.0,
+        gravity: gravity.0,
+        size: width,
+        offset: positioner.offset.0,
+        bounds: bounds.map(|b| span(b.x, b.width)),
+        flip: adjust & 4 != 0,
+        slide: adjust & 1 != 0,
+        resize: adjust & 16 != 0,
     }
-    .saturating_add(positioner.offset.0);
-    let y = match positioner.gravity {
-        1..=3 => anchor_y.saturating_sub(height),
-        4 | 5 => anchor_y.saturating_sub(height / 2),
-        _ => anchor_y,
+    .solve();
+    let (y, height) = PopupAxis {
+        rect: (rect_y, rect_height),
+        anchor: anchor.1,
+        gravity: gravity.1,
+        size: height,
+        offset: positioner.offset.1,
+        bounds: bounds.map(|b| span(b.y, b.height)),
+        flip: adjust & 8 != 0,
+        slide: adjust & 2 != 0,
+        resize: adjust & 32 != 0,
     }
-    .saturating_add(positioner.offset.1);
+    .solve();
     (x, y, width, height)
 }
 
@@ -11473,12 +11731,12 @@ fn commit_buffer(
             return None;
         };
         let Object::XdgPopup {
-            parent, positioner, ..
+            parent, geometry, ..
         } = objects.get(popup)?
         else {
             return None;
         };
-        Some((*parent, popup_geometry(positioner)))
+        Some((*parent, *geometry))
     });
     let kind = match role {
         Some(SurfaceRole::Shell(kind)) => kind,
@@ -11985,6 +12243,7 @@ fn commit_buffer(
             .copied()
             .unwrap_or(u32::MAX),
         hints: context.hints.committed(surface_id),
+        anchor: None,
     };
     let inserted = if let Some(old) = surfaces
         .iter_mut()
@@ -12006,6 +12265,9 @@ fn commit_buffer(
         surface_id,
         0,
     );
+    anchor_subsurface(objects, context.client_id, &mut surfaces, surface_id);
+    // Other windows this commit re-tiled carry their subsurfaces along.
+    follow_anchors(&mut surfaces);
     if inserted && kind == SurfaceKind::Application {
         input.switcher = None;
         input.wm.set_focused(Some(id));
@@ -12074,6 +12336,7 @@ fn place_subsurfaces(
             snapshot.x = parent_x - offset_x + x;
             snapshot.y = parent_y - offset_y + y;
         }
+        anchor_subsurface(objects, client, surfaces, child);
         if depth < MAX_DEPTH {
             place_subsurfaces(objects, offsets, client, surfaces, child, depth + 1);
         }
@@ -14965,7 +15228,8 @@ mod tests {
                 popup_reader.int().unwrap(),
                 popup_reader.int().unwrap()
             ),
-            (5, 6, 20, 10)
+            // No anchor or gravity: centred on the anchor rectangle.
+            (15, 11, 20, 10)
         );
         let popup_surface_configure = client.receive().unwrap();
         assert_eq!(popup_surface_configure.sender_id, 26);
@@ -14987,7 +15251,7 @@ mod tests {
         assert_eq!(popup_surfaces[2].kind, SurfaceKind::Popup);
         assert_eq!(
             (popup_surfaces[2].x, popup_surfaces[2].y),
-            (popup_surfaces[1].x + 5, popup_surfaces[1].y + 6)
+            (popup_surfaces[1].x + 15, popup_surfaces[1].y + 11)
         );
         drop(popup_surfaces);
         drop(client);
@@ -15030,6 +15294,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -15244,6 +15509,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         });
         server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
         server.forward_input(InputEvent::PointerButton {
@@ -15303,6 +15569,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let server = InnerServer {
             bell: Arc::default(),
@@ -15439,6 +15706,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         // Window 3 is stacked above window 2 and covers its right border.
         let surfaces = vec![surface(2, 100), surface(3, 305)];
@@ -15677,6 +15945,7 @@ mod tests {
                 color: None,
                 alpha_multiplier: u32::MAX,
                 hints: Default::default(),
+                anchor: None,
             },
             SurfaceSnapshot {
                 client_id: 82,
@@ -15712,6 +15981,7 @@ mod tests {
                 color: None,
                 alpha_multiplier: u32::MAX,
                 hints: Default::default(),
+                anchor: None,
             },
         ]));
         let presentation = Arc::new(AtomicU64::new(0));
@@ -16185,6 +16455,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         }]));
         let server_shared = Arc::clone(&shared);
         let input = Arc::new(Mutex::new(InputHub::default()));
@@ -16609,6 +16880,7 @@ mod tests {
                 color: None,
                 alpha_multiplier: u32::MAX,
                 hints: Default::default(),
+                anchor: None,
             }
         }
         let surfaces = Arc::new(Mutex::new(vec![window(82, 200), window(81, 0)]));
@@ -16940,6 +17212,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         }
     }
 
@@ -17024,6 +17297,160 @@ mod tests {
         };
         let surfaces = vec![surfaces[0].clone(), empty];
         assert_eq!(hit_window(&surfaces, &wm, 0, 120.0, 120.0).unwrap().1, 1);
+    }
+
+    #[test]
+    fn subsurfaces_stack_move_and_hide_with_their_window() {
+        // Tor Browser draws its page in a subsurface: it must stay under
+        // windows above the browser and follow drags without a commit.
+        let rect = |x| Rect {
+            x,
+            y: 100,
+            width: 400,
+            height: 400,
+        };
+        let browser = SurfaceSnapshot {
+            client_id: 5,
+            argb: false,
+            ..shell_surface(1, SurfaceKind::Application, rect(100), vec![0; 0])
+        };
+        let page = SurfaceSnapshot {
+            client_id: 5,
+            argb: false,
+            anchor: Some(SubsurfaceAnchor {
+                root: 1,
+                offset: (0, 40),
+            }),
+            ..shell_surface(2, SurfaceKind::Subsurface, rect(100), vec![0; 0])
+        };
+        let other = SurfaceSnapshot {
+            client_id: 6,
+            argb: false,
+            ..shell_surface(1, SurfaceKind::Application, rect(300), vec![0; 0])
+        };
+        let mut wm = WindowManager::new();
+        let now = Instant::now();
+        for id in [(5, 1), (6, 1)] {
+            wm.insert_window(id, rect(0), (1920, 1080), (0, 0), now);
+        }
+        wm.set_focused(Some((6, 1)));
+        let mut surfaces = vec![browser, page, other];
+        follow_anchors(&mut surfaces);
+        assert_eq!((surfaces[1].x, surfaces[1].y), (100, 140));
+        assert_eq!(hit_window(&surfaces, &wm, 0, 350.0, 300.0).unwrap().0, 6);
+        assert_eq!(hit_window(&surfaces, &wm, 0, 150.0, 300.0).unwrap().1, 2);
+        let keys = stack_keys(&wm, &surfaces);
+        assert!(keys[0] < keys[1] && keys[1] < keys[2]);
+
+        surfaces[0].x = 900;
+        follow_anchors(&mut surfaces);
+        assert_eq!((surfaces[1].x, surfaces[1].y), (900, 140));
+
+        surfaces[0].minimized = true;
+        assert!(hit_window(&surfaces, &wm, 0, 950.0, 300.0).is_none());
+    }
+
+    #[test]
+    fn popup_positioner_follows_the_protocol_anchor_and_gravity() {
+        // A GTK submenu: the item's top-right corner, growing right and down.
+        let submenu = PositionerState {
+            size: Some((200, 300)),
+            anchor_rect: Some((10, 40, 180, 30)),
+            anchor: 7,
+            gravity: 8,
+            ..PositionerState::default()
+        };
+        assert_eq!(popup_geometry(&submenu, None), (190, 40, 200, 300));
+        // A menu-bar menu: under the button, growing down and right.
+        let menu = PositionerState {
+            anchor: 6,
+            gravity: 8,
+            ..submenu.clone()
+        };
+        assert_eq!(popup_geometry(&menu, None), (10, 70, 200, 300));
+        // A centred tooltip above its anchor.
+        let tooltip = PositionerState {
+            anchor: 1,
+            gravity: 1,
+            ..submenu
+        };
+        assert_eq!(popup_geometry(&tooltip, None), (0, -260, 200, 300));
+    }
+
+    #[test]
+    fn popups_stay_on_the_output_as_their_adjustments_allow() {
+        // The parent sits at (1700, 700) on a 1920x1080 output.
+        let bounds = Some(Rect {
+            x: -1700,
+            y: -700,
+            width: 1920,
+            height: 1080,
+        });
+        let submenu = PositionerState {
+            size: Some((200, 300)),
+            anchor_rect: Some((0, 100, 180, 30)),
+            anchor: 7,
+            gravity: 8,
+            ..PositionerState::default()
+        };
+        // No adjustments allowed: left where the client asked.
+        assert_eq!(popup_geometry(&submenu, bounds), (180, 100, 200, 300));
+        // Flip opens it to the left of the item and upward from its
+        // bottom edge.
+        let adjusted = PositionerState {
+            constraint_adjustment: 4 | 8 | 1 | 2,
+            ..submenu.clone()
+        };
+        assert_eq!(popup_geometry(&adjusted, bounds), (-200, -170, 200, 300));
+        // Slide only: pushed in from the right edge.
+        let slid = PositionerState {
+            constraint_adjustment: 1 | 2,
+            ..submenu.clone()
+        };
+        assert_eq!(popup_geometry(&slid, bounds), (20, 80, 200, 300));
+        // Too tall to fit at all: slide keeps the top visible, resize
+        // trims the rest.
+        let tall = PositionerState {
+            size: Some((200, 2000)),
+            constraint_adjustment: 2 | 32,
+            ..submenu
+        };
+        assert_eq!(popup_geometry(&tall, bounds), (180, -700, 200, 1080));
+    }
+
+    #[test]
+    fn window_popups_stack_above_the_taskbar_and_fullscreen_windows() {
+        let rect = |y| Rect {
+            x: 0,
+            y,
+            width: 200,
+            height: 200,
+        };
+        let mut wm = WindowManager::new();
+        let now = Instant::now();
+        wm.insert_window((5, 1), rect(0), (1920, 1080), (0, 0), now);
+        let window = SurfaceSnapshot {
+            client_id: 5,
+            ..shell_surface(1, SurfaceKind::Application, rect(0), vec![0; 0])
+        };
+        let menu = SurfaceSnapshot {
+            client_id: 5,
+            ..shell_surface(2, SurfaceKind::Popup, rect(1000), vec![0; 0])
+        };
+        let taskbar = shell_surface(3, SurfaceKind::Panel, rect(1032), vec![0; 0]);
+        let tray = shell_surface(4, SurfaceKind::TrayPopup, rect(800), vec![0; 0]);
+        let key = |surface: &SurfaceSnapshot, wm: &WindowManager| surface_stack_key(wm, surface);
+        assert!(key(&menu, &wm) > key(&taskbar, &wm));
+        assert!(key(&menu, &wm) > key(&window, &wm));
+        assert!(key(&menu, &wm) < key(&tray, &wm));
+
+        wm.window_mut((5, 1)).unwrap().fullscreen = true;
+        let window = SurfaceSnapshot {
+            fullscreen: true,
+            ..window
+        };
+        assert!(key(&window, &wm) > key(&taskbar, &wm));
+        assert!(key(&menu, &wm) > key(&window, &wm));
     }
 
     #[test]
@@ -18368,6 +18795,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let server = test_server(vec![
             window(1, "Alpha", "crystal.onyx", 11),
@@ -18458,6 +18886,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let win2 = SurfaceSnapshot {
             client_id: 2,
@@ -18493,6 +18922,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let server = test_server(vec![win1, win2]);
         server.set_animations_enabled(false);
@@ -18719,6 +19149,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let beta = SurfaceSnapshot {
             client_id: 2,
@@ -18754,6 +19185,7 @@ mod tests {
             color: None,
             alpha_multiplier: u32::MAX,
             hints: Default::default(),
+            anchor: None,
         };
         let server = test_server(vec![alpha, beta]);
         server.set_output_size(1280, 720);
