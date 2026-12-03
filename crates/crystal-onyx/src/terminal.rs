@@ -787,6 +787,11 @@ impl Terminal {
                     self.state = ParseState::Ground;
                     if byte == b'\\' {
                         self.osc(&payload);
+                    } else {
+                        // The ESC cancelled the OSC and starts a sequence
+                        // of its own (`ESC [ … m`), not literal text.
+                        self.state = ParseState::Escape;
+                        self.feed(&[byte]);
                     }
                 }
             }
@@ -1120,13 +1125,15 @@ impl Terminal {
         let text = std::str::from_utf8(body).unwrap_or("");
         let private = prefix == Some(b'?');
         // Sub-parameters (`4:3`) count as their leading value outside SGR.
+        // Values saturate at 65535 (as in xterm), so cursor arithmetic on
+        // them cannot overflow.
         let parameters = if text.is_empty() {
             Vec::new()
         } else {
             text.split(';')
                 .map(|value| {
                     let lead = value.split(':').next().unwrap_or("");
-                    lead.parse::<usize>().unwrap_or(0)
+                    parse_parameter(lead)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1399,12 +1406,7 @@ impl Terminal {
             vec![vec![0]]
         } else {
             text.split(';')
-                .map(|group| {
-                    group
-                        .split(':')
-                        .map(|value| value.parse::<usize>().unwrap_or(0))
-                        .collect()
-                })
+                .map(|group| group.split(':').map(parse_parameter).collect())
                 .collect()
         };
         let lead = |index: usize| groups.get(index).map(|group| group[0]);
@@ -1852,6 +1854,20 @@ fn resize_rows(
     out
 }
 
+/// A CSI parameter: decimal, saturating at 65535; empty or junk is 0.
+fn parse_parameter(text: &str) -> usize {
+    const MAX: usize = u16::MAX as usize;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 0;
+    }
+    text.bytes()
+        .try_fold(0usize, |value, digit| {
+            let value = value * 10 + usize::from(digit - b'0');
+            (value <= MAX).then_some(value)
+        })
+        .unwrap_or(MAX)
+}
+
 fn default_tab_stops(columns: usize) -> Vec<bool> {
     (0..columns).map(|c| c > 0 && c % 8 == 0).collect()
 }
@@ -2233,6 +2249,25 @@ mod tests {
         let rows: Vec<_> = (0..5).map(|r| row_text(&terminal, r)).collect();
         assert_eq!(rows, ["HEAD", "b", "y", "", "FOOT"]);
         assert_eq!(terminal.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn escape_inside_an_osc_starts_a_new_sequence() {
+        let mut terminal = Terminal::new(10, 3);
+        terminal.feed(b"\x1b]0;title\x1b[31mR");
+        assert_eq!(row_text(&terminal, 0), "R");
+        assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
+    }
+
+    #[test]
+    fn huge_parameters_saturate_instead_of_overflowing() {
+        let mut terminal = Terminal::new(10, 3);
+        terminal.feed(b"abcdefghij\x1b[1;6H\x1b[18446744073709551615X");
+        assert_eq!(row_text(&terminal, 0), "abcde");
+        terminal.feed(b"\x1b[99999999999999999999999C\x1b[18446744073709551615B");
+        assert_eq!(terminal.visible_cursor(), Some((9, 2)));
+        terminal.feed(b"\x1b[38;2;99999999999999999999;0;0mR");
+        assert_eq!(terminal.screen_cell(9, 2).fg, TermColor::rgb(255, 0, 0));
     }
 
     #[test]

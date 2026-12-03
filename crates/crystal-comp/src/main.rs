@@ -1660,7 +1660,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         shell.supervise(&inner, options);
         #[cfg(target_os = "linux")]
         if let Some(xwayland) = xwayland.as_mut() {
-            xwayland.supervise(Instant::now(), &client_env(&inner));
+            xwayland.supervise(Instant::now(), || client_env(&inner));
         }
         for consumer in &mut consumers {
             consumer.supervise(&inner);

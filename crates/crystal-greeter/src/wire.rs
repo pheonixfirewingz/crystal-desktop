@@ -6,6 +6,10 @@ use std::io::{self, Read, Write};
 
 /// Largest message accepted.
 pub const MAX_MESSAGE: usize = 16 * 1024;
+/// Bytes buffered by one [`Reader::read`] call. A peer that keeps writing
+/// is read again on the next poll instead of growing the buffer without
+/// bound (or holding the caller in this loop).
+const MAX_BUFFERED: usize = 4 * (4 + MAX_MESSAGE);
 const SEPARATOR: char = '\u{1f}';
 
 pub fn encode(fields: &[&str]) -> io::Result<Vec<u8>> {
@@ -58,6 +62,9 @@ impl Reader {
                     self.buffer.extend_from_slice(&chunk[..n]);
                     if self.oversized() {
                         return Err(too_long());
+                    }
+                    if self.buffer.len() >= MAX_BUFFERED {
+                        break;
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -146,6 +153,28 @@ mod tests {
         assert!(closed);
         let mut huge = &u32::MAX.to_le_bytes()[..];
         assert!(Reader::default().read(&mut huge).is_err());
+    }
+
+    #[test]
+    fn a_flood_is_read_in_bounded_batches() {
+        let mut bytes = Vec::new();
+        for _ in 0..10_000 {
+            send(&mut bytes, &["answer", "x"]).unwrap();
+        }
+        let mut stream = &bytes[..];
+        let mut reader = Reader::default();
+        let (first, closed) = reader.read(&mut stream).unwrap();
+        assert!(!closed && !first.is_empty() && first.len() < 10_000);
+        assert!(reader.buffer.len() < MAX_BUFFERED);
+        let mut total = first.len();
+        loop {
+            let (messages, closed) = reader.read(&mut stream).unwrap();
+            total += messages.len();
+            if closed {
+                break;
+            }
+        }
+        assert_eq!(total, 10_000);
     }
 
     #[test]

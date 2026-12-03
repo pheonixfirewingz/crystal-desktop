@@ -95,9 +95,10 @@ impl Xwayland {
     }
 
     /// Reaps an exited satellite and starts one when a client is waiting.
-    /// `env` is the environment clients get (`WAYLAND_DISPLAY` and
-    /// friends). Cheap when nothing changed.
-    pub fn supervise(&mut self, now: Instant, env: &[(&str, String)]) {
+    /// `env` gives the environment clients get (`WAYLAND_DISPLAY` and
+    /// friends), built only when satellite starts. Cheap when nothing
+    /// changed.
+    pub fn supervise<'a>(&mut self, now: Instant, env: impl FnOnce() -> Vec<(&'a str, String)>) {
         if let Some(running) = self.running.as_mut()
             && !matches!(running.child.try_wait(), Ok(None))
         {
@@ -120,7 +121,7 @@ impl Xwayland {
         if self.running.is_some() || self.restart_at.is_some() || !self.client_waiting() {
             return;
         }
-        match self.spawn(env) {
+        match self.spawn(&env()) {
             Ok(running) => self.running = Some(running),
             Err(error) => {
                 eprintln!("failed to start {EXECUTABLE}: {error}");

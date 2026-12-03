@@ -1469,19 +1469,19 @@ impl Backend for DrmBackend {
         let Some(fb) = entry.fb.as_ref() else {
             return Ok(false);
         };
-        if let Some(fence) = buffer.take_acquire_fence() {
-            let attached = match buffer.dmabuf.planes.first() {
-                Some(plane) => fence
+        let fence = buffer.take_acquire_fence();
+        let attached = fence.as_ref().is_none_or(|fence| {
+            buffer.dmabuf.planes.first().is_some_and(|plane| {
+                fence
                     .try_clone()
                     .and_then(|copy| crystal_sys::gpu::write_fence(plane.fd.as_fd(), copy))
-                    .is_ok(),
-                None => false,
-            };
-            if !attached {
-                // The renderer waits for it.
-                buffer.set_acquire_fence(Some(fence));
-                return Ok(false);
-            }
+                    .is_ok()
+            })
+        });
+        if !attached {
+            // The renderer waits for it.
+            buffer.set_acquire_fence(fence);
+            return Ok(false);
         }
         match self.pacing.flip(&self.card, &self.output, fb) {
             Ok(()) => {
@@ -1498,6 +1498,9 @@ impl Backend for DrmBackend {
             Err(error) if error.raw_os_error() == Some(13) => Ok(true),
             // Modifier or layout rejected by the display: remember and compose.
             Err(_) => {
+                // The renderer composes the buffer now and must still wait
+                // for the client's GPU work.
+                buffer.set_acquire_fence(fence);
                 if let Some(fb) = entry.fb.take() {
                     self.card.destroy_framebuffer(fb);
                 }

@@ -1411,7 +1411,10 @@ fn extract_tar_from<R: Read>(
         }
         let size = parse_octal(&header[124..136])?;
         let kind = header[156];
-        let padded = size.div_ceil(512) * 512;
+        let padded = size
+            .div_ceil(512)
+            .checked_mul(512)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad tar size"))?;
         let mut name = long_name.take().unwrap_or_else(|| {
             let base = c_string(&header[..100]);
             let prefix = if &header[257..262] == b"ustar" {
@@ -1615,6 +1618,25 @@ mod tests {
         assert_eq!(kind_of(Path::new("a.txt")), None);
         assert_eq!(with_extension("notes.zip", Format::TarGz), "notes.tar.gz");
         assert_eq!(with_extension("notes", Format::SevenZip), "notes.7z");
+    }
+
+    #[test]
+    fn refuses_a_tar_size_that_overflows_its_padding() {
+        let root =
+            std::env::temp_dir().join(format!("lattice-archive-huge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut header = [0u8; 512];
+        header[0] = b'a';
+        // GNU base-256 size: u64::MAX.
+        header[124] = 0x80;
+        header[128..136].fill(0xff);
+        header[156] = b'0';
+        let archive = root.join("huge.tar");
+        fs::write(&archive, header).unwrap();
+        let mut job = start_extract(archive).unwrap();
+        assert!(matches!(run(&mut job).phase, Phase::Error(_)));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
