@@ -1434,7 +1434,9 @@ fn extract_tar_from<R: Read>(
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "bad tar header"));
                 }
                 let mut data = vec![0u8; padded as usize];
-                read_block(input, &mut data)?;
+                if !read_block(input, &mut data)? && padded > 0 {
+                    return Err(ends_early());
+                }
                 data.truncate(size as usize);
                 long_name = if kind == b'L' {
                     Some(c_string(&data))
@@ -1444,7 +1446,7 @@ fn extract_tar_from<R: Read>(
                 continue;
             }
             b'g' => {
-                io::copy(&mut (&mut *input).take(padded), &mut io::sink())?;
+                skip_exact(input, padded)?;
                 continue;
             }
             _ => {}
@@ -1480,7 +1482,7 @@ fn extract_tar_from<R: Read>(
                     ));
                 }
                 remaining = writer.remaining;
-                io::copy(&mut (&mut *input).take(padded - size), &mut io::sink())?;
+                skip_exact(input, padded - size)?;
                 if parse_octal(&header[100..108]).unwrap_or(0) & 0o111 != 0 {
                     let _ = crystal_sys::fs::set_executable(&target);
                 }
@@ -1489,9 +1491,22 @@ fn extract_tar_from<R: Read>(
             }
             _ => skipped += 1,
         }
-        io::copy(&mut (&mut *input).take(padded), &mut io::sink())?;
+        skip_exact(input, padded)?;
     }
     Ok(skipped)
+}
+
+fn ends_early() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "The tar file ends early")
+}
+
+/// Discards exactly `len` bytes, failing if the archive ends first.
+fn skip_exact<R: Read>(input: &mut R, len: u64) -> io::Result<()> {
+    if io::copy(&mut input.take(len), &mut io::sink())? == len {
+        Ok(())
+    } else {
+        Err(ends_early())
+    }
 }
 
 #[cfg(test)]
@@ -1636,6 +1651,30 @@ mod tests {
         fs::write(&archive, header).unwrap();
         let mut job = start_extract(archive).unwrap();
         assert!(matches!(run(&mut job).phase, Phase::Error(_)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_tars_cut_inside_headers_padding_or_skipped_entries() {
+        let root = std::env::temp_dir().join(format!("lattice-archive-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let long = tar_header("././@LongLink", 300, 0o644, 0, b'L');
+        let mut padded_file = tar_header("a.txt", 3, 0o644, 0, b'0');
+        padded_file.extend_from_slice(b"abc");
+        let mut skipped = tar_header("fifo", 1000, 0o644, 0, b'6');
+        skipped.extend_from_slice(&[0u8; 512]);
+        let mut global = tar_header("pax_global_header", 600, 0o644, 0, b'g');
+        global.extend_from_slice(&[0u8; 512]);
+        for (index, bytes) in [long, padded_file, skipped, global].into_iter().enumerate() {
+            let archive = root.join(format!("cut{index}.tar"));
+            fs::write(&archive, bytes).unwrap();
+            let mut job = start_extract(archive).unwrap();
+            assert!(
+                matches!(run(&mut job).phase, Phase::Error(_)),
+                "case {index} was accepted"
+            );
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

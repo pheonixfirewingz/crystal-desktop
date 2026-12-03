@@ -741,6 +741,8 @@ impl Terminal {
                         b'P' | b'X' | b'^' | b'_' => ParseState::Ignore { escape: false },
                         // Other intermediates (`ESC % G`, `ESC # 8`) take one more byte.
                         0x20..=0x2f => ParseState::Charset(false),
+                        // A second ESC cancels the first and starts afresh.
+                        0x1b => ParseState::Escape,
                         _ => ParseState::Ground,
                     };
                 }
@@ -764,6 +766,11 @@ impl Terminal {
                 ParseState::Ignore { escape } => {
                     if byte == 0x07 || (*escape && byte == b'\\') {
                         self.state = ParseState::Ground;
+                    } else if *escape {
+                        // The ESC cancelled the string and starts a
+                        // sequence of its own, as in `OscEsc`.
+                        self.state = ParseState::Escape;
+                        self.feed(&[byte]);
                     } else {
                         *escape = byte == 0x1b;
                     }
@@ -2255,6 +2262,24 @@ mod tests {
     fn escape_inside_an_osc_starts_a_new_sequence() {
         let mut terminal = Terminal::new(10, 3);
         terminal.feed(b"\x1b]0;title\x1b[31mR");
+        assert_eq!(row_text(&terminal, 0), "R");
+        assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
+    }
+
+    #[test]
+    fn escape_inside_an_ignored_string_starts_a_new_sequence() {
+        let mut terminal = Terminal::new(10, 3);
+        terminal.feed(b"\x1bPq\x1b[31mR");
+        assert_eq!(row_text(&terminal, 0), "R");
+        assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
+        terminal.feed(b"\x1bPq\x1b\\S");
+        assert_eq!(row_text(&terminal, 0), "RS");
+    }
+
+    #[test]
+    fn double_escape_restarts_the_sequence() {
+        let mut terminal = Terminal::new(10, 3);
+        terminal.feed(b"\x1b]0;t\x1b\x1b[31mR");
         assert_eq!(row_text(&terminal, 0), "R");
         assert_eq!(terminal.screen_cell(0, 0).fg, TermColor::indexed(1));
     }
