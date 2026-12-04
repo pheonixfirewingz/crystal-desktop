@@ -568,6 +568,58 @@ capture, and there is no third-party capture protocol.
   compositor redrew are copied (`capture` with the changed-only flag); an
   unchanged screen costs no copy.
 
+## Input methods and the emoji picker
+
+Composed input (CJK and other scripts) and the emoji picker come from one
+program, `crystal-ime`. Apps speak `zwp_text_input_v3`; the compositor
+offers `zwp_input_method_v2` and `zwp_virtual_keyboard_v1` only on the
+connection it makes for `crystal-ime` (started from the root-owned
+install, like the accessibility consumers, with an allowlisted
+environment). Password and PIN fields never reach the input method: their
+keys go straight to the app and their text is never shown to it.
+
+- **Engines:** `crystal-ime` relays keys to Fcitx5 (its D-Bus frontend,
+  client-side input panel) or IBus (its portal on the session bus), chosen
+  by the `input_method` preference (`auto` takes whichever is installed,
+  Fcitx5 first; `fcitx5`, `ibus`, `none`). The engine's composition shows
+  inline in the app; its candidates show in a glass popup under the text
+  cursor (above it near the bottom of the screen): the candidate with its
+  label key, the selected one highlighted, page arrows, and the engine's
+  auxiliary text above. Clicking a candidate picks it. Keys the engine
+  does not use reach the app in typing order; one it does not answer
+  within 300 ms goes to the app.
+- **Emoji and symbols (`Super+.`):** a 376 × 420 glass popup at the text
+  cursor: a search field (typing filters by name, every word a prefix),
+  a tab per emoji group plus Recently used and Text Symbols (dashes,
+  quotes, math, currency, arrows, Greek), and an 8-column grid. Arrows,
+  Page Up/Down, Home/End move; Tab switches tabs; Enter or a click types
+  the pick into the field and closes; Escape closes. The heading shows the
+  selected character's name. The 32 most recent picks are kept in
+  `$XDG_STATE_HOME/crystal/emoji-recent`. With no text field active it
+  opens in the upper middle of the screen, says "Enter copies", and puts
+  the pick on the clipboard.
+- **Crystal's own apps:** every `crystal-ui` text field (`TextArea`,
+  `TextField`) takes part on its own once focused: it reports its caret
+  and text, shows composed text underlined at the caret, and takes
+  committed text as typing. Entries an app keeps itself (Start search, an
+  inline reply, Lattice's rename, the password prompt, Onyx) report
+  themselves through `App::text_entry`. Onyx is a terminal: it cannot draw
+  composed text, so the popup shows it above the candidates.
+- **X11 apps:** with an engine, the session sets `XMODIFIERS`
+  (`@im=fcitx`, `@im=ibus`), and once Xwayland runs `crystal-ime` points the
+  engine's XIM server at its display (Fcitx5's `OpenX11Connection`, or
+  `ibus-x11` for IBus); the engine draws its own candidates there. An X11
+  app that starts Xwayland opens before the server is there and has no
+  input method until it restarts.
+- **Cost:** with no engine, `crystal-ime` starts on `Super+.` and exits when
+  the picker closes; with one it stays, asleep in one poll. Keys go
+  through it only while a text field (or a free picker) is active. Text
+  measures through the font's fallback faces, so carets sit right after
+  emoji and CJK; fallback faces load on first use.
+- **Environment:** the session sets `GTK_IM_MODULE=wayland` and
+  `QT_IM_MODULE=wayland` unless the user set them, so GTK and Qt use
+  `zwp_text_input_v3`.
+
 ## Other apps' look
 
 Crystal has no light or dark mode, so apps that only know those are told
@@ -800,6 +852,8 @@ transfers. The Windows-style keys for shell panels come in addition.
 | Super+P | Toggle always on top | Crystal |
 | Super+Shift+P | Toggle Picture-in-Picture | Crystal |
 | Super+= / Super+- | Magnifier: zoom in, zoom out | Windows |
+| Super+Ctrl+Enter | Screen reader on or off | Windows (Narrator) |
+| Super+Alt+key | Screen reader commands, only while it runs (`accessibility_agent_spec.md`, "Screen reader") | Orca / Narrator |
 | Super+Ctrl+1…4 | Snap to top-left, top-right, bottom-left, bottom-right quarter | Crystal |
 | Esc | Close the open panel | — |
 

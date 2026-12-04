@@ -219,8 +219,14 @@ and where it matters, how the setting saves energy.
   and also save energy.
 - **Text size** and **Pointer size** also reach other apps
   (`ui_design_spec.md`, "Other apps' look").
-- **Pointer size**, **Flash the screen for alerts** (the visual bell),
-  **Screen reader**.
+- **Pointer size**, **Flash the screen for alerts** (the visual bell).
+- **Screen reader** (`accessibility.screen_reader`): spawns
+  `crystal-reader`. Super+Ctrl+Enter flips the same switch anywhere. The
+  footnote lists the Super+Alt commands (`accessibility_agent_spec.md`,
+  "Screen reader"). Below it: **Speaking rate** (`reader_rate`: Normal,
+  Slowest, Slow, Fast, Fastest), **Voice** (`reader_voice`: Default,
+  Female, Male), and **Typing echo** (`reader_echo`: Characters, Words,
+  Characters and words, Off). They apply at once.
 - **Sticky keys** (a tapped Shift, Ctrl, Alt, or Super holds for the next
   key or click; a second tap locks Shift, Ctrl, and left Alt until a
   third; Super and Right Alt release on the second tap, so Start stays
@@ -262,6 +268,11 @@ and where it matters, how the setting saves energy.
 - **Layout**, **Key repeat rate**, **Delay until repeat**.
 - **Caps Lock key** (Caps Lock, Escape, Control) and **Right Alt acts as
   Super**.
+- **Input method** (`input_method`: Automatic, Fcitx5, IBus, None), **In
+  use** (the engine Automatic found, or none installed: only emoji and
+  symbols), and **Languages and engines: Open…**, which starts the
+  engine's own settings (`fcitx5-configtool`, `ibus-setup`) when
+  installed.
 - **Keyboard shortcuts editor:** all compositor actions grouped by category
   (Desktop & Shell, Applications, Windows) with per-action Edit… dialogs,
   live conflict detection (highlighting colliding actions and offering

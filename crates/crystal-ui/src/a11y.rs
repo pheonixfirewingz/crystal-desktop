@@ -22,7 +22,7 @@ use crystal_wayland::a11y::{
     self as wire, MAX_DEPTH, MAX_NODES, MAX_SNAPSHOT_BYTES, MAX_STRING_BYTES, Rect, SanitizePolicy,
 };
 pub use crystal_wayland::a11y::{
-    A11yError, A11yNode, A11ySnapshot, Action, ActionFlags, Role, StateFlags,
+    A11yError, A11yNode, A11ySnapshot, Action, ActionFlags, Role, StateFlags, TextSelection,
 };
 
 /// The id of the synthetic `Window` node every snapshot starts with. It is
@@ -160,6 +160,7 @@ pub fn snapshot<Msg: Clone>(tree: &Tree<Msg>) -> A11ySnapshot {
     let root = tree.root.and_then(|index| Some((index, tree.node(index)?)));
     let mut builder = Builder {
         nodes: vec![A11yNode {
+            selection: None,
             id: WINDOW_NODE_ID,
             role: Role::Window,
             label: String::new(),
@@ -213,6 +214,7 @@ fn window_only(generation: u64) -> A11ySnapshot {
         generation,
         truncated: true,
         nodes: vec![A11yNode {
+            selection: None,
             id: WINDOW_NODE_ID,
             role: Role::Window,
             label: String::new(),
@@ -370,6 +372,8 @@ struct Info {
     role: Role,
     label: String,
     value: Option<String>,
+    /// An editor's caret and selection in `value`.
+    selection: Option<TextSelection>,
     states: StateFlags,
     actions: ActionFlags,
     shape: Shape,
@@ -412,6 +416,7 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
         role: Role::Group,
         label: String::new(),
         value: None,
+        selection: None,
         states: StateFlags::NONE,
         actions: ActionFlags::NONE,
         shape: Shape::Emit,
@@ -500,6 +505,10 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
                     let (value, cut) = bounded(&field.value, MAX_STRING_BYTES);
                     info.value = Some(value.to_owned());
                     info.cut |= cut;
+                    // Its static caret always follows the text.
+                    if field.focused {
+                        info.selection = Some(TextSelection::caret(value.len() as u32));
+                    }
                 }
             }
             LeafWidget::Divider(_) | LeafWidget::Indicator(_) | LeafWidget::Scrollbar(_) => {
@@ -519,6 +528,10 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
                         info.states.insert(StateFlags::FOCUSED);
                     }
                     info.value = field.value;
+                    info.selection = field.selection.map(|(anchor, caret)| TextSelection {
+                        anchor: anchor as u32,
+                        caret: caret as u32,
+                    });
                     info.cut |= field.cut;
                 } else {
                     info.role = Role::Custom;
@@ -609,9 +622,13 @@ fn classify<Msg: Clone>(node: &RetainedNode<Msg>, inherited: Inherited) -> Info 
                 | Role::Link
                 | Role::Cell
         );
+    if info.value.is_none() {
+        info.selection = None;
+    }
     if secret {
         info.states.insert(StateFlags::SECRET);
         info.value = None;
+        info.selection = None;
         info.actions.remove(ActionFlags::SET_VALUE);
     }
     if own.private {
@@ -733,6 +750,7 @@ impl Builder {
                 let Some(me) = self.push(
                     parent,
                     A11yNode {
+                        selection: info.selection,
                         id: node.id.0,
                         role: info.role,
                         label: info.label,
@@ -1072,6 +1090,53 @@ mod tests {
             assert_eq!(child.value, None);
             assert!(child.label.is_empty(), "widget text is not read: {child:?}");
         }
+    }
+
+    /// Editors export their caret and selection, which move the revision
+    /// (so the reader hears caret moves); masked ones export neither.
+    #[test]
+    fn editors_export_the_caret_and_selection_but_masked_ones_do_not() {
+        let view = |editor: &TextArea| {
+            Node::column(Column::new(vec![
+                editor
+                    .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
+                    .key("editor"),
+            ]))
+        };
+        let notes = TextArea::new("shopping list".into(), 1024);
+        let _ = notes.set_selection(0, 8);
+        let mut tree = tree_of(view(&notes));
+        let selection = |tree: &Tree<Msg>| {
+            wire::decode(&encode(tree))
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|n| n.role == Role::TextArea)
+                .unwrap()
+                .selection
+        };
+        assert_eq!(
+            selection(&tree),
+            Some(TextSelection {
+                anchor: 0,
+                caret: 8
+            })
+        );
+        let start = tree.semantic_revision();
+        let _ = notes.set_selection(3, 3);
+        tree.reconcile(view(&notes));
+        assert_ne!(tree.semantic_revision(), start, "a caret move is a change");
+        assert_eq!(selection(&tree), Some(TextSelection::caret(3)));
+
+        let password = TextField::password();
+        let _ = password.insert_text("hunter2");
+        let tree = tree_of(
+            password
+                .node(Msg::Press, Msg::Drag, Msg::Up, Msg::Down)
+                .key("password"),
+        );
+        let snapshot = wire::decode(&encode(&tree)).unwrap();
+        assert!(snapshot.nodes.iter().all(|node| node.selection.is_none()));
     }
 
     #[test]

@@ -1872,6 +1872,7 @@ impl Refract {
         if c.keyboard_layout.contains(',') {
             group_items.insert(1, shown("Active layouts", c.keyboard_layout.clone()));
         }
+        let input_method = input_method_rows(self, c);
         let mut items = vec![
             group(group_items),
             section(
@@ -1885,6 +1886,10 @@ impl Refract {
                     self.flag(c, "Right Alt acts as Super", "right_alt_super", true),
                 ],
                 "Repeat applies to every app at once. Full XKB layouts, variants, dead keys, Compose, AltGr, and Super+Space switching apply when Crystal runs on its own VT; a nested session follows its host.",
+            ),
+            section(
+                input_method,
+                "Fcitx5 or IBus composes Chinese, Japanese, Korean, and other scripts; candidates show under the text cursor. Super+. opens emoji and symbols in any text field; with none, the pick is copied. Password fields never go through the input method.",
             ),
         ];
         for category in ["Desktop & Shell", "Applications", "Windows"] {
@@ -1934,4 +1939,76 @@ impl Refract {
             ),
         ]
     }
+}
+
+/// Whether `program` is on the session's `PATH`.
+pub(crate) fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .any(|dir| dir.join(program).is_file())
+}
+
+/// The engine `crystal-ime` uses for the `input_method` preference (as
+/// `crystal_comp::ime::Engine::from_preference` decides it).
+pub(crate) fn input_method_engine(preference: &str) -> Option<&'static str> {
+    match preference {
+        "none" => None,
+        "fcitx5" => Some("Fcitx5"),
+        "ibus" => Some("IBus"),
+        _ if on_path("fcitx5") => Some("Fcitx5"),
+        _ if on_path("ibus-daemon") => Some("IBus"),
+        _ => None,
+    }
+}
+
+/// The engine's own settings program, when installed.
+pub(crate) fn engine_settings_program(engine: &str) -> Option<&'static str> {
+    let program = match engine {
+        "Fcitx5" => "fcitx5-configtool",
+        "IBus" => "ibus-setup",
+        _ => return None,
+    };
+    on_path(program).then_some(program)
+}
+
+fn input_method_rows(refract: &Refract, c: &Config) -> Vec<Item> {
+    let preference = c.preference("input_method", "auto");
+    let label = match preference {
+        "fcitx5" => "Fcitx5",
+        "ibus" => "IBus",
+        "none" => "None",
+        _ => "Automatic",
+    };
+    let engine = input_method_engine(preference);
+    let mut rows = vec![
+        refract.choices(
+            "Input method",
+            "input_method",
+            label,
+            [
+                ("auto", "Automatic"),
+                ("fcitx5", "Fcitx5"),
+                ("ibus", "IBus"),
+                ("none", "None"),
+            ]
+            .into_iter(),
+        ),
+        shown(
+            "In use",
+            match engine {
+                Some(engine) => engine.to_owned(),
+                None if preference == "none" => "None: keys go straight to apps".into(),
+                None => "None installed: only emoji and symbols".into(),
+            },
+        ),
+    ];
+    if let Some(program) = engine.and_then(engine_settings_program) {
+        rows.push(action(
+            "Languages and engines",
+            "Open…",
+            Msg::OpenEngineSettings(program),
+        ));
+    }
+    rows
 }

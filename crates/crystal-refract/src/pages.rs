@@ -673,8 +673,35 @@ impl Refract {
                         &["Normal", "Large", "Extra large"],
                     ),
                     flag("Flash the screen for alerts", "visual_bell", false),
-                    shown("Screen reader", "Not installed"),
                 ]),
+                section(
+                    vec![
+                        row(
+                            "Screen reader",
+                            self.switch(
+                                "screen_reader",
+                                c.accessibility.screen_reader,
+                                change("screen_reader", !c.accessibility.screen_reader),
+                            ),
+                        ),
+                        choice(
+                            "Speaking rate",
+                            "reader_rate",
+                            &crystal_config::READER_RATE_CHOICES,
+                        ),
+                        choice(
+                            "Voice",
+                            "reader_voice",
+                            &crystal_config::READER_VOICE_CHOICES,
+                        ),
+                        choice(
+                            "Typing echo",
+                            "reader_echo",
+                            &crystal_config::READER_ECHO_CHOICES,
+                        ),
+                    ],
+                    "Super+Ctrl+Enter turns it on or off anywhere. While it runs, hold Super+Alt: arrows move and repeat, Enter activates, Space focuses, H finds headings, W says where you are, Page Up and Page Down read other windows, and Escape stops speech. Rate, voice, and typing echo apply at once. It speaks through speech-dispatcher, or espeak-ng when that is missing, and reads the lock screen too.",
+                ),
                 section(
                     vec![
                         flag("Sticky keys", "sticky_keys", false),

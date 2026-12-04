@@ -6,9 +6,10 @@ and an **AI agent**, without opening a path for other software to read
 private data or drive apps.
 
 The screen reader is the first consumer. The agent reuses the same channel
-under a stricter policy. Neither consumer binary is part of this stage. The
-stage ends with the framework, the protocol, the compositor broker, the
-policy, the configuration, and tests driven by a test consumer.
+under a stricter policy. The groundwork stage built the framework, the
+protocol, the compositor broker, the policy, the configuration, and tests
+driven by a test consumer. The screen reader consumer, `crystal-reader`,
+followed (see "Screen reader"); the agent has no binary yet.
 
 ## Why Crystal can do this
 
@@ -237,6 +238,8 @@ pub struct A11yNode {
     pub role: Role,
     pub label: String,
     pub value: Option<String>,   // None for Secret
+    pub selection: Option<TextSelection>, // editors: anchor and caret,
+                                 // byte offsets into value; None for Secret
     pub rect: Rect,              // surface-local logical px
     pub states: StateFlags,      // disabled, focused, selected, checked,
                                  // expanded, secret, private, live
@@ -251,6 +254,14 @@ pub struct A11ySnapshot { pub generation: u64, pub truncated: bool,
 The export enforces the I7 limits itself. When a limit is hit it truncates
 and sets a `truncated` flag.
 
+Editors (`TextField`, `TextArea`, focused `SearchField`) export their caret
+and selection as `TextSelection { anchor, caret }`, byte offsets into the
+exported value (equal when nothing is selected). A long text exports a
+window of at most `MAX_STRING_BYTES` around the caret
+(`editor::caret_window`, starting on a line start when one is near), with
+offsets local to that window. Masked and secret editors export neither
+value nor selection, and their caret moves do not move the generation.
+
 ### Wire codec (`crystal-wayland/src/a11y.rs`)
 
 The snapshot types, `Role`, the flag sets, `Action`, the limits, and a strict
@@ -263,10 +274,13 @@ Little-endian, format version 1.
 
 - Header (20 bytes): magic `CA11`, version `u16`, flags `u16` (bit 0
   `truncated`, others rejected), generation `u64`, node count `u32`.
-- Node (44 fixed bytes): id `u64`, role `u8`, has-value `u8` (0 or 1),
+- Node (44 fixed bytes): id `u64`, role `u8`, value marker `u8` (bit 0 a
+  value, bit 1 a selection, which needs a value; other bits rejected),
   actions `u16`, states `u32`, x `i32`, y `i32`, width `u32`, height `u32`,
   child count `u32`, label length `u32`, value length `u32` (0 without a
-  value). Then the child indices (`u32` each), the label, and the value.
+  value). Then the child indices (`u32` each), the label, the value, and
+  with a selection its anchor and caret (`u32` each, byte offsets on
+  character boundaries of the value).
 - Role and `Action` wire codes are explicit. Roles count from 0 in the
   order above. Actions are `activate` 1, `long_press` 2, `set_value` 3,
   `focus` 4, and `scroll_into_view` 5. 0 is never an action.
@@ -277,12 +291,13 @@ Little-endian, format version 1.
   before it allocates. It rejects invalid UTF-8, unknown roles and flag
   bits, child indices out of range, the root listed as a child, a child
   listed twice, unreachable nodes and cycles, depth over the limit, an
-  empty snapshot, and trailing bytes. It walks the tree iteratively and
+  empty snapshot, a selection without a value or off a character
+  boundary, and trailing bytes. It walks the tree iteratively and
   never panics. `encode` refuses anything `decode` would reject, and
   `decode(encode(x)) == x`.
 - `sanitize(&mut snapshot, SanitizePolicy { drop_private })` spreads
-  `secret` and `private` to every descendant. Secret nodes lose `value`
-  and `set_value`. With `drop_private`, a private node keeps only its id,
+  `secret` and `private` to every descendant. Secret nodes lose `value`,
+  `selection`, and `set_value`. With `drop_private`, a private node keeps only its id,
   role, rect, the `private` (and `secret`) flag, and the label `Private`.
   It loses its value, actions, and subtree. `is_spoofing_char` characters
   are stripped from labels and values: controls (`Cc`), every format
@@ -291,8 +306,12 @@ Little-endian, format version 1.
   U+202A–U+202E, U+2060–U+2064, U+2066–U+206F, U+FEFF, U+FFF9–U+FFFB, and
   the supplementary ones), tag characters U+E0000–U+E007F, and variation
   selectors U+FE00–U+FE0F and U+E0100–U+E01EF. Tab, CR, LF, U+2028, and
-  U+2029 become spaces. `clean_line(text, max)` is the one cleaner; the
-  broker uses it for window titles and app ids too. Unreachable nodes are
+  U+2029 become spaces, except in `TextArea` values, which keep line
+  breaks as `\n` (CRLF, CR, U+2028, and U+2029 become one `\n`). The
+  selection's offsets move with the text as characters are stripped or
+  replaced and as the value is truncated; an offset that was not on a
+  character boundary drops the selection. `clean_line(text, max)` is the
+  one-line cleaner; the broker uses it for window titles and app ids too. Unreachable nodes are
   dropped and the rest re-indexed in order. The result is valid even when
   the input was not.
 
@@ -386,6 +405,9 @@ The app side. Every `crystal-ui` app binds it when present.
 - event `denied(window_lo, window_hi, reason)`: a window this consumer
   could see became blocked (`locked`, `disabled`, `policy`, or `private`)
   while it was subscribed, waiting on a request, or had a snapshot queued.
+- event `command(command)`: screen reader only. A Super+Alt key the
+  compositor kept from apps for the reader (see "Screen reader"). The wire
+  constants of both interfaces live in `crystal_wayland::a11y::wire`.
 - Any request before `hello`, a second `hello`, or a `hello` kind mismatch
   is a protocol error.
 
@@ -427,10 +449,12 @@ of it lives in the core. The backend never matters.
   `spawn_with_fd` clears close-on-exec explicitly when the source descriptor
   already is 3.
 - Every consumer must start with `crystal_sys::net::take_a11y_consumer()`,
-  first in `main` and before any thread starts: it removes
-  `CRYSTAL_A11Y_FD` and `CRYSTAL_A11Y_KIND` from the environment, checks
-  them, and takes descriptor 3 as a close-on-exec duplicate (closing 3), so
-  nothing the consumer starts inherits the connection or its address. `InnerServer::attach_a11y_consumer(stream, kind)`
+  first in `main`: it reads and checks `CRYSTAL_A11Y_FD` and
+  `CRYSTAL_A11Y_KIND`, removes both from every child started through
+  `crystal_sys::process` (the consumer's own environment is left alone:
+  changing it is unsound once threads run), and takes descriptor 3 as a
+  close-on-exec duplicate (closing 3), so nothing the consumer starts
+  inherits the connection or its address. `InnerServer::attach_a11y_consumer(stream, kind)`
   registers the connection's kind before its thread starts. `hello` must
   repeat that kind.
 - Only these connections are offered `crystal_a11y_consumer_v1`. The public
@@ -585,7 +609,7 @@ exist, so the answers reveal nothing about other windows.
 
 | Condition | Screen reader | Agent |
 |---|---|---|
-| Locked, blanked, or inactive VT | denied `locked` | denied `locked` |
+| Locked, blanked, or inactive VT | denied `locked`; while locked on an active output, only the lock screen | denied `locked` |
 | Consumer switched off | denied `disabled` | denied `disabled` (`assistant.enabled = false`) |
 | Trusted shell or desktop surface | read and act | hidden (never read or acted on) |
 | `app_allowed(app_id, crystal_app)` false (includes `read_windows = false`) | read and act | hidden (`policy`) |
@@ -611,10 +635,23 @@ with the reason in brackets.
   request (`denied`), and for windows the new policy blocks it ends
   subscriptions with `denied`, drops action tables (also when `act` turned
   off), and answers queued snapshots `denied`. Consumers snapshot again.
-- The lock screen is drawn by the compositor itself (`lock.rs`) and has no
-  semantic tree in this stage. While locked, the screen reader is served
-  nothing either. Exporting the lock screen's public controls to the screen
-  reader is a later stage.
+- The lock screen is drawn by the compositor itself (`lock.rs`).
+  `LockScreen::a11y_tree` builds its public tree: a heading "Locked:
+  <user>", the time, the password field (`TextField`, secret and focused,
+  never a value or selection, so typing changes nothing), a live status
+  line (checking, the error, or the hint), the media state, and the info
+  lines. Node ids are fixed, and the tree is sanitised. The main loop hands
+  it to the hub after every gate update (`set_a11y_lock_screen`); the
+  generation moves only when the tree changes, which sends `changed`.
+- While the session is locked on an active output, the hub serves that
+  tree to screen readers as one trusted window (a fresh window id per lock,
+  app id `crystal-lock`, title `Lock screen`), and their window list holds
+  only it. Snapshots are answered from the compositor's own tree; every
+  `perform` is `denied`. The agent is never served it, and blanking or a VT
+  switch closes it like every other window. While the lock is shown the
+  compositor keeps Super+Ctrl+Enter and the Super+Alt reader keys from the
+  lock screen's key handler (`LockKeys`), so the reader can be switched on
+  and its commands work there.
 - The agent never reads shell surfaces in this stage. The clipboard history,
   notifications, and panels show other apps' content and would otherwise
   bypass `deny_apps`.
@@ -674,15 +711,115 @@ universal-access figure for the screen reader, an eye for the agent, in
   - the security-review regressions listed below.
 - Idle check: with no consumer, `voluntary_ctxt_switches` does not grow.
 
+## Screen reader (`crates/crystal-reader`)
+
+`crystal-reader` is the screen reader consumer. `main.rs` spawns it while
+`accessibility.screen_reader` is on (Refract › Accessibility, or
+Super+Ctrl+Enter, which flips and saves the same key).
+
+- **Start.** `take_a11y_consumer` first, then `wl_display.get_registry`
+  and a `sync` to bound the wait, bind `crystal_a11y_consumer_v1`, and
+  `hello(screen_reader)`. It says "Screen reader on".
+- **Energy.** One poll on the compositor connection and the speech
+  backend's descriptor, with no timeout. It arms no timer. Snapshots are
+  requested only for the window being read, after a `changed`, and at most
+  one is in flight: changes during it cause one more request afterwards.
+- **Memory.** It keeps the window list, the latest snapshot of the one
+  window being read, and per snapshot the focused node and the text of up
+  to 256 live regions. Speech queues hold at most 32 utterances, and a
+  "say all" at most 32 KiB.
+- **Following focus.** A `focus` event starts reading that window
+  (subscribe, snapshot) and stops reading the last one. The first snapshot
+  speaks the window title and app (the last part of a dotted app id) and
+  the focused node. Later snapshots speak a focus move (the new node), and
+  for the same focused node a new label, a state flip (on/off, checked,
+  expanded/collapsed, selected, unavailable), an edit, a caret move or
+  selection change in an editor, or a new value. Secret nodes arrive
+  without a value or selection, so typing into them says nothing. Focus
+  speech interrupts what is being said.
+- **Editors.** An edit is the difference around the common start and end.
+  Typing echo (`reader_echo`) speaks the inserted character, the word that
+  a separator just ended, or both, or nothing; a paste (more than one
+  character) is always spoken, and a deletion says "deleted" and the text
+  unless echo is off. With the value unchanged, a selection that grew says
+  the added text and "selected", one that shrank the removed text and
+  "unselected" (over 200 bytes: the number of characters); a collapsed one
+  "unselected". A caret move to another line says the line (or "blank"),
+  one character the character (spaces and punctuation by name, "end of
+  line" past the end), and further the word at the caret.
+- **Live regions.** Nodes with the `live` state and `Alert` nodes: when the
+  text of the node and its subtree changes, it is queued after any focus
+  speech, never on the window's first snapshot.
+- **Describing a node.** Label, role name (none for labels, cells, list
+  items, and custom nodes), `protected` for secret nodes or else the value
+  (`blank` for an empty editor), the state words above, and a list's item
+  count. An unlabelled node speaks its subtree's text.
+- **Commands.** While a screen reader has said hello, is switched on, and
+  the gate is open (`A11yHub::reader_listening`), the compositor keeps
+  Super+Alt with these keys from apps (press and release) and sends
+  `crystal_a11y_consumer_v1.command` (`wire::command_for_key`, at most 32
+  queued). Otherwise the keys reach apps as before.
+
+  | Super+Alt + | Command |
+  |---|---|
+  | Right / Left | Next / previous item |
+  | Home / End | First / last item |
+  | Up | Repeat the item |
+  | Down | Say all from the item (the cursor ends on the last item spoken) |
+  | Enter | Activate the item (or focus it when it cannot be activated) |
+  | Space | Move keyboard focus to the item |
+  | H / Shift+H | Next / previous heading |
+  | W | Where am I: the window and the focused item |
+  | Page Down / Page Up | Read the next / previous window without moving focus |
+  | Escape | Stop speech |
+
+  Items are the nodes, in pre-order, that have text or a value or offer an
+  action, or are controls. The review cursor follows focus, and otherwise
+  stays on its node while that node exists. Actions carry the generation
+  of the snapshot the node came from; a refused one says "Not available",
+  a timed-out or busy one "Not responding".
+- **Speech** (`crystal_sys::speech`). speech-dispatcher's SSIP socket under
+  `XDG_RUNTIME_DIR` (never `SPEECHD_ADDRESS`), with client name
+  `user:crystal-reader:main` and priority `message`. `SPEAK` is pipelined,
+  interrupting speech sends `CANCEL SELF` first, and text is one line with
+  a leading dot doubled, so it can never end the data or add a command.
+  Replies are read only when the socket is readable. When the socket is
+  missing, `speech-dispatcher --spawn` runs once; its exit (a descriptor in
+  the poll set) triggers the next connect. Without it, espeak-ng runs per
+  utterance with the text on standard input (never an argument), a voice
+  from the locale, and its exit in the poll set; interrupting kills and
+  reaps it. With neither, the reader logs once and stays silent, trying
+  the dispatcher again on each utterance.
+- **Settings.** `reader_rate`, `reader_voice`, and `reader_echo`
+  (Refract › Accessibility) are read at start and applied live through a
+  config watcher in the same poll set. Rate maps to SSIP `SET SELF RATE`
+  (Slowest −60, Slow −30, Normal 0, Fast 40, Fastest 80) or the espeak-ng
+  word rate; voice to `SET SELF VOICE_TYPE FEMALE1`/`MALE1` or the
+  espeak-ng variant `+f3`/`+m3` (Default reconnects to the dispatcher's
+  own voice).
+- **Lock screen.** The lock window is trusted, so it is introduced by its
+  title alone ("Lock screen"), and then the password field.
+
+Tests: `crystal-reader` `review::tests` (announcements, navigation, say
+all bounds, actions, coalescing, windows, edits, caret moves, selections,
+typing echo), `speech::tests` (SSIP escaping, client names, voices, a
+dispatcher on a socketpair), `main::tests::settings_come_from_the_preferences`;
+crystal-wayland `a11y::tests::selections_round_trip_and_must_sit_on_character_boundaries`
+and `sanitizing_moves_the_caret_with_the_text_and_drops_it_on_secrets`;
+crystal-ui `a11y::tests::editors_export_the_caret_and_selection_but_masked_ones_do_not`;
+crystal-comp `a11y::tests::the_lock_screen_is_read_only_by_the_screen_reader`,
+`inner::a11y_tests::the_lock_tree_hides_the_password_and_ignores_typing`,
+crystal-comp `a11y::tests::reader_commands_reach_only_listening_screen_readers`,
+`inner::tests::screen_reader_keys_reach_only_a_listening_reader`, and
+`inner::a11y_tests::protocol_arguments_match_the_xml` (opcode order).
+
 ## Later stages
 
-1. The screen reader consumer: speech through speech-dispatcher or espeak-ng
-   via `crystal-sys`, focus navigation, and live-region announcements.
-2. An AT-SPI bridge for third-party apps.
-3. App intents: declared high-level verbs.
-4. The agent consumer: model over loopback by default, an action journal with
+1. An AT-SPI bridge for third-party apps.
+2. App intents: declared high-level verbs.
+3. The agent consumer: model over loopback by default, an action journal with
    undo, and confirmations drawn by the shell.
-5. A system context index.
+4. A system context index.
 
 ## Security review (2026-11-26)
 
@@ -706,4 +843,4 @@ named here fail without the fix.
 | L6 | `crystal_app` could be spoofed through pid reuse, exec, or bind mounts | Partly fixed. `net::peer_executable` uses `SO_PEERPIDFD` and checks the pidfd is still alive after reading the path, which closes pid reuse on Linux 6.5 and later; with H1, only root-owned installs count. `exec` after connect and older kernels remain, as listed under "Limits of `crystal_app`" | crystal-sys `peer_executable_names_the_connecting_process`, `process_descriptors_stop_naming_exited_processes` |
 | L7 | Settings was readable by the agent by default | `crystal-refract` and `crystal-quartz`, recognised by executable, need an exact `allow_apps` entry; the lock screen and shell surfaces stay denied | `a11y::tests::sensitive_crystal_apps_need_an_explicit_allow` |
 | L8 | Under sustained input the main loop skipped the gate (`has_buffered_work` then `continue`), and the gate did not purge queued snapshots | `set_a11y_gate` now runs before that `continue`; purging as in M2 | The M2 tests. The main-loop ordering has no unit test because the loop needs a real backend |
-| fd 3 | Consumers could leak descriptor 3 and the `CRYSTAL_A11Y_*` variables to their children; `dup2(3, 3)` kept close-on-exec | `crystal_sys::net::take_a11y_consumer` (unsafe: call before any thread) removes the variables and takes fd 3 close-on-exec. `spawn_with_fd` clears `FD_CLOEXEC` when source and target are the same | crystal-sys `a11y_consumer_variables_name_descriptor_3_and_a_consumer`, `spawn_with_fd_keeps_a_descriptor_already_at_its_target` |
+| fd 3 | Consumers could leak descriptor 3 and the `CRYSTAL_A11Y_*` variables to their children; `dup2(3, 3)` kept close-on-exec | `crystal_sys::net::take_a11y_consumer` (called first in `main`) hides the variables from every child started through `crystal_sys::process` and takes fd 3 close-on-exec. `spawn_with_fd` clears `FD_CLOEXEC` when source and target are the same | crystal-sys `a11y_consumer_variables_name_descriptor_3_and_a_consumer`, `spawn_with_fd_keeps_a_descriptor_already_at_its_target` |

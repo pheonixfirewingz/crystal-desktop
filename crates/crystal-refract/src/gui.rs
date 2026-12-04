@@ -442,6 +442,8 @@ pub enum Msg {
     CheckUpdates,
     RunUpdates,
     RunUpdatesTerminal,
+    /// Opens Fcitx5's or IBus's own settings (languages, engines).
+    OpenEngineSettings(&'static str),
     UninstallPackage {
         name: String,
         id: String,
@@ -2538,6 +2540,7 @@ fn apply(c: &mut Config, key: &str, value: String) {
             }
         }
         "motion" => c.animations = on,
+        "screen_reader" => c.accessibility.screen_reader = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
         "session_restore" => c.session_restore = on,
         "hot_corner_tl" => {
@@ -3135,6 +3138,16 @@ impl App for Refract {
                     .map(|u| u.snapshot.pending.len())
                 {
                     self.open_dialog(Dialog::RunUpdates { count }, None);
+                }
+            }
+            Msg::OpenEngineSettings(program) => {
+                let mut command = std::process::Command::new(program);
+                match crystal_sys::process::spawn(&mut command) {
+                    // Reaped when it closes, off the event loop.
+                    Ok(mut child) => {
+                        std::thread::spawn(move || child.wait());
+                    }
+                    Err(error) => self.status = Some(format!("Could not open {program}: {error}")),
                 }
             }
             Msg::RunUpdatesTerminal => {

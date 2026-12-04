@@ -94,17 +94,10 @@ fn rasterize_bitmap_strike(
     };
 
     let left = (f32::from(strike.x) * scale).round() as i32;
-    // In CBDT/CBLC, `strike.y` is bearingY (baseline to top) or 0 in some strikes;
-    // if y == 0 and height > 0, place using font ascender ratio so emoji sits cleanly on baseline.
-    let top = if strike.y != 0 {
-        (f32::from(strike.y) * scale).round() as i32
-    } else {
-        let upem = f32::from(face.units_per_em().max(1));
-        let asc = f32::from(face.ascender()) / upem;
-        let desc = f32::from(-face.descender()) / upem;
-        let total = (asc + desc).max(1.0);
-        ((dst_h as f32) * (asc / total)).round() as i32
-    };
+    // ttf-parser gives `y` as the image's bottom edge above the baseline
+    // (CBDT bearingY minus height, sbix's origin), so the top is that plus
+    // the height.
+    let top = ((f32::from(strike.y) + f32::from(strike.height)) * scale).round() as i32;
 
     Some(ColorGlyphBitmap {
         width: dst_w,

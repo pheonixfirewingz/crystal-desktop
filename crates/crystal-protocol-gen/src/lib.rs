@@ -178,6 +178,7 @@ mod tests {
                 ("changed", 0),
                 ("result", 0),
                 ("denied", 0),
+                ("command", 0),
             ]
         );
     }

@@ -1,0 +1,16 @@
+[package]
+name = "crystal-ime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Crystal's input method: Fcitx5 and IBus bridge, candidate popup, and emoji picker"
+
+[dependencies]
+crystal-sys = { path = "../crystal-sys" }
+crystal-ui = { path = "../crystal-ui" }
+crystal-renderer = { path = "../crystal-renderer" }
+crystal-wayland = { path = "../crystal-wayland" }
+
+[lints]
+workspace = true

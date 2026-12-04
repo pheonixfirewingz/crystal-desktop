@@ -7,6 +7,11 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Crystal
 export XDG_SESSION_DESKTOP=crystal
 export NO_AT_BRIDGE=1
+# Apps type through Crystal's input method (crystal-ime, text-input-v3):
+# GTK and Qt use their Wayland input method modules. A module the user set
+# (for example `ibus`, to talk to IBus directly) stays.
+export GTK_IM_MODULE="${GTK_IM_MODULE:-wayland}"
+export QT_IM_MODULE="${QT_IM_MODULE:-wayland}"
 unset WAYLAND_DISPLAY DISPLAY GTK_USE_PORTAL
 : "${DBUS_SESSION_BUS_ADDRESS:=unix:path=${XDG_RUNTIME_DIR:?}/bus}"
 export DBUS_SESSION_BUS_ADDRESS
@@ -78,7 +83,9 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user set-environment \
         XDG_CURRENT_DESKTOP=Crystal \
         XDG_SESSION_DESKTOP=crystal \
-        NO_AT_BRIDGE=1 >/dev/null 2>&1 || true
+        NO_AT_BRIDGE=1 \
+        GTK_IM_MODULE="$GTK_IM_MODULE" \
+        QT_IM_MODULE="$QT_IM_MODULE" >/dev/null 2>&1 || true
     systemctl --user unset-environment GTK_USE_PORTAL >/dev/null 2>&1 || true
     # Stop active non-Crystal user services in the background so crystal-comp
     # takes the display immediately instead of stalling the login transition.
@@ -131,7 +138,9 @@ cleanup_session() {
         systemctl --user unset-environment \
             XDG_CURRENT_DESKTOP \
             XDG_SESSION_DESKTOP \
-            NO_AT_BRIDGE >/dev/null 2>&1 || true
+            NO_AT_BRIDGE \
+            GTK_IM_MODULE \
+            QT_IM_MODULE >/dev/null 2>&1 || true
         # Restore sockets for non-Crystal sessions (e.g. Hyprland).
         # shellcheck disable=SC2086
         systemctl --user start $CRYSTAL_STOP_SOCKETS >/dev/null 2>&1 || true

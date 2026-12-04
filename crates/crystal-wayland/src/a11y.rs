@@ -12,10 +12,13 @@
 //! truncated), generation `u64`, node count `u32`.
 //!
 //! Each node, 44 fixed bytes then variable data: id `u64`, role `u8`,
-//! has-value `u8` (0 or 1), actions `u16`, states `u32`, x `i32`, y `i32`,
-//! width `u32`, height `u32`, child count `u32`, label length `u32`, value
-//! length `u32` (0 without a value); then child indices (`u32` each), the
-//! label bytes, and the value bytes. Strings are UTF-8 without terminators.
+//! value marker `u8` (bit 0 a value, bit 1 a text selection, which needs a
+//! value; other bits rejected), actions `u16`, states `u32`, x `i32`, y
+//! `i32`, width `u32`, height `u32`, child count `u32`, label length `u32`,
+//! value length `u32` (0 without a value); then child indices (`u32` each),
+//! the label bytes, the value bytes, and with a selection its anchor and
+//! caret (`u32` byte offsets into the value, on character boundaries).
+//! Strings are UTF-8 without terminators.
 //!
 //! Node 0 is the root. Every other node is the child of exactly one node and
 //! reachable from the root; nothing names the root as a child.
@@ -40,6 +43,9 @@ pub const PRIVATE_LABEL: &str = "Private";
 const HEADER_BYTES: usize = 20;
 const NODE_FIXED_BYTES: usize = 44;
 const FLAG_TRUNCATED: u16 = 1;
+const MARK_VALUE: u8 = 1;
+const MARK_SELECTION: u8 = 2;
+const SELECTION_BYTES: usize = 8;
 
 /// What a node is. Discriminants are the wire values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -233,6 +239,33 @@ impl Action {
     }
 }
 
+/// An editor's selection: byte offsets into the node's value, on character
+/// boundaries. `anchor == caret` is a plain caret. Never on secret nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextSelection {
+    pub anchor: u32,
+    pub caret: u32,
+}
+
+impl TextSelection {
+    pub const fn caret(at: u32) -> Self {
+        Self {
+            anchor: at,
+            caret: at,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.anchor == self.caret
+    }
+
+    /// The selected byte range, start first.
+    pub fn range(self) -> std::ops::Range<usize> {
+        let (a, b) = (self.anchor as usize, self.caret as usize);
+        a.min(b)..a.max(b)
+    }
+}
+
 /// Surface-local logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
@@ -250,6 +283,9 @@ pub struct A11yNode {
     pub label: String,
     /// `None` for secret nodes and nodes without a value.
     pub value: Option<String>,
+    /// The caret and selection in `value`, for editors. `None` without a
+    /// value and on secret nodes.
+    pub selection: Option<TextSelection>,
     pub rect: Rect,
     pub states: StateFlags,
     pub actions: ActionFlags,
@@ -280,6 +316,8 @@ pub enum A11yError {
     TooManyNodes,
     UnknownRole(u8),
     BadValueMarker(u8),
+    /// A selection without a value, past its end, or inside a character.
+    BadSelection,
     /// A value length without a value.
     StrayValue,
     UnknownStates(u32),
@@ -326,6 +364,14 @@ pub fn validate(snapshot: &A11ySnapshot) -> Result<(), A11yError> {
         }
         if node.children.len() > MAX_CHILDREN {
             return Err(A11yError::TooManyChildren);
+        }
+        if let Some(selection) = node.selection {
+            let value = node.value.as_deref().ok_or(A11yError::BadSelection)?;
+            for at in [selection.anchor, selection.caret] {
+                if !value.is_char_boundary(at as usize) {
+                    return Err(A11yError::BadSelection);
+                }
+            }
         }
         if StateFlags::from_bits(node.states.bits()).is_none() {
             return Err(A11yError::UnknownStates(node.states.bits()));
@@ -382,7 +428,12 @@ pub fn encode(snapshot: &A11ySnapshot) -> Result<Vec<u8>, A11yError> {
         size += NODE_FIXED_BYTES
             + node.children.len() * 4
             + node.label.len()
-            + node.value.as_ref().map_or(0, String::len);
+            + node.value.as_ref().map_or(0, String::len)
+            + if node.selection.is_some() {
+                SELECTION_BYTES
+            } else {
+                0
+            };
         if size > MAX_SNAPSHOT_BYTES {
             return Err(A11yError::TooLarge);
         }
@@ -401,7 +452,14 @@ pub fn encode(snapshot: &A11ySnapshot) -> Result<Vec<u8>, A11yError> {
     for node in &snapshot.nodes {
         out.extend_from_slice(&node.id.to_le_bytes());
         out.push(node.role.to_wire());
-        out.push(u8::from(node.value.is_some()));
+        let mut marker = 0;
+        if node.value.is_some() {
+            marker |= MARK_VALUE;
+        }
+        if node.selection.is_some() {
+            marker |= MARK_SELECTION;
+        }
+        out.push(marker);
         out.extend_from_slice(&node.actions.bits().to_le_bytes());
         out.extend_from_slice(&node.states.bits().to_le_bytes());
         out.extend_from_slice(&node.rect.x.to_le_bytes());
@@ -417,6 +475,10 @@ pub fn encode(snapshot: &A11ySnapshot) -> Result<Vec<u8>, A11yError> {
         }
         out.extend_from_slice(node.label.as_bytes());
         out.extend_from_slice(value.as_bytes());
+        if let Some(selection) = node.selection {
+            out.extend_from_slice(&selection.anchor.to_le_bytes());
+            out.extend_from_slice(&selection.caret.to_le_bytes());
+        }
     }
     debug_assert_eq!(out.len(), size);
     Ok(out)
@@ -501,11 +563,15 @@ pub fn decode(bytes: &[u8]) -> Result<A11ySnapshot, A11yError> {
         let id = reader.u64()?;
         let role = reader.u8()?;
         let role = Role::from_wire(role).ok_or(A11yError::UnknownRole(role))?;
-        let has_value = match reader.u8()? {
-            0 => false,
-            1 => true,
-            other => return Err(A11yError::BadValueMarker(other)),
-        };
+        let marker = reader.u8()?;
+        if marker & !(MARK_VALUE | MARK_SELECTION) != 0 {
+            return Err(A11yError::BadValueMarker(marker));
+        }
+        let has_value = marker & MARK_VALUE != 0;
+        let has_selection = marker & MARK_SELECTION != 0;
+        if has_selection && !has_value {
+            return Err(A11yError::BadSelection);
+        }
         let actions = reader.u16()?;
         let actions = ActionFlags::from_bits(actions).ok_or(A11yError::UnknownActions(actions))?;
         let states = reader.u32()?;
@@ -543,11 +609,20 @@ pub fn decode(bytes: &[u8]) -> Result<A11ySnapshot, A11yError> {
         } else {
             None
         };
+        let selection = if has_selection {
+            Some(TextSelection {
+                anchor: reader.u32()?,
+                caret: reader.u32()?,
+            })
+        } else {
+            None
+        };
         nodes.push(A11yNode {
             id,
             role,
             label,
             value,
+            selection,
             rect,
             states,
             actions,
@@ -639,13 +714,67 @@ pub fn clean_line(text: &str, max: usize) -> String {
     out
 }
 
-fn clean_text(text: &mut String) {
-    if text
-        .chars()
-        .any(|c| is_line_break(c) || is_spoofing_char(c))
-    {
-        *text = clean_line(text, MAX_STRING_BYTES);
+fn truncate_text(text: &mut String) {
+    if text.len() > MAX_STRING_BYTES {
+        let mut end = MAX_STRING_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
     }
+}
+
+/// Cleans `text` like [`clean_line`] and moves each byte offset in
+/// `offsets` to the same place in the cleaned text. An offset past the end
+/// moves to the end; one inside a character stays inside (the caller
+/// rejects it). With `lines` (a text area's value), line breaks become
+/// `\n` instead of spaces, so a reader can find lines; tabs still become
+/// spaces.
+fn clean_text(text: &mut String, offsets: &mut [usize], lines: bool) {
+    for offset in offsets.iter_mut() {
+        if *offset > text.len() {
+            *offset = text.len();
+        } else if !text.is_char_boundary(*offset) {
+            *offset = usize::MAX;
+        }
+    }
+    let kept = |c: char| lines && c == '\n';
+    if !text
+        .chars()
+        .any(|c| (is_line_break(c) && !kept(c)) || is_spoofing_char(c))
+    {
+        return;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut mapped = vec![None; offsets.len()];
+    for (at, c) in text.char_indices() {
+        for (slot, &offset) in mapped.iter_mut().zip(offsets.iter()) {
+            if offset == at {
+                *slot = Some(out.len());
+            }
+        }
+        let c = if lines && c == '\r' && text[at + 1..].starts_with('\n') {
+            // CRLF is one line break.
+            continue;
+        } else if lines && matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            '\n'
+        } else if is_line_break(c) {
+            ' '
+        } else if is_spoofing_char(c) {
+            continue;
+        } else {
+            c
+        };
+        out.push(c);
+    }
+    for (offset, slot) in offsets.iter_mut().zip(mapped) {
+        *offset = match slot {
+            Some(at) => at,
+            None if *offset == text.len() => out.len(),
+            None => usize::MAX,
+        };
+    }
+    *text = out;
 }
 
 /// Redacts a snapshot in place. `SECRET` and `PRIVATE` spread to every
@@ -680,12 +809,14 @@ pub fn sanitize(snapshot: &mut A11ySnapshot, policy: SanitizePolicy) {
             .unwrap_or_default();
         if node.states.contains(StateFlags::SECRET) {
             node.value = None;
+            node.selection = None;
             node.actions.remove(ActionFlags::SET_VALUE);
         }
         let private = node.states.contains(StateFlags::PRIVATE);
         if policy.drop_private && private {
             node.label = PRIVATE_LABEL.to_owned();
             node.value = None;
+            node.selection = None;
             let secret = node.states.contains(StateFlags::SECRET);
             node.states = StateFlags::PRIVATE;
             if secret {
@@ -711,18 +842,32 @@ pub fn sanitize(snapshot: &mut A11ySnapshot, policy: SanitizePolicy) {
             stack.push(child);
             true
         });
-        for text in [Some(&mut node.label), node.value.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            if text.len() > MAX_STRING_BYTES {
-                let mut end = MAX_STRING_BYTES;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
+        truncate_text(&mut node.label);
+        clean_text(&mut node.label, &mut [], false);
+        let lines = node.role == Role::TextArea;
+        match node.value.as_mut() {
+            Some(value) => {
+                let mut offsets = node
+                    .selection
+                    .map(|selection| [selection.anchor as usize, selection.caret as usize]);
+                truncate_text(value);
+                clean_text(
+                    value,
+                    offsets.as_mut().map_or(&mut [], |o| &mut o[..]),
+                    lines,
+                );
+                // An offset that was never on a character boundary of the
+                // original value cannot be trusted: drop the selection.
+                node.selection = offsets.and_then(|[anchor, caret]| {
+                    (value.is_char_boundary(anchor) && value.is_char_boundary(caret)).then_some(
+                        TextSelection {
+                            anchor: anchor as u32,
+                            caret: caret as u32,
+                        },
+                    )
+                });
             }
-            clean_text(text);
+            None => node.selection = None,
         }
     }
     // Compact: kept nodes in original order, root first.
@@ -748,12 +893,149 @@ pub fn sanitize(snapshot: &mut A11ySnapshot, policy: SanitizePolicy) {
         .collect();
 }
 
+/// Opcodes and enum values of `crystal_a11y_v1` (`protocols/crystal_a11y_v1.xml`),
+/// shared by the compositor and the consumers.
+pub mod wire {
+    pub const PROVIDER_VERSION: u32 = 1;
+    pub const CONSUMER_VERSION: u32 = 1;
+
+    pub const PROVIDER_REQ_DESTROY: u16 = 0;
+    pub const PROVIDER_REQ_SNAPSHOT: u16 = 1;
+    pub const PROVIDER_REQ_CHANGED: u16 = 2;
+    pub const PROVIDER_REQ_PERFORMED: u16 = 3;
+    pub const PROVIDER_REQ_SET_PRIVATE: u16 = 4;
+    pub const PROVIDER_EVT_SUBSCRIBE: u16 = 0;
+    pub const PROVIDER_EVT_SNAPSHOT_REQUEST: u16 = 1;
+    pub const PROVIDER_EVT_PERFORM: u16 = 2;
+    pub const PROVIDER_REQUESTS: &[(u16, &str)] = &[
+        (PROVIDER_REQ_DESTROY, "destroy"),
+        (PROVIDER_REQ_SNAPSHOT, "snapshot"),
+        (PROVIDER_REQ_CHANGED, "changed"),
+        (PROVIDER_REQ_PERFORMED, "performed"),
+        (PROVIDER_REQ_SET_PRIVATE, "set_private"),
+    ];
+    pub const PROVIDER_EVENTS: &[(u16, &str)] = &[
+        (PROVIDER_EVT_SUBSCRIBE, "subscribe"),
+        (PROVIDER_EVT_SNAPSHOT_REQUEST, "snapshot_request"),
+        (PROVIDER_EVT_PERFORM, "perform"),
+    ];
+
+    pub const CONSUMER_REQ_HELLO: u16 = 0;
+    pub const CONSUMER_REQ_SUBSCRIBE: u16 = 1;
+    pub const CONSUMER_REQ_SNAPSHOT: u16 = 2;
+    pub const CONSUMER_REQ_PERFORM: u16 = 3;
+    pub const CONSUMER_EVT_WINDOW: u16 = 0;
+    pub const CONSUMER_EVT_WINDOW_REMOVED: u16 = 1;
+    pub const CONSUMER_EVT_FOCUS: u16 = 2;
+    pub const CONSUMER_EVT_SNAPSHOT: u16 = 3;
+    pub const CONSUMER_EVT_CHANGED: u16 = 4;
+    pub const CONSUMER_EVT_RESULT: u16 = 5;
+    pub const CONSUMER_EVT_DENIED: u16 = 6;
+    pub const CONSUMER_EVT_COMMAND: u16 = 7;
+    pub const CONSUMER_REQUESTS: &[(u16, &str)] = &[
+        (CONSUMER_REQ_HELLO, "hello"),
+        (CONSUMER_REQ_SUBSCRIBE, "subscribe"),
+        (CONSUMER_REQ_SNAPSHOT, "snapshot"),
+        (CONSUMER_REQ_PERFORM, "perform"),
+    ];
+    pub const CONSUMER_EVENTS: &[(u16, &str)] = &[
+        (CONSUMER_EVT_WINDOW, "window"),
+        (CONSUMER_EVT_WINDOW_REMOVED, "window_removed"),
+        (CONSUMER_EVT_FOCUS, "focus"),
+        (CONSUMER_EVT_SNAPSHOT, "snapshot"),
+        (CONSUMER_EVT_CHANGED, "changed"),
+        (CONSUMER_EVT_RESULT, "result"),
+        (CONSUMER_EVT_DENIED, "denied"),
+        (CONSUMER_EVT_COMMAND, "command"),
+    ];
+
+    /// `crystal_a11y_provider_v1.error`.
+    pub const PROVIDER_ERROR_UNSEALED: u32 = 0;
+    pub const PROVIDER_ERROR_TOO_LARGE: u32 = 1;
+    pub const PROVIDER_ERROR_BAD_SERIAL: u32 = 2;
+    pub const PROVIDER_ERROR_FLOOD: u32 = 3;
+    /// `crystal_a11y_provider_v1.performed`.
+    pub const PERFORMED_OK: u32 = 0;
+    pub const PERFORMED_REFUSED: u32 = 1;
+    pub const PERFORMED_UNKNOWN: u32 = 2;
+
+    /// `crystal_a11y_consumer_v1.error`.
+    pub const CONSUMER_ERROR_NO_HELLO: u32 = 0;
+    pub const CONSUMER_ERROR_KIND_MISMATCH: u32 = 1;
+    pub const CONSUMER_ERROR_BAD_ACTION: u32 = 2;
+    pub const CONSUMER_ERROR_BAD_VALUE: u32 = 3;
+    /// `crystal_a11y_consumer_v1.outcome`.
+    pub const OUTCOME_OK: u32 = 0;
+    pub const OUTCOME_REFUSED: u32 = 1;
+    pub const OUTCOME_DENIED: u32 = 2;
+    pub const OUTCOME_UNKNOWN: u32 = 3;
+    pub const OUTCOME_TIMEOUT: u32 = 4;
+    pub const OUTCOME_INVALID: u32 = 5;
+    pub const OUTCOME_BUSY: u32 = 6;
+    /// `crystal_a11y_consumer_v1.reason`.
+    pub const REASON_LOCKED: u32 = 0;
+    pub const REASON_DISABLED: u32 = 1;
+    pub const REASON_POLICY: u32 = 2;
+    pub const REASON_PRIVATE: u32 = 3;
+    /// `crystal_a11y_consumer_v1.kind`.
+    pub const KIND_SCREEN_READER: u32 = 0;
+    pub const KIND_AGENT: u32 = 1;
+    /// `crystal_a11y_consumer_v1.command`.
+    pub const COMMAND_STOP: u32 = 0;
+    pub const COMMAND_NEXT: u32 = 1;
+    pub const COMMAND_PREVIOUS: u32 = 2;
+    pub const COMMAND_FIRST: u32 = 3;
+    pub const COMMAND_LAST: u32 = 4;
+    pub const COMMAND_ACTIVATE: u32 = 5;
+    pub const COMMAND_FOCUS: u32 = 6;
+    pub const COMMAND_REPEAT: u32 = 7;
+    pub const COMMAND_SAY_ALL: u32 = 8;
+    pub const COMMAND_WHERE_AM_I: u32 = 9;
+    pub const COMMAND_NEXT_HEADING: u32 = 10;
+    pub const COMMAND_PREVIOUS_HEADING: u32 = 11;
+    pub const COMMAND_NEXT_WINDOW: u32 = 12;
+    pub const COMMAND_PREVIOUS_WINDOW: u32 = 13;
+
+    /// The screen reader command for a key pressed with Super+Alt held
+    /// (`shift` also held), by evdev key code.
+    pub const fn command_for_key(key: u32, shift: bool) -> Option<u32> {
+        Some(match (key, shift) {
+            (1, false) => COMMAND_STOP,
+            (106, false) => COMMAND_NEXT,
+            (105, false) => COMMAND_PREVIOUS,
+            (102, false) => COMMAND_FIRST,
+            (107, false) => COMMAND_LAST,
+            (28 | 96, false) => COMMAND_ACTIVATE,
+            (57, false) => COMMAND_FOCUS,
+            (103, false) => COMMAND_REPEAT,
+            (108, false) => COMMAND_SAY_ALL,
+            (17, false) => COMMAND_WHERE_AM_I,
+            (35, false) => COMMAND_NEXT_HEADING,
+            (35, true) => COMMAND_PREVIOUS_HEADING,
+            (109, false) => COMMAND_NEXT_WINDOW,
+            (104, false) => COMMAND_PREVIOUS_WINDOW,
+            _ => return None,
+        })
+    }
+
+    /// Splits a 64-bit id into its `_lo` and `_hi` wire halves.
+    pub const fn split(value: u64) -> (u32, u32) {
+        (value as u32, (value >> 32) as u32)
+    }
+
+    /// Joins `_lo` and `_hi` wire halves.
+    pub const fn join(lo: u32, hi: u32) -> u64 {
+        lo as u64 | ((hi as u64) << 32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn node(role: Role, label: &str, children: &[u32]) -> A11yNode {
         A11yNode {
+            selection: None,
             id: (u64::from(role.to_wire()) << 32) | children.len() as u64,
             role,
             label: label.into(),
@@ -815,6 +1097,7 @@ mod tests {
         assert_eq!(decode(&bytes).unwrap(), snapshot);
         let empty_value = A11ySnapshot {
             nodes: vec![A11yNode {
+                selection: None,
                 value: Some(String::new()),
                 ..node(Role::Slider, "Ünïcødé ✓", &[])
             }],
@@ -887,7 +1170,8 @@ mod tests {
             assert_eq!(decode(&bad), Err(error), "offset {offset}");
         };
         check(root + 8, &[23], A11yError::UnknownRole(23));
-        check(root + 9, &[2], A11yError::BadValueMarker(2));
+        check(root + 9, &[4], A11yError::BadValueMarker(4));
+        check(root + 9, &[2], A11yError::BadSelection);
         check(
             root + 10,
             &(1u16 << 5).to_le_bytes(),
@@ -1051,6 +1335,78 @@ mod tests {
         assert!(validate(&snapshot).is_ok());
     }
 
+    fn editor(value: &str, selection: TextSelection) -> A11ySnapshot {
+        let mut field = node(Role::TextArea, "Body", &[]);
+        field.value = Some(value.into());
+        field.selection = Some(selection);
+        A11ySnapshot {
+            nodes: vec![node(Role::Window, "Notes", &[1]), field],
+            ..A11ySnapshot::default()
+        }
+    }
+
+    #[test]
+    fn selections_round_trip_and_must_sit_on_character_boundaries() {
+        let snapshot = editor(
+            "héllo",
+            TextSelection {
+                anchor: 1,
+                caret: 6,
+            },
+        );
+        let bytes = encode(&snapshot).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), snapshot);
+        // The caret is the last field.
+        let mut inside = bytes.clone();
+        let at = inside.len() - 4;
+        inside[at..].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode(&inside), Err(A11yError::BadSelection));
+        let mut past = bytes;
+        past[at..].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(decode(&past), Err(A11yError::BadSelection));
+        let mut orphan = snapshot.clone();
+        orphan.nodes[1].value = None;
+        assert_eq!(encode(&orphan), Err(A11yError::BadSelection));
+    }
+
+    #[test]
+    fn sanitizing_moves_the_caret_with_the_text_and_drops_it_on_secrets() {
+        // "a", a zero-width space, "b", CRLF, "c": the caret after "c".
+        let mut snapshot = editor(
+            "a\u{200b}b\r\nc",
+            TextSelection {
+                anchor: 1,
+                caret: 9,
+            },
+        );
+        sanitize(&mut snapshot, SanitizePolicy::default());
+        // A text area keeps its line break (CRLF becomes one `\n`).
+        assert_eq!(snapshot.nodes[1].value.as_deref(), Some("ab\nc"));
+        assert_eq!(
+            snapshot.nodes[1].selection,
+            Some(TextSelection {
+                anchor: 1,
+                caret: 4
+            })
+        );
+        // Any other node's value stays on one line.
+        let mut field = editor("a\u{200b}b\r\nc", TextSelection::caret(9));
+        field.nodes[1].role = Role::TextField;
+        sanitize(&mut field, SanitizePolicy::default());
+        assert_eq!(field.nodes[1].value.as_deref(), Some("ab  c"));
+        assert_eq!(field.nodes[1].selection, Some(TextSelection::caret(5)));
+        assert!(validate(&snapshot).is_ok());
+        let mut secret = editor("hunter2", TextSelection::caret(3));
+        secret.nodes[1].states = StateFlags::SECRET;
+        sanitize(&mut secret, SanitizePolicy::default());
+        assert_eq!(secret.nodes[1].selection, None);
+        // An offset inside a character is dropped, not repaired.
+        let mut torn = editor("é", TextSelection::caret(0));
+        torn.nodes[1].selection = Some(TextSelection::caret(1));
+        sanitize(&mut torn, SanitizePolicy::default());
+        assert_eq!(torn.nodes[1].selection, None);
+    }
+
     #[test]
     fn private_subtrees_are_dropped_and_reindexed() {
         let mut inbox = node(Role::List, "Inbox", &[2, 3]);
@@ -1190,6 +1546,7 @@ mod tests {
         let count = 1 + rng.below(40);
         let mut nodes: Vec<A11yNode> = (0..count)
             .map(|_| A11yNode {
+                selection: None,
                 id: rng.next(),
                 role: Role::ALL[rng.below(Role::ALL.len())],
                 label: rng.text(),

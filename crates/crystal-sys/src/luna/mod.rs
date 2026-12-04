@@ -410,6 +410,29 @@ pub mod uevent {
     }
 }
 
+pub mod speech {
+    use crate::net::UnixStream;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::Child;
+
+    pub fn dispatcher_socket(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+        luna_gap!("a system speech service address (speech-dispatcher or a native one)")
+    }
+
+    pub fn connect_dispatcher() -> io::Result<UnixStream> {
+        luna_gap!("a connection to the system speech service")
+    }
+
+    pub fn start_dispatcher() -> io::Result<Child> {
+        luna_gap!("starting the system speech service on demand")
+    }
+
+    pub fn start_synthesizer(rate: i32, language: Option<&str>) -> io::Result<Child> {
+        luna_gap!("a speech synthesizer process that reads text on standard input")
+    }
+}
+
 pub mod time {
     use crate::time::LocalTime;
 

@@ -113,6 +113,8 @@ const AVATAR_PIXELS: u32 = 60;
 #[derive(Debug)]
 pub struct StartState {
     pub query: String,
+    /// Text the input method is composing, shown after the query.
+    pub preedit: String,
     /// Keyboard selection; search starts on the first result.
     pub selection: Option<usize>,
     pub recent: Vec<RecentFile>,
@@ -128,6 +130,7 @@ impl Default for StartState {
     fn default() -> Self {
         Self {
             query: String::new(),
+            preedit: String::new(),
             selection: None,
             recent: Vec::new(),
             all_apps: false,
@@ -142,6 +145,7 @@ impl StartState {
     /// Start opens.
     pub fn open(&mut self, _compact: bool) {
         self.query.clear();
+        self.preedit.clear();
         self.selection = None;
         self.all_apps = false;
         self.recent = recent::recent_files();
@@ -603,7 +607,11 @@ fn search_body(shell: &Shell, _compact: bool) -> Node<Msg> {
 pub fn view(shell: &Shell) -> Node<Msg> {
     let compact = shell.compact();
     let search = Node::search_field(
-        SearchField::new(&shell.start.query, "Search apps, settings and files").focused(true),
+        SearchField::new(
+            format!("{}{}", shell.start.query, shell.start.preedit),
+            "Search apps, settings and files",
+        )
+        .focused(true),
     );
     let body = if shell.start.searching() {
         search_body(shell, compact)

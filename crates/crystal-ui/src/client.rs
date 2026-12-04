@@ -85,6 +85,8 @@ const CRYSTAL_A11Y: u32 = 22;
 const VIEWPORTER: u32 = 23;
 const FRACTIONAL_SCALE_MANAGER: u32 = 24;
 const OUTPUT: u32 = 25;
+const TEXT_INPUT_MANAGER: u32 = 26;
+const TEXT_INPUT: u32 = 27;
 const FIRST_DYNAMIC_ID: u32 = 32;
 
 /// `crystal_shell_v1` (trusted shell only) version and the requests the
@@ -1089,6 +1091,36 @@ pub enum RuntimeEvent {
         action: u32,
         value: String,
     },
+    /// The input method's changes to the focused text field, applied at
+    /// once (`zwp_text_input_v3.done`): delete around the caret (bytes
+    /// before, after), insert `commit`, then show `preedit` (text and its
+    /// cursor, a byte offset) at the caret. No preedit clears it.
+    TextInput {
+        delete: (u32, u32),
+        commit: Option<String>,
+        preedit: Option<(String, Option<usize>)>,
+    },
+}
+
+/// What a text field tells the input method ([`WaylandRuntime::sync_text_input`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextInputState {
+    pub surface: SurfaceId,
+    /// Text around the caret, with the caret and anchor as byte offsets.
+    pub surrounding: Option<(String, u32, u32)>,
+    /// `zwp_text_input_v3` content hint and purpose.
+    pub hint: u32,
+    pub purpose: u32,
+    /// The caret in surface coordinates `(x, y, width, height)`.
+    pub cursor: Option<(i32, i32, i32, i32)>,
+}
+
+/// Pending `zwp_text_input_v3` events until `done`.
+#[derive(Debug, Default)]
+struct TextInputPending {
+    preedit: Option<(String, Option<usize>)>,
+    commit: Option<String>,
+    delete: (u32, u32),
 }
 
 /// Completed drag-and-drop payload read asynchronously from a `wl_data_offer`.
@@ -1278,6 +1310,13 @@ pub struct WaylandRuntime {
     fractional_scale_manager: bool,
     /// Most recent scale reported by `wp_fractional_scale_v1` or `wl_output`.
     output_scale: crate::geom::Scale,
+    /// `zwp_text_input_v3` is bound.
+    text_input: bool,
+    /// The surface the text input last entered.
+    text_input_surface: Option<SurfaceId>,
+    /// What was last enabled and committed.
+    text_input_sent: Option<TextInputState>,
+    text_input_pending: TextInputPending,
 }
 
 /// Where an app's GPU rendering goes: the compositor's render node
@@ -1481,6 +1520,24 @@ impl WaylandRuntime {
         if globals.contains_key("wl_output") {
             bind(&mut connection, &globals, "wl_output", 4, OUTPUT)?;
         }
+        // Composed input and the emoji picker reach text fields through
+        // the compositor's input method.
+        let text_input =
+            globals.contains_key("zwp_text_input_manager_v3") && globals.contains_key("wl_seat");
+        if text_input {
+            bind(
+                &mut connection,
+                &globals,
+                "zwp_text_input_manager_v3",
+                1,
+                TEXT_INPUT_MANAGER,
+            )?;
+            connection.send(
+                TEXT_INPUT_MANAGER,
+                1,
+                Arguments::new().new_id(TEXT_INPUT).object(SEAT),
+            )?;
+        }
         connection.set_nonblocking(true)?;
         Ok(Self {
             connection,
@@ -1518,7 +1575,68 @@ impl WaylandRuntime {
             viewporter,
             fractional_scale_manager,
             output_scale: crate::geom::Scale::ONE,
+            text_input,
+            text_input_surface: None,
+            text_input_sent: None,
+            text_input_pending: TextInputPending::default(),
         })
+    }
+
+    /// The surface the text input entered, where composed text goes.
+    pub fn text_input_surface(&self) -> Option<SurfaceId> {
+        self.text_input_surface
+    }
+
+    /// Tells the input method about the focused text field, or that there
+    /// is none. Sends only what changed; a field on a surface the text
+    /// input has not entered counts as none.
+    pub fn sync_text_input(&mut self, wanted: Option<TextInputState>) -> io::Result<()> {
+        let wanted =
+            wanted.filter(|w| self.text_input && self.text_input_surface == Some(w.surface));
+        if wanted == self.text_input_sent {
+            return Ok(());
+        }
+        match &wanted {
+            Some(state) => {
+                let sent = self.text_input_sent.as_ref();
+                if sent.is_none() {
+                    // `enable` resets the state: everything follows it.
+                    self.connection.send(TEXT_INPUT, 1, Arguments::new())?;
+                }
+                if let Some((text, cursor, anchor)) = &state.surrounding
+                    && sent.is_none_or(|s| s.surrounding != state.surrounding)
+                {
+                    self.connection.send(
+                        TEXT_INPUT,
+                        3,
+                        Arguments::new()
+                            .string(text)
+                            .int(*cursor as i32)
+                            .int(*anchor as i32),
+                    )?;
+                }
+                if sent.is_none_or(|s| (s.hint, s.purpose) != (state.hint, state.purpose)) {
+                    self.connection.send(
+                        TEXT_INPUT,
+                        5,
+                        Arguments::new().uint(state.hint).uint(state.purpose),
+                    )?;
+                }
+                if let Some((x, y, width, height)) = state.cursor
+                    && sent.is_none_or(|s| s.cursor != state.cursor)
+                {
+                    self.connection.send(
+                        TEXT_INPUT,
+                        6,
+                        Arguments::new().int(x).int(y).int(width).int(height),
+                    )?;
+                }
+            }
+            None => self.connection.send(TEXT_INPUT, 2, Arguments::new())?,
+        }
+        self.connection.send(TEXT_INPUT, 7, Arguments::new())?;
+        self.text_input_sent = wanted;
+        Ok(())
     }
 
     /// Whether the compositor offered `crystal_a11y_provider_v1`.
@@ -2886,6 +3004,44 @@ impl WaylandRuntime {
                         }
                     }
                 }
+            }
+            (TEXT_INPUT, 0) => {
+                let wl_surface = Reader::new(&message.body).uint()?;
+                self.text_input_surface = self.wl_surface_to_id.get(&wl_surface).copied();
+                // The text input starts disabled on each entry.
+                self.text_input_sent = None;
+            }
+            (TEXT_INPUT, 1) => {
+                self.text_input_surface = None;
+                self.text_input_sent = None;
+                self.text_input_pending = TextInputPending::default();
+            }
+            (TEXT_INPUT, 2) => {
+                let mut reader = Reader::new(&message.body);
+                let text = reader.string()?.to_owned();
+                let begin = reader.int()?;
+                self.text_input_pending.preedit = (!text.is_empty()).then(|| {
+                    let cursor = usize::try_from(begin)
+                        .ok()
+                        .filter(|&c| c <= text.len() && text.is_char_boundary(c));
+                    (text, cursor)
+                });
+            }
+            (TEXT_INPUT, 3) => {
+                let text = Reader::new(&message.body).string()?.to_owned();
+                self.text_input_pending.commit = (!text.is_empty()).then_some(text);
+            }
+            (TEXT_INPUT, 4) => {
+                let mut reader = Reader::new(&message.body);
+                self.text_input_pending.delete = (reader.uint()?, reader.uint()?);
+            }
+            (TEXT_INPUT, 5) => {
+                let pending = std::mem::take(&mut self.text_input_pending);
+                return Ok(Some(RuntimeEvent::TextInput {
+                    delete: pending.delete,
+                    commit: pending.commit,
+                    preedit: pending.preedit,
+                }));
             }
             (KEYBOARD, 1) => {
                 let mut reader = Reader::new(&message.body);

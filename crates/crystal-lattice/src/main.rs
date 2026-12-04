@@ -108,6 +108,13 @@ enum ServerPrompt {
     },
 }
 
+/// A prompt's field has the keyboard as soon as it shows (its caret, and
+/// composed input through the input method).
+fn focused(field: TextField) -> TextField {
+    field.set_focus(true);
+    field
+}
+
 impl ServerPrompt {
     fn field(&self) -> &TextField {
         match self {
@@ -526,7 +533,7 @@ impl Lattice {
                             object: drive.object,
                             password: String::new(),
                         },
-                        field: TextField::password(),
+                        field: focused(TextField::password()),
                         error: None,
                     });
                     return;
@@ -559,7 +566,7 @@ impl Lattice {
             }
             VolumeMsg::Connect => {
                 self.server = Some(ServerPrompt::Connect {
-                    field: TextField::new(String::new()),
+                    field: focused(TextField::new(String::new())),
                     error: None,
                 });
                 return;
@@ -592,7 +599,7 @@ impl Lattice {
             ServerPrompt::Connect { .. } => {
                 if let Err(error) = volumes::Server::parse(&text) {
                     self.server = Some(ServerPrompt::Connect {
-                        field: TextField::new(text),
+                        field: focused(TextField::new(text)),
                         error: Some(error.into()),
                     });
                     return;
@@ -637,7 +644,7 @@ impl Lattice {
                 self.server = Some(ServerPrompt::Password {
                     job,
                     title,
-                    field: TextField::password(),
+                    field: focused(TextField::password()),
                     error,
                 });
             }
@@ -1088,6 +1095,19 @@ impl Lattice {
 }
 
 impl App for Lattice {
+    /// An inline rename takes composed input and the emoji picker.
+    fn text_entry(&self, _surface: SurfaceId) -> Option<crystal_ui::TextEntry> {
+        let (_, edit) = self.rename.as_ref()?;
+        Some(crystal_ui::TextEntry {
+            surrounding: Some((
+                edit.text.clone(),
+                edit.selection.end as u32,
+                edit.selection.start as u32,
+            )),
+            ..crystal_ui::TextEntry::default()
+        })
+    }
+
     type Msg = Msg;
 
     fn init(&mut self, cx: &mut UpdateCx) -> Redraw {

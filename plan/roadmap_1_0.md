@@ -36,11 +36,6 @@ items are removed; history lives in git.
 
 ## App Compatibility & Input
 
-- [ ] **Input methods**
-  - `zwp_text_input_manager_v3` is a compatibility stub. Add
-    `zwp_input_method_v2` and an IBus / Fcitx5 bridge for CJK and other
-    composed input, with a candidate popup.
-  - An emoji and symbol picker (`Super+.`, like Windows and macOS).
 - [ ] **Touch, stylus & gestures**
   - Finish `wl_touch` routing (`inner.rs` rejects unsupported touch requests)
     for touchscreens and the phone layout.
@@ -56,14 +51,6 @@ items are removed; history lives in git.
 
 ## Accessibility
 
-- [ ] **Crystal screen reader**
-  - The broker already serves trees to a `screen_reader` consumer
-    (`crystal-comp/src/a11y.rs`), but no consumer binary exists yet. Build it:
-    speech through speech-dispatcher or espeak-ng via `crystal-sys`, focus
-    and caret tracking, navigation commands, and live-region announcements
-    (`accessibility_agent_spec.md`, "Later stages" 1). Turned on from
-    Refract › Accessibility and a shortcut, like Narrator, VoiceOver, and
-    Orca.
 - [ ] **AT-SPI2**
   - `crystal-session` forces `NO_AT_BRIDGE=1`. Bridge to or run beside
     AT-SPI2 so Orca and other screen readers work with GTK, Qt, Firefox,

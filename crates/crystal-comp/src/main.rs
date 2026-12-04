@@ -679,6 +679,74 @@ fn spawn_consumer(
 /// Runs one consumer while configuration enables it, restarting it with
 /// backoff (I10). A consumer that is not installed is reported once and not
 /// retried until it is switched on again, so it costs no wakeups.
+/// Modifiers as the lock screen sees them, for the screen reader's keys
+/// there (the inner server, which handles them otherwise, gets no keys
+/// while locked).
+#[derive(Default)]
+struct LockKeys {
+    super_down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    /// Keys whose press was taken: their release is taken too.
+    held: Vec<u32>,
+}
+
+impl LockKeys {
+    /// Takes `key` when it is the screen reader shortcut or, while a
+    /// reader listens, a Super+Alt reader command. Modifiers always pass
+    /// on to the lock screen.
+    fn take(
+        &mut self,
+        key: u32,
+        pressed: bool,
+        inner: &InnerServer,
+        shortcuts: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        match key {
+            125 | 126 => self.super_down = pressed,
+            29 | 97 => self.ctrl = pressed,
+            56 | 100 => self.alt = pressed,
+            42 | 54 => self.shift = pressed,
+            _ => {
+                if !pressed {
+                    let held = self.held.len();
+                    self.held.retain(|&k| k != key);
+                    return self.held.len() != held;
+                }
+                let mods = u8::from(self.shift)
+                    | (u8::from(self.ctrl) << 1)
+                    | (u8::from(self.alt) << 2)
+                    | (u8::from(self.super_down) << 3);
+                let toggle = crystal_config::effective_shortcut(
+                    shortcuts,
+                    crystal_config::ShortcutAction::ToggleScreenReader,
+                );
+                let taken = if toggle == Some(crystal_config::KeyCombo::new(mods, key)) {
+                    inner.request_screen_reader_toggle();
+                    true
+                } else if self.super_down
+                    && self.alt
+                    && !self.ctrl
+                    && inner.reader_listening()
+                    && let Some(command) =
+                        crystal_wayland::a11y::wire::command_for_key(key, self.shift)
+                {
+                    inner.reader_command(command);
+                    true
+                } else {
+                    false
+                };
+                if taken && self.held.len() < 16 {
+                    self.held.push(key);
+                }
+                return taken;
+            }
+        }
+        false
+    }
+}
+
 struct ConsumerSupervisor {
     kind: ConsumerKind,
     insecure: bool,
@@ -1473,13 +1541,30 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     // (a nested session must not send X11 apps to the host's display).
     #[cfg(target_os = "linux")]
     let mut xwayland = start_xwayland(options, config.current());
+    // X11 apps compose text through the engine's own XIM server
+    // (`XMODIFIERS`), which `crystal-ime` points at this display.
     #[cfg(target_os = "linux")]
-    crystal_sys::process::set_child_environment(vec![(
-        "DISPLAY".to_owned(),
-        xwayland
-            .as_ref()
-            .map(crystal_comp::xwayland::Xwayland::display_name),
-    )]);
+    crystal_sys::process::set_child_environment(vec![
+        (
+            "DISPLAY".to_owned(),
+            xwayland
+                .as_ref()
+                .map(crystal_comp::xwayland::Xwayland::display_name),
+        ),
+        (
+            "XMODIFIERS".to_owned(),
+            xwayland
+                .as_ref()
+                .and_then(|_| {
+                    crystal_comp::ime::Engine::from_preference(
+                        config.current().preference("input_method", "auto"),
+                        std::env::var_os("PATH").as_deref(),
+                    )
+                    .xmodifiers()
+                })
+                .map(str::to_owned),
+        ),
+    ]);
     let mut shell = if options.kiosk.is_some() {
         ShellSupervisor::disabled()
     } else {
@@ -1548,6 +1633,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
     // Where the pointer is while locked, for the lock screen's media buttons.
     let mut lock_pointer = (0.0_f64, 0.0_f64);
+    let mut lock_keys = LockKeys::default();
     let mut bell_flash_started: Option<Instant> = None;
     let mut bell_flash_until: Option<Instant> = None;
     // The frame each capture client last got, for changed-only captures.
@@ -1589,6 +1675,19 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let wanted = consumers_wanted(config.current(), consumer.kind);
         consumer.set_wanted(&inner, wanted);
     }
+    // Composed input and the emoji picker (`crystal-ime`).
+    let mut ime = crystal_comp::ime::ImeSupervisor::new(options.insecure_dev_consumers);
+    let ime_engine = |config: &crystal_config::Config| {
+        if options.deterministic {
+            crystal_comp::ime::Engine::None
+        } else {
+            crystal_comp::ime::Engine::from_preference(
+                config.preference("input_method", "auto"),
+                std::env::var_os("PATH").as_deref(),
+            )
+        }
+    };
+    ime.set_engine(&inner, ime_engine(config.current()));
     let mut transition = if !options.deterministic
         && options.capture.is_none()
         && (shell.enabled || kiosk.is_some())
@@ -1625,7 +1724,21 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 );
             }
         }
+        // Super+Ctrl+Enter: the screen reader, like the Refract switch. The
+        // saved file wakes the watcher too, but reload then finds nothing new.
+        let mut config_changed = false;
+        if inner.take_screen_reader_toggle() && !options.deterministic {
+            let mut next = config.current().clone();
+            next.accessibility.screen_reader = !next.accessibility.screen_reader;
+            match config.save(next) {
+                Ok(()) => config_changed = true,
+                Err(error) => eprintln!("crystal-comp: screen reader switch not saved: {error}"),
+            }
+        }
         if config_watcher.changed()? && config.reload().unwrap_or(false) {
+            config_changed = true;
+        }
+        if config_changed {
             apply_config(&mut desktop, &inner, config.current());
             apply_input_config(&mut backend, config.current(), options, last_idle_inhibited);
             color_filter = apply_color(&mut color, &mut backend, config.current());
@@ -1649,6 +1762,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 let wanted = consumers_wanted(config.current(), consumer.kind);
                 consumer.set_wanted(&inner, wanted);
             }
+            ime.set_engine(&inner, ime_engine(config.current()));
             power_saver = config.current().quick.power_saver && !options.deterministic;
             desktop.set_power_saver(power_saver);
         }
@@ -1664,6 +1778,19 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         for consumer in &mut consumers {
             consumer.supervise(&inner);
+        }
+        ime.supervise(&inner, Instant::now());
+        // The engine serves X11 apps once their display runs (starting it
+        // earlier would start Xwayland for nothing).
+        #[cfg(target_os = "linux")]
+        ime.set_x11_display(
+            xwayland
+                .as_ref()
+                .filter(|xwayland| xwayland.is_running())
+                .map(crystal_comp::xwayland::Xwayland::display_name),
+        );
+        if inner.take_emoji_picker_request() && !options.deterministic {
+            ime.show_picker(&inner);
         }
         if desktop_client
             .as_mut()
@@ -1687,7 +1814,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         }
         if inner.take_lock_request() && !options.deterministic {
             lock_screen.lock();
+            lock_keys = LockKeys::default();
             inner.set_a11y_gate(true, backend.output_active());
+            inner.set_a11y_lock_screen(lock_screen.a11y_tree());
             desktop.set_lock_screen(lock_screen.view());
             surfaces_changed = true;
         }
@@ -1764,6 +1893,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                             inner.shell_media_key(key);
                         }
                     }
+                    // The screen reader's keys and its on/off shortcut work
+                    // here too; the password never sees them.
+                    InputEvent::Key { key, pressed }
+                        if lock_keys.take(key, pressed, &inner, &config.current().shortcuts) => {}
                     InputEvent::Key { key, pressed } if lock_screen.handle_key(key, pressed) => {
                         desktop.set_lock_screen(lock_screen.view());
                     }
@@ -2233,6 +2366,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         // Before the `continue` below, so sustained input cannot keep the
         // gate open after the output went inactive (L8).
         inner.set_a11y_gate(lock_screen.is_active(), backend.output_active());
+        // The lock screen's tree for the screen reader; unchanged trees
+        // (typing a password) cost a comparison and send nothing.
+        inner.set_a11y_lock_screen(lock_screen.a11y_tree());
         if backend.has_buffered_work()
             || (options.acceptance_drag
                 && scenario.capture == Capture::Done
@@ -2255,6 +2391,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 .filter_map(|consumer| consumer.restart_at)
                 .min()
                 .map(|at| at.saturating_duration_since(Instant::now())),
+            ime.timeout(Instant::now()),
             scenario.timeout(),
             capture_quiet_until
                 .filter(|_| scenario.capture == Capture::Ready)
@@ -2288,6 +2425,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         fds.push(PollFd::readable(inner.wakeup_fd()));
         fds.push(PollFd::readable(lock_screen.wakeup_fd()));
         fds.push(PollFd::readable(config_watcher.as_fd()));
+        fds.extend(ime.wait_fd().map(PollFd::readable));
         #[cfg(target_os = "linux")]
         fds.extend(
             xwayland

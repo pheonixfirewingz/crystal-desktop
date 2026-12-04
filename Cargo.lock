@@ -170,6 +170,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crystal-ime"
+version = "0.7.0-alpha"
+dependencies = [
+ "crystal-renderer",
+ "crystal-sys",
+ "crystal-ui",
+ "crystal-wayland",
+]
+
+[[package]]
 name = "crystal-lattice"
 version = "0.7.0-alpha"
 dependencies = [
@@ -215,6 +225,15 @@ dependencies = [
  "crystal-renderer",
  "crystal-sys",
  "crystal-ui",
+]
+
+[[package]]
+name = "crystal-reader"
+version = "0.7.0-alpha"
+dependencies = [
+ "crystal-config",
+ "crystal-sys",
+ "crystal-wayland",
 ]
 
 [[package]]

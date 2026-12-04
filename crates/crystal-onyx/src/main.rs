@@ -608,6 +608,27 @@ impl OnyxApp {
 impl App for OnyxApp {
     type Msg = Msg;
 
+    /// The terminal takes composed input and the emoji picker at its
+    /// cursor; the text goes to the shell as typed.
+    fn text_entry(&self, surface: SurfaceId) -> Option<crystal_ui::TextEntry> {
+        if surface != SurfaceId::PRIMARY {
+            return None;
+        }
+        let terminal = &self.sessions.get(self.active)?.terminal;
+        let (column, row) = terminal.cursor;
+        let cell = self.cell_size;
+        Some(crystal_ui::TextEntry {
+            terminal: true,
+            caret: Some(crystal_ui::geom::Rect::new(
+                GRID_PADDING.left + column as f32 * cell.width,
+                self.tab_bar_offset() + GRID_PADDING.top + row as f32 * cell.height,
+                2.0,
+                cell.height,
+            )),
+            ..crystal_ui::TextEntry::default()
+        })
+    }
+
     fn init(&mut self, cx: &mut UpdateCx) -> Redraw {
         self.sync_config(cx);
         let mut any = false;

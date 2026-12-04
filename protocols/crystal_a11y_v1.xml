@@ -232,6 +232,28 @@
       <entry name="private" value="3" summary="the window is private or the lock screen"/>
     </enum>
 
+    <enum name="command">
+      <description summary="a screen reader command">
+        Keys the compositor reserves for the screen reader while one is
+        connected and the session is unlocked: Super+Alt with the key
+        named here. Apps never see them then.
+      </description>
+      <entry name="stop" value="0" summary="Escape: stop speaking"/>
+      <entry name="next" value="1" summary="Right: the next item"/>
+      <entry name="previous" value="2" summary="Left: the previous item"/>
+      <entry name="first" value="3" summary="Home: the first item"/>
+      <entry name="last" value="4" summary="End: the last item"/>
+      <entry name="activate" value="5" summary="Enter: activate the item"/>
+      <entry name="focus" value="6" summary="Space: move keyboard focus to the item"/>
+      <entry name="repeat" value="7" summary="Up: say the item again"/>
+      <entry name="say_all" value="8" summary="Down: read from the item to the end"/>
+      <entry name="where_am_i" value="9" summary="W: say the window and the focused item"/>
+      <entry name="next_heading" value="10" summary="H: the next heading"/>
+      <entry name="previous_heading" value="11" summary="Shift+H: the previous heading"/>
+      <entry name="next_window" value="12" summary="Page Down: read the next window, focus unchanged"/>
+      <entry name="previous_window" value="13" summary="Page Up: read the previous window"/>
+    </enum>
+
     <request name="hello">
       <description summary="identify the consumer">
         kind must equal the kind the compositor spawned this connection
@@ -356,6 +378,15 @@
       <arg name="window_lo" type="uint"/>
       <arg name="window_hi" type="uint"/>
       <arg name="reason" type="uint" enum="reason"/>
+    </event>
+
+    <event name="command">
+      <description summary="the user pressed a screen reader key">
+        Sent only to the screen reader, only after hello, and only while
+        the session is unlocked, unblanked, and on its VT. The key press
+        reached no app. At most 32 commands are queued; more are dropped.
+      </description>
+      <arg name="command" type="uint" enum="command"/>
     </event>
   </interface>
 </protocol>

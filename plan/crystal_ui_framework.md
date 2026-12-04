@@ -254,6 +254,16 @@ animations, keyboard layout, Quick Settings state, `banner_seconds`,
   shortcuts (Super) belong to the compositor, never to apps.
 - Text size and bold text from Refract › Accessibility scale the type
   tokens.
+- **Composed input and the emoji picker** (`zwp_text_input_v3`): the
+  focused `TextArea` or `TextField` (the one last given `set_focus(true)`
+  or typed into) is enabled with its caret, its text around the caret, and
+  its kind (multiline; masked fields are passwords and share no text).
+  The input method's committed text reaches the app as typed characters
+  through `on_key` (deletions as Backspace and Delete), so the app's own
+  change handling runs; composed text is drawn underlined at the caret.
+  An entry the app keeps itself reports itself with `App::text_entry`
+  (and may show composed text from `App::on_preedit`). State is sent only
+  when it changed.
 
 ### Semantics and accessibility
 

@@ -12,8 +12,20 @@ use crate::{Redraw, UpdateCx};
 use crystal_renderer::{Canvas, FontFace, FontMeasure};
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+/// The field composed input (`zwp_text_input_v3`) goes to: the one last
+/// focused, or the one last typed into. Weak, so a dropped field leaves.
+static INPUT_FIELD: Mutex<Option<Weak<Mutex<State>>>> = Mutex::new(None);
+
+/// The text field that has the keyboard, for the runtime's text input.
+pub(crate) fn input_field() -> Option<TextArea> {
+    let guard = INPUT_FIELD.lock().unwrap();
+    let state = guard.as_ref()?.upgrade()?;
+    let focused = state.lock().unwrap().focused;
+    focused.then_some(TextArea(state))
+}
 
 const HISTORY_STEPS: usize = 100;
 const CHECKPOINT_ROWS: usize = 128;
@@ -30,6 +42,16 @@ pub struct TextStats {
     pub words: usize,
     pub chars: usize,
     pub bytes: usize,
+}
+
+/// A text field as the input method sees it ([`TextArea::input_state`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FieldInput {
+    pub revision: u64,
+    pub selection: (usize, usize),
+    pub masked: bool,
+    pub multiline: bool,
+    pub caret: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,6 +152,13 @@ struct State {
     revision: u64,
     dirty_row: Option<usize>,
     caret_rect: Option<Rect>,
+    /// The caret in the surface's logical coordinates, for the input
+    /// method's popup.
+    caret_surface: Option<Rect>,
+    /// Composed text the input method shows at the caret, and its cursor
+    /// (byte offsets into it). Not part of the document.
+    preedit: Option<(String, Option<usize>)>,
+    preedit_version: u64,
     focused: bool,
     steady_caret: bool,
     visible: bool,
@@ -169,6 +198,9 @@ impl State {
             revision: 0,
             dirty_row: None,
             caret_rect: None,
+            caret_surface: None,
+            preedit: None,
+            preedit_version: 0,
             focused: false,
             steady_caret: false,
             visible: false,
@@ -798,6 +830,7 @@ impl TextArea {
             selection_rows,
             caret_row,
             viewport: (state.top, state.left),
+            preedit_version: state.preedit_version,
         }))
         .fill_width()
         .fill_height()
@@ -1011,6 +1044,9 @@ impl TextArea {
                     },
                 };
                 changed = state.replace(range, ch.encode_utf8(&mut [0; 4]));
+                if state.focused {
+                    *INPUT_FIELD.lock().unwrap() = Some(Arc::downgrade(&self.0));
+                }
             }
             _ => return EditResult::default(),
         }
@@ -1021,11 +1057,77 @@ impl TextArea {
     }
 
     pub fn set_focus(&self, focused: bool) {
+        {
+            let mut field = INPUT_FIELD.lock().unwrap();
+            let this = Arc::downgrade(&self.0);
+            if focused {
+                *field = Some(this);
+            } else if field.as_ref().is_some_and(|f| f.ptr_eq(&this)) {
+                *field = None;
+            }
+        }
         let mut state = self.0.lock().unwrap();
+        if !focused && state.preedit.take().is_some() {
+            state.preedit_version += 1;
+        }
         if state.focused != focused {
             state.focused = focused;
             state.activity(Instant::now());
         }
+    }
+
+    /// What the input method needs to know about this field: a key that
+    /// changes with its text, caret, or place, whether it is masked (a
+    /// password) or multiline, and the caret in surface coordinates.
+    pub(crate) fn input_state(&self) -> FieldInput {
+        let state = self.0.lock().unwrap();
+        FieldInput {
+            revision: state.revision,
+            selection: (state.selection.anchor, state.selection.caret),
+            masked: state.masked,
+            multiline: state.multiline,
+            caret: state.caret_surface,
+        }
+    }
+
+    /// Up to `max` bytes around the caret, with the caret and anchor as
+    /// offsets into them.
+    pub(crate) fn surrounding(&self, max: usize) -> (String, u32, u32) {
+        let state = self.0.lock().unwrap();
+        let text = state.text.as_str();
+        let caret = text.floor_char_boundary(state.selection.caret.min(text.len()));
+        let anchor = text.floor_char_boundary(state.selection.anchor.min(text.len()));
+        let (start, end) = caret_window(text, caret, max);
+        let local = |at: usize| (at.clamp(start, end) - start) as u32;
+        (text[start..end].to_owned(), local(caret), local(anchor))
+    }
+
+    /// The characters in `before` bytes behind the caret and `after`
+    /// bytes after it (the input method deletes by bytes, keys by
+    /// characters).
+    pub(crate) fn chars_around(&self, before: usize, after: usize) -> (usize, usize) {
+        let state = self.0.lock().unwrap();
+        let text = state.text.as_str();
+        let caret = text.floor_char_boundary(state.selection.caret.min(text.len()));
+        let start = text.floor_char_boundary(caret.saturating_sub(before));
+        let end = text.ceil_char_boundary((caret + after).min(text.len()));
+        (
+            text[start..caret].chars().count(),
+            text[caret..end].chars().count(),
+        )
+    }
+
+    /// Shows composed text at the caret (`None` clears it). Returns
+    /// whether it changed.
+    pub(crate) fn set_preedit(&self, preedit: Option<(String, Option<usize>)>) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let preedit = preedit.filter(|(text, _)| !text.is_empty() && !state.masked);
+        if state.preedit == preedit {
+            return false;
+        }
+        state.preedit = preedit;
+        state.preedit_version += 1;
+        true
     }
 
     pub fn set_steady_caret(&self, steady: bool) {
@@ -1154,10 +1256,14 @@ pub(crate) struct EditorSemantics {
     pub multiline: bool,
     pub masked: bool,
     pub focused: bool,
-    /// The text, cut to `max` bytes on a character boundary. Always `None`
-    /// for masked editors and when the caller did not ask for it.
+    /// The text, or for text longer than `max` bytes the `max` bytes around
+    /// the caret, on character boundaries. Always `None` for masked editors
+    /// and when the caller did not ask for it.
     pub value: Option<String>,
-    /// The text was longer than `max`.
+    /// The anchor and caret as byte offsets into `value` (clamped to it).
+    /// `None` whenever `value` is.
+    pub selection: Option<(usize, usize)>,
+    /// `value` is not the whole text.
     pub cut: bool,
 }
 
@@ -1181,18 +1287,62 @@ pub(crate) fn editor_semantics(
     let paint = widget.as_any().downcast_ref::<EditorPaint>()?;
     let state = paint.editor.0.lock().ok()?;
     let mut cut = false;
+    let mut selection = None;
     let value = (read_value && !state.masked).then(|| {
-        let end = state.text.floor_char_boundary(max.min(state.text.len()));
-        cut = end < state.text.len();
-        state.text[..end].to_owned()
+        let text = state.text.as_str();
+        let caret = text.floor_char_boundary(state.selection.caret.min(text.len()));
+        let anchor = text.floor_char_boundary(state.selection.anchor.min(text.len()));
+        let (start, end) = caret_window(text, caret, max);
+        cut = end - start < text.len();
+        let local = |at: usize| at.clamp(start, end) - start;
+        selection = Some((local(anchor), local(caret)));
+        text[start..end].to_owned()
     });
     Some(EditorSemantics {
         multiline: state.multiline,
         masked: state.masked,
         focused: state.focused,
         value,
+        selection,
         cut,
     })
+}
+
+/// The byte range of at most `max` bytes of `text` around `caret`, on
+/// character boundaries: the whole text when it fits, else a window that
+/// starts at a line start where one is near, so a reader hears whole lines.
+fn caret_window(text: &str, caret: usize, max: usize) -> (usize, usize) {
+    if text.len() <= max {
+        return (0, text.len());
+    }
+    let mut start = text.floor_char_boundary(caret.saturating_sub(max / 2));
+    if let Some(line) = text[start..caret].find('\n') {
+        start += line + 1;
+    }
+    let mut end = text.floor_char_boundary((start + max).min(text.len()));
+    if end == text.len() {
+        start = text.ceil_char_boundary(text.len() - max);
+        end = text.len();
+    }
+    (start, end)
+}
+
+#[cfg(test)]
+#[test]
+fn caret_windows_stay_on_boundaries_and_hold_the_caret() {
+    assert_eq!(caret_window("short", 2, 10), (0, 5));
+    let text = format!("{}\n{}", "a".repeat(30), "é".repeat(30));
+    for caret in [0, 10, 31, 40, text.len()] {
+        let caret = text.floor_char_boundary(caret);
+        let (start, end) = caret_window(&text, caret, 16);
+        assert!(
+            end - start <= 16 && start <= caret && caret <= end,
+            "{caret}"
+        );
+        assert!(text.is_char_boundary(start) && text.is_char_boundary(end));
+    }
+    // Near a line start the window begins on it.
+    assert_eq!(caret_window(&text, 33, 16).0, 31);
 }
 
 #[derive(Debug)]
@@ -1205,6 +1355,7 @@ struct EditorPaint {
     selection_rows: Option<std::ops::RangeInclusive<usize>>,
     caret_row: usize,
     viewport: (usize, i32),
+    preedit_version: u64,
 }
 
 impl CustomWidget for EditorPaint {
@@ -1260,7 +1411,7 @@ impl CustomWidget for EditorPaint {
                 damage_rows(*rows.start(), Some(*rows.end() + 1));
             }
         }
-        if caret_moved {
+        if caret_moved || self.preedit_version != next.preedit_version {
             damage_rows(self.caret_row, Some(self.caret_row + 1));
             damage_rows(next.caret_row, Some(next.caret_row + 1));
         } else if self.visible != next.visible
@@ -1401,6 +1552,9 @@ impl CustomWidget for EditorPaint {
                 logical(r.height as i32),
             )
         });
+        state.caret_surface = state
+            .caret_rect
+            .map(|r| Rect::new(rect.x + r.x, rect.y + r.y, r.width, r.height));
         let first_y = visible_bounds.y.max(area.y);
         let first = top + ((first_y - area.y) / line_height) as usize;
         let (mut row, mut line) = state.row(first);
@@ -1530,7 +1684,54 @@ impl CustomWidget for EditorPaint {
             state.visit_next(row, line);
             line = state.line(line.next);
         }
-        if state.visible
+        let preedit = state.preedit.clone().filter(|_| state.focused);
+        if let (Some((composed, cursor)), Some(tclip)) = (preedit, text_clip) {
+            // Composed text sits over the line at the caret, underlined,
+            // with its own cursor.
+            canvas.set_clip(tclip);
+            let run = text
+                .font()
+                .layout_with_options(&composed, FontFace::Ui, size, false);
+            canvas.blend(
+                crystal_renderer::Rect {
+                    x: caret_x,
+                    y: caret_y,
+                    width: run.width.max(1) as u32,
+                    height: line_height as u32,
+                },
+                theme.tokens().window | 0xff00_0000,
+            );
+            text.font_mut().draw_run(
+                canvas,
+                caret_x,
+                caret_y + ((line_height - run.line_height) / 2).max(0),
+                &run,
+                theme.tokens().text,
+            );
+            let underline = scale.to_physical_i32(1.0).max(1);
+            canvas.blend(
+                crystal_renderer::Rect {
+                    x: caret_x,
+                    y: caret_y + line_height - underline,
+                    width: run.width.max(1) as u32,
+                    height: underline as u32,
+                },
+                theme.tokens().accent,
+            );
+            if let Some(cursor) = cursor.filter(|&c| composed.is_char_boundary(c)) {
+                let offset = text
+                    .font()
+                    .layout_with_options(&composed[..cursor], FontFace::Ui, size, false)
+                    .width;
+                canvas.blend(
+                    crystal_renderer::Rect {
+                        x: caret_x + offset,
+                        ..caret_px
+                    },
+                    theme.tokens().accent,
+                );
+            }
+        } else if state.visible
             && let Some(tclip) = text_clip
         {
             canvas.set_clip(tclip);

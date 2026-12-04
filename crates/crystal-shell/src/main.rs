@@ -3795,6 +3795,45 @@ impl Shell {
 }
 
 impl App for Shell {
+    /// Start's search, an inline reply, and the password prompt take
+    /// composed input and the emoji picker.
+    fn text_entry(&self, surface: SurfaceId) -> Option<crystal_ui::TextEntry> {
+        let entry = |text: &str| crystal_ui::TextEntry {
+            surrounding: Some((text.to_owned(), text.len() as u32, text.len() as u32)),
+            ..crystal_ui::TextEntry::default()
+        };
+        if surface == MODAL && self.polkit_modal.is_some() {
+            return Some(crystal_ui::TextEntry {
+                masked: true,
+                ..crystal_ui::TextEntry::default()
+            });
+        }
+        if surface == START && self.panel() == Some(Panel::Start) {
+            return Some(entry(&self.start.query));
+        }
+        if surface == CENTRE && self.panel() == Some(Panel::Centre) {
+            return self
+                .notifications
+                .replying
+                .as_ref()
+                .map(|(_, text)| entry(text));
+        }
+        None
+    }
+
+    fn on_preedit(
+        &mut self,
+        surface: SurfaceId,
+        preedit: Option<(String, Option<usize>)>,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        if surface == START {
+            self.start.preedit = preedit.map(|(text, _)| text).unwrap_or_default();
+            cx.invalidate_surface(START, Redraw::View);
+        }
+        Redraw::None
+    }
+
     fn on_theme(&mut self, tokens: &crystal_renderer::Tokens, _: &mut UpdateCx) {
         self.theme_tokens = Some(*tokens);
         self.export_look();

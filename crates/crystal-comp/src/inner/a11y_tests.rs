@@ -328,6 +328,7 @@ fn error_code(client: &mut Connection) -> u32 {
 
 fn node(id: u64, role: Role, label: &str) -> A11yNode {
     A11yNode {
+        selection: None,
         id,
         role,
         label: label.into(),
@@ -525,6 +526,22 @@ fn protocol_arguments_match_the_xml() {
         args(c, "event", "denied"),
         ["window_lo", "window_hi", "reason"]
     );
+    assert_eq!(args(c, "event", "command"), ["command"]);
+    // Opcodes follow the order of the XML.
+    let names = |kind: &str| -> Vec<String> {
+        let start = xml.find(&format!("<interface name=\"{c}\"")).unwrap();
+        let body = &xml[start..];
+        let body = &body[..body.find("</interface>").unwrap()];
+        body.split(&format!("<{kind} name=\""))
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].to_owned())
+            .collect()
+    };
+    let wire = |table: &[(u16, &str)]| -> Vec<String> {
+        table.iter().map(|(_, name)| (*name).to_owned()).collect()
+    };
+    assert_eq!(names("event"), wire(CONSUMER_EVENTS));
+    assert_eq!(names("request"), wire(CONSUMER_REQUESTS));
 }
 
 #[test]

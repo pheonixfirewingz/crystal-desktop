@@ -296,6 +296,8 @@ pub enum ShortcutAction {
     LockScreen,
     Screenshot,
     SwitchKeyboardLayout,
+    ToggleScreenReader,
+    EmojiPicker,
     ZoomIn,
     ZoomOut,
     FocusLeft,
@@ -312,7 +314,7 @@ pub enum ShortcutAction {
     SnapBottomRight,
 }
 
-pub const SHORTCUT_ACTIONS: [ShortcutAction; 33] = [
+pub const SHORTCUT_ACTIONS: [ShortcutAction; 35] = [
     ShortcutAction::StartSearch,
     ShortcutAction::OpenTerminal,
     ShortcutAction::OpenTerminalAlt,
@@ -332,6 +334,8 @@ pub const SHORTCUT_ACTIONS: [ShortcutAction; 33] = [
     ShortcutAction::LockScreen,
     ShortcutAction::Screenshot,
     ShortcutAction::SwitchKeyboardLayout,
+    ShortcutAction::ToggleScreenReader,
+    ShortcutAction::EmojiPicker,
     ShortcutAction::ZoomIn,
     ShortcutAction::ZoomOut,
     ShortcutAction::FocusLeft,
@@ -370,6 +374,8 @@ impl ShortcutAction {
             Self::LockScreen => "lock_screen",
             Self::Screenshot => "screenshot",
             Self::SwitchKeyboardLayout => "switch_keyboard_layout",
+            Self::ToggleScreenReader => "toggle_screen_reader",
+            Self::EmojiPicker => "emoji_picker",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::FocusLeft => "focus_left",
@@ -408,6 +414,8 @@ impl ShortcutAction {
             Self::LockScreen => "Lock screen",
             Self::Screenshot => "Take a screenshot",
             Self::SwitchKeyboardLayout => "Switch keyboard layout",
+            Self::ToggleScreenReader => "Screen reader on or off",
+            Self::EmojiPicker => "Emoji and symbols",
             Self::ZoomIn => "Magnifier: zoom in",
             Self::ZoomOut => "Magnifier: zoom out",
             Self::FocusLeft => "Focus left",
@@ -436,6 +444,8 @@ impl ShortcutAction {
             | Self::LockScreen
             | Self::Screenshot
             | Self::SwitchKeyboardLayout
+            | Self::ToggleScreenReader
+            | Self::EmojiPicker
             | Self::ZoomIn
             | Self::ZoomOut => "Desktop & Shell",
             Self::OpenTerminal | Self::OpenTerminalAlt | Self::OpenFiles | Self::OpenBrowser => {
@@ -483,6 +493,8 @@ impl ShortcutAction {
             Self::LockScreen => KeyCombo::new(MOD_SUPER, 38),  // L
             Self::Screenshot => KeyCombo::new(0, 99),          // Print
             Self::SwitchKeyboardLayout => KeyCombo::new(MOD_SUPER, 57), // Space
+            Self::ToggleScreenReader => KeyCombo::new(MOD_SUPER | MOD_CTRL, 28), // Enter
+            Self::EmojiPicker => KeyCombo::new(MOD_SUPER, 52), // .
             Self::ZoomIn => KeyCombo::new(MOD_SUPER, 13),      // =
             Self::ZoomOut => KeyCombo::new(MOD_SUPER, 12),     // -
             Self::FocusLeft => KeyCombo::new(MOD_SUPER, 105),

@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Screen reader commands one reader may have queued; more are dropped.
+pub const MAX_QUEUED_COMMANDS: usize = 32;
 /// Requests one consumer may have waiting on apps; more are answered `busy`.
 pub const MAX_PENDING: usize = 16;
 /// Requests one consumer may have waiting on one app, under
@@ -64,98 +66,7 @@ pub const AGENT_SENSITIVE_EXECUTABLES: &[&str] = &["crystal-refract", "crystal-q
 /// `window_hi`), never reused while the compositor runs.
 pub type WindowId = u64;
 
-/// `crystal_a11y_v1.xml` wire values.
-pub mod wire {
-    pub const PROVIDER_VERSION: u32 = 1;
-    pub const CONSUMER_VERSION: u32 = 1;
-
-    pub const PROVIDER_REQ_DESTROY: u16 = 0;
-    pub const PROVIDER_REQ_SNAPSHOT: u16 = 1;
-    pub const PROVIDER_REQ_CHANGED: u16 = 2;
-    pub const PROVIDER_REQ_PERFORMED: u16 = 3;
-    pub const PROVIDER_REQ_SET_PRIVATE: u16 = 4;
-    pub const PROVIDER_EVT_SUBSCRIBE: u16 = 0;
-    pub const PROVIDER_EVT_SNAPSHOT_REQUEST: u16 = 1;
-    pub const PROVIDER_EVT_PERFORM: u16 = 2;
-    pub const PROVIDER_REQUESTS: &[(u16, &str)] = &[
-        (PROVIDER_REQ_DESTROY, "destroy"),
-        (PROVIDER_REQ_SNAPSHOT, "snapshot"),
-        (PROVIDER_REQ_CHANGED, "changed"),
-        (PROVIDER_REQ_PERFORMED, "performed"),
-        (PROVIDER_REQ_SET_PRIVATE, "set_private"),
-    ];
-    pub const PROVIDER_EVENTS: &[(u16, &str)] = &[
-        (PROVIDER_EVT_SUBSCRIBE, "subscribe"),
-        (PROVIDER_EVT_SNAPSHOT_REQUEST, "snapshot_request"),
-        (PROVIDER_EVT_PERFORM, "perform"),
-    ];
-
-    pub const CONSUMER_REQ_HELLO: u16 = 0;
-    pub const CONSUMER_REQ_SUBSCRIBE: u16 = 1;
-    pub const CONSUMER_REQ_SNAPSHOT: u16 = 2;
-    pub const CONSUMER_REQ_PERFORM: u16 = 3;
-    pub const CONSUMER_EVT_WINDOW: u16 = 0;
-    pub const CONSUMER_EVT_WINDOW_REMOVED: u16 = 1;
-    pub const CONSUMER_EVT_FOCUS: u16 = 2;
-    pub const CONSUMER_EVT_SNAPSHOT: u16 = 3;
-    pub const CONSUMER_EVT_CHANGED: u16 = 4;
-    pub const CONSUMER_EVT_RESULT: u16 = 5;
-    pub const CONSUMER_EVT_DENIED: u16 = 6;
-    pub const CONSUMER_REQUESTS: &[(u16, &str)] = &[
-        (CONSUMER_REQ_HELLO, "hello"),
-        (CONSUMER_REQ_SUBSCRIBE, "subscribe"),
-        (CONSUMER_REQ_SNAPSHOT, "snapshot"),
-        (CONSUMER_REQ_PERFORM, "perform"),
-    ];
-    pub const CONSUMER_EVENTS: &[(u16, &str)] = &[
-        (CONSUMER_EVT_WINDOW, "window"),
-        (CONSUMER_EVT_WINDOW_REMOVED, "window_removed"),
-        (CONSUMER_EVT_FOCUS, "focus"),
-        (CONSUMER_EVT_SNAPSHOT, "snapshot"),
-        (CONSUMER_EVT_CHANGED, "changed"),
-        (CONSUMER_EVT_RESULT, "result"),
-        (CONSUMER_EVT_DENIED, "denied"),
-    ];
-
-    /// `crystal_a11y_provider_v1.error`.
-    pub const PROVIDER_ERROR_UNSEALED: u32 = 0;
-    pub const PROVIDER_ERROR_TOO_LARGE: u32 = 1;
-    pub const PROVIDER_ERROR_BAD_SERIAL: u32 = 2;
-    pub const PROVIDER_ERROR_FLOOD: u32 = 3;
-    /// `crystal_a11y_provider_v1.performed`.
-    pub const PERFORMED_OK: u32 = 0;
-    pub const PERFORMED_REFUSED: u32 = 1;
-    pub const PERFORMED_UNKNOWN: u32 = 2;
-
-    /// `crystal_a11y_consumer_v1.error`.
-    pub const CONSUMER_ERROR_NO_HELLO: u32 = 0;
-    pub const CONSUMER_ERROR_KIND_MISMATCH: u32 = 1;
-    pub const CONSUMER_ERROR_BAD_ACTION: u32 = 2;
-    pub const CONSUMER_ERROR_BAD_VALUE: u32 = 3;
-    /// `crystal_a11y_consumer_v1.outcome`.
-    pub const OUTCOME_OK: u32 = 0;
-    pub const OUTCOME_REFUSED: u32 = 1;
-    pub const OUTCOME_DENIED: u32 = 2;
-    pub const OUTCOME_UNKNOWN: u32 = 3;
-    pub const OUTCOME_TIMEOUT: u32 = 4;
-    pub const OUTCOME_INVALID: u32 = 5;
-    pub const OUTCOME_BUSY: u32 = 6;
-    /// `crystal_a11y_consumer_v1.reason`.
-    pub const REASON_LOCKED: u32 = 0;
-    pub const REASON_DISABLED: u32 = 1;
-    pub const REASON_POLICY: u32 = 2;
-    pub const REASON_PRIVATE: u32 = 3;
-
-    /// Splits a 64-bit id into its `_lo` and `_hi` wire halves.
-    pub const fn split(value: u64) -> (u32, u32) {
-        (value as u32, (value >> 32) as u32)
-    }
-
-    /// Joins `_lo` and `_hi` wire halves.
-    pub const fn join(lo: u32, hi: u32) -> u64 {
-        lo as u64 | ((hi as u64) << 32)
-    }
-}
+pub use crystal_wayland::a11y::wire;
 use wire::*;
 
 /// The two consumers. Each runs from a compiled-in executable next to the
@@ -462,6 +373,8 @@ pub(crate) enum ConsumerEvent {
     /// A `subscribe` named a window this consumer cannot see (or that does
     /// not exist): answered as if it were gone, which reveals nothing.
     Removed(WindowId),
+    /// A screen reader key (`crystal_a11y_consumer_v1.command`).
+    Command(u32),
 }
 
 /// A consumer `perform` request.
@@ -684,12 +597,28 @@ enum Denial {
     Action,
 }
 
+/// The lock screen as a window for the screen reader.
+struct LockWindow {
+    id: WindowId,
+    tree: codec::A11ySnapshot,
+}
+
+/// The lock screen window's `app_id` and title.
+pub const LOCK_APP_ID: &str = "crystal-lock";
+pub const LOCK_TITLE: &str = "Lock screen";
+
 /// Broker state shared by all inner-server client threads. Lock order:
 /// surfaces, then input, then this.
 pub(crate) struct A11yHub {
     policy: A11yPolicy,
     /// Locked, blanked, or on an inactive VT.
     gate_closed: bool,
+    /// Locked, and the output is on: the lock screen is what is shown.
+    lock_showing: bool,
+    /// The lock screen's public tree, which the compositor builds itself
+    /// (`lock::LockScreen::a11y_tree`). Served to screen readers only, and
+    /// only while [`Self::lock_showing`].
+    lock: Option<LockWindow>,
     /// Executables in this directory count as Crystal's own apps. `None`
     /// unless the install is root-owned (or the install check is off).
     crystal_dir: Option<PathBuf>,
@@ -720,6 +649,8 @@ impl Default for A11yHub {
         Self {
             policy: A11yPolicy::default(),
             gate_closed: false,
+            lock_showing: false,
+            lock: None,
             crystal_dir: None,
             insecure_install: cfg!(test),
             timeout: REQUEST_TIMEOUT,
@@ -867,6 +798,40 @@ impl A11yHub {
         !self.consumers.is_empty()
     }
 
+    /// A screen reader said hello, is switched on, and the gate is open or
+    /// the lock screen is served to it: the compositor then keeps its keys
+    /// (Super+Alt) from apps and the lock screen's password field.
+    pub(crate) fn reader_listening(&self) -> bool {
+        (!self.gate_closed || self.lock_served())
+            && self.policy.screen_reader
+            && self
+                .consumers
+                .values()
+                .any(|consumer| consumer.kind == ConsumerKind::ScreenReader && consumer.hello)
+    }
+
+    /// Queues a screen reader key for every listening reader, at most
+    /// [`MAX_QUEUED_COMMANDS`] each.
+    pub(crate) fn reader_command(&mut self, command: u32) {
+        if !self.reader_listening() {
+            return;
+        }
+        for (&id, consumer) in &mut self.consumers {
+            if consumer.kind != ConsumerKind::ScreenReader || !consumer.hello {
+                continue;
+            }
+            let queued = consumer
+                .events
+                .iter()
+                .filter(|event| matches!(event, ConsumerEvent::Command(_)))
+                .count();
+            if queued < MAX_QUEUED_COMMANDS {
+                consumer.events.push_back(ConsumerEvent::Command(command));
+                self.wake.insert(id);
+            }
+        }
+    }
+
     /// The consumer was switched off or disconnected.
     pub(crate) fn consumer_closed(&self, client: u64) -> bool {
         !self.consumers.contains_key(&client)
@@ -946,6 +911,14 @@ impl A11yHub {
 
     pub(crate) fn set_gate(&mut self, locked: bool, output_active: bool) {
         let closed = locked || !output_active;
+        let showing = locked && output_active;
+        if showing != self.lock_showing {
+            self.lock_showing = showing;
+            if !showing {
+                self.drop_lock_subscriptions();
+            }
+            self.wake_screen_readers();
+        }
         if closed == self.gate_closed {
             return;
         }
@@ -978,6 +951,107 @@ impl A11yHub {
         }
         self.wake.extend(self.consumers.keys().copied());
         self.refresh_reading();
+    }
+
+    /// The lock screen's public tree, or `None` once unlocked. The tree is
+    /// compared with the last one: an unchanged tree (typing a password
+    /// changes nothing in it) sends nothing. A changed one moves the
+    /// generation and tells subscribed screen readers.
+    pub(crate) fn set_lock_tree(&mut self, tree: Option<codec::A11ySnapshot>) {
+        match (tree, self.lock.as_mut()) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                self.drop_lock_subscriptions();
+                self.lock = None;
+                self.wake_screen_readers();
+            }
+            (Some(mut tree), None) => {
+                let Some(id) = self.last_window.checked_add(1) else {
+                    return;
+                };
+                self.last_window = id;
+                tree.generation = 1;
+                self.lock = Some(LockWindow { id, tree });
+                self.wake_screen_readers();
+            }
+            (Some(mut tree), Some(lock)) => {
+                tree.generation = lock.tree.generation;
+                if tree == lock.tree {
+                    return;
+                }
+                tree.generation = lock.tree.generation.wrapping_add(1);
+                lock.tree = tree;
+                let window = lock.id;
+                if self.lock_served() {
+                    self.forward_change(window);
+                }
+            }
+        }
+    }
+
+    /// The lock window is listed: locked with the output on, a tree set,
+    /// and the screen reader switched on.
+    fn lock_served(&self) -> bool {
+        self.lock_showing && self.lock.is_some() && self.policy.screen_reader
+    }
+
+    fn lock_window(&self) -> Option<WindowId> {
+        self.lock.as_ref().map(|lock| lock.id)
+    }
+
+    fn drop_lock_subscriptions(&mut self) {
+        let Some(window) = self.lock_window() else {
+            return;
+        };
+        for consumer in self.consumers.values_mut() {
+            consumer.subscriptions.remove(&window);
+            if consumer.queued_changes.remove(&window) {
+                consumer
+                    .events
+                    .retain(|event| !matches!(event, ConsumerEvent::Changed(w) if *w == window));
+            }
+        }
+    }
+
+    fn wake_screen_readers(&mut self) {
+        self.wake.extend(
+            self.consumers
+                .iter()
+                .filter(|(_, consumer)| consumer.kind == ConsumerKind::ScreenReader)
+                .map(|(&id, _)| id),
+        );
+    }
+
+    /// Serves a request for the lock window: snapshots are answered from
+    /// the compositor's own tree, actions are denied (the password field
+    /// takes keys directly).
+    fn lock_request(&mut self, client: u64, serial: u32, perform: bool) {
+        let tree = self.lock.as_ref().map(|lock| codec::encode(&lock.tree));
+        let event = match tree {
+            Some(Ok(bytes)) if !perform => {
+                match crystal_sys::shm::sealed_memfd("crystal-a11y-lock", &bytes) {
+                    Ok(file) => ConsumerEvent::Snapshot {
+                        serial,
+                        window: self.lock_window().unwrap_or(0),
+                        file,
+                        size: bytes.len() as u32,
+                    },
+                    Err(_) => ConsumerEvent::Result {
+                        serial,
+                        outcome: OUTCOME_INVALID,
+                    },
+                }
+            }
+            Some(_) if perform => ConsumerEvent::Result {
+                serial,
+                outcome: OUTCOME_DENIED,
+            },
+            _ => ConsumerEvent::Result {
+                serial,
+                outcome: OUTCOME_INVALID,
+            },
+        };
+        self.queue(client, event);
     }
 
     /// A surface entered the shared surface list (first commit of a map).
@@ -1211,6 +1285,17 @@ impl A11yHub {
             return None;
         }
         let kind = consumer.kind;
+        if kind == ConsumerKind::ScreenReader && self.lock_served() {
+            let id = self.lock_window().unwrap_or(0);
+            let view = WindowView {
+                id,
+                app_id: LOCK_APP_ID.into(),
+                title: LOCK_TITLE.into(),
+                trusted: true,
+                focused: true,
+            };
+            return Some((vec![view], id));
+        }
         let by_key: HashMap<(u64, u32), &SurfaceSnapshot> = surfaces
             .iter()
             .map(|surface| ((surface.client_id, surface.surface_id), surface))
@@ -1292,6 +1377,17 @@ impl A11yHub {
             self.refresh_reading();
             return;
         }
+        if Some(window) == self.lock_window() {
+            if kind == ConsumerKind::ScreenReader && self.lock_served() {
+                if let Some(consumer) = self.consumers.get_mut(&client) {
+                    consumer.subscriptions.insert(window);
+                }
+            } else {
+                self.queue(client, ConsumerEvent::Removed(window));
+            }
+            self.refresh_reading();
+            return;
+        }
         // A window this consumer cannot see answers like one that does not
         // exist (L3).
         let visible = self
@@ -1354,6 +1450,13 @@ impl A11yHub {
             hub.queue(client, ConsumerEvent::Result { serial, outcome });
             hub.refresh_reading();
         };
+        if Some(window) == self.lock_window() {
+            if kind == ConsumerKind::ScreenReader && self.lock_served() {
+                self.lock_request(client, serial, perform.is_some());
+                return self.refresh_reading();
+            }
+            return reply(self, OUTCOME_UNKNOWN);
+        }
         let Some((key, surface)) = self.surface(window, surfaces) else {
             return reply(self, OUTCOME_UNKNOWN);
         };
@@ -1922,6 +2025,7 @@ mod tests {
 
     fn node(id: u64, states: StateFlags, actions: ActionFlags, value: Option<&str>) -> A11yNode {
         A11yNode {
+            selection: None,
             id,
             role: Role::Button,
             label: format!("node {id}"),
@@ -2447,6 +2551,159 @@ mod tests {
     /// M3: one-off reads and actions keep the indicator on for the latch,
     /// with a deadline only while latched; a connected agent counts while
     /// windows are served.
+    fn lock_tree(status: &str) -> codec::A11ySnapshot {
+        let mut root = node(0, StateFlags::NONE, ActionFlags::NONE, None);
+        root.children = vec![1, 2];
+        let mut password = node(
+            3,
+            StateFlags::SECRET.union(StateFlags::FOCUSED),
+            ActionFlags::NONE,
+            None,
+        );
+        password.role = Role::TextField;
+        let mut line = node(4, StateFlags::LIVE, ActionFlags::NONE, Some(status));
+        line.role = Role::Label;
+        codec::A11ySnapshot {
+            generation: 0,
+            truncated: false,
+            nodes: vec![root, password, line],
+        }
+    }
+
+    /// The lock screen is one window, served by the compositor itself to
+    /// screen readers only, only while locked with the output on; its
+    /// changes reach subscribers only when the tree really changed.
+    #[test]
+    fn the_lock_screen_is_read_only_by_the_screen_reader() {
+        let now = Instant::now();
+        let (mut hub, surfaces) = hub_with_window(agent_policy(true), true);
+        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
+        let agent = consumer(&mut hub, ConsumerKind::Agent);
+        hub.set_gate(true, true);
+        hub.set_lock_tree(Some(lock_tree("")));
+        assert!(
+            hub.reader_listening(),
+            "reader keys work on the lock screen"
+        );
+        let (views, focused) = hub.consumer_windows(reader, &surfaces, None).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(
+            (views[0].title.as_str(), views[0].id),
+            (LOCK_TITLE, focused)
+        );
+        let lock = focused;
+        let (agent_views, _) = hub.consumer_windows(agent, &surfaces, None).unwrap();
+        assert!(
+            agent_views.is_empty(),
+            "the agent never sees the lock screen"
+        );
+        hub.take_consumer_events(agent);
+        hub.consumer_snapshot(agent, 1, lock, &surfaces, now);
+        assert!(matches!(
+            hub.take_consumer_events(agent)[..],
+            [ConsumerEvent::Result {
+                outcome: OUTCOME_UNKNOWN,
+                ..
+            }]
+        ));
+        hub.take_consumer_events(reader);
+        hub.consumer_subscribe(reader, lock, true, &surfaces, now);
+        hub.consumer_snapshot(reader, 2, lock, &surfaces, now);
+        let events = hub.take_consumer_events(reader);
+        let [ConsumerEvent::Snapshot { file, size, .. }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        let bytes =
+            crystal_sys::shm::read_sealed(file, *size as usize, MAX_SNAPSHOT_BYTES).unwrap();
+        let tree = codec::decode(&bytes).unwrap();
+        assert_eq!(tree.nodes.len(), 3);
+        hub.consumer_perform(
+            reader,
+            3,
+            lock,
+            perform_request(3, 1, Action::Focus),
+            &surfaces,
+            now,
+        );
+        assert!(matches!(
+            hub.take_consumer_events(reader)[..],
+            [ConsumerEvent::Result {
+                outcome: OUTCOME_DENIED,
+                ..
+            }]
+        ));
+        // The same tree sends nothing; a new status line sends one change.
+        hub.set_lock_tree(Some(lock_tree("")));
+        assert!(hub.take_consumer_events(reader).is_empty());
+        hub.set_lock_tree(Some(lock_tree("Wrong password")));
+        assert!(matches!(
+            hub.take_consumer_events(reader)[..],
+            [ConsumerEvent::Changed(window)] if window == lock
+        ));
+        // Blanked: nothing, and no reader keys.
+        hub.set_gate(true, false);
+        assert!(!hub.reader_listening());
+        assert!(
+            hub.consumer_windows(reader, &surfaces, None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        hub.set_gate(true, true);
+        // Unlocked: the lock window is gone and the desktop is back.
+        hub.set_gate(false, true);
+        hub.set_lock_tree(None);
+        let (views, _) = hub.consumer_windows(reader, &surfaces, None).unwrap();
+        assert!(views.iter().all(|view| view.id != lock));
+        assert!(!views.is_empty());
+        hub.consumer_snapshot(reader, 4, lock, &surfaces, now);
+        assert!(matches!(
+            hub.take_consumer_events(reader).last(),
+            Some(ConsumerEvent::Result {
+                outcome: OUTCOME_UNKNOWN,
+                ..
+            })
+        ));
+    }
+
+    /// Reader keys go to screen readers that said hello, only while
+    /// switched on and unlocked, and at most MAX_QUEUED_COMMANDS deep.
+    #[test]
+    fn reader_commands_reach_only_listening_screen_readers() {
+        let (mut hub, _) = hub_with_window(agent_policy(true), true);
+        let commands = |hub: &mut A11yHub, id| {
+            hub.take_consumer_events(id)
+                .into_iter()
+                .filter(|event| matches!(event, ConsumerEvent::Command(_)))
+                .count()
+        };
+        assert!(!hub.reader_listening());
+        let silent = hub.register_consumer(ConsumerKind::ScreenReader);
+        assert!(!hub.reader_listening(), "no hello yet");
+        let agent = consumer(&mut hub, ConsumerKind::Agent);
+        let reader = consumer(&mut hub, ConsumerKind::ScreenReader);
+        assert!(hub.reader_listening());
+        for _ in 0..MAX_QUEUED_COMMANDS + 5 {
+            hub.reader_command(COMMAND_NEXT);
+        }
+        assert_eq!(commands(&mut hub, reader), MAX_QUEUED_COMMANDS);
+        assert_eq!(commands(&mut hub, agent), 0);
+        assert_eq!(commands(&mut hub, silent), 0);
+        hub.set_gate(true, true);
+        assert!(!hub.reader_listening());
+        hub.reader_command(COMMAND_NEXT);
+        assert_eq!(commands(&mut hub, reader), 0);
+        hub.set_gate(false, true);
+        hub.set_policy(
+            A11yPolicy {
+                screen_reader: false,
+                ..agent_policy(true)
+            },
+            &[],
+        );
+        assert!(!hub.reader_listening(), "switched off");
+    }
+
     #[test]
     fn the_reading_indicator_latches_and_counts_actions_and_the_agent() {
         let now = Instant::now();

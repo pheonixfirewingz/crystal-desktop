@@ -27,6 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod color_management;
+mod input_method;
 mod presentation_hints;
 pub use color_management::OutputDescription;
 
@@ -78,6 +79,10 @@ const GLOBAL_SESSION_MANAGER: u32 = 36;
 const GLOBAL_CRYSTAL_CAPTURE: u32 = 37;
 const GLOBAL_CONTENT_TYPE: u32 = 38;
 const GLOBAL_TEARING_CONTROL: u32 = 39;
+/// `zwp_input_method_manager_v2`, offered only to `crystal-ime`.
+const GLOBAL_INPUT_METHOD: u32 = 40;
+/// `zwp_virtual_keyboard_manager_v1`, offered only to `crystal-ime`.
+const GLOBAL_VIRTUAL_KEYBOARD: u32 = 41;
 
 /// `crystal_capture_v1`: the only way pixels leave the compositor, offered
 /// only to the root-owned `crystal-capture` next to the compositor.
@@ -585,6 +590,16 @@ struct InputHub {
     bell_flash: bool,
     /// Magnifier steps asked for and not yet taken (positive: in).
     zoom_steps: i32,
+    /// A screen reader is listening ([`a11y::A11yHub::reader_listening`]),
+    /// so Super+Alt keys are its commands and never reach apps.
+    reader_listening: bool,
+    /// Screen reader commands not yet handed to the broker.
+    reader_commands: VecDeque<u32>,
+    /// Reader keys held down: their release is kept from apps too.
+    reader_keys: HashSet<u32>,
+    /// The screen reader shortcut was pressed (the main loop flips
+    /// `accessibility.screen_reader`).
+    screen_reader_toggle: bool,
     /// Surfaces inhibiting compositor keyboard shortcuts: `(client_id, surface_id)`.
     shortcut_inhibitors: HashSet<(u64, u32)>,
     /// Active pointer lock (`zwp_locked_pointer_v1`): `(client_id, surface_id)`.
@@ -619,6 +634,8 @@ struct InputHub {
     pending_session_restore: HashMap<wm::WindowId, crate::session::SavedWindow>,
     /// Known `xdg_toplevel_tag_v1` tags per open window (for saving on logout).
     window_tags: HashMap<wm::WindowId, String>,
+    /// Text inputs and `crystal-ime` (see [`input_method`]).
+    ime: input_method::ImeHub,
 }
 
 const MAX_CLIPBOARD_HISTORY: usize = 25;
@@ -1361,6 +1378,28 @@ impl InnerServer {
         });
     }
 
+    /// Attaches the connection the compositor made for `crystal-ime`, the
+    /// only one offered `zwp_input_method_manager_v2` and
+    /// `zwp_virtual_keyboard_manager_v1`.
+    pub fn attach_input_method(&self, stream: UnixStream) {
+        let client_id = input_method::next_ime_client_id();
+        let shared = self.client_shared();
+        let protocol_errors = Arc::clone(&self.protocol_errors);
+        std::thread::spawn(move || {
+            if let Err(error) = serve_client(stream, client_id, false, shared)
+                && !peer_shutdown(&error)
+            {
+                protocol_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("crystal-inner: input method failure: {error}");
+            }
+        });
+    }
+
+    /// `Super+.` was pressed since the last call: show the emoji picker.
+    pub fn take_emoji_picker_request(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().ime.picker_requested)
+    }
+
     /// Disconnects every consumer of `kind` now and drops its subscriptions
     /// and pending requests (the consumer was switched off).
     pub fn close_a11y_consumers(&self, kind: ConsumerKind) {
@@ -1507,6 +1546,7 @@ impl InnerServer {
             {
                 continue;
             }
+
             let mut snapshot = surface.clone();
             if snapshot.kind == SurfaceKind::Application {
                 snapshot.tiled = input.wm.is_window_tiled(id);
@@ -1561,6 +1601,10 @@ impl InnerServer {
                 .is_none_or(|anchor| roots.contains(&(surface.client_id, anchor.root)))
         });
         follow_anchors(&mut surfaces);
+        // Input method popups follow the text cursor and hide while no
+        // text field is active.
+        input_method::place_popups(&mut input.ime, &mut surfaces, output, false);
+        surfaces.retain(|surface| surface.kind != SurfaceKind::Popup || !surface.minimized);
         let keys = stack_keys(&input.wm, &surfaces);
         let mut keyed = surfaces.into_iter().zip(keys).collect::<Vec<_>>();
         keyed.sort_by_key(|(_, key)| *key);
@@ -2284,6 +2328,47 @@ impl InnerServer {
         std::mem::take(&mut self.input.lock().unwrap().zoom_steps)
     }
 
+    /// The lock screen's tree for the screen reader (`None` once unlocked).
+    /// Cheap when nothing changed.
+    pub fn set_a11y_lock_screen(&self, tree: Option<crystal_wayland::a11y::A11ySnapshot>) {
+        let wake = {
+            let mut hub = self.a11y.lock().unwrap();
+            hub.set_lock_tree(tree);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// A screen reader is listening, so Super+Alt keys are its commands
+    /// (on the lock screen too).
+    pub fn reader_listening(&self) -> bool {
+        self.a11y.lock().unwrap().reader_listening()
+    }
+
+    /// Sends a screen reader command from a key the lock screen kept.
+    pub fn reader_command(&self, command: u32) {
+        let wake = {
+            let mut hub = self.a11y.lock().unwrap();
+            hub.reader_command(command);
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
+    }
+
+    /// The screen reader shortcut was pressed where the inner server does
+    /// not route keys (the lock screen).
+    pub fn request_screen_reader_toggle(&self) {
+        self.input.lock().unwrap().screen_reader_toggle = true;
+    }
+
+    /// The screen reader shortcut was pressed since the last call.
+    pub fn take_screen_reader_toggle(&self) -> bool {
+        std::mem::take(&mut self.input.lock().unwrap().screen_reader_toggle)
+    }
     pub fn take_lock_request(&self) -> bool {
         std::mem::take(&mut self.input.lock().unwrap().lock_requested)
     }
@@ -2318,8 +2403,14 @@ impl InnerServer {
         self.input.lock().unwrap().shell_ready
     }
     pub fn forward_input(&self, event: InputEvent) {
+        if let InputEvent::Key { .. } = event {
+            // Lock order is input before a11y, so read this first.
+            let listening = self.a11y.lock().unwrap().reader_listening();
+            self.input.lock().unwrap().reader_listening = listening;
+        }
         if !matches!(event, InputEvent::PointerMotion { .. }) {
             self.route_input(event);
+            self.pass_reader_commands();
             self.bell.ring_clients();
             return;
         }
@@ -2330,6 +2421,24 @@ impl InnerServer {
         self.route_input(event);
         let dragging = self.clipboard.lock().unwrap().drag.is_some();
         self.ring_affected(before, dragging);
+    }
+    /// Hands screen reader keys to the broker, which queues them for the
+    /// reader's connection.
+    fn pass_reader_commands(&self) {
+        let commands = std::mem::take(&mut self.input.lock().unwrap().reader_commands);
+        if commands.is_empty() {
+            return;
+        }
+        let wake = {
+            let mut hub = self.a11y.lock().unwrap();
+            for command in commands {
+                hub.reader_command(command);
+            }
+            hub.take_wake()
+        };
+        for client in wake {
+            self.bell.ring(client);
+        }
     }
     /// Wakes every client when [`Self::motion_view`] moved from `before`
     /// (or `always`), otherwise only clients with queued events.
@@ -2384,6 +2493,7 @@ impl InnerServer {
         let mut surfaces = self.surfaces.lock().unwrap();
         let mut hub = self.input.lock().unwrap();
         sync_surfaces_into_wm(&mut hub, &surfaces);
+        input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         if hub.switcher.is_some() {
             route_switcher_input(&mut hub, &mut surfaces, event, now);
@@ -3175,6 +3285,25 @@ impl InnerServer {
                 if key == 56 || (key == 100 && hub.right_alt_plain) {
                     hub.alt_down = pressed;
                 }
+                if !pressed && hub.reader_keys.remove(&key) {
+                    return;
+                }
+                if pressed
+                    && hub.reader_listening
+                    && hub.super_down
+                    && hub.alt_down
+                    && !hub.ctrl_down
+                    && let Some(command) = a11y::wire::command_for_key(key, hub.shift_down)
+                {
+                    // The screen reader's keys (`crystal_a11y_consumer_v1.
+                    // command`): apps see neither the press nor the release.
+                    hub.super_tap = false;
+                    hub.reader_keys.insert(key);
+                    if hub.reader_commands.len() < a11y::MAX_QUEUED_COMMANDS {
+                        hub.reader_commands.push_back(command);
+                    }
+                    return;
+                }
                 if !hub.portal_shortcuts.is_empty() && hub.keyboard_grab.is_none() {
                     let mods = u32::from(hub.shift_down)
                         | (u32::from(hub.ctrl_down) << 1)
@@ -3374,6 +3503,11 @@ impl InnerServer {
                                     }
                                 }
                             }
+                            ShortcutAction::ToggleScreenReader => hub.screen_reader_toggle = true,
+                            ShortcutAction::EmojiPicker => {
+                                close_panel(&mut hub);
+                                hub.ime.request_picker();
+                            }
                             ShortcutAction::ZoomIn => hub.zoom_steps += 1,
                             ShortcutAction::ZoomOut => hub.zoom_steps -= 1,
                             ShortcutAction::QuickSettings => {
@@ -3564,6 +3698,10 @@ impl InnerServer {
                         return;
                     }
                 }
+                // The input method composes text for the active field.
+                if input_method::grab_key(&mut hub, key, pressed) {
+                    return;
+                }
                 if let Some((client, _)) = hub.keyboard_grab {
                     queue_input(&mut hub, client, RoutedInput::Key { key, pressed });
                     return;
@@ -3592,6 +3730,7 @@ impl InnerServer {
                 {
                     hub.window_layouts.insert(win, group);
                 }
+                input_method::grab_modifiers(&mut hub, [depressed, latched, locked, group]);
                 if let Some((client, _)) = hub.keyboard_grab.or(hub.keyboard_focus) {
                     queue_input(
                         &mut hub,
@@ -4045,7 +4184,8 @@ fn stacked_candidates<'a>(
                     surface.workspace == workspace
                 }
         }
-        SurfaceKind::Popup => !modal,
+        // Input method popups are hidden while no text field is active.
+        SurfaceKind::Popup => !modal && !surface.minimized,
         SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
         // While a shell panel is open only the shell's popovers and
         // menus take input.
@@ -4850,6 +4990,7 @@ fn set_keyboard_grab(hub: &mut InputHub, grab: Option<(u64, u32)>) {
     if let Some((client, surface)) = grab.or(hub.keyboard_focus) {
         queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
     }
+    input_method::sync_focus(hub);
 }
 
 fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f64, f64)>) {
@@ -4873,6 +5014,7 @@ fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
     if hub.keyboard_grab.is_some() {
         // The shell holds the keyboard; the window gets it back on release.
         hub.keyboard_focus = focus;
+        input_method::sync_focus(hub);
         return;
     }
     if let Some((client, surface)) = hub.keyboard_focus {
@@ -4911,6 +5053,7 @@ fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
         }
     }
     hub.keyboard_focus = focus;
+    input_method::sync_focus(hub);
 }
 fn hub_pointer_x(hub: &InputHub) -> f64 {
     hub.pointer_x
@@ -5166,10 +5309,19 @@ enum Object {
         mime_types: Vec<String>,
     },
     TextInputManager,
-    TextInput {
-        enabled: bool,
-        pending_enabled: bool,
-        serial: u32,
+    TextInput(Box<input_method::TextInput>),
+    InputMethodManager,
+    InputMethod(Box<input_method::InputMethod>),
+    InputPopup {
+        surface: u32,
+    },
+    InputMethodGrab {
+        /// The keymap generation last sent.
+        keymap_sent: u64,
+    },
+    VirtualKeyboardManager,
+    VirtualKeyboard {
+        keymap: bool,
     },
     IdleInhibitManager,
     IdleInhibitor {
@@ -5300,6 +5452,12 @@ fn object_interface(object: &Object) -> &'static str {
         Object::PrimarySelectionOffer { .. } => "zwp_primary_selection_offer_v1",
         Object::TextInputManager => "zwp_text_input_manager_v3",
         Object::TextInput { .. } => "zwp_text_input_v3",
+        Object::InputMethodManager => "zwp_input_method_manager_v2",
+        Object::InputMethod(_) => "zwp_input_method_v2",
+        Object::InputPopup { .. } => "zwp_input_popup_surface_v2",
+        Object::InputMethodGrab { .. } => "zwp_input_method_keyboard_grab_v2",
+        Object::VirtualKeyboardManager => "zwp_virtual_keyboard_manager_v1",
+        Object::VirtualKeyboard { .. } => "zwp_virtual_keyboard_v1",
         Object::IdleInhibitManager => "zwp_idle_inhibit_manager_v1",
         Object::IdleInhibitor { .. } => "zwp_idle_inhibitor_v1",
         Object::RelativePointerManager => "zwp_relative_pointer_manager_v1",
@@ -5352,6 +5510,8 @@ enum SurfaceRole {
     /// A pointer image (`wl_pointer.set_cursor`). Crystal shows its own
     /// pointer, so these are never drawn as windows.
     Cursor,
+    /// `crystal-ime`'s candidate or picker popup at the text cursor.
+    InputPopup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5906,6 +6066,9 @@ fn serve_client_with_security(
         if client_id == SHELL_CLIENT {
             hub.shell_ready = false;
         }
+        if let Some(method) = input_method::client_gone(&mut hub, client_id) {
+            bell.ring(method);
+        }
     }
     let mut clipboard = clipboard.lock().unwrap();
     clipboard.devices.remove(&client_id);
@@ -5980,7 +6143,13 @@ fn content_only_request(objects: &HashMap<u32, Object>, message: &Message) -> bo
             | Object::PresentationFeedback
             | Object::SyncobjSurface { .. }
             | Object::SyncobjTimeline(_)
-            | Object::CursorShapeDevice { .. },
+            | Object::CursorShapeDevice { .. }
+            // Text input and input method requests wake their peer
+            // themselves (see `input_method`).
+            | Object::TextInput(_)
+            | Object::InputMethod(_)
+            | Object::InputMethodGrab { .. }
+            | Object::VirtualKeyboard { .. },
         ) => true,
         // wl_shm.create_pool
         Some(Object::Shm { .. }) => message.opcode == 0,
@@ -6036,6 +6205,7 @@ fn send_pending_state(
     send_pending_clipboard(connection, objects, context)?;
     send_shell_state(connection, objects, context)?;
     send_capture_results(connection, objects, context)?;
+    input_method::send_pending(connection, objects, context, keymap)?;
     send_theme_state(connection, objects, context)?;
     send_a11y_state(connection, objects, context)?;
     send_pending_dmabuf_feedback(connection, objects, context)?;
@@ -6235,6 +6405,8 @@ fn dispatch(
                     context.trusted_shell && context.security_context.is_none(),
                     context.a11y.kind.is_some() && context.security_context.is_none(),
                     context.capture_client && context.security_context.is_none(),
+                    input_method::is_ime_client(context.client_id)
+                        && context.security_context.is_none(),
                     dmabuf,
                     syncobj,
                     context.security_context.is_some(),
@@ -6322,8 +6494,24 @@ fn dispatch(
                 {
                     Object::PrimarySelectionManager
                 }
-                (GLOBAL_TEXT_INPUT, "zwp_text_input_manager_v3") if version == 1 => {
+                (GLOBAL_TEXT_INPUT, "zwp_text_input_manager_v3")
+                    if version == input_method::TEXT_INPUT_VERSION =>
+                {
                     Object::TextInputManager
+                }
+                (GLOBAL_INPUT_METHOD, "zwp_input_method_manager_v2")
+                    if input_method::is_ime_client(context.client_id)
+                        && context.security_context.is_none()
+                        && version == input_method::INPUT_METHOD_VERSION =>
+                {
+                    Object::InputMethodManager
+                }
+                (GLOBAL_VIRTUAL_KEYBOARD, "zwp_virtual_keyboard_manager_v1")
+                    if input_method::is_ime_client(context.client_id)
+                        && context.security_context.is_none()
+                        && version == input_method::VIRTUAL_KEYBOARD_VERSION =>
+                {
+                    Object::VirtualKeyboardManager
                 }
                 (GLOBAL_IDLE_INHIBIT, "zwp_idle_inhibit_manager_v1") if version == 1 => {
                     Object::IdleInhibitManager
@@ -9072,6 +9260,16 @@ fn dispatch(
         | Object::ImageDescription { .. } => {
             color_management::dispatch(connection, objects, message, context)?
         }
+        Object::TextInputManager
+        | Object::TextInput(_)
+        | Object::InputMethodManager
+        | Object::InputMethod(_)
+        | Object::InputPopup { .. }
+        | Object::InputMethodGrab { .. }
+        | Object::VirtualKeyboardManager
+        | Object::VirtualKeyboard { .. } => {
+            input_method::dispatch(connection, objects, message, context)?
+        }
         Object::FractionalScaleManager
         | Object::FractionalScale { .. }
         | Object::SinglePixelBufferManager
@@ -9083,8 +9281,6 @@ fn dispatch(
         | Object::PrimarySelectionSource { .. }
         | Object::PrimarySelectionDevice
         | Object::PrimarySelectionOffer { .. }
-        | Object::TextInputManager
-        | Object::TextInput { .. }
         | Object::IdleInhibitManager
         | Object::IdleInhibitor { .. }
         | Object::RelativePointerManager
@@ -9527,90 +9723,6 @@ fn dispatch_extension(
         (Some(Object::PrimarySelectionOffer { .. }), 1) => {
             objects.remove(&id);
             connection.unregister_interface(id);
-        }
-
-        // zwp_text_input_manager_v3 & zwp_text_input_v3
-        (Some(Object::TextInputManager), 0) => {
-            objects.remove(&id);
-            connection.unregister_interface(id);
-        }
-        (Some(Object::TextInputManager), 1) => {
-            let new_id = reader.uint()?;
-            let seat = reader.uint()?;
-            ensure_new_id(objects, new_id)?;
-            if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
-                return Err(protocol_error("text input seat is invalid"));
-            }
-            objects.insert(
-                new_id,
-                Object::TextInput {
-                    enabled: false,
-                    pending_enabled: false,
-                    serial: 0,
-                },
-            );
-            connection.register_interface(new_id, "zwp_text_input_v3");
-            let focused = {
-                let hub = context.input.lock().unwrap();
-                hub.keyboard_grab
-                    .or(hub.keyboard_focus)
-                    .filter(|(c, _)| *c == context.client_id)
-                    .map(|(_, s)| s)
-            };
-            if let Some(surface) = focused {
-                connection.send(new_id, 0, Arguments::new().object(surface))?;
-            }
-        }
-        (Some(Object::TextInput { .. }), 0) => {
-            objects.remove(&id);
-            connection.unregister_interface(id);
-        }
-        (Some(Object::TextInput { .. }), 1) => {
-            if let Some(Object::TextInput {
-                pending_enabled, ..
-            }) = objects.get_mut(&id)
-            {
-                *pending_enabled = true;
-            }
-        }
-        (Some(Object::TextInput { .. }), 2) => {
-            if let Some(Object::TextInput {
-                pending_enabled, ..
-            }) = objects.get_mut(&id)
-            {
-                *pending_enabled = false;
-            }
-        }
-        (Some(Object::TextInput { .. }), 3) => {
-            let _text = reader.string()?;
-            let _cursor = reader.int()?;
-            let _anchor = reader.int()?;
-        }
-        (Some(Object::TextInput { .. }), 4) => {
-            let _cause = reader.uint()?;
-        }
-        (Some(Object::TextInput { .. }), 5) => {
-            let _hint = reader.uint()?;
-            let _purpose = reader.uint()?;
-        }
-        (Some(Object::TextInput { .. }), 6) => {
-            let _x = reader.int()?;
-            let _y = reader.int()?;
-            let _w = reader.int()?;
-            let _h = reader.int()?;
-        }
-        (Some(Object::TextInput { .. }), 7) => {
-            if let Some(Object::TextInput {
-                enabled,
-                pending_enabled,
-                serial,
-            }) = objects.get_mut(&id)
-            {
-                *enabled = *pending_enabled;
-                *serial = serial.wrapping_add(1);
-                let serial_out = *serial;
-                connection.send(id, 5, Arguments::new().uint(serial_out))?;
-            }
         }
 
         // wp_security_context_manager_v1 & wp_security_context_v1
@@ -11485,6 +11597,14 @@ fn commit_surface(
             }
         }
     }
+    if surface_role == Some(SurfaceRole::InputPopup) {
+        // A new size can move the popup (flip above the cursor); its own
+        // connection sends the new rectangle after this request.
+        let output = unpack_size(context.output_size.load(Ordering::Acquire));
+        let mut surfaces = context.shared.lock().unwrap();
+        let mut hub = context.input.lock().unwrap();
+        input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
+    }
     let target = context.presentation.load(Ordering::Acquire) + 1;
     // A commit that changes nothing on screen still gets its
     // callbacks: the compositor ticks a frame for them.
@@ -11743,6 +11863,7 @@ fn commit_buffer(
         Some(SurfaceRole::Subsurface(_)) => SurfaceKind::Subsurface,
         Some(SurfaceRole::Xdg(_)) if popup.is_some() => SurfaceKind::Popup,
         Some(SurfaceRole::DragIcon) => SurfaceKind::Overlay,
+        Some(SurfaceRole::InputPopup) => SurfaceKind::Popup,
         _ => SurfaceKind::Application,
     };
     let toplevel_xdg = role
@@ -11799,7 +11920,8 @@ fn commit_buffer(
             SurfaceRole::Shell(_)
             | SurfaceRole::Subsurface(_)
             | SurfaceRole::DragIcon
-            | SurfaceRole::Cursor => None,
+            | SurfaceRole::Cursor
+            | SurfaceRole::InputPopup => None,
         })
         .and_then(|id| match objects.get(&id) {
             Some(Object::XdgSurface {
@@ -12393,6 +12515,7 @@ fn announce_globals(
     trusted_shell: bool,
     a11y_consumer: bool,
     capture: bool,
+    ime: bool,
     dmabuf: bool,
     syncobj: bool,
     sandboxed: bool,
@@ -12486,7 +12609,11 @@ fn announce_globals(
             "zwp_primary_selection_device_manager_v1",
             1,
         ),
-        (GLOBAL_TEXT_INPUT, "zwp_text_input_manager_v3", 1),
+        (
+            GLOBAL_TEXT_INPUT,
+            "zwp_text_input_manager_v3",
+            input_method::TEXT_INPUT_VERSION,
+        ),
         (GLOBAL_IDLE_INHIBIT, "zwp_idle_inhibit_manager_v1", 1),
         (
             GLOBAL_RELATIVE_POINTER,
@@ -12585,6 +12712,26 @@ fn announce_globals(
                 .uint(GLOBAL_CRYSTAL_CAPTURE)
                 .string("crystal_capture_v1")
                 .uint(capture_wire::VERSION),
+        )?;
+    }
+    // Keys typed into text fields go only to the compositor's own input
+    // method connection.
+    if ime {
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_INPUT_METHOD)
+                .string("zwp_input_method_manager_v2")
+                .uint(input_method::INPUT_METHOD_VERSION),
+        )?;
+        connection.send(
+            registry,
+            0,
+            Arguments::new()
+                .uint(GLOBAL_VIRTUAL_KEYBOARD)
+                .string("zwp_virtual_keyboard_manager_v1")
+                .uint(input_method::VIRTUAL_KEYBOARD_VERSION),
         )?;
     }
     // I1: only on connections the compositor created for a consumer.
@@ -13937,6 +14084,13 @@ fn send_a11y_state(
                         Arguments::new().uint(lo).uint(hi).uint(reason),
                     )?;
                 }
+                a11y::ConsumerEvent::Command(command) => {
+                    connection.send(
+                        consumer,
+                        CONSUMER_EVT_COMMAND,
+                        Arguments::new().uint(command),
+                    )?;
+                }
                 a11y::ConsumerEvent::Removed(window) => {
                     // Never sent as a window, or sent and since removed:
                     // either way the consumer must not keep it.
@@ -14491,13 +14645,7 @@ fn send_pending_input(
                         )?;
                     }
                 }
-                let text_inputs: Vec<u32> = objects
-                    .iter()
-                    .filter_map(|(id, obj)| matches!(obj, Object::TextInput { .. }).then_some(*id))
-                    .collect();
-                for id in text_inputs {
-                    connection.send(id, 0, Arguments::new().object(surface))?;
-                }
+                input_method::enter(connection, objects, surface)?;
             }
             RoutedInput::KeyboardLeave { surface } => {
                 if !objects.contains_key(&surface) {
@@ -14509,13 +14657,7 @@ fn send_pending_input(
                         connection.send(id, 2, Arguments::new().uint(serial).object(surface))?;
                     }
                 }
-                let text_inputs: Vec<u32> = objects
-                    .iter()
-                    .filter_map(|(id, obj)| matches!(obj, Object::TextInput { .. }).then_some(*id))
-                    .collect();
-                for id in text_inputs {
-                    connection.send(id, 1, Arguments::new().object(surface))?;
-                }
+                input_method::leave(connection, objects, surface)?;
             }
             RoutedInput::Key { key, pressed } => {
                 if !keyboards.is_empty() {
@@ -14739,6 +14881,9 @@ fn peer_shutdown(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod a11y_tests;
+
+#[cfg(test)]
+mod input_method_tests;
 
 #[cfg(test)]
 mod tests {
@@ -17070,6 +17215,116 @@ mod tests {
             })
             .collect();
         assert_eq!(keys, [30]);
+    }
+
+    /// Super+Alt keys belong to a listening screen reader: apps see
+    /// neither press nor release, Start does not open, and without a reader
+    /// (or while locked) the keys reach the focused window as before.
+    #[test]
+    fn screen_reader_keys_reach_only_a_listening_reader() {
+        let server = test_server(Vec::new());
+        server.input.lock().unwrap().keyboard_focus = Some((7, 1));
+        let app_keys = |server: &InnerServer| -> Vec<(u32, bool)> {
+            server
+                .input
+                .lock()
+                .unwrap()
+                .queues
+                .get(&7)
+                .map(|queue| {
+                    queue
+                        .iter()
+                        .filter_map(|event| match event {
+                            RoutedInput::Key { key, pressed } => Some((*key, *pressed)),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let chord = |server: &InnerServer, key: u32| {
+            for (key, pressed) in [
+                (125, true),
+                (56, true),
+                (key, true),
+                (key, false),
+                (56, false),
+                (125, false),
+            ] {
+                server.forward_input(InputEvent::Key { key, pressed });
+            }
+        };
+        // No reader: Super+Alt+Right is an ordinary key for the app.
+        chord(&server, 106);
+        assert!(app_keys(&server).contains(&(106, true)));
+        server.input.lock().unwrap().queues.clear();
+        let reader = {
+            let mut hub = server.a11y.lock().unwrap();
+            hub.set_policy(
+                a11y::A11yPolicy {
+                    screen_reader: true,
+                    ..a11y::A11yPolicy::default()
+                },
+                &[],
+            );
+            let reader = hub.register_consumer(ConsumerKind::ScreenReader);
+            hub.consumer_hello(reader);
+            hub.take_consumer_events(reader);
+            reader
+        };
+        chord(&server, 106);
+        chord(&server, 35);
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: true,
+        });
+        chord(&server, 35);
+        let commands: Vec<u32> = server
+            .a11y
+            .lock()
+            .unwrap()
+            .take_consumer_events(reader)
+            .into_iter()
+            .filter_map(|event| match event {
+                a11y::ConsumerEvent::Command(command) => Some(command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                a11y::wire::COMMAND_NEXT,
+                a11y::wire::COMMAND_NEXT_HEADING,
+                a11y::wire::COMMAND_PREVIOUS_HEADING
+            ]
+        );
+        assert!(
+            app_keys(&server)
+                .iter()
+                .all(|&(key, _)| !matches!(key, 106 | 35)),
+            "{:?}",
+            app_keys(&server)
+        );
+        assert_eq!(server.take_panel_request(), None, "Start stayed shut");
+        server.forward_input(InputEvent::Key {
+            key: 42,
+            pressed: false,
+        });
+        // Locked: the reader hears nothing and the keys pass on as before
+        // (the lock screen takes them).
+        server.input.lock().unwrap().queues.clear();
+        server.set_a11y_gate(true, true);
+        server.a11y.lock().unwrap().take_consumer_events(reader);
+        chord(&server, 106);
+        assert!(
+            server
+                .a11y
+                .lock()
+                .unwrap()
+                .take_consumer_events(reader)
+                .is_empty()
+        );
+        assert!(app_keys(&server).contains(&(106, true)));
     }
 
     #[test]
@@ -19908,7 +20163,8 @@ mod tests {
             .send(20, 2, Arguments::new().string(&token).object(4))
             .unwrap();
 
-        // 8. zwp_text_input_manager_v3 commit -> done(1).
+        // 8. zwp_text_input_manager_v3: enter, then a commit that no input
+        // method answers (`done` comes only with input method changes).
         bind(&mut client, "zwp_text_input_manager_v3", 1, 22);
         client
             .send(22, 1, Arguments::new().new_id(23).object(10))
@@ -19918,9 +20174,10 @@ mod tests {
         assert_eq!((ti_enter.sender_id, ti_enter.opcode), (23, 0));
         client.send(23, 1, Arguments::new()).unwrap(); // enable
         client.send(23, 7, Arguments::new()).unwrap(); // commit
-        let ti_done = client.receive().unwrap();
-        assert_eq!((ti_done.sender_id, ti_done.opcode), (23, 5));
-        assert_eq!(Reader::new(&ti_done.body).uint().unwrap(), 1);
+        client.send(1, 0, Arguments::new().new_id(200)).unwrap();
+        let synced = client.receive().unwrap();
+        assert_eq!((synced.sender_id, synced.opcode), (200, 0));
+        let _ = client.receive().unwrap(); // delete_id(200)
 
         // 9. zwp_relative_pointer_manager_v1 + zwp_pointer_constraints_v1 lock_pointer.
         bind(&mut client, "zwp_relative_pointer_manager_v1", 1, 24);

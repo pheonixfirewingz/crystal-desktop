@@ -673,6 +673,27 @@ pub trait App {
         Redraw::None
     }
 
+    /// A text entry the app keeps itself (not a [`widgets::TextArea`],
+    /// which takes part on its own) that has the keyboard on `surface`.
+    /// While one is reported, composed input (CJK) and the emoji picker
+    /// type into it through [`Self::on_key`]: characters arrive in
+    /// [`KeyEvent::text`], deletions as Backspace and Delete.
+    fn text_entry(&self, _surface: SurfaceId) -> Option<TextEntry> {
+        None
+    }
+
+    /// Text the input method is composing for the app's own entry, with
+    /// its cursor (a byte offset), shown at the entry's caret until it is
+    /// committed or cleared (`None`).
+    fn on_preedit(
+        &mut self,
+        _surface: SurfaceId,
+        _preedit: Option<(String, Option<usize>)>,
+        _cx: &mut UpdateCx,
+    ) -> Redraw {
+        Redraw::None
+    }
+
     /// A committed frame of `surface` reached the screen.
     fn on_frame_shown(&mut self, _surface: SurfaceId, _cx: &mut UpdateCx) -> Redraw {
         Redraw::None
@@ -1245,10 +1266,7 @@ pub fn run_with_options<A: App>(
             TextEngine::from_font(crystal_renderer::SoftwareFont::from_bytes(bytes.clone())?)
         }
         None if options.ui_font_only => {
-            let path = crystal_renderer::default_font_path().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no supported system font found")
-            })?;
-            TextEngine::from_font(crystal_renderer::SoftwareFont::open(&path)?)
+            TextEngine::from_font(crystal_renderer::SoftwareFont::open_default_ui()?)
         }
         None => TextEngine::open_default()?,
     };
@@ -1295,6 +1313,8 @@ pub fn run_with_options<A: App>(
     let mut raw_modifiers = (0u32, 0u32, 0u32, 0u32);
     let mut keymap: Option<event::XkbInput> = None;
     let mut key_repeat = KeyRepeat::<SurfaceId>::new();
+    let mut text_input_key: Option<(widgets::FieldInput, SurfaceId)> = None;
+    let mut text_input_wanted: Option<client::TextInputState> = None;
     {
         let mut pending_actions = Vec::new();
         let mut cx = UpdateCx::new(SurfaceId::PRIMARY);
@@ -1742,6 +1762,24 @@ pub fn run_with_options<A: App>(
                     app_redraw = app_redraw.max(redraw);
                     apply_update_cx(cx, &mut surfaces, &mut pending_actions, &mut running);
                 }
+                RuntimeEvent::TextInput {
+                    delete,
+                    commit,
+                    preedit,
+                } => {
+                    if let Some(surface) = runtime.text_input_surface() {
+                        apply_text_input(
+                            &mut app,
+                            surface,
+                            delete,
+                            commit,
+                            preedit,
+                            &mut surfaces,
+                            &mut pending_actions,
+                            &mut running,
+                        );
+                    }
+                }
                 RuntimeEvent::Key {
                     surface,
                     key,
@@ -2032,6 +2070,26 @@ pub fn run_with_options<A: App>(
             }
         }
 
+        // The focused text field's state for the input method, rebuilt
+        // only when its text, caret, or place changed.
+        let field = widgets::input_field();
+        let field_key = field
+            .as_ref()
+            .zip(runtime.text_input_surface())
+            .map(|(field, surface)| (field.input_state(), surface));
+        if field_key != text_input_key {
+            text_input_key = field_key;
+            text_input_wanted = field
+                .zip(field_key)
+                .map(|(field, (input, surface))| text_input_state(&field, input, surface));
+        }
+        let wanted = text_input_wanted.clone().or_else(|| {
+            let surface = runtime.text_input_surface()?;
+            app.text_entry(surface)
+                .map(|entry| entry_input_state(&entry, surface))
+        });
+        runtime.sync_text_input(wanted)?;
+
         // 6. Compute earliest deadline (None when completely idle).
         let now = Instant::now();
         let mut deadline = app.next_deadline();
@@ -2080,6 +2138,147 @@ fn is_disconnect(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
     )
+}
+
+/// An app-kept text entry with the keyboard ([`App::text_entry`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextEntry {
+    /// The text around the caret, with the caret and anchor as byte
+    /// offsets (`None`: not shared, for example a password).
+    pub surrounding: Option<(String, u32, u32)>,
+    /// A password: the input method stays out of it.
+    pub masked: bool,
+    pub multiline: bool,
+    /// A terminal (the input method's content purpose).
+    pub terminal: bool,
+    /// The caret in the surface's logical coordinates, where candidates
+    /// open.
+    pub caret: Option<geom::Rect>,
+}
+
+/// Bytes of surrounding text sent to the input method (the protocol's
+/// limit is 4000).
+const SURROUNDING_BYTES: usize = 3900;
+
+/// What the input method is told about `field`: masked fields are
+/// passwords and their text is never sent.
+fn text_input_state(
+    field: &widgets::TextArea,
+    input: widgets::FieldInput,
+    surface: SurfaceId,
+) -> client::TextInputState {
+    // zwp_text_input_v3: hidden_text, sensitive_data, multiline; password.
+    let (hint, purpose) = if input.masked {
+        (0x40 | 0x80, 8)
+    } else if input.multiline {
+        (0x200, 0)
+    } else {
+        (0, 0)
+    };
+    client::TextInputState {
+        surface,
+        surrounding: (!input.masked).then(|| field.surrounding(SURROUNDING_BYTES)),
+        hint,
+        purpose,
+        cursor: input.caret.map(|caret| {
+            (
+                caret.x.round() as i32,
+                caret.y.round() as i32,
+                caret.width.round().max(1.0) as i32,
+                caret.height.round().max(1.0) as i32,
+            )
+        }),
+    }
+}
+
+/// What the input method is told about an app-kept entry.
+fn entry_input_state(entry: &TextEntry, surface: SurfaceId) -> client::TextInputState {
+    let (hint, purpose) = if entry.masked {
+        (0x40 | 0x80, 8)
+    } else if entry.terminal {
+        (0, 13)
+    } else if entry.multiline {
+        (0x200, 0)
+    } else {
+        (0, 0)
+    };
+    client::TextInputState {
+        surface,
+        surrounding: entry
+            .surrounding
+            .clone()
+            .filter(|(text, _, _)| !entry.masked && text.len() <= SURROUNDING_BYTES),
+        hint,
+        purpose,
+        cursor: entry.caret.map(|caret| {
+            (
+                caret.x.round() as i32,
+                caret.y.round() as i32,
+                caret.width.round().max(1.0) as i32,
+                caret.height.round().max(1.0) as i32,
+            )
+        }),
+    }
+}
+
+/// Applies the input method's changes to the focused field the way typing
+/// would: deletions as Backspace and Delete, committed text as typed
+/// characters (so the app's own change handling runs), then the composed
+/// text at the caret.
+#[allow(clippy::too_many_arguments)]
+fn apply_text_input<A: App>(
+    app: &mut A,
+    surface: SurfaceId,
+    delete: (u32, u32),
+    commit: Option<String>,
+    preedit: Option<(String, Option<usize>)>,
+    surfaces: &mut BTreeMap<SurfaceId, SurfaceState<A::Msg>>,
+    pending_actions: &mut Vec<SurfaceAction>,
+    running: &mut bool,
+) {
+    let typed = |key: Key, code: u32, text: Option<char>| KeyEvent {
+        key,
+        code,
+        pressed: true,
+        modifiers: Modifiers::default(),
+        text,
+        mapped: text,
+    };
+    if delete != (0, 0)
+        && let Some(field) = widgets::input_field()
+    {
+        let (before, after) = field.chars_around(delete.0 as usize, delete.1 as usize);
+        for _ in 0..before {
+            let event = typed(Key::Backspace, 14, None);
+            dispatch_key(app, surface, event, surfaces, pending_actions, running);
+        }
+        for _ in 0..after {
+            let event = typed(Key::Delete, 111, None);
+            dispatch_key(app, surface, event, surfaces, pending_actions, running);
+        }
+    }
+    for ch in commit.iter().flat_map(|text| text.chars()) {
+        let event = match ch {
+            '\n' => typed(Key::Enter, 28, None),
+            '\t' => typed(Key::Tab, 15, None),
+            ch => typed(Key::Raw(0), 0, Some(ch)),
+        };
+        dispatch_key(app, surface, event, surfaces, pending_actions, running);
+    }
+    if let Some(field) = widgets::input_field() {
+        if field.set_preedit(preedit)
+            && let Some(st) = surfaces.get_mut(&surface)
+        {
+            mark_one(st, Redraw::View);
+        }
+    } else {
+        let mut cx = UpdateCx::new(surface);
+        let redraw = app.on_preedit(surface, preedit, &mut cx);
+        if let Some(st) = surfaces.get_mut(&surface) {
+            mark_one(st, redraw);
+        }
+        apply_update_cx(cx, surfaces, pending_actions, running);
+    }
 }
 
 /// Offers a key event to the app, then (unless it consumed it) to the
@@ -2366,4 +2565,44 @@ fn render_drag_badge(
         tokens.text,
     );
     (w, h, pixels)
+}
+
+#[cfg(test)]
+mod text_input_tests {
+    use super::*;
+
+    #[test]
+    fn fields_tell_the_input_method_their_kind_and_never_a_password() {
+        let notes = widgets::TextArea::new("héllo".into(), 1000);
+        notes.set_focus(true);
+        let state = text_input_state(&notes, notes.input_state(), SurfaceId::PRIMARY);
+        assert_eq!(state.surrounding, Some(("héllo".into(), 0, 0)));
+        assert_eq!((state.hint, state.purpose), (0x200, 0));
+        let password = widgets::TextField::password();
+        password.set_focus(true);
+        password.insert_text("secret");
+        let state = text_input_state(&password, password.input_state(), SurfaceId::PRIMARY);
+        assert_eq!(state.surrounding, None);
+        assert_eq!(state.purpose, 8);
+        password.set_focus(false);
+    }
+
+    #[test]
+    fn byte_deletions_become_character_keys_and_preedit_shows_once() {
+        let field = widgets::TextArea::new(String::new(), 1000);
+        field.insert_text("aé日b");
+        field.set_selection(6, 6);
+        // Five bytes before the caret are é and 日; one after is b.
+        assert_eq!(field.chars_around(5, 1), (2, 1));
+        assert!(field.set_preedit(Some(("に".into(), Some(3)))));
+        assert!(!field.set_preedit(Some(("に".into(), Some(3)))));
+        assert!(field.set_preedit(None));
+        // Entries the app keeps: a terminal is said to be one.
+        let entry = TextEntry {
+            terminal: true,
+            ..TextEntry::default()
+        };
+        let state = entry_input_state(&entry, SurfaceId::PRIMARY);
+        assert_eq!((state.purpose, state.surrounding), (13, None));
+    }
 }

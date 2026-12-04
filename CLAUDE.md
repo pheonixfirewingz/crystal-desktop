@@ -55,6 +55,8 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract`, `crystal-beryl` | Terminal, files, settings, notes |
 | `crystal-opal` | Image viewer (PNG, JPEG, BMP, WebP, JPEG XL, SVG) |
+| `crystal-reader` | Screen reader: the `crystal_a11y_consumer_v1` screen reader consumer, speech through speech-dispatcher or espeak-ng |
+| `crystal-ime` | Input method (the only `zwp_input_method_v2` client): Fcitx5/IBus bridge, candidate popup, emoji and symbol picker |
 | `crystal-capture` | The only program given screen pixels (`crystal_capture_v1`): prompt, screenshots, colour pick, recording, Screenshot/ScreenCast portal |
 | `crystal-acceptance` | Goldens, lock audit, portability checks |
 

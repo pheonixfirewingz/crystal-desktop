@@ -255,26 +255,20 @@ pub mod net {
     pub const A11Y_KIND_VAR: &str = "CRYSTAL_A11Y_KIND";
 
     /// For an accessibility consumer the compositor spawned
-    /// (`plan/accessibility_agent_spec.md`): removes `CRYSTAL_A11Y_FD` and
-    /// `CRYSTAL_A11Y_KIND` from the environment, so programs it starts never
-    /// learn them, then takes descriptor 3 with
-    /// [`take_inherited_stream`] (a close-on-exec duplicate; the inherited
-    /// descriptor is closed). Returns the connection and the kind
-    /// (`screen_reader` or `agent`). Every consumer must use this.
-    ///
-    /// # Safety
-    ///
-    /// Call it first in `main`, before the process starts any thread:
-    /// changing the environment while another thread reads it is undefined
-    /// behaviour.
-    pub unsafe fn take_a11y_consumer() -> io::Result<(UnixStream, String)> {
+    /// (`plan/accessibility_agent_spec.md`): reads `CRYSTAL_A11Y_FD` and
+    /// `CRYSTAL_A11Y_KIND`, marks both as removed for every child started
+    /// through [`crate::process::spawn`] (and [`crate::process::
+    /// apply_child_environment`]), so programs it starts never learn them,
+    /// then takes descriptor 3 with [`take_inherited_stream`] (a
+    /// close-on-exec duplicate; the inherited descriptor is closed). Returns
+    /// the connection and the kind (`screen_reader` or `agent`). Every
+    /// consumer must call it first in `main`. The process's own environment
+    /// is left alone: changing it is unsound once threads run, and safe
+    /// code may not.
+    pub fn take_a11y_consumer() -> io::Result<(UnixStream, String)> {
         let fd = std::env::var(A11Y_FD_VAR).ok();
         let kind = std::env::var(A11Y_KIND_VAR).ok();
-        // SAFETY: the caller guarantees no other thread exists yet.
-        unsafe {
-            std::env::remove_var(A11Y_FD_VAR);
-            std::env::remove_var(A11Y_KIND_VAR);
-        }
+        crate::process::hide_from_children(&[A11Y_FD_VAR, A11Y_KIND_VAR]);
         let (fd, kind) = a11y_consumer_env(fd.as_deref(), kind.as_deref())?;
         Ok((take_inherited_stream(fd)?, kind))
     }
@@ -550,6 +544,16 @@ pub mod process {
     pub fn set_child_environment(variables: Vec<(String, Option<String>)>) {
         if let Ok(mut current) = CHILD_ENVIRONMENT.lock() {
             *current = variables;
+        }
+    }
+
+    /// Adds `names` to the variables children lose, keeping the rest.
+    pub(crate) fn hide_from_children(names: &[&str]) {
+        if let Ok(mut current) = CHILD_ENVIRONMENT.lock() {
+            for name in names {
+                current.retain(|(set, _)| set != name);
+                current.push(((*name).to_owned(), None));
+            }
         }
     }
 
@@ -2103,6 +2107,45 @@ pub mod uevent {
     }
 }
 
+/// Speech output for the screen reader: speech-dispatcher's SSIP socket,
+/// with espeak-ng as the fallback synthesizer. The SSIP dialogue itself is
+/// the caller's; this module only finds, starts, and connects.
+pub mod speech {
+    use crate::net::UnixStream;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::Child;
+
+    /// speech-dispatcher's per-user socket under `runtime_dir`
+    /// (`XDG_RUNTIME_DIR`), or `None` when that is missing or relative.
+    /// `SPEECHD_ADDRESS` is not followed.
+    pub fn dispatcher_socket(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+        crate::platform::speech::dispatcher_socket(runtime_dir)
+    }
+
+    /// Connects to the user's speech-dispatcher. `NotFound` or
+    /// `ConnectionRefused` when it is not running.
+    pub fn connect_dispatcher() -> io::Result<UnixStream> {
+        crate::platform::speech::connect_dispatcher()
+    }
+
+    /// Starts speech-dispatcher in the background (`--spawn`, which exits
+    /// at once when one already runs). The returned child exits once the
+    /// daemon has forked; reap it, then connect again.
+    pub fn start_dispatcher() -> io::Result<Child> {
+        crate::platform::speech::start_dispatcher()
+    }
+
+    /// Starts espeak-ng reading the text to speak on its standard input
+    /// (piped). `rate` runs from -100 (slowest) to 100 (fastest), and
+    /// `language` picks a voice such as `en-gb`, or `en-gb+f3` with a
+    /// variant, when it is a plain voice name. Closing standard input ends the utterance; killing the child
+    /// stops it at once.
+    pub fn start_synthesizer(rate: i32, language: Option<&str>) -> io::Result<Child> {
+        crate::platform::speech::start_synthesizer(rate, language)
+    }
+}
+
 /// Wall-clock time in the local timezone.
 pub mod time {
     /// Broken-down local time.
@@ -2258,6 +2301,10 @@ mod parity {
             let _: fn() -> Option<crate::time::LocalTime> = b::time::local_time;
             let _: fn() -> std::time::Duration = b::time::monotonic;
             let _: u32 = b::time::MONOTONIC_CLOCK_ID;
+            let _: fn(Option<&Path>) -> Option<std::path::PathBuf> = b::speech::dispatcher_socket;
+            let _: fn() -> io::Result<UnixStream> = b::speech::connect_dispatcher;
+            let _: fn() -> io::Result<Child> = b::speech::start_dispatcher;
+            let _: fn(i32, Option<&str>) -> io::Result<Child> = b::speech::start_synthesizer;
             let _: fn() -> io::Result<b::uevent::UeventSocket> = b::uevent::UeventSocket::open;
             let _: fn(&mut b::uevent::UeventSocket) -> io::Result<Option<crate::uevent::Uevent>> =
                 b::uevent::UeventSocket::read;

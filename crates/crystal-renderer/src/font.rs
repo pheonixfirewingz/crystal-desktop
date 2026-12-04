@@ -312,8 +312,25 @@ impl std::fmt::Debug for FontBytes {
 }
 
 /// Shared outline data for measuring text without a second glyph cache.
+/// Characters the UI face lacks are measured in the font's fallback chain
+/// (emoji, CJK), as drawing places them.
 #[derive(Clone, Debug)]
-pub struct FontMeasure(FontBytes);
+pub struct FontMeasure {
+    ui: FontBytes,
+    fallbacks: Arc<Vec<FallbackSlot>>,
+}
+
+/// Characters drawn as part of the emoji before them: joiners, variation
+/// selectors, skin tones, and tag characters.
+fn joins_previous(ch: char) -> bool {
+    matches!(ch, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}')
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch)
+        || ('\u{E0020}'..='\u{E007F}').contains(&ch)
+}
+
+fn regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
 
 impl FontMeasure {
     /// Byte offsets and pen positions after each character in a run.
@@ -322,17 +339,29 @@ impl FontMeasure {
         text: &'a str,
         pixel_size: u16,
     ) -> impl Iterator<Item = (usize, i32)> + 'a {
-        let face = Face::parse(&self.0, 0).expect("validated font");
+        let face = Face::parse(&self.ui, 0).expect("validated font");
         let scale = f32::from(pixel_size) / f32::from(face.units_per_em());
+        let mut fallback_faces: Vec<Option<Option<Face<'a>>>> = vec![None; self.fallbacks.len()];
         let mut previous = None;
         let mut width = 0;
+        // After a joiner, or on the second of a flag's two letters, the
+        // character is part of the glyph before it.
+        let mut joined = false;
+        let mut open_flag = false;
         text.char_indices().map(move |(offset, ch)| {
+            let end = offset + ch.len_utf8();
+            if joined || joins_previous(ch) || (open_flag && regional_indicator(ch)) {
+                joined = ch == '\u{200D}';
+                open_flag = false;
+                return (end, width);
+            }
+            open_flag = regional_indicator(ch);
             let (character, count) = match ch {
                 '\t' => (' ', 4),
                 '\r' | '\n' => (' ', 0),
                 _ => (ch, 1),
             };
-            if let Some(glyph) = resolve_glyph(&face, character, false) {
+            if let Some(glyph) = face.glyph_index(character) {
                 for _ in 0..count {
                     if let Some(left) = previous {
                         width += kerning(&face, left, glyph, scale);
@@ -341,18 +370,64 @@ impl FontMeasure {
                         as i32;
                     previous = Some(glyph);
                 }
+                return (end, width);
             }
-            (offset + ch.len_utf8(), width)
+            previous = None;
+            let fallback = self
+                .fallbacks
+                .iter()
+                .zip(fallback_faces.iter_mut())
+                .find_map(|(slot, parsed)| {
+                    let parsed = parsed
+                        .get_or_insert_with(|| slot.bytes().and_then(|b| Face::parse(b, 0).ok()));
+                    let face = parsed.as_ref()?;
+                    let glyph = face.glyph_index(character)?;
+                    let units = f32::from(face.glyph_hor_advance(glyph).unwrap_or(0));
+                    Some(
+                        (units * f32::from(pixel_size) / f32::from(face.units_per_em())).round()
+                            as i32,
+                    )
+                });
+            match fallback {
+                Some(advance) => width += advance,
+                None => {
+                    if let Some(glyph) = resolve_glyph(&face, character, false) {
+                        width += (f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * scale)
+                            .round() as i32;
+                    }
+                }
+            }
+            (end, width)
         })
     }
 }
 
 /// One entry in the multi-font fallback chain, loaded lazily on first use so
-/// unused scripts consume zero resident memory.
+/// unused scripts consume zero resident memory. Shared with
+/// [`FontMeasure`]s, so a face loads once.
+#[derive(Debug)]
 struct FallbackSlot {
     path: Option<PathBuf>,
     loaded: OnceLock<Option<FontBytes>>,
     is_color: OnceLock<bool>,
+}
+
+impl Clone for FallbackSlot {
+    fn clone(&self) -> Self {
+        let loaded = OnceLock::new();
+        if let Some(bytes) = self.loaded.get() {
+            let _ = loaded.set(bytes.clone());
+        }
+        let is_color = OnceLock::new();
+        if let Some(&color) = self.is_color.get() {
+            let _ = is_color.set(color);
+        }
+        Self {
+            path: self.path.clone(),
+            loaded,
+            is_color,
+        }
+    }
 }
 
 impl FallbackSlot {
@@ -407,7 +482,7 @@ fn face_has_color_tables(face: &Face<'_>) -> bool {
 pub struct SoftwareFont {
     ui: FontBytes,
     mono: Option<FontBytes>,
-    fallbacks: Vec<FallbackSlot>,
+    fallbacks: Arc<Vec<FallbackSlot>>,
     cache: GlyphCache,
     raw_path: Path,
     filler: PathFiller,
@@ -417,7 +492,10 @@ pub struct SoftwareFont {
 
 impl SoftwareFont {
     pub fn ui_measure(&self) -> FontMeasure {
-        FontMeasure(self.ui.clone())
+        FontMeasure {
+            ui: self.ui.clone(),
+            fallbacks: Arc::clone(&self.fallbacks),
+        }
     }
 
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> io::Result<Self> {
@@ -436,7 +514,7 @@ impl SoftwareFont {
         Ok(Self {
             ui,
             mono,
-            fallbacks: Vec::new(),
+            fallbacks: Arc::new(Vec::new()),
             cache: GlyphCache::new(GLYPH_CACHE_BUDGET),
             raw_path: Path::new(),
             filler: PathFiller::new(),
@@ -459,16 +537,29 @@ impl SoftwareFont {
     }
 
     pub fn open_default() -> io::Result<Self> {
+        Self::open_system(true)
+    }
+
+    /// The system UI face and its fallback chain (other scripts, emoji),
+    /// without the monospace face, for apps that draw only UI text.
+    /// Fallback faces load on first use.
+    pub fn open_default_ui() -> io::Result<Self> {
+        Self::open_system(false)
+    }
+
+    fn open_system(with_mono: bool) -> io::Result<Self> {
         let ui_path = default_font_path().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no supported system font found")
         })?;
-        let mono = default_mono_font_path()
+        let mono = with_mono
+            .then(default_mono_font_path)
+            .flatten()
             .and_then(|path| FontBytes::open(&path).ok())
             .filter(|bytes| Face::parse(bytes, 0).is_ok());
         let mut font = Self::from_font_bytes(FontBytes::open(&ui_path)?, mono)?;
         for path in default_fallback_font_paths() {
             if path != ui_path {
-                font.fallbacks.push(FallbackSlot::from_path(path));
+                Arc::make_mut(&mut font.fallbacks).push(FallbackSlot::from_path(path));
             }
         }
         Ok(font)
@@ -485,7 +576,7 @@ impl SoftwareFont {
         Face::parse(&bytes, 0).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid fallback TTF/OTF font")
         })?;
-        self.fallbacks.push(FallbackSlot::from_bytes(bytes));
+        Arc::make_mut(&mut self.fallbacks).push(FallbackSlot::from_bytes(bytes));
         Ok(())
     }
 
@@ -2373,6 +2464,26 @@ mod tests {
             font.measure_face("नमस्ते कि", FontFace::Ui, 20)
         );
 
+        // Measuring agrees with drawing for fallback faces and emoji
+        // sequences (editors place their caret by measuring).
+        let measure = font.ui_measure();
+        for text in [
+            "A\u{1F44D}\u{65E5}B",
+            "x\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}y",
+            "\u{1F1EF}\u{1F1F5}!",
+        ] {
+            let run = font.layout(text, FontFace::Ui, 20);
+            if run.glyphs.iter().all(|g| g.font_index == 0) {
+                continue;
+            }
+            let measured = measure.positions(text, 20).last().map_or(0, |(_, w)| w);
+            assert!(
+                measured.abs_diff(run.width) <= 2,
+                "{text:?}: measured {measured}, drawn {}",
+                run.width
+            );
+        }
+
         // CBDT Color Emoji rendering when NotoColorEmoji is installed.
         let emoji_run = font.layout("Hi 😀", FontFace::Ui, 24);
         assert!(emoji_run.width > 0);
@@ -2390,6 +2501,22 @@ mod tests {
             assert!(
                 has_chroma,
                 "expected color pixels from CBDT/COLR emoji font"
+            );
+            // The emoji sits on the baseline: most of it above, like text.
+            let baseline = (4 + emoji_run.baseline) as usize;
+            let chroma_rows = |rows: std::ops::Range<usize>| {
+                rows.filter(|&y| {
+                    pixels[y * 160..(y + 1) * 160].iter().any(|&p| {
+                        let r = (p >> 16) & 0xff;
+                        let g = (p >> 8) & 0xff;
+                        r.abs_diff(g) > 25
+                    })
+                })
+                .count()
+            };
+            assert!(
+                chroma_rows(0..baseline) > chroma_rows(baseline..48),
+                "color emoji drawn below the baseline"
             );
         }
         assert!(font.cache_bytes() <= GLYPH_CACHE_BUDGET);

@@ -19,6 +19,9 @@ use crystal_sys::xkb::{
     ComposeState as XkbComposeState, ComposeStatus, Keymap as XkbKeymap, RuleNames,
     State as XkbState,
 };
+use crystal_wayland::a11y::{
+    A11yNode, A11ySnapshot, ActionFlags, Rect, Role, SanitizePolicy, StateFlags,
+};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -452,6 +455,16 @@ impl LockScreen {
         })
     }
 
+    /// The lock screen's public controls for the screen reader
+    /// (`plan/accessibility_agent_spec.md`, "Lock screen"): who is locked,
+    /// the time, the password field (secret: no text, length, or caret),
+    /// a live status line (checking, errors, and PAM hints), the
+    /// notification lines, and the track playing. `None` while unlocked.
+    /// Nothing in it changes while a password is typed.
+    pub fn a11y_tree(&self) -> Option<A11ySnapshot> {
+        self.view().map(|view| lock_tree(&view))
+    }
+
     /// What the shell lets the lock screen show: `media` is "\u{1}" (playing)
     /// or "\u{2}" (paused) then the track line, or empty; `lines` holds
     /// notification lines separated by newlines.
@@ -618,5 +631,144 @@ mod tests {
         assert!(lock.handle_key(18, true));
         assert_eq!(lock.password, "é".as_bytes());
         assert_eq!(lock.view().unwrap().dots, 1);
+    }
+}
+
+/// Node ids of the lock screen's tree: fixed, so the reader's cursor and
+/// focus survive updates.
+const LOCK_NODE_USER: u64 = 1;
+const LOCK_NODE_TIME: u64 = 2;
+const LOCK_NODE_PASSWORD: u64 = 3;
+const LOCK_NODE_STATUS: u64 = 4;
+const LOCK_NODE_MEDIA: u64 = 5;
+const LOCK_NODE_INFO: u64 = 16;
+
+fn lock_tree(view: &LockView) -> A11ySnapshot {
+    let node = |id, role, label: &str, value: Option<String>, states| A11yNode {
+        id,
+        role,
+        label: label.to_owned(),
+        value,
+        selection: None,
+        rect: Rect::default(),
+        states,
+        actions: ActionFlags::NONE,
+        children: Vec::new(),
+    };
+    let status = if view.checking {
+        "Checking password".to_owned()
+    } else {
+        view.error
+            .clone()
+            .or_else(|| view.hint.clone())
+            .unwrap_or_default()
+    };
+    let mut nodes = vec![
+        node(0, Role::Window, "", None, StateFlags::NONE),
+        node(
+            LOCK_NODE_USER,
+            Role::Heading,
+            &format!("Locked: {}", view.username),
+            None,
+            StateFlags::NONE,
+        ),
+        node(
+            LOCK_NODE_TIME,
+            Role::Label,
+            "Time",
+            Some(view.time.clone()),
+            StateFlags::NONE,
+        ),
+        node(
+            LOCK_NODE_PASSWORD,
+            Role::TextField,
+            "Password",
+            None,
+            StateFlags::SECRET.union(StateFlags::FOCUSED),
+        ),
+        node(
+            LOCK_NODE_STATUS,
+            Role::Label,
+            "",
+            Some(status),
+            StateFlags::LIVE,
+        ),
+    ];
+    if let Some((track, playing)) = &view.media {
+        nodes.push(node(
+            LOCK_NODE_MEDIA,
+            Role::Label,
+            if *playing { "Playing" } else { "Paused" },
+            Some(track.clone()),
+            StateFlags::NONE,
+        ));
+    }
+    for (index, line) in view.info.iter().enumerate() {
+        nodes.push(node(
+            LOCK_NODE_INFO + index as u64,
+            Role::Label,
+            line,
+            None,
+            StateFlags::NONE,
+        ));
+    }
+    nodes[0].children = (1..nodes.len() as u32).collect();
+    let mut tree = A11ySnapshot {
+        generation: 0,
+        truncated: false,
+        nodes,
+    };
+    // The same cleaning as any app's tree: notification lines and track
+    // names come from other apps.
+    crystal_wayland::a11y::sanitize(&mut tree, SanitizePolicy::default());
+    tree
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    fn view(dots: usize) -> LockView {
+        LockView {
+            username: "ada".into(),
+            avatar: None,
+            time: "09:41".into(),
+            dots,
+            checking: false,
+            error: None,
+            hint: None,
+            info: vec!["2 new messages".into()],
+            media: Some(("Song \u{202e}tag".into(), true)),
+        }
+    }
+
+    #[test]
+    fn the_lock_tree_hides_the_password_and_ignores_typing() {
+        let empty = lock_tree(&view(0));
+        assert_eq!(lock_tree(&view(7)), empty, "typing changes nothing");
+        assert!(crystal_wayland::a11y::validate(&empty).is_ok());
+        let password = empty
+            .nodes
+            .iter()
+            .find(|n| n.role == Role::TextField)
+            .unwrap();
+        assert!(password.states.contains(StateFlags::SECRET));
+        assert!(password.states.contains(StateFlags::FOCUSED));
+        assert_eq!((password.value.as_ref(), password.selection), (None, None));
+        let media = empty.nodes.iter().find(|n| n.label == "Playing").unwrap();
+        assert_eq!(
+            media.value.as_deref(),
+            Some("Song tag"),
+            "spoofing stripped"
+        );
+        let mut failed = view(3);
+        failed.error = Some("Wrong password".into());
+        let status = lock_tree(&failed)
+            .nodes
+            .into_iter()
+            .find(|n| n.id == LOCK_NODE_STATUS)
+            .unwrap();
+        assert!(status.states.contains(StateFlags::LIVE));
+        assert_eq!(status.value.as_deref(), Some("Wrong password"));
     }
 }

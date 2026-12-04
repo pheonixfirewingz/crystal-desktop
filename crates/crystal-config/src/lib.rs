@@ -450,6 +450,27 @@ pub const COLOR_FILTER_CHOICES: [&str; 7] = [
     "Blue-weak (tritanopia)",
 ];
 
+/// Refract › Accessibility choices for the screen reader's speed
+/// (`reader_rate`). The first is the default.
+pub const READER_RATE_CHOICES: [&str; 5] = ["Normal", "Slowest", "Slow", "Fast", "Fastest"];
+/// Choices for the screen reader's voice (`reader_voice`).
+pub const READER_VOICE_CHOICES: [&str; 3] = ["Default", "Female", "Male"];
+/// Choices for what the screen reader says while you type
+/// (`reader_echo`).
+pub const READER_ECHO_CHOICES: [&str; 4] = ["Characters", "Words", "Characters and words", "Off"];
+
+/// SSIP's speech rate (-100 to 100) for a [`READER_RATE_CHOICES`] choice
+/// (0 for anything else).
+pub fn reader_rate(choice: &str) -> i32 {
+    match choice {
+        "Slowest" => -60,
+        "Slow" => -30,
+        "Fast" => 40,
+        "Fastest" => 80,
+        _ => 0,
+    }
+}
+
 /// The factor behind a [`MAGNIFICATION_CHOICES`] choice (2 for anything
 /// else).
 pub fn magnification(choice: &str) -> f64 {

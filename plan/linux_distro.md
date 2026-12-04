@@ -73,6 +73,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 | `xwayland-satellite` (pulls in `xorg-xwayland`) | X11 apps and games (Steam, Wine/Proton, older Flatpaks). Optional: started only when an X11 client connects; without it Crystal sets no `DISPLAY` |
 | `gstreamer`, `gst-plugins-base`, `gst-plugins-bad`, `gst-plugin-pipewire` | `crystal-capture` screen sharing (a PipeWire video node) and recording |
 | `gst-plugins-good` | VP8/WebM for recordings (or any H.264 encoder: `gst-plugin-va`, `gst-plugins-ugly`). Without one, recording is unavailable; sharing still works |
+| `fcitx5` (with `fcitx5-chinese-addons`, `fcitx5-mozc`, `fcitx5-hangul`, ...) or `ibus` (with its engines) | Composed input for CJK and other scripts through `crystal-ime`. Optional: without one, keys go straight to apps and only the emoji picker is available |
 | `curl` | The Today view's weather (Open-Meteo over HTTPS; Crystal has no TLS of its own). Only used when weather is turned on |
 | `evolution-data-server` | Calendar agenda in Today (GNOME Calendar, Evolution, and CalDAV accounts). Optional: Evolution's local `.ics` files are read without it |
 
@@ -82,7 +83,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 |---|---|
 | Geist and Geist Mono | UI and terminal faces (SIL OFL). Not in the Arch repos: the ISO ships them in `/usr/share/fonts/geist` |
 | `adwaita-fonts` | First UI fallback (Adwaita Sans) |
-| `noto-fonts`, `noto-fonts-cjk`, `noto-fonts-emoji` | Fallback for other scripts and emoji |
+| `noto-fonts`, `noto-fonts-cjk`, `noto-fonts-emoji` | Fallback for other scripts and emoji (the picker draws Noto Color Emoji) |
 | `adwaita-cursors` | The pointer theme Crystal sets for apps |
 | `hicolor-icon-theme` | Base directory for app icons |
 | `librsvg` | SVG app icons (`rsvg-convert`) |

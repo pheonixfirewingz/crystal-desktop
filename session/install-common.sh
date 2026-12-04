@@ -2,7 +2,7 @@
 # Shared helpers for session/install.sh and session/debug_install.sh.
 # Sourced with cwd at the crystal-desktop workspace root.
 
-CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-opal crystal-quartz crystal-greeter crystal-admin crystal-capture"
+CRYSTAL_BINS="crystal-comp crystal-shell crystal-lattice crystal-refract crystal-onyx crystal-beryl crystal-opal crystal-quartz crystal-greeter crystal-admin crystal-capture crystal-reader crystal-ime"
 
 crystal_install_usage() {
     script="$1"

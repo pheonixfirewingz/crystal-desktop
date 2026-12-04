@@ -6,6 +6,7 @@ pub mod color;
 pub mod desktop;
 pub mod drm;
 pub mod gpu;
+pub mod ime;
 pub mod inner;
 pub mod lock;
 pub mod nested;
