@@ -610,6 +610,7 @@ pub struct Refract {
 
 pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let (store, status) = ConfigStore::open_resilient(config_path()?)?;
+    let status = status.map(|e| e.to_string());
     let watch = ConfigWatcher::new(store.path())?;
     let page_id = match page {
         Some("desktop") | None => Page::Appearance,
@@ -1539,7 +1540,7 @@ impl Refract {
                     Err(error) => {
                         self.open_dialog(
                             Dialog::AddDateRule {
-                                error: Some(error.into()),
+                                error: Some(error.to_string()),
                             },
                             Some(TextField::new(raw)),
                         );
@@ -1555,7 +1556,7 @@ impl Refract {
                     Err(error) => {
                         self.open_dialog(
                             Dialog::AddTimeRule {
-                                error: Some(error.into()),
+                                error: Some(error.to_string()),
                             },
                             Some(TextField::new(raw)),
                         );
@@ -1681,7 +1682,7 @@ impl Refract {
                             conflict_names: Some(names),
                             error: None,
                         },
-                        Some(TextField::new(combo.format())),
+                        Some(TextField::new(combo.to_string())),
                     );
                     return;
                 }
@@ -1691,7 +1692,7 @@ impl Refract {
                 if combo == action.default_combo() {
                     c.shortcuts.remove(action.id());
                 } else {
-                    c.shortcuts.insert(action.id().into(), combo.format());
+                    c.shortcuts.insert(action.id().into(), combo.to_string());
                 }
                 self.status = self.store.save(c).err().map(|e| e.to_string());
             }
@@ -1970,7 +1971,7 @@ impl Refract {
                     } else {
                         format!(
                             "Default: {}. Enter Modifier+Key (e.g. Super+Shift+T), \"off\", or \"default\".",
-                            action.default_combo().format()
+                            action.default_combo()
                         )
                     }),
                     IconName::Keyboard,
@@ -2738,7 +2739,7 @@ impl App for Refract {
                 self.selected = None;
                 let current =
                     crystal_config::effective_shortcut(&self.store.current().shortcuts, action)
-                        .map_or_else(|| "off".into(), crystal_config::KeyCombo::format);
+                        .map_or_else(|| "off".into(), |combo| combo.to_string());
                 self.open_dialog(
                     Dialog::EditShortcut {
                         action,

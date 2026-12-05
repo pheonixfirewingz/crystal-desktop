@@ -310,23 +310,12 @@ pub fn sun_times(
     }
 }
 
-/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let month = i64::from(month);
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// How far local time `now` is ahead of UTC, in minutes.
 pub fn utc_offset_minutes(now: &LocalTime) -> i32 {
     let Ok(unix) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return 0;
     };
-    let local = days_from_civil(now.year, now.month, now.day) * 86_400
+    let local = crate::calendar::days_from_civil(now.year, now.month, now.day) * 86_400
         + i64::from(now.hour) * 3600
         + i64::from(now.minute) * 60
         + i64::from(now.second);
@@ -423,7 +412,7 @@ pub fn zone_table() -> Option<String> {
 
 /// `±DDMM±DDDMM` or `±DDMMSS±DDDMMSS`.
 fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
-    let split = value[1..].find(['+', '-'])? + 1;
+    let split = value.get(1..)?.find(['+', '-'])? + 1;
     let (latitude, longitude) = value.split_at(split);
     let angle = |text: &str, degree_digits: usize| -> Option<f64> {
         let sign = match text.as_bytes().first()? {
@@ -431,7 +420,7 @@ fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
             b'-' => -1.0,
             _ => return None,
         };
-        let digits = &text[1..];
+        let digits = text.get(1..)?;
         if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() < degree_digits + 2 {
             return None;
         }
@@ -580,6 +569,17 @@ mod tests {
     }
 
     #[test]
+    fn damaged_zone_tables_do_not_panic() {
+        for coordinates in ["", "+", "é+1", "+4852é", "+48+002", "-0000+00000"] {
+            let table = format!("FR\t{coordinates}\tEurope/Paris\n");
+            let _ = zone_coordinates(&table, "Europe/Paris");
+            let _ = nearest_zone(&table, 48.0, 2.0);
+        }
+        assert_eq!(parse_iso6709("-0000+00000"), Some((0.0, 0.0)));
+        assert_eq!(parse_iso6709("é+1"), None);
+    }
+
+    #[test]
     fn clocks_and_locations_parse_strictly() {
         assert_eq!(parse_clock("07:30"), Some(450));
         assert_eq!(parse_clock("24:00"), None);
@@ -594,8 +594,6 @@ mod tests {
         let now = crystal_sys::time::local_time().unwrap();
         let offset = utc_offset_minutes(&now);
         assert!((-14 * 60..=14 * 60).contains(&offset), "{offset}");
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 
     #[test]

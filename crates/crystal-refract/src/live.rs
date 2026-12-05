@@ -1902,7 +1902,7 @@ impl Refract {
                     continue;
                 }
                 let binding = match crystal_config::effective_shortcut(&c.shortcuts, act) {
-                    Some(combo) => combo.format(),
+                    Some(combo) => combo.to_string(),
                     None => "Off".into(),
                 };
                 rows.push(action_sub(

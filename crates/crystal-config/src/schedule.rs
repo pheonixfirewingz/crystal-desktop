@@ -3,7 +3,9 @@
 use crystal_sys::time::LocalTime;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::{error, fmt};
 
+use crate::calendar;
 use crate::{ConfigError, validate_wallpaper};
 
 /// Most scheduled wallpaper rules a configuration may hold.
@@ -63,7 +65,8 @@ impl Season {
         }
     }
 
-    pub const fn matches(self, month: u8, _day: u8) -> bool {
+    /// Whether `month` (1–12) falls in this meteorological season.
+    pub const fn matches(self, month: u8) -> bool {
         match self {
             Self::Spring => matches!(month, 3..=5),
             Self::Summer => matches!(month, 6..=8),
@@ -227,7 +230,7 @@ impl Holiday {
     }
 
     pub fn matches(self, year: i32, month: u8, day: u8, span: HolidaySpan) -> bool {
-        let today = days_from_civil(year, month, day);
+        let today = calendar::days_from_civil(year, u32::from(month), u32::from(day));
         match span {
             HolidaySpan::Day => {
                 let (h_month, h_day) = self.date(year);
@@ -237,7 +240,8 @@ impl Holiday {
                 // Check adjacent years so New Year (Jan 1) covers Dec 27–31 of the prior year.
                 for check_year in [year - 1, year, year + 1] {
                     let (h_month, h_day) = self.date(check_year);
-                    let target = days_from_civil(check_year, h_month, h_day);
+                    let target =
+                        calendar::days_from_civil(check_year, u32::from(h_month), u32::from(h_day));
                     if today >= target - 5 && today <= target + 1 {
                         return true;
                     }
@@ -250,8 +254,8 @@ impl Holiday {
             }
             HolidaySpan::MonthUntilDayAfter => {
                 let (h_month, h_day) = self.date(year);
-                let start = days_from_civil(year, h_month, 1);
-                let end = days_from_civil(year, h_month, h_day) + 1;
+                let start = calendar::days_from_civil(year, u32::from(h_month), 1);
+                let end = calendar::days_from_civil(year, u32::from(h_month), u32::from(h_day)) + 1;
                 today >= start && today <= end
             }
         }
@@ -311,7 +315,7 @@ impl WallpaperWindow {
             return false;
         }
         match self {
-            Self::Season(season) => season.matches(month, day),
+            Self::Season(season) => season.matches(month),
             Self::Holiday { holiday, span } => holiday.matches(now.year, month, day, span),
             Self::DateRange {
                 start_month,
@@ -328,6 +332,7 @@ impl WallpaperWindow {
         }
     }
 
+    /// A default human-readable name for a rule with this window.
     pub fn default_name(self) -> String {
         match self {
             Self::Season(season) => season.label().into(),
@@ -337,26 +342,17 @@ impl WallpaperWindow {
                 start_day,
                 end_month,
                 end_day,
-            } => {
-                if (start_month, start_day) == (end_month, end_day) {
-                    format_month_day(start_month, start_day)
-                } else {
-                    format!(
-                        "{} – {}",
-                        format_month_day(start_month, start_day),
-                        format_month_day(end_month, end_day)
-                    )
-                }
-            }
+            } => format_date_range(start_month, start_day, end_month, end_day),
             Self::TimeRange {
                 start_hour,
                 start_minute,
                 end_hour,
                 end_minute,
-            } => format!("{start_hour:02}:{start_minute:02} – {end_hour:02}:{end_minute:02}"),
+            } => format_time_range(start_hour, start_minute, end_hour, end_minute),
         }
     }
 
+    /// A short description of when this window is active.
     pub fn summary(self) -> String {
         match self {
             Self::Season(season) => season.summary().into(),
@@ -366,60 +362,52 @@ impl WallpaperWindow {
                 start_day,
                 end_month,
                 end_day,
-            } => {
-                if (start_month, start_day) == (end_month, end_day) {
-                    format_month_day(start_month, start_day)
-                } else {
-                    format!(
-                        "{} – {}",
-                        format_month_day(start_month, start_day),
-                        format_month_day(end_month, end_day)
-                    )
-                }
-            }
+            } => format_date_range(start_month, start_day, end_month, end_day),
             Self::TimeRange {
                 start_hour,
                 start_minute,
                 end_hour,
                 end_minute,
-            } => format!("{start_hour:02}:{start_minute:02} – {end_hour:02}:{end_minute:02}"),
+            } => format_time_range(start_hour, start_minute, end_hour, end_minute),
         }
     }
 
     /// Parses a CLI window specification such as `season:autumn`,
     /// `holiday:christmas`, `holiday:christmas:month_until_day_after`,
     /// `date:12-01..12-26`, or `time:20:00..06:00`.
-    pub fn parse_spec(spec: &str) -> Result<Self, &'static str> {
+    ///
+    /// # Errors
+    ///
+    /// [`ParseWindowError`] describing the expected syntax when `spec` is malformed.
+    pub fn parse_spec(spec: &str) -> Result<Self, ParseWindowError> {
         let spec = spec.trim();
-        let (kind, rest) = spec
-            .split_once(':')
-            .ok_or("rule spec must start with season:, holiday:, date:, or time:")?;
+        let (kind, rest) = spec.split_once(':').ok_or(ParseWindowError(
+            "rule spec must start with season:, holiday:, date:, or time:",
+        ))?;
         match kind.to_ascii_lowercase().as_str() {
             "season" => Season::parse(rest)
                 .map(Self::Season)
-                .ok_or("unknown season (expected spring, summer, autumn, or winter)"),
+                .ok_or(ParseWindowError(
+                    "unknown season (expected spring, summer, autumn, or winter)",
+                )),
             "holiday" => {
                 let (holiday_part, span) = match rest.split_once(':') {
                     Some((name, span_str)) => (
                         name,
-                        HolidaySpan::parse(span_str).ok_or(
-                            "unknown holiday span (expected day, week, month, or month_until_day_after)",
-                        )?,
+                        HolidaySpan::parse(span_str).ok_or(ParseWindowError("unknown holiday span (expected day, week, month, or month_until_day_after)"))?,
                     ),
                     None => (rest, HolidaySpan::default()),
                 };
                 Holiday::parse(holiday_part)
                     .map(|holiday| Self::Holiday { holiday, span })
-                    .ok_or(
-                        "unknown holiday (expected new_year, valentines, easter, halloween, thanksgiving, or christmas)",
-                    )
+                    .ok_or(ParseWindowError("unknown holiday (expected new_year, valentines, easter, halloween, thanksgiving, or christmas)"))
             }
             "date" => {
                 let (start, end) = split_range(rest).unwrap_or((rest, rest));
                 let (start_month, start_day) =
-                    parse_month_day(start).ok_or("date must use MM-DD format")?;
+                    parse_month_day(start).ok_or(ParseWindowError("date must use MM-DD format"))?;
                 let (end_month, end_day) =
-                    parse_month_day(end).ok_or("date must use MM-DD format")?;
+                    parse_month_day(end).ok_or(ParseWindowError("date must use MM-DD format"))?;
                 Ok(Self::DateRange {
                     start_month,
                     start_day,
@@ -428,12 +416,12 @@ impl WallpaperWindow {
                 })
             }
             "time" => {
-                let (start, end) =
-                    split_range(rest).ok_or("time range must use HH:MM..HH:MM format")?;
-                let (start_hour, start_minute) =
-                    parse_hour_minute(start).ok_or("time must use HH:MM format (00:00–23:59)")?;
-                let (end_hour, end_minute) =
-                    parse_hour_minute(end).ok_or("time must use HH:MM format (00:00–23:59)")?;
+                let (start, end) = split_range(rest)
+                    .ok_or(ParseWindowError("time range must use HH:MM..HH:MM format"))?;
+                let (start_hour, start_minute) = parse_hour_minute(start)
+                    .ok_or(ParseWindowError("time must use HH:MM format (00:00–23:59)"))?;
+                let (end_hour, end_minute) = parse_hour_minute(end)
+                    .ok_or(ParseWindowError("time must use HH:MM format (00:00–23:59)"))?;
                 Ok(Self::TimeRange {
                     start_hour,
                     start_minute,
@@ -441,23 +429,31 @@ impl WallpaperWindow {
                     end_minute,
                 })
             }
-            _ => Err("rule spec must start with season:, holiday:, date:, or time:"),
+            _ => Err(ParseWindowError(
+                "rule spec must start with season:, holiday:, date:, or time:",
+            )),
         }
     }
 
     /// Parses a user-entered custom date range such as `"Birthday, 07-14"` or
     /// `"Holiday Season, 12-01 to 12-26"` or `"12-01 to 12-26"`.
-    pub fn parse_date_dialog(input: &str) -> Result<(String, Self), &'static str> {
+    ///
+    /// # Errors
+    ///
+    /// [`ParseWindowError`] when `input` does not contain a valid `MM-DD` date or range.
+    pub fn parse_date_dialog(input: &str) -> Result<(String, Self), ParseWindowError> {
         let trimmed = input.trim();
         let (custom_name, range_part) = match trimmed.split_once(',') {
             Some((name, rest)) => (Some(name.trim()), rest.trim()),
             None => (None, trimmed),
         };
         let (start, end) = split_range(range_part).unwrap_or((range_part, range_part));
-        let (start_month, start_day) = parse_month_day(start)
-            .ok_or("Enter MM-DD or Name, MM-DD to MM-DD (e.g. 12-01 to 12-26).")?;
-        let (end_month, end_day) = parse_month_day(end)
-            .ok_or("Enter MM-DD or Name, MM-DD to MM-DD (e.g. 12-01 to 12-26).")?;
+        let (start_month, start_day) = parse_month_day(start).ok_or(ParseWindowError(
+            "Enter MM-DD or Name, MM-DD to MM-DD (e.g. 12-01 to 12-26).",
+        ))?;
+        let (end_month, end_day) = parse_month_day(end).ok_or(ParseWindowError(
+            "Enter MM-DD or Name, MM-DD to MM-DD (e.g. 12-01 to 12-26).",
+        ))?;
         let window = Self::DateRange {
             start_month,
             start_day,
@@ -472,18 +468,25 @@ impl WallpaperWindow {
 
     /// Parses a user-entered custom time range such as `"Night, 20:00 to 06:00"`
     /// or `"20:00 to 06:00"`.
-    pub fn parse_time_dialog(input: &str) -> Result<(String, Self), &'static str> {
+    ///
+    /// # Errors
+    ///
+    /// [`ParseWindowError`] when `input` does not contain a valid `HH:MM` time range.
+    pub fn parse_time_dialog(input: &str) -> Result<(String, Self), ParseWindowError> {
         let trimmed = input.trim();
         let (custom_name, range_part) = match trimmed.split_once(',') {
             Some((name, rest)) => (Some(name.trim()), rest.trim()),
             None => (None, trimmed),
         };
-        let (start, end) = split_range(range_part)
-            .ok_or("Enter HH:MM to HH:MM or Name, HH:MM to HH:MM (e.g. Night, 20:00 to 06:00).")?;
-        let (start_hour, start_minute) =
-            parse_hour_minute(start).ok_or("Use 24-hour HH:MM times from 00:00 to 23:59.")?;
-        let (end_hour, end_minute) =
-            parse_hour_minute(end).ok_or("Use 24-hour HH:MM times from 00:00 to 23:59.")?;
+        let (start, end) = split_range(range_part).ok_or(ParseWindowError(
+            "Enter HH:MM to HH:MM or Name, HH:MM to HH:MM (e.g. Night, 20:00 to 06:00).",
+        ))?;
+        let (start_hour, start_minute) = parse_hour_minute(start).ok_or(ParseWindowError(
+            "Use 24-hour HH:MM times from 00:00 to 23:59.",
+        ))?;
+        let (end_hour, end_minute) = parse_hour_minute(end).ok_or(ParseWindowError(
+            "Use 24-hour HH:MM times from 00:00 to 23:59.",
+        ))?;
         let window = Self::TimeRange {
             start_hour,
             start_minute,
@@ -496,6 +499,19 @@ impl WallpaperWindow {
         Ok((name, window))
     }
 }
+
+/// Why a wallpaper window specification or dialog entry did not parse. The
+/// message is a sentence for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseWindowError(&'static str);
+
+impl fmt::Display for ParseWindowError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl error::Error for ParseWindowError {}
 
 /// One scheduled wallpaper override.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -832,6 +848,22 @@ fn format_month_day(month: u8, day: u8) -> String {
     format!("{name} {day}")
 }
 
+fn format_date_range(start_month: u8, start_day: u8, end_month: u8, end_day: u8) -> String {
+    if (start_month, start_day) == (end_month, end_day) {
+        format_month_day(start_month, start_day)
+    } else {
+        format!(
+            "{} – {}",
+            format_month_day(start_month, start_day),
+            format_month_day(end_month, end_day)
+        )
+    }
+}
+
+fn format_time_range(start_hour: u8, start_minute: u8, end_hour: u8, end_minute: u8) -> String {
+    format!("{start_hour:02}:{start_minute:02} – {end_hour:02}:{end_minute:02}")
+}
+
 const fn date_in_range(
     month: u8,
     day: u8,
@@ -872,17 +904,6 @@ const fn time_in_range(
         // Wraps across midnight (e.g. 20:00 -> 06:00).
         now >= start || now < end
     }
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
-const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let y = year as i64 - if month <= 2 { 1 } else { 0 };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = month as i64;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// Meeus/Jones/Butcher Gregorian Easter Sunday `(month, day)`.
@@ -940,11 +961,11 @@ mod tests {
                 .collect();
             assert_eq!(matching.len(), 1, "month {month}");
         }
-        assert!(Season::Winter.matches(12, 1));
-        assert!(Season::Winter.matches(2, 29));
-        assert!(Season::Spring.matches(3, 1));
-        assert!(Season::Summer.matches(7, 15));
-        assert!(Season::Autumn.matches(11, 23));
+        assert!(Season::Winter.matches(12));
+        assert!(Season::Winter.matches(2));
+        assert!(Season::Spring.matches(3));
+        assert!(Season::Summer.matches(7));
+        assert!(Season::Autumn.matches(11));
     }
 
     #[test]
