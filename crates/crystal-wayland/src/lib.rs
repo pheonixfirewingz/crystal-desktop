@@ -1,4 +1,6 @@
-//! Wayland wire primitives used for both client and server roles.
+//! Wayland wire primitives used for both client and server roles: frame
+//! decoding and encoding, argument marshalling, and [`Connection`], a Unix
+//! socket that carries frames and descriptors.
 
 pub mod a11y;
 
@@ -11,11 +13,17 @@ use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::net::UnixStream;
 use crystal_sys::poll::PollFd;
 
-/// Bytes read per `recvmsg`. Messages larger than this arrive in fragments
-/// that the decoder reassembles, so the buffer only bounds syscall batching.
+/// Least free room offered to each `recvmsg`. Messages larger than this
+/// arrive in fragments that the decoder reassembles, so it only bounds
+/// syscall batching.
 const RECEIVE_CHUNK: usize = 16 * 1024;
+/// Receive buffer kept once drained. A burst of large messages grows it
+/// past this, and it is freed when the burst has been decoded.
+const RETAINED_BUFFER: usize = 4 * RECEIVE_CHUNK;
 
+/// Bytes in a frame header: sender id, then size and opcode.
 pub const HEADER_LEN: usize = 8;
+/// Largest frame, header included: the size field is 16 bits.
 pub const MAX_MESSAGE_LEN: usize = u16::MAX as usize;
 /// Descriptors a peer may have queued ahead of the messages that consume
 /// them. A peer that attaches descriptors to requests that take none would
@@ -24,9 +32,14 @@ pub const MAX_QUEUED_FDS: usize = 256;
 static TRACE_OUTER: AtomicBool = AtomicBool::new(false);
 static TRACE_INNER: AtomicBool = AtomicBool::new(false);
 
+/// Traces every frame on host-facing connections to stderr. The
+/// `CRYSTAL_TRACE_OUTER` environment variable does the same.
 pub fn set_outer_trace(enabled: bool) {
     TRACE_OUTER.store(enabled, Ordering::Relaxed);
 }
+
+/// Traces every frame on client connections to stderr. The
+/// `CRYSTAL_TRACE_INNER` environment variable does the same.
 pub fn set_inner_trace(enabled: bool) {
     TRACE_INNER.store(enabled, Ordering::Relaxed);
 }
@@ -39,48 +52,101 @@ fn inner_trace_enabled() -> bool {
     TRACE_INNER.load(Ordering::Relaxed) || std::env::var_os("CRYSTAL_TRACE_INNER").is_some()
 }
 
+/// One decoded frame.
 #[derive(Debug)]
 pub struct Message {
+    /// The object the request or event is sent on.
     pub sender_id: u32,
     pub opcode: u16,
+    /// The arguments, without the header.
     pub body: Vec<u8>,
+    /// The descriptors the protocol says this message carries, in order.
     pub fds: Vec<OwnedFd>,
 }
 
+/// A frame or descriptor queue that breaks the wire format's rules. The
+/// connection cannot recover from any of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
+    /// A frame size below [`HEADER_LEN`] or above [`MAX_MESSAGE_LEN`].
     InvalidSize(usize),
+    /// A frame size that is not a multiple of 4.
     UnalignedSize(usize),
+    /// More than [`MAX_QUEUED_FDS`] descriptors queued, or a message
+    /// expecting more than the decoder allows per message.
     TooManyFds,
 }
 
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::InvalidSize(size) => write!(f, "invalid Wayland message size {size}"),
+            Self::UnalignedSize(size) => {
+                write!(f, "Wayland message size {size} is not a multiple of 4")
+            }
+            Self::TooManyFds => f.write_str("too many Wayland file descriptors"),
+        }
     }
 }
+
 impl std::error::Error for WireError {}
 
+/// A frame header.
+#[derive(Clone, Copy)]
+struct Header {
+    sender: u32,
+    opcode: u16,
+    /// The whole frame, header included.
+    size: usize,
+}
+
+/// Reassembles frames from a byte stream and its descriptors.
+///
+/// Received bytes stay where they landed until a whole frame is decoded,
+/// so decoding never moves the bytes behind it.
+#[derive(Debug)]
 pub struct Decoder {
-    bytes: Vec<u8>,
+    /// `buffer[start..end]` is received but not decoded; the bytes past
+    /// `end` are room for the next read.
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
     fds: VecDeque<OwnedFd>,
     max_fds_per_message: usize,
 }
 
 impl Decoder {
+    /// A decoder that rejects messages expecting more than
+    /// `max_fds_per_message` descriptors.
+    #[must_use]
     pub fn new(max_fds_per_message: usize) -> Self {
         Self {
-            bytes: Vec::new(),
+            buffer: Vec::new(),
+            start: 0,
+            end: 0,
             fds: VecDeque::new(),
             max_fds_per_message,
         }
     }
+
+    /// Queues received bytes and the descriptors that came with them.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::TooManyFds`] when more than [`MAX_QUEUED_FDS`]
+    /// descriptors would be queued. They are all closed, and the
+    /// connection is unusable afterwards.
     pub fn push(
         &mut self,
         bytes: &[u8],
         fds: impl IntoIterator<Item = OwnedFd>,
     ) -> Result<(), WireError> {
-        self.bytes.extend_from_slice(bytes);
+        self.spare(bytes.len())[..bytes.len()].copy_from_slice(bytes);
+        self.end += bytes.len();
+        self.queue_fds(fds)
+    }
+
+    fn queue_fds(&mut self, fds: impl IntoIterator<Item = OwnedFd>) -> Result<(), WireError> {
         self.fds.extend(fds);
         if self.fds.len() > MAX_QUEUED_FDS {
             // Close them now; the connection is unusable after this error.
@@ -90,12 +156,34 @@ impl Decoder {
         Ok(())
     }
 
-    pub fn peek_header(&self) -> Result<Option<(u32, u16)>, WireError> {
-        if self.bytes.len() < HEADER_LEN {
-            return Ok(None);
+    /// Room for at least `len` bytes after the undecoded ones. The
+    /// undecoded bytes move to the front only when that avoids growing.
+    fn spare(&mut self, len: usize) -> &mut [u8] {
+        if self.buffer.len() - self.end < len {
+            if self.start > 0 {
+                self.buffer.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            if self.buffer.len() - self.end < len {
+                self.buffer.resize(self.end + len, 0);
+            }
         }
-        let sender = u32::from_ne_bytes(self.bytes[0..4].try_into().unwrap());
-        let word = u32::from_ne_bytes(self.bytes[4..8].try_into().unwrap());
+        &mut self.buffer[self.end..]
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.buffer[self.start..self.end]
+    }
+
+    fn header(&self) -> Result<Option<Header>, WireError> {
+        let Some((sender, rest)) = self.pending().split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let Some(word) = rest.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let word = u32::from_ne_bytes(*word);
         let size = (word >> 16) as usize;
         if !(HEADER_LEN..=MAX_MESSAGE_LEN).contains(&size) {
             return Err(WireError::InvalidSize(size));
@@ -103,55 +191,76 @@ impl Decoder {
         if size & 3 != 0 {
             return Err(WireError::UnalignedSize(size));
         }
-        Ok(Some((sender, word as u16)))
+        Ok(Some(Header {
+            sender: u32::from_ne_bytes(*sender),
+            // The low half of the word.
+            opcode: word as u16,
+            size,
+        }))
+    }
+
+    /// The sender and opcode of the next frame, once its header is here.
+    ///
+    /// # Errors
+    ///
+    /// A [`WireError`] when the header announces an invalid size.
+    pub fn peek_header(&self) -> Result<Option<(u32, u16)>, WireError> {
+        Ok(self.header()?.map(|header| (header.sender, header.opcode)))
     }
 
     /// Reports whether the buffered bytes and descriptors hold one complete
     /// frame of the header's size.
+    #[must_use]
     pub fn complete(&self, expected_fds: usize) -> bool {
-        self.bytes.len() >= HEADER_LEN
-            && self.bytes.len()
-                >= (u32::from_ne_bytes(self.bytes[4..8].try_into().unwrap()) >> 16) as usize
+        matches!(self.header(), Ok(Some(header)) if self.pending().len() >= header.size)
             && self.fds.len() >= expected_fds
     }
 
-    /// Decodes one complete frame. `expected_fds` comes from protocol metadata.
+    /// Decodes one complete frame. `expected_fds` comes from protocol
+    /// metadata. `Ok(None)` means the frame or its descriptors have not
+    /// all arrived yet.
+    ///
+    /// # Errors
+    ///
+    /// A [`WireError`] when the header announces an invalid size or the
+    /// message expects more descriptors than this decoder allows.
     pub fn next(&mut self, expected_fds: usize) -> Result<Option<Message>, WireError> {
-        if self.bytes.len() < HEADER_LEN {
+        let Some(header) = self.header()? else {
             return Ok(None);
-        }
-        let sender_id = u32::from_ne_bytes(self.bytes[0..4].try_into().unwrap());
-        let word = u32::from_ne_bytes(self.bytes[4..8].try_into().unwrap());
-        let opcode = word as u16;
-        let size = (word >> 16) as usize;
-        if !(HEADER_LEN..=MAX_MESSAGE_LEN).contains(&size) {
-            return Err(WireError::InvalidSize(size));
-        }
-        if size & 3 != 0 {
-            return Err(WireError::UnalignedSize(size));
-        }
+        };
         if expected_fds > self.max_fds_per_message {
             return Err(WireError::TooManyFds);
         }
-        if self.bytes.len() < size || self.fds.len() < expected_fds {
+        if self.pending().len() < header.size || self.fds.len() < expected_fds {
             return Ok(None);
         }
-        let body = self.bytes[HEADER_LEN..size].to_vec();
-        self.bytes.drain(..size);
-        if self.bytes.is_empty() && self.bytes.capacity() > 4 * RECEIVE_CHUNK {
-            // Return memory after a burst of large requests.
-            self.bytes = Vec::new();
+        let frame = self.start..self.start + header.size;
+        let body = self.buffer[frame.start + HEADER_LEN..frame.end].to_vec();
+        self.start = frame.end;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+            if self.buffer.len() > RETAINED_BUFFER {
+                // Return memory after a burst of large requests.
+                self.buffer = Vec::new();
+            }
         }
         let fds = self.fds.drain(..expected_fds).collect();
         Ok(Some(Message {
-            sender_id,
-            opcode,
+            sender_id: header.sender,
+            opcode: header.opcode,
             body,
             fds,
         }))
     }
 }
 
+/// One frame: the header for `sender_id` and `opcode`, then `body`.
+///
+/// # Errors
+///
+/// A [`WireError`] when the frame would be larger than
+/// [`MAX_MESSAGE_LEN`] or `body` is not a multiple of 4 bytes long.
 pub fn encode(sender_id: u32, opcode: u16, body: &[u8]) -> Result<Vec<u8>, WireError> {
     let size = HEADER_LEN + body.len();
     if size > MAX_MESSAGE_LEN {
@@ -160,120 +269,190 @@ pub fn encode(sender_id: u32, opcode: u16, body: &[u8]) -> Result<Vec<u8>, WireE
     if size & 3 != 0 {
         return Err(WireError::UnalignedSize(size));
     }
+    // Fits: `size` is at most `MAX_MESSAGE_LEN`.
+    let size_word = (size as u32) << 16;
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&sender_id.to_ne_bytes());
-    out.extend_from_slice(&(((size as u32) << 16) | opcode as u32).to_ne_bytes());
+    out.extend_from_slice(&(size_word | u32::from(opcode)).to_ne_bytes());
     out.extend_from_slice(body);
     Ok(out)
 }
 
-#[derive(Default)]
+/// A wire length field. Anything that does not fit is far past
+/// [`MAX_MESSAGE_LEN`], so [`encode`] rejects the frame anyway.
+fn length_field(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// Builds a message body argument by argument, in protocol order.
+#[derive(Debug, Clone, Default)]
 pub struct Arguments(Vec<u8>);
 
 impl Arguments {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// A `uint` argument; also the encoding of `object`, `new_id`, `enum`,
+    /// and `fixed` (pass its raw bits).
+    #[must_use]
     pub fn uint(mut self, value: u32) -> Self {
         self.0.extend(value.to_ne_bytes());
         self
     }
+
+    #[must_use]
     pub fn int(self, value: i32) -> Self {
-        self.uint(value as u32)
+        self.uint(value.cast_unsigned())
     }
+
+    #[must_use]
     pub fn object(self, id: u32) -> Self {
         self.uint(id)
     }
+
+    #[must_use]
     pub fn new_id(self, id: u32) -> Self {
         self.uint(id)
     }
+
+    /// A non-null `string`: length with terminator, bytes, NUL, padding.
+    #[must_use]
     pub fn string(mut self, value: &str) -> Self {
-        let len = value.len() + 1;
-        self.0.extend((len as u32).to_ne_bytes());
+        self.0.extend(length_field(value.len() + 1).to_ne_bytes());
         self.0.extend(value.as_bytes());
         self.0.push(0);
-        while self.0.len() & 3 != 0 {
-            self.0.push(0);
-        }
+        self.pad();
         self
     }
+
+    /// A nullable `string`: `None` is the zero length.
+    #[must_use]
     pub fn optional_string(self, value: Option<&str>) -> Self {
         match value {
             Some(value) => self.string(value),
             None => self.uint(0),
         }
     }
+
+    #[must_use]
     pub fn array(mut self, value: &[u8]) -> Self {
-        self.0.extend((value.len() as u32).to_ne_bytes());
+        self.0.extend(length_field(value.len()).to_ne_bytes());
         self.0.extend(value);
-        while self.0.len() & 3 != 0 {
-            self.0.push(0);
-        }
+        self.pad();
         self
     }
+
+    fn pad(&mut self) {
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+    }
+
+    /// The encoded body.
+    #[must_use]
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
 }
 
+/// Reads a message body argument by argument, in protocol order.
+///
+/// Every method fails with [`io::ErrorKind::InvalidData`] when the body
+/// ends early or holds a malformed argument.
+#[derive(Debug, Clone)]
 pub struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
+
 impl<'a> Reader<'a> {
+    #[must_use]
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
+
+    /// The next `len` bytes, then the cursor moves to the next 4-byte
+    /// boundary.
+    fn take(&mut self, len: usize, short: &'static str) -> io::Result<&'a [u8]> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, short))?;
+        let bytes = &self.bytes[self.offset..end];
+        self.offset = end.next_multiple_of(4);
+        Ok(bytes)
+    }
+
+    /// A `uint`, `object`, `new_id`, `enum`, or raw `fixed` argument.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidData`] when fewer than 4 bytes are left.
     pub fn uint(&mut self) -> io::Result<u32> {
-        let bytes = self
-            .bytes
-            .get(self.offset..self.offset + 4)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short Wayland argument"))?;
-        self.offset += 4;
-        Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+        let bytes = self.take(4, "short Wayland argument")?;
+        let word = bytes.first_chunk::<4>().copied().unwrap_or_default();
+        Ok(u32::from_ne_bytes(word))
     }
+
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidData`] when fewer than 4 bytes are left.
     pub fn int(&mut self) -> io::Result<i32> {
-        Ok(self.uint()? as i32)
+        Ok(self.uint()?.cast_signed())
     }
+
+    /// A `string`; a null string reads as `""`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidData`] when the string is cut short, lacks
+    /// its terminator, or is not UTF-8.
     pub fn string(&mut self) -> io::Result<&'a str> {
         let len = self.uint()? as usize;
         if len == 0 {
             return Ok("");
         }
-        let bytes = self
-            .bytes
-            .get(self.offset..self.offset + len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short Wayland string"))?;
-        if bytes.last() != Some(&0) {
+        let bytes = self.take(len, "short Wayland string")?;
+        let Some((0, text)) = bytes.split_last() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unterminated Wayland string",
             ));
-        }
-        self.offset = (self.offset + len + 3) & !3;
-        std::str::from_utf8(&bytes[..len - 1])
+        };
+        std::str::from_utf8(text)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 Wayland string"))
     }
+
+    /// An `array`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidData`] when the array is cut short.
     pub fn array(&mut self) -> io::Result<&'a [u8]> {
         let len = self.uint()? as usize;
-        let bytes = self
-            .bytes
-            .get(self.offset..self.offset + len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short Wayland array"))?;
-        self.offset = (self.offset + len + 3) & !3;
-        Ok(bytes)
+        self.take(len, "short Wayland array")
     }
 }
 
+/// A Wayland socket: sends frames, and receives them with the descriptors
+/// the protocol says each carries.
+#[derive(Debug)]
 pub struct Connection {
     stream: UnixStream,
     decoder: Decoder,
-    scratch: Vec<u8>,
+    /// Descriptors each `(object, opcode)` carries; absent means none.
     fd_events: HashMap<(u32, u16), usize>,
     trace_role: Option<String>,
     interfaces: HashMap<u32, &'static str>,
 }
+
 impl Connection {
+    /// Connects to the compositor socket at `path`.
+    ///
+    /// # Errors
+    ///
+    /// The error from connecting the socket.
     pub fn connect(path: &std::path::Path) -> io::Result<Self> {
         let mut connection = Self::from_stream(UnixStream::connect(path)?)?;
         if outer_trace_enabled() {
@@ -281,54 +460,89 @@ impl Connection {
         }
         Ok(connection)
     }
+
+    /// Wraps a connected socket.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today; the `Result` is kept for API stability.
     pub fn from_stream(stream: UnixStream) -> io::Result<Self> {
         Ok(Self {
             stream,
             decoder: Decoder::new(8),
-            scratch: Vec::new(),
             fd_events: HashMap::new(),
             trace_role: inner_trace_enabled().then(|| "inner".into()),
             interfaces: HashMap::new(),
         })
     }
+
+    /// Traces this connection's frames to stderr, labelled `role`.
     pub fn set_trace_role(&mut self, role: impl Into<String>) {
         self.trace_role = Some(role.into());
     }
+
     /// Marks this connection as the host-facing connection. This also clears
     /// an inherited inner trace setting when only inner tracing was requested.
     pub fn mark_outer(&mut self) {
         self.trace_role = outer_trace_enabled().then(|| "outer".into());
     }
+
+    /// Marks this connection as the compositor's connection to client
+    /// `client_id`, for tracing.
     pub fn mark_inner(&mut self, client_id: u64) {
         self.trace_role = inner_trace_enabled().then(|| format!("inner client={client_id}"));
     }
+
+    /// Names `object`'s interface in trace output.
     pub fn register_interface(&mut self, object: u32, interface: &'static str) {
         self.interfaces.insert(object, interface);
     }
+
+    /// Forgets a destroyed object's interface and descriptor counts.
     pub fn unregister_interface(&mut self, object: u32) {
         self.interfaces.remove(&object);
         self.fd_events.retain(|&(id, _), _| id != object);
     }
+
+    /// Declares that messages with `opcode` from `object` carry `count`
+    /// descriptors.
     pub fn register_fd_event(&mut self, object: u32, opcode: u16, count: usize) {
         self.fd_events.insert((object, opcode), count);
     }
+
+    /// # Errors
+    ///
+    /// The error from `setsockopt`.
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(timeout)
     }
+
+    /// # Errors
+    ///
+    /// The error from `fcntl`.
     pub fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
         self.stream.set_nonblocking(enabled)
     }
+
+    /// Sends one message without descriptors.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Other`] wrapping a [`WireError`] when the frame is
+    /// invalid, the error from `sendmsg`, or [`io::ErrorKind::WriteZero`]
+    /// when it sends only part of the frame.
     pub fn send(&mut self, sender: u32, opcode: u16, args: Arguments) -> io::Result<()> {
         let bytes = encode(sender, opcode, &args.finish()).map_err(io::Error::other)?;
-        if let Some(role) = self.trace_role.as_deref() {
-            eprintln!(
-                "{role} -> object={sender} interface={} opcode={opcode} bytes={} fds=0",
-                self.interfaces.get(&sender).copied().unwrap_or("unknown"),
-                bytes.len()
-            );
-        }
-        crystal_send_plain(&self.stream, &bytes)
+        self.trace_send(sender, opcode, bytes.len(), 0);
+        let sent = crystal_sys::net::send(&self.stream, &bytes)?;
+        check_complete(sent, bytes.len())
     }
+
+    /// Sends one message carrying `fd`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Connection::send`].
     pub fn send_fd(
         &mut self,
         sender: u32,
@@ -337,17 +551,33 @@ impl Connection {
         fd: BorrowedFd<'_>,
     ) -> io::Result<()> {
         let bytes = encode(sender, opcode, &args.finish()).map_err(io::Error::other)?;
+        self.trace_send(sender, opcode, bytes.len(), 1);
+        let sent = crystal_sys::net::send_with_fd(&self.stream, &bytes, fd)?;
+        check_complete(sent, bytes.len())
+    }
+
+    fn interface(&self, object: u32) -> &'static str {
+        self.interfaces.get(&object).copied().unwrap_or("unknown")
+    }
+
+    fn trace_send(&self, sender: u32, opcode: u16, bytes: usize, fds: usize) {
         if let Some(role) = self.trace_role.as_deref() {
             eprintln!(
-                "{role} -> object={sender} interface={} opcode={opcode} bytes={} fds=1",
-                self.interfaces.get(&sender).copied().unwrap_or("unknown"),
-                bytes.len()
+                "{role} -> object={sender} interface={} opcode={opcode} bytes={bytes} fds={fds}",
+                self.interface(sender),
             );
         }
-        crystal_send_fd(&self.stream, &bytes, fd)
     }
+
     /// Receives one message, blocking (or failing with `WouldBlock` on a
     /// nonblocking socket) until a complete frame is available.
+    ///
+    /// # Errors
+    ///
+    /// The error from `recvmsg`; [`io::ErrorKind::UnexpectedEof`] when the
+    /// peer closed; [`io::ErrorKind::InvalidData`] for truncated ancillary
+    /// data or too many queued descriptors; [`io::ErrorKind::Other`]
+    /// wrapping a [`WireError`] for an invalid frame.
     pub fn receive(&mut self) -> io::Result<Message> {
         loop {
             if let Some(message) = self.decode_buffered()? {
@@ -359,6 +589,11 @@ impl Connection {
 
     /// Returns a message only if one is already available without sleeping:
     /// a buffered frame, or data the socket reports readable right now.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Connection::receive`], except that `WouldBlock` is
+    /// `Ok(None)`.
     pub fn try_receive(&mut self) -> io::Result<Option<Message>> {
         loop {
             if let Some(message) = self.decode_buffered()? {
@@ -378,23 +613,25 @@ impl Connection {
 
     /// Reports whether a complete frame is already buffered, in which case
     /// the caller must dispatch it instead of sleeping on the socket.
+    #[must_use]
     pub fn has_buffered_message(&self) -> bool {
         match self.decoder.peek_header() {
-            Ok(Some(key)) => {
-                let expected = self.fd_events.get(&key).copied().unwrap_or(0);
-                self.decoder.complete(expected)
-            }
+            Ok(Some(key)) => self.decoder.complete(self.expected_fds(key)),
             Ok(None) => false,
             // Let the next receive surface the protocol error.
             Err(_) => true,
         }
     }
 
+    fn expected_fds(&self, key: (u32, u16)) -> usize {
+        self.fd_events.get(&key).copied().unwrap_or(0)
+    }
+
     fn decode_buffered(&mut self) -> io::Result<Option<Message>> {
         let Some(key) = self.decoder.peek_header().map_err(io::Error::other)? else {
             return Ok(None);
         };
-        let expected = self.fd_events.get(&key).copied().unwrap_or(0);
+        let expected = self.expected_fds(key);
         let Some(message) = self.decoder.next(expected).map_err(io::Error::other)? else {
             return Ok(None);
         };
@@ -402,10 +639,7 @@ impl Connection {
             eprintln!(
                 "{role} <- object={} interface={} opcode={} bytes={} fds={}",
                 message.sender_id,
-                self.interfaces
-                    .get(&message.sender_id)
-                    .copied()
-                    .unwrap_or("unknown"),
+                self.interface(message.sender_id),
                 message.opcode,
                 message.body.len() + HEADER_LEN,
                 message.fds.len()
@@ -414,12 +648,11 @@ impl Connection {
         Ok(Some(message))
     }
 
+    /// Reads once from the socket straight into the decoder's buffer.
     fn fill(&mut self) -> io::Result<()> {
-        if self.scratch.len() != RECEIVE_CHUNK {
-            self.scratch.resize(RECEIVE_CHUNK, 0);
-        }
         let mut fds = Vec::new();
-        let received = crystal_sys::net::recv_with_fds(&self.stream, &mut self.scratch, &mut fds)?;
+        let spare = self.decoder.spare(RECEIVE_CHUNK);
+        let received = crystal_sys::net::recv_with_fds(&self.stream, spare, &mut fds)?;
         if received.bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -432,8 +665,9 @@ impl Connection {
                 "truncated Wayland ancillary data",
             ));
         }
+        self.decoder.end += received.bytes;
         self.decoder
-            .push(&self.scratch[..received.bytes], fds)
+            .queue_fds(fds)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
@@ -444,24 +678,14 @@ impl AsFd for Connection {
     }
 }
 
-fn crystal_send_plain(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
-    let sent = crystal_sys::net::send(stream, bytes)?;
-    check_complete(sent, bytes.len())
-}
-
-fn crystal_send_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
-    let sent = crystal_sys::net::send_with_fd(stream, bytes, fd)?;
-    check_complete(sent, bytes.len())
-}
-
 fn check_complete(sent: usize, expected: usize) -> io::Result<()> {
-    if sent != expected {
+    if sent == expected {
+        Ok(())
+    } else {
         Err(io::Error::new(
             io::ErrorKind::WriteZero,
             "partial Wayland sendmsg",
         ))
-    } else {
-        Ok(())
     }
 }
 
@@ -518,6 +742,94 @@ mod tests {
         let extra = OwnedFd::from(file.try_clone().unwrap());
         assert_eq!(decoder.push(&[], [extra]), Err(WireError::TooManyFds));
         assert!(decoder.fds.is_empty());
+    }
+
+    #[test]
+    fn many_frames_in_one_read_decode_in_order_without_moving() {
+        let mut wire = Vec::new();
+        for sender in 0..100u32 {
+            wire.extend(encode(sender, 1, &sender.to_ne_bytes()).unwrap());
+        }
+        let mut decoder = Decoder::new(0);
+        decoder.push(&wire, []).unwrap();
+        let buffer = decoder.buffer.as_ptr();
+        for sender in 0..100u32 {
+            let message = decoder.next(0).unwrap().unwrap();
+            assert_eq!(message.sender_id, sender);
+            assert_eq!(message.body, sender.to_ne_bytes());
+        }
+        assert!(decoder.next(0).unwrap().is_none());
+        assert_eq!((decoder.start, decoder.end), (0, 0));
+        assert_eq!(decoder.buffer.as_ptr(), buffer, "a small buffer is kept");
+    }
+
+    #[test]
+    fn partial_frame_moves_to_the_front_only_when_room_runs_out() {
+        let first = encode(1, 0, &[0; 8]).unwrap();
+        let second = encode(2, 0, &[7; 4]).unwrap();
+        let mut decoder = Decoder::new(0);
+        decoder.push(&first, []).unwrap();
+        decoder.push(&second[..6], []).unwrap();
+        assert_eq!(decoder.next(0).unwrap().unwrap().sender_id, 1);
+        assert_eq!(decoder.start, first.len());
+        // More than the spare room left: the partial frame moves first.
+        decoder.spare(decoder.buffer.len());
+        assert_eq!((decoder.start, decoder.end), (0, 6));
+        decoder.push(&second[6..], []).unwrap();
+        let message = decoder.next(0).unwrap().unwrap();
+        assert_eq!((message.sender_id, message.body), (2, vec![7; 4]));
+    }
+
+    #[test]
+    fn large_frames_cross_reads_and_the_burst_buffer_is_freed() {
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut sender = Connection::from_stream(left).unwrap();
+        let mut receiver = Connection::from_stream(right).unwrap();
+        let payload = vec![5u8; MAX_MESSAGE_LEN - HEADER_LEN - 4 - 3];
+        let writer = std::thread::spawn(move || {
+            for _ in 0..3 {
+                sender.send(9, 2, Arguments::new().array(&payload)).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            let message = receiver.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            assert_eq!(
+                reader.array().unwrap().len(),
+                MAX_MESSAGE_LEN - HEADER_LEN - 4 - 3
+            );
+        }
+        writer.join().unwrap();
+        assert!(receiver.decoder.buffer.len() <= RETAINED_BUFFER);
+    }
+
+    #[test]
+    fn hostile_lengths_are_errors() {
+        for len in [u32::MAX, u32::MAX - 2, 5] {
+            let body = Arguments::new().uint(len).finish();
+            assert_eq!(
+                Reader::new(&body).string().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                Reader::new(&body).array().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let unterminated = Arguments::new().uint(4).uint(0x6161_6161).finish();
+        assert!(Reader::new(&unterminated).string().is_err());
+    }
+
+    #[test]
+    fn wire_errors_read_as_sentences() {
+        assert_eq!(
+            WireError::UnalignedSize(9).to_string(),
+            "Wayland message size 9 is not a multiple of 4"
+        );
+        assert_eq!(
+            encode(1, 0, &vec![0; MAX_MESSAGE_LEN]),
+            Err(WireError::InvalidSize(MAX_MESSAGE_LEN + HEADER_LEN))
+        );
     }
 
     #[test]
