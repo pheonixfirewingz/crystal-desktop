@@ -89,7 +89,9 @@ pub enum Msg {
 /// The prompt: one question, answered by Allow or Deny.
 pub struct Prompt {
     pub request: Request,
+    /// The part of the screen to capture (screenshots only).
     pub area: Area,
+    /// Seconds to wait before the capture (screenshots only).
     pub delay: u32,
     pub allowed: bool,
 }
@@ -239,6 +241,15 @@ pub enum Mode {
     Annotate,
 }
 
+/// Where the editor's image goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Copied or saved from the editor itself (the Print key).
+    Local,
+    /// Handed back to the caller (the portal).
+    Caller,
+}
+
 /// What the editor ended with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Outcome {
@@ -276,8 +287,8 @@ pub struct Editor {
     tool: Tool,
     viewport: Size,
     preview: Option<Arc<Thumbnail>>,
-    /// Whether Copy and Save are offered (the Print key) or Done (portal).
-    keep_locally: bool,
+    /// Copy and Save are offered (`Local`), or Share (`Caller`).
+    delivery: Delivery,
     status: Option<String>,
     pub outcome: Outcome,
 }
@@ -288,7 +299,7 @@ impl Editor {
         mode: Mode,
         windows: Vec<Window>,
         output_scale: f32,
-        keep_locally: bool,
+        delivery: Delivery,
     ) -> Self {
         let crop = (mode == Mode::Annotate).then_some((0, 0, frame.width, frame.height));
         Self {
@@ -303,7 +314,7 @@ impl Editor {
             tool: Tool::Pen,
             viewport: Size::new(1024.0, 700.0),
             preview: None,
-            keep_locally,
+            delivery,
             status: None,
             outcome: Outcome::Cancelled,
         }
@@ -501,7 +512,7 @@ impl App for Editor {
                 Msg::Tool(Tool::Box),
             ));
             bar.push(pill_button(None, "Undo", false, Msg::Undo));
-            if self.keep_locally {
+            if self.delivery == Delivery::Local {
                 bar.push(Node::button(Button::new("Copy").on_click(Msg::Copy)));
                 bar.push(Node::button(
                     Button::new("Save").primary().on_click(Msg::Save),
@@ -513,7 +524,11 @@ impl App for Editor {
             }
         }
         bar.push(Node::button(
-            Button::new(if self.keep_locally { "Close" } else { "Cancel" }).on_click(Msg::Cancel),
+            Button::new(match self.delivery {
+                Delivery::Local => "Close",
+                Delivery::Caller => "Cancel",
+            })
+            .on_click(Msg::Cancel),
         ));
         let (_, _, w, h) = self.shown();
         let fit = self.fit();
@@ -639,7 +654,7 @@ impl App for Editor {
         }
         match key.key {
             Key::Escape => Some(self.update(Msg::Cancel, cx)),
-            Key::Enter if self.mode == Mode::Annotate && !self.keep_locally => {
+            Key::Enter if self.mode == Mode::Annotate && self.delivery == Delivery::Caller => {
                 Some(self.update(Msg::Done, cx))
             }
             _ => None,
@@ -681,7 +696,13 @@ mod tests {
             height: 5,
             title: "w".into(),
         };
-        let mut editor = Editor::new(frame(), Mode::PickWindow, vec![window], 2.0, true);
+        let mut editor = Editor::new(
+            frame(),
+            Mode::PickWindow,
+            vec![window],
+            2.0,
+            Delivery::Local,
+        );
         editor.picked((12.0, 12.0));
         assert_eq!(editor.mode, Mode::Annotate);
         assert_eq!(editor.crop, Some((10, 10, 20, 10)));
