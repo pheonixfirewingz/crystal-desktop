@@ -117,7 +117,7 @@ impl Ime {
             WlEvent::Modifiers(modifiers) => self.keyboard.set_modifiers(modifiers),
             WlEvent::Repeat { rate, delay } => self.keyboard.repeat = (rate, delay),
             WlEvent::Key { key, pressed } => self.key(key, pressed, now, false)?,
-            WlEvent::CursorRect { .. } => {}
+            WlEvent::CursorRect { .. } | WlEvent::BufferReleased => {}
             WlEvent::Theme(tokens) => {
                 self.renderer.set_tokens(tokens);
                 self.dirty |= self.wl.has_popup();
@@ -144,7 +144,6 @@ impl Ime {
                     self.dirty = true;
                 }
             }
-            WlEvent::BufferReleased => {}
         }
         if self.renderer.needs_redraw() {
             self.dirty = true;
@@ -259,7 +258,7 @@ impl Ime {
             .map(|engine| engine.process_key(keysym, key, state, !pressed))
         {
             Some(Ok(serial)) if pressed => self.keys.press_waiting(key, serial, now),
-            Some(Err(_)) | None if pressed => self.keys.press_decided(key, true),
+            Some(Err(_)) | None if pressed => self.keys.press_forward(key),
             _ => self.keys.release(key),
         }
         self.flush_keys()
@@ -356,9 +355,9 @@ impl Ime {
                         engine.select_candidate(index)?;
                     }
                 }
-                Msg::Page(next) => {
+                Msg::Page(direction) => {
                     if let Some(engine) = self.engine.as_mut() {
-                        engine.page(next)?;
+                        engine.page(direction)?;
                     }
                 }
                 Msg::Pick(_) | Msg::Tab(_) => {
@@ -405,13 +404,8 @@ impl Ime {
     fn engine_event(&mut self, event: Event) -> io::Result<()> {
         match event {
             Event::Commit(text) => {
-                let preedit = self.preedit_args();
-                self.wl.commit(
-                    self.done,
-                    Some(&text),
-                    preedit.as_ref().map(|(t, b, e)| (t.as_str(), *b, *e)),
-                    None,
-                )?;
+                let preedit = preedit_args(&self.preedit);
+                self.wl.commit(self.done, Some(&text), preedit, None)?;
             }
             Event::Preedit(preedit) => {
                 if preedit == self.preedit {
@@ -422,13 +416,8 @@ impl Ime {
                     // Terminals cannot draw it: the popup shows it.
                     self.update_popup()?;
                 }
-                let preedit = self.preedit_args();
-                self.wl.commit(
-                    self.done,
-                    None,
-                    preedit.as_ref().map(|(t, b, e)| (t.as_str(), *b, *e)),
-                    None,
-                )?;
+                let preedit = preedit_args(&self.preedit);
+                self.wl.commit(self.done, None, preedit, None)?;
             }
             Event::Candidates(candidates) => {
                 if candidates != self.candidates {
@@ -443,13 +432,8 @@ impl Ime {
                     .as_ref()
                     .map(|(text, cursor, _)| (text.as_str(), *cursor));
                 if let Some(delete) = engine::delete_bytes(surrounding, offset, length) {
-                    let preedit = self.preedit_args();
-                    self.wl.commit(
-                        self.done,
-                        None,
-                        preedit.as_ref().map(|(t, b, e)| (t.as_str(), *b, *e)),
-                        Some(delete),
-                    )?;
+                    let preedit = preedit_args(&self.preedit);
+                    self.wl.commit(self.done, None, preedit, Some(delete))?;
                 }
             }
             Event::Forward {
@@ -461,18 +445,6 @@ impl Ime {
             }
         }
         Ok(())
-    }
-
-    /// The preedit as `set_preedit_string` takes it (none when empty).
-    fn preedit_args(&self) -> Option<(String, i32, i32)> {
-        if self.preedit.text.is_empty() {
-            return None;
-        }
-        let (begin, end) = self
-            .preedit
-            .cursor
-            .map_or((-1, -1), |(b, e)| (b as i32, e as i32));
-        Some((self.preedit.text.clone(), begin, end))
     }
 
     /// The candidates to show; in a terminal, which cannot draw composed
@@ -590,19 +562,37 @@ impl Ime {
                 .flatten()
                 .min()
                 .map(|at| at.saturating_duration_since(Instant::now()));
-            let mut fds = vec![PollFd::readable(self.wl.fd())];
-            let stdin = io::stdin();
-            if self.stdin_open {
-                fds.push(PollFd::readable(stdin.as_fd()));
+            let (wayland, commands, bus, child) = {
+                let mut fds = vec![PollFd::readable(self.wl.fd())];
+                let stdin = io::stdin();
+                let stdin_at = self.stdin_open.then(|| {
+                    fds.push(PollFd::readable(stdin.as_fd()));
+                    fds.len() - 1
+                });
+                let engine_at = self.engine.as_ref().map(|engine| {
+                    fds.push(PollFd::readable(engine.bus().as_fd()));
+                    fds.len() - 1
+                });
+                let child_at = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.child_fd())
+                    .map(|fd| {
+                        fds.push(PollFd::readable(fd));
+                        fds.len() - 1
+                    });
+                crystal_sys::poll::wait(&mut fds, deadline)?;
+                let ready = |at: Option<usize>| at.is_some_and(|at| fds[at].is_ready());
+                (
+                    fds[0].is_ready(),
+                    ready(stdin_at),
+                    ready(engine_at),
+                    ready(child_at),
+                )
+            };
+            if child && let Some(engine) = self.engine.as_mut() {
+                engine.reap();
             }
-            let engine_index = fds.len();
-            if let Some(engine) = self.engine.as_ref() {
-                fds.push(PollFd::readable(engine.bus().as_fd()));
-            }
-            crystal_sys::poll::wait(&mut fds, deadline)?;
-            let wayland = fds[0].is_ready();
-            let commands = self.stdin_open && fds[1].is_ready();
-            let bus = self.engine.is_some() && fds[engine_index].is_ready();
             if wayland {
                 for event in self.wl.read()? {
                     self.handle_wayland(event, Instant::now())?;
@@ -635,6 +625,20 @@ impl Ime {
         self.release_keyboard()?;
         self.wl.close_popup()
     }
+}
+
+/// The preedit as `set_preedit_string` takes it (none when empty).
+fn preedit_args(preedit: &Preedit) -> Option<(&str, i32, i32)> {
+    if preedit.text.is_empty() {
+        return None;
+    }
+    let (begin, end) = preedit.cursor.map_or((-1, -1), |(b, e)| {
+        (
+            i32::try_from(b).unwrap_or(i32::MAX),
+            i32::try_from(e).unwrap_or(i32::MAX),
+        )
+    });
+    Some((preedit.text.as_str(), begin, end))
 }
 
 /// A line on the command pipe from the compositor.

@@ -7,7 +7,8 @@ use crate::engine::{
     HINT_HIDDEN_TEXT, HINT_LOWERCASE, HINT_MULTILINE, HINT_SENSITIVE_DATA, HINT_SPELLCHECK,
     HINT_TITLECASE, HINT_UPPERCASE, PURPOSE_ALPHA, PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_DIGITS,
     PURPOSE_EMAIL, PURPOSE_NAME, PURPOSE_NUMBER, PURPOSE_PASSWORD, PURPOSE_PHONE, PURPOSE_PIN,
-    PURPOSE_TERMINAL, PURPOSE_TIME, PURPOSE_URL, Preedit, Reply, chars_before, owner_changed,
+    PURPOSE_TERMINAL, PURPOSE_TIME, PURPOSE_URL, PageDirection, Preedit, Reply, chars_before,
+    owner_changed,
 };
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use std::io;
@@ -138,11 +139,11 @@ impl Fcitx {
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> io::Result<()> {
-        let Some(path) = self.context.clone() else {
+        let Some(path) = self.context.as_deref() else {
             return Ok(());
         };
         self.bus
-            .call_no_reply(SERVICE, &path, CONTEXT_INTERFACE, member, args)
+            .call_no_reply(SERVICE, path, CONTEXT_INTERFACE, member, args)
     }
 }
 
@@ -272,7 +273,7 @@ impl Engine for Fcitx {
         state: u32,
         release: bool,
     ) -> io::Result<u32> {
-        let Some(path) = self.context.clone() else {
+        let Some(path) = self.context.as_deref() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Fcitx5 is not running",
@@ -280,13 +281,13 @@ impl Engine for Fcitx {
         };
         self.bus.call(
             SERVICE,
-            &path,
+            path,
             CONTEXT_INTERFACE,
             "ProcessKeyEvent",
             &[
                 Value::U32(keysym),
                 // Fcitx takes X keycodes.
-                Value::U32(keycode + 8),
+                Value::U32(keycode.saturating_add(8)),
                 Value::U32(state),
                 Value::Bool(release),
                 Value::U32(0),
@@ -301,8 +302,12 @@ impl Engine for Fcitx {
         )
     }
 
-    fn page(&mut self, next: bool) -> io::Result<()> {
-        self.call(if next { "NextPage" } else { "PrevPage" }, &[])
+    fn page(&mut self, direction: PageDirection) -> io::Result<()> {
+        let member = match direction {
+            PageDirection::Next => "NextPage",
+            PageDirection::Previous => "PrevPage",
+        };
+        self.call(member, &[])
     }
 
     fn serve_x11(&mut self, display: &str) -> io::Result<()> {

@@ -117,9 +117,9 @@ impl KeyQueue {
         self.push(key, true, Fate::Waiting(serial, now + ANSWER_TIMEOUT));
     }
 
-    /// A press decided already: to the app, or kept.
-    pub fn press_decided(&mut self, key: u32, forward: bool) {
-        self.push(key, true, if forward { Fate::Forward } else { Fate::Keep });
+    /// A press decided already to go to the app.
+    pub fn press_forward(&mut self, key: u32) {
+        self.push(key, true, Fate::Forward);
     }
 
     /// A release: it goes where its press went.
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn held_presses_are_released_when_the_grab_ends() {
         let mut queue = KeyQueue::default();
-        queue.press_decided(42, true);
+        queue.press_forward(42);
         queue.take_decided();
         assert_eq!(queue.release_forwarded(), [42]);
     }

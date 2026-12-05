@@ -7,6 +7,7 @@
 //! [`Engine::read`] as [`Reply::Key`] with the serial [`Engine::process_key`]
 //! returned.
 
+use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, Message};
 use std::io;
 
@@ -98,6 +99,13 @@ pub const PURPOSE_TIME: u32 = 11;
 pub const PURPOSE_DATETIME: u32 = 12;
 pub const PURPOSE_TERMINAL: u32 = 13;
 
+/// Direction to page through engine candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageDirection {
+    Previous,
+    Next,
+}
+
 /// One engine's input context.
 pub trait Engine {
     /// The session bus connection to poll.
@@ -121,12 +129,18 @@ pub trait Engine {
     /// Picks candidate `index` of the shown page.
     fn select_candidate(&mut self, index: usize) -> io::Result<()>;
     /// Shows the previous or next page of candidates.
-    fn page(&mut self, next: bool) -> io::Result<()>;
+    fn page(&mut self, direction: PageDirection) -> io::Result<()>;
     /// Reads what the bus holds now.
     fn read(&mut self) -> io::Result<Vec<Reply>>;
     /// Serves X11 apps on `display` (`:N`) through the engine's XIM
     /// server, which `XMODIFIERS` names.
     fn serve_x11(&mut self, display: &str) -> io::Result<()>;
+    /// Descriptor that turns readable when a helper child exits, if any.
+    fn child_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    /// Reaps any exited helper child.
+    fn reap(&mut self) {}
 }
 
 /// Connects to `engine` (`fcitx5` or `ibus`) on the session bus.
@@ -141,13 +155,19 @@ pub fn open(engine: &str) -> io::Result<Box<dyn Engine>> {
     }
 }
 
-/// The character count of `text` up to byte `offset` (clamped to a
-/// boundary below it).
-pub fn chars_before(text: &str, offset: usize) -> u32 {
+/// `offset` clamped to `text.len()` and rounded down to a UTF-8 boundary.
+fn floor_char_boundary(text: &str, offset: usize) -> usize {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;
     }
+    offset
+}
+
+/// The character count of `text` up to byte `offset` (clamped to a
+/// boundary below it).
+pub fn chars_before(text: &str, offset: usize) -> u32 {
+    let offset = floor_char_boundary(text, offset);
     text[..offset].chars().count() as u32
 }
 
@@ -180,7 +200,7 @@ pub fn delete_bytes(
         // Without the text, assume one byte per character (ASCII).
         return Some((before_chars, after_chars));
     };
-    let cursor = cursor.min(text.len());
+    let cursor = floor_char_boundary(text, cursor);
     let before_text = &text[..cursor];
     let start = before_text
         .char_indices()
@@ -228,5 +248,7 @@ mod tests {
         assert_eq!(delete_bytes(Some((text, 6)), -3, 1), None);
         // Without text: one byte per character.
         assert_eq!(delete_bytes(None, -2, 3), Some((2, 1)));
+        // Mid-codepoint cursor rounds down safely instead of panicking.
+        assert_eq!(delete_bytes(Some((text, 2)), -1, 1), Some((1, 0)));
     }
 }
