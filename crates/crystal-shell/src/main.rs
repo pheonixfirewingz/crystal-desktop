@@ -169,6 +169,10 @@ pub mod protocol {
     pub const PANEL_CLIPBOARD: u32 = 8;
     pub const PANEL_MODAL: u32 = 9;
 
+    /// `state.layout` modes.
+    pub const LAYOUT_TILING: u32 = 0;
+    pub const LAYOUT_FLOATING: u32 = 1;
+
     /// `state.phone` modes.
     pub const PHONE_OFF: u32 = 0;
     pub const PHONE_APP: u32 = 1;
@@ -245,6 +249,29 @@ const UEVENT_COOLDOWN: Duration = Duration::from_secs(2);
 /// the minute, so it costs at most one extra wakeup a minute.
 const UEVENT_CHATTY: Duration = Duration::from_secs(90);
 
+/// Below this charge, discharging, the battery warning shows once.
+const LOW_BATTERY_PERCENT: u8 = 30;
+/// Charging to this level turns Power saver back off.
+const AUTO_SAVER_OFF_PERCENT: u8 = 80;
+/// At this charge, discharging, the session shuts down safely after
+/// [`CRITICAL_SHUTDOWN_GRACE`].
+const CRITICAL_BATTERY_PERCENT: u8 = 10;
+const CRITICAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// Most windows, and window icons, the shell tracks.
+const MAX_WINDOWS: usize = 512;
+const MAX_WINDOW_ICONS: usize = 512;
+/// Clipboard history entries kept; the compositor sends at most 25.
+const MAX_CLIPBOARD_ITEMS: usize = 64;
+/// evdev `KEY_V`: Ctrl+V pastes into the shell's text fields.
+const KEY_V: u32 = 47;
+/// `org.freedesktop.Notifications` `NotificationClosed` reasons.
+const CLOSED_EXPIRED: u32 = 1;
+const CLOSED_DISMISSED: u32 = 2;
+/// `org.freedesktop.impl.portal.Background` app states.
+const APP_RUNNING: u32 = 1;
+const APP_ACTIVE: u32 = 2;
+
 const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
 const SOURCE_PULSE: u32 = 3;
@@ -266,9 +293,71 @@ const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
 
-/// Layout modes on the wire.
-pub const LAYOUT_TILING: u32 = 0;
-pub const LAYOUT_FLOATING: u32 = 1;
+/// Window layout mode (`crystal_shell_v1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Tiling,
+    Floating,
+}
+
+impl Layout {
+    pub const fn from_wire(value: u32) -> Self {
+        if value == protocol::LAYOUT_FLOATING {
+            Self::Floating
+        } else {
+            Self::Tiling
+        }
+    }
+
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::Tiling => protocol::LAYOUT_TILING,
+            Self::Floating => protocol::LAYOUT_FLOATING,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tiling => "Tiling",
+            Self::Floating => "Floating",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Tiling" => Some(Self::Tiling),
+            "Floating" => Some(Self::Floating),
+            _ => None,
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Tiling => Self::Floating,
+            Self::Floating => Self::Tiling,
+        }
+    }
+}
+
+/// Compact phone mode reported by `crystal_shell_v1.state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhoneMode {
+    #[default]
+    Off,
+    App,
+    Home,
+}
+
+impl PhoneMode {
+    pub const fn from_wire(value: u32) -> Self {
+        match value {
+            protocol::PHONE_APP => Self::App,
+            protocol::PHONE_HOME => Self::Home,
+            _ => Self::Off,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -343,7 +432,7 @@ pub enum Msg {
     BrightnessDone,
     Volume(f32),
     VolumeDone,
-    Layout(u32),
+    Layout(Layout),
     OpenSettings,
     QuickPower,
     Menu(MenuEvent),
@@ -362,10 +451,10 @@ pub enum Msg {
     Collapse(String),
     ClearApp(String),
     ClearAll,
-    /// The centre's tabs: notifications (`false`) or Today (`true`).
-    CentreTab(bool),
-    /// The Today calendar's previous (`false`) and next month buttons.
-    MonthStep(bool),
+    /// Switches between the centre's Notifications and Today tabs.
+    CentreTab(notify::CentreTab),
+    /// Steps the Today calendar's displayed month.
+    MonthStep(calendar::MonthStep),
     /// Starts a timer of so many minutes, or cancels it.
     Timer(Option<u32>),
     /// Turns the alarm on or off (`None`) or moves it by minutes.
@@ -598,8 +687,8 @@ pub struct Shell {
     pub focus: (u64, u32),
     pub workspace: u32,
     pub occupancy: u16,
-    pub layout: u32,
-    pub phone: u32,
+    pub layout: Layout,
+    pub phone: PhoneMode,
     phone_initialized: bool,
     status_strip_mapped: bool,
     dock_fade: Fade,
@@ -684,19 +773,28 @@ fn next_minute_boundary() -> Instant {
     Instant::now() + Duration::from_secs(u64::from(60 - second))
 }
 
-fn window_args(client: u64, surface: u32) -> Vec<WireArg> {
-    vec![
-        WireArg::Uint(client as u32),
-        WireArg::Uint((client >> 32) as u32),
-        WireArg::Uint(surface),
+/// A 64-bit id (client, clipboard item) on the wire: low half, high half.
+fn u64_args(id: u64) -> [WireArg; 2] {
+    [
+        WireArg::Uint((id & u64::from(u32::MAX)) as u32),
+        WireArg::Uint((id >> 32) as u32),
     ]
 }
 
-impl Shell {
-    pub fn config_error_text(&self) -> Option<String> {
-        self.config_error.clone()
-    }
+/// Reads a 64-bit id sent as [`u64_args`] writes it.
+fn read_u64(reader: &mut crystal_wayland::Reader<'_>) -> std::io::Result<u64> {
+    let low = reader.uint()?;
+    let high = reader.uint()?;
+    Ok(u64::from(low) | (u64::from(high) << 32))
+}
 
+fn window_args(client: u64, surface: u32) -> Vec<WireArg> {
+    let mut args = u64_args(client).to_vec();
+    args.push(WireArg::Uint(surface));
+    args
+}
+
+impl Shell {
     pub fn quick(&self) -> &QuickSettings {
         &self.config.current().quick
     }
@@ -1051,12 +1149,10 @@ impl Shell {
                         radios.set_location(location);
                     }
                     let layout = self.config.current().preference("window_layout", "");
-                    if layout != layout_before {
-                        match layout {
-                            "Tiling" => self.set_layout(LAYOUT_TILING, cx),
-                            "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
-                            _ => {}
-                        }
+                    if layout != layout_before
+                        && let Some(mode) = Layout::from_name(layout)
+                    {
+                        self.set_layout(mode, cx);
                     }
                     self.status
                         .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
@@ -1084,10 +1180,6 @@ impl Shell {
             cx.invalidate_surface(CENTRE, Redraw::View);
         }
         self.sync_wallpaper(cx);
-    }
-
-    fn request(&self, cx: &mut UpdateCx, opcode: u16, args: Vec<WireArg>) {
-        cx.shell_request(opcode, args);
     }
 
     // ── Surfaces ────────────────────────────────────────────────────────
@@ -1324,7 +1416,7 @@ impl Shell {
         if let Some(today) = &mut self.today {
             today.reset_month();
         }
-        if self.notifications.today_tab {
+        if self.notifications.tab == notify::CentreTab::Today {
             self.refresh_today();
         }
         cx.invalidate_surface(CENTRE, Redraw::View);
@@ -1458,7 +1550,10 @@ impl Shell {
         {
             self.answer(
                 &notification,
-                crystal_ui::dbus::NotificationReply::Closed { id, reason: 1 },
+                crystal_ui::dbus::NotificationReply::Closed {
+                    id,
+                    reason: CLOSED_EXPIRED,
+                },
             );
             self.invalidate_chrome(cx);
         }
@@ -1852,8 +1947,7 @@ impl Shell {
         if self.lock_info_sent.as_ref() == Some(&info) {
             return;
         }
-        self.request(
-            cx,
+        cx.shell_request(
             protocol::SHELL_REQ_SET_LOCK_INFO,
             vec![WireArg::Str(info.0.clone()), WireArg::Str(info.1.clone())],
         );
@@ -1958,7 +2052,10 @@ impl Shell {
             if let Some(notification) = self.notifications.remove(id) {
                 self.answer(
                     &notification,
-                    crystal_ui::dbus::NotificationReply::Closed { id, reason: 2 },
+                    crystal_ui::dbus::NotificationReply::Closed {
+                        id,
+                        reason: CLOSED_DISMISSED,
+                    },
                 );
             }
         }
@@ -2019,7 +2116,7 @@ impl Shell {
             Key::Backspace => {
                 text.pop();
             }
-            Key::Raw(47) if key.modifiers.ctrl => {
+            Key::Raw(KEY_V) if key.modifiers.ctrl => {
                 cx.request_clipboard();
                 return;
             }
@@ -2274,7 +2371,10 @@ impl Shell {
         };
         self.answer(
             &notification,
-            crystal_ui::dbus::NotificationReply::Closed { id, reason: 2 },
+            crystal_ui::dbus::NotificationReply::Closed {
+                id,
+                reason: CLOSED_DISMISSED,
+            },
         );
         self.after_list_change(cx);
         self.close_all(cx);
@@ -2319,14 +2419,12 @@ impl Shell {
         match target {
             Some(window) => {
                 if !self.compact() && window.workspace != self.workspace {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_SET_WORKSPACE,
                         vec![WireArg::Uint(window.workspace)],
                     );
                 }
-                self.request(
-                    cx,
+                cx.shell_request(
                     protocol::SHELL_REQ_ACTIVATE,
                     window_args(window.client, window.surface),
                 );
@@ -2374,7 +2472,7 @@ impl Shell {
         } else {
             WireArg::Uint(0)
         });
-        self.request(cx, protocol::SHELL_REQ_SET_ACTIVE_PANEL, args);
+        cx.shell_request(protocol::SHELL_REQ_SET_ACTIVE_PANEL, args);
     }
 
     /// Opens, updates, or closes the shared `MODAL` overlay surface whenever
@@ -2524,7 +2622,9 @@ impl Shell {
                 portal::PortalEvent::SetWallpaper(path) => {
                     let mut cfg = self.config.current().clone();
                     cfg.wallpaper = path.to_string_lossy().into_owned();
-                    let _ = self.config.save(cfg);
+                    if let Err(error) = self.config.save(cfg) {
+                        eprintln!("crystal-shell: cannot save the wallpaper: {error}");
+                    }
                     self.sync_wallpaper(cx);
                 }
                 portal::PortalEvent::CloseDialog { handle } => {
@@ -2581,6 +2681,11 @@ impl Shell {
                         notification.rich.origin = notify::Origin::Portal { app_id, id };
                         notification.rich.default_action = default_action;
                     }
+                    // Forget notifications that are gone (dismissed, muted,
+                    // or evicted from history), keeping the map within MAX_HISTORY.
+                    let notifications = &self.notifications;
+                    self.portal_notif_ids
+                        .retain(|_, id| notifications.get(*id).is_some());
                 }
                 portal::PortalEvent::RemoveNotification { app_id, id } => {
                     if let Some(notif_id) = self.portal_notif_ids.remove(&(app_id, id)) {
@@ -2591,22 +2696,19 @@ impl Shell {
                     }
                 }
                 portal::PortalEvent::InhibitChanged(inhibited) => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_SET_PORTAL_INHIBIT,
                         vec![WireArg::Uint(u32::from(inhibited))],
                     );
                 }
                 portal::PortalEvent::RegisterShortcut { id, mods, key } => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_REGISTER_SHORTCUT,
                         vec![WireArg::Uint(id), WireArg::Uint(mods), WireArg::Uint(key)],
                     );
                 }
                 portal::PortalEvent::UnregisterShortcut { id } => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_UNREGISTER_SHORTCUT,
                         vec![WireArg::Uint(id)],
                     );
@@ -2674,7 +2776,7 @@ impl Shell {
             menu::Action::Window { id, request, value } => {
                 let mut args = window_args(id.0, id.1);
                 args.extend(value.map(WireArg::Uint));
-                self.request(cx, request, args);
+                cx.shell_request(request, args);
             }
             menu::Action::TrayMenuItem {
                 bus_name,
@@ -2706,14 +2808,11 @@ impl Shell {
     fn on_state(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
         let workspace = reader.uint()?;
-        let focus = (
-            u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32),
-            reader.uint()?,
-        );
+        let focus = (read_u64(&mut reader)?, reader.uint()?);
         let output = (reader.uint()?, reader.uint()?);
-        let layout = reader.uint()?;
+        let layout = Layout::from_wire(reader.uint()?);
         let occupancy = reader.uint()? as u16;
-        let phone = reader.uint()?;
+        let phone = PhoneMode::from_wire(reader.uint()?);
         // The window list is complete: drop icons and origins of closed windows.
         let open: std::collections::HashSet<_> = self.windows.iter().map(Window::id).collect();
         self.window_icons.retain(|id, _| open.contains(id));
@@ -2730,7 +2829,7 @@ impl Shell {
         self.workspace = workspace;
         self.focus = focus;
         self.sync_app_states();
-        if self.layout != layout && phone == 0 {
+        if self.layout != layout && phone == PhoneMode::Off {
             self.persist_layout(layout);
         }
         self.layout = layout;
@@ -2782,19 +2881,14 @@ impl Shell {
             }
         }
         let now = Instant::now();
-        let target_dock = if phone == protocol::PHONE_APP {
-            0.0
-        } else {
-            1.0
-        };
+        let target_dock = if phone == PhoneMode::App { 0.0 } else { 1.0 };
         if !self.phone_initialized {
             self.phone_initialized = true;
             self.dock_fade = Fade::settled(target_dock);
         } else if phone != prev_phone {
             let between_home_and_app = matches!(
                 (prev_phone, phone),
-                (protocol::PHONE_APP, protocol::PHONE_HOME)
-                    | (protocol::PHONE_HOME, protocol::PHONE_APP)
+                (PhoneMode::App, PhoneMode::Home) | (PhoneMode::Home, PhoneMode::App)
             );
             let duration = if between_home_and_app {
                 self.motion_duration(DOCK_DURATION)
@@ -2843,9 +2937,8 @@ impl Shell {
                 if app_id.is_empty() {
                     return None;
                 }
-                // 2 active, 1 running.
                 let active = window.id() == self.focus && !window.minimized;
-                Some((app_id, if active { 2 } else { 1 }))
+                Some((app_id, if active { APP_ACTIVE } else { APP_RUNNING }))
             })
             .collect();
         portal.update_app_states(states);
@@ -2853,7 +2946,7 @@ impl Shell {
 
     fn on_window(&mut self, body: &[u8]) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let client = read_u64(&mut reader)?;
         let surface = reader.uint()?;
         let workspace = reader.uint()?;
         let minimized = reader.uint()? != 0;
@@ -2887,10 +2980,19 @@ impl Shell {
             .and_then(|origin| origin.appdir.clone());
         let app_id_hint = window.app_id.clone();
         self.crashes.note_owner(pid, &key);
-        if self.windows.len() < 512 {
+        if self.windows.len() < MAX_WINDOWS {
             self.windows.push(window);
         }
         self.load_logo_for_key(&key, Some(&app_id_hint), appdir.as_deref());
+        Ok(())
+    }
+
+    fn on_window_flags(&mut self, body: &[u8]) -> Result<()> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let client = read_u64(&mut reader)?;
+        let surface = reader.uint()?;
+        let flags = reader.uint()?;
+        self.window_flags.insert((client, surface), flags);
         Ok(())
     }
 
@@ -2898,7 +3000,7 @@ impl Shell {
     /// from the icon theme.
     fn on_window_icon(&mut self, body: &[u8]) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let client = read_u64(&mut reader)?;
         let surface = reader.uint()?;
         let name = reader.string()?.to_owned();
         let size = reader.uint()?;
@@ -2921,7 +3023,7 @@ impl Shell {
             None
         };
         match logo {
-            Some(logo) if self.window_icons.len() < 512 => {
+            Some(logo) if self.window_icons.len() < MAX_WINDOW_ICONS => {
                 self.window_icons.insert((client, surface), logo.clone());
                 // If this window belongs to a pinned app or a program file
                 // (e.g. an AppImage on the desktop) with no theme/program logo,
@@ -3112,7 +3214,7 @@ impl Shell {
 
     fn on_window_menu(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let client = read_u64(&mut reader)?;
         let surface = reader.uint()?;
         let point = Point::new(reader.int()? as f32, reader.int()? as f32);
         if let Some(window) = self
@@ -3186,7 +3288,7 @@ impl Shell {
 
     /// Pins `key` to the taskbar, or unpins it.
     fn toggle_taskbar_pin(&mut self, key: &str, cx: &mut UpdateCx) {
-        let _ = self.config.reload();
+        self.reload_before_save();
         let mut config = self.config.current().clone();
         let pinned = if let Some(index) = config.taskbar_pins.iter().position(|pin| pin == key) {
             config.taskbar_pins.remove(index);
@@ -3235,8 +3337,7 @@ impl Shell {
         if self.compact() {
             self.close_all(cx);
             match windows.last() {
-                Some(window) => self.request(
-                    cx,
+                Some(window) => cx.shell_request(
                     protocol::SHELL_REQ_ACTIVATE,
                     window_args(window.client, window.surface),
                 ),
@@ -3251,13 +3352,11 @@ impl Shell {
         if here.is_empty() {
             match windows.last() {
                 Some(window) => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_SET_WORKSPACE,
                         vec![WireArg::Uint(window.workspace)],
                     );
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_ACTIVATE,
                         window_args(window.client, window.surface),
                     );
@@ -3276,7 +3375,7 @@ impl Shell {
             Some(index) => (protocol::SHELL_REQ_MINIMIZE, here[index]),
             None => (protocol::SHELL_REQ_ACTIVATE, here[here.len() - 1]),
         };
-        self.request(cx, opcode, window_args(target.client, target.surface));
+        cx.shell_request(opcode, window_args(target.client, target.surface));
     }
 
     fn close_app_windows(&mut self, key: &str, cx: &mut UpdateCx) {
@@ -3286,20 +3385,29 @@ impl Shell {
             .map(Window::id)
             .collect();
         for (client, surface) in targets {
-            self.request(cx, protocol::SHELL_REQ_CLOSE, window_args(client, surface));
+            cx.shell_request(protocol::SHELL_REQ_CLOSE, window_args(client, surface));
         }
     }
 
-    fn persist_layout(&mut self, mode: u32) {
-        let layout = if mode == LAYOUT_FLOATING {
-            "Floating"
-        } else {
-            "Tiling"
-        };
-        if self.config.current().preference("window_layout", "Tiling") == layout {
+    /// Picks up changes another program made before the shell saves on
+    /// top of them.
+    fn reload_before_save(&mut self) {
+        if let Err(error) = self.config.reload() {
+            eprintln!("crystal-shell: cannot reload the configuration: {error}");
+        }
+    }
+
+    fn persist_layout(&mut self, mode: Layout) {
+        let layout = mode.name();
+        if self
+            .config
+            .current()
+            .preference("window_layout", Layout::Tiling.name())
+            == layout
+        {
             return;
         }
-        let _ = self.config.reload();
+        self.reload_before_save();
         let mut config = self.config.current().clone();
         config
             .preferences
@@ -3309,16 +3417,15 @@ impl Shell {
         }
     }
 
-    fn set_layout(&mut self, mode: u32, cx: &mut UpdateCx) {
+    fn set_layout(&mut self, mode: Layout, cx: &mut UpdateCx) {
         if self.compact() {
             return;
         }
         self.layout = mode;
         self.persist_layout(mode);
-        self.request(
-            cx,
+        cx.shell_request(
             protocol::SHELL_REQ_SET_LAYOUT_MODE,
-            vec![WireArg::Uint(mode)],
+            vec![WireArg::Uint(mode.wire())],
         );
     }
 
@@ -3365,15 +3472,15 @@ impl Shell {
     fn power_now(&mut self, action: Power, cx: &mut UpdateCx) {
         self.close_all(cx);
         if action == Power::LogOut {
-            self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
+            cx.shell_request(protocol::SHELL_REQ_LOGOUT, Vec::new());
             return;
         }
         if action == Power::Lock {
-            self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
+            cx.shell_request(protocol::SHELL_REQ_LOCK, Vec::new());
             return;
         }
         if action == Power::SwitchUser {
-            self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
+            cx.shell_request(protocol::SHELL_REQ_LOCK, Vec::new());
             let program = std::env::current_exe()
                 .ok()
                 .map(|exe| exe.with_file_name("crystal-greeter"))
@@ -3381,20 +3488,14 @@ impl Shell {
                 .unwrap_or_else(|| "/usr/lib/crystal/crystal-greeter".into());
             let mut command = std::process::Command::new(program);
             command.arg("--switch");
-            match crystal_sys::process::spawn(&mut command) {
-                Ok(child) => {
-                    let notifier = crystal_sys::process::exit_notifier(&child).ok();
-                    self.children.push((child, notifier));
-                }
-                Err(error) => eprintln!("crystal-shell: cannot switch users: {error}"),
-            }
+            self.track(crystal_sys::process::spawn(&mut command), "crystal-greeter");
             return;
         }
         if !self.system_session {
             // A nested or headless session never acts on the machine.
             match action {
                 Power::Restart | Power::ShutDown => {
-                    self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
+                    cx.shell_request(protocol::SHELL_REQ_LOGOUT, Vec::new());
                 }
                 Power::Lock | Power::Sleep | Power::LogOut | Power::SwitchUser => {
                     eprintln!("crystal-shell: sleep needs a system session");
@@ -3409,10 +3510,7 @@ impl Shell {
             Power::Lock | Power::LogOut | Power::SwitchUser => return,
         };
         match crystal_sys::power::perform(system_action) {
-            Ok(Some(child)) => {
-                let notifier = crystal_sys::process::exit_notifier(&child).ok();
-                self.children.push((child, notifier));
-            }
+            Ok(Some(child)) => self.track(Ok(child), "the power helper"),
             Ok(None) => {}
             Err(error) => eprintln!("crystal-shell: power {system_action:?}: {error}"),
         }
@@ -3455,8 +3553,8 @@ impl Shell {
                 }
             }
             start::Item::Action(action) => match action {
-                start::Action::UseTiling => self.set_layout(LAYOUT_TILING, cx),
-                start::Action::UseFloating => self.set_layout(LAYOUT_FLOATING, cx),
+                start::Action::UseTiling => self.set_layout(Layout::Tiling, cx),
+                start::Action::UseFloating => self.set_layout(Layout::Floating, cx),
                 start::Action::ChangeWallpaper => self.launch_id("crystal.refract", &[]),
                 start::Action::DoNotDisturb => {
                     self.save_quick(|quick| quick.do_not_disturb = !quick.do_not_disturb);
@@ -3507,10 +3605,32 @@ impl Shell {
         );
     }
 
+    /// Replaces the battery warning. It shows its banner even in Do not
+    /// disturb: running out of power loses work.
+    fn post_battery_warning(&mut self, summary: String, body: &str, cx: &mut UpdateCx) {
+        self.notifications.remove(notify::LOW_BATTERY);
+        let centre = self.panel() == Some(Panel::Centre);
+        self.notifications.push(
+            Notification {
+                rich: notify::Rich::default(),
+                id: notify::LOW_BATTERY,
+                app: "battery".into(),
+                app_name: "Battery".into(),
+                summary,
+                body: body.into(),
+                at: Instant::now(),
+            },
+            !centre,
+        );
+        self.after_list_change(cx);
+        if !centre {
+            self.show_banner(notify::LOW_BATTERY, cx);
+        }
+    }
+
     /// Enable Power saver and show a low-battery warning popup once per
     /// discharge when battery drops to 30% (or the configured threshold).
     fn check_auto_saver(&mut self, cx: &mut UpdateCx) {
-        const LOW_BATTERY_PERCENT: u8 = 30;
         let pref = self.config.current().preference("auto_saver", "30%");
         let auto_saver_threshold = match pref {
             "10%" => Some(10),
@@ -3536,24 +3656,11 @@ impl Shell {
                     } else {
                         "Plug in your charger soon."
                     };
-                    self.notifications.remove(notify::LOW_BATTERY);
-                    let centre = self.panel() == Some(Panel::Centre);
-                    self.notifications.push(
-                        Notification {
-                            rich: notify::Rich::default(),
-                            id: notify::LOW_BATTERY,
-                            app: "battery".into(),
-                            app_name: "Battery".into(),
-                            summary: format!("Low battery ({}%)", battery.percent),
-                            body: body.into(),
-                            at: Instant::now(),
-                        },
-                        !centre,
+                    self.post_battery_warning(
+                        format!("Low battery ({}%)", battery.percent),
+                        body,
+                        cx,
                     );
-                    self.after_list_change(cx);
-                    if !centre {
-                        self.show_banner(notify::LOW_BATTERY, cx);
-                    }
                 }
             }
             Some(battery)
@@ -3583,7 +3690,6 @@ impl Shell {
             }
         }
         // Turn Power saver off automatically once charging reaches 80%.
-        const AUTO_SAVER_OFF_PERCENT: u8 = 80;
         match self.status.battery {
             Some(battery) if battery.charging && battery.percent >= AUTO_SAVER_OFF_PERCENT => {
                 if self.auto_saver_off_armed && self.quick().power_saver {
@@ -3596,33 +3702,17 @@ impl Shell {
             }
             _ => {}
         }
-        // Safe shutdown at <= 10% while discharging, with a 30-second grace
-        // window cancelled immediately if the charger is plugged in.
-        const CRITICAL_BATTERY_PERCENT: u8 = 10;
-        const CRITICAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+        // Safe shutdown at CRITICAL_BATTERY_PERCENT while discharging, after
+        // a grace window cancelled at once if the charger is plugged in.
         match self.status.battery {
             Some(battery) if !battery.charging && battery.percent <= CRITICAL_BATTERY_PERCENT => {
                 if !self.critical_shutdown_triggered && self.critical_shutdown_at.is_none() {
                     self.critical_shutdown_at = Some(Instant::now() + CRITICAL_SHUTDOWN_GRACE);
-                    self.notifications.remove(notify::LOW_BATTERY);
-                    let centre = self.panel() == Some(Panel::Centre);
-                    self.notifications.push(
-                        Notification {
-                            rich: notify::Rich::default(),
-                            id: notify::LOW_BATTERY,
-                            app: "battery".into(),
-                            app_name: "Battery".into(),
-                            summary: format!("Critical battery ({}%)", battery.percent),
-                            body: "Shutting down safely in 30 seconds — plug in your charger to cancel."
-                                .into(),
-                            at: Instant::now(),
-                        },
-                        !centre,
+                    self.post_battery_warning(
+                        format!("Critical battery ({}%)", battery.percent),
+                        "Shutting down safely in 30 seconds — plug in your charger to cancel.",
+                        cx,
                     );
-                    self.after_list_change(cx);
-                    if !centre {
-                        self.show_banner(notify::LOW_BATTERY, cx);
-                    }
                 }
             }
             Some(battery) if battery.charging || battery.percent > CRITICAL_BATTERY_PERCENT => {
@@ -3713,7 +3803,7 @@ impl Shell {
                 });
             }
             Key::Backspace => self.start.backspace(),
-            Key::Raw(47) if key.modifiers.ctrl => {
+            Key::Raw(KEY_V) if key.modifiers.ctrl => {
                 cx.request_clipboard();
                 return Redraw::None;
             }
@@ -3748,13 +3838,9 @@ impl Shell {
             }
             Key::Delete | Key::Backspace => {
                 if let Some(item) = self.clipboard.selected_item().cloned() {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_CLIPBOARD_DELETE,
-                        vec![
-                            WireArg::Uint(item.id as u32),
-                            WireArg::Uint((item.id >> 32) as u32),
-                        ],
+                        u64_args(item.id).to_vec(),
                     );
                 }
             }
@@ -3765,22 +3851,18 @@ impl Shell {
 
     fn paste_clipboard_item(&mut self, id: u64, cx: &mut UpdateCx) {
         self.set_panel(None, cx);
-        self.request(
-            cx,
-            protocol::SHELL_REQ_CLIPBOARD_PASTE,
-            vec![WireArg::Uint(id as u32), WireArg::Uint((id >> 32) as u32)],
-        );
+        cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_PASTE, u64_args(id).to_vec());
     }
 
     fn on_clipboard_item(&mut self, body: &[u8]) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let id = read_u64(&mut reader)?;
         let pinned = reader.uint()? != 0;
         let text = reader.string()?.to_owned();
         let kind = clipboard::Kind::from_wire(reader.uint()?);
         let (width, height) = (reader.uint()?, reader.uint()?);
         let thumb = clipboard::thumbnail(width, height, reader.array()?);
-        if self.clipboard.items.len() < 64 {
+        if self.clipboard.items.len() < MAX_CLIPBOARD_ITEMS {
             self.clipboard.items.push(clipboard::ClipboardItem {
                 id,
                 text,
@@ -3905,19 +3987,17 @@ impl App for Shell {
                 argb: false,
             },
         );
-        self.request(
-            cx,
+        cx.shell_request(
             protocol::SHELL_REQ_RESERVE_EDGE,
             vec![
                 WireArg::Uint(protocol::EDGE_BOTTOM),
                 WireArg::Uint(Theme::TASKBAR_RESERVE),
             ],
         );
-        self.request(cx, protocol::SHELL_REQ_READY, Vec::new());
-        match self.config.current().preference("window_layout", "") {
-            "Tiling" => self.set_layout(LAYOUT_TILING, cx),
-            "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
-            _ => {}
+        cx.shell_request(protocol::SHELL_REQ_READY, Vec::new());
+        if let Some(mode) = Layout::from_name(self.config.current().preference("window_layout", ""))
+        {
+            self.set_layout(mode, cx);
         }
         self.status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
@@ -3981,8 +4061,7 @@ impl App for Shell {
                 if self.compact() {
                     return Redraw::None;
                 }
-                self.request(
-                    cx,
+                cx.shell_request(
                     protocol::SHELL_REQ_SET_WORKSPACE,
                     vec![WireArg::Uint(index)],
                 );
@@ -3993,28 +4072,19 @@ impl App for Shell {
                 }
                 let next = (self.workspace as i32 + step).clamp(0, 8) as u32;
                 if next != self.workspace {
-                    self.request(
-                        cx,
-                        protocol::SHELL_REQ_SET_WORKSPACE,
-                        vec![WireArg::Uint(next)],
-                    );
+                    cx.shell_request(protocol::SHELL_REQ_SET_WORKSPACE, vec![WireArg::Uint(next)]);
                 }
             }
             Msg::ToggleLayout => {
-                let next = if self.layout == LAYOUT_TILING {
-                    LAYOUT_FLOATING
-                } else {
-                    LAYOUT_TILING
-                };
-                self.set_layout(next, cx);
+                self.set_layout(self.layout.toggled(), cx);
             }
             Msg::OpenOverview => {
                 self.set_panel(None, cx);
-                self.request(cx, protocol::SHELL_REQ_OPEN_OVERVIEW, Vec::new());
+                cx.shell_request(protocol::SHELL_REQ_OPEN_OVERVIEW, Vec::new());
             }
             Msg::ShowDesktop => {
                 self.set_panel(None, cx);
-                self.request(cx, protocol::SHELL_REQ_SHOW_DESKTOP, Vec::new());
+                cx.shell_request(protocol::SHELL_REQ_SHOW_DESKTOP, Vec::new());
             }
             Msg::StartButton => {
                 let open = self.panel() == Some(Panel::Start);
@@ -4264,18 +4334,18 @@ impl App for Shell {
                 let ids = self.notifications.list.iter().map(|n| n.id).collect();
                 self.dismiss(ids, cx);
             }
-            Msg::CentreTab(today) => {
-                self.notifications.today_tab = today;
-                if today {
+            Msg::CentreTab(tab) => {
+                self.notifications.tab = tab;
+                if tab == notify::CentreTab::Today {
                     if let Some(state) = &mut self.today {
                         state.reset_month();
                     }
                     self.refresh_today();
                 }
             }
-            Msg::MonthStep(forward) => {
+            Msg::MonthStep(step) => {
                 if let Some(state) = &mut self.today {
-                    state.step_month(forward);
+                    state.step_month(step);
                 }
             }
             Msg::Timer(minutes) => {
@@ -4356,27 +4426,17 @@ impl App for Shell {
                 return Redraw::None;
             }
             Msg::ClipboardPin(id, pinned) => {
-                self.request(
-                    cx,
-                    protocol::SHELL_REQ_CLIPBOARD_PIN,
-                    vec![
-                        WireArg::Uint(id as u32),
-                        WireArg::Uint((id >> 32) as u32),
-                        WireArg::Uint(u32::from(pinned)),
-                    ],
-                );
+                let mut args = u64_args(id).to_vec();
+                args.push(WireArg::Uint(u32::from(pinned)));
+                cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_PIN, args);
                 return Redraw::None;
             }
             Msg::ClipboardDelete(id) => {
-                self.request(
-                    cx,
-                    protocol::SHELL_REQ_CLIPBOARD_DELETE,
-                    vec![WireArg::Uint(id as u32), WireArg::Uint((id >> 32) as u32)],
-                );
+                cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_DELETE, u64_args(id).to_vec());
                 return Redraw::None;
             }
             Msg::ClipboardClear => {
-                self.request(cx, protocol::SHELL_REQ_CLIPBOARD_CLEAR, Vec::new());
+                cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_CLEAR, Vec::new());
                 return Redraw::None;
             }
             Msg::Polkit(msg) => {
@@ -4449,17 +4509,7 @@ impl App for Shell {
             }
             protocol::SHELL_EVT_WINDOW => self.on_window(body),
             protocol::SHELL_EVT_WINDOW_ICON => self.on_window_icon(body),
-            protocol::SHELL_EVT_WINDOW_FLAGS => {
-                let mut reader = crystal_wayland::Reader::new(body);
-                reader
-                    .uint()
-                    .and_then(|lo| Ok((lo, reader.uint()?, reader.uint()?, reader.uint()?)))
-                    .map(|(lo, hi, surface, flags)| {
-                        let client = u64::from(lo) | (u64::from(hi) << 32);
-                        self.window_flags.insert((client, surface), flags);
-                    })
-                    .map_err(Into::into)
-            }
+            protocol::SHELL_EVT_WINDOW_FLAGS => self.on_window_flags(body),
             protocol::SHELL_EVT_STATE => self.on_state(body, cx),
             protocol::SHELL_EVT_OPEN_PANEL => crystal_wayland::Reader::new(body)
                 .uint()
@@ -4806,10 +4856,8 @@ impl App for Shell {
                     if self.panel() == Some(Panel::Quick) {
                         cx.invalidate_surface(QUICK, Redraw::View);
                     }
-                    Redraw::None
-                } else {
-                    Redraw::None
                 }
+                Redraw::None
             }
             SOURCE_PULSE => {
                 let event = self.pulse.as_mut().map(|pulse| pulse.drain());
@@ -4945,11 +4993,9 @@ impl App for Shell {
         self.crashes.on_deadline(now);
         if self.critical_shutdown_at.is_some_and(|due| now >= due) {
             self.critical_shutdown_at = None;
-            if self
-                .status
-                .battery
-                .is_some_and(|battery| !battery.charging && battery.percent <= 10)
-            {
+            if self.status.battery.is_some_and(|battery| {
+                !battery.charging && battery.percent <= CRITICAL_BATTERY_PERCENT
+            }) {
                 self.critical_shutdown_triggered = true;
                 self.power(Power::ShutDown, cx);
                 return Redraw::None;
@@ -5133,8 +5179,8 @@ fn main() -> Result<()> {
         focus: (0, 0),
         workspace: 0,
         occupancy: 0,
-        layout: LAYOUT_TILING,
-        phone: protocol::PHONE_OFF,
+        layout: Layout::Tiling,
+        phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
         dock_fade: Fade::settled(1.0),

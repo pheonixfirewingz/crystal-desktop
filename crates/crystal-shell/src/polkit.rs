@@ -26,8 +26,8 @@ use crystal_ui::widgets::{Button, Icon, Label};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
 const POLKIT_DEST: &str = "org.freedesktop.PolicyKit1";
 const POLKIT_AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
@@ -478,7 +478,7 @@ fn run_agent_loop(
         return;
     }
 
-    let pending: Arc<Mutex<Option<(String, Message)>>> = Arc::new(Mutex::new(None));
+    let mut pending: Option<(String, Message)> = None;
 
     loop {
         let (bus_ready, woken) = {
@@ -512,15 +512,7 @@ fn run_agent_loop(
                             });
                     }
                     PolkitCommand::Cancel { cookie } => {
-                        let call = {
-                            let mut slot = pending.lock().unwrap();
-                            if slot.as_ref().is_some_and(|(c, _)| c == &cookie) {
-                                slot.take().map(|(_, msg)| msg)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(msg) = call {
+                        if let Some(msg) = take_pending(&mut pending, &cookie) {
                             let _ = bus.reply_error(
                                 &msg,
                                 "org.freedesktop.PolicyKit1.Error.Cancelled",
@@ -534,15 +526,7 @@ fn run_agent_loop(
             while let Ok(result) = helper_rx.try_recv() {
                 match result.outcome {
                     Ok(()) => {
-                        let call = {
-                            let mut slot = pending.lock().unwrap();
-                            if slot.as_ref().is_some_and(|(c, _)| c == &result.cookie) {
-                                slot.take().map(|(_, msg)| msg)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(msg) = call {
+                        if let Some(msg) = take_pending(&mut pending, &result.cookie) {
                             let _ = bus.reply(&msg, &[]);
                         }
                         let _ = event_tx.send(PolkitEvent::Dismiss {
@@ -569,16 +553,20 @@ fn run_agent_loop(
                 if message.kind != Some(Kind::Call) {
                     continue;
                 }
-                handle_polkit_call(&mut bus, &message, &pending, &event_tx, &shell_waker);
+                handle_polkit_call(&mut bus, &message, &mut pending, &event_tx, &shell_waker);
             }
         }
     }
 }
 
+fn take_pending(pending: &mut Option<(String, Message)>, cookie: &str) -> Option<Message> {
+    pending.take_if(|(c, _)| c == cookie).map(|(_, msg)| msg)
+}
+
 fn handle_polkit_call(
     bus: &mut Bus,
     call: &Message,
-    pending: &Arc<Mutex<Option<(String, Message)>>>,
+    pending: &mut Option<(String, Message)>,
     event_tx: &Sender<PolkitEvent>,
     shell_waker: &Waker,
 ) {
@@ -626,11 +614,7 @@ fn handle_polkit_call(
             };
 
             // If another prompt is somehow active, cancel it cleanly first.
-            if let Some((_, prev)) = pending
-                .lock()
-                .unwrap()
-                .replace((cookie.clone(), call.clone()))
-            {
+            if let Some((_, prev)) = pending.replace((cookie.clone(), call.clone())) {
                 let _ = bus.reply_error(
                     &prev,
                     "org.freedesktop.PolicyKit1.Error.Cancelled",
@@ -653,15 +637,7 @@ fn handle_polkit_call(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            let prev = {
-                let mut slot = pending.lock().unwrap();
-                if slot.as_ref().is_some_and(|(c, _)| c == &cookie) {
-                    slot.take().map(|(_, msg)| msg)
-                } else {
-                    None
-                }
-            };
-            if let Some(msg) = prev {
+            if let Some(msg) = take_pending(pending, &cookie) {
                 let _ = bus.reply_error(
                     &msg,
                     "org.freedesktop.PolicyKit1.Error.Cancelled",

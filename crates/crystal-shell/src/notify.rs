@@ -43,6 +43,9 @@ pub const MAX_HISTORY: usize = 50;
 pub const CONFIG_ERROR: u32 = u32::MAX;
 /// Id of the low-battery warning notification.
 pub const LOW_BATTERY: u32 = u32::MAX - 1;
+/// Ids of the notifications passed by `crystal-comp --notification`
+/// (goldens), counting down for at most [`MAX_HISTORY`].
+pub const STARTUP_FIRST: u32 = u32::MAX - 2;
 /// Id of the "Thunderbolt device waiting for approval" notification (below
 /// the goldens' startup notifications).
 pub const THUNDERBOLT: u32 = u32::MAX - 64;
@@ -195,6 +198,14 @@ pub struct Banner {
     pub leaving: bool,
 }
 
+/// Active tab in the notification centre.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CentreTab {
+    #[default]
+    Notifications,
+    Today,
+}
+
 /// History, unread count, banner, and the centre's view state.
 #[derive(Debug)]
 pub struct Notifications {
@@ -212,9 +223,8 @@ pub struct Notifications {
     pub date: String,
     /// The notification being replied to and the text typed so far.
     pub replying: Option<(u32, String)>,
-    /// The centre shows Today (calendar, agenda, clocks, timer) instead of
-    /// the notifications.
-    pub today_tab: bool,
+    /// Active tab in the centre (notifications or Today).
+    pub tab: CentreTab,
 }
 
 impl Default for Notifications {
@@ -228,7 +238,7 @@ impl Default for Notifications {
             opened_at: Instant::now(),
             date: String::new(),
             replying: None,
-            today_tab: false,
+            tab: CentreTab::Notifications,
         }
     }
 }
@@ -318,7 +328,7 @@ pub fn startup_notifications() -> Vec<Notification> {
                 .take(MAX_HISTORY)
                 .enumerate()
                 .map(|(index, summary)| Notification {
-                    id: u32::MAX - 1 - index as u32,
+                    id: STARTUP_FIRST - index as u32,
                     app: "system".into(),
                     app_name: "Crystal".into(),
                     summary: summary.to_owned(),
@@ -824,14 +834,14 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
             pill_button(
                 Some(IconName::Bell),
                 "Notifications",
-                !state.today_tab,
-                Msg::CentreTab(false),
+                state.tab == CentreTab::Notifications,
+                Msg::CentreTab(CentreTab::Notifications),
             ),
             pill_button(
                 Some(IconName::Calendar),
                 "Today",
-                state.today_tab,
-                Msg::CentreTab(true),
+                state.tab == CentreTab::Today,
+                Msg::CentreTab(CentreTab::Today),
             ),
         ])
         .with_gap(6.0)
@@ -840,7 +850,7 @@ pub fn centre_view(shell: &Shell) -> Node<Msg> {
     )
     .fill_width();
     let mut rows = vec![header, tabs];
-    if state.today_tab {
+    if state.tab == CentreTab::Today {
         let mut today = Node::scroll(Scroll::vertical(crate::calendar::today_view(shell)))
             .fill_width()
             .key("today");
