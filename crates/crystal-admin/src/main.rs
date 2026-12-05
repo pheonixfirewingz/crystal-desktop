@@ -251,10 +251,14 @@ fn write_avatar(user: &str, image: &[u8]) -> Result {
     std::fs::create_dir_all(dir)?;
     crystal_sys::fs::set_mode(dir, 0o755)?;
     let path = dir.join(user);
-    let temp = dir.join(format!(".{user}.new"));
+    let temp = dir.join(format!(".{user}.new.{}", std::process::id()));
     std::fs::write(&temp, image)?;
-    crystal_sys::fs::set_mode(&temp, 0o644)?;
-    std::fs::rename(&temp, &path)?;
+    if let Err(err) =
+        crystal_sys::fs::set_mode(&temp, 0o644).and_then(|()| std::fs::rename(&temp, &path))
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -516,10 +520,14 @@ fn write_root_file(path: &str, content: &str) -> Result {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension("conf.new");
+    let temp = path.with_extension(format!("conf.new.{}", std::process::id()));
     std::fs::write(&temp, content)?;
-    crystal_sys::fs::set_mode(&temp, 0o644)?;
-    std::fs::rename(&temp, path)?;
+    if let Err(err) =
+        crystal_sys::fs::set_mode(&temp, 0o644).and_then(|()| std::fs::rename(&temp, path))
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
