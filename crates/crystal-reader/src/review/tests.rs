@@ -1,4 +1,5 @@
 use super::*;
+use crystal_wayland::a11y::wire::OUTCOME_REFUSED;
 use crystal_wayland::a11y::{Rect, TextSelection};
 
 const WINDOW: u64 = 1 << 40;
@@ -46,7 +47,9 @@ fn spoken(outputs: &[Output]) -> Vec<(&str, bool)> {
     outputs
         .iter()
         .filter_map(|output| match output {
-            Output::Speak { text, interrupt } => Some((text.as_str(), *interrupt)),
+            Output::Speak { text, priority } => {
+                Some((text.as_str(), *priority == Priority::Interrupt))
+            }
             _ => None,
         })
         .collect()

@@ -6,7 +6,13 @@
 //! event loop in `main.rs` carries them out. Keeping this pure lets the
 //! tests drive every announcement without a compositor or a synthesizer.
 
-use crystal_wayland::a11y::wire::*;
+use crate::speech::Priority;
+use crystal_wayland::a11y::wire::{
+    COMMAND_ACTIVATE, COMMAND_FIRST, COMMAND_FOCUS, COMMAND_LAST, COMMAND_NEXT,
+    COMMAND_NEXT_HEADING, COMMAND_NEXT_WINDOW, COMMAND_PREVIOUS, COMMAND_PREVIOUS_HEADING,
+    COMMAND_PREVIOUS_WINDOW, COMMAND_REPEAT, COMMAND_SAY_ALL, COMMAND_STOP, COMMAND_WHERE_AM_I,
+    OUTCOME_BUSY, OUTCOME_OK, OUTCOME_TIMEOUT,
+};
 use crystal_wayland::a11y::{
     A11yNode, A11ySnapshot, Action, ActionFlags, Role, StateFlags, TextSelection,
 };
@@ -56,11 +62,10 @@ impl Echo {
 /// Something the event loop must do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
-    /// Speak `text`. `interrupt` silences what is being said first (focus
-    /// moves, commands); otherwise it queues (live regions).
+    /// Speak `text`, either interrupting current speech or queueing behind it.
     Speak {
         text: String,
-        interrupt: bool,
+        priority: Priority,
     },
     /// Silence speech now.
     Stop,
@@ -169,7 +174,7 @@ impl Reader {
 
     /// What to say when the reader starts.
     pub fn start(&self) -> Vec<Output> {
-        vec![speak("Screen reader on", true)]
+        vec![say("Screen reader on")]
     }
 
     pub fn window(
@@ -290,8 +295,8 @@ impl Reader {
             self.performs.remove(at);
             return match outcome {
                 OUTCOME_OK => Vec::new(),
-                OUTCOME_BUSY | OUTCOME_TIMEOUT => vec![speak("Not responding", true)],
-                _ => vec![speak("Not available", true)],
+                OUTCOME_BUSY | OUTCOME_TIMEOUT => vec![say("Not responding")],
+                _ => vec![say("Not available")],
             };
         }
         Vec::new()
@@ -339,13 +344,13 @@ impl Reader {
 
     fn step(&mut self, step: Step) -> Vec<Output> {
         let Some(reading) = self.reading.as_mut() else {
-            return vec![speak("No window", true)];
+            return vec![say("No window")];
         };
         let Some(snapshot) = reading.snapshot.as_ref() else {
-            return vec![speak("Loading", true)];
+            return vec![say("Loading")];
         };
         if reading.items.is_empty() {
-            return vec![speak("Empty", true)];
+            return vec![say("Empty")];
         }
         let current = reading
             .cursor
@@ -375,18 +380,15 @@ impl Reader {
             }
         };
         let Some(target) = target else {
-            return vec![speak(
-                match step {
-                    Step::Next | Step::Last => "End",
-                    Step::Previous | Step::First => "Start",
-                    Step::NextHeading | Step::PreviousHeading => "No more headings",
-                },
-                true,
-            )];
+            return vec![say(match step {
+                Step::Next | Step::Last => "End",
+                Step::Previous | Step::First => "Start",
+                Step::NextHeading | Step::PreviousHeading => "No more headings",
+            })];
         };
         let node = &snapshot.nodes[reading.items[target]];
         reading.cursor = Some(node.id);
-        vec![speak(&describe(snapshot, node), true)]
+        vec![say(&describe(snapshot, node))]
     }
 
     fn cursor_node(&self) -> Option<(&Reading, &A11ySnapshot, &A11yNode)> {
@@ -399,17 +401,17 @@ impl Reader {
 
     fn repeat(&self) -> Vec<Output> {
         match self.cursor_node() {
-            Some((_, snapshot, node)) => vec![speak(&describe(snapshot, node), true)],
+            Some((_, snapshot, node)) => vec![say(&describe(snapshot, node))],
             None => self.where_am_i(),
         }
     }
 
     fn say_all(&mut self) -> Vec<Output> {
         let Some(reading) = self.reading.as_mut() else {
-            return vec![speak("No window", true)];
+            return vec![say("No window")];
         };
         let Some(snapshot) = reading.snapshot.as_ref() else {
-            return vec![speak("Loading", true)];
+            return vec![say("Loading")];
         };
         let start = reading
             .cursor
@@ -429,20 +431,19 @@ impl Reader {
             reading.cursor = Some(node.id);
         }
         if text.is_empty() {
-            return vec![speak("Empty", true)];
+            return vec![say("Empty")];
         }
-        vec![speak(&text, true)]
+        vec![say(&text)]
     }
 
     fn where_am_i(&self) -> Vec<Output> {
         let Some(reading) = self.reading.as_ref() else {
-            return vec![speak("No window", true)];
+            return vec![say("No window")];
         };
         let mut text = self
             .windows
             .get(&reading.window)
-            .map(window_name)
-            .unwrap_or_else(|| "Window".into());
+            .map_or_else(|| "Window".into(), window_name);
         if let Some(snapshot) = reading.snapshot.as_ref() {
             match focused_node(snapshot) {
                 Some(node) => {
@@ -452,12 +453,12 @@ impl Reader {
                 None => text.push_str(". Nothing focused"),
             }
         }
-        vec![speak(&text, true)]
+        vec![say(&text)]
     }
 
     fn act(&mut self, action: Action) -> Vec<Output> {
         let Some((reading, snapshot, node)) = self.cursor_node() else {
-            return vec![speak("Nothing selected", true)];
+            return vec![say("Nothing selected")];
         };
         let action = match action {
             // A control that cannot be activated may still take focus.
@@ -465,14 +466,11 @@ impl Reader {
             other => other,
         };
         if !node.actions.contains(action.flag()) {
-            return vec![speak(
-                if action == Action::Focus {
-                    "Cannot focus"
-                } else {
-                    "No action"
-                },
-                true,
-            )];
+            return vec![say(if action == Action::Focus {
+                "Cannot focus"
+            } else {
+                "No action"
+            })];
         }
         let (window, node, generation) = (reading.window, node.id, snapshot.generation);
         let serial = self.serial();
@@ -494,7 +492,7 @@ impl Reader {
         let current = self.reading.as_ref().map(|r| r.window);
         let ids: Vec<u64> = self.windows.keys().copied().collect();
         if ids.is_empty() {
-            return vec![speak("No windows", true)];
+            return vec![say("No windows")];
         }
         let at = current.and_then(|id| ids.iter().position(|&w| w == id));
         let next = match (at, forward) {
@@ -503,7 +501,7 @@ impl Reader {
             (Some(at), false) => ids[(at + ids.len() - 1) % ids.len()],
         };
         if Some(next) == current {
-            return vec![speak("Only one window", true)];
+            return vec![say("Only one window")];
         }
         self.read_window(next)
     }
@@ -519,10 +517,17 @@ enum Step {
     PreviousHeading,
 }
 
-fn speak(text: &str, interrupt: bool) -> Output {
+fn say(text: &str) -> Output {
     Output::Speak {
         text: text.to_owned(),
-        interrupt,
+        priority: Priority::Interrupt,
+    }
+}
+
+fn queue(text: &str) -> Output {
+    Output::Speak {
+        text: text.to_owned(),
+        priority: Priority::Queue,
     }
 }
 
@@ -547,22 +552,22 @@ fn absorb(
     });
     let first = reading.snapshot.is_none();
     if std::mem::take(&mut reading.introduce) {
-        let mut text = info.map(window_name).unwrap_or_else(|| "Window".into());
+        let mut text = info.map_or_else(|| "Window".into(), window_name);
         if let Some(node) = focused_node(&snapshot) {
             text.push_str(". ");
             text.push_str(&describe(&snapshot, node));
         }
-        out.push(speak(&text, true));
+        out.push(say(&text));
     } else if let Some(now) = &focus {
         match &reading.focus {
             Some(before) if before.node == now.node => {
                 if let Some(text) = focus_change(before, now, echo) {
-                    out.push(speak(&text, true));
+                    out.push(say(&text));
                 }
             }
             _ => {
                 let node = focused_node(&snapshot).expect("focus came from this snapshot");
-                out.push(speak(&describe(&snapshot, node), true));
+                out.push(say(&describe(&snapshot, node)));
             }
         }
     }
@@ -576,7 +581,7 @@ fn absorb(
     {
         let text = subtree_text(&snapshot, node);
         if !first && !text.is_empty() && reading.live.get(&node.id) != Some(&text) {
-            out.push(speak(&text, false));
+            out.push(queue(&text));
         }
         live.insert(node.id, text);
     }

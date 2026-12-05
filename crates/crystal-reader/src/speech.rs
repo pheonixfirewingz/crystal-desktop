@@ -68,6 +68,15 @@ enum Backend {
     Silent,
 }
 
+/// Whether an utterance interrupts current speech or queues behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    /// Silence pending speech first (focus moves, commands).
+    Interrupt,
+    /// Queue behind what is currently spoken (live regions).
+    Queue,
+}
+
 /// How the reader sounds (Refract › Accessibility).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
@@ -155,13 +164,13 @@ impl Speaker {
         }
     }
 
-    /// Speaks `text`, first silencing everything pending when `interrupt`.
-    pub fn speak(&mut self, text: &str, interrupt: bool) {
+    /// Speaks `text`, either interrupting pending speech or queueing behind it.
+    pub fn speak(&mut self, text: &str, priority: Priority) {
         let text = one_line(text);
         if text.is_empty() {
             return;
         }
-        if interrupt {
+        if priority == Priority::Interrupt {
             self.stop();
         }
         match &mut self.backend {
@@ -434,12 +443,12 @@ mod tests {
             voice: Voice::default(),
             reported: false,
         };
-        speaker.speak("Files, button", true);
+        speaker.speak("Files, button", Priority::Interrupt);
         speaker.set_voice(Voice {
             rate: 40,
             kind: VoiceKind::Female,
         });
-        speaker.speak("Saved", false);
+        speaker.speak("Saved", Priority::Queue);
         drop(speaker);
         let mut received = String::new();
         theirs.read_to_string(&mut received).unwrap();

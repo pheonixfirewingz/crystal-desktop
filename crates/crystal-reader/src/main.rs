@@ -11,8 +11,14 @@
 mod review;
 mod speech;
 
+use crystal_sys::fd::AsFd;
 use crystal_sys::poll::PollFd;
-use crystal_wayland::a11y::wire::*;
+use crystal_wayland::a11y::wire::{
+    CONSUMER_EVT_CHANGED, CONSUMER_EVT_COMMAND, CONSUMER_EVT_DENIED, CONSUMER_EVT_FOCUS,
+    CONSUMER_EVT_RESULT, CONSUMER_EVT_SNAPSHOT, CONSUMER_EVT_WINDOW, CONSUMER_EVT_WINDOW_REMOVED,
+    CONSUMER_REQ_HELLO, CONSUMER_REQ_PERFORM, CONSUMER_REQ_SNAPSHOT, CONSUMER_REQ_SUBSCRIBE,
+    CONSUMER_VERSION, KIND_SCREEN_READER, join, split,
+};
 use crystal_wayland::a11y::{self, MAX_SNAPSHOT_BYTES};
 use crystal_wayland::{Arguments, Connection, Message, Reader as Args};
 use review::{Echo, Output, Reader};
@@ -152,8 +158,6 @@ fn settings_from(config: &crystal_config::Config) -> Settings {
     }
 }
 
-use crystal_sys::fd::AsFd;
-
 /// Binds `crystal_a11y_consumer_v1`, which the compositor offers only on
 /// this connection. A `wl_display.sync` bounds the wait for the globals.
 fn bind_consumer(connection: &mut Connection) -> io::Result<()> {
@@ -246,7 +250,7 @@ fn dispatch(reader: &mut Reader, message: Message) -> io::Result<Vec<Output>> {
                 .fds
                 .into_iter()
                 .next()
-                .and_then(|fd| read_snapshot(File::from(fd), size));
+                .and_then(|fd| read_snapshot(&File::from(fd), size));
             reader.snapshot(serial, snapshot)
         }
         CONSUMER_EVT_CHANGED => reader.changed(window(&mut args)?),
@@ -262,8 +266,8 @@ fn dispatch(reader: &mut Reader, message: Message) -> io::Result<Vec<Output>> {
 
 /// Reads a snapshot the compositor rebuilt: sealed, bounded, positioned
 /// reads, never a mapping, and strictly decoded.
-fn read_snapshot(file: File, size: usize) -> Option<a11y::A11ySnapshot> {
-    let bytes = crystal_sys::shm::read_sealed(&file, size, MAX_SNAPSHOT_BYTES).ok()?;
+fn read_snapshot(file: &File, size: usize) -> Option<a11y::A11ySnapshot> {
+    let bytes = crystal_sys::shm::read_sealed(file, size, MAX_SNAPSHOT_BYTES).ok()?;
     a11y::decode(&bytes).ok()
 }
 
@@ -274,7 +278,7 @@ fn carry_out(
 ) -> io::Result<()> {
     for output in outputs {
         match output {
-            Output::Speak { text, interrupt } => speaker.speak(&text, interrupt),
+            Output::Speak { text, priority } => speaker.speak(&text, priority),
             Output::Stop => speaker.stop(),
             Output::Subscribe { window, on } => {
                 let (lo, hi) = split(window);
