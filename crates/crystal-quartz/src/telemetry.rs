@@ -84,7 +84,7 @@ impl SampleHistory {
         self.values.push(value.clamp(0.0, 1.0));
     }
 
-    pub fn as_vec(&self) -> Vec<f32> {
+    pub fn to_vec(&self) -> Vec<f32> {
         self.values.clone()
     }
 }
@@ -566,24 +566,23 @@ impl TelemetryState {
             let (display_name, app_key, is_app) = classify_process(p, apps, self.my_uid);
 
             // Accumulate bounded App History
-            if self.app_history.contains_key(&display_name)
-                || self.app_history.len() < MAX_APP_HISTORY
-            {
-                let hist = self
-                    .app_history
-                    .entry(display_name.clone())
-                    .or_insert_with(|| AppHistoryRow {
-                        name: display_name.clone(),
-                        app_key: app_key.clone(),
-                        cpu_ticks: 0,
-                        peak_memory_kib: 0,
-                        disk_read_bytes: 0,
-                        disk_write_bytes: 0,
-                    });
+            if let Some(hist) = self.app_history.get_mut(&display_name) {
                 hist.cpu_ticks = hist.cpu_ticks.saturating_add(delta_ticks);
                 hist.peak_memory_kib = hist.peak_memory_kib.max(p.memory_kib);
                 hist.disk_read_bytes = hist.disk_read_bytes.saturating_add(delta_r);
                 hist.disk_write_bytes = hist.disk_write_bytes.saturating_add(delta_w);
+            } else if self.app_history.len() < MAX_APP_HISTORY {
+                self.app_history.insert(
+                    display_name.clone(),
+                    AppHistoryRow {
+                        name: display_name.clone(),
+                        app_key: app_key.clone(),
+                        cpu_ticks: delta_ticks,
+                        peak_memory_kib: p.memory_kib,
+                        disk_read_bytes: delta_r,
+                        disk_write_bytes: delta_w,
+                    },
+                );
             }
 
             rows.push(ProcessRow {
@@ -632,16 +631,14 @@ impl TelemetryState {
             };
             total_bps = total_bps.saturating_add(read_bps).saturating_add(write_bps);
 
-            let entry = if let Some(existing) = self.disks.iter_mut().find(|d| d.name == stat.name)
-            {
-                existing
-            } else {
-                self.disks.push(DiskTelemetry {
+            let entry = find_or_push_mut(
+                &mut self.disks,
+                |d| d.name == stat.name,
+                || DiskTelemetry {
                     name: stat.name.clone(),
                     ..DiskTelemetry::default()
-                });
-                self.disks.last_mut().unwrap()
-            };
+                },
+            );
             entry.read_bps = read_bps;
             entry.write_bps = write_bps;
             entry.total_read = stat.read_bytes;
@@ -677,15 +674,14 @@ impl TelemetryState {
             total_bps = total_bps.saturating_add(rx_bps).saturating_add(tx_bps);
 
             let link = links.iter().find(|l| l.name == stat.name);
-            let entry = if let Some(existing) = self.nets.iter_mut().find(|n| n.name == stat.name) {
-                existing
-            } else {
-                self.nets.push(NetTelemetry {
+            let entry = find_or_push_mut(
+                &mut self.nets,
+                |n| n.name == stat.name,
+                || NetTelemetry {
                     name: stat.name.clone(),
                     ..NetTelemetry::default()
-                });
-                self.nets.last_mut().unwrap()
-            };
+                },
+            );
             entry.is_ethernet = link.map_or(
                 stat.name.starts_with("en") || stat.name.starts_with("eth"),
                 |l| l.ethernet,
@@ -739,18 +735,17 @@ impl TelemetryState {
             }
             peak_util = peak_util.max(util);
 
-            let entry = if let Some(existing) = self.gpus.iter_mut().find(|g| g.card == stat.card) {
-                existing
-            } else {
-                self.gpus.push(GpuTelemetry {
+            let entry = find_or_push_mut(
+                &mut self.gpus,
+                |g| g.card == stat.card,
+                || GpuTelemetry {
                     card: stat.card.clone(),
                     ..GpuTelemetry::default()
-                });
-                self.gpus.last_mut().unwrap()
-            };
-            entry.name = stat.name.clone();
-            entry.driver = stat.driver.clone();
-            entry.pci_slot = stat.pci_slot.clone();
+                },
+            );
+            entry.name.clone_from(&stat.name);
+            entry.driver.clone_from(&stat.driver);
+            entry.pci_slot.clone_from(&stat.pci_slot);
             entry.utilization_percent = util;
             entry.freq_mhz = stat.freq_mhz;
             entry.max_freq_mhz = stat.max_freq_mhz;
@@ -793,7 +788,7 @@ impl TelemetryState {
         self.power.watts = watts;
         self.power.rapl_watts = rapl_watts;
         self.power.battery_percent = stat.battery_percent;
-        self.power.status = stat.status.clone();
+        self.power.status.clone_from(&stat.status);
         self.power.energy_now_mwh = stat.energy_now_mwh;
         self.power.energy_full_mwh = stat.energy_full_mwh;
         self.power.energy_design_mwh = stat.energy_design_mwh;
@@ -1019,23 +1014,25 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
     let mut map: HashMap<String, ProcessGroup> = HashMap::new();
     for (idx, row) in rows.iter().enumerate() {
         let root = &rows[resolve_root(idx)];
-        let group_name = root.display_name.clone();
-        let entry = map
-            .entry(group_name.clone())
-            .or_insert_with(|| ProcessGroup {
-                name: group_name,
-                app_key: root.app_key.clone(),
-                is_app: root.is_app,
-                primary_pid: root.pid,
-                state: root.state,
-                cpu_percent: 0.0,
-                memory_kib: 0,
-                gpu_kib: 0,
-                disk_bps: 0,
-                threads: 0,
-                count: 0,
-                members: Vec::new(),
-            });
+        let entry = if let Some(existing) = map.get_mut(&root.display_name) {
+            existing
+        } else {
+            map.entry(root.display_name.clone())
+                .or_insert_with(|| ProcessGroup {
+                    name: root.display_name.clone(),
+                    app_key: root.app_key.clone(),
+                    is_app: root.is_app,
+                    primary_pid: root.pid,
+                    state: root.state,
+                    cpu_percent: 0.0,
+                    memory_kib: 0,
+                    gpu_kib: 0,
+                    disk_bps: 0,
+                    threads: 0,
+                    count: 0,
+                    members: Vec::new(),
+                })
+        };
         entry.is_app |= row.is_app;
         if row.pid == root.pid {
             entry.primary_pid = root.pid;
@@ -1054,55 +1051,125 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
     map.into_values().collect()
 }
 
+fn find_or_push_mut<T>(
+    items: &mut Vec<T>,
+    predicate: impl Fn(&T) -> bool,
+    make: impl FnOnce() -> T,
+) -> &mut T {
+    if let Some(pos) = items.iter().position(predicate) {
+        &mut items[pos]
+    } else {
+        items.push(make());
+        items.last_mut().expect("element was just pushed")
+    }
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+struct SortMetrics<'a> {
+    name: &'a str,
+    pid: u32,
+    state: ProcessState,
+    cpu_percent: f32,
+    memory_kib: u64,
+    gpu_kib: u64,
+    disk_bps: u64,
+    threads: u32,
+}
+
+fn compare_metrics(
+    a: SortMetrics<'_>,
+    b: SortMetrics<'_>,
+    column: SortColumn,
+) -> std::cmp::Ordering {
+    match column {
+        SortColumn::Name => cmp_ignore_case(a.name, b.name),
+        SortColumn::Pid => a.pid.cmp(&b.pid),
+        SortColumn::Status => a.state.label().cmp(b.state.label()),
+        SortColumn::Cpu => a
+            .cpu_percent
+            .partial_cmp(&b.cpu_percent)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
+        SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
+        SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
+        SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
+            .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
+            .then_with(|| {
+                a.cpu_percent
+                    .partial_cmp(&b.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        SortColumn::Threads => a.threads.cmp(&b.threads),
+    }
+}
+
+fn compare_groups(
+    a: &ProcessGroup,
+    b: &ProcessGroup,
+    column: SortColumn,
+    ascending: bool,
+) -> std::cmp::Ordering {
+    let ord = compare_metrics(
+        SortMetrics {
+            name: &a.name,
+            pid: a.primary_pid,
+            state: a.state,
+            cpu_percent: a.cpu_percent,
+            memory_kib: a.memory_kib,
+            gpu_kib: a.gpu_kib,
+            disk_bps: a.disk_bps,
+            threads: a.threads,
+        },
+        SortMetrics {
+            name: &b.name,
+            pid: b.primary_pid,
+            state: b.state,
+            cpu_percent: b.cpu_percent,
+            memory_kib: b.memory_kib,
+            gpu_kib: b.gpu_kib,
+            disk_bps: b.disk_bps,
+            threads: b.threads,
+        },
+        column,
+    );
+    let ord = if ascending { ord } else { ord.reverse() };
+    ord.then_with(|| a.name.cmp(&b.name))
+}
+
 pub fn sort_group_refs(groups: &mut [&ProcessGroup], column: SortColumn, ascending: bool) {
-    groups.sort_by(|a, b| {
-        let ord = match column {
-            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortColumn::Pid => a.primary_pid.cmp(&b.primary_pid),
-            SortColumn::Status => a.state.label().cmp(b.state.label()),
-            SortColumn::Cpu => a
-                .cpu_percent
-                .partial_cmp(&b.cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
-            SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
-            SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
-            SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
-                .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
-                .then_with(|| {
-                    a.cpu_percent
-                        .partial_cmp(&b.cpu_percent)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }),
-            SortColumn::Threads => a.threads.cmp(&b.threads),
-        };
-        let ord = if ascending { ord } else { ord.reverse() };
-        ord.then_with(|| a.name.cmp(&b.name))
-    });
+    groups.sort_by(|a, b| compare_groups(a, b, column, ascending));
 }
 
 pub fn sort_process_refs(rows: &mut [&ProcessRow], column: SortColumn, ascending: bool) {
     rows.sort_by(|a, b| {
-        let ord = match column {
-            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortColumn::Pid => a.pid.cmp(&b.pid),
-            SortColumn::Status => a.state.label().cmp(b.state.label()),
-            SortColumn::Cpu => a
-                .cpu_percent
-                .partial_cmp(&b.cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
-            SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
-            SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
-            SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
-                .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
-                .then_with(|| {
-                    a.cpu_percent
-                        .partial_cmp(&b.cpu_percent)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }),
-            SortColumn::Threads => a.threads.cmp(&b.threads),
-        };
+        let ord = compare_metrics(
+            SortMetrics {
+                name: &a.name,
+                pid: a.pid,
+                state: a.state,
+                cpu_percent: a.cpu_percent,
+                memory_kib: a.memory_kib,
+                gpu_kib: a.gpu_kib,
+                disk_bps: a.disk_bps,
+                threads: a.threads,
+            },
+            SortMetrics {
+                name: &b.name,
+                pid: b.pid,
+                state: b.state,
+                cpu_percent: b.cpu_percent,
+                memory_kib: b.memory_kib,
+                gpu_kib: b.gpu_kib,
+                disk_bps: b.disk_bps,
+                threads: b.threads,
+            },
+            column,
+        );
         let ord = if ascending { ord } else { ord.reverse() };
         ord.then_with(|| a.pid.cmp(&b.pid))
     });
@@ -1110,30 +1177,7 @@ pub fn sort_process_refs(rows: &mut [&ProcessRow], column: SortColumn, ascending
 
 #[cfg(test)]
 pub fn sort_groups(groups: &mut [ProcessGroup], column: SortColumn, ascending: bool) {
-    groups.sort_by(|a, b| {
-        let ord = match column {
-            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortColumn::Pid => a.primary_pid.cmp(&b.primary_pid),
-            SortColumn::Status => a.state.label().cmp(b.state.label()),
-            SortColumn::Cpu => a
-                .cpu_percent
-                .partial_cmp(&b.cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortColumn::Memory => a.memory_kib.cmp(&b.memory_kib),
-            SortColumn::GpuMemory => a.gpu_kib.cmp(&b.gpu_kib),
-            SortColumn::Disk => a.disk_bps.cmp(&b.disk_bps),
-            SortColumn::Power => PowerImpact::from_usage(a.cpu_percent, a.disk_bps)
-                .cmp(&PowerImpact::from_usage(b.cpu_percent, b.disk_bps))
-                .then_with(|| {
-                    a.cpu_percent
-                        .partial_cmp(&b.cpu_percent)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }),
-            SortColumn::Threads => a.threads.cmp(&b.threads),
-        };
-        let ord = if ascending { ord } else { ord.reverse() };
-        ord.then_with(|| a.name.cmp(&b.name))
-    });
+    groups.sort_by(|a, b| compare_groups(a, b, column, ascending));
 }
 
 fn parse_systemctl_line(line: &str, scope: &'static str) -> Option<ServiceEntry> {

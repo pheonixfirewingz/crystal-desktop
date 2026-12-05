@@ -1019,7 +1019,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         "CPU",
         &format!("{:.0}%", t.cpu_percent),
         &cpu_sub,
-        LineGraph::sparkline(t.cpu_history.as_vec(), HISTORY_LEN, ColorToken::Accent),
+        LineGraph::sparkline(t.cpu_history.to_vec(), HISTORY_LEN, ColorToken::Accent),
         app.perf_target == PerfTarget::Cpu,
         Msg::SelectPerf(PerfTarget::Cpu),
     ));
@@ -1035,7 +1035,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         &format!("{mem_pct}%"),
         &format_kib_pair(mem.used_kib, mem.total_kib),
         LineGraph::sparkline(
-            t.memory_history.as_vec(),
+            t.memory_history.to_vec(),
             HISTORY_LEN,
             ColorToken::IconData(0x7b5cff),
         ),
@@ -1052,8 +1052,8 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 format_disk_rate(disk.read_bps),
                 format_disk_rate(disk.write_bps)
             ),
-            LineGraph::sparkline(disk.read_history.as_vec(), HISTORY_LEN, ColorToken::Ok)
-                .with_secondary(disk.write_history.as_vec(), ColorToken::Warn),
+            LineGraph::sparkline(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
+                .with_secondary(disk.write_history.to_vec(), ColorToken::Warn),
             app.perf_target == PerfTarget::Disk(idx),
             Msg::SelectPerf(PerfTarget::Disk(idx)),
         ));
@@ -1070,11 +1070,11 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 format_net_rate(net.rx_bps)
             ),
             LineGraph::sparkline(
-                net.rx_history.as_vec(),
+                net.rx_history.to_vec(),
                 HISTORY_LEN,
                 ColorToken::IconData(0x22a8a0),
             )
-            .with_secondary(net.tx_history.as_vec(), ColorToken::Accent),
+            .with_secondary(net.tx_history.to_vec(), ColorToken::Accent),
             app.perf_target == PerfTarget::Net(idx),
             Msg::SelectPerf(PerfTarget::Net(idx)),
         ));
@@ -1093,7 +1093,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             &format!("{:.0}%", gpu.utilization_percent),
             &detail,
             LineGraph::sparkline(
-                gpu.util_history.as_vec(),
+                gpu.util_history.to_vec(),
                 HISTORY_LEN,
                 ColorToken::IconData(0x22a8a0),
             ),
@@ -1112,7 +1112,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         "Power",
         &pwr_headline,
         &pwr_sub,
-        LineGraph::sparkline(pwr.history.as_vec(), HISTORY_LEN, ColorToken::Warn),
+        LineGraph::sparkline(pwr.history.to_vec(), HISTORY_LEN, ColorToken::Warn),
         app.perf_target == PerfTarget::Power,
         Msg::SelectPerf(PerfTarget::Power),
     ));
@@ -1327,7 +1327,7 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
                             ),
                         ]))
                         .fill_width(),
-                        LineGraph::new(hist.as_vec(), HISTORY_LEN, ColorToken::Accent)
+                        LineGraph::new(hist.to_vec(), HISTORY_LEN, ColorToken::Accent)
                             .with_height(64.0)
                             .node()
                             .fill_width(),
@@ -1354,7 +1354,7 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
                     ),
                 ]))
                 .fill_width(),
-                LineGraph::new(t.cpu_history.as_vec(), HISTORY_LEN, ColorToken::Accent)
+                LineGraph::new(t.cpu_history.to_vec(), HISTORY_LEN, ColorToken::Accent)
                     .with_height(200.0)
                     .node()
                     .fill_width(),
@@ -1433,7 +1433,7 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     .fill_width();
 
     let graph = LineGraph::new(
-        app.telemetry.memory_history.as_vec(),
+        app.telemetry.memory_history.to_vec(),
         HISTORY_LEN,
         ColorToken::IconData(0x7b5cff),
     )
@@ -1546,8 +1546,8 @@ fn perf_disk_detail(idx: usize, disk: &DiskTelemetry) -> Node<Msg> {
     )
     .fill_width();
 
-    let graph = LineGraph::new(disk.read_history.as_vec(), HISTORY_LEN, ColorToken::Ok)
-        .with_secondary(disk.write_history.as_vec(), ColorToken::Warn)
+    let graph = LineGraph::new(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
+        .with_secondary(disk.write_history.to_vec(), ColorToken::Warn)
         .with_height(200.0)
         .node()
         .fill_width();
@@ -1592,11 +1592,11 @@ fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
     .fill_width();
 
     let graph = LineGraph::new(
-        net.rx_history.as_vec(),
+        net.rx_history.to_vec(),
         HISTORY_LEN,
         ColorToken::IconData(0x22a8a0),
     )
-    .with_secondary(net.tx_history.as_vec(), ColorToken::Accent)
+    .with_secondary(net.tx_history.to_vec(), ColorToken::Accent)
     .with_height(200.0)
     .node()
     .fill_width();
@@ -1672,7 +1672,7 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
             ]))
             .fill_width(),
             LineGraph::new(
-                gpu.util_history.as_vec(),
+                gpu.util_history.to_vec(),
                 HISTORY_LEN,
                 ColorToken::IconData(0x22a8a0),
             )
@@ -1709,7 +1709,7 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
                     ]))
                     .fill_width(),
                     LineGraph::new(
-                        gpu.vram_history.as_vec(),
+                        gpu.vram_history.to_vec(),
                         HISTORY_LEN,
                         ColorToken::IconData(0x7b5cff),
                     )
@@ -1832,7 +1832,7 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
                 ),
             ]))
             .fill_width(),
-            LineGraph::new(pwr.history.as_vec(), HISTORY_LEN, ColorToken::Warn)
+            LineGraph::new(pwr.history.to_vec(), HISTORY_LEN, ColorToken::Warn)
                 .with_height(190.0)
                 .node()
                 .fill_width(),
@@ -2010,6 +2010,7 @@ fn app_history_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         b.cpu_ticks
             .cmp(&a.cpu_ticks)
             .then_with(|| b.peak_memory_kib.cmp(&a.peak_memory_kib))
+            .then_with(|| a.name.cmp(&b.name))
     });
 
     let top = Node::row(
