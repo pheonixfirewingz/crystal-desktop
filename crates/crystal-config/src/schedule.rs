@@ -4,6 +4,7 @@ use crystal_sys::time::LocalTime;
 use serde_json::{Value, json};
 use std::path::Path;
 
+use crate::calendar;
 use crate::{ConfigError, validate_wallpaper};
 
 /// Most scheduled wallpaper rules a configuration may hold.
@@ -227,7 +228,7 @@ impl Holiday {
     }
 
     pub fn matches(self, year: i32, month: u8, day: u8, span: HolidaySpan) -> bool {
-        let today = days_from_civil(year, month, day);
+        let today = calendar::days_from_civil(year, u32::from(month), u32::from(day));
         match span {
             HolidaySpan::Day => {
                 let (h_month, h_day) = self.date(year);
@@ -237,7 +238,8 @@ impl Holiday {
                 // Check adjacent years so New Year (Jan 1) covers Dec 27–31 of the prior year.
                 for check_year in [year - 1, year, year + 1] {
                     let (h_month, h_day) = self.date(check_year);
-                    let target = days_from_civil(check_year, h_month, h_day);
+                    let target =
+                        calendar::days_from_civil(check_year, u32::from(h_month), u32::from(h_day));
                     if today >= target - 5 && today <= target + 1 {
                         return true;
                     }
@@ -250,8 +252,8 @@ impl Holiday {
             }
             HolidaySpan::MonthUntilDayAfter => {
                 let (h_month, h_day) = self.date(year);
-                let start = days_from_civil(year, h_month, 1);
-                let end = days_from_civil(year, h_month, h_day) + 1;
+                let start = calendar::days_from_civil(year, u32::from(h_month), 1);
+                let end = calendar::days_from_civil(year, u32::from(h_month), u32::from(h_day)) + 1;
                 today >= start && today <= end
             }
         }
@@ -872,17 +874,6 @@ const fn time_in_range(
         // Wraps across midnight (e.g. 20:00 -> 06:00).
         now >= start || now < end
     }
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
-const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let y = year as i64 - if month <= 2 { 1 } else { 0 };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = month as i64;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// Meeus/Jones/Butcher Gregorian Easter Sunday `(month, day)`.

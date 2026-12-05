@@ -1,26 +1,64 @@
 //! Crystal's validated schema-v1 configuration and atomic persistence.
+//!
+//! [`Config`] is the parsed `config.json`; [`ConfigStore`] loads and saves
+//! it atomically and [`ConfigWatcher`] reports changes through inotify.
+//! The other modules turn individual preferences into the values their
+//! consumers need.
+
 mod avatar;
+mod calendar;
+mod choices;
 mod display_color;
+mod error;
 mod proxy;
 mod schedule;
+mod store;
 mod wm;
+mod xkb;
+
+// TODO: list avatar's items once PR #1 (which edits avatar.rs) merges.
 pub use avatar::*;
-pub use display_color::*;
-pub use proxy::*;
-pub use schedule::*;
-pub use wm::*;
+pub use choices::{
+    COLOR_FILTER_CHOICES, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_RATE, DISPLAY_SCALE_CHOICES,
+    DWELL_CHOICES, KEY_DELAY_CHOICES, MAGNIFICATION_CHOICES, MAGNIFIER_CHOICES,
+    READER_ECHO_CHOICES, READER_RATE_CHOICES, READER_VOICE_CHOICES, RENDERER_CHOICES, aid_delay,
+    default_scale_120_for_resolution, display_scale_120, format_scale_120, magnification,
+    pointer_size, pointer_speed, reader_rate, repeat_delay_ms, repeat_rate_hz, screen_off,
+    text_scale,
+};
+pub use display_color::{
+    DEFAULT_NIGHT_LIGHT_WARMTH, DisplayColor, HDR_SDR_WHITE_CHOICES, NIGHT_LIGHT_COOLEST_KELVIN,
+    NIGHT_LIGHT_FROM_CHOICES, NIGHT_LIGHT_SCHEDULES, NIGHT_LIGHT_TO_CHOICES,
+    NIGHT_LIGHT_WARMEST_KELVIN, NightLight, NightSchedule, NightState, SunTimes, format_clock,
+    icc_profile_directories, installed_icc_profiles, nearest_zone, parse_clock, parse_location,
+    sun_times, timezone_location, timezone_name, utc_offset_minutes, zone_coordinates, zone_table,
+};
+pub use error::ConfigError;
+pub use proxy::{DEFAULT_PROXY_IGNORE, PROXY_VARIABLES, ProxyMode};
+pub use schedule::{
+    HOLIDAY_SPANS, HOLIDAYS, Holiday, HolidaySpan, MAX_WALLPAPER_RULES, SEASONS, Season,
+    WallpaperRule, WallpaperSchedule, WallpaperWindow, discover_wallpapers_in_dir, easter_sunday,
+    thanksgiving_day,
+};
+pub use store::{ConfigStore, ConfigWatcher, atomic_write, config_path};
+pub use wm::{
+    HOT_CORNER_ACTIONS, HotCornerAction, HotCorners, KeyCombo, MAX_RULE_MATCH_BYTES,
+    MAX_WINDOW_RULES, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, SHORTCUT_ACTIONS, ShortcutAction,
+    WindowRule, effective_shortcut, evdev_key_name, parse_evdev_key, shortcut_action_for,
+    shortcut_conflicts,
+};
+pub use xkb::{
+    SystemKeyboard, XkbCatalog, XkbLayoutInfo, XkbVariantInfo, parse_system_keyboard,
+    system_keyboard, validate_xkb_layouts, validate_xkb_model, validate_xkb_options,
+    validate_xkb_variants,
+};
 
 use serde_json::{Value, json};
-use std::fmt;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u64 = 1;
 pub const DEFAULT_BLUR: u8 = 28;
 pub const MAX_BLUR: u8 = 64;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Built-in wallpaper presets from `plan/ui_design_spec.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,11 +159,11 @@ pub struct Config {
     /// Actions triggered when the pointer hits a screen corner.
     pub hot_corners: HotCorners,
     /// Custom keyboard shortcut overrides (`action_id -> "Super+Key"`, or `""` to disable).
-    pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub shortcuts: BTreeMap<String, String>,
     /// Restore window positions and workspaces after logout.
     pub session_restore: bool,
     /// Additional settings whose consumers can be implemented independently.
-    pub preferences: std::collections::BTreeMap<String, String>,
+    pub preferences: BTreeMap<String, String>,
 }
 
 /// Most taskbar pins.
@@ -333,172 +371,6 @@ impl Default for QuickSettings {
 }
 
 pub const MIN_BRIGHTNESS: u8 = 5;
-
-/// Refract › Keyboard slider defaults (percent), matching 25 keys a second
-/// after 600 ms.
-pub const DEFAULT_REPEAT_RATE: &str = "44";
-pub const DEFAULT_REPEAT_DELAY: &str = "50";
-
-/// Key repeat rate for the `repeat_rate` slider: 5 to 50 keys a second.
-pub fn repeat_rate_hz(percent: u8) -> u32 {
-    5 + (u32::from(percent.min(100)) * 45 + 50) / 100
-}
-
-/// Delay before repeat for the `repeat_delay` slider: 1000 down to 200 ms.
-pub fn repeat_delay_ms(percent: u8) -> u32 {
-    1000 - u32::from(percent.min(100)) * 8
-}
-
-/// Pointer speed multiplier for the `pointer_speed` slider: half to double
-/// speed, 1.0 at the middle.
-pub fn pointer_speed(percent: u8) -> f64 {
-    2f64.powf((f64::from(percent.min(100)) - 50.0) / 50.0)
-}
-
-/// Refract › Displays › Rendering, stored as the `renderer` preference.
-/// Software composes the whole desktop on the CPU: the compositor loads no
-/// GPU driver and offers no GPU buffers, so apps draw into shared memory.
-pub const RENDERER_CHOICES: [&str; 2] = ["Automatic", "Software"];
-
-/// Refract › Displays › Scale, stored as the `display_scale` preference.
-/// Quarter-step percentages match `plan/ui_design_spec.md` and keep glyph and
-/// icon caches compact and reusable.
-pub const DISPLAY_SCALE_CHOICES: [&str; 6] = ["Auto", "100%", "125%", "150%", "175%", "200%"];
-
-/// Parses a `display_scale` preference into a `wp_fractional_scale_v1`
-/// numerator (120 = 1.0×). Returns `None` for `"Auto"` or unrecognized values.
-pub fn display_scale_120(choice: &str) -> Option<u32> {
-    match choice.trim() {
-        "100%" => Some(120),
-        "125%" => Some(150),
-        "150%" => Some(180),
-        "175%" => Some(210),
-        "200%" => Some(240),
-        "300%" => Some(360),
-        _ => None,
-    }
-}
-
-/// Default scale numerator (in 1/120ths) for a physical display resolution
-/// when `display_scale` is `"Auto"`, matching `plan/ui_design_spec.md`.
-pub const fn default_scale_120_for_resolution(phys_w: u32, _phys_h: u32) -> u32 {
-    if phys_w >= 3840 {
-        240 // 200% for 4K
-    } else if phys_w >= 2560 {
-        150 // 125% for 1440p
-    } else {
-        120 // 100% for 1080p / 720p
-    }
-}
-
-/// Formats a `wp_fractional_scale_v1` numerator (120 = 1.0×) as a percentage.
-pub fn format_scale_120(scale_120: u32) -> String {
-    let pct = (u64::from(scale_120.max(120)) * 100 + 60) / 120;
-    format!("{pct}%")
-}
-
-/// Idle time before the screen turns off for the `screen_off` choice;
-/// `None` for Never.
-pub fn screen_off(choice: &str) -> Option<std::time::Duration> {
-    let minutes = match choice {
-        "Never" => return None,
-        "After 1 minute" => 1,
-        "After 2 minutes" => 2,
-        "After 10 minutes" => 10,
-        "After 15 minutes" => 15,
-        _ => 5,
-    };
-    Some(std::time::Duration::from_secs(minutes * 60))
-}
-
-/// Refract › Accessibility choices for slow and bounce keys.
-pub const KEY_DELAY_CHOICES: [&str; 5] = [
-    "Off",
-    "0.2 seconds",
-    "0.5 seconds",
-    "1 second",
-    "1.5 seconds",
-];
-/// Refract › Accessibility choices for dwell click.
-pub const DWELL_CHOICES: [&str; 5] = ["Off", "0.5 seconds", "1 second", "1.5 seconds", "2 seconds"];
-
-/// The delay behind a [`KEY_DELAY_CHOICES`] or [`DWELL_CHOICES`] choice;
-/// `None` for Off and anything else.
-pub fn aid_delay(choice: &str) -> Option<std::time::Duration> {
-    Some(std::time::Duration::from_millis(match choice {
-        "0.2 seconds" => 200,
-        "0.5 seconds" => 500,
-        "1 second" => 1000,
-        "1.5 seconds" => 1500,
-        "2 seconds" => 2000,
-        _ => return None,
-    }))
-}
-
-/// Refract › Accessibility choices for the magnifier.
-pub const MAGNIFIER_CHOICES: [&str; 3] = ["Off", "Full screen", "Lens"];
-/// Refract › Accessibility choices for how much the magnifier enlarges.
-pub const MAGNIFICATION_CHOICES: [&str; 6] = ["1.5×", "2×", "3×", "4×", "6×", "8×"];
-/// Refract › Accessibility choices for the screen-wide colour filter.
-pub const COLOR_FILTER_CHOICES: [&str; 7] = [
-    "Off",
-    "Greyscale",
-    "Inverted",
-    "Greyscale inverted",
-    "Red-weak (protanopia)",
-    "Green-weak (deuteranopia)",
-    "Blue-weak (tritanopia)",
-];
-
-/// Refract › Accessibility choices for the screen reader's speed
-/// (`reader_rate`). The first is the default.
-pub const READER_RATE_CHOICES: [&str; 5] = ["Normal", "Slowest", "Slow", "Fast", "Fastest"];
-/// Choices for the screen reader's voice (`reader_voice`).
-pub const READER_VOICE_CHOICES: [&str; 3] = ["Default", "Female", "Male"];
-/// Choices for what the screen reader says while you type
-/// (`reader_echo`).
-pub const READER_ECHO_CHOICES: [&str; 4] = ["Characters", "Words", "Characters and words", "Off"];
-
-/// SSIP's speech rate (-100 to 100) for a [`READER_RATE_CHOICES`] choice
-/// (0 for anything else).
-pub fn reader_rate(choice: &str) -> i32 {
-    match choice {
-        "Slowest" => -60,
-        "Slow" => -30,
-        "Fast" => 40,
-        "Fastest" => 80,
-        _ => 0,
-    }
-}
-
-/// The factor behind a [`MAGNIFICATION_CHOICES`] choice (2 for anything
-/// else).
-pub fn magnification(choice: &str) -> f64 {
-    choice
-        .strip_suffix('×')
-        .filter(|_| MAGNIFICATION_CHOICES.contains(&choice))
-        .and_then(|factor| factor.parse().ok())
-        .unwrap_or(2.0)
-}
-
-/// How much larger text is (Refract › Accessibility › Text size).
-pub fn text_scale(choice: &str) -> f32 {
-    match choice {
-        "Large" => 1.15,
-        "Larger" => 1.30,
-        _ => 1.0,
-    }
-}
-
-/// The pointer's size in pixels at scale 1 (Refract › Accessibility ›
-/// Pointer size).
-pub fn pointer_size(choice: &str) -> u32 {
-    match choice {
-        "Large" => 32,
-        "Extra large" => 48,
-        _ => 24,
-    }
-}
 
 impl Default for Config {
     fn default() -> Self {
@@ -1026,274 +898,6 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
     }
 }
 
-/// Validates a comma-separated list of 1–4 XKB layout codes (e.g. `"us"`, `"de"`, `"us,ru"`).
-pub fn validate_xkb_layouts(layouts: &str) -> Result<(), ConfigError> {
-    if layouts.is_empty() || layouts.len() > 128 {
-        return Err(ConfigError::Invalid(
-            "keyboard_layout must be 1–4 comma-separated XKB layout names",
-        ));
-    }
-    let parts: Vec<&str> = layouts.split(',').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return Err(ConfigError::Invalid(
-            "keyboard_layout must list 1–4 XKB layouts",
-        ));
-    }
-    for part in parts {
-        if part.is_empty()
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(ConfigError::Invalid(
-                "keyboard_layout entries must be ASCII XKB layout names",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Validates comma-separated XKB variants aligned with `keyboard_layout`
-/// (empty entries like `",phonetic"` are valid).
-pub fn validate_xkb_variants(variants: &str) -> Result<(), ConfigError> {
-    if variants.len() > 128 {
-        return Err(ConfigError::Invalid(
-            "keyboard_variant must be at most 128 bytes",
-        ));
-    }
-    if variants.is_empty() {
-        return Ok(());
-    }
-    let parts: Vec<&str> = variants.split(',').collect();
-    if parts.len() > 4 {
-        return Err(ConfigError::Invalid(
-            "keyboard_variant may list at most 4 variants",
-        ));
-    }
-    for part in parts {
-        if !part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(ConfigError::Invalid(
-                "keyboard_variant entries must be ASCII XKB variant names",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Validates comma-separated XKB options (e.g. `"compose:ralt,grp:alt_shift_toggle"`).
-pub fn validate_xkb_options(options: &str) -> Result<(), ConfigError> {
-    if options.len() > 256 {
-        return Err(ConfigError::Invalid(
-            "keyboard_options must be at most 256 bytes",
-        ));
-    }
-    if options.is_empty() {
-        return Ok(());
-    }
-    for part in options.split(',') {
-        if part.is_empty()
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
-        {
-            return Err(ConfigError::Invalid(
-                "keyboard_options entries must be ASCII XKB option names",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Validates an optional XKB keyboard model name.
-pub fn validate_xkb_model(model: &str) -> Result<(), ConfigError> {
-    if model.len() > 64 {
-        return Err(ConfigError::Invalid(
-            "keyboard_model must be at most 64 bytes",
-        ));
-    }
-    if !model
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(ConfigError::Invalid(
-            "keyboard_model must be an ASCII XKB model name",
-        ));
-    }
-    Ok(())
-}
-
-/// One XKB layout entry discovered from `evdev.lst` or built-in defaults.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct XkbLayoutInfo {
-    pub code: String,
-    pub description: String,
-}
-
-/// One XKB variant entry belonging to `layout`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct XkbVariantInfo {
-    pub layout: String,
-    pub code: String,
-    pub description: String,
-}
-
-/// Catalog of available XKB layouts and variants parsed from the system's
-/// `evdev.lst` rules table (with a compact built-in fallback).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct XkbCatalog {
-    pub layouts: Vec<XkbLayoutInfo>,
-    pub variants: Vec<XkbVariantInfo>,
-}
-
-impl XkbCatalog {
-    /// Loads the system XKB catalog from `/usr/share/X11/xkb/rules/evdev.lst`
-    /// (falling back to `/usr/share/xkeyboard-config-2/rules/evdev.lst` or
-    /// built-in common international layouts).
-    pub fn load() -> Self {
-        for path in [
-            "/usr/share/X11/xkb/rules/evdev.lst",
-            "/usr/share/xkeyboard-config-2/rules/evdev.lst",
-        ] {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let catalog = Self::parse_evdev_lst(&text);
-                if !catalog.layouts.is_empty() {
-                    return catalog;
-                }
-            }
-        }
-        Self::fallback()
-    }
-
-    pub fn parse_evdev_lst(text: &str) -> Self {
-        enum Section {
-            Other,
-            Layout,
-            Variant,
-        }
-        let mut section = Section::Other;
-        let mut layouts = Vec::new();
-        let mut variants = Vec::new();
-        for raw in text.lines() {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(name) = trimmed.strip_prefix('!') {
-                section = match name.trim() {
-                    "layout" => Section::Layout,
-                    "variant" => Section::Variant,
-                    _ => Section::Other,
-                };
-                continue;
-            }
-            match section {
-                Section::Layout => {
-                    let mut parts = trimmed.splitn(2, char::is_whitespace);
-                    if let (Some(code), Some(desc)) = (parts.next(), parts.next()) {
-                        let desc = desc.trim();
-                        if !code.is_empty() && !desc.is_empty() {
-                            layouts.push(XkbLayoutInfo {
-                                code: code.to_owned(),
-                                description: desc.to_owned(),
-                            });
-                        }
-                    }
-                }
-                Section::Variant => {
-                    let mut parts = trimmed.splitn(2, char::is_whitespace);
-                    if let (Some(code), Some(rest)) = (parts.next(), parts.next()) {
-                        let rest = rest.trim();
-                        if let Some((layout, desc)) = rest.split_once(':') {
-                            let layout = layout.trim();
-                            let desc = desc.trim();
-                            if !code.is_empty() && !layout.is_empty() && !desc.is_empty() {
-                                variants.push(XkbVariantInfo {
-                                    layout: layout.to_owned(),
-                                    code: code.to_owned(),
-                                    description: desc.to_owned(),
-                                });
-                            }
-                        }
-                    }
-                }
-                Section::Other => {}
-            }
-        }
-        Self { layouts, variants }
-    }
-
-    pub fn fallback() -> Self {
-        const FALLBACK: &[(&str, &str)] = &[
-            ("us", "English (US)"),
-            ("gb", "English (UK)"),
-            ("de", "German"),
-            ("fr", "French"),
-            ("es", "Spanish"),
-            ("it", "Italian"),
-            ("pt", "Portuguese"),
-            ("nl", "Dutch"),
-            ("pl", "Polish"),
-            ("se", "Swedish"),
-            ("no", "Norwegian"),
-            ("dk", "Danish"),
-            ("fi", "Finnish"),
-            ("cz", "Czech"),
-            ("ch", "Swiss"),
-            ("ru", "Russian"),
-            ("ua", "Ukrainian"),
-            ("gr", "Greek"),
-            ("tr", "Turkish"),
-            ("jp", "Japanese"),
-            ("kr", "Korean"),
-            ("ara", "Arabic"),
-            ("il", "Hebrew"),
-        ];
-        Self {
-            layouts: FALLBACK
-                .iter()
-                .map(|(code, desc)| XkbLayoutInfo {
-                    code: (*code).to_owned(),
-                    description: (*desc).to_owned(),
-                })
-                .collect(),
-            variants: vec![
-                XkbVariantInfo {
-                    layout: "us".into(),
-                    code: "intl".into(),
-                    description: "English (US, intl., with dead keys)".into(),
-                },
-                XkbVariantInfo {
-                    layout: "us".into(),
-                    code: "dvorak".into(),
-                    description: "English (Dvorak)".into(),
-                },
-                XkbVariantInfo {
-                    layout: "us".into(),
-                    code: "colemak".into(),
-                    description: "English (Colemak)".into(),
-                },
-            ],
-        }
-    }
-
-    pub fn layout_description(&self, code: &str) -> Option<&str> {
-        self.layouts
-            .iter()
-            .find(|l| l.code == code)
-            .map(|l| l.description.as_str())
-    }
-
-    pub fn variants_for<'a>(&'a self, layout: &'a str) -> Vec<&'a XkbVariantInfo> {
-        self.variants
-            .iter()
-            .filter(|v| v.layout == layout)
-            .collect()
-    }
-}
-
 impl Config {
     pub fn preference<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         self.preferences.get(key).map_or(default, String::as_str)
@@ -1382,170 +986,6 @@ impl Config {
     }
 }
 
-#[derive(Debug)]
-pub enum ConfigError {
-    Io(io::Error),
-    Json(serde_json::Error),
-    Invalid(&'static str),
-}
-impl fmt::Display for ConfigError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "{error}"),
-            Self::Json(error) => write!(formatter, "{error}"),
-            Self::Invalid(message) => formatter.write_str(message),
-        }
-    }
-}
-impl std::error::Error for ConfigError {}
-impl From<io::Error> for ConfigError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-impl From<serde_json::Error> for ConfigError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
-    }
-}
-
-pub fn config_path() -> Result<PathBuf, ConfigError> {
-    if let Some(directory) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(directory).join("crystal/config.json"));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or(ConfigError::Invalid("HOME and XDG_CONFIG_HOME are unset"))?;
-    Ok(PathBuf::from(home).join(".config/crystal/config.json"))
-}
-
-pub struct ConfigStore {
-    path: PathBuf,
-    current: Config,
-}
-
-impl ConfigStore {
-    pub fn open_resilient(path: PathBuf) -> Result<(Self, Option<String>), ConfigError> {
-        match std::fs::read(&path) {
-            Ok(bytes) => match Config::parse(&bytes) {
-                Ok(current) => Ok((Self { path, current }, None)),
-                Err(error) => Ok((
-                    Self {
-                        path,
-                        current: environment_defaults(),
-                    },
-                    Some(error.to_string()),
-                )),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let current = environment_defaults();
-                atomic_write(&path, &current.to_pretty_json()?)?;
-                Ok((Self { path, current }, None))
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-    pub fn open(path: PathBuf) -> Result<Self, ConfigError> {
-        let current = match std::fs::read(&path) {
-            Ok(bytes) => Config::parse(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let config = environment_defaults();
-                atomic_write(&path, &config.to_pretty_json()?)?;
-                config
-            }
-            Err(error) => return Err(error.into()),
-        };
-        Ok(Self { path, current })
-    }
-    pub fn current(&self) -> &Config {
-        &self.current
-    }
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-    pub fn save(&mut self, config: Config) -> Result<(), ConfigError> {
-        config.validate()?;
-        if config == self.current {
-            return Ok(());
-        }
-        atomic_write(&self.path, &config.to_pretty_json()?)?;
-        self.current = config;
-        Ok(())
-    }
-    /// Reloads the file, retaining the last valid configuration on error.
-    pub fn reload(&mut self) -> Result<bool, ConfigError> {
-        let candidate = Config::parse(&std::fs::read(&self.path)?)?;
-        if candidate == self.current {
-            return Ok(false);
-        }
-        self.current = candidate;
-        Ok(true)
-    }
-}
-
-fn environment_defaults() -> Config {
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
-    Config::defaults_for_locale(locale.as_deref())
-}
-
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
-    let parent = path
-        .parent()
-        .ok_or(ConfigError::Invalid("configuration path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let suffix = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".config.json.{}.{}.tmp",
-        std::process::id(),
-        suffix
-    ));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result.map_err(ConfigError::Io)
-}
-
-pub struct ConfigWatcher {
-    watcher: crystal_sys::watch::DirectoryWatcher,
-}
-
-impl ConfigWatcher {
-    pub fn new(path: &Path) -> Result<Self, ConfigError> {
-        let parent = path
-            .parent()
-            .ok_or(ConfigError::Invalid("configuration path has no parent"))?;
-        std::fs::create_dir_all(parent)?;
-        if parent.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(ConfigError::Invalid("configuration path contains NUL"));
-        }
-        let watcher = crystal_sys::watch::DirectoryWatcher::new(parent)?;
-        Ok(Self { watcher })
-    }
-    pub fn changed(&mut self) -> Result<bool, ConfigError> {
-        Ok(self.watcher.changed()?)
-    }
-}
-
-/// Readable when the configuration directory changes, so event loops can
-/// sleep on it instead of polling `changed`.
-impl crystal_sys::fd::AsFd for ConfigWatcher {
-    fn as_fd(&self) -> crystal_sys::fd::BorrowedFd<'_> {
-        self.watcher.as_fd()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1583,41 +1023,6 @@ mod tests {
             .insert("renderer".into(), RENDERER_CHOICES[1].into());
         let parsed = Config::parse(&config.to_pretty_json().unwrap()).unwrap();
         assert!(parsed.software_rendering());
-    }
-
-    fn test_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("crystal-config-{}-{name}", std::process::id()))
-    }
-
-    #[test]
-    fn validates_schema_and_retains_last_valid_reload() {
-        let path = test_path("reload/config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let mut store = ConfigStore::open(path.clone()).unwrap();
-        let initial = store.current().clone();
-        assert_eq!(initial.schema_version, SCHEMA_VERSION);
-        assert_eq!(initial.wallpaper, "aurora");
-        assert_eq!(initial.blur, 28);
-        assert_eq!(initial.blur_radius(), 28);
-        std::fs::write(&path, b"{ broken").unwrap();
-        assert!(store.reload().is_err());
-        assert_eq!(store.current(), &initial);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn atomic_save_round_trips_valid_changes() {
-        let path = test_path("save/config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let mut store = ConfigStore::open(path.clone()).unwrap();
-        let mut changed = store.current().clone();
-        changed.wallpaper = "midnight".into();
-        changed.blur = 0;
-        store.save(changed.clone()).unwrap();
-        assert_eq!(ConfigStore::open(path.clone()).unwrap().current(), &changed);
-        let serialized = String::from_utf8(changed.to_pretty_json().unwrap()).unwrap();
-        assert!(!serialized.contains("\"theme\""));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -1685,27 +1090,6 @@ mod tests {
         }
         assert!(Config::parse(br#"{"schema_version":1,"blur":65}"#).is_err());
         assert!(Config::parse(br#"{"schema_version":1,"blur":"28"}"#).is_err());
-    }
-
-    #[test]
-    fn inotify_observes_atomic_replacement() {
-        let path = test_path("watch/config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let mut store = ConfigStore::open(path.clone()).unwrap();
-        let mut watcher = ConfigWatcher::new(&path).unwrap();
-        let mut changed = store.current().clone();
-        changed.animations = false;
-        store.save(changed).unwrap();
-        let mut observed = false;
-        for _ in 0..50 {
-            if watcher.changed().unwrap() {
-                observed = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(observed);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -1932,99 +1316,5 @@ mod tests {
         assert_eq!(catalog.layout_description("de"), Some("German"));
         assert_eq!(catalog.variants_for("us").len(), 1);
         assert_eq!(catalog.variants_for("us")[0].code, "intl");
-    }
-
-    #[test]
-    fn display_scale_helpers_cover_spec_quarter_steps_and_defaults() {
-        assert_eq!(display_scale_120("Auto"), None);
-        assert_eq!(display_scale_120("100%"), Some(120));
-        assert_eq!(display_scale_120("125%"), Some(150));
-        assert_eq!(display_scale_120("150%"), Some(180));
-        assert_eq!(display_scale_120("175%"), Some(210));
-        assert_eq!(display_scale_120("200%"), Some(240));
-        assert_eq!(display_scale_120("300%"), Some(360));
-        assert_eq!(format_scale_120(120), "100%");
-        assert_eq!(format_scale_120(150), "125%");
-        assert_eq!(format_scale_120(180), "150%");
-        assert_eq!(format_scale_120(210), "175%");
-        assert_eq!(format_scale_120(240), "200%");
-        assert_eq!(default_scale_120_for_resolution(1920, 1080), 120);
-        assert_eq!(default_scale_120_for_resolution(2560, 1440), 150);
-        assert_eq!(default_scale_120_for_resolution(3840, 2160), 240);
-    }
-}
-
-/// The system keyboard layout `localectl` set, for the login screen.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SystemKeyboard {
-    pub layout: String,
-    pub variant: String,
-    pub options: String,
-    pub model: String,
-}
-
-/// Reads the X11 keymap from `xorg.conf.d/00-keyboard.conf` text
-/// (`Option "XkbLayout" "gb"`) or `vconsole.conf` text (`XKBLAYOUT=gb`).
-pub fn parse_system_keyboard(xorg: &str, vconsole: &str) -> Option<SystemKeyboard> {
-    let mut keyboard = SystemKeyboard::default();
-    for line in xorg.lines() {
-        let words: Vec<&str> = line.split('"').map(str::trim).collect();
-        if let [option, key, _, value, ..] = words.as_slice()
-            && *option == "Option"
-        {
-            let value = (*value).to_owned();
-            match *key {
-                "XkbLayout" => keyboard.layout = value,
-                "XkbVariant" => keyboard.variant = value,
-                "XkbOptions" => keyboard.options = value,
-                "XkbModel" => keyboard.model = value,
-                _ => {}
-            }
-        }
-    }
-    if keyboard.layout.is_empty() {
-        for line in vconsole.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim().trim_matches('"').to_owned();
-            match key.trim() {
-                "XKBLAYOUT" => keyboard.layout = value,
-                "XKBVARIANT" => keyboard.variant = value,
-                "XKBOPTIONS" => keyboard.options = value,
-                "XKBMODEL" => keyboard.model = value,
-                _ => {}
-            }
-        }
-    }
-    (!keyboard.layout.is_empty()).then_some(keyboard)
-}
-
-pub fn system_keyboard() -> Option<SystemKeyboard> {
-    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    parse_system_keyboard(
-        &read("/etc/X11/xorg.conf.d/00-keyboard.conf"),
-        &read("/etc/vconsole.conf"),
-    )
-}
-
-#[cfg(test)]
-mod system_keyboard_tests {
-    use super::*;
-
-    #[test]
-    fn reads_localectl_files() {
-        let xorg = "Section \"InputClass\"\n        Identifier \"system-keyboard\"\n        \
-            Option \"XkbLayout\" \"gb\"\n        Option \"XkbOptions\" \"compose:ralt\"\nEndSection\n";
-        let keyboard = parse_system_keyboard(xorg, "").unwrap();
-        assert_eq!(keyboard.layout, "gb");
-        assert_eq!(keyboard.options, "compose:ralt");
-        let vconsole =
-            parse_system_keyboard("", "KEYMAP=de\nXKBLAYOUT=de\nXKBVARIANT=nodeadkeys\n").unwrap();
-        assert_eq!(
-            (vconsole.layout.as_str(), vconsole.variant.as_str()),
-            ("de", "nodeadkeys")
-        );
-        assert_eq!(parse_system_keyboard("", "KEYMAP=us\n"), None);
     }
 }

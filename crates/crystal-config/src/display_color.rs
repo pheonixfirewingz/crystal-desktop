@@ -310,23 +310,12 @@ pub fn sun_times(
     }
 }
 
-/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let month = i64::from(month);
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// How far local time `now` is ahead of UTC, in minutes.
 pub fn utc_offset_minutes(now: &LocalTime) -> i32 {
     let Ok(unix) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return 0;
     };
-    let local = days_from_civil(now.year, now.month, now.day) * 86_400
+    let local = crate::calendar::days_from_civil(now.year, now.month, now.day) * 86_400
         + i64::from(now.hour) * 3600
         + i64::from(now.minute) * 60
         + i64::from(now.second);
@@ -605,8 +594,6 @@ mod tests {
         let now = crystal_sys::time::local_time().unwrap();
         let offset = utc_offset_minutes(&now);
         assert!((-14 * 60..=14 * 60).contains(&offset), "{offset}");
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 
     #[test]
