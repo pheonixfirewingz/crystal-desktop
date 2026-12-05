@@ -10,6 +10,7 @@ use crate::engine::{
     PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_TERMINAL, PURPOSE_TIME, Preedit, Reply, byte_of_char,
     chars_before, owner_changed,
 };
+use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use std::io;
 use std::time::Duration;
@@ -234,6 +235,50 @@ impl Shown {
     }
 }
 
+/// A running `ibus-x11` helper and its exit notifier. Dropping it kills
+/// and reaps the child if it is still running.
+struct X11Server {
+    display: String,
+    child: std::process::Child,
+    exit: OwnedFd,
+}
+
+impl X11Server {
+    fn spawn(display: &str, program: &str, address: &str) -> io::Result<Self> {
+        let mut command = std::process::Command::new(program);
+        command
+            .env("DISPLAY", display)
+            .env("IBUS_ADDRESS", address)
+            .stdin(std::process::Stdio::null());
+        let mut child = crystal_sys::process::spawn(&mut command)?;
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exit) => Ok(Self {
+                display: display.to_owned(),
+                child,
+                exit,
+            }),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
+    fn exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for X11Server {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 pub struct Ibus {
     bus: Bus,
     context: Option<String>,
@@ -243,7 +288,7 @@ pub struct Ibus {
     /// to those are dropped.
     own_keys: Vec<u32>,
     /// IBus's XIM server for X11 apps, on the display it serves.
-    x11: Option<(String, std::process::Child)>,
+    x11: Option<X11Server>,
 }
 
 /// Where distributions install IBus's XIM server.
@@ -336,10 +381,7 @@ impl Ibus {
 
 impl Drop for Ibus {
     fn drop(&mut self) {
-        if let Some((_, mut child)) = self.x11.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.x11 = None;
         if let Some(path) = self.context.take() {
             let _ = self
                 .bus
@@ -424,35 +466,33 @@ impl Engine for Ibus {
         if self
             .x11
             .as_mut()
-            .is_some_and(|(shown, child)| shown == display && matches!(child.try_wait(), Ok(None)))
+            .is_some_and(|x11| x11.display == display && !x11.exited())
         {
             return Ok(());
         }
-        if let Some((_, mut old)) = self.x11.take() {
-            let _ = old.kill();
-            let _ = old.wait();
-        }
+        // Drop kills and reaps any previous server before spawning a new one.
+        self.x11 = None;
         let program = IBUS_X11
             .iter()
             .find(|path| std::path::Path::new(path).is_file())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ibus-x11 is not installed"))?;
-        let mut command = std::process::Command::new(program);
-        command
-            .env("DISPLAY", display)
-            .env("IBUS_ADDRESS", ibus_address()?)
-            .stdin(std::process::Stdio::null());
-        let child = crystal_sys::process::spawn(&mut command)?;
-        self.x11 = Some((display.to_owned(), child));
+        let address = ibus_address()?;
+        self.x11 = Some(X11Server::spawn(display, program, &address)?);
         Ok(())
     }
 
-    fn read(&mut self) -> io::Result<Vec<Reply>> {
-        // Reap an XIM server that ended.
-        if let Some((_, child)) = self.x11.as_mut()
-            && !matches!(child.try_wait(), Ok(None))
-        {
+    fn child_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.x11.as_ref().map(|x11| x11.exit.as_fd())
+    }
+
+    fn reap(&mut self) {
+        if self.x11.as_mut().is_some_and(X11Server::exited) {
             self.x11 = None;
         }
+    }
+
+    fn read(&mut self) -> io::Result<Vec<Reply>> {
+        self.reap();
         let mut replies = Vec::new();
         for message in self.bus.receive()? {
             if owner_changed(&message, SERVICE) {

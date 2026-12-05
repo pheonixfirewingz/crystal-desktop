@@ -590,19 +590,37 @@ impl Ime {
                 .flatten()
                 .min()
                 .map(|at| at.saturating_duration_since(Instant::now()));
-            let mut fds = vec![PollFd::readable(self.wl.fd())];
-            let stdin = io::stdin();
-            if self.stdin_open {
-                fds.push(PollFd::readable(stdin.as_fd()));
+            let (wayland, commands, bus, child) = {
+                let mut fds = vec![PollFd::readable(self.wl.fd())];
+                let stdin = io::stdin();
+                let stdin_at = self.stdin_open.then(|| {
+                    fds.push(PollFd::readable(stdin.as_fd()));
+                    fds.len() - 1
+                });
+                let engine_at = self.engine.as_ref().map(|engine| {
+                    fds.push(PollFd::readable(engine.bus().as_fd()));
+                    fds.len() - 1
+                });
+                let child_at = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.child_fd())
+                    .map(|fd| {
+                        fds.push(PollFd::readable(fd));
+                        fds.len() - 1
+                    });
+                crystal_sys::poll::wait(&mut fds, deadline)?;
+                let ready = |at: Option<usize>| at.is_some_and(|at| fds[at].is_ready());
+                (
+                    fds[0].is_ready(),
+                    ready(stdin_at),
+                    ready(engine_at),
+                    ready(child_at),
+                )
+            };
+            if child && let Some(engine) = self.engine.as_mut() {
+                engine.reap();
             }
-            let engine_index = fds.len();
-            if let Some(engine) = self.engine.as_ref() {
-                fds.push(PollFd::readable(engine.bus().as_fd()));
-            }
-            crystal_sys::poll::wait(&mut fds, deadline)?;
-            let wayland = fds[0].is_ready();
-            let commands = self.stdin_open && fds[1].is_ready();
-            let bus = self.engine.is_some() && fds[engine_index].is_ready();
             if wayland {
                 for event in self.wl.read()? {
                     self.handle_wayland(event, Instant::now())?;

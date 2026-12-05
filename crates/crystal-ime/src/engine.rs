@@ -7,6 +7,7 @@
 //! [`Engine::read`] as [`Reply::Key`] with the serial [`Engine::process_key`]
 //! returned.
 
+use crystal_sys::fd::BorrowedFd;
 use crystal_ui::dbus::{Bus, Message};
 use std::io;
 
@@ -127,6 +128,12 @@ pub trait Engine {
     /// Serves X11 apps on `display` (`:N`) through the engine's XIM
     /// server, which `XMODIFIERS` names.
     fn serve_x11(&mut self, display: &str) -> io::Result<()>;
+    /// Descriptor that turns readable when a helper child exits, if any.
+    fn child_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    /// Reaps any exited helper child.
+    fn reap(&mut self) {}
 }
 
 /// Connects to `engine` (`fcitx5` or `ibus`) on the session bus.
