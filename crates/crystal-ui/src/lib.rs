@@ -74,7 +74,7 @@ pub enum Redraw {
 }
 
 /// An external file descriptor watched alongside the Wayland socket.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     pub id: u32,
     pub fd: BorrowedFd<'a>,
@@ -88,7 +88,7 @@ impl<'a> Source<'a> {
 
 /// Collection of [`Source`] descriptors returned by [`App::sources`].
 /// Allocates zero heap memory when empty.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SourceSet<'a> {
     items: Vec<Source<'a>>,
 }
@@ -140,6 +140,18 @@ pub struct ViewCx<'a, Msg> {
     breakpoint: Breakpoint,
     motion_policy: MotionPolicy,
     _marker: PhantomData<Msg>,
+}
+
+impl<Msg> std::fmt::Debug for ViewCx<'_, Msg> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewCx")
+            .field("surface", &self.surface)
+            .field("viewport", &self.viewport)
+            .field("scale", &self.scale)
+            .field("breakpoint", &self.breakpoint)
+            .field("motion_policy", &self.motion_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a, Msg> ViewCx<'a, Msg> {
@@ -244,6 +256,7 @@ pub struct Fit {
 
 /// Mutable action queue provided to [`App::update`], [`App::on_source`], and
 /// [`App::on_deadline`].
+#[derive(Debug)]
 pub struct UpdateCx {
     surface: SurfaceId,
     pointer: Option<crate::geom::Point>,
@@ -773,6 +786,20 @@ pub struct SurfaceState<Msg> {
     a11y_private_sent: bool,
 }
 
+impl<Msg> std::fmt::Debug for SurfaceState<Msg> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SurfaceState")
+            .field("id", &self.id)
+            .field("viewport_px", &self.viewport_px)
+            .field("logical_size", &self.logical_size)
+            .field("scale", &self.scale)
+            .field("configured", &self.configured)
+            .field("view_dirty", &self.view_dirty)
+            .field("frame_pending", &self.frame_pending)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<Msg> SurfaceState<Msg> {
     pub fn new(id: SurfaceId, width: u32, height: u32, scale: Scale, argb: bool) -> Self {
         Self::new_surface(id, width, height, scale, argb, false)
@@ -1083,6 +1110,15 @@ pub struct HeadlessSurface<Msg> {
     pub now: Instant,
 }
 
+impl<Msg> std::fmt::Debug for HeadlessSurface<Msg> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessSurface")
+            .field("surface", &self.surface)
+            .field("now", &self.now)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<Msg: Clone + 'static> HeadlessSurface<Msg> {
     pub fn new(
         width_logical: u32,
@@ -1227,7 +1263,7 @@ impl RunStats {
 }
 
 /// Optional configuration for [`run_with_options`].
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RunOptions {
     pub wayland_socket: Option<PathBuf>,
     pub extra_surfaces: Vec<(SurfaceId, SurfaceSpec)>,

@@ -603,6 +603,14 @@ fn discover_gpu(
     Ok(device.map(|device| GpuTarget { device, formats }))
 }
 
+impl std::fmt::Debug for WaylandRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaylandRuntime")
+            .field("surfaces", &self.surfaces.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl WaylandRuntime {
     pub fn connect_default() -> io::Result<Self> {
         let path = display_path()?;
