@@ -110,10 +110,19 @@ impl Group {
 }
 
 /// An IPP request under construction.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request {
     bytes: Vec<u8>,
     group: u8,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("bytes", &self.bytes.len())
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request {
@@ -416,6 +425,22 @@ fn post_document(
     read_reply(&mut stream)
 }
 
+/// Checks an HTTP reply and decodes the IPP response, preserving decode I/O errors.
+fn response_of_ipp(reply: &HttpReply, unauthorized: &'static str) -> Result<Response, IppError> {
+    if matches!(reply.code, 401 | 403) {
+        return Err(IppError::Unauthorized(unauthorized));
+    }
+    if reply.code != 200 {
+        return Err(IppError::Cups(format!("CUPS answered HTTP {}", reply.code)));
+    }
+    let response = decode(&reply.body)?;
+    if response.ok() {
+        Ok(response)
+    } else {
+        Err(IppError::Cups(response.message()))
+    }
+}
+
 /// Checks an HTTP reply and decodes the IPP response in it.
 fn response_of(reply: &HttpReply) -> Result<Response, Failure> {
     if matches!(reply.code, 401 | 403) {
@@ -600,10 +625,7 @@ pub fn read_printers(user: &str) -> Result<Vec<Printer>, IppError> {
         if reply.code == 401 && reply.authenticate.contains("PeerCred") {
             reply = post("/", &body, Auth::PeerCred(user))?;
         }
-        response_of(&reply).map_err(|failure| match failure {
-            Failure::Message(message) => IppError::Cups(message),
-            Failure::NeedsAdmin => IppError::Unauthorized("CUPS refused to list printers"),
-        })
+        response_of_ipp(&reply, "CUPS refused to list printers")
     };
     let default = ask(Request::new(CUPS_GET_DEFAULT, 1))
         .ok()
@@ -700,14 +722,11 @@ pub fn print_document(
         document,
         MAX_DOCUMENT,
     )?;
-    match response_of(&reply) {
-        Ok(response) => Ok(response
-            .groups(JOB_GROUP)
-            .find_map(|group| group.integer("job-id"))
-            .unwrap_or(0)),
-        Err(Failure::NeedsAdmin) => Err(IppError::Unauthorized("CUPS refused the document")),
-        Err(Failure::Message(message)) => Err(IppError::Cups(message)),
-    }
+    let response = response_of_ipp(&reply, "CUPS refused the document")?;
+    Ok(response
+        .groups(JOB_GROUP)
+        .find_map(|group| group.integer("job-id"))
+        .unwrap_or(0))
 }
 
 #[cfg(test)]
