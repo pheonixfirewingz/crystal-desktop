@@ -56,7 +56,7 @@ impl BlurCache {
     /// pixels beneath it changed inside `changed`: `changed` grown by how
     /// far the blur spreads a change, aligned to the reduced-scale grid,
     /// within `region`. Redrawing it from the layers beneath and calling
-    /// [`Canvas::glass_backdrop`] with it as the clip gives the same pixels
+    /// [`crate::Canvas::glass_backdrop`] with it as the clip gives the same pixels
     /// as recomposing the whole region.
     #[must_use]
     pub fn live_area(region: Rect, radius: u32, changed: Rect) -> Option<Rect> {
@@ -93,7 +93,7 @@ impl BlurCache {
         })
     }
 
-    /// Whether [`Canvas::glass_backdrop`] can update `rect` (clipped to the
+    /// Whether [`crate::Canvas::glass_backdrop`] can update `rect` (clipped to the
     /// canvas) at `radius` from the cache where damage touches it, instead
     /// of recomposing it whole. True while the cache holds the region's
     /// source as of the last frame.
@@ -106,8 +106,8 @@ impl BlurCache {
 
     /// Ends a frame that composed `damage`. Drops entries whose region was
     /// damaged but not blurred again (drawn from another source this frame,
-    /// so their source is stale), then keeps the most recently used
-    /// [`MAX_BLUR_CACHE_ENTRIES`].
+    /// so their source is stale), then keeps the most recently used entries
+    /// (up to 16).
     pub fn end_frame(&mut self, damage: &[Rect]) {
         let frame_start = self.frame_start;
         self.entries.retain(|&(x, y, width, height, _), entry| {
