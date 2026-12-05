@@ -28,7 +28,7 @@ use crystal_ui::{
 use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
 use pty::{Session, key_bytes_for_mode};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal::SearchMatch;
 
@@ -182,7 +182,6 @@ struct OnyxApp {
     config: Option<ConfigStore>,
     config_watcher: Option<ConfigWatcher>,
     openers: Vec<Opener>,
-    unwatched_openers: Vec<std::process::Child>,
 }
 
 impl OnyxApp {
@@ -241,7 +240,6 @@ impl OnyxApp {
             config,
             config_watcher,
             openers: Vec::new(),
-            unwatched_openers: Vec::new(),
         })
     }
 
@@ -313,9 +311,16 @@ impl OnyxApp {
     }
 
     fn open_hyperlink(&mut self, uri: &str) {
-        self.unwatched_openers
-            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        self.openers
+            .retain_mut(|opener| matches!(opener.child.try_wait(), Ok(None)));
         if !is_safe_hyperlink(uri) {
+            return;
+        }
+        // Keep tracked openers within `crystal-ui`'s extra-fd poll capacity so
+        // every accepted child's exit notification is deliverable.
+        let used =
+            usize::from(self.config_watcher.is_some()) + self.sessions.len() + self.openers.len();
+        if used >= crystal_sys::poll::MAX_FDS.saturating_sub(3) {
             return;
         }
         let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
@@ -324,30 +329,20 @@ impl OnyxApp {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let Ok(child) = crystal_sys::process::spawn(&mut cmd) else {
+        let Ok(mut child) = crystal_sys::process::spawn(&mut cmd) else {
             return;
         };
-        if let Ok(exit_fd) = crystal_sys::process::exit_notifier(&child) {
-            let id = self.alloc_source_id();
-            self.openers.push(Opener { id, child, exit_fd });
-            return;
-        }
-        // Fallback when exit_notifier is unavailable: reap on a helper thread,
-        // or retain the Child for non-blocking reaping if thread creation fails.
-        let slot = Arc::new(Mutex::new(Some(child)));
-        let thread_slot = Arc::clone(&slot);
-        let spawned = std::thread::Builder::new()
-            .name("onyx-opener-reaper".into())
-            .spawn(move || {
-                let child = thread_slot.lock().ok().and_then(|mut guard| guard.take());
-                if let Some(mut child) = child {
-                    let _ = child.wait();
-                }
-            });
-        if spawned.is_err()
-            && let Some(child) = slot.lock().ok().and_then(|mut guard| guard.take())
-        {
-            self.unwatched_openers.push(child);
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exit_fd) => {
+                let id = self.alloc_source_id();
+                self.openers.push(Opener { id, child, exit_fd });
+            }
+            Err(_) => {
+                // Without an exit descriptor, terminate and reap immediately
+                // rather than leaking a zombie or spawning per-child threads.
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
