@@ -1239,6 +1239,15 @@ fn watches(g: &GlobalEntry, detail: MixerDetail) -> bool {
     }
 }
 
+impl std::fmt::Debug for PwSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PwSubscription")
+            .field("detail", &self.detail)
+            .field("watched", &self.watched.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl PwSubscription {
     pub fn connect(detail: MixerDetail) -> io::Result<Self> {
         let mut conn = PwConn::connect()?;

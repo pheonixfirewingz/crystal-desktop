@@ -627,6 +627,19 @@ pub enum Change {
     Card,
 }
 
+impl std::fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let backend = match self.inner {
+            SubscriptionInner::PipeWire(_) => "PipeWire",
+            SubscriptionInner::Pulse(_) => "Pulse",
+            SubscriptionInner::Alsa(_) => "Alsa",
+        };
+        f.debug_struct("Subscription")
+            .field("backend", &backend)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Subscription {
     /// Device and default changes: what the shell shows.
     pub fn connect() -> io::Result<Self> {
@@ -726,6 +739,14 @@ impl Subscription {
 pub struct LevelMeter {
     client: Client,
     channel: u32,
+}
+
+impl std::fmt::Debug for LevelMeter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LevelMeter")
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LevelMeter {

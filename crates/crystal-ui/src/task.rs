@@ -22,7 +22,17 @@ pub enum Reply<'a> {
     Stop(String),
 }
 
+impl fmt::Debug for Reply<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => f.debug_tuple("Send").field(&"<redacted>").finish(),
+            Self::Stop(reason) => f.debug_tuple("Stop").field(reason).finish(),
+        }
+    }
+}
+
 /// How an interactive command ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversation {
     pub code: i32,
     /// The first output line naming one of the complaints, or the reason a
@@ -182,6 +192,12 @@ pub fn converse<'a>(
 pub struct Task<T> {
     waker: Arc<Waker>,
     result: Arc<Mutex<Option<T>>>,
+}
+
+impl<T> fmt::Debug for Task<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Task").finish_non_exhaustive()
+    }
 }
 
 impl<T: Send + 'static> Task<T> {

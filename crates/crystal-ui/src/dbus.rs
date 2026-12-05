@@ -97,6 +97,12 @@ pub struct NotificationOutbox {
     waker: crystal_sys::poll::Waker,
 }
 
+impl std::fmt::Debug for NotificationOutbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationOutbox").finish_non_exhaustive()
+    }
+}
+
 impl NotificationOutbox {
     pub fn new() -> io::Result<Self> {
         Ok(Self {

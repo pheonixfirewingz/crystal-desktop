@@ -110,6 +110,7 @@ impl Group {
 }
 
 /// An IPP request under construction.
+#[derive(Clone, Debug)]
 pub struct Request {
     bytes: Vec<u8>,
     group: u8,

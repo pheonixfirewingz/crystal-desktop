@@ -68,6 +68,15 @@ pub struct Bus {
     queued: VecDeque<Message>,
 }
 
+impl std::fmt::Debug for Bus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bus")
+            .field("serial", &self.serial)
+            .field("queued", &self.queued.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl AsFd for Bus {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
