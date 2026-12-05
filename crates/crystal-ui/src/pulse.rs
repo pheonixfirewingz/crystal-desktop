@@ -332,7 +332,7 @@ pub struct Mixer {
 impl Mixer {
     pub fn read() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(mixer) = crate::pipewire::read_mixer(false)
+            && let Ok(mixer) = crate::pipewire::read_mixer(crate::pipewire::MixerDetail::Summary)
         {
             return Ok(mixer);
         }
@@ -341,7 +341,7 @@ impl Mixer {
 
     pub fn read_detailed() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(mixer) = crate::pipewire::read_mixer(true)
+            && let Ok(mixer) = crate::pipewire::read_mixer(crate::pipewire::MixerDetail::Full)
         {
             return Ok(mixer);
         }
@@ -631,7 +631,8 @@ impl Subscription {
     /// Device and default changes: what the shell shows.
     pub fn connect() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(pw) = crate::pipewire::PwSubscription::connect(false)
+            && let Ok(pw) =
+                crate::pipewire::PwSubscription::connect(crate::pipewire::MixerDetail::Summary)
         {
             return Ok(Self {
                 inner: SubscriptionInner::PipeWire(pw),
@@ -646,7 +647,8 @@ impl Subscription {
     /// Also app streams, recordings, and cards: what the Sound page shows.
     pub fn connect_detailed() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(pw) = crate::pipewire::PwSubscription::connect(true)
+            && let Ok(pw) =
+                crate::pipewire::PwSubscription::connect(crate::pipewire::MixerDetail::Full)
         {
             return Ok(Self {
                 inner: SubscriptionInner::PipeWire(pw),
