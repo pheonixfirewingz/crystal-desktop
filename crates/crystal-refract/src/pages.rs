@@ -1,4 +1,4 @@
-use crate::gui::{Msg, Refract};
+use crate::gui::{Msg, Page, Refract};
 use crystal_ui::ViewCx;
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Column, Grid, Row};
@@ -186,10 +186,10 @@ impl Refract {
             self.choice(label, key, c.preference(key, choices[0]), choices)
         };
         match self.page() {
-            "wifi" => self.wifi_page(c),
-            "bluetooth" => self.bluetooth_page(),
-            "network" => self.network_page(c),
-            "notifications" => {
+            Page::Wifi => self.wifi_page(c),
+            Page::Bluetooth => self.bluetooth_page(),
+            Page::Network => self.network_page(c),
+            Page::Notifications => {
                 let mut apps: Vec<_> = self
                     .hardware
                     .apps
@@ -278,8 +278,8 @@ impl Refract {
                     ]),
                 ]
             }
-            "sound" => self.sound_page(c),
-            "appearance" => {
+            Page::Sound => self.sound_page(c),
+            Page::Appearance => {
                 let luma = cx.tokens().luma;
                 let look = if cx.tokens().side == Side::Bright {
                     "clear glass, dark text"
@@ -318,14 +318,14 @@ impl Refract {
                     ),
                 ]
             }
-            "windows" if cx.is_compact() => vec![section(
+            Page::Windows if cx.is_compact() => vec![section(
                 vec![
                     shown("Window layout", "Full screen"),
                     shown("Workspaces", "Off on phones"),
                 ],
                 "Swipe up on the home bar to switch apps.",
             )],
-            "windows" => {
+            Page::Windows => {
                 let layout = p("window_layout", "Tiling");
                 let corner_labels: Vec<&'static str> = crystal_config::HOT_CORNER_ACTIONS
                     .iter()
@@ -436,7 +436,7 @@ impl Refract {
                 );
                 items
             }
-            "wallpaper" => {
+            Page::Wallpaper => {
                 let now = self.hardware.time();
                 let active_rule = c.active_wallpaper_rule(now);
                 let active_wallpaper = c.effective_wallpaper(now);
@@ -628,8 +628,8 @@ impl Refract {
                     ),
                 ]
             }
-            "display" => self.display_page(c, cx),
-            "accessibility" => vec![
+            Page::Display => self.display_page(c, cx),
+            Page::Accessibility => vec![
                 group(vec![
                     choice("Text size", "text_size", &["Default", "Large", "Larger"]),
                     flag("Bold text", "bold_text", false),
@@ -729,16 +729,16 @@ impl Refract {
                     "Mouse keys use the number pad while Num Lock is off: 5 clicks, + double-clicks, 0 holds, . lets go, and /, *, and - choose the left, middle, or right button. The keyboard and mouse aids apply when Crystal runs on its own VT; a nested session follows its host.",
                 ),
             ],
-            "battery" => self.battery_page(c),
-            "storage" => self.storage_page(),
-            "keyboard" => self.keyboard_page(c),
-            "mouse" => self.mouse_page(c),
-            "printers" => self.printers_page(),
-            "users" => self.users_page(),
-            "privacy" => self.privacy_page(),
-            "startup" => self.startup_page(),
-            "datetime" => self.datetime_page(c),
-            "language" => vec![group(vec![
+            Page::Battery => self.battery_page(c),
+            Page::Storage => self.storage_page(),
+            Page::Keyboard => self.keyboard_page(c),
+            Page::Mouse => self.mouse_page(c),
+            Page::Printers => self.printers_page(),
+            Page::Users => self.users_page(),
+            Page::Privacy => self.privacy_page(),
+            Page::Startup => self.startup_page(),
+            Page::DateTime => self.datetime_page(c),
+            Page::Language => vec![group(vec![
                 choice(
                     "Language",
                     "language",
@@ -772,7 +772,7 @@ impl Refract {
                 ),
                 flag("Check spelling", "spellcheck", true),
             ])],
-            "defaults" => {
+            Page::Defaults => {
                 let mut content = vec![group(vec![
                     self.default_app("Terminal", "default_terminal", "Terminal", "crystal.onyx"),
                     self.default_app("Files", "default_files", "Files", "crystal.lattice"),
@@ -787,8 +787,8 @@ impl Refract {
                 content.extend(self.viewer_defaults());
                 content
             }
-            "updates" => self.updates_page(c),
-            "about" => vec![
+            Page::Updates => self.updates_page(c),
+            Page::About => vec![
                 hero(
                     Node::logo(Logo::new(56.0)),
                     "Crystal",
@@ -813,7 +813,6 @@ impl Refract {
                     "These are design targets. Window buffers are excluded from Refract’s budget.",
                 ),
             ],
-            _ => unreachable!("page keys are validated before navigation"),
         }
     }
 }

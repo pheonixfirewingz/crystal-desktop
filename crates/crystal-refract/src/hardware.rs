@@ -1,6 +1,7 @@
 //! Live system state behind Refract's pages. Each page opens only the
 //! services it shows, and everything is dropped when the page changes, so a
 //! closed page holds no connection and wakes nothing.
+use crate::gui::Page;
 use crystal_config::Config;
 use crystal_sys::fd::AsFd;
 use crystal_sys::rfkill::{RadioKind, Rfkill};
@@ -120,7 +121,7 @@ fn run_import(kind: &str, path: &std::path::Path) -> Result<String, String> {
 
 #[derive(Default)]
 pub struct Hardware {
-    page: &'static str,
+    page: Option<Page>,
     bus: Option<Bus>,
     pub wifi: Option<NetworkManager>,
     pub bluetooth: Option<Bluetooth>,
@@ -182,7 +183,7 @@ fn deterministic() -> bool {
 }
 
 impl Hardware {
-    pub fn show(&mut self, page: &'static str) {
+    pub fn show(&mut self, page: Option<Page>) {
         if self.page == page {
             return;
         }
@@ -191,7 +192,10 @@ impl Hardware {
         fresh.page = page;
         fresh.viewport = self.viewport;
         *self = fresh;
-        if matches!(page, "notifications" | "defaults" | "privacy") {
+        let Some(page) = page else {
+            return;
+        };
+        if matches!(page, Page::Notifications | Page::Defaults | Page::Privacy) {
             if deterministic() {
                 self.apps = crystal_ui::apps::discover_apps();
             } else {
@@ -203,7 +207,7 @@ impl Hardware {
             return;
         }
         match page {
-            "wifi" => {
+            Page::Wifi => {
                 self.rfkill = Rfkill::open().ok();
                 self.open_bus(|bus, hardware| {
                     let mut nm = NetworkManager::full();
@@ -212,7 +216,7 @@ impl Hardware {
                     Ok(())
                 });
             }
-            "bluetooth" => {
+            Page::Bluetooth => {
                 self.rfkill = Rfkill::open().ok();
                 self.open_bus(|bus, hardware| {
                     let mut bluetooth = Bluetooth::full();
@@ -221,7 +225,7 @@ impl Hardware {
                     Ok(())
                 });
             }
-            "network" => {
+            Page::Network => {
                 self.rfkill = Rfkill::open().ok();
                 self.routes = route::Monitor::open().ok();
                 self.links = route::links().unwrap_or_default();
@@ -233,12 +237,12 @@ impl Hardware {
                     Ok(())
                 });
             }
-            "battery" => {
+            Page::Battery => {
                 self.power = Some(crate::power::Power::open());
                 self.power_events = uevent::UeventSocket::open().ok();
                 self.read_power();
             }
-            "display" => {
+            Page::Display => {
                 self.power_events = uevent::UeventSocket::open().ok();
                 self.native_mode = native_mode();
                 self.display_edid = display_edid();
@@ -249,12 +253,12 @@ impl Hardware {
                     self.open_bus(|_, _| Ok(()));
                 }
             }
-            "sound" => {
+            Page::Sound => {
                 self.pulse_events = pulse::Subscription::connect_detailed().ok();
                 self.read_mixer();
                 self.read_cards();
             }
-            "datetime" => {
+            Page::DateTime => {
                 self.read_clock();
                 self.open_bus(|bus, hardware| {
                     let mut timedate = TimeDate::default();
@@ -263,23 +267,31 @@ impl Hardware {
                     Ok(())
                 });
             }
-            "language" => self.read_clock(),
-            "storage" => self.storage = crate::storage::Storage::open(),
-            "updates" => {
+            Page::Language => self.read_clock(),
+            Page::Storage => self.storage = crate::storage::Storage::open(),
+            Page::Updates => {
                 self.updates = crate::updates::Updates::open();
                 self.firmware = Some(crate::firmware::Firmware::open());
             }
-            "users" => {
+            Page::Users => {
                 self.accounts = Some(crate::accounts::Accounts::open());
                 self.fingerprint = Some(crate::fingerprint::Fingerprint::open());
             }
-            "privacy" => {
+            Page::Privacy => {
                 self.privacy = Some(crate::privacy::Privacy::open());
                 self.thunderbolt = Some(crate::thunderbolt::Thunderbolt::open());
             }
-            "printers" => self.printing = Some(crate::printing::Printing::open()),
-            "defaults" => self.defaults = Some(crate::defaults::Defaults::open()),
-            _ => {}
+            Page::Printers => self.printing = Some(crate::printing::Printing::open()),
+            Page::Defaults => self.defaults = Some(crate::defaults::Defaults::open()),
+            Page::Notifications
+            | Page::Appearance
+            | Page::Windows
+            | Page::Wallpaper
+            | Page::Accessibility
+            | Page::Keyboard
+            | Page::Mouse
+            | Page::Startup
+            | Page::About => {}
         }
     }
 
@@ -782,7 +794,7 @@ impl Hardware {
     }
 
     fn read_power(&mut self) {
-        if self.page == "battery" {
+        if self.page == Some(Page::Battery) {
             static EFFICIENCY_CORES: OnceLock<usize> = OnceLock::new();
             self.battery = power::battery();
             self.charge_limit = power::charge_limit();
@@ -790,7 +802,7 @@ impl Hardware {
             self.efficiency_cores =
                 *EFFICIENCY_CORES.get_or_init(crystal_sys::process::efficiency_core_count);
         }
-        if self.page == "display" {
+        if self.page == Some(Page::Display) {
             self.brightness = power::brightness();
         }
     }
@@ -958,8 +970,10 @@ impl Hardware {
                 for _ in 0..64 {
                     match self.power_events.as_mut().map(uevent::UeventSocket::read) {
                         Some(Ok(Some(event))) => {
-                            changed |= (event.subsystem == "power_supply" && self.page == "battery")
-                                || (event.subsystem == "backlight" && self.page == "display")
+                            changed |= (event.subsystem == "power_supply"
+                                && self.page == Some(Page::Battery))
+                                || (event.subsystem == "backlight"
+                                    && self.page == Some(Page::Display))
                         }
                         Some(Err(_)) => {
                             self.power_events = None;
@@ -1105,7 +1119,7 @@ impl Hardware {
                 changed |= timedate.handle(message);
             }
         }
-        if changed && self.page == "datetime" {
+        if changed && self.page == Some(Page::DateTime) {
             self.read_clock();
         }
         self.bus = Some(bus);
