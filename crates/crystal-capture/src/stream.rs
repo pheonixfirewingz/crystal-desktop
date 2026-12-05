@@ -9,7 +9,7 @@
 use crate::grab::Grabber;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -85,7 +85,8 @@ pub fn encoder() -> Option<&'static Encoder> {
     ENCODERS.iter().find(|e| e.needs.iter().all(|n| has(n)))
 }
 
-#[derive(Clone, Copy)]
+/// Where a stream's frames go.
+#[derive(Clone, Copy, Debug)]
 pub enum Sink<'a> {
     /// A PipeWire `Video/Source` node with this `node.name`.
     PipeWire(&'a str),
@@ -133,6 +134,8 @@ fn pipeline_args(width: u32, height: u32, sink: &Sink<'_>) -> Vec<String> {
     args
 }
 
+/// A running GStreamer pipeline fed by a frame pump thread. Dropping it
+/// stops the pump and reaps GStreamer.
 pub struct Stream {
     /// The frame size in pixels.
     pub size: (u32, u32),
@@ -171,7 +174,7 @@ impl Stream {
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(crystal_sys::poll::Waker::new()?);
         let (pump_stop, pump_ended) = (Arc::clone(&stop), Arc::clone(&ended));
-        let pump = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("capture-pump".into())
             .spawn(move || {
                 let interval = Duration::from_secs(1) / RATE;
@@ -194,7 +197,16 @@ impl Stream {
                 }
                 pump_ended.wake();
                 // Dropping stdin ends the pipeline (end of stream).
-            })?;
+            });
+        let pump = match spawned {
+            Ok(pump) => pump,
+            Err(error) => {
+                // No pump will close GStreamer's input: end it and reap it.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         Ok(Self {
             size: (width, height),
             child,
@@ -205,23 +217,26 @@ impl Stream {
     }
 
     /// Stops the pump and waits for GStreamer to finish (a recording is
-    /// closed properly), reaping it.
+    /// closed properly), reaping it. Returns whether GStreamer succeeded.
     pub fn stop(mut self) -> io::Result<bool> {
+        Ok(self.finish()?.success())
+    }
+
+    /// Stops the pump, which closes GStreamer's input, and reaps GStreamer.
+    /// Safe to call twice: the second wait returns the saved status.
+    fn finish(&mut self) -> io::Result<ExitStatus> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(pump) = self.pump.take() {
+            // A panicked pump has dropped stdin all the same.
             let _ = pump.join();
         }
-        Ok(self.child.wait()?.success())
+        self.child.wait()
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
-        }
-        let _ = self.child.wait();
+        let _ = self.finish();
     }
 }
 
