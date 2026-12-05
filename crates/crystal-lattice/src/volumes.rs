@@ -839,7 +839,8 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
                 "timed out",
             ],
             &mut answer,
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
         if talk.code == 0 {
             return Ok(JobResult::Opened(mount));
         }
@@ -872,7 +873,8 @@ fn connect(address: &str, password: &str) -> Result<JobResult, String> {
         &["mount", "--", &uri],
         &["not supported", "failed", "error"],
         &mut answer,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     let already = talk
         .complaint
         .as_deref()

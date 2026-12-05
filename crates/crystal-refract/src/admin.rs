@@ -214,7 +214,7 @@ pub fn converse<'a>(
     answer: impl FnMut(&str) -> Reply<'a>,
 ) -> Result<Conversation, String> {
     let path = resolve_trusted_binary(program).ok_or(format!("{program} is not installed"))?;
-    crystal_ui::task::converse(&path, args, complaints, answer)
+    crystal_ui::task::converse(&path, args, complaints, answer).map_err(|error| error.to_string())
 }
 
 /// [`converse`] with a helper action run as root through pkexec.

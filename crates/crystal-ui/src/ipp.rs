@@ -6,6 +6,7 @@
 //! Every call blocks; callers run it on a worker thread.
 
 use crystal_sys::net::UnixStream;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -446,9 +447,56 @@ pub enum Failure {
     Message(String),
 }
 
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeedsAdmin => f.write_str("CUPS requires administrator authentication"),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Self::Message(error.to_string())
+    }
+}
+
+/// Error returned by [`read_printers`] and [`print_document`].
+#[derive(Debug)]
+pub enum IppError {
+    /// Underlying socket, HTTP, or IPP framing I/O failure.
+    Io(io::Error),
+    /// CUPS refused the request with HTTP 401 or 403.
+    Unauthorized(&'static str),
+    /// CUPS answered with an error status or non-200 HTTP response.
+    Cups(String),
+}
+
+impl fmt::Display for IppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(source) => write!(f, "{source}"),
+            Self::Unauthorized(message) => f.write_str(message),
+            Self::Cups(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for IppError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            Self::Unauthorized(_) | Self::Cups(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for IppError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
@@ -534,11 +582,21 @@ pub fn printer_uri(name: &str) -> String {
 }
 
 /// The configured printers, with the default marked.
-pub fn read_printers(user: &str) -> Result<Vec<Printer>, String> {
-    let ask = |request: Request| -> Result<Response, String> {
-        ipp("/", &request.finish(&[]), user).map_err(|failure| match failure {
-            Failure::Message(message) => message,
-            Failure::NeedsAdmin => "CUPS refused to list printers".into(),
+///
+/// # Errors
+///
+/// Fails with [`IppError`] if CUPS cannot be reached, refuses the request, or
+/// returns an error status other than "no destinations".
+pub fn read_printers(user: &str) -> Result<Vec<Printer>, IppError> {
+    let ask = |request: Request| -> Result<Response, IppError> {
+        let body = request.finish(&[]);
+        let mut reply = post("/", &body, Auth::None)?;
+        if reply.code == 401 && reply.authenticate.contains("PeerCred") {
+            reply = post("/", &body, Auth::PeerCred(user))?;
+        }
+        response_of(&reply).map_err(|failure| match failure {
+            Failure::Message(message) => IppError::Cups(message),
+            Failure::NeedsAdmin => IppError::Unauthorized("CUPS refused to list printers"),
         })
     };
     let default = ask(Request::new(CUPS_GET_DEFAULT, 1))
@@ -565,8 +623,10 @@ pub fn read_printers(user: &str) -> Result<Vec<Printer>, String> {
     match ask(request) {
         Ok(response) => Ok(parse_printers(&response, &default)),
         // CUPS answers "not found" when no printer is set up.
-        Err(message) if message.to_lowercase().contains("no destinations") => Ok(Vec::new()),
-        Err(message) => Err(message),
+        Err(IppError::Cups(message)) if message.to_lowercase().contains("no destinations") => {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -587,13 +647,18 @@ pub struct JobOptions {
 
 /// Print-Job: sends `document` (read to its end) to `printer`, letting CUPS
 /// detect its format. Answers the new job's id.
+///
+/// # Errors
+///
+/// Fails with [`IppError`] if streaming the document fails, CUPS refuses the
+/// document, or CUPS returns an error status.
 pub fn print_document(
     printer: &str,
     user: &str,
     job_name: &str,
     options: &JobOptions,
     document: &mut dyn Read,
-) -> Result<i32, String> {
+) -> Result<i32, IppError> {
     let mut request = Request::new(PRINT_JOB, 20);
     request
         .text(URI, "printer-uri", &printer_uri(printer))
@@ -628,15 +693,14 @@ pub fn print_document(
         &request.finish(&[]),
         document,
         MAX_DOCUMENT,
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     match response_of(&reply) {
         Ok(response) => Ok(response
             .groups(JOB_GROUP)
             .find_map(|group| group.integer("job-id"))
             .unwrap_or(0)),
-        Err(Failure::NeedsAdmin) => Err("CUPS refused the document".into()),
-        Err(Failure::Message(message)) => Err(message),
+        Err(Failure::NeedsAdmin) => Err(IppError::Unauthorized("CUPS refused the document")),
+        Err(Failure::Message(message)) => Err(IppError::Cups(message)),
     }
 }
 

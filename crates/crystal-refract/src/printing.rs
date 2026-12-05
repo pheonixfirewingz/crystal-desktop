@@ -128,7 +128,7 @@ pub fn parse_devices(response: &Response) -> Vec<Device> {
 
 fn read_cups() -> Result<(Vec<Printer>, Vec<Job>), String> {
     let user = user();
-    let printers = read_printers(&user)?;
+    let printers = read_printers(&user).map_err(|error| error.to_string())?;
     let ask = |request: Request| -> Result<Response, String> {
         ipp("/", &request.finish(&[]), &user).map_err(|failure| match failure {
             Failure::Message(message) => message,

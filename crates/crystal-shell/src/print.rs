@@ -218,7 +218,7 @@ pub fn load_printers() -> Result<Vec<Printer>, String> {
     if !ipp::cups_available() {
         return Err("Printing needs CUPS, which is not running.".into());
     }
-    ipp::read_printers(&ipp::user())
+    ipp::read_printers(&ipp::user()).map_err(|error| error.to_string())
 }
 
 /// Sends the document in `fd` to CUPS. Blocks until it is queued.
@@ -240,6 +240,7 @@ pub fn submit(settings: &PrintSettings, title: &str, fd: OwnedFd) -> Result<i32,
         &settings.job_options(),
         &mut document,
     )
+    .map_err(|error| error.to_string())
 }
 
 /// Request sent to `crystal-shell` to show the print dialog.

@@ -5,6 +5,8 @@
 
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
+use std::ffi::NulError;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -28,29 +30,80 @@ pub struct Conversation {
     pub complaint: Option<String>,
 }
 
+/// Error returned by [`converse`].
+#[derive(Debug)]
+pub enum ConverseError {
+    /// The program path or an argument contained an interior NUL byte.
+    InvalidArgument(NulError),
+    /// Spawning the program on a pseudoterminal failed.
+    Spawn { program: String, source: io::Error },
+    /// Polling, writing to, or waiting on the pseudoterminal failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for ConverseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidArgument(_) => f.write_str("invalid argument"),
+            Self::Spawn { program, source } => write!(f, "Could not run {program}: {source}"),
+            Self::Io(source) => write!(f, "{source}"),
+        }
+    }
+}
+
+impl std::error::Error for ConverseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidArgument(err) => Some(err),
+            Self::Spawn { source, .. } | Self::Io(source) => Some(source),
+        }
+    }
+}
+
+impl From<NulError> for ConverseError {
+    fn from(error: NulError) -> Self {
+        Self::InvalidArgument(error)
+    }
+}
+
+impl From<io::Error> for ConverseError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Runs a trusted system program on a pseudoterminal and answers each of
 /// its prompts (output ending in `:`) with `answer`, which sees the prompt
 /// in lowercase. Output lines containing a `complaints` pattern are kept,
 /// and the next prompt after one ends the conversation. Secrets are written
 /// straight to the terminal and the transcript is dropped afterwards.
+///
+/// # Errors
+///
+/// Fails with [`ConverseError`] if an argument contains an interior NUL byte,
+/// spawning the program fails, or pseudoterminal I/O fails.
 pub fn converse<'a>(
     program: &Path,
     args: &[&str],
     complaints: &[&str],
     mut answer: impl FnMut(&str) -> Reply<'a>,
-) -> Result<Conversation, String> {
+) -> Result<Conversation, ConverseError> {
     use std::ffi::CString;
     let name = program
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let to_c = |text: &[u8]| CString::new(text).map_err(|_| "invalid argument".to_owned());
-    let path = to_c(program.as_os_str().as_encoded_bytes())?;
+    let path = CString::new(program.as_os_str().as_encoded_bytes())?;
     let argv: Vec<CString> = std::iter::once(Ok(path.clone()))
-        .chain(args.iter().map(|arg| to_c(arg.as_bytes())))
+        .chain(args.iter().map(|arg| CString::new(arg.as_bytes())))
         .collect::<Result<_, _>>()?;
     let argv: Vec<&std::ffi::CStr> = argv.iter().map(CString::as_c_str).collect();
-    let pty = crystal_sys::pty::Pty::spawn(&path, &argv, &[(c"LC_ALL", c"C")])
-        .map_err(|error| format!("Could not run {name}: {error}"))?;
+    let pty =
+        crystal_sys::pty::Pty::spawn(&path, &argv, &[(c"LC_ALL", c"C")]).map_err(|source| {
+            ConverseError::Spawn {
+                program: name.clone(),
+                source,
+            }
+        })?;
     let exit = pty.exit_notifier().ok();
     let mut transcript = String::new();
     let mut scanned = 0;
@@ -67,7 +120,7 @@ pub fn converse<'a>(
         if let Some(exit) = &exit {
             fds.push(crystal_sys::poll::PollFd::readable(exit.as_fd()));
         }
-        if crystal_sys::poll::wait(&mut fds, Some(remaining)).map_err(|e| e.to_string())? == 0 {
+        if crystal_sys::poll::wait(&mut fds, Some(remaining))? == 0 {
             continue;
         }
         let exited = fds.get(1).is_some_and(crystal_sys::poll::PollFd::is_ready);
@@ -115,11 +168,11 @@ pub fn converse<'a>(
         let written = pty.master().write_all(&line);
         line.iter_mut().for_each(|byte| *byte = 0);
         std::hint::black_box(&line);
-        written.map_err(|error| error.to_string())?;
+        written?;
     }
     transcript.clear();
     drop(exit);
-    let code = pty.wait().map_err(|error| error.to_string())?;
+    let code = pty.wait()?;
     Ok(Conversation { code, complaint })
 }
 
