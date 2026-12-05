@@ -179,6 +179,7 @@ pub fn find<'a>(config: &'a Config, path: &Path) -> Option<Runner<'a>> {
 }
 
 /// What opening a program file needs.
+#[derive(Debug)]
 pub enum Launch {
     Ready(Command),
     /// Ask first, naming the runner; then call [`confirm`].

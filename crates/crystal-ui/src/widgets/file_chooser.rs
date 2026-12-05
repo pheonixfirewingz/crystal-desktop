@@ -121,6 +121,17 @@ pub struct FileChooser {
     visible: Cell<f32>,
 }
 
+impl std::fmt::Debug for FileChooser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileChooser")
+            .field("title", &self.title)
+            .field("dir", &self.dir)
+            .field("entries", &self.entries.len())
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FileChooser {
     /// Opens in `start` (or its parent when it is a file), falling back to
     /// the home directory. A file `start` that matches is selected.

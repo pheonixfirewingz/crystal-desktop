@@ -1187,6 +1187,14 @@ impl TextArea {
 /// Single-line variant of the shared editing widget.
 pub struct TextField(TextArea);
 
+impl std::fmt::Debug for TextField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextField")
+            .field("masked", &self.is_masked())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TextField {
     pub fn new(text: String) -> Self {
         let end = text.floor_char_boundary(4096.min(text.len()));

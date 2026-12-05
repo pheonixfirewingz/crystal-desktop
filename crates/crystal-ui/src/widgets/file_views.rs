@@ -7,6 +7,7 @@ use crate::theme::{ColorToken, WidgetGlass};
 use crate::tree::Node;
 use crate::widgets::{Icon, Label};
 
+#[derive(Debug)]
 pub struct GridView;
 impl GridView {
     pub fn fixed<M>(items: Vec<Node<M>>, columns: usize) -> Node<M> {
@@ -14,6 +15,7 @@ impl GridView {
     }
 }
 
+#[derive(Debug)]
 pub struct ListView;
 impl ListView {
     pub fn build<M>(items: Vec<Node<M>>) -> Node<M> {
@@ -21,6 +23,7 @@ impl ListView {
     }
 }
 
+#[derive(Debug)]
 pub struct SubGroup;
 impl SubGroup {
     pub fn build<M>(name: &str, count: usize, content: Option<Node<M>>, toggle: M) -> Node<M> {
@@ -53,6 +56,7 @@ impl SubGroup {
     }
 }
 
+#[derive(Debug)]
 pub struct Breadcrumb;
 impl Breadcrumb {
     pub fn build<M>(segments: Vec<(String, M)>) -> Node<M> {
@@ -84,6 +88,7 @@ impl Breadcrumb {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRename {
     pub text: String,
     pub selection: std::ops::Range<usize>,

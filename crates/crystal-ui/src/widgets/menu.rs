@@ -467,6 +467,7 @@ impl<Msg: Clone> MenuState<Msg> {
     }
 }
 
+#[derive(Debug)]
 pub struct ContextMenu;
 
 impl ContextMenu {
@@ -565,6 +566,7 @@ impl ContextMenu {
     }
 }
 
+#[derive(Debug)]
 pub struct ActionSheet;
 
 impl ActionSheet {

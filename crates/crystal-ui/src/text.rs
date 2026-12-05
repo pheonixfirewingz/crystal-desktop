@@ -250,6 +250,14 @@ pub struct TextEngine {
     contrast_dump: bool,
 }
 
+impl std::fmt::Debug for TextEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextEngine")
+            .field("contrast_dump", &self.contrast_dump)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TextEngine {
     pub fn open_default() -> io::Result<Self> {
         Ok(Self::from_font(SoftwareFont::open_default()?))

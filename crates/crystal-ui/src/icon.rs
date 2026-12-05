@@ -724,6 +724,16 @@ pub struct IconCache {
     mask_scratch: AlphaMask,
 }
 
+impl std::fmt::Debug for IconCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IconCache")
+            .field("entries", &self.index.len())
+            .field("bytes", &self.bytes)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for IconCache {
     fn default() -> Self {
         Self::new()
