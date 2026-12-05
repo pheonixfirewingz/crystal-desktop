@@ -550,8 +550,26 @@ impl State {
 
 /// A retained, soft-wrapping editor. The byte limit bounds document storage
 /// and large undo transactions. The node shares the editor's document.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TextArea(Arc<Mutex<State>>);
+
+impl std::fmt::Debug for TextArea {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("TextArea");
+        match self.0.try_lock() {
+            Ok(state) => {
+                debug.field("masked", &state.masked);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug.field("masked", &"<locked>");
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                debug.field("masked", &"<poisoned>");
+            }
+        }
+        debug.finish_non_exhaustive()
+    }
+}
 
 impl TextArea {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
