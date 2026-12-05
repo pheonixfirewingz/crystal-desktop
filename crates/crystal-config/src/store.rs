@@ -79,8 +79,9 @@ impl ConfigStore {
     /// # Errors
     ///
     /// [`ConfigError::Invalid`] when `config` breaks the schema, and
-    /// [`ConfigError::Io`] when writing fails. The file and `current` are
-    /// unchanged on error.
+    /// [`ConfigError::Io`] when writing fails. `current` is unchanged on
+    /// error, but the file may already have been replaced if syncing the
+    /// parent directory fails.
     pub fn save(&mut self, config: Config) -> Result<(), ConfigError> {
         let (bytes, saved) = config.to_validated_json()?;
         if saved == self.current {
