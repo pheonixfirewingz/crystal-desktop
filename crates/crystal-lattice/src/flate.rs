@@ -36,7 +36,7 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-pub const CRC_TABLE: [u32; 256] = {
+const CRC_TABLE: [u32; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
     while i < table.len() {
@@ -54,7 +54,7 @@ pub const CRC_TABLE: [u32; 256] = {
 
 /// A running CRC-32 (ISO-HDLC, as ZIP and gzip use).
 #[derive(Clone, Copy)]
-pub struct Crc(u32);
+pub(crate) struct Crc(u32);
 
 impl Default for Crc {
     fn default() -> Self {
@@ -63,13 +63,13 @@ impl Default for Crc {
 }
 
 impl Crc {
-    pub fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         for &byte in data {
             self.0 = (self.0 >> 8) ^ CRC_TABLE[((self.0 as u8) ^ byte) as usize];
         }
     }
 
-    pub fn value(self) -> u32 {
+    pub(crate) fn value(self) -> u32 {
         !self.0
     }
 }
@@ -128,7 +128,7 @@ struct Huffman {
 }
 
 impl Huffman {
-    fn new(lengths: &[u8]) -> io::Result<Self> {
+    fn new(lengths: &[u8]) -> Self {
         let mut counts = [0u16; 16];
         for &len in lengths {
             counts[usize::from(len)] += 1;
@@ -145,7 +145,7 @@ impl Huffman {
                 offsets[usize::from(len)] += 1;
             }
         }
-        Ok(Self { counts, symbols })
+        Self { counts, symbols }
     }
 
     fn decode<R: BufRead>(&self, reader: &mut BitReader<R>) -> io::Result<u16> {
@@ -175,7 +175,7 @@ fn fixed_tables() -> io::Result<(Huffman, Huffman)> {
     lengths[144..256].fill(9);
     lengths[256..280].fill(7);
     lengths[280..].fill(8);
-    Ok((Huffman::new(&lengths)?, Huffman::new(&[5; 30])?))
+    Ok((Huffman::new(&lengths), Huffman::new(&[5; 30])))
 }
 
 /// Decompresses one DEFLATE stream from `input` into `output`, returning
@@ -222,7 +222,7 @@ pub fn inflate<R: BufRead, W: Write>(input: R, output: &mut W, limit: u64) -> io
                     for &index in &CODE_LENGTH_ORDER[..hclen] {
                         code_lengths[index] = reader.bits(3)? as u8;
                     }
-                    let code_table = Huffman::new(&code_lengths)?;
+                    let code_table = Huffman::new(&code_lengths);
                     let mut lengths = vec![0u8; hlit + hdist];
                     let mut i = 0;
                     while i < lengths.len() {
@@ -244,8 +244,8 @@ pub fn inflate<R: BufRead, W: Write>(input: R, output: &mut W, limit: u64) -> io
                         i += repeat;
                     }
                     (
-                        Huffman::new(&lengths[..hlit])?,
-                        Huffman::new(&lengths[hlit..])?,
+                        Huffman::new(&lengths[..hlit]),
+                        Huffman::new(&lengths[hlit..]),
                     )
                 };
                 loop {

@@ -21,6 +21,7 @@
 //!
 //! Only a Files window holds any of this; the desktop icons never do.
 
+use crate::files::which;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::uevent::UeventSocket;
 use crystal_ui::dbus::{Bus, BusKind, Message, Value};
@@ -42,19 +43,18 @@ pub const MAX_SHARES: usize = 16;
 
 /// A filesystem, or a locked encrypted volume, UDisks2 offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Drive {
+pub(crate) struct Drive {
     /// The UDisks2 block object.
-    pub object: String,
-    pub label: String,
-    pub size: u64,
-    pub mount: Option<PathBuf>,
+    pub(crate) object: String,
+    pub(crate) label: String,
+    pub(crate) mount: Option<PathBuf>,
     /// An encrypted volume that is not unlocked yet.
-    pub locked: bool,
+    pub(crate) locked: bool,
     /// The drive object, for eject and power off.
-    pub drive: Option<String>,
-    pub ejectable: bool,
+    pub(crate) drive: Option<String>,
+    pub(crate) ejectable: bool,
     /// For an unlocked filesystem: the encrypted volume to lock again.
-    pub backing: Option<String>,
+    pub(crate) backing: Option<String>,
 }
 
 /// A phone or media player over MTP.
@@ -218,7 +218,6 @@ pub fn parse_drives(objects: &Value) -> Vec<Drive> {
             Some(Drive {
                 object: path.to_owned(),
                 label,
-                size: size.unwrap_or(0),
                 mount,
                 locked: filesystem.is_none(),
                 ejectable: drive_props.is_some_and(|props| {
@@ -556,16 +555,6 @@ fn quote_option(value: &str) -> String {
     }
 }
 
-fn which(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && crystal_sys::fs::is_executable(&meta))
-        })
-}
-
 /// A change to drives or shares.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Job {
@@ -621,8 +610,12 @@ fn mount_object(bus: &mut Bus, object: &str) -> Result<PathBuf, String> {
 }
 
 fn run_job(job: Job) -> JobResult {
+    execute_job(&job).unwrap_or_else(JobResult::Failed)
+}
+
+fn execute_job(job: &Job) -> Result<JobResult, String> {
     let system_bus = || Bus::open(BusKind::System).map_err(|e| e.to_string());
-    let result: Result<JobResult, String> = (|| match &job {
+    match job {
         Job::Mount(object) => {
             let mut bus = system_bus()?;
             Ok(JobResult::Opened(mount_object(&mut bus, object)?))
@@ -750,8 +743,7 @@ fn run_job(job: Job) -> JobResult {
                 share.name
             )))
         }
-    })();
-    result.unwrap_or_else(JobResult::Failed)
+    }
 }
 
 fn fusermount(mount: &Path) -> Result<(), String> {
@@ -1038,20 +1030,18 @@ pub const UEVENT_SOURCE: u32 = u32::MAX - 11;
 pub const JOB_SOURCE: u32 = u32::MAX - 12;
 
 /// The sidebar's devices and shares and the work on them.
-pub struct Volumes {
+pub(crate) struct Volumes {
     bus: Option<Bus>,
     pending: Option<u32>,
     uevents: Option<UeventSocket>,
     job: Option<Task<JobResult>>,
-    pub drives: Vec<Drive>,
-    pub phones: Vec<Phone>,
-    pub shares: Vec<Share>,
-    /// Whether a job is running.
-    pub busy: bool,
+    pub(crate) drives: Vec<Drive>,
+    pub(crate) phones: Vec<Phone>,
+    pub(crate) shares: Vec<Share>,
 }
 
 impl Volumes {
-    pub fn open() -> Self {
+    pub(crate) fn open() -> Self {
         let mut this = Self {
             bus: None,
             pending: None,
@@ -1060,7 +1050,6 @@ impl Volumes {
             drives: Vec::new(),
             phones: Vec::new(),
             shares: Vec::new(),
-            busy: false,
         };
         if let Ok(mut bus) = Bus::open(BusKind::System) {
             let rule = format!("type='signal',sender='{UDISKS}'");
@@ -1124,7 +1113,6 @@ impl Volumes {
             return;
         }
         self.job = Task::spawn("lattice-volumes", move || run_job(job)).ok();
-        self.busy = self.job.is_some();
     }
 
     /// Handles a ready source; returns whether the sidebar changed and a
@@ -1185,7 +1173,6 @@ impl Volumes {
                     return (false, None);
                 };
                 self.job = None;
-                self.busy = false;
                 self.rescan_local();
                 self.request();
                 (true, Some(result))

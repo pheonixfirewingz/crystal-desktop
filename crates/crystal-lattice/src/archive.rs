@@ -8,6 +8,7 @@
 //! Extraction refuses absolute paths and `..`, skips links and devices, and
 //! stops when the output would outgrow the free disk space.
 
+use crate::files::which;
 use crate::flate::{self, Crc, Deflater, GzipWriter};
 use crystal_sys::{
     fd::{AsFd, BorrowedFd},
@@ -326,16 +327,6 @@ pub fn with_extension(name: &str, format: Format) -> String {
         .find(|f| lower.ends_with(f.extension()))
         .map_or(name, |f| &name[..name.len() - f.extension().len()]);
     format!("{base}{}", format.extension())
-}
-
-fn which(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| {
-            fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && crystal_sys::fs::is_executable(&meta))
-        })
 }
 
 fn spawn_job(
@@ -961,18 +952,19 @@ fn extract_external(
     wake_ui(wake);
     let lower = archive.to_string_lossy().to_ascii_lowercase();
     let seven_zip = which("7z").or_else(|| which("7zz"));
+    let seven_cmd = |seven: PathBuf| {
+        let mut command = std::process::Command::new(seven);
+        command
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", destination.display()))
+            .arg("--")
+            .arg(archive);
+        command
+    };
     let mut command = match (which("bsdtar"), seven_zip) {
         // 7z and RAR archives with features libarchive lacks open in 7z.
-        (_, Some(seven)) if lower.ends_with(".7z") || lower.ends_with(".rar") => {
-            let mut command = std::process::Command::new(seven);
-            command
-                .arg("x")
-                .arg("-y")
-                .arg(format!("-o{}", destination.display()))
-                .arg("--")
-                .arg(archive);
-            command
-        }
+        (_, Some(seven)) if lower.ends_with(".7z") || lower.ends_with(".rar") => seven_cmd(seven),
         (Some(bsdtar), _) => {
             // libarchive refuses absolute paths and `..` unless told not to.
             let mut command = std::process::Command::new(bsdtar);
@@ -984,16 +976,7 @@ fn extract_external(
                 .arg("--no-same-owner");
             command
         }
-        (None, Some(seven)) => {
-            let mut command = std::process::Command::new(seven);
-            command
-                .arg("x")
-                .arg("-y")
-                .arg(format!("-o{}", destination.display()))
-                .arg("--")
-                .arg(archive);
-            command
-        }
+        (None, Some(seven)) => seven_cmd(seven),
         (None, None) => {
             return Err(io::Error::other(
                 "Install libarchive (bsdtar) or 7-Zip to open this archive",
