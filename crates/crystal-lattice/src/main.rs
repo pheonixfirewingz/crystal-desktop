@@ -1288,8 +1288,7 @@ impl App for Lattice {
         }
         if id == COMPRESS_SOURCE {
             if let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress {
-                job.drain();
-                let next = job.snapshot();
+                let next = job.progress();
                 match next.phase {
                     archive::Phase::Scanning | archive::Phase::Writing => {
                         *snapshot = next;

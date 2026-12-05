@@ -247,15 +247,31 @@ impl Job {
         self.extracting
     }
 
-    pub fn drain(&mut self) {
+    /// Takes the worker's wakeups and returns its progress. A worker that
+    /// stopped without finishing (it panicked) reports an error, so the
+    /// dialog does not wait for it forever.
+    pub fn progress(&mut self) -> Snapshot {
         let mut buf = [0u8; 64];
+        let mut worker_gone = false;
         loop {
             match self.read_pipe.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    worker_gone = true;
+                    break;
+                }
                 Ok(_) => {}
+                // Empty (`WouldBlock`): the worker is still running.
                 Err(_) => break,
             }
         }
+        let snapshot = self.snapshot();
+        if worker_gone && matches!(snapshot.phase, Phase::Scanning | Phase::Writing) {
+            return Snapshot {
+                phase: Phase::Error("The archive job stopped unexpectedly".into()),
+                ..snapshot
+            };
+        }
+        snapshot
     }
 
     pub fn cancel(&self) {
@@ -265,12 +281,15 @@ impl Job {
         }
     }
 
+    /// The job's progress so far.
     pub fn snapshot(&self) -> Snapshot {
-        self.shared
-            .snapshot
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.shared.snapshot.lock().map_or_else(
+            |_| Snapshot {
+                phase: Phase::Error("The archive job stopped unexpectedly".into()),
+                ..Snapshot::default()
+            },
+            |guard| guard.clone(),
+        )
     }
 }
 
@@ -566,12 +585,13 @@ fn already_compressed(name: &str) -> bool {
     .any(|suffix| lower.ends_with(suffix))
 }
 
-struct Counted<'a> {
-    file: &'a mut File,
+/// Counts the bytes written through it, for ZIP's compressed sizes.
+struct Counted<'a, W> {
+    file: &'a mut W,
     written: u64,
 }
 
-impl Write for Counted<'_> {
+impl<W: Write> Write for Counted<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = self.file.write(data)?;
         self.written += n as u64;
@@ -616,10 +636,13 @@ fn compress_zip(
     wake: &mut File,
 ) -> io::Result<usize> {
     let skipped = begin_writing(source, destination, shared, wake)?;
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(destination)?;
+    // DEFLATE emits its output a byte at a time: buffer it into large writes.
+    let mut file = io::BufWriter::new(
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(destination)?,
+    );
     let mut offset: u64 = 0;
     let mut central = Vec::new();
     let mut count: u16 = 0;
@@ -747,11 +770,18 @@ fn tar_header(name: &str, size: u64, mode: u32, mtime: u64, kind: u8) -> Vec<u8>
     let mut out = Vec::new();
     let mut header = [0u8; 512];
     let octal = |field: &mut [u8], value: u64| {
-        let text = format!("{value:0width$o}", width = field.len() - 1);
-        let bytes = text.as_bytes();
         let width = field.len() - 1;
-        let start = bytes.len().saturating_sub(width);
-        field[..width].copy_from_slice(&bytes[start..]);
+        let text = format!("{value:0width$o}");
+        if text.len() <= width {
+            field[..width].copy_from_slice(text.as_bytes());
+        } else {
+            // GNU base-256: too large for octal (sizes of 8 GiB and up).
+            let bytes = value.to_be_bytes();
+            let start = field.len() - bytes.len();
+            field[..start].fill(0);
+            field[start..].copy_from_slice(&bytes);
+            field[0] |= 0x80;
+        }
     };
     let bytes = name.as_bytes();
     if bytes.len() > 100 {
@@ -837,7 +867,7 @@ fn compress_tar_gz(
             }
             // A file that shrank while being read is padded to its header.
             let pad = (size - written) + (size.div_ceil(512) * 512 - size);
-            gzip.write_all(&vec![0u8; pad as usize])?;
+            io::copy(&mut io::repeat(0).take(pad), &mut gzip)?;
             progress.done_files += 1;
             progress.publish(None);
             Ok(())
@@ -1515,11 +1545,10 @@ mod tests {
 
     fn run(job: &mut Job) -> Snapshot {
         loop {
-            let snap = job.snapshot();
+            let snap = job.progress();
             match snap.phase {
                 Phase::Scanning | Phase::Writing => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
-                    job.drain();
                 }
                 _ => return snap,
             }
@@ -1633,6 +1662,17 @@ mod tests {
         assert_eq!(kind_of(Path::new("a.txt")), None);
         assert_eq!(with_extension("notes.zip", Format::TarGz), "notes.tar.gz");
         assert_eq!(with_extension("notes", Format::SevenZip), "notes.7z");
+    }
+
+    #[test]
+    fn writes_sizes_past_8_gib_in_base_256() {
+        let nine_gib = 9 << 30;
+        let header = tar_header("big.iso", nine_gib, 0o644, 0, b'0');
+        assert_eq!(header[124] & 0x80, 0x80);
+        assert_eq!(parse_octal(&header[124..136]).unwrap(), nine_gib);
+        let small = tar_header("small.txt", 1234, 0o644, 0, b'0');
+        assert_eq!(&small[124..136], b"00000002322\0");
+        assert_eq!(parse_octal(&small[124..136]).unwrap(), 1234);
     }
 
     #[test]
