@@ -712,6 +712,7 @@ impl Beryl {
                 return false;
             }
             tab.dirty = false;
+            self.error = None;
         }
         true
     }
