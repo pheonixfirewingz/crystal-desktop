@@ -627,21 +627,23 @@ fn focus_change(before: &FocusMemory, now: &FocusMemory, echo: Echo) -> Option<S
             "available".into()
         });
     }
-    if before.value != now.value {
-        let old = before.value.as_deref().unwrap_or("");
-        let new = now.value.as_deref().unwrap_or("");
-        if matches!(now.role, Role::TextField | Role::TextArea) {
-            if let Some(text) = edit_echo(old, new, now.selection, echo) {
-                parts.push(text);
+    if !now.states.contains(StateFlags::SECRET) {
+        if before.value != now.value {
+            let old = before.value.as_deref().unwrap_or("");
+            let new = now.value.as_deref().unwrap_or("");
+            if matches!(now.role, Role::TextField | Role::TextArea) {
+                if let Some(text) = edit_echo(old, new, now.selection, echo) {
+                    parts.push(text);
+                }
+            } else if !new.is_empty() {
+                parts.push(new.into());
             }
-        } else if !new.is_empty() {
-            parts.push(new.into());
+        } else if before.selection != now.selection
+            && let (Some(value), Some(selection)) = (now.value.as_deref(), now.selection)
+            && let Some(text) = caret_speech(value, before.selection, selection)
+        {
+            parts.push(text);
         }
-    } else if before.selection != now.selection
-        && let (Some(value), Some(selection)) = (now.value.as_deref(), now.selection)
-        && let Some(text) = caret_speech(value, before.selection, selection)
-    {
-        parts.push(text);
     }
     (!parts.is_empty()).then(|| parts.join(", "))
 }
@@ -686,19 +688,18 @@ fn caret_speech(value: &str, before: Option<TextSelection>, now: TextSelection) 
         .unwrap_or(now.caret as usize..now.caret as usize);
     if !now.is_empty() {
         // Grown: say what joined. Shrunk: say what left.
-        let grown = difference(&range, &old);
-        if let Some(part) = grown {
-            return Some(format!("{}, selected", spoken_selection(&value[part])));
+        if let Some(slice) = difference(&range, &old).and_then(|part| value.get(part)) {
+            return Some(format!("{}, selected", spoken_selection(slice)));
         }
         return difference(&old, &range)
-            .filter(|part| part.end <= value.len())
-            .map(|part| format!("{}, unselected", spoken_selection(&value[part])));
+            .and_then(|part| value.get(part))
+            .map(|slice| format!("{}, unselected", spoken_selection(slice)));
     }
     if !old.is_empty() {
         return Some("unselected".into());
     }
-    let caret = now.caret as usize;
-    let previous = before.map_or(caret, |b| (b.caret as usize).min(value.len()));
+    let caret = floor_boundary(value, now.caret as usize);
+    let previous = before.map_or(caret, |b| floor_boundary(value, b.caret as usize));
     let line_of = |at: usize| value[..at].matches('\n').count();
     if line_of(previous) != line_of(caret) {
         return Some(line_at(value, caret));
@@ -954,10 +955,10 @@ fn subtree_text(snapshot: &A11ySnapshot, node: &A11yNode) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
-        for text in [Some(node.label.as_str()), node.value.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        let value = (!node.states.contains(StateFlags::SECRET))
+            .then_some(node.value.as_deref())
+            .flatten();
+        for text in [Some(node.label.as_str()), value].into_iter().flatten() {
             let text = text.trim();
             if !text.is_empty() && parts.last() != Some(&text) {
                 parts.push(text);
