@@ -11,7 +11,7 @@ use crate::telemetry::{
     format_disk_rate, format_kib, format_kib_pair, format_net_rate, format_uptime, format_watts,
     format_wh, subprocess_label,
 };
-use crate::{Msg, Page, PerfTarget, Quartz};
+use crate::{Msg, Page, PerfTarget, Quartz, TEAL_ICON, VIOLET_ICON};
 use crystal_sys::process::ProcessSignal;
 use crystal_sys::system::ProcessState;
 use crystal_ui::geom::{Insets, Point, Radii};
@@ -25,7 +25,7 @@ use crystal_ui::widgets::{
     Button, Chip, Divider, EditorPointer, Icon, IconButton, Label, LineGraph, Logo, TextField,
 };
 
-pub fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<Msg> {
+pub(crate) fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<Msg> {
     let narrow_shell = compact || viewport_width < 760.0;
     let content_width = if narrow_shell {
         viewport_width
@@ -90,7 +90,7 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
                 Icon::new(IconName::Microchip)
                     .with_size(18.0)
                     .with_box_size(24.0)
-                    .with_color(ColorToken::IconData(0x22a8a0)),
+                    .with_color(TEAL_ICON),
             ),
             Node::column(Column::new(vec![
                 Node::label(
@@ -124,7 +124,7 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
                                     .with_weight(FontWeight::Semibold)
                                     .with_ellipsis(true),
                             )
-                            .with_color(ColorToken::IconData(0x22a8a0)),
+                            .with_color(TEAL_ICON),
                     ),
                     Node::label(
                         Label::new(format!(
@@ -1034,11 +1034,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         "Memory",
         &format!("{mem_pct}%"),
         &format_kib_pair(mem.used_kib, mem.total_kib),
-        LineGraph::sparkline(
-            t.memory_history.to_vec(),
-            HISTORY_LEN,
-            ColorToken::IconData(0x7b5cff),
-        ),
+        LineGraph::sparkline(t.memory_history.to_vec(), HISTORY_LEN, VIOLET_ICON),
         app.perf_target == PerfTarget::Memory,
         Msg::SelectPerf(PerfTarget::Memory),
     ));
@@ -1069,12 +1065,8 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 format_net_rate(net.tx_bps),
                 format_net_rate(net.rx_bps)
             ),
-            LineGraph::sparkline(
-                net.rx_history.to_vec(),
-                HISTORY_LEN,
-                ColorToken::IconData(0x22a8a0),
-            )
-            .with_secondary(net.tx_history.to_vec(), ColorToken::Accent),
+            LineGraph::sparkline(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+                .with_secondary(net.tx_history.to_vec(), ColorToken::Accent),
             app.perf_target == PerfTarget::Net(idx),
             Msg::SelectPerf(PerfTarget::Net(idx)),
         ));
@@ -1092,11 +1084,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             &format!("GPU {idx}"),
             &format!("{:.0}%", gpu.utilization_percent),
             &detail,
-            LineGraph::sparkline(
-                gpu.util_history.to_vec(),
-                HISTORY_LEN,
-                ColorToken::IconData(0x22a8a0),
-            ),
+            LineGraph::sparkline(gpu.util_history.to_vec(), HISTORY_LEN, TEAL_ICON),
             app.perf_target == PerfTarget::Gpu(idx),
             Msg::SelectPerf(PerfTarget::Gpu(idx)),
         ));
@@ -1435,7 +1423,7 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     let graph = LineGraph::new(
         app.telemetry.memory_history.to_vec(),
         HISTORY_LEN,
-        ColorToken::IconData(0x7b5cff),
+        VIOLET_ICON,
     )
     .with_height(200.0)
     .node()
@@ -1591,15 +1579,11 @@ fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
     )
     .fill_width();
 
-    let graph = LineGraph::new(
-        net.rx_history.to_vec(),
-        HISTORY_LEN,
-        ColorToken::IconData(0x22a8a0),
-    )
-    .with_secondary(net.tx_history.to_vec(), ColorToken::Accent)
-    .with_height(200.0)
-    .node()
-    .fill_width();
+    let graph = LineGraph::new(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+        .with_secondary(net.tx_history.to_vec(), ColorToken::Accent)
+        .with_height(200.0)
+        .node()
+        .fill_width();
 
     let addrs = if net.addresses.is_empty() {
         "None".into()
@@ -1671,14 +1655,10 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
                 ),
             ]))
             .fill_width(),
-            LineGraph::new(
-                gpu.util_history.to_vec(),
-                HISTORY_LEN,
-                ColorToken::IconData(0x22a8a0),
-            )
-            .with_height(185.0)
-            .node()
-            .fill_width(),
+            LineGraph::new(gpu.util_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+                .with_height(185.0)
+                .node()
+                .fill_width(),
         ])
         .with_gap(4.0),
     )
@@ -1708,14 +1688,10 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
                         ),
                     ]))
                     .fill_width(),
-                    LineGraph::new(
-                        gpu.vram_history.to_vec(),
-                        HISTORY_LEN,
-                        ColorToken::IconData(0x7b5cff),
-                    )
-                    .with_height(96.0)
-                    .node()
-                    .fill_width(),
+                    LineGraph::new(gpu.vram_history.to_vec(), HISTORY_LEN, VIOLET_ICON)
+                        .with_height(96.0)
+                        .node()
+                        .fill_width(),
                 ])
                 .with_gap(4.0),
             )
