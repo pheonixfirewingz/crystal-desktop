@@ -19,9 +19,11 @@ use scenario::{CAPTURE_SETTLE, Capture, InputScript, Scenario, write_capture};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use supervise::start_xwayland;
 use supervise::{
     ConsumerSupervisor, SessionChild, ShellSupervisor, client_env, sibling_executable,
-    spawn_debug_apps, spawn_desktop, start_xwayland, with_exit_notifier,
+    spawn_debug_apps, spawn_desktop, with_exit_notifier,
 };
 
 const KEY_F11: u32 = 87;
