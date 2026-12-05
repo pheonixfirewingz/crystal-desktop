@@ -28,7 +28,7 @@ use crystal_ui::{
 use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
 use pty::{Session, key_bytes_for_mode};
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use terminal::SearchMatch;
 
@@ -87,7 +87,14 @@ enum Msg {
     FindClose,
 }
 
-/// Validates and opens an OSC 8 hyperlink URI with the configured opener.
+/// A spawned hyperlink opener watched on Onyx's single poll set until it exits.
+struct Opener {
+    id: u32,
+    child: std::process::Child,
+    exit_fd: crystal_sys::fd::OwnedFd,
+}
+
+/// Validates an OSC 8 hyperlink URI before passing it to the opener.
 fn is_safe_hyperlink(uri: &str) -> bool {
     if uri.is_empty() || uri.chars().any(char::is_control) {
         return false;
@@ -97,26 +104,6 @@ fn is_safe_hyperlink(uri: &str) -> bool {
         || lower.starts_with("https://")
         || lower.starts_with("mailto:")
         || lower.starts_with("file://")
-}
-
-fn open_hyperlink(uri: &str) {
-    if !is_safe_hyperlink(uri) {
-        return;
-    }
-    let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
-    let mut cmd = std::process::Command::new(opener);
-    cmd.arg(uri)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Ok(mut child) = crystal_sys::process::spawn(&mut cmd) {
-        // Reap the short-lived opener so hyperlinks never leave zombie children.
-        let _ = std::thread::Builder::new()
-            .name("onyx-opener-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
 }
 
 /// Paste text as a terminal sends it: newlines become CR, and in bracketed
@@ -194,6 +181,8 @@ struct OnyxApp {
     drag_over: bool,
     config: Option<ConfigStore>,
     config_watcher: Option<ConfigWatcher>,
+    openers: Vec<Opener>,
+    unwatched_openers: Vec<std::process::Child>,
 }
 
 impl OnyxApp {
@@ -251,6 +240,8 @@ impl OnyxApp {
             drag_over: false,
             config,
             config_watcher,
+            openers: Vec::new(),
+            unwatched_openers: Vec::new(),
         })
     }
 
@@ -315,11 +306,55 @@ impl OnyxApp {
         }
     }
 
+    fn alloc_source_id(&mut self) -> u32 {
+        let id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn open_hyperlink(&mut self, uri: &str) {
+        self.unwatched_openers
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if !is_safe_hyperlink(uri) {
+            return;
+        }
+        let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
+        let mut cmd = std::process::Command::new(opener);
+        cmd.arg(uri)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let Ok(child) = crystal_sys::process::spawn(&mut cmd) else {
+            return;
+        };
+        if let Ok(exit_fd) = crystal_sys::process::exit_notifier(&child) {
+            let id = self.alloc_source_id();
+            self.openers.push(Opener { id, child, exit_fd });
+            return;
+        }
+        // Fallback when exit_notifier is unavailable: reap on a helper thread,
+        // or retain the Child for non-blocking reaping if thread creation fails.
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("onyx-opener-reaper".into())
+            .spawn(move || {
+                let child = thread_slot.lock().ok().and_then(|mut guard| guard.take());
+                if let Some(mut child) = child {
+                    let _ = child.wait();
+                }
+            });
+        if spawned.is_err()
+            && let Some(child) = slot.lock().ok().and_then(|mut guard| guard.take())
+        {
+            self.unwatched_openers.push(child);
+        }
+    }
+
     fn add_tab(&mut self) -> Redraw {
         let (cols, rows) = self.grid_dimensions();
         let (phys_w, phys_h) = self.phys_grid_size(cols, rows);
-        let id = self.next_session_id;
-        self.next_session_id += 1;
+        let id = self.alloc_source_id();
         let cwd = self
             .sessions
             .get(self.active)
@@ -783,6 +818,9 @@ impl App for OnyxApp {
                 set.push(Source::new(session.id, fd));
             }
         }
+        for opener in &self.openers {
+            set.push(Source::new(opener.id, opener.exit_fd.as_fd()));
+        }
         set
     }
 
@@ -799,6 +837,11 @@ impl App for OnyxApp {
                 self.sync_config(cx);
                 return Redraw::View;
             }
+            return Redraw::None;
+        }
+        if let Some(pos) = self.openers.iter().position(|o| o.id == source_id) {
+            let mut opener = self.openers.swap_remove(pos);
+            let _ = opener.child.wait();
             return Redraw::None;
         }
 
@@ -1198,9 +1241,9 @@ impl App for OnyxApp {
                     let abs_line = term.top_abs_line() + row as u64;
                     if mods.ctrl
                         && !mods.shift
-                        && let Some(uri) = term.hyperlink_at_abs(abs_line, col)
+                        && let Some(uri) = term.hyperlink_at_abs(abs_line, col).map(str::to_owned)
                     {
-                        open_hyperlink(uri);
+                        self.open_hyperlink(&uri);
                         self.selecting = false;
                         self.mouse_button_down = false;
                         return Redraw::None;
