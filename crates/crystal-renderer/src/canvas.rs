@@ -50,9 +50,20 @@ impl std::fmt::Debug for Canvas<'_> {
 }
 
 impl<'a> Canvas<'a> {
+    /// Creates a canvas backed by `pixels` with dimensions `width × height`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pixels.len() != width as usize * height as usize`.
     #[must_use]
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
-        assert_eq!(pixels.len(), width as usize * height as usize);
+        let expected = width as usize * height as usize;
+        assert_eq!(
+            pixels.len(),
+            expected,
+            "canvas buffer length {} does not match {width}x{height} ({expected} pixels)",
+            pixels.len(),
+        );
         Self {
             pixels,
             width,
@@ -590,7 +601,6 @@ impl<'a> Canvas<'a> {
     }
     /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with a
     /// premultiplied ARGB `color`, clipped to the current damage clip.
-    #[allow(clippy::too_many_arguments)]
     pub fn blit_mask(&mut self, x: i32, y: i32, width: u32, height: u32, mask: &[u8], color: u32) {
         if width == 0 || height == 0 || mask.len() != width as usize * height as usize {
             return;
@@ -631,7 +641,6 @@ impl<'a> Canvas<'a> {
     /// Blends an 8-bit coverage `mask` (`width`×`height`) at `(x, y)` with
     /// premultiplied ARGB `color` using gamma-correct linear-light blending,
     /// clipped to the current damage clip.
-    #[allow(clippy::too_many_arguments)]
     pub fn blit_mask_gamma(
         &mut self,
         x: i32,
@@ -773,7 +782,10 @@ impl<'a> Canvas<'a> {
     /// Blits window content whose bottom corners are rounded by `radius`:
     /// corner pixels outside the curve are blended by coverage so whatever
     /// lies beneath shows through.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     pub fn blit_window(
         &mut self,
         x: i32,
@@ -790,7 +802,10 @@ impl<'a> Canvas<'a> {
     /// Blits window content of `buffer_width × buffer_height` into a frame content
     /// area of `width × height` (used while a window glides before its buffer
     /// re-commits at the new size, filling any uncovered area with `fallback_color`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     pub fn blit_window_buffer(
         &mut self,
         x: i32,
@@ -939,7 +954,10 @@ impl<'a> Canvas<'a> {
     /// Draws premultiplied ARGB `source` into the `target_width`×
     /// `target_height` rectangle at `(x, y)`: box-averaged when it shrinks
     /// (icons), bilinear when it grows.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     pub fn blit_resampled_argb(
         &mut self,
         x: i32,
@@ -992,7 +1010,10 @@ impl<'a> Canvas<'a> {
         self.push_damage(target);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     pub fn blit_scaled_argb(
         &mut self,
         x: i32,
@@ -1050,7 +1071,10 @@ impl<'a> Canvas<'a> {
     /// sampling and all four corners rounded by `radius`. Opaque (XRGB)
     /// sources are drawn solid; translucent (ARGB) sources composite over
     /// `backdrop` when given. At equal sizes the copy is exact.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     pub fn blit_scaled_rounded(
         &mut self,
         x: i32,
@@ -1102,7 +1126,10 @@ impl<'a> Canvas<'a> {
     /// Bilinearly scales `source` (`source_width`×`source_height`) into
     /// `(x, y, target_width, target_height)` with only the bottom corners
     /// rounded by `radius` (for window buffers scaled to a HiDPI output).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     pub fn blit_scaled_bottom_rounded(
         &mut self,
         x: i32,
@@ -1151,7 +1178,10 @@ impl<'a> Canvas<'a> {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     fn blit_scaled_inner(
         &mut self,
         shape: Rect,
@@ -1505,7 +1535,10 @@ mod tests {
     }
 
     /// The per-pixel loop `shadow_spread` replaced.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     fn reference_shadow_spread(
         pixels: &mut [u32],
         width: u32,
@@ -1636,7 +1669,10 @@ mod tests {
     }
 
     /// The per-pixel loop `shadow` replaced.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot blit path: flat scalar arguments avoid a per-call descriptor struct"
+    )]
     fn reference_shadow(
         pixels: &mut [u32],
         width: u32,

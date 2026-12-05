@@ -939,7 +939,10 @@ impl SoftwareFont {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text layout/draw hot path: flat parameters avoid a per-call options struct"
+    )]
     fn shape_and_emit(
         &self,
         face: FontFace,
@@ -1185,7 +1188,10 @@ impl SoftwareFont {
         self.measure_face(text, FontFace::Ui, pixel_size)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text layout/draw hot path: flat parameters avoid a per-call options struct"
+    )]
     pub fn draw(
         &mut self,
         pixels: &mut [u32],
@@ -1207,7 +1213,10 @@ impl SoftwareFont {
     }
 
     /// Like [`Self::draw`], but touches only pixels inside `clip`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text layout/draw hot path: flat parameters avoid a per-call options struct"
+    )]
     pub fn draw_clipped(
         &mut self,
         pixels: &mut [u32],

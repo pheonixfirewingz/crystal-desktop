@@ -95,12 +95,15 @@ impl GlassRegion {
         }
         let mut regions = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(Self::WIRE_SIZE) {
-            let x = i32::from_ne_bytes(chunk[0..4].try_into().unwrap());
-            let y = i32::from_ne_bytes(chunk[4..8].try_into().unwrap());
-            let width = u32::from_ne_bytes(chunk[8..12].try_into().unwrap());
-            let height = u32::from_ne_bytes(chunk[12..16].try_into().unwrap());
-            let radius = u32::from_ne_bytes(chunk[16..20].try_into().unwrap());
-            let kind = GlassKind::from_u32(u32::from_ne_bytes(chunk[20..24].try_into().unwrap()))?;
+            let field = |offset: usize| -> Option<[u8; 4]> {
+                chunk.get(offset..offset + 4)?.try_into().ok()
+            };
+            let x = i32::from_ne_bytes(field(0)?);
+            let y = i32::from_ne_bytes(field(4)?);
+            let width = u32::from_ne_bytes(field(8)?);
+            let height = u32::from_ne_bytes(field(12)?);
+            let radius = u32::from_ne_bytes(field(16)?);
+            let kind = GlassKind::from_u32(u32::from_ne_bytes(field(20)?))?;
             regions.push(Self {
                 rect: Rect {
                     x,
@@ -1279,7 +1282,10 @@ fn downsample_region(source: &[u32], stride: u32, rect: Rect, factor: u32, outpu
 
 /// [`downsample_region`] for the blocks `columns` × `rows` only, written
 /// into `output` (`out_w` blocks a row).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "blur upsample hot path passes source/destination dimensions and scratch slices directly"
+)]
 fn downsample_blocks(
     source: &[u32],
     stride: u32,

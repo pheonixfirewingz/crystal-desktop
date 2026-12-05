@@ -51,7 +51,7 @@ impl BidiInfo {
 
 /// Simplified UAX #9 Bidi_Class categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::upper_case_acronyms)]
+#[expect(clippy::upper_case_acronyms, reason = "Unicode bidi class names")]
 pub(crate) enum BidiClass {
     L,
     R,
@@ -400,7 +400,7 @@ pub fn reorder_line(text: &str, base: BaseDirection) -> BidiInfo {
 
     for i in 0..n {
         let cls = orig_classes[i];
-        let top = *stack.last().unwrap();
+        let top = *stack.last().expect("bidi stack keeps its base entry");
         match cls {
             BidiClass::RLE | BidiClass::LRE | BidiClass::RLO | BidiClass::LRO => {
                 let is_rtl = matches!(cls, BidiClass::RLE | BidiClass::RLO);
@@ -467,7 +467,7 @@ pub fn reorder_line(text: &str, base: BaseDirection) -> BidiInfo {
                     overflow_isolate_count -= 1;
                 } else if valid_isolate_count > 0 {
                     overflow_embedding_count = 0;
-                    while stack.len() > 1 && !stack.last().unwrap().is_isolate {
+                    while stack.len() > 1 && stack.last().is_some_and(|e| !e.is_isolate) {
                         stack.pop();
                     }
                     if stack.len() > 1 {
@@ -475,7 +475,7 @@ pub fn reorder_line(text: &str, base: BaseDirection) -> BidiInfo {
                     }
                     valid_isolate_count -= 1;
                 }
-                let cur = *stack.last().unwrap();
+                let cur = *stack.last().expect("bidi stack keeps its base entry");
                 levels[i] = cur.level;
                 match cur.override_status {
                     OverrideStatus::Ltr => classes[i] = BidiClass::L,
@@ -487,11 +487,11 @@ pub fn reorder_line(text: &str, base: BaseDirection) -> BidiInfo {
                 if overflow_isolate_count == 0 {
                     if overflow_embedding_count > 0 {
                         overflow_embedding_count -= 1;
-                    } else if stack.len() > 1 && !stack.last().unwrap().is_isolate {
+                    } else if stack.len() > 1 && stack.last().is_some_and(|e| !e.is_isolate) {
                         stack.pop();
                     }
                 }
-                levels[i] = stack.last().unwrap().level;
+                levels[i] = stack.last().expect("bidi stack keeps its base entry").level;
             }
             BidiClass::B => {
                 levels[i] = base_level;
