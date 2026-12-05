@@ -412,13 +412,13 @@ pub enum ActionResult {
 const TEST_PAGE: &str = "Crystal test page\n\n\
     If you can read this, your printer is set up and Crystal can print to it.\n";
 
-fn run_action(action: Action) -> ActionResult {
+fn run_action(action: &Action) -> ActionResult {
     let user = user();
-    let result = match &action {
+    let result = match action {
         Action::FindDevices => {
             return match find_devices() {
                 Ok(devices) => ActionResult::Devices(devices),
-                Err(Failure::NeedsAdmin) => match via_polkit(&action) {
+                Err(Failure::NeedsAdmin) => match via_polkit(action) {
                     Ok(devices) => ActionResult::Devices(devices.unwrap_or_default()),
                     Err(message) => ActionResult::Failed(message),
                 },
@@ -504,7 +504,7 @@ fn run_action(action: Action) -> ActionResult {
     };
     match result {
         Ok(_) => ActionResult::Done(action.done()),
-        Err(Failure::NeedsAdmin) => match via_polkit(&action) {
+        Err(Failure::NeedsAdmin) => match via_polkit(action) {
             Ok(_) => ActionResult::Done(action.done()),
             Err(message) => ActionResult::Failed(message),
         },
@@ -736,7 +736,7 @@ impl Printing {
             Action::Scan(_) => self.status = Some("Scanning…".into()),
             _ => {}
         }
-        self.job = Task::spawn("refract-printing-job", move || run_action(action)).ok();
+        self.job = Task::spawn("refract-printing-job", move || run_action(&action)).ok();
     }
 
     /// The loader, the action, and the bus descriptors.

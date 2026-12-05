@@ -9,12 +9,17 @@
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Least time between progress wakes while a command streams output, so a
+/// chatty package manager cannot cause a repaint storm.
+const PROGRESS_WAKE_INTERVAL: Duration = Duration::from_millis(200);
 
 const MAX_OUTPUT_PACKAGES: usize = 5_000;
 
@@ -57,14 +62,40 @@ impl PackageManager {
     }
 }
 
+/// Where a package or update comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageSource {
+    System,
+    Aur,
+    Flatpak,
+}
+
+impl PackageSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Aur => "AUR",
+            Self::Flatpak => "Flatpak",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "System" => Some(Self::System),
+            "AUR" => Some(Self::Aur),
+            "Flatpak" => Some(Self::Flatpak),
+            _ => None,
+        }
+    }
+}
+
 /// One available package update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingUpdate {
     pub name: String,
     pub current: String,
     pub available: String,
-    /// `"System"`, `"AUR"`, or `"Flatpak"`.
-    pub source: &'static str,
+    pub source: PackageSource,
 }
 
 /// One installed package or app shown in the Installed list.
@@ -76,8 +107,7 @@ pub struct InstalledPackage {
     /// the identifier equals `name` to avoid duplicating up to 5,000 strings.
     pub id: String,
     pub version: String,
-    /// `"System"`, `"AUR"`, or `"Flatpak"`.
-    pub source: &'static str,
+    pub source: PackageSource,
 }
 
 impl InstalledPackage {
@@ -105,25 +135,28 @@ pub struct UpdateSnapshot {
 
 impl UpdateSnapshot {
     pub fn has_system_updates(&self) -> bool {
-        self.pending.iter().any(|u| u.source == "System")
+        self.pending
+            .iter()
+            .any(|u| u.source == PackageSource::System)
     }
 
     pub fn has_aur_updates(&self) -> bool {
-        self.pending.iter().any(|u| u.source == "AUR")
+        self.pending.iter().any(|u| u.source == PackageSource::Aur)
     }
 
     pub fn has_flatpak_updates(&self) -> bool {
-        self.pending.iter().any(|u| u.source == "Flatpak")
+        self.pending
+            .iter()
+            .any(|u| u.source == PackageSource::Flatpak)
     }
 
     pub fn installed_source_counts(&self) -> (usize, usize, usize) {
         let (mut system, mut aur, mut flatpak) = (0, 0, 0);
         for pkg in &self.installed {
             match pkg.source {
-                "System" => system += 1,
-                "AUR" => aur += 1,
-                "Flatpak" => flatpak += 1,
-                _ => {}
+                PackageSource::System => system += 1,
+                PackageSource::Aur => aur += 1,
+                PackageSource::Flatpak => flatpak += 1,
             }
         }
         (system, aur, flatpak)
@@ -230,7 +263,7 @@ impl Updates {
     /// Uninstalls one installed package (through Crystal's root helper) or
     /// Flatpak app (`flatpak`, which asks Polkit itself for system apps), and
     /// rescans once finished.
-    pub fn uninstall_package(&mut self, name: String, id: String, source: &'static str) {
+    pub fn uninstall_package(&mut self, name: String, id: String, source: PackageSource) {
         self.start_job(
             Job::Uninstall {
                 manager: self.snapshot.manager,
@@ -436,7 +469,7 @@ enum Job {
         manager: Option<PackageManager>,
         name: String,
         id: String,
-        source: &'static str,
+        source: PackageSource,
     },
 }
 
@@ -526,13 +559,14 @@ pub fn save_updates_cache(path: &std::path::Path, snapshot: &UpdateSnapshot) -> 
         u8::from(snapshot.has_flatpak),
     );
     for item in &snapshot.pending {
-        body.push_str(&format!(
-            "u={}\t{}\t{}\t{}\n",
-            item.source,
+        let _ = writeln!(
+            body,
+            "u={}\t{}\t{}\t{}",
+            item.source.label(),
             sanitize_field(&item.name),
             sanitize_field(&item.current),
             sanitize_field(&item.available),
-        ));
+        );
     }
     let tmp = path.with_extension("cache.tmp");
     crystal_sys::fs::write(&tmp, body)?;
@@ -552,11 +586,8 @@ pub fn load_updates_cache(path: &std::path::Path) -> Option<UpdateSnapshot> {
             else {
                 continue;
             };
-            let source = match src {
-                "System" => "System",
-                "AUR" => "AUR",
-                "Flatpak" => "Flatpak",
-                _ => continue,
+            let Some(source) = PackageSource::from_label(src) else {
+                continue;
             };
             snap.pending.push(PendingUpdate {
                 name: name.to_owned(),
@@ -600,12 +631,12 @@ pub fn check_pending_snapshot() -> UpdateSnapshot {
                 run_capture("pacman", &["-Qu"])
             };
             if let Ok((0, out, _)) = res {
-                pending.extend(parse_pacman_updates(&out, "System"));
+                pending.extend(parse_pacman_updates(&out, PackageSource::System));
             }
             if let Some(helper) = &aur_helper
                 && let Ok((0, out, _)) = run_capture(helper, &["-Qua"])
             {
-                pending.extend(parse_pacman_updates(&out, "AUR"));
+                pending.extend(parse_pacman_updates(&out, PackageSource::Aur));
             }
         }
         Some(PackageManager::Apt) => {
@@ -666,20 +697,18 @@ pub fn format_update_notification(pending: &[PendingUpdate]) -> Option<(String, 
 /// `$XDG_RUNTIME_DIR/crystal-update-check-done`), checks for pending updates,
 /// caches the results for Refract, sends a desktop notification if any exist,
 /// and returns immediately so the process exits and frees all memory.
-pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
+pub fn run_login_update_check(automatic_updates: bool) {
     if !automatic_updates {
-        return Ok(());
+        return;
     }
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         let marker = PathBuf::from(runtime_dir).join("crystal-update-check-done");
-        match crystal_sys::fs::OpenOptions::new()
+        let marked = crystal_sys::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&marker)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(_) => {}
+            .open(&marker);
+        if marked.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
+            return;
         }
     }
     let snapshot = check_pending_snapshot();
@@ -689,7 +718,6 @@ pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
     if let Some((summary, body)) = format_update_notification(&snapshot.pending) {
         let _ = crystal_ui::dbus::send_notification("crystal.refract", &summary, &body);
     }
-    Ok(())
 }
 
 /// Populates only the fast local installed-packages list without making any
@@ -729,7 +757,7 @@ fn collect_installed(
                     manual_out.as_deref().map(|s| s.lines().collect());
                 total_installed = out.lines().filter(|l| !l.trim().is_empty()).count();
                 installed.extend(
-                    parse_tab_installed_filtered(&out, "System", manual.as_ref())
+                    parse_tab_installed_filtered(&out, PackageSource::System, manual.as_ref())
                         .take(MAX_OUTPUT_PACKAGES),
                 );
             }
@@ -740,7 +768,8 @@ fn collect_installed(
             {
                 total_installed = out.lines().filter(|l| !l.trim().is_empty()).count();
                 installed.extend(
-                    parse_tab_installed_filtered(&out, "System", None).take(MAX_OUTPUT_PACKAGES),
+                    parse_tab_installed_filtered(&out, PackageSource::System, None)
+                        .take(MAX_OUTPUT_PACKAGES),
                 );
             }
         }
@@ -802,7 +831,7 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
                     Ok((0, out, _)) => {
                         snapshot
                             .pending
-                            .extend(parse_pacman_updates(&out, "System"));
+                            .extend(parse_pacman_updates(&out, PackageSource::System));
                     }
                     Ok((2, _, _)) => {} // checkupdates exit 2 means no updates
                     Ok((1, out, _)) if out.trim().is_empty() => {} // pacman -Qu exit 1 means no updates
@@ -818,7 +847,9 @@ fn collect_snapshot(cancel: &AtomicBool) -> UpdateSnapshot {
                     && !cancel.load(Ordering::Relaxed)
                     && let Ok((0, out, _)) = run_capture(helper, &["-Qua"])
                 {
-                    snapshot.pending.extend(parse_pacman_updates(&out, "AUR"));
+                    snapshot
+                        .pending
+                        .extend(parse_pacman_updates(&out, PackageSource::Aur));
                 }
             }
             Some(PackageManager::Apt) => {
@@ -890,7 +921,7 @@ fn run_command_streaming(
     });
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
-        let mut last_wake = Instant::now() - Duration::from_secs(1);
+        let mut last_wake: Option<Instant> = None;
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -899,9 +930,9 @@ fn run_command_streaming(
             if let Ok(mut slot) = progress.lock() {
                 *slot = Some(trimmed.chars().take(120).collect());
             }
-            if last_wake.elapsed() >= Duration::from_millis(200) {
+            if last_wake.is_none_or(|woke| woke.elapsed() >= PROGRESS_WAKE_INTERVAL) {
                 waker.wake();
-                last_wake = Instant::now();
+                last_wake = Some(Instant::now());
             }
         }
     }
@@ -1090,13 +1121,13 @@ fn shell_quote(s: &str) -> String {
 pub fn terminal_uninstall_command(
     manager: Option<PackageManager>,
     id: &str,
-    source: &str,
+    source: PackageSource,
 ) -> Option<String> {
     if !is_valid_package_id(id) {
         return None;
     }
     let quoted = shell_quote(id);
-    if source == "Flatpak" {
+    if source == PackageSource::Flatpak {
         return Some(format!("flatpak uninstall {quoted}"));
     }
     match manager {
@@ -1111,7 +1142,7 @@ fn launch_terminal_uninstall(
     manager: Option<PackageManager>,
     name: &str,
     id: &str,
-    source: &str,
+    source: PackageSource,
 ) -> String {
     let Some(script) = terminal_uninstall_command(manager, id, source) else {
         return "No supported package manager found.".into();
@@ -1133,7 +1164,7 @@ fn execute_uninstall(
     manager: Option<PackageManager>,
     name: &str,
     id: &str,
-    source: &'static str,
+    source: PackageSource,
     progress: &Arc<Mutex<Option<String>>>,
     waker: &Arc<Waker>,
 ) -> String {
@@ -1146,7 +1177,7 @@ fn execute_uninstall(
     waker.wake();
     let done = format!("Uninstalled {name}.");
     let failed = format!("Failed to uninstall {name}");
-    if source == "Flatpak" {
+    if source == PackageSource::Flatpak {
         let result = run_streaming(
             "flatpak",
             &["uninstall", "-y", "--noninteractive", "--", id],
@@ -1191,9 +1222,9 @@ pub fn parse_pacman_installed(output: &str, foreign: &HashSet<&str>) -> Vec<Inst
                 id: String::new(),
                 version: version.to_owned(),
                 source: if foreign.contains(name) {
-                    "AUR"
+                    PackageSource::Aur
                 } else {
-                    "System"
+                    PackageSource::System
                 },
             })
         })
@@ -1202,7 +1233,7 @@ pub fn parse_pacman_installed(output: &str, foreign: &HashSet<&str>) -> Vec<Inst
 }
 
 /// Parses `checkupdates`, `pacman -Qu`, and `paru -Qua` lines (`name old -> new`).
-pub fn parse_pacman_updates(output: &str, source: &'static str) -> Vec<PendingUpdate> {
+pub fn parse_pacman_updates(output: &str, source: PackageSource) -> Vec<PendingUpdate> {
     output
         .lines()
         .filter_map(|line| {
@@ -1228,7 +1259,7 @@ pub fn parse_pacman_updates(output: &str, source: &'static str) -> Vec<PendingUp
 /// filtering to a set of package names before allocating.
 fn parse_tab_installed_filtered<'a>(
     output: &'a str,
-    source: &'static str,
+    source: PackageSource,
     allow: Option<&'a HashSet<&'a str>>,
 ) -> impl Iterator<Item = InstalledPackage> + 'a {
     output.lines().filter_map(move |line| {
@@ -1268,7 +1299,7 @@ pub fn parse_flatpak_installed(output: &str) -> Vec<InstalledPackage> {
                 name: name.to_owned(),
                 id,
                 version: version.to_owned(),
-                source: "Flatpak",
+                source: PackageSource::Flatpak,
             })
         })
         .collect()
@@ -1293,7 +1324,7 @@ pub fn parse_apt_updates(output: &str) -> Vec<PendingUpdate> {
                 name: name.trim().to_owned(),
                 current: current.trim().to_owned(),
                 available: available.trim().to_owned(),
-                source: "System",
+                source: PackageSource::System,
             })
         })
         .collect()
@@ -1313,7 +1344,7 @@ pub fn parse_dnf_updates(output: &str) -> Vec<PendingUpdate> {
                 name: name.to_owned(),
                 current: "installed".into(),
                 available: available.to_owned(),
-                source: "System",
+                source: PackageSource::System,
             })
         })
         .collect()
@@ -1338,7 +1369,7 @@ pub fn parse_flatpak_updates(output: &str) -> Vec<PendingUpdate> {
                 } else {
                     available.to_owned()
                 },
-                source: "Flatpak",
+                source: PackageSource::Flatpak,
             })
         })
         .collect()
@@ -1353,17 +1384,17 @@ mod tests {
         let foreign = HashSet::from(["paru-bin"]);
         let installed = parse_pacman_installed("firefox 132.0-1\nparu-bin 2.0.4-1\n", &foreign);
         assert_eq!(installed.len(), 2);
-        assert_eq!(installed[0].source, "System");
-        assert_eq!(installed[1].source, "AUR");
+        assert_eq!(installed[0].source, PackageSource::System);
+        assert_eq!(installed[1].source, PackageSource::Aur);
 
-        let updates = parse_pacman_updates("linux 6.11.5-1 -> 6.11.6-1\n", "System");
+        let updates = parse_pacman_updates("linux 6.11.5-1 -> 6.11.6-1\n", PackageSource::System);
         assert_eq!(
             updates,
             vec![PendingUpdate {
                 name: "linux".into(),
                 current: "6.11.5-1".into(),
                 available: "6.11.6-1".into(),
-                source: "System",
+                source: PackageSource::System,
             }]
         );
     }
@@ -1387,7 +1418,7 @@ mod tests {
         assert_eq!(fp.len(), 1);
         assert_eq!(fp[0].name, "Firefox");
         assert_eq!(fp[0].available, "160.0.2");
-        assert_eq!(fp[0].source, "Flatpak");
+        assert_eq!(fp[0].source, PackageSource::Flatpak);
     }
 
     #[test]
@@ -1415,37 +1446,57 @@ mod tests {
                 name: "Firefox".into(),
                 id: "org.mozilla.firefox".into(),
                 version: "160.0.2".into(),
-                source: "Flatpak",
+                source: PackageSource::Flatpak,
             }]
         );
 
         assert_eq!(
-            terminal_uninstall_command(Some(PackageManager::Pacman), "firefox", "System")
-                .as_deref(),
+            terminal_uninstall_command(
+                Some(PackageManager::Pacman),
+                "firefox",
+                PackageSource::System
+            )
+            .as_deref(),
             Some("sudo pacman -Rs 'firefox'")
         );
         assert_eq!(
-            terminal_uninstall_command(Some(PackageManager::Pacman), "paru-bin", "AUR").as_deref(),
+            terminal_uninstall_command(
+                Some(PackageManager::Pacman),
+                "paru-bin",
+                PackageSource::Aur
+            )
+            .as_deref(),
             Some("sudo pacman -Rs 'paru-bin'")
         );
         assert_eq!(
-            terminal_uninstall_command(Some(PackageManager::Apt), "curl", "System").as_deref(),
+            terminal_uninstall_command(Some(PackageManager::Apt), "curl", PackageSource::System)
+                .as_deref(),
             Some("sudo apt remove 'curl'")
         );
         assert_eq!(
-            terminal_uninstall_command(Some(PackageManager::Dnf), "htop", "System").as_deref(),
+            terminal_uninstall_command(Some(PackageManager::Dnf), "htop", PackageSource::System)
+                .as_deref(),
             Some("sudo dnf remove 'htop'")
         );
         assert_eq!(
-            terminal_uninstall_command(None, "org.mozilla.firefox", "Flatpak").as_deref(),
+            terminal_uninstall_command(None, "org.mozilla.firefox", PackageSource::Flatpak)
+                .as_deref(),
             Some("flatpak uninstall 'org.mozilla.firefox'")
         );
         assert_eq!(
-            terminal_uninstall_command(Some(PackageManager::Pacman), "--bad", "System"),
+            terminal_uninstall_command(
+                Some(PackageManager::Pacman),
+                "--bad",
+                PackageSource::System
+            ),
             None
         );
         assert_eq!(
-            terminal_uninstall_command(Some(PackageManager::Pacman), "foo; rm -rf /", "System"),
+            terminal_uninstall_command(
+                Some(PackageManager::Pacman),
+                "foo; rm -rf /",
+                PackageSource::System
+            ),
             None
         );
     }
@@ -1481,7 +1532,7 @@ mod tests {
             name: "firefox".into(),
             current: "131.0".into(),
             available: "132.0".into(),
-            source: "System",
+            source: PackageSource::System,
         }];
         let (summary, body) = format_update_notification(&one).unwrap();
         assert_eq!(summary, "1 update available");
@@ -1493,7 +1544,7 @@ mod tests {
                 name: n.into(),
                 current: "1".into(),
                 available: "2".into(),
-                source: "System",
+                source: PackageSource::System,
             })
             .collect();
         let (summary, body) = format_update_notification(&many).unwrap();
@@ -1518,13 +1569,13 @@ mod tests {
                     name: "linux".into(),
                     current: "6.11.5-1".into(),
                     available: "6.11.6-1".into(),
-                    source: "System",
+                    source: PackageSource::System,
                 },
                 PendingUpdate {
                     name: "Firefox".into(),
                     current: "installed".into(),
                     available: "160.0.2".into(),
-                    source: "Flatpak",
+                    source: PackageSource::Flatpak,
                 },
             ],
             installed: Vec::new(),

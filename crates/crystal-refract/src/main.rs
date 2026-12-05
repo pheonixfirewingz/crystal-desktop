@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|path| ConfigStore::open(path).ok())
             .is_none_or(|store| store.current().preference("automatic_updates", "on") == "on");
-        updates::run_login_update_check(automatic)?;
+        updates::run_login_update_check(automatic);
         return Ok(());
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -54,13 +54,11 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 changed = true;
             }
             "--night-light" | "--hdr" => {
-                let value = match args.next().as_deref() {
-                    Some(value @ ("on" | "off")) => value.to_owned(),
-                    _ => return Err(format!("{argument} requires on or off").into()),
-                };
-                config
-                    .preferences
-                    .insert(argument[2..].replace('-', "_"), value);
+                let on = parse_on_off(&argument, args.next())?;
+                config.preferences.insert(
+                    argument[2..].replace('-', "_"),
+                    if on { "on" } else { "off" }.into(),
+                );
                 changed = true;
             }
             "--night-light-warmth" => {
@@ -146,11 +144,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 changed = true;
             }
             "--wallpaper-schedule" => {
-                config.wallpaper_schedule.enabled = match args.next().as_deref() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err("--wallpaper-schedule requires on or off".into()),
-                };
+                config.wallpaper_schedule.enabled = parse_on_off(&argument, args.next())?;
                 changed = true;
             }
             "--add-wallpaper-rule" => {
@@ -220,11 +214,7 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 changed = true;
             }
             "--animations" => {
-                config.animations = match args.next().as_deref() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err("--animations requires on or off".into()),
-                };
+                config.animations = parse_on_off(&argument, args.next())?;
                 changed = true;
             }
             "--keyboard-layout" => {
@@ -252,19 +242,11 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 changed = true;
             }
             "--keyboard-per-window" => {
-                config.keyboard_per_window = match args.next().as_deref() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err("--keyboard-per-window requires on or off".into()),
-                };
+                config.keyboard_per_window = parse_on_off(&argument, args.next())?;
                 changed = true;
             }
             "--wifi" | "--bluetooth" | "--do-not-disturb" | "--power-saver" => {
-                let on = match args.next().as_deref() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err(format!("{argument} requires on or off").into()),
-                };
+                let on = parse_on_off(&argument, args.next())?;
                 match argument.as_str() {
                     "--wifi" => config.quick.wifi = on,
                     "--bluetooth" => config.quick.bluetooth = on,
@@ -299,11 +281,8 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 let app = args
                     .next()
                     .ok_or("--notifications requires an app and on or off")?;
-                let allowed = match args.next().as_deref() {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err("--notifications requires an app and on or off".into()),
-                };
+                let allowed = parse_on_off(&argument, args.next())
+                    .map_err(|_| "--notifications requires an app and on or off")?;
                 config.notifications.set_allowed(&app, allowed);
                 changed = true;
             }
@@ -322,4 +301,12 @@ fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("{}", String::from_utf8(store.current().to_pretty_json()?)?);
     Ok(())
+}
+
+fn parse_on_off(flag: &str, value: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
+    match value.as_deref() {
+        Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        _ => Err(format!("{flag} requires on or off").into()),
+    }
 }

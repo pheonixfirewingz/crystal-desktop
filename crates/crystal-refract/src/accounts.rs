@@ -321,8 +321,8 @@ pub enum JobResult {
     Failed(String),
 }
 
-fn run_job(job: Job) -> JobResult {
-    let outcome = match &job {
+fn run_job(job: &Job) -> JobResult {
+    let outcome = match job {
         Job::OwnPassword { current, new } => {
             return match change_own_password(current, new) {
                 Ok(()) => JobResult::Done(job.done_message()),
@@ -471,7 +471,7 @@ impl Accounts {
             return;
         }
         self.status = Some("Working…".into());
-        self.job = Task::spawn("refract-account-job", move || run_job(job)).ok();
+        self.job = Task::spawn("refract-account-job", move || run_job(&job)).ok();
     }
 
     /// The loader's and the running job's wakers.

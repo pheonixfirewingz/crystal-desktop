@@ -1,16 +1,12 @@
 //! Pages that administer the computer: Users & Accounts, Privacy &
 //! Security, Printers & Scanners, and the power policy on Battery.
 use crate::gui::{Msg, Refract};
-use crate::pages::{Item, action, section, shown};
+use crate::pages::{Item, action, section, shown, small};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::Row;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{detail_row, device_glyph, footnote, group, hero, row};
 use crystal_ui::widgets::{Avatar, Button, IconButton};
-
-pub(crate) fn small(label: &str, msg: Msg) -> Item {
-    Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
-}
 
 fn buttons(items: Vec<Item>) -> Item {
     Node::row(Row::new(items).with_gap(6.0))
@@ -49,7 +45,11 @@ impl Refract {
             (self.name.as_str(), self.name.as_str(), "Local account"),
             |me| (me.user.as_str(), me.display_name(), me.role()),
         );
-        let busy = self.hardware.accounts.as_ref().is_some_and(|a| a.busy());
+        let busy = self
+            .hardware
+            .accounts
+            .as_ref()
+            .is_some_and(crate::accounts::Accounts::busy);
         let mut content = vec![
             hero(self.avatar_node(user, name, 56.0), name, role),
             group(vec![
@@ -75,7 +75,7 @@ impl Refract {
         }
         let mut others: Vec<Item> = snapshot
             .into_iter()
-            .flat_map(|snapshot| snapshot.others())
+            .flat_map(crate::accounts::Snapshot::others)
             .map(|account| {
                 let subtitle = format!("{} · {}", account.role(), account.user);
                 let mut trailing = vec![small(
@@ -408,7 +408,7 @@ impl Refract {
         use crate::printing::{Action, PrinterState};
         let printing = self.hardware.printing.as_ref();
         let snapshot = printing.and_then(|printing| printing.snapshot.as_ref());
-        let busy = printing.is_some_and(|printing| printing.busy());
+        let busy = printing.is_some_and(crate::printing::Printing::busy);
         let mut printers = Vec::new();
         match snapshot.map(|snapshot| &snapshot.printers) {
             None => printers.push(shown(

@@ -1,7 +1,7 @@
 use crate::admin::SecretString;
+use crate::updates::PackageSource;
 use crystal_config::{Config, ConfigStore, ConfigWatcher, config_path};
 use crystal_sys::fd::AsFd;
-use crystal_sys::poll::Waker;
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::dbus::nm::{EapMethod, Join, Secret, Security, SignIn};
@@ -9,18 +9,21 @@ use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Row, Scroll};
+use crystal_ui::task::Task;
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{
+    PushStack, category, footnote, group, row, sidebar, switch_animated, toolbar, toolbar_back,
+    value,
+};
 use crystal_ui::widgets::{
     Avatar, AvatarCache, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg,
     FileFilter, IconButton, Label, Prompt, SearchField, TextField, Thumbnail, prompt_field,
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const PREVIEW_SOURCE: u32 = 10;
@@ -142,254 +145,210 @@ fn is_theme_key(key: &str) -> bool {
     )
 }
 
-type PreviewResult = (String, Option<Arc<Thumbnail>>);
-
-/// Background PNG thumbnail decoder so switching to the Wallpaper page with a
-/// large custom PNG never stalls the UI thread.
+/// The active custom wallpaper's thumbnail, decoded on a background thread
+/// so a large PNG never stalls the UI.
 struct PreviewLoader {
+    /// The configured wallpaper value the task is decoding.
     path_key: String,
-    waker: Arc<Waker>,
-    cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<PreviewResult>>>,
+    task: Task<Option<Arc<Thumbnail>>>,
 }
 
 impl PreviewLoader {
     fn start(wallpaper: String) -> Option<Self> {
-        let waker = Arc::new(Waker::new().ok()?);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let waker_bg = Arc::clone(&waker);
-        let cancel_bg = Arc::clone(&cancel);
-        let result_bg = Arc::clone(&result);
-        let key_bg = wallpaper.clone();
-        std::thread::Builder::new()
-            .name("refract-preview".into())
-            .spawn(move || {
-                let path = crystal_ui::wallpaper::expand_home(&key_bg);
-                let (width, height) = WALLPAPER_PREVIEW;
-                let thumb =
-                    Thumbnail::load_png(&path, (width * 2.0) as u32, (height * 2.0) as u32).ok();
-                if !cancel_bg.load(Ordering::Relaxed) {
-                    if let Ok(mut slot) = result_bg.lock() {
-                        *slot = Some((key_bg, thumb));
-                    }
-                    waker_bg.wake();
-                }
-            })
-            .ok()?;
+        let path = crystal_ui::wallpaper::expand_home(&wallpaper);
+        let task = Task::spawn("refract-preview", move || {
+            let (width, height) = WALLPAPER_PREVIEW;
+            Thumbnail::load_png(&path, (width * 2.0) as u32, (height * 2.0) as u32).ok()
+        })
+        .ok()?;
         Some(Self {
             path_key: wallpaper,
-            waker,
-            cancel,
-            result,
+            task,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Wifi,
+    Bluetooth,
+    Network,
+    Notifications,
+    Sound,
+    Appearance,
+    Windows,
+    Wallpaper,
+    Display,
+    Accessibility,
+    Battery,
+    Storage,
+    Keyboard,
+    Mouse,
+    Printers,
+    Users,
+    Privacy,
+    DateTime,
+    Language,
+    Defaults,
+    Startup,
+    Updates,
+    About,
+}
+
+impl Page {
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "wifi" => Self::Wifi,
+            "bluetooth" => Self::Bluetooth,
+            "network" => Self::Network,
+            "notifications" => Self::Notifications,
+            "sound" => Self::Sound,
+            "appearance" => Self::Appearance,
+            "windows" => Self::Windows,
+            "wallpaper" => Self::Wallpaper,
+            "display" => Self::Display,
+            "accessibility" => Self::Accessibility,
+            "battery" => Self::Battery,
+            "storage" => Self::Storage,
+            "keyboard" => Self::Keyboard,
+            "mouse" => Self::Mouse,
+            "printers" => Self::Printers,
+            "users" => Self::Users,
+            "privacy" => Self::Privacy,
+            "datetime" => Self::DateTime,
+            "language" => Self::Language,
+            "defaults" => Self::Defaults,
+            "startup" => Self::Startup,
+            "updates" => Self::Updates,
+            "about" => Self::About,
+            _ => return None,
         })
     }
 
-    fn take(&self) -> Option<(String, Option<Arc<Thumbnail>>)> {
-        let _ = self.waker.drain();
-        self.result.lock().ok()?.take()
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Wifi => "Wi-Fi",
+            Self::Bluetooth => "Bluetooth",
+            Self::Network => "Network",
+            Self::Notifications => "Notifications",
+            Self::Sound => "Sound",
+            Self::Appearance => "Appearance",
+            Self::Windows => "Desktop & Windows",
+            Self::Wallpaper => "Wallpaper",
+            Self::Display => "Displays",
+            Self::Accessibility => "Accessibility",
+            Self::Battery => "Battery",
+            Self::Storage => "Storage",
+            Self::Keyboard => "Keyboard",
+            Self::Mouse => "Mouse & Touchpad",
+            Self::Printers => "Printers & Scanners",
+            Self::Users => "Users & Accounts",
+            Self::Privacy => "Privacy & Security",
+            Self::DateTime => "Date & Time",
+            Self::Language => "Language & Region",
+            Self::Defaults => "Default Apps",
+            Self::Startup => "Startup Apps",
+            Self::Updates => "Software Update",
+            Self::About => "About",
+        }
+    }
+
+    pub const fn icon(self) -> (IconName, ColorToken) {
+        use ColorToken::{IconData, Text, Text2};
+        use IconName::{
+            ArrowsRotate, BatteryThreeQuarters, Bell, Bluetooth, Bolt, CircleHalfStroke,
+            CircleInfo, Clock, ComputerMouse, Display, Globe, HardDrive, Image, Keyboard, Language,
+            Print, ShieldHalved, TableCellsLarge, TableColumns, UniversalAccess, UserGroup,
+            VolumeHigh, Wifi,
+        };
+        match self {
+            Self::Wifi => (Wifi, IconData(0x2f8ae6)),
+            Self::Bluetooth => (Bluetooth, IconData(0x2f7cf0)),
+            Self::Network => (Globe, IconData(0x16a072)),
+            Self::Notifications => (Bell, IconData(0xe5483e)),
+            Self::Sound => (VolumeHigh, IconData(0xd9407a)),
+            Self::Appearance => (CircleHalfStroke, Text),
+            Self::Windows => (TableColumns, Text),
+            Self::Wallpaper => (Image, IconData(0x17a2e6)),
+            Self::Display => (Display, IconData(0x2f7cf0)),
+            Self::Accessibility => (UniversalAccess, IconData(0x2f7cf0)),
+            Self::Battery => (BatteryThreeQuarters, IconData(0x22a85a)),
+            Self::Storage => (HardDrive, Text2),
+            Self::Keyboard => (Keyboard, Text2),
+            Self::Mouse => (ComputerMouse, Text2),
+            Self::Printers => (Print, Text2),
+            Self::Users => (UserGroup, IconData(0x7b5cff)),
+            Self::Privacy => (ShieldHalved, IconData(0x2f7cf0)),
+            Self::DateTime => (Clock, Text2),
+            Self::Language => (Language, IconData(0x2f8ae6)),
+            Self::Defaults => (TableCellsLarge, Text2),
+            Self::Startup => (Bolt, IconData(0xf0a01c)),
+            Self::Updates => (ArrowsRotate, Text2),
+            Self::About => (CircleInfo, Text2),
+        }
+    }
+
+    pub const fn keywords(self) -> &'static str {
+        match self {
+            Self::Wifi => "wireless internet network wlan",
+            Self::Bluetooth => "devices headphones keyboard pair",
+            Self::Network => {
+                "internet ethernet vpn wireguard openvpn hotspot tethering proxy pac socks airplane metered ip"
+            }
+            Self::Notifications => "banner do not disturb history apps",
+            Self::Sound => "audio volume speakers microphone mute alert",
+            Self::Appearance => "adaptive theme dark light accent glass blur motion",
+            Self::Windows => "tiling floating layout workspaces gaps snap",
+            Self::Wallpaper => {
+                "dark background aurora midnight dusk ember snow nebula schedule holiday season"
+            }
+            Self::Display => "resolution scale brightness night light refresh",
+            Self::Accessibility => {
+                "text size bold contrast magnifier zoom lens colour color filter greyscale invert blind transparency motion sticky slow bounce mouse keys dwell click bell flash"
+            }
+            Self::Battery => "power saver energy health charging",
+            Self::Storage => "disk space trash temporary files",
+            Self::Keyboard => "layout repeat caps lock super shortcuts",
+            Self::Mouse => "pointer speed scrolling tap click gestures",
+            Self::Printers => "printer scanner print queue cups sane scan",
+            Self::Users => "account password login",
+            Self::Privacy => "lock screen firewall encryption camera microphone",
+            Self::DateTime => "clock time zone 24-hour week",
+            Self::Language => "formats spelling",
+            Self::Defaults => "terminal files editor browser",
+            Self::Startup => "autostart login startup background session",
+            Self::Updates => "upgrade version restart",
+            Self::About => "version memory budget license",
+        }
     }
 }
 
-impl Drop for PreviewLoader {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-type Category = (
-    &'static str,
-    &'static str,
-    IconName,
-    ColorToken,
-    &'static str,
-);
-
-pub const PAGES: &[&[Category]] = {
-    use ColorToken::{IconData, Text, Text2};
-    use IconName::*;
+pub const PAGES: &[&[Page]] = &[
+    &[Page::Wifi, Page::Bluetooth, Page::Network],
+    &[Page::Notifications, Page::Sound],
     &[
-        &[
-            (
-                "wifi",
-                "Wi-Fi",
-                Wifi,
-                IconData(0x2f8ae6),
-                "wireless internet network wlan",
-            ),
-            (
-                "bluetooth",
-                "Bluetooth",
-                Bluetooth,
-                IconData(0x2f7cf0),
-                "devices headphones keyboard pair",
-            ),
-            (
-                "network",
-                "Network",
-                Globe,
-                IconData(0x16a072),
-                "internet ethernet vpn wireguard openvpn hotspot tethering proxy pac socks airplane metered ip",
-            ),
-        ],
-        &[
-            (
-                "notifications",
-                "Notifications",
-                Bell,
-                IconData(0xe5483e),
-                "banner do not disturb history apps",
-            ),
-            (
-                "sound",
-                "Sound",
-                VolumeHigh,
-                IconData(0xd9407a),
-                "audio volume speakers microphone mute alert",
-            ),
-        ],
-        &[
-            (
-                "appearance",
-                "Appearance",
-                CircleHalfStroke,
-                Text,
-                "adaptive theme dark light accent glass blur motion",
-            ),
-            (
-                "windows",
-                "Desktop & Windows",
-                TableColumns,
-                Text,
-                "tiling floating layout workspaces gaps snap",
-            ),
-            (
-                "wallpaper",
-                "Wallpaper",
-                Image,
-                IconData(0x17a2e6),
-                "dark background aurora midnight dusk ember snow nebula schedule holiday season",
-            ),
-            (
-                "display",
-                "Displays",
-                Display,
-                IconData(0x2f7cf0),
-                "resolution scale brightness night light refresh",
-            ),
-            (
-                "accessibility",
-                "Accessibility",
-                UniversalAccess,
-                IconData(0x2f7cf0),
-                "text size bold contrast magnifier zoom lens colour color filter greyscale invert blind transparency motion sticky slow bounce mouse keys dwell click bell flash",
-            ),
-        ],
-        &[
-            (
-                "battery",
-                "Battery",
-                BatteryThreeQuarters,
-                IconData(0x22a85a),
-                "power saver energy health charging",
-            ),
-            (
-                "storage",
-                "Storage",
-                HardDrive,
-                Text2,
-                "disk space trash temporary files",
-            ),
-        ],
-        &[
-            (
-                "keyboard",
-                "Keyboard",
-                Keyboard,
-                Text2,
-                "layout repeat caps lock super shortcuts",
-            ),
-            (
-                "mouse",
-                "Mouse & Touchpad",
-                ComputerMouse,
-                Text2,
-                "pointer speed scrolling tap click gestures",
-            ),
-            (
-                "printers",
-                "Printers & Scanners",
-                Print,
-                Text2,
-                "printer scanner print queue cups sane scan",
-            ),
-        ],
-        &[
-            (
-                "users",
-                "Users & Accounts",
-                UserGroup,
-                IconData(0x7b5cff),
-                "account password login",
-            ),
-            (
-                "privacy",
-                "Privacy & Security",
-                ShieldHalved,
-                IconData(0x2f7cf0),
-                "lock screen firewall encryption camera microphone",
-            ),
-        ],
-        &[
-            (
-                "datetime",
-                "Date & Time",
-                Clock,
-                Text2,
-                "clock time zone 24-hour week",
-            ),
-            (
-                "language",
-                "Language & Region",
-                Language,
-                IconData(0x2f8ae6),
-                "formats spelling",
-            ),
-            (
-                "defaults",
-                "Default Apps",
-                TableCellsLarge,
-                Text2,
-                "terminal files editor browser",
-            ),
-            (
-                "startup",
-                "Startup Apps",
-                Bolt,
-                IconData(0xf0a01c),
-                "autostart login startup background session",
-            ),
-            (
-                "updates",
-                "Software Update",
-                ArrowsRotate,
-                Text2,
-                "upgrade version restart",
-            ),
-            (
-                "about",
-                "About",
-                CircleInfo,
-                Text2,
-                "version memory budget license",
-            ),
-        ],
-    ]
-};
+        Page::Appearance,
+        Page::Windows,
+        Page::Wallpaper,
+        Page::Display,
+        Page::Accessibility,
+    ],
+    &[Page::Battery, Page::Storage],
+    &[Page::Keyboard, Page::Mouse, Page::Printers],
+    &[Page::Users, Page::Privacy],
+    &[
+        Page::DateTime,
+        Page::Language,
+        Page::Defaults,
+        Page::Startup,
+        Page::Updates,
+        Page::About,
+    ],
+];
 
 #[derive(Clone)]
 pub enum Msg {
-    Go(&'static str),
+    Go(Page),
     History(isize),
     PhoneBack,
     Search,
@@ -447,11 +406,11 @@ pub enum Msg {
     UninstallPackage {
         name: String,
         id: String,
-        source: &'static str,
+        source: PackageSource,
     },
     UpdatesPage(usize),
     InstalledPage(usize),
-    InstalledFilter(&'static str),
+    InstalledFilter(Option<PackageSource>),
     ChangeOwnPassword,
     ChangeAvatar,
     /// Enrol the next finger on the fingerprint reader.
@@ -541,7 +500,7 @@ enum Dialog {
     UninstallPackage {
         name: String,
         id: String,
-        source: &'static str,
+        source: PackageSource,
     },
     /// Change your own password: current, new, and again.
     OwnPassword { error: Option<String> },
@@ -607,9 +566,9 @@ const VPN_FILES: FileFilter = FileFilter {
 pub struct Refract {
     pub store: ConfigStore,
     watch: ConfigWatcher,
-    history: Vec<&'static str>,
+    history: Vec<Page>,
     index: usize,
-    phone_stack: PushStack<&'static str>,
+    phone_stack: PushStack<Page>,
     compact: bool,
     next_minute: Option<std::time::Instant>,
     query: String,
@@ -618,7 +577,7 @@ pub struct Refract {
     pub startup_apps: Vec<crystal_ui::autostart::AutostartEntry>,
     pub updates_page: usize,
     pub installed_page: usize,
-    pub installed_filter: &'static str,
+    pub installed_filter: Option<PackageSource>,
     pub slider: Option<(&'static str, u8)>,
     pub selected: Option<&'static str>,
     pub selected_rule_span: Option<usize>,
@@ -652,18 +611,14 @@ pub struct Refract {
 pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let (store, status) = ConfigStore::open_resilient(config_path()?)?;
     let watch = ConfigWatcher::new(store.path())?;
-    let requested = match page {
-        Some("desktop") | None => "appearance",
-        Some("power") => "battery",
-        Some("network_") => "network",
-        Some(page) => page,
+    let page_id = match page {
+        Some("desktop") | None => Page::Appearance,
+        Some("power") => Page::Battery,
+        Some("network_") => Page::Network,
+        Some(requested) => {
+            Page::from_id(requested).ok_or_else(|| format!("unknown Refract page: {requested}"))?
+        }
     };
-    let page_id = PAGES
-        .iter()
-        .flat_map(|group| group.iter())
-        .find(|p| p.0 == requested)
-        .ok_or_else(|| format!("unknown Refract page: {requested}"))?
-        .0;
     let app = Refract::new(store, watch, page_id, page.is_none(), status);
     crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Refract — Settings", "crystal.refract", (880, 620))
@@ -681,7 +636,7 @@ impl Refract {
     fn new(
         store: ConfigStore,
         watch: ConfigWatcher,
-        page: &'static str,
+        page: Page,
         phone_list: bool,
         status: Option<String>,
     ) -> Self {
@@ -705,14 +660,14 @@ impl Refract {
             selected_rule_span: None,
             slider: None,
             app_page: 0,
-            startup_apps: if page == "startup" {
+            startup_apps: if page == Page::Startup {
                 crystal_ui::autostart::discover()
             } else {
                 Vec::new()
             },
             updates_page: 0,
             installed_page: 0,
-            installed_filter: "All",
+            installed_filter: None,
             chooser: None,
             chooser_target: ChooserTarget::DefaultWallpaper,
             custom_preview: None,
@@ -726,7 +681,7 @@ impl Refract {
             offset: 0.0,
             name,
             avatar,
-            hardware: Default::default(),
+            hardware: crate::hardware::Hardware::default(),
             anim_now: Instant::now(),
             page_motion: Tween::settled(0.0),
             dialog_motion: Tween::settled(1.0),
@@ -830,7 +785,7 @@ impl Refract {
         earliest
     }
 
-    pub fn page(&self) -> &'static str {
+    pub fn page(&self) -> Page {
         if self.compact {
             self.phone_stack
                 .detail()
@@ -841,7 +796,7 @@ impl Refract {
         }
     }
 
-    fn go(&mut self, page: &'static str) {
+    fn go(&mut self, page: Page) {
         let mut navigated = false;
         if self.compact {
             self.phone_stack.push(page);
@@ -868,7 +823,7 @@ impl Refract {
         self.app_page = 0;
         self.updates_page = 0;
         self.installed_page = 0;
-        self.installed_filter = "All";
+        self.installed_filter = None;
         self.selected = None;
         self.selected_rule_span = None;
         self.searching = false;
@@ -1057,6 +1012,22 @@ impl Refract {
             .into_iter()
             .map(|(_, field)| field.take_text())
             .collect()
+    }
+
+    fn open_window_rule_form(&mut self, error: Option<&str>, fields: [String; 5]) {
+        let [app_id, tag, ws, mode, opacity] = fields;
+        self.open_form(
+            Dialog::AddWindowRule {
+                error: error.map(str::to_owned),
+            },
+            vec![
+                ("App ID", TextField::new(app_id)),
+                ("Tag (optional)", TextField::new(tag)),
+                ("Workspace (1–9)", TextField::new(ws)),
+                ("Mode (floating/tiled/on-top/pip)", TextField::new(mode)),
+                ("Opacity % (10–100)", TextField::new(opacity)),
+            ],
+        );
     }
 
     fn close_dialog(&mut self) {
@@ -1257,7 +1228,7 @@ impl Refract {
     }
 
     fn confirm_dialog(&mut self, cx: &mut UpdateCx) {
-        let text = self.field.as_ref().map(|field| field.take_text());
+        let text = self.field.as_ref().map(TextField::take_text);
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -1592,30 +1563,21 @@ impl Refract {
                 }
             }
             Dialog::AddWindowRule { .. } => {
-                let form: Vec<String> = self.form.iter().map(|(_, f)| f.take_text()).collect();
-                self.form.clear();
-                let app_id = form.first().cloned().unwrap_or_default().trim().to_owned();
-                let tag = form.get(1).cloned().unwrap_or_default().trim().to_owned();
-                let ws_raw = form.get(2).cloned().unwrap_or_default();
-                let mode_raw = form.get(3).cloned().unwrap_or_default();
-                let opacity_raw = form.get(4).cloned().unwrap_or_default();
+                let mut form = self.take_form().into_iter();
+                let app_id = form.next().unwrap_or_default().trim().to_owned();
+                let tag = form.next().unwrap_or_default().trim().to_owned();
+                let ws_raw = form.next().unwrap_or_default();
+                let mode_raw = form.next().unwrap_or_default();
+                let opacity_raw = form.next().unwrap_or_default();
                 let workspace = if ws_raw.trim().is_empty() {
                     None
                 } else {
                     match ws_raw.trim().parse::<u8>() {
                         Ok(n) if (1..=9).contains(&n) => Some(n),
                         _ => {
-                            self.open_form(
-                                Dialog::AddWindowRule {
-                                    error: Some("Workspace must be 1–9 or empty.".into()),
-                                },
-                                vec![
-                                    ("App ID", TextField::new(app_id)),
-                                    ("Tag (optional)", TextField::new(tag)),
-                                    ("Workspace (1–9)", TextField::new(ws_raw)),
-                                    ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
-                                    ("Opacity % (10–100)", TextField::new(opacity_raw)),
-                                ],
+                            self.open_window_rule_form(
+                                Some("Workspace must be 1–9 or empty."),
+                                [app_id, tag, ws_raw, mode_raw, opacity_raw],
                             );
                             return;
                         }
@@ -1627,17 +1589,9 @@ impl Refract {
                     match opacity_raw.trim().parse::<u8>() {
                         Ok(n) if (10..=100).contains(&n) => Some(n),
                         _ => {
-                            self.open_form(
-                                Dialog::AddWindowRule {
-                                    error: Some("Opacity must be 10–100 or empty.".into()),
-                                },
-                                vec![
-                                    ("App ID", TextField::new(app_id)),
-                                    ("Tag (optional)", TextField::new(tag)),
-                                    ("Workspace (1–9)", TextField::new(ws_raw)),
-                                    ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
-                                    ("Opacity % (10–100)", TextField::new(opacity_raw)),
-                                ],
+                            self.open_window_rule_form(
+                                Some("Opacity must be 10–100 or empty."),
+                                [app_id, tag, ws_raw, mode_raw, opacity_raw],
                             );
                             return;
                         }
@@ -1666,17 +1620,9 @@ impl Refract {
                     opacity,
                 };
                 if !rule.is_valid() {
-                    self.open_form(
-                        Dialog::AddWindowRule {
-                            error: Some("Enter at least an App ID or a Tag.".into()),
-                        },
-                        vec![
-                            ("App ID", TextField::new(app_id)),
-                            ("Tag (optional)", TextField::new(tag)),
-                            ("Workspace (1–9)", TextField::new(ws_raw)),
-                            ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
-                            ("Opacity % (10–100)", TextField::new(opacity_raw)),
-                        ],
+                    self.open_window_rule_form(
+                        Some("Enter at least an App ID or a Tag."),
+                        [app_id, tag, ws_raw, mode_raw, opacity_raw],
                     );
                     return;
                 }
@@ -1750,7 +1696,6 @@ impl Refract {
                 self.status = self.store.save(c).err().map(|e| e.to_string());
             }
         }
-        let _ = cx;
     }
 
     fn dialog_view(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
@@ -1886,7 +1831,7 @@ impl Refract {
                 ),
                 Dialog::UninstallPackage { name, source, .. } => (
                     format!("Uninstall “{name}”?"),
-                    Some(if *source == "Flatpak" {
+                    Some(if *source == PackageSource::Flatpak {
                         "Remove this Flatpak app from your system?".into()
                     } else {
                         "Remove this package and its unused dependencies? An administrator approves it."
@@ -2179,15 +2124,17 @@ impl Refract {
         for pages in PAGES {
             let items: Vec<_> = pages
                 .iter()
-                .filter(|p| self.matches(p.1, p.4))
-                .map(|&(id, title, icon, color, _)| {
+                .copied()
+                .filter(|&page| self.matches(page.title(), page.keywords()))
+                .map(|page| {
+                    let (icon, color) = page.icon();
                     category(
-                        title,
+                        page.title(),
                         icon,
                         color,
-                        !phone && id == self.page(),
+                        !phone && page == self.page(),
                         phone,
-                        Msg::Go(id),
+                        Msg::Go(page),
                     )
                 })
                 .collect();
@@ -2211,17 +2158,13 @@ impl Refract {
     }
 
     fn sync_page(&mut self, compact: bool) {
-        let page = if compact && self.phone_stack.detail().is_none() {
-            ""
-        } else {
-            self.page()
-        };
+        let page = (!compact || self.phone_stack.detail().is_some()).then(|| self.page());
         self.hardware.show(page);
-        if page == "wallpaper" {
+        if page == Some(Page::Wallpaper) {
             self.hardware.read_clock();
         }
-        self.sync_custom_preview(page == "wallpaper");
-        if page == "datetime" {
+        self.sync_custom_preview(page == Some(Page::Wallpaper));
+        if page == Some(Page::DateTime) {
             if self.next_minute.is_none() {
                 self.arm_clock();
             }
@@ -2271,8 +2214,7 @@ impl Refract {
         let pictures = crystal_ui::userdirs::load(&home)
             .into_iter()
             .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)
-            .map(|(_, path)| path)
-            .unwrap_or_else(|| home.join("Pictures"));
+            .map_or_else(|| home.join("Pictures"), |(_, path)| path);
         let wallpapers = pictures.join("wallpapers");
         if wallpapers.is_dir() {
             Some(wallpapers)
@@ -2341,7 +2283,7 @@ impl Refract {
                     ChooserTarget::ScheduleRule(index) => {
                         self.mutate_config(cx, |c| {
                             if let Some(rule) = c.wallpaper_schedule.rules.get_mut(index) {
-                                rule.wallpaper = value.clone();
+                                rule.wallpaper.clone_from(&value);
                             }
                         });
                     }
@@ -2543,24 +2485,15 @@ fn apply(c: &mut Config, key: &str, value: String) {
         "screen_reader" => c.accessibility.screen_reader = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
         "session_restore" => c.session_restore = on,
-        "hot_corner_tl" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.top_left = a;
-            }
-        }
-        "hot_corner_tr" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.top_right = a;
-            }
-        }
-        "hot_corner_bl" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.bottom_left = a;
-            }
-        }
-        "hot_corner_br" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.bottom_right = a;
+        "hot_corner_tl" | "hot_corner_tr" | "hot_corner_bl" | "hot_corner_br" => {
+            if let Some(action) = crystal_config::HotCornerAction::parse(&value) {
+                let corner = match key {
+                    "hot_corner_tl" => &mut c.hot_corners.top_left,
+                    "hot_corner_tr" => &mut c.hot_corners.top_right,
+                    "hot_corner_bl" => &mut c.hot_corners.bottom_left,
+                    _ => &mut c.hot_corners.bottom_right,
+                };
+                *corner = action;
             }
         }
         "keyboard" => {
@@ -2621,12 +2554,7 @@ impl App for Refract {
             }
             return list;
         }
-        let title = PAGES
-            .iter()
-            .flat_map(|g| g.iter())
-            .find(|p| p.0 == self.page())
-            .unwrap()
-            .1;
+        let title = self.page().title();
         let leading = if compact {
             vec![toolbar_back("Settings", Msg::PhoneBack)]
         } else {
@@ -2726,7 +2654,7 @@ impl App for Refract {
         let mut needs_sync = false;
         match msg {
             Msg::Go(page) => {
-                if page == "startup" {
+                if page == Page::Startup {
                     self.startup_apps = crystal_ui::autostart::discover();
                 }
                 self.go(page);
@@ -2796,19 +2724,7 @@ impl App for Refract {
             }
             Msg::AddWindowRule => {
                 self.selected = None;
-                self.open_form(
-                    Dialog::AddWindowRule { error: None },
-                    vec![
-                        ("App ID", TextField::new(String::new())),
-                        ("Tag (optional)", TextField::new(String::new())),
-                        ("Workspace (1–9)", TextField::new(String::new())),
-                        (
-                            "Mode (floating/tiled/on-top/pip)",
-                            TextField::new(String::new()),
-                        ),
-                        ("Opacity % (10–100)", TextField::new(String::new())),
-                    ],
-                );
+                self.open_window_rule_form(None, Default::default());
             }
             Msg::RemoveWindowRule(index) => {
                 let _ = self.store.reload();
@@ -3402,12 +3318,12 @@ impl App for Refract {
                     self.query.pop();
                 }
                 Key::Enter => {
-                    if let Some(page) = PAGES
+                    if let Some(&page) = PAGES
                         .iter()
                         .flat_map(|g| g.iter())
-                        .find(|p| self.matches(p.1, p.4))
+                        .find(|p| self.matches(p.title(), p.keywords()))
                     {
-                        return Some(self.update(Msg::Go(page.0), cx));
+                        return Some(self.update(Msg::Go(page), cx));
                     }
                 }
                 _ => {
@@ -3426,17 +3342,17 @@ impl App for Refract {
         let mut sources = SourceSet::single(Source::new(0, self.watch.as_fd()));
         self.hardware.sources(&mut sources);
         if let Some(loader) = &self.preview_loader {
-            sources.push(Source::new(PREVIEW_SOURCE, loader.waker.as_fd()));
+            sources.push(Source::new(PREVIEW_SOURCE, loader.task.as_fd()));
         }
         sources
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
         if id == PREVIEW_SOURCE {
-            if let Some((path, thumb)) = self.preview_loader.as_ref().and_then(PreviewLoader::take)
+            if let Some(thumb) = self.preview_loader.as_ref().and_then(|l| l.task.take())
+                && let Some(loader) = self.preview_loader.take()
             {
-                self.preview_loader = None;
-                self.custom_preview = thumb.map(|t| (path, t));
+                self.custom_preview = thumb.map(|t| (loader.path_key, t));
                 return Redraw::View;
             }
             return Redraw::None;
@@ -3498,7 +3414,7 @@ impl App for Refract {
             Ok(false) => Redraw::None,
             Ok(true) => {
                 self.apply_theme(cx);
-                self.sync_custom_preview(self.page() == "wallpaper");
+                self.sync_custom_preview(self.page() == Page::Wallpaper);
                 Redraw::View
             }
             Err(e) => {
@@ -3533,7 +3449,7 @@ mod tests {
             std::env::temp_dir().join(format!("crystal-refract-test-{}", std::process::id()));
         let store = ConfigStore::open(path.join("config.json")).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, "appearance", false, None);
+        let mut app = Refract::new(store, watch, Page::Appearance, false, None);
         assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 23);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
@@ -3542,13 +3458,13 @@ mod tests {
             };
             let mut surface =
                 crystal_ui::HeadlessSurface::new(width, height, crystal_ui::geom::Scale::ONE, font);
-            for &(page, ..) in PAGES.iter().flat_map(|p| p.iter()) {
+            for &page in PAGES.iter().flat_map(|p| p.iter()) {
                 app.go(page);
                 let frame = surface.render_app(&app);
-                assert!(!frame.damage.is_empty(), "{page} at {width}px");
+                assert!(!frame.damage.is_empty(), "{page:?} at {width}px");
                 assert!(
                     surface.render_app(&app).damage.is_empty(),
-                    "{page} repainted without a change"
+                    "{page:?} repainted without a change"
                 );
             }
         }
@@ -3563,7 +3479,7 @@ mod tests {
         ));
         let store = ConfigStore::open(path.join("config.json")).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, "appearance", false, None);
+        let mut app = Refract::new(store, watch, Page::Appearance, false, None);
         let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
             let _ = std::fs::remove_dir_all(path);
             return;
@@ -3590,7 +3506,7 @@ mod tests {
         assert_ne!(surface.pixels(), scrolled_pixels.as_slice());
 
         // Switching pages resets the offset back to the top.
-        app.go("windows");
+        app.go(Page::Windows);
         assert_eq!(app.offset, 0.0);
         let switched = surface.render_app(&app);
         assert!(!switched.damage.is_empty());
@@ -3649,7 +3565,7 @@ mod tests {
         ];
         store.save(config).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, "wallpaper", false, None);
+        let mut app = Refract::new(store, watch, Page::Wallpaper, false, None);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
             let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
@@ -3671,14 +3587,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         let store = ConfigStore::open(path.join("config.json")).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
-        let mut app = Refract::new(store, watch, "appearance", false, None);
+        let mut app = Refract::new(store, watch, Page::Appearance, false, None);
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
 
         // At rest before any interaction, there are no animation wakeups.
         assert_eq!(app.next_animation_deadline(), None);
 
         // Navigating to a new page starts a page transition that settles cleanly.
-        app.update(Msg::Go("wifi"), &mut cx);
+        app.update(Msg::Go(Page::Wifi), &mut cx);
         if app.motion_policy().enabled() {
             assert!(app.next_animation_deadline().is_some());
             let settled = app.anim_now + PAGE_DURATION + Duration::from_millis(10);
@@ -3700,7 +3616,7 @@ mod tests {
         // Disabling animations collapses all durations to zero immediately.
         app.update(Msg::Set("motion", "off".into()), &mut cx);
         assert!(!app.motion_policy().enabled());
-        app.update(Msg::Go("about"), &mut cx);
+        app.update(Msg::Go(Page::About), &mut cx);
         assert_eq!(app.next_animation_deadline(), None);
 
         std::fs::remove_dir_all(path).unwrap();

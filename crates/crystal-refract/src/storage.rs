@@ -571,9 +571,7 @@ fn scan_breakdown(cancel: &AtomicBool) -> StorageBreakdown {
     if let Some(data) = data_home() {
         let trash_files = data.join("Trash/files");
         if trash_files.is_dir() && !cancel.load(Ordering::Relaxed) {
-            let items = fs::read_dir(&trash_files)
-                .map(|entries| entries.flatten().count())
-                .unwrap_or(0);
+            let items = fs::read_dir(&trash_files).map_or(0, |entries| entries.flatten().count());
             let (bytes, truncated) =
                 dir_size(&trash_files, cancel, MAX_WALK_DEPTH, MAX_WALK_ENTRIES);
             breakdown.trash = TrashSummary { items, bytes };

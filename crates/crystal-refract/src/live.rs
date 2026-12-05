@@ -2,7 +2,7 @@
 //! Displays, Battery, Date & Time, Keyboard, and Mouse & Touchpad.
 use crate::gui::{Msg, Refract};
 use crate::hardware::{APP_SLOTS, CARD_SLOTS};
-use crate::pages::{Item, action, action_sub, graphic, percent, section, shown};
+use crate::pages::{Item, action, action_sub, graphic, percent, section, shown, small};
 use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
@@ -13,7 +13,10 @@ use crystal_ui::layout::{Align, Row};
 use crystal_ui::sound::Alert;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{
+    color_dot_row, detail_row, device_glyph, footnote, group, hero, row, segmented, signal_bars,
+    stacked_row, storage_hero, usage_bar, value,
+};
 use crystal_ui::widgets::{Button, Icon};
 
 /// Keys for the app volume sliders, by position in the stream list.
@@ -115,10 +118,6 @@ fn icon(name: IconName, color: ColorToken) -> Item {
             .with_box_size(18.0)
             .with_color(color),
     )
-}
-
-fn small(label: &str, msg: Msg) -> Item {
-    Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
 }
 
 fn device_icon(kind: &str) -> IconName {
@@ -399,7 +398,7 @@ impl Refract {
         let hw = &self.hardware;
         let nm = hw.wifi.as_ref().filter(|nm| nm.present);
         let mut rows: Vec<Item> = nm
-            .map(|nm| nm.vpns())
+            .map(crystal_ui::dbus::nm::NetworkManager::vpns)
             .unwrap_or_default()
             .iter()
             .map(|vpn| {
@@ -625,7 +624,7 @@ impl Refract {
             output.push(self.slider(
                 &balance_label(shown),
                 "balance",
-                ((balance + 100) / 2) as u8,
+                u8::try_from(i32::midpoint(balance, 100).clamp(0, 100)).unwrap_or_default(),
                 |v| percent("balance", v),
             ));
         }
@@ -1471,7 +1470,7 @@ impl Refract {
                         ),
                         &item.name,
                         &format!("{} → {}", item.current, item.available),
-                        vec![value(item.source)],
+                        vec![value(item.source.label())],
                         None,
                     )
                 })
@@ -1505,31 +1504,32 @@ impl Refract {
 
         // Installed packages browser
         if !snap.installed.is_empty() {
+            use crate::updates::PackageSource;
             let (sys_count, aur_count, fp_count) = snap.installed_source_counts();
             let mut filter_options: Vec<(&'static str, bool, Msg)> = vec![(
                 "All",
-                self.installed_filter == "All",
-                Msg::InstalledFilter("All"),
+                self.installed_filter.is_none(),
+                Msg::InstalledFilter(None),
             )];
             for (source, count) in [
-                ("System", sys_count),
-                ("AUR", aur_count),
-                ("Flatpak", fp_count),
+                (PackageSource::System, sys_count),
+                (PackageSource::Aur, aur_count),
+                (PackageSource::Flatpak, fp_count),
             ] {
                 if count > 0 {
                     filter_options.push((
-                        source,
-                        self.installed_filter == source,
-                        Msg::InstalledFilter(source),
+                        source.label(),
+                        self.installed_filter == Some(source),
+                        Msg::InstalledFilter(Some(source)),
                     ));
                 }
             }
 
             let filtered_len = match self.installed_filter {
-                "System" => sys_count,
-                "AUR" => aur_count,
-                "Flatpak" => fp_count,
-                _ => snap.installed.len(),
+                Some(PackageSource::System) => sys_count,
+                Some(PackageSource::Aur) => aur_count,
+                Some(PackageSource::Flatpak) => fp_count,
+                None => snap.installed.len(),
             };
             let pages = filtered_len.div_ceil(INSTALLED_PER_PAGE).max(1);
             let page = self.installed_page.min(pages.saturating_sub(1));
@@ -1541,18 +1541,21 @@ impl Refract {
             for pkg in snap
                 .installed
                 .iter()
-                .filter(|pkg| self.installed_filter == "All" || pkg.source == self.installed_filter)
+                .filter(|pkg| {
+                    self.installed_filter
+                        .is_none_or(|filter| pkg.source == filter)
+                })
                 .skip(page * INSTALLED_PER_PAGE)
                 .take(INSTALLED_PER_PAGE)
             {
-                let meta = if self.installed_filter == "All" {
+                let meta = if self.installed_filter.is_none() {
                     if pkg.version.is_empty() {
-                        pkg.source.to_owned()
+                        pkg.source.label().to_owned()
                     } else {
-                        format!("{} · {}", pkg.version, pkg.source)
+                        format!("{} · {}", pkg.version, pkg.source.label())
                     }
                 } else if pkg.version.is_empty() {
-                    pkg.source.to_owned()
+                    pkg.source.label().to_owned()
                 } else {
                     pkg.version.clone()
                 };

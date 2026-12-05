@@ -38,7 +38,7 @@ impl std::fmt::Debug for SecretString {
 impl Drop for SecretString {
     fn drop(&mut self) {
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.iter_mut().for_each(|byte| *byte = 0);
+        bytes.fill(0);
         std::hint::black_box(&bytes);
     }
 }
@@ -165,7 +165,7 @@ pub fn elevate(action: &str, args: &[&str], input: Option<&SecretString>) -> io:
         feed.push(b'\n');
         // pkexec closes stdin when authorization fails; that is not an error.
         let _ = stdin.write_all(&feed);
-        feed.iter_mut().for_each(|byte| *byte = 0);
+        feed.fill(0);
         std::hint::black_box(&feed);
     }
     let mut stderr = String::new();
