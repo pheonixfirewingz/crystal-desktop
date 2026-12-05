@@ -145,6 +145,7 @@ impl StateFlags {
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+    #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -183,6 +184,7 @@ impl ActionFlags {
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+    #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -338,12 +340,40 @@ pub enum A11yError {
 
 impl fmt::Display for A11yError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid accessibility snapshot: {self:?}")
+        f.write_str("invalid accessibility snapshot: ")?;
+        match self {
+            Self::TooLarge => write!(f, "larger than {MAX_SNAPSHOT_BYTES} bytes"),
+            Self::UnexpectedEnd => f.write_str("ends early"),
+            Self::BadMagic => f.write_str("bad magic"),
+            Self::UnsupportedVersion(version) => write!(f, "unsupported version {version}"),
+            Self::UnknownHeaderFlags(flags) => write!(f, "unknown header flags {flags:#x}"),
+            Self::Empty => f.write_str("no root node"),
+            Self::TooManyNodes => write!(f, "more than {MAX_NODES} nodes"),
+            Self::UnknownRole(role) => write!(f, "unknown role {role}"),
+            Self::BadValueMarker(marker) => write!(f, "bad value marker {marker:#x}"),
+            Self::BadSelection => f.write_str("bad text selection"),
+            Self::StrayValue => f.write_str("value length without a value"),
+            Self::UnknownStates(states) => write!(f, "unknown state flags {states:#x}"),
+            Self::UnknownActions(actions) => write!(f, "unknown action flags {actions:#x}"),
+            Self::TooManyChildren => write!(f, "a node has more than {MAX_CHILDREN} children"),
+            Self::StringTooLong => write!(f, "a string is longer than {MAX_STRING_BYTES} bytes"),
+            Self::InvalidUtf8 => f.write_str("a string is not UTF-8"),
+            Self::ChildOutOfRange => f.write_str("a child index is out of range"),
+            Self::ChildIsRoot => f.write_str("a node lists the root as a child"),
+            Self::DuplicateChild => f.write_str("a node is listed as a child more than once"),
+            Self::Unreachable => f.write_str("a node is not reachable from the root"),
+            Self::TooDeep => write!(f, "deeper than {MAX_DEPTH} levels"),
+            Self::TrailingBytes => f.write_str("trailing bytes"),
+        }
     }
 }
 impl std::error::Error for A11yError {}
 
 /// Checks the tree shape and limits without the byte-size limit.
+///
+/// # Errors
+///
+/// The first [`A11yError`] the snapshot breaks.
 pub fn validate(snapshot: &A11ySnapshot) -> Result<(), A11yError> {
     let count = snapshot.nodes.len();
     if count == 0 {
@@ -421,6 +451,11 @@ pub fn validate(snapshot: &A11ySnapshot) -> Result<(), A11yError> {
 }
 
 /// Encodes a valid snapshot; refuses anything [`decode`] would reject.
+///
+/// # Errors
+///
+/// [`A11yError::TooLarge`] past [`MAX_SNAPSHOT_BYTES`], or the error
+/// [`validate`] reports.
 pub fn encode(snapshot: &A11ySnapshot) -> Result<Vec<u8>, A11yError> {
     validate(snapshot)?;
     let mut size = HEADER_BYTES;
@@ -530,6 +565,11 @@ impl<'a> Reader<'a> {
 }
 
 /// Decodes and fully validates untrusted bytes.
+///
+/// # Errors
+///
+/// The first [`A11yError`] the bytes break: the size limit, the format, or
+/// the tree rules [`validate`] checks.
 pub fn decode(bytes: &[u8]) -> Result<A11ySnapshot, A11yError> {
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(A11yError::TooLarge);
@@ -696,6 +736,7 @@ fn is_line_break(c: char) -> bool {
 /// character boundary. The one cleaner for every untrusted string the
 /// compositor forwards (snapshot text in [`sanitize`], window titles and app
 /// ids in the broker).
+#[must_use]
 pub fn clean_line(text: &str, max: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max));
     for c in text.chars() {
@@ -814,7 +855,7 @@ pub fn sanitize(snapshot: &mut A11ySnapshot, policy: SanitizePolicy) {
         }
         let private = node.states.contains(StateFlags::PRIVATE);
         if policy.drop_private && private {
-            node.label = PRIVATE_LABEL.to_owned();
+            PRIVATE_LABEL.clone_into(&mut node.label);
             node.value = None;
             node.selection = None;
             let secret = node.states.contains(StateFlags::SECRET);
@@ -1087,6 +1128,27 @@ mod tests {
                         + n.value.as_ref().map_or(0, String::len)
                 })
                 .sum::<usize>()
+    }
+
+    #[test]
+    fn role_wire_values_index_all() {
+        for (index, role) in Role::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(role.to_wire()), index, "{role:?}");
+            assert_eq!(Role::from_wire(role.to_wire()), Some(role));
+        }
+        assert_eq!(Role::from_wire(Role::ALL.len() as u8), None);
+    }
+
+    #[test]
+    fn errors_read_as_sentences() {
+        assert_eq!(
+            A11yError::UnknownRole(99).to_string(),
+            "invalid accessibility snapshot: unknown role 99"
+        );
+        assert_eq!(
+            decode(b"XXXX").unwrap_err().to_string(),
+            "invalid accessibility snapshot: bad magic"
+        );
     }
 
     #[test]
