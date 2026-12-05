@@ -193,7 +193,7 @@ impl Portal {
     /// frontend the session is closed.
     fn close_session(&mut self, session: &str) {
         if let Some(stream) = self.streams.remove(session) {
-            let _ = stream.stop();
+            stream.terminate();
         }
         let _ = self.bus.signal(session, SESSION, "Closed", &[]);
     }

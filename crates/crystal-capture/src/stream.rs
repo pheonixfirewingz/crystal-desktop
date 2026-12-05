@@ -9,7 +9,7 @@
 use crate::grab::Grabber;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -219,24 +219,37 @@ impl Stream {
     /// Stops the pump and waits for GStreamer to finish (a recording is
     /// closed properly), reaping it. Returns whether GStreamer succeeded.
     pub fn stop(mut self) -> io::Result<bool> {
-        Ok(self.finish()?.success())
-    }
-
-    /// Stops the pump, which closes GStreamer's input, and reaps GStreamer.
-    /// Safe to call twice: the second wait returns the saved status.
-    fn finish(&mut self) -> io::Result<ExitStatus> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(pump) = self.pump.take() {
             // A panicked pump has dropped stdin all the same.
             let _ = pump.join();
         }
-        self.child.wait()
+        Ok(self.child.wait()?.success())
+    }
+
+    /// Stops the pump, kills GStreamer immediately, and reaps it. Used for
+    /// PipeWire screen shares (no file to finalize), so a stalled GStreamer
+    /// cannot block closing other shares.
+    pub fn terminate(mut self) {
+        self.kill_and_reap();
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Kill before joining the pump so a blocked stdin write unblocks at once.
+        let _ = self.child.kill();
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        let _ = self.child.wait();
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.finish();
+        if self.pump.is_some() {
+            self.kill_and_reap();
+        }
     }
 }
 
