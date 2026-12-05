@@ -104,8 +104,8 @@ fn test_shell(name: &str) -> Shell {
         focus: (7, 3),
         workspace: 0,
         occupancy: 0b10_0001,
-        layout: LAYOUT_TILING,
-        phone: protocol::PHONE_OFF,
+        layout: Layout::Tiling,
+        phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
         dock_fade: Fade::settled(1.0),
@@ -687,7 +687,7 @@ fn start_and_quick_settings_render_and_take_input() {
             floating.y + 4.0,
             PointerButton::Left
         )[..],
-        [Msg::Layout(LAYOUT_FLOATING)]
+        [Msg::Layout(Layout::Floating)]
     ));
 
     // On a phone the layout cards are gone.
@@ -1134,7 +1134,7 @@ fn phone_status_strip_dock_and_panel_fits() {
                 0,
                 (7, 3),
                 (390, 844),
-                LAYOUT_TILING,
+                protocol::LAYOUT_TILING,
                 0b10_0001,
                 protocol::PHONE_HOME,
             ),
@@ -1290,7 +1290,7 @@ fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
                 0,
                 (0, 0),
                 (390, 844),
-                LAYOUT_TILING,
+                protocol::LAYOUT_TILING,
                 0,
                 protocol::PHONE_HOME,
             ),
@@ -1306,7 +1306,14 @@ fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
     // Entering an app slides the dock off-screen over `ANIMATION_DOCK_MS`.
     shell
         .on_state(
-            &state_body(0, (7, 3), (390, 844), LAYOUT_TILING, 0, protocol::PHONE_APP),
+            &state_body(
+                0,
+                (7, 3),
+                (390, 844),
+                protocol::LAYOUT_TILING,
+                0,
+                protocol::PHONE_APP,
+            ),
             &mut cx,
         )
         .unwrap();
@@ -1328,7 +1335,7 @@ fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
                 0,
                 (0, 0),
                 (390, 844),
-                LAYOUT_TILING,
+                protocol::LAYOUT_TILING,
                 0,
                 protocol::PHONE_HOME,
             ),
@@ -1367,7 +1374,7 @@ fn phone_dock_slides_on_app_transition_and_switcher_closes_panels_and_banner() {
                 0,
                 (7, 3),
                 (1920, 1080),
-                LAYOUT_TILING,
+                protocol::LAYOUT_TILING,
                 0,
                 protocol::PHONE_OFF,
             ),
@@ -1535,7 +1542,7 @@ fn media_keys_without_an_audio_server_say_so() {
 fn taskbar_click_minimizes_and_restores_in_tiling_and_start_right_click_opens_menu() {
     let mut shell = test_shell("taskbar-minimize-restore");
     shell.output = (1920, 1080);
-    shell.layout = LAYOUT_TILING;
+    shell.layout = Layout::Tiling;
     shell.workspace = 0;
     shell.focus = (7, 1);
     shell.windows.clear();

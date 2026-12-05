@@ -627,6 +627,13 @@ struct Results {
     weather: Option<Option<Weather>>,
 }
 
+/// Direction to step the Today calendar's displayed month.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonthStep {
+    Previous,
+    Next,
+}
+
 /// The Today view's state.
 pub struct Today {
     /// The month shown: year and month.
@@ -671,13 +678,13 @@ impl Today {
         self.shown = (year, month);
     }
 
-    pub fn step_month(&mut self, forward: bool) {
+    pub fn step_month(&mut self, step: MonthStep) {
         let (year, month) = self.shown;
-        self.shown = match (forward, month) {
-            (true, 12) => (year + 1, 1),
-            (true, m) => (year, m + 1),
-            (false, 1) => (year - 1, 12),
-            (false, m) => (year, m - 1),
+        self.shown = match (step, month) {
+            (MonthStep::Next, 12) => (year + 1, 1),
+            (MonthStep::Next, m) => (year, m + 1),
+            (MonthStep::Previous, 1) => (year - 1, 12),
+            (MonthStep::Previous, m) => (year, m - 1),
         };
     }
 
@@ -877,8 +884,8 @@ pub fn today_view(shell: &Shell) -> Node<Msg> {
         &format!("{} {}", MONTHS[(shown.1 - 1) as usize], shown.0),
         WEEKDAYS,
         weeks(shown.0, shown.1, today, events),
-        Msg::MonthStep(false),
-        Msg::MonthStep(true),
+        Msg::MonthStep(MonthStep::Previous),
+        Msg::MonthStep(MonthStep::Next),
     ));
 
     rows.push(section("Agenda"));

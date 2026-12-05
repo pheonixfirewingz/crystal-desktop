@@ -4,7 +4,7 @@
 //! workspaces and the layout button; Start and the apps; status and clock.
 
 use crate::{
-    LAYOUT_TILING, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, Shell, TASKBAR_SURFACE_HEIGHT, Toggle,
+    Layout, Msg, PHONE_TASKBAR_SURFACE_HEIGHT, Panel, Shell, TASKBAR_SURFACE_HEIGHT, Toggle,
 };
 use crystal_renderer::Theme;
 use crystal_ui::geom::{Insets, Point, Radii};
@@ -647,10 +647,9 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     )
     .height_px(BUTTON)
     .on_scroll(Msg::WorkspaceStep(-1), Msg::WorkspaceStep(1));
-    let kind = if shell.layout == LAYOUT_TILING {
-        DiagramKind::Tiling
-    } else {
-        DiagramKind::Floating
+    let kind = match shell.layout {
+        Layout::Tiling => DiagramKind::Tiling,
+        Layout::Floating => DiagramKind::Floating,
     };
     let layout_button = taskbar_button(
         Node::diagram(Diagram::glyph(kind, 17, ColorToken::Text2)),

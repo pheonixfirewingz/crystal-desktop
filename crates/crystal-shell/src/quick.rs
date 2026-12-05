@@ -4,9 +4,7 @@
 //! phones), and the battery line with settings and power buttons. The
 //! toggles and sliders share state with Refract through crystal-config.
 
-use crate::{
-    LAYOUT_FLOATING, LAYOUT_TILING, Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle,
-};
+use crate::{Layout, Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell, Toggle};
 use crystal_ui::dbus::nm::LinkState;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::IconName;
@@ -215,14 +213,14 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             (
                 DiagramKind::Tiling,
                 "Tiling",
-                shell.layout == LAYOUT_TILING,
-                Msg::Layout(LAYOUT_TILING),
+                shell.layout == Layout::Tiling,
+                Msg::Layout(Layout::Tiling),
             ),
             (
                 DiagramKind::Floating,
                 "Floating",
-                shell.layout == LAYOUT_FLOATING,
-                Msg::Layout(LAYOUT_FLOATING),
+                shell.layout == Layout::Floating,
+                Msg::Layout(Layout::Floating),
             ),
         ]));
     }

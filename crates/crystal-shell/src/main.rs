@@ -169,6 +169,10 @@ pub mod protocol {
     pub const PANEL_CLIPBOARD: u32 = 8;
     pub const PANEL_MODAL: u32 = 9;
 
+    /// `state.layout` modes.
+    pub const LAYOUT_TILING: u32 = 0;
+    pub const LAYOUT_FLOATING: u32 = 1;
+
     /// `state.phone` modes.
     pub const PHONE_OFF: u32 = 0;
     pub const PHONE_APP: u32 = 1;
@@ -289,9 +293,71 @@ const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
 const MAX_WATCHED_CHILDREN: usize = 16;
 
-/// Layout modes on the wire.
-pub const LAYOUT_TILING: u32 = 0;
-pub const LAYOUT_FLOATING: u32 = 1;
+/// Window layout mode (`crystal_shell_v1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Tiling,
+    Floating,
+}
+
+impl Layout {
+    pub const fn from_wire(value: u32) -> Self {
+        if value == protocol::LAYOUT_FLOATING {
+            Self::Floating
+        } else {
+            Self::Tiling
+        }
+    }
+
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::Tiling => protocol::LAYOUT_TILING,
+            Self::Floating => protocol::LAYOUT_FLOATING,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tiling => "Tiling",
+            Self::Floating => "Floating",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Tiling" => Some(Self::Tiling),
+            "Floating" => Some(Self::Floating),
+            _ => None,
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Tiling => Self::Floating,
+            Self::Floating => Self::Tiling,
+        }
+    }
+}
+
+/// Compact phone mode reported by `crystal_shell_v1.state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhoneMode {
+    #[default]
+    Off,
+    App,
+    Home,
+}
+
+impl PhoneMode {
+    pub const fn from_wire(value: u32) -> Self {
+        match value {
+            protocol::PHONE_APP => Self::App,
+            protocol::PHONE_HOME => Self::Home,
+            _ => Self::Off,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -366,7 +432,7 @@ pub enum Msg {
     BrightnessDone,
     Volume(f32),
     VolumeDone,
-    Layout(u32),
+    Layout(Layout),
     OpenSettings,
     QuickPower,
     Menu(MenuEvent),
@@ -385,10 +451,10 @@ pub enum Msg {
     Collapse(String),
     ClearApp(String),
     ClearAll,
-    /// The centre's tabs: notifications (`false`) or Today (`true`).
-    CentreTab(bool),
-    /// The Today calendar's previous (`false`) and next month buttons.
-    MonthStep(bool),
+    /// Switches between the centre's Notifications and Today tabs.
+    CentreTab(notify::CentreTab),
+    /// Steps the Today calendar's displayed month.
+    MonthStep(calendar::MonthStep),
     /// Starts a timer of so many minutes, or cancels it.
     Timer(Option<u32>),
     /// Turns the alarm on or off (`None`) or moves it by minutes.
@@ -621,8 +687,8 @@ pub struct Shell {
     pub focus: (u64, u32),
     pub workspace: u32,
     pub occupancy: u16,
-    pub layout: u32,
-    pub phone: u32,
+    pub layout: Layout,
+    pub phone: PhoneMode,
     phone_initialized: bool,
     status_strip_mapped: bool,
     dock_fade: Fade,
@@ -1083,12 +1149,10 @@ impl Shell {
                         radios.set_location(location);
                     }
                     let layout = self.config.current().preference("window_layout", "");
-                    if layout != layout_before {
-                        match layout {
-                            "Tiling" => self.set_layout(LAYOUT_TILING, cx),
-                            "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
-                            _ => {}
-                        }
+                    if layout != layout_before
+                        && let Some(mode) = Layout::from_name(layout)
+                    {
+                        self.set_layout(mode, cx);
                     }
                     self.status
                         .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
@@ -1352,7 +1416,7 @@ impl Shell {
         if let Some(today) = &mut self.today {
             today.reset_month();
         }
-        if self.notifications.today_tab {
+        if self.notifications.tab == notify::CentreTab::Today {
             self.refresh_today();
         }
         cx.invalidate_surface(CENTRE, Redraw::View);
@@ -2746,9 +2810,9 @@ impl Shell {
         let workspace = reader.uint()?;
         let focus = (read_u64(&mut reader)?, reader.uint()?);
         let output = (reader.uint()?, reader.uint()?);
-        let layout = reader.uint()?;
+        let layout = Layout::from_wire(reader.uint()?);
         let occupancy = reader.uint()? as u16;
-        let phone = reader.uint()?;
+        let phone = PhoneMode::from_wire(reader.uint()?);
         // The window list is complete: drop icons and origins of closed windows.
         let open: std::collections::HashSet<_> = self.windows.iter().map(Window::id).collect();
         self.window_icons.retain(|id, _| open.contains(id));
@@ -2765,7 +2829,7 @@ impl Shell {
         self.workspace = workspace;
         self.focus = focus;
         self.sync_app_states();
-        if self.layout != layout && phone == 0 {
+        if self.layout != layout && phone == PhoneMode::Off {
             self.persist_layout(layout);
         }
         self.layout = layout;
@@ -2817,19 +2881,14 @@ impl Shell {
             }
         }
         let now = Instant::now();
-        let target_dock = if phone == protocol::PHONE_APP {
-            0.0
-        } else {
-            1.0
-        };
+        let target_dock = if phone == PhoneMode::App { 0.0 } else { 1.0 };
         if !self.phone_initialized {
             self.phone_initialized = true;
             self.dock_fade = Fade::settled(target_dock);
         } else if phone != prev_phone {
             let between_home_and_app = matches!(
                 (prev_phone, phone),
-                (protocol::PHONE_APP, protocol::PHONE_HOME)
-                    | (protocol::PHONE_HOME, protocol::PHONE_APP)
+                (PhoneMode::App, PhoneMode::Home) | (PhoneMode::Home, PhoneMode::App)
             );
             let duration = if between_home_and_app {
                 self.motion_duration(DOCK_DURATION)
@@ -3338,13 +3397,14 @@ impl Shell {
         }
     }
 
-    fn persist_layout(&mut self, mode: u32) {
-        let layout = if mode == LAYOUT_FLOATING {
-            "Floating"
-        } else {
-            "Tiling"
-        };
-        if self.config.current().preference("window_layout", "Tiling") == layout {
+    fn persist_layout(&mut self, mode: Layout) {
+        let layout = mode.name();
+        if self
+            .config
+            .current()
+            .preference("window_layout", Layout::Tiling.name())
+            == layout
+        {
             return;
         }
         self.reload_before_save();
@@ -3357,7 +3417,7 @@ impl Shell {
         }
     }
 
-    fn set_layout(&mut self, mode: u32, cx: &mut UpdateCx) {
+    fn set_layout(&mut self, mode: Layout, cx: &mut UpdateCx) {
         if self.compact() {
             return;
         }
@@ -3365,7 +3425,7 @@ impl Shell {
         self.persist_layout(mode);
         cx.shell_request(
             protocol::SHELL_REQ_SET_LAYOUT_MODE,
-            vec![WireArg::Uint(mode)],
+            vec![WireArg::Uint(mode.wire())],
         );
     }
 
@@ -3493,8 +3553,8 @@ impl Shell {
                 }
             }
             start::Item::Action(action) => match action {
-                start::Action::UseTiling => self.set_layout(LAYOUT_TILING, cx),
-                start::Action::UseFloating => self.set_layout(LAYOUT_FLOATING, cx),
+                start::Action::UseTiling => self.set_layout(Layout::Tiling, cx),
+                start::Action::UseFloating => self.set_layout(Layout::Floating, cx),
                 start::Action::ChangeWallpaper => self.launch_id("crystal.refract", &[]),
                 start::Action::DoNotDisturb => {
                     self.save_quick(|quick| quick.do_not_disturb = !quick.do_not_disturb);
@@ -3935,10 +3995,9 @@ impl App for Shell {
             ],
         );
         cx.shell_request(protocol::SHELL_REQ_READY, Vec::new());
-        match self.config.current().preference("window_layout", "") {
-            "Tiling" => self.set_layout(LAYOUT_TILING, cx),
-            "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
-            _ => {}
+        if let Some(mode) = Layout::from_name(self.config.current().preference("window_layout", ""))
+        {
+            self.set_layout(mode, cx);
         }
         self.status
             .refresh_clock(self.config.current().preference("clock_24h", "on") == "on");
@@ -4017,12 +4076,7 @@ impl App for Shell {
                 }
             }
             Msg::ToggleLayout => {
-                let next = if self.layout == LAYOUT_TILING {
-                    LAYOUT_FLOATING
-                } else {
-                    LAYOUT_TILING
-                };
-                self.set_layout(next, cx);
+                self.set_layout(self.layout.toggled(), cx);
             }
             Msg::OpenOverview => {
                 self.set_panel(None, cx);
@@ -4280,18 +4334,18 @@ impl App for Shell {
                 let ids = self.notifications.list.iter().map(|n| n.id).collect();
                 self.dismiss(ids, cx);
             }
-            Msg::CentreTab(today) => {
-                self.notifications.today_tab = today;
-                if today {
+            Msg::CentreTab(tab) => {
+                self.notifications.tab = tab;
+                if tab == notify::CentreTab::Today {
                     if let Some(state) = &mut self.today {
                         state.reset_month();
                     }
                     self.refresh_today();
                 }
             }
-            Msg::MonthStep(forward) => {
+            Msg::MonthStep(step) => {
                 if let Some(state) = &mut self.today {
-                    state.step_month(forward);
+                    state.step_month(step);
                 }
             }
             Msg::Timer(minutes) => {
@@ -5125,8 +5179,8 @@ fn main() -> Result<()> {
         focus: (0, 0),
         workspace: 0,
         occupancy: 0,
-        layout: LAYOUT_TILING,
-        phone: protocol::PHONE_OFF,
+        layout: Layout::Tiling,
+        phone: PhoneMode::Off,
         phone_initialized: false,
         status_strip_mapped: false,
         dock_fade: Fade::settled(1.0),

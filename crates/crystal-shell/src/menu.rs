@@ -1,6 +1,6 @@
 //! Item models for the shell's shared menus.
 
-use crate::{LAYOUT_FLOATING, LAYOUT_TILING, Power, Shell, Window, protocol};
+use crate::{Layout, Power, Shell, Window, protocol};
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::widgets::{MenuAction, MenuItem, MenuSpec};
 
@@ -13,7 +13,7 @@ pub enum Action {
     CloseWindows(String),
     /// Pins the taskbar key, or unpins it.
     TaskbarPin(String),
-    Layout(u32),
+    Layout(Layout),
     Window {
         id: (u64, u32),
         request: u16,
@@ -176,18 +176,17 @@ pub fn desktop(shell: &Shell) -> MenuSpec<Action> {
         .into(),
     ];
     if !shell.compact() {
-        let layout = if shell.layout == LAYOUT_TILING {
-            item(
+        let layout = match shell.layout {
+            Layout::Tiling => item(
                 IconName::Clone,
                 "Switch to floating",
-                Action::Layout(LAYOUT_FLOATING),
-            )
-        } else {
-            item(
+                Action::Layout(Layout::Floating),
+            ),
+            Layout::Floating => item(
                 IconName::TableColumns,
                 "Switch to tiling",
-                Action::Layout(LAYOUT_TILING),
-            )
+                Action::Layout(Layout::Tiling),
+            ),
         };
         entries.push(layout.with_shortcut("Super+⇧+Space").into());
     }
@@ -239,7 +238,7 @@ pub fn window(shell: &Shell, window: &Window) -> MenuSpec<Action> {
     let id = window.id();
     let request = |request, value| Action::Window { id, request, value };
     let mut entries = Vec::new();
-    if shell.layout == LAYOUT_TILING && !shell.compact() {
+    if shell.layout == Layout::Tiling && !shell.compact() {
         let (label, icon) = if window.floating {
             ("Tile window", IconName::TableColumns)
         } else {
@@ -257,7 +256,7 @@ pub fn window(shell: &Shell, window: &Window) -> MenuSpec<Action> {
             .into(),
         );
     }
-    if (window.floating || shell.layout == LAYOUT_FLOATING) && !shell.compact() {
+    if (window.floating || shell.layout == Layout::Floating) && !shell.compact() {
         let (label, icon) = if window.maximized {
             ("Restore", IconName::WindowRestore)
         } else {
