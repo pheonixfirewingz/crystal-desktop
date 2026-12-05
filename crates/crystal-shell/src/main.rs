@@ -684,19 +684,28 @@ fn next_minute_boundary() -> Instant {
     Instant::now() + Duration::from_secs(u64::from(60 - second))
 }
 
-fn window_args(client: u64, surface: u32) -> Vec<WireArg> {
-    vec![
-        WireArg::Uint(client as u32),
-        WireArg::Uint((client >> 32) as u32),
-        WireArg::Uint(surface),
+/// A 64-bit id (client, clipboard item) on the wire: low half, high half.
+fn u64_args(id: u64) -> [WireArg; 2] {
+    [
+        WireArg::Uint((id & u64::from(u32::MAX)) as u32),
+        WireArg::Uint((id >> 32) as u32),
     ]
 }
 
-impl Shell {
-    pub fn config_error_text(&self) -> Option<String> {
-        self.config_error.clone()
-    }
+/// Reads a 64-bit id sent as [`u64_args`] writes it.
+fn read_u64(reader: &mut crystal_wayland::Reader<'_>) -> std::io::Result<u64> {
+    let low = reader.uint()?;
+    let high = reader.uint()?;
+    Ok(u64::from(low) | (u64::from(high) << 32))
+}
 
+fn window_args(client: u64, surface: u32) -> Vec<WireArg> {
+    let mut args = u64_args(client).to_vec();
+    args.push(WireArg::Uint(surface));
+    args
+}
+
+impl Shell {
     pub fn quick(&self) -> &QuickSettings {
         &self.config.current().quick
     }
@@ -1084,10 +1093,6 @@ impl Shell {
             cx.invalidate_surface(CENTRE, Redraw::View);
         }
         self.sync_wallpaper(cx);
-    }
-
-    fn request(&self, cx: &mut UpdateCx, opcode: u16, args: Vec<WireArg>) {
-        cx.shell_request(opcode, args);
     }
 
     // ── Surfaces ────────────────────────────────────────────────────────
@@ -1852,8 +1857,7 @@ impl Shell {
         if self.lock_info_sent.as_ref() == Some(&info) {
             return;
         }
-        self.request(
-            cx,
+        cx.shell_request(
             protocol::SHELL_REQ_SET_LOCK_INFO,
             vec![WireArg::Str(info.0.clone()), WireArg::Str(info.1.clone())],
         );
@@ -2319,14 +2323,12 @@ impl Shell {
         match target {
             Some(window) => {
                 if !self.compact() && window.workspace != self.workspace {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_SET_WORKSPACE,
                         vec![WireArg::Uint(window.workspace)],
                     );
                 }
-                self.request(
-                    cx,
+                cx.shell_request(
                     protocol::SHELL_REQ_ACTIVATE,
                     window_args(window.client, window.surface),
                 );
@@ -2374,7 +2376,7 @@ impl Shell {
         } else {
             WireArg::Uint(0)
         });
-        self.request(cx, protocol::SHELL_REQ_SET_ACTIVE_PANEL, args);
+        cx.shell_request(protocol::SHELL_REQ_SET_ACTIVE_PANEL, args);
     }
 
     /// Opens, updates, or closes the shared `MODAL` overlay surface whenever
@@ -2596,22 +2598,19 @@ impl Shell {
                     }
                 }
                 portal::PortalEvent::InhibitChanged(inhibited) => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_SET_PORTAL_INHIBIT,
                         vec![WireArg::Uint(u32::from(inhibited))],
                     );
                 }
                 portal::PortalEvent::RegisterShortcut { id, mods, key } => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_REGISTER_SHORTCUT,
                         vec![WireArg::Uint(id), WireArg::Uint(mods), WireArg::Uint(key)],
                     );
                 }
                 portal::PortalEvent::UnregisterShortcut { id } => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_UNREGISTER_SHORTCUT,
                         vec![WireArg::Uint(id)],
                     );
@@ -2679,7 +2678,7 @@ impl Shell {
             menu::Action::Window { id, request, value } => {
                 let mut args = window_args(id.0, id.1);
                 args.extend(value.map(WireArg::Uint));
-                self.request(cx, request, args);
+                cx.shell_request(request, args);
             }
             menu::Action::TrayMenuItem {
                 bus_name,
@@ -2711,10 +2710,7 @@ impl Shell {
     fn on_state(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
         let workspace = reader.uint()?;
-        let focus = (
-            u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32),
-            reader.uint()?,
-        );
+        let focus = (read_u64(&mut reader)?, reader.uint()?);
         let output = (reader.uint()?, reader.uint()?);
         let layout = reader.uint()?;
         let occupancy = reader.uint()? as u16;
@@ -2858,7 +2854,7 @@ impl Shell {
 
     fn on_window(&mut self, body: &[u8]) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let client = read_u64(&mut reader)?;
         let surface = reader.uint()?;
         let workspace = reader.uint()?;
         let minimized = reader.uint()? != 0;
@@ -2899,11 +2895,20 @@ impl Shell {
         Ok(())
     }
 
+    fn on_window_flags(&mut self, body: &[u8]) -> Result<()> {
+        let mut reader = crystal_wayland::Reader::new(body);
+        let client = read_u64(&mut reader)?;
+        let surface = reader.uint()?;
+        let flags = reader.uint()?;
+        self.window_flags.insert((client, surface), flags);
+        Ok(())
+    }
+
     /// A window's own icon: its pixels, else its stock icon name resolved
     /// from the icon theme.
     fn on_window_icon(&mut self, body: &[u8]) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let client = read_u64(&mut reader)?;
         let surface = reader.uint()?;
         let name = reader.string()?.to_owned();
         let size = reader.uint()?;
@@ -3117,7 +3122,7 @@ impl Shell {
 
     fn on_window_menu(&mut self, body: &[u8], cx: &mut UpdateCx) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let client = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let client = read_u64(&mut reader)?;
         let surface = reader.uint()?;
         let point = Point::new(reader.int()? as f32, reader.int()? as f32);
         if let Some(window) = self
@@ -3240,8 +3245,7 @@ impl Shell {
         if self.compact() {
             self.close_all(cx);
             match windows.last() {
-                Some(window) => self.request(
-                    cx,
+                Some(window) => cx.shell_request(
                     protocol::SHELL_REQ_ACTIVATE,
                     window_args(window.client, window.surface),
                 ),
@@ -3256,13 +3260,11 @@ impl Shell {
         if here.is_empty() {
             match windows.last() {
                 Some(window) => {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_SET_WORKSPACE,
                         vec![WireArg::Uint(window.workspace)],
                     );
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_ACTIVATE,
                         window_args(window.client, window.surface),
                     );
@@ -3281,7 +3283,7 @@ impl Shell {
             Some(index) => (protocol::SHELL_REQ_MINIMIZE, here[index]),
             None => (protocol::SHELL_REQ_ACTIVATE, here[here.len() - 1]),
         };
-        self.request(cx, opcode, window_args(target.client, target.surface));
+        cx.shell_request(opcode, window_args(target.client, target.surface));
     }
 
     fn close_app_windows(&mut self, key: &str, cx: &mut UpdateCx) {
@@ -3291,7 +3293,7 @@ impl Shell {
             .map(Window::id)
             .collect();
         for (client, surface) in targets {
-            self.request(cx, protocol::SHELL_REQ_CLOSE, window_args(client, surface));
+            cx.shell_request(protocol::SHELL_REQ_CLOSE, window_args(client, surface));
         }
     }
 
@@ -3320,8 +3322,7 @@ impl Shell {
         }
         self.layout = mode;
         self.persist_layout(mode);
-        self.request(
-            cx,
+        cx.shell_request(
             protocol::SHELL_REQ_SET_LAYOUT_MODE,
             vec![WireArg::Uint(mode)],
         );
@@ -3370,15 +3371,15 @@ impl Shell {
     fn power_now(&mut self, action: Power, cx: &mut UpdateCx) {
         self.close_all(cx);
         if action == Power::LogOut {
-            self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
+            cx.shell_request(protocol::SHELL_REQ_LOGOUT, Vec::new());
             return;
         }
         if action == Power::Lock {
-            self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
+            cx.shell_request(protocol::SHELL_REQ_LOCK, Vec::new());
             return;
         }
         if action == Power::SwitchUser {
-            self.request(cx, protocol::SHELL_REQ_LOCK, Vec::new());
+            cx.shell_request(protocol::SHELL_REQ_LOCK, Vec::new());
             let program = std::env::current_exe()
                 .ok()
                 .map(|exe| exe.with_file_name("crystal-greeter"))
@@ -3399,7 +3400,7 @@ impl Shell {
             // A nested or headless session never acts on the machine.
             match action {
                 Power::Restart | Power::ShutDown => {
-                    self.request(cx, protocol::SHELL_REQ_LOGOUT, Vec::new());
+                    cx.shell_request(protocol::SHELL_REQ_LOGOUT, Vec::new());
                 }
                 Power::Lock | Power::Sleep | Power::LogOut | Power::SwitchUser => {
                     eprintln!("crystal-shell: sleep needs a system session");
@@ -3753,13 +3754,9 @@ impl Shell {
             }
             Key::Delete | Key::Backspace => {
                 if let Some(item) = self.clipboard.selected_item().cloned() {
-                    self.request(
-                        cx,
+                    cx.shell_request(
                         protocol::SHELL_REQ_CLIPBOARD_DELETE,
-                        vec![
-                            WireArg::Uint(item.id as u32),
-                            WireArg::Uint((item.id >> 32) as u32),
-                        ],
+                        u64_args(item.id).to_vec(),
                     );
                 }
             }
@@ -3770,16 +3767,12 @@ impl Shell {
 
     fn paste_clipboard_item(&mut self, id: u64, cx: &mut UpdateCx) {
         self.set_panel(None, cx);
-        self.request(
-            cx,
-            protocol::SHELL_REQ_CLIPBOARD_PASTE,
-            vec![WireArg::Uint(id as u32), WireArg::Uint((id >> 32) as u32)],
-        );
+        cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_PASTE, u64_args(id).to_vec());
     }
 
     fn on_clipboard_item(&mut self, body: &[u8]) -> Result<()> {
         let mut reader = crystal_wayland::Reader::new(body);
-        let id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
+        let id = read_u64(&mut reader)?;
         let pinned = reader.uint()? != 0;
         let text = reader.string()?.to_owned();
         let kind = clipboard::Kind::from_wire(reader.uint()?);
@@ -3910,15 +3903,14 @@ impl App for Shell {
                 argb: false,
             },
         );
-        self.request(
-            cx,
+        cx.shell_request(
             protocol::SHELL_REQ_RESERVE_EDGE,
             vec![
                 WireArg::Uint(protocol::EDGE_BOTTOM),
                 WireArg::Uint(Theme::TASKBAR_RESERVE),
             ],
         );
-        self.request(cx, protocol::SHELL_REQ_READY, Vec::new());
+        cx.shell_request(protocol::SHELL_REQ_READY, Vec::new());
         match self.config.current().preference("window_layout", "") {
             "Tiling" => self.set_layout(LAYOUT_TILING, cx),
             "Floating" => self.set_layout(LAYOUT_FLOATING, cx),
@@ -3986,8 +3978,7 @@ impl App for Shell {
                 if self.compact() {
                     return Redraw::None;
                 }
-                self.request(
-                    cx,
+                cx.shell_request(
                     protocol::SHELL_REQ_SET_WORKSPACE,
                     vec![WireArg::Uint(index)],
                 );
@@ -3998,11 +3989,7 @@ impl App for Shell {
                 }
                 let next = (self.workspace as i32 + step).clamp(0, 8) as u32;
                 if next != self.workspace {
-                    self.request(
-                        cx,
-                        protocol::SHELL_REQ_SET_WORKSPACE,
-                        vec![WireArg::Uint(next)],
-                    );
+                    cx.shell_request(protocol::SHELL_REQ_SET_WORKSPACE, vec![WireArg::Uint(next)]);
                 }
             }
             Msg::ToggleLayout => {
@@ -4015,11 +4002,11 @@ impl App for Shell {
             }
             Msg::OpenOverview => {
                 self.set_panel(None, cx);
-                self.request(cx, protocol::SHELL_REQ_OPEN_OVERVIEW, Vec::new());
+                cx.shell_request(protocol::SHELL_REQ_OPEN_OVERVIEW, Vec::new());
             }
             Msg::ShowDesktop => {
                 self.set_panel(None, cx);
-                self.request(cx, protocol::SHELL_REQ_SHOW_DESKTOP, Vec::new());
+                cx.shell_request(protocol::SHELL_REQ_SHOW_DESKTOP, Vec::new());
             }
             Msg::StartButton => {
                 let open = self.panel() == Some(Panel::Start);
@@ -4361,27 +4348,17 @@ impl App for Shell {
                 return Redraw::None;
             }
             Msg::ClipboardPin(id, pinned) => {
-                self.request(
-                    cx,
-                    protocol::SHELL_REQ_CLIPBOARD_PIN,
-                    vec![
-                        WireArg::Uint(id as u32),
-                        WireArg::Uint((id >> 32) as u32),
-                        WireArg::Uint(u32::from(pinned)),
-                    ],
-                );
+                let mut args = u64_args(id).to_vec();
+                args.push(WireArg::Uint(u32::from(pinned)));
+                cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_PIN, args);
                 return Redraw::None;
             }
             Msg::ClipboardDelete(id) => {
-                self.request(
-                    cx,
-                    protocol::SHELL_REQ_CLIPBOARD_DELETE,
-                    vec![WireArg::Uint(id as u32), WireArg::Uint((id >> 32) as u32)],
-                );
+                cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_DELETE, u64_args(id).to_vec());
                 return Redraw::None;
             }
             Msg::ClipboardClear => {
-                self.request(cx, protocol::SHELL_REQ_CLIPBOARD_CLEAR, Vec::new());
+                cx.shell_request(protocol::SHELL_REQ_CLIPBOARD_CLEAR, Vec::new());
                 return Redraw::None;
             }
             Msg::Polkit(msg) => {
@@ -4454,17 +4431,7 @@ impl App for Shell {
             }
             protocol::SHELL_EVT_WINDOW => self.on_window(body),
             protocol::SHELL_EVT_WINDOW_ICON => self.on_window_icon(body),
-            protocol::SHELL_EVT_WINDOW_FLAGS => {
-                let mut reader = crystal_wayland::Reader::new(body);
-                reader
-                    .uint()
-                    .and_then(|lo| Ok((lo, reader.uint()?, reader.uint()?, reader.uint()?)))
-                    .map(|(lo, hi, surface, flags)| {
-                        let client = u64::from(lo) | (u64::from(hi) << 32);
-                        self.window_flags.insert((client, surface), flags);
-                    })
-                    .map_err(Into::into)
-            }
+            protocol::SHELL_EVT_WINDOW_FLAGS => self.on_window_flags(body),
             protocol::SHELL_EVT_STATE => self.on_state(body, cx),
             protocol::SHELL_EVT_OPEN_PANEL => crystal_wayland::Reader::new(body)
                 .uint()
