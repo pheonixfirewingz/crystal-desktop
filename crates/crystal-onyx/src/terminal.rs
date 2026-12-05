@@ -640,12 +640,13 @@ impl Terminal {
             let abs = top_abs + r as u64;
             if abs < self.total_scrolled && sb_len > 0 {
                 let sb_idx = (abs - oldest) as usize;
-                let entry = &self.scrollback[sb_idx];
-                out.push(VisibleRow {
-                    abs_line: entry.id,
-                    version: 0,
-                    cells: RowCells::Scroll(Arc::clone(&entry.line)),
-                });
+                if let Some(entry) = self.scrollback.get(sb_idx) {
+                    out.push(VisibleRow {
+                        abs_line: entry.id,
+                        version: 0,
+                        cells: RowCells::Scroll(Arc::clone(&entry.line)),
+                    });
+                }
             } else {
                 let screen_idx = (abs - self.total_scrolled) as usize;
                 if let Some(row) = self.lines.get(screen_idx) {
@@ -1735,9 +1736,10 @@ impl Terminal {
                 return false;
             }
             let idx = (abs_line - oldest) as usize;
-            self.scrollback[idx]
-                .line
-                .push_text_trimmed(self.columns, out);
+            let Some(entry) = self.scrollback.get(idx) else {
+                return false;
+            };
+            entry.line.push_text_trimmed(self.columns, out);
             let pad = self.columns.saturating_sub(out.chars().count());
             for _ in 0..pad {
                 out.push(' ');
@@ -2090,9 +2092,8 @@ fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
     let host = &rest[..slash];
     let raw_path = &rest[slash..];
     if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-        let local_host = std::fs::read_to_string("/etc/hostname")
+        let local_host = crystal_sys::route::hostname()
             .ok()
-            .map(|s| s.trim().to_owned())
             .or_else(|| std::env::var("HOSTNAME").ok());
         if local_host
             .as_deref()
@@ -2452,5 +2453,108 @@ mod tests {
         assert_eq!(row_text(&terminal, 1), "end");
         assert!(!terminal.lines[0].wrapped);
         assert_eq!(terminal.cursor, (3, 1));
+    }
+
+    #[test]
+    fn arbitrary_output_and_resizes_never_panic() {
+        const PIECES: &[&[u8]] = &[
+            b"\x1b[",
+            b"\x1b]",
+            b"\x1b",
+            b"\x1bP",
+            b"\x07",
+            b"\x1b\\",
+            b";",
+            b":",
+            b"?",
+            b">",
+            b"0",
+            b"1",
+            b"5",
+            b"9",
+            b"65535",
+            b"99999999",
+            b"A",
+            b"B",
+            b"C",
+            b"D",
+            b"H",
+            b"J",
+            b"K",
+            b"L",
+            b"M",
+            b"P",
+            b"@",
+            b"X",
+            b"S",
+            b"T",
+            b"b",
+            b"r",
+            b"s",
+            b"u",
+            b"m",
+            b"h",
+            b"l",
+            b"g",
+            b"I",
+            b"Z",
+            b"n",
+            b"c",
+            b"$p",
+            b" q",
+            b"!p",
+            b"1049",
+            b"47",
+            b"2026",
+            b"38;5;",
+            b"38:2::",
+            b"48;2;",
+            b"4h",
+            b"8;;http://x",
+            b"7;file:///tmp",
+            b"52;c;aGk=",
+            b"\r",
+            b"\n",
+            b"\t",
+            b"\x08",
+            b"x",
+            b"\xe4\xb8\xad",
+            b"\xf0\x9f\x98\x80",
+            b"\xcc\x81",
+            b"\xff",
+            b"\xc3",
+            b"\x1b(0",
+            b"q",
+            b"\x1bM",
+            b"\x1bD",
+            b"\x1bE",
+            b"\x1b7",
+            b"\x1b8",
+            b"\x1bc",
+            b"\x1bH",
+            b"\x18",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200 {
+            let mut terminal = Terminal::new(1 + (next() % 12) as usize, 1 + (next() % 6) as usize);
+            for _ in 0..400 {
+                let roll = next();
+                if roll % 37 == 0 {
+                    terminal.resize((next() % 14) as usize, (next() % 8) as usize);
+                }
+                let piece = PIECES[(roll as usize >> 8) % PIECES.len()];
+                terminal.feed(piece);
+            }
+            let _ = terminal.visible_rows();
+            let _ = terminal.selected_text(Some(((0, 0), (u64::MAX, usize::MAX))));
+            let _ = terminal.find_matches("x");
+            let _ = terminal.take_responses();
+        }
     }
 }
