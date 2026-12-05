@@ -423,7 +423,7 @@ pub fn zone_table() -> Option<String> {
 
 /// `±DDMM±DDDMM` or `±DDMMSS±DDDMMSS`.
 fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
-    let split = value[1..].find(['+', '-'])? + 1;
+    let split = value.get(1..)?.find(['+', '-'])? + 1;
     let (latitude, longitude) = value.split_at(split);
     let angle = |text: &str, degree_digits: usize| -> Option<f64> {
         let sign = match text.as_bytes().first()? {
@@ -431,7 +431,7 @@ fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
             b'-' => -1.0,
             _ => return None,
         };
-        let digits = &text[1..];
+        let digits = text.get(1..)?;
         if !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() < degree_digits + 2 {
             return None;
         }
@@ -577,6 +577,17 @@ mod tests {
         let (lat, lon) = zone_coordinates(table, "America/New_York").unwrap();
         assert!((lat - 40.714).abs() < 0.01 && (lon + 74.006).abs() < 0.01);
         assert_eq!(zone_coordinates(table, "Etc/UTC"), None);
+    }
+
+    #[test]
+    fn damaged_zone_tables_do_not_panic() {
+        for coordinates in ["", "+", "é+1", "+4852é", "+48+002", "-0000+00000"] {
+            let table = format!("FR\t{coordinates}\tEurope/Paris\n");
+            let _ = zone_coordinates(&table, "Europe/Paris");
+            let _ = nearest_zone(&table, 48.0, 2.0);
+        }
+        assert_eq!(parse_iso6709("-0000+00000"), Some((0.0, 0.0)));
+        assert_eq!(parse_iso6709("é+1"), None);
     }
 
     #[test]
