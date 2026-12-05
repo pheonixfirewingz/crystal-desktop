@@ -46,6 +46,25 @@ const SHADOW_SIDE: i32 = 24;
 const SHADOW_TOP: i32 = 12;
 const SHADOW_BOTTOM: i32 = 36;
 
+/// Linux evdev keycodes for `Ctrl+Shift+<key>` shortcuts.
+const KEY_W: u32 = 17;
+const KEY_T: u32 = 20;
+const KEY_F: u32 = 33;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
+
+#[derive(Clone, Copy)]
+enum ScrollDirection {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy)]
+enum SearchDirection {
+    Next,
+    Previous,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Msg {
     SelectTab(usize),
@@ -85,12 +104,19 @@ fn open_hyperlink(uri: &str) {
         return;
     }
     let opener = std::env::var("CRYSTAL_FILE_OPENER").unwrap_or_else(|_| "xdg-open".into());
-    let _ = std::process::Command::new(opener)
-        .arg(uri)
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(uri)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = crystal_sys::process::spawn(&mut cmd) {
+        // Reap the short-lived opener so hyperlinks never leave zombie children.
+        let _ = std::thread::Builder::new()
+            .name("onyx-opener-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 /// Paste text as a terminal sends it: newlines become CR, and in bracketed
@@ -261,20 +287,27 @@ impl OnyxApp {
         (cols, rows)
     }
 
-    fn sync_terminal_size(&mut self) {
-        let (cols, rows) = self.grid_dimensions();
+    fn phys_grid_size(&self, cols: usize, rows: usize) -> (u16, u16) {
         let phys_w = self
             .scale
             .to_physical_u32(cols as f32 * self.cell_size.width)
-            .min(u16::MAX as u32) as u16;
+            .min(u32::from(u16::MAX)) as u16;
         let phys_h = self
             .scale
             .to_physical_u32(rows as f32 * self.cell_size.height)
-            .min(u16::MAX as u32) as u16;
+            .min(u32::from(u16::MAX)) as u16;
+        (phys_w, phys_h)
+    }
+
+    fn sync_terminal_size(&mut self) {
+        let (cols, rows) = self.grid_dimensions();
+        let (phys_w, phys_h) = self.phys_grid_size(cols, rows);
+        let cols_u16 = u16::try_from(cols).unwrap_or(u16::MAX);
+        let rows_u16 = u16::try_from(rows).unwrap_or(u16::MAX);
         for session in &mut self.sessions {
             session.terminal.resize(cols, rows);
             if let Some(pty) = session.pty.as_mut() {
-                let _ = pty.resize(cols as u16, rows as u16, phys_w, phys_h);
+                let _ = pty.resize(cols_u16, rows_u16, phys_w, phys_h);
             }
         }
         if self.searching {
@@ -284,14 +317,7 @@ impl OnyxApp {
 
     fn add_tab(&mut self) -> Redraw {
         let (cols, rows) = self.grid_dimensions();
-        let phys_w = self
-            .scale
-            .to_physical_u32(cols as f32 * self.cell_size.width)
-            .min(u16::MAX as u32) as u16;
-        let phys_h = self
-            .scale
-            .to_physical_u32(rows as f32 * self.cell_size.height)
-            .min(u16::MAX as u32) as u16;
+        let (phys_w, phys_h) = self.phys_grid_size(cols, rows);
         let id = self.next_session_id;
         self.next_session_id += 1;
         let cwd = self
@@ -431,16 +457,39 @@ impl OnyxApp {
         }
     }
 
-    fn step_search(&mut self, forward: bool) {
+    fn open_find(&mut self) {
+        let was_searching = self.searching;
+        self.searching = true;
+        self.search.clear();
+        self.search_matches.clear();
+        self.search_match_idx = 0;
+        if !was_searching {
+            self.sync_terminal_size();
+        }
+    }
+
+    fn close_find(&mut self) {
+        self.searching = false;
+        self.search.clear();
+        self.search_matches.clear();
+        self.sync_terminal_size();
+    }
+
+    fn step_search(&mut self, direction: SearchDirection) {
         if self.search_matches.is_empty() {
             return;
         }
-        if forward {
-            self.search_match_idx = (self.search_match_idx + 1) % self.search_matches.len();
-        } else if self.search_match_idx == 0 {
-            self.search_match_idx = self.search_matches.len() - 1;
-        } else {
-            self.search_match_idx -= 1;
+        match direction {
+            SearchDirection::Next => {
+                self.search_match_idx = (self.search_match_idx + 1) % self.search_matches.len();
+            }
+            SearchDirection::Previous => {
+                if self.search_match_idx == 0 {
+                    self.search_match_idx = self.search_matches.len() - 1;
+                } else {
+                    self.search_match_idx -= 1;
+                }
+            }
         }
         let target = self.search_matches[self.search_match_idx].abs_line;
         if self.sessions[self.active]
@@ -448,6 +497,57 @@ impl OnyxApp {
             .scroll_to_abs_line(target)
         {
             self.scroll_activity = self.scroll_activity.wrapping_add(1);
+        }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        local: Point,
+        direction: ScrollDirection,
+        cx: &mut UpdateCx,
+    ) -> Redraw {
+        self.close_menu(cx);
+        let shift = cx.modifiers().shift;
+        let session = &mut self.sessions[self.active];
+        let (col, row) = hit_test_cell(
+            local,
+            self.cell_size,
+            session.terminal.columns,
+            session.terminal.rows,
+        )
+        .or(self.last_mouse_cell)
+        .unwrap_or((0, 0));
+        let (button, app_key, normal_key) = match direction {
+            ScrollDirection::Up => (64, b"\x1bOA".as_slice(), b"\x1b[A".as_slice()),
+            ScrollDirection::Down => (65, b"\x1bOB".as_slice(), b"\x1b[B".as_slice()),
+        };
+        if !shift && let Some(bytes) = session.terminal.encode_mouse(button, col, row, true) {
+            self.last_mouse_cell = Some((col, row));
+            if let Some(pty) = session.pty.as_ref() {
+                let _ = pty.master().write_all(&bytes);
+            }
+            Redraw::None
+        } else if !shift && session.terminal.on_alt_screen() {
+            let bytes = if session.terminal.application_cursor_keys {
+                app_key
+            } else {
+                normal_key
+            };
+            if let Some(pty) = session.pty.as_ref() {
+                let _ = pty.master().write_all(bytes);
+            }
+            Redraw::None
+        } else {
+            let scrolled = match direction {
+                ScrollDirection::Up => session.terminal.scroll_up(3),
+                ScrollDirection::Down => session.terminal.scroll_down(3),
+            };
+            if scrolled {
+                self.scroll_activity = self.scroll_activity.wrapping_add(1);
+                Redraw::View
+            } else {
+                Redraw::None
+            }
         }
     }
 
@@ -633,7 +733,7 @@ impl App for OnyxApp {
         self.sync_config(cx);
         let mut any = false;
         for (idx, session) in self.sessions.iter_mut().enumerate() {
-            if session.pump().unwrap_or(false) && idx == self.active {
+            if session.pump() && idx == self.active {
                 any = true;
             }
         }
@@ -710,7 +810,7 @@ impl App for OnyxApp {
         else {
             return Redraw::None;
         };
-        let received = session.pump().unwrap_or(false);
+        let received = session.pump();
         let title_changed = session.terminal.title_changed;
         session.terminal.title_changed = false;
         if let Some(text) = session.terminal.clipboard_request.take() {
@@ -782,11 +882,11 @@ impl App for OnyxApp {
 
         let ctrl = key.modifiers.ctrl;
         let shift = key.modifiers.shift;
-        if ctrl && shift && key.code == 20 {
+        if ctrl && shift && key.code == KEY_T {
             self.close_menu(cx);
             return Some(self.add_tab());
         }
-        if ctrl && shift && key.code == 17 {
+        if ctrl && shift && key.code == KEY_W {
             self.close_menu(cx);
             return Some(self.close_tab(self.active, cx));
         }
@@ -803,7 +903,7 @@ impl App for OnyxApp {
             };
             return Some(self.select_tab(next));
         }
-        if ctrl && shift && key.code == 46 {
+        if ctrl && shift && key.code == KEY_C {
             if let Some(text) = self.sessions[self.active]
                 .terminal
                 .selected_text(self.selection)
@@ -812,20 +912,13 @@ impl App for OnyxApp {
             }
             return Some(Redraw::None);
         }
-        if ctrl && shift && key.code == 47 {
+        if ctrl && shift && key.code == KEY_V {
             cx.request_clipboard();
             return Some(Redraw::None);
         }
-        if ctrl && shift && key.code == 33 {
+        if ctrl && shift && key.code == KEY_F {
             self.close_menu(cx);
-            let was_searching = self.searching;
-            self.searching = true;
-            self.search.clear();
-            self.search_matches.clear();
-            self.search_match_idx = 0;
-            if !was_searching {
-                self.sync_terminal_size();
-            }
+            self.open_find();
             return Some(Redraw::View);
         }
         if shift && matches!(key.key, Key::PageUp | Key::PageDown | Key::Home | Key::End) {
@@ -847,14 +940,15 @@ impl App for OnyxApp {
         if self.searching {
             match key.key {
                 Key::Escape => {
-                    self.searching = false;
-                    self.search.clear();
-                    self.search_matches.clear();
-                    self.sync_terminal_size();
+                    self.close_find();
                     return Some(Redraw::View);
                 }
                 Key::Enter => {
-                    self.step_search(!shift);
+                    self.step_search(if shift {
+                        SearchDirection::Previous
+                    } else {
+                        SearchDirection::Next
+                    });
                     return Some(Redraw::View);
                 }
                 Key::Backspace => {
@@ -1080,76 +1174,8 @@ impl App for OnyxApp {
                 self.close_menu(cx);
                 self.add_tab()
             }
-            Msg::ScrollUp(local) => {
-                self.close_menu(cx);
-                let shift = cx.modifiers().shift;
-                let session = &mut self.sessions[self.active];
-                let (col, row) = hit_test_cell(
-                    local,
-                    self.cell_size,
-                    session.terminal.columns,
-                    session.terminal.rows,
-                )
-                .or(self.last_mouse_cell)
-                .unwrap_or((0, 0));
-                if !shift && let Some(bytes) = session.terminal.encode_mouse(64, col, row, true) {
-                    self.last_mouse_cell = Some((col, row));
-                    if let Some(pty) = session.pty.as_ref() {
-                        let _ = pty.master().write_all(&bytes);
-                    }
-                    Redraw::None
-                } else if !shift && session.terminal.on_alt_screen() {
-                    let bytes: &[u8] = if session.terminal.application_cursor_keys {
-                        b"\x1bOA"
-                    } else {
-                        b"\x1b[A"
-                    };
-                    if let Some(pty) = session.pty.as_ref() {
-                        let _ = pty.master().write_all(bytes);
-                    }
-                    Redraw::None
-                } else if session.terminal.scroll_up(3) {
-                    self.scroll_activity = self.scroll_activity.wrapping_add(1);
-                    Redraw::View
-                } else {
-                    Redraw::None
-                }
-            }
-            Msg::ScrollDown(local) => {
-                self.close_menu(cx);
-                let shift = cx.modifiers().shift;
-                let session = &mut self.sessions[self.active];
-                let (col, row) = hit_test_cell(
-                    local,
-                    self.cell_size,
-                    session.terminal.columns,
-                    session.terminal.rows,
-                )
-                .or(self.last_mouse_cell)
-                .unwrap_or((0, 0));
-                if !shift && let Some(bytes) = session.terminal.encode_mouse(65, col, row, true) {
-                    self.last_mouse_cell = Some((col, row));
-                    if let Some(pty) = session.pty.as_ref() {
-                        let _ = pty.master().write_all(&bytes);
-                    }
-                    Redraw::None
-                } else if !shift && session.terminal.on_alt_screen() {
-                    let bytes: &[u8] = if session.terminal.application_cursor_keys {
-                        b"\x1bOB"
-                    } else {
-                        b"\x1b[B"
-                    };
-                    if let Some(pty) = session.pty.as_ref() {
-                        let _ = pty.master().write_all(bytes);
-                    }
-                    Redraw::None
-                } else if session.terminal.scroll_down(3) {
-                    self.scroll_activity = self.scroll_activity.wrapping_add(1);
-                    Redraw::View
-                } else {
-                    Redraw::None
-                }
-            }
+            Msg::ScrollUp(local) => self.handle_scroll(local, ScrollDirection::Up, cx),
+            Msg::ScrollDown(local) => self.handle_scroll(local, ScrollDirection::Down, cx),
             Msg::ScrollTo(fraction) => {
                 if self.sessions[self.active]
                     .terminal
@@ -1323,29 +1349,19 @@ impl App for OnyxApp {
             }
             Msg::MenuFind => {
                 self.close_menu(cx);
-                let was_searching = self.searching;
-                self.searching = true;
-                self.search.clear();
-                self.search_matches.clear();
-                self.search_match_idx = 0;
-                if !was_searching {
-                    self.sync_terminal_size();
-                }
+                self.open_find();
                 Redraw::View
             }
             Msg::FindPrev => {
-                self.step_search(false);
+                self.step_search(SearchDirection::Previous);
                 Redraw::View
             }
             Msg::FindNext => {
-                self.step_search(true);
+                self.step_search(SearchDirection::Next);
                 Redraw::View
             }
             Msg::FindClose => {
-                self.searching = false;
-                self.search.clear();
-                self.search_matches.clear();
-                self.sync_terminal_size();
+                self.close_find();
                 Redraw::View
             }
         }

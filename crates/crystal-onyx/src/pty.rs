@@ -80,8 +80,8 @@ impl Session {
         Ok(Self {
             id,
             pty: Some(Pty::spawn(
-                columns as u16,
-                rows as u16,
+                u16::try_from(columns).unwrap_or(u16::MAX),
+                u16::try_from(rows).unwrap_or(u16::MAX),
                 pixel_width,
                 pixel_height,
                 command,
@@ -101,7 +101,7 @@ impl Session {
     /// still get their turn. On EOF/EIO (child exited), drops the PTY so the
     /// child is reaped and the master descriptor is removed from
     /// `App::sources()`.
-    pub fn pump(&mut self) -> io::Result<bool> {
+    pub fn pump(&mut self) -> bool {
         let mut bytes = [0u8; 8192];
         let mut received = false;
         let mut exited = false;
@@ -135,7 +135,7 @@ impl Session {
         if exited {
             self.pty = None;
         }
-        Ok(received)
+        received
     }
 }
 
