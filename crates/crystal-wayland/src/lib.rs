@@ -240,7 +240,7 @@ impl Decoder {
         if self.start == self.end {
             self.start = 0;
             self.end = 0;
-            if self.buffer.len() > RETAINED_BUFFER {
+            if self.buffer.capacity() > RETAINED_BUFFER {
                 // Return memory after a burst of large requests.
                 self.buffer = Vec::new();
             }
@@ -800,7 +800,22 @@ mod tests {
             );
         }
         writer.join().unwrap();
-        assert!(receiver.decoder.buffer.len() <= RETAINED_BUFFER);
+        assert!(receiver.decoder.buffer.capacity() <= RETAINED_BUFFER);
+    }
+
+    #[test]
+    fn fragmented_max_frame_releases_oversized_capacity() {
+        let frame = encode(7, 1, &vec![3u8; MAX_MESSAGE_LEN - HEADER_LEN - 3]).unwrap();
+        assert_eq!(frame.len(), 65_532);
+        let mut decoder = Decoder::new(0);
+        decoder.push(&frame[..frame.len() - 1], []).unwrap();
+        assert!(decoder.next(0).unwrap().is_none());
+        decoder.push(&frame[frame.len() - 1..], []).unwrap();
+        assert!(decoder.buffer.capacity() > RETAINED_BUFFER);
+        let message = decoder.next(0).unwrap().unwrap();
+        assert_eq!(message.sender_id, 7);
+        assert_eq!(message.body.len(), frame.len() - HEADER_LEN);
+        assert!(decoder.buffer.capacity() <= RETAINED_BUFFER);
     }
 
     #[test]
