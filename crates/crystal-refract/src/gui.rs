@@ -726,7 +726,7 @@ impl Refract {
             offset: 0.0,
             name,
             avatar,
-            hardware: Default::default(),
+            hardware: crate::hardware::Hardware::default(),
             anim_now: Instant::now(),
             page_motion: Tween::settled(0.0),
             dialog_motion: Tween::settled(1.0),
@@ -1257,7 +1257,7 @@ impl Refract {
     }
 
     fn confirm_dialog(&mut self, cx: &mut UpdateCx) {
-        let text = self.field.as_ref().map(|field| field.take_text());
+        let text = self.field.as_ref().map(TextField::take_text);
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -1750,7 +1750,6 @@ impl Refract {
                 self.status = self.store.save(c).err().map(|e| e.to_string());
             }
         }
-        let _ = cx;
     }
 
     fn dialog_view(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
@@ -2271,8 +2270,7 @@ impl Refract {
         let pictures = crystal_ui::userdirs::load(&home)
             .into_iter()
             .find(|(dir, _)| *dir == crystal_ui::userdirs::UserDir::Pictures)
-            .map(|(_, path)| path)
-            .unwrap_or_else(|| home.join("Pictures"));
+            .map_or_else(|| home.join("Pictures"), |(_, path)| path);
         let wallpapers = pictures.join("wallpapers");
         if wallpapers.is_dir() {
             Some(wallpapers)
@@ -2341,7 +2339,7 @@ impl Refract {
                     ChooserTarget::ScheduleRule(index) => {
                         self.mutate_config(cx, |c| {
                             if let Some(rule) = c.wallpaper_schedule.rules.get_mut(index) {
-                                rule.wallpaper = value.clone();
+                                rule.wallpaper.clone_from(&value);
                             }
                         });
                     }

@@ -444,10 +444,7 @@ impl Defaults {
             self.job = None;
             self.installing = None;
             changed = true;
-            self.status = Some(match result {
-                Ok(message) => message,
-                Err(message) => message,
-            });
+            self.status = Some(result.unwrap_or_else(|message| message));
             self.reload();
         }
         changed

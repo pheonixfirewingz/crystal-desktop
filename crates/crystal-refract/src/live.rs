@@ -399,7 +399,7 @@ impl Refract {
         let hw = &self.hardware;
         let nm = hw.wifi.as_ref().filter(|nm| nm.present);
         let mut rows: Vec<Item> = nm
-            .map(|nm| nm.vpns())
+            .map(crystal_ui::dbus::nm::NetworkManager::vpns)
             .unwrap_or_default()
             .iter()
             .map(|vpn| {
@@ -625,7 +625,7 @@ impl Refract {
             output.push(self.slider(
                 &balance_label(shown),
                 "balance",
-                ((balance + 100) / 2) as u8,
+                u8::try_from(i32::midpoint(balance, 100).clamp(0, 100)).unwrap_or_default(),
                 |v| percent("balance", v),
             ));
         }

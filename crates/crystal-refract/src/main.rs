@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|path| ConfigStore::open(path).ok())
             .is_none_or(|store| store.current().preference("automatic_updates", "on") == "on");
-        updates::run_login_update_check(automatic)?;
+        updates::run_login_update_check(automatic);
         return Ok(());
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {

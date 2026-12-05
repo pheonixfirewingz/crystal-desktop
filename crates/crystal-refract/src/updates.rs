@@ -9,12 +9,17 @@
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Least time between progress wakes while a command streams output, so a
+/// chatty package manager cannot cause a repaint storm.
+const PROGRESS_WAKE_INTERVAL: Duration = Duration::from_millis(200);
 
 const MAX_OUTPUT_PACKAGES: usize = 5_000;
 
@@ -526,13 +531,14 @@ pub fn save_updates_cache(path: &std::path::Path, snapshot: &UpdateSnapshot) -> 
         u8::from(snapshot.has_flatpak),
     );
     for item in &snapshot.pending {
-        body.push_str(&format!(
-            "u={}\t{}\t{}\t{}\n",
+        let _ = writeln!(
+            body,
+            "u={}\t{}\t{}\t{}",
             item.source,
             sanitize_field(&item.name),
             sanitize_field(&item.current),
             sanitize_field(&item.available),
-        ));
+        );
     }
     let tmp = path.with_extension("cache.tmp");
     crystal_sys::fs::write(&tmp, body)?;
@@ -666,20 +672,18 @@ pub fn format_update_notification(pending: &[PendingUpdate]) -> Option<(String, 
 /// `$XDG_RUNTIME_DIR/crystal-update-check-done`), checks for pending updates,
 /// caches the results for Refract, sends a desktop notification if any exist,
 /// and returns immediately so the process exits and frees all memory.
-pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
+pub fn run_login_update_check(automatic_updates: bool) {
     if !automatic_updates {
-        return Ok(());
+        return;
     }
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         let marker = PathBuf::from(runtime_dir).join("crystal-update-check-done");
-        match crystal_sys::fs::OpenOptions::new()
+        let marked = crystal_sys::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&marker)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(_) => {}
+            .open(&marker);
+        if marked.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
+            return;
         }
     }
     let snapshot = check_pending_snapshot();
@@ -689,7 +693,6 @@ pub fn run_login_update_check(automatic_updates: bool) -> io::Result<()> {
     if let Some((summary, body)) = format_update_notification(&snapshot.pending) {
         let _ = crystal_ui::dbus::send_notification("crystal.refract", &summary, &body);
     }
-    Ok(())
 }
 
 /// Populates only the fast local installed-packages list without making any
@@ -890,7 +893,7 @@ fn run_command_streaming(
     });
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
-        let mut last_wake = Instant::now() - Duration::from_secs(1);
+        let mut last_wake: Option<Instant> = None;
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -899,9 +902,9 @@ fn run_command_streaming(
             if let Ok(mut slot) = progress.lock() {
                 *slot = Some(trimmed.chars().take(120).collect());
             }
-            if last_wake.elapsed() >= Duration::from_millis(200) {
+            if last_wake.is_none_or(|woke| woke.elapsed() >= PROGRESS_WAKE_INTERVAL) {
                 waker.wake();
-                last_wake = Instant::now();
+                last_wake = Some(Instant::now());
             }
         }
     }
