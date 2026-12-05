@@ -99,6 +99,13 @@ pub const PURPOSE_TIME: u32 = 11;
 pub const PURPOSE_DATETIME: u32 = 12;
 pub const PURPOSE_TERMINAL: u32 = 13;
 
+/// Direction to page through engine candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageDirection {
+    Previous,
+    Next,
+}
+
 /// One engine's input context.
 pub trait Engine {
     /// The session bus connection to poll.
@@ -122,7 +129,7 @@ pub trait Engine {
     /// Picks candidate `index` of the shown page.
     fn select_candidate(&mut self, index: usize) -> io::Result<()>;
     /// Shows the previous or next page of candidates.
-    fn page(&mut self, next: bool) -> io::Result<()>;
+    fn page(&mut self, direction: PageDirection) -> io::Result<()>;
     /// Reads what the bus holds now.
     fn read(&mut self) -> io::Result<Vec<Reply>>;
     /// Serves X11 apps on `display` (`:N`) through the engine's XIM

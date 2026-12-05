@@ -2,7 +2,7 @@
 //! or the emoji and symbol picker.
 
 use crate::emoji::{self, Group, Item};
-use crate::engine::Candidates;
+use crate::engine::{Candidates, PageDirection};
 use crystal_ui::geom::{Insets, Radii};
 use crystal_ui::layout::{Align, Column, Grid, PanelBox, PressStyle, Row};
 use crystal_ui::text::{TextAlign, TextStyle};
@@ -13,7 +13,7 @@ use crystal_ui::widgets::{Label, SearchField};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Candidate(usize),
-    Page(bool),
+    Page(PageDirection),
     Pick(usize),
     Tab(usize),
 }
@@ -62,7 +62,7 @@ pub fn candidates(list: &Candidates) -> Node<Msg> {
         cells.push(cell(
             Node::label(Label::new("‹").with_style(candidate_style()).muted()),
             false,
-            Msg::Page(false),
+            Msg::Page(PageDirection::Previous),
         ));
     }
     for (index, (label, text)) in list.items.iter().enumerate() {
@@ -85,7 +85,7 @@ pub fn candidates(list: &Candidates) -> Node<Msg> {
         cells.push(cell(
             Node::label(Label::new("›").with_style(candidate_style()).muted()),
             false,
-            Msg::Page(true),
+            Msg::Page(PageDirection::Next),
         ));
     }
     let mut rows = Vec::new();

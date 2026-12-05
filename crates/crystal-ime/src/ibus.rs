@@ -7,8 +7,8 @@
 use crate::engine::{
     Candidates, ContentType, Engine, Event, HINT_AUTO_CAPITALIZATION, HINT_COMPLETION,
     HINT_LOWERCASE, HINT_SENSITIVE_DATA, HINT_SPELLCHECK, HINT_TITLECASE, HINT_UPPERCASE,
-    PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_TERMINAL, PURPOSE_TIME, Preedit, Reply, byte_of_char,
-    chars_before, owner_changed,
+    PURPOSE_DATE, PURPOSE_DATETIME, PURPOSE_TERMINAL, PURPOSE_TIME, PageDirection, Preedit, Reply,
+    byte_of_char, chars_before, owner_changed,
 };
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
@@ -359,11 +359,11 @@ impl Ibus {
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> io::Result<()> {
-        let Some(path) = self.context.clone() else {
+        let Some(path) = self.context.as_deref() else {
             return Ok(());
         };
         self.bus
-            .call_no_reply(SERVICE, &path, CONTEXT_INTERFACE, member, args)
+            .call_no_reply(SERVICE, path, CONTEXT_INTERFACE, member, args)
     }
 
     /// Presses and releases a key the engine reads as a command.
@@ -427,7 +427,7 @@ impl Engine for Ibus {
         state: u32,
         release: bool,
     ) -> io::Result<u32> {
-        let Some(path) = self.context.clone() else {
+        let Some(path) = self.context.as_deref() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "IBus is not running",
@@ -436,7 +436,7 @@ impl Engine for Ibus {
         let state = if release { state | RELEASE_MASK } else { state };
         self.bus.call(
             SERVICE,
-            &path,
+            path,
             CONTEXT_INTERFACE,
             "ProcessKeyEvent",
             &[Value::U32(keysym), Value::U32(keycode), Value::U32(state)],
@@ -453,12 +453,11 @@ impl Engine for Ibus {
         self.tap(u32::from(b'0') + digit as u32, keycode)
     }
 
-    fn page(&mut self, next: bool) -> io::Result<()> {
+    fn page(&mut self, direction: PageDirection) -> io::Result<()> {
         // XK_Page_Down / XK_Page_Up and their evdev codes.
-        if next {
-            self.tap(0xff56, 109)
-        } else {
-            self.tap(0xff55, 104)
+        match direction {
+            PageDirection::Next => self.tap(0xff56, 109),
+            PageDirection::Previous => self.tap(0xff55, 104),
         }
     }
 

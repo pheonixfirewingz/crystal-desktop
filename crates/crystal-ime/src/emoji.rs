@@ -185,16 +185,13 @@ pub fn search(groups: &[Group], query: &str) -> Vec<Item> {
         .iter()
         .flat_map(|group| &group.items)
         .enumerate()
-        .filter(|(_, item)| {
+        .filter_map(|(order, item)| {
             let name = item.name.to_lowercase();
-            words.iter().all(|word| {
+            let matches = words.iter().all(|word| {
                 name.split(|c: char| !c.is_alphanumeric())
                     .any(|part| part.starts_with(word.as_str()))
-            })
-        })
-        .map(|(order, item)| {
-            let name = item.name.to_lowercase();
-            (!name.starts_with(&whole), item.name.len(), order, *item)
+            });
+            matches.then_some((!name.starts_with(&whole), item.name.len(), order, *item))
         })
         .collect();
     found.sort_by_key(|&(not_prefix, len, order, _)| (not_prefix, len, order));
