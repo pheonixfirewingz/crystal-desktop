@@ -85,7 +85,8 @@ pub fn encoder() -> Option<&'static Encoder> {
     ENCODERS.iter().find(|e| e.needs.iter().all(|n| has(n)))
 }
 
-#[derive(Clone, Copy)]
+/// Where a stream's frames go.
+#[derive(Clone, Copy, Debug)]
 pub enum Sink<'a> {
     /// A PipeWire `Video/Source` node with this `node.name`.
     PipeWire(&'a str),
@@ -133,6 +134,8 @@ fn pipeline_args(width: u32, height: u32, sink: &Sink<'_>) -> Vec<String> {
     args
 }
 
+/// A running GStreamer pipeline fed by a frame pump thread. Dropping it
+/// stops the pump and reaps GStreamer.
 pub struct Stream {
     /// The frame size in pixels.
     pub size: (u32, u32),
@@ -159,6 +162,8 @@ impl Stream {
             .next(false, &mut bytes)?
             .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
         let args = pipeline_args(width, height, &sink);
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(crystal_sys::poll::Waker::new()?);
         let mut child = Command::new(gst)
             .args(&args)
             .stdin(Stdio::piped())
@@ -168,10 +173,8 @@ impl Stream {
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("no GStreamer input"))?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let ended = Arc::new(crystal_sys::poll::Waker::new()?);
         let (pump_stop, pump_ended) = (Arc::clone(&stop), Arc::clone(&ended));
-        let pump = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("capture-pump".into())
             .spawn(move || {
                 let interval = Duration::from_secs(1) / RATE;
@@ -194,7 +197,16 @@ impl Stream {
                 }
                 pump_ended.wake();
                 // Dropping stdin ends the pipeline (end of stream).
-            })?;
+            });
+        let pump = match spawned {
+            Ok(pump) => pump,
+            Err(error) => {
+                // No pump will close GStreamer's input: end it and reap it.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         Ok(Self {
             size: (width, height),
             child,
@@ -205,23 +217,39 @@ impl Stream {
     }
 
     /// Stops the pump and waits for GStreamer to finish (a recording is
-    /// closed properly), reaping it.
+    /// closed properly), reaping it. Returns whether GStreamer succeeded.
     pub fn stop(mut self) -> io::Result<bool> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(pump) = self.pump.take() {
+            // A panicked pump has dropped stdin all the same.
             let _ = pump.join();
         }
         Ok(self.child.wait()?.success())
+    }
+
+    /// Stops the pump, kills GStreamer immediately, and reaps it. Used for
+    /// PipeWire screen shares (no file to finalize), so a stalled GStreamer
+    /// cannot block closing other shares.
+    pub fn terminate(mut self) {
+        self.kill_and_reap();
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Kill before joining the pump so a blocked stdin write unblocks at once.
+        let _ = self.child.kill();
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        let _ = self.child.wait();
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
+        if self.pump.is_some() {
+            self.kill_and_reap();
         }
-        let _ = self.child.wait();
     }
 }
 

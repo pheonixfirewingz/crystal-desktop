@@ -30,16 +30,18 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The part of the frame inside `(x, y, width, height)`, clamped.
+    /// The part of the frame inside `(x, y, width, height)`, clamped to
+    /// the frame and at least one pixel.
     pub fn crop(&self, x: i32, y: i32, width: u32, height: u32) -> Frame {
-        let x0 = x.clamp(0, self.width as i32) as u32;
-        let y0 = y.clamp(0, self.height as i32) as u32;
-        let x1 = (x0 + width).min(self.width);
-        let y1 = (y0 + height).min(self.height);
-        let (w, h) = (x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1));
+        // `max(0)` makes the casts lossless; the origin stays on the frame.
+        let x0 = (x.max(0) as u32).min(self.width.saturating_sub(1));
+        let y0 = (y.max(0) as u32).min(self.height.saturating_sub(1));
+        let x1 = x0.saturating_add(width).min(self.width);
+        let y1 = y0.saturating_add(height).min(self.height);
+        let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
         let mut pixels = Vec::with_capacity((w * h) as usize);
         for row in y0..y0 + h {
-            let start = (row.min(self.height - 1) * self.width + x0) as usize;
+            let start = (row * self.width + x0) as usize;
             pixels.extend_from_slice(&self.pixels[start..start + w as usize]);
         }
         Frame {
@@ -49,12 +51,17 @@ impl Frame {
         }
     }
 
+    /// The frame encoded as a PNG file.
     pub fn png(&self) -> io::Result<Vec<u8>> {
         crystal_renderer::encode_png(self.width, self.height, &self.pixels)
     }
 
-    /// The colour at `(x, y)` as 0–1 sRGB, unpremultiplied.
+    /// The colour at `(x, y)` as 0–1 sRGB, unpremultiplied; `None` outside
+    /// the frame.
     pub fn colour(&self, x: u32, y: u32) -> Option<(f64, f64, f64)> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
         let pixel = *self.pixels.get((y * self.width + x) as usize)?;
         let alpha = (pixel >> 24) & 0xff;
         let channel = |shift: u32| {
@@ -296,5 +303,16 @@ mod tests {
         assert_eq!(frame.colour(1, 0), Some((1.0, 0.0, 0.0)));
         assert_eq!(frame.colour(2, 0).unwrap().0, 1.0, "unpremultiplied");
         assert_eq!(frame.colour(9, 9), None);
+        assert_eq!(
+            frame.colour(3, 0),
+            None,
+            "past the row end, not the next row"
+        );
+        assert_eq!(frame.crop(1, 1, u32::MAX, u32::MAX).pixels, vec![2, 3]);
+        assert_eq!(
+            frame.crop(3, 2, 4, 4).pixels,
+            vec![3],
+            "origin past the end"
+        );
     }
 }

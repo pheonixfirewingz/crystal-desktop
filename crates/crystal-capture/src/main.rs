@@ -21,11 +21,12 @@ use crystal_ui::client::SurfaceSpec;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-use ui::{Area, Editor, Mode, Outcome, Prompt, Request};
+use ui::{Area, Delivery, Editor, Mode, Outcome, Prompt, Request};
 
 /// Time for the compositor to show a frame without the prompt in it.
 const SETTLE: Duration = Duration::from_millis(350);
 
+/// The local time as `YYYY-MM-DD HH-MM-SS`, for file names.
 fn local_stamp() -> String {
     crystal_sys::time::local_time()
         .map(|t| {
@@ -37,6 +38,7 @@ fn local_stamp() -> String {
         .unwrap_or_else(|| "now".into())
 }
 
+/// The directory in `env`, else `fallback` under `$HOME`, else `.`.
 fn user_dir(env: &str, fallback: &str) -> PathBuf {
     std::env::var_os(env)
         .filter(|v| !v.is_empty())
@@ -54,36 +56,27 @@ pub fn save(frame: &grab::Frame) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Asks, then returns the answer and the prompt's choices.
+/// Asks, and returns the prompt's choices if the user allowed it.
 pub fn ask(request: Request) -> std::io::Result<Option<Prompt>> {
-    let mut prompt = Some(Prompt::new(request));
-    let app = prompt.take().unwrap();
-    let mut answered = None;
+    let mut prompt = Prompt::new(request);
     crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Screen capture", "crystal.capture", (420, 260)),
         crystal_ui::RunOptions::default(),
-        Capture(app, &mut answered),
+        PromptRun(&mut prompt),
     )?;
-    Ok(answered.filter(|p: &Prompt| p.allowed))
+    Ok(prompt.allowed.then_some(prompt))
 }
 
-/// Runs a prompt and hands it back when the window closes.
-struct Capture<'a>(Prompt, &'a mut Option<Prompt>);
+/// Runs a borrowed prompt, so its answer outlives the window.
+struct PromptRun<'a>(&'a mut Prompt);
 
-impl crystal_ui::App for Capture<'_> {
+impl crystal_ui::App for PromptRun<'_> {
     type Msg = ui::Msg;
     fn view(&self, cx: &mut crystal_ui::ViewCx<'_, ui::Msg>) -> crystal_ui::tree::Node<ui::Msg> {
         self.0.view(cx)
     }
     fn update(&mut self, msg: ui::Msg, cx: &mut crystal_ui::UpdateCx) -> crystal_ui::Redraw {
-        let redraw = self.0.update(msg, cx);
-        *self.1 = Some(Prompt {
-            request: self.0.request.clone(),
-            area: self.0.area,
-            delay: self.0.delay,
-            allowed: self.0.allowed,
-        });
-        redraw
+        self.0.update(msg, cx)
     }
     fn on_key(
         &mut self,
@@ -91,19 +84,12 @@ impl crystal_ui::App for Capture<'_> {
         key: &crystal_ui::event::KeyEvent,
         cx: &mut crystal_ui::UpdateCx,
     ) -> Option<crystal_ui::Redraw> {
-        let redraw = self.0.on_key(surface, key, cx);
-        *self.1 = Some(Prompt {
-            request: self.0.request.clone(),
-            area: self.0.area,
-            delay: self.0.delay,
-            allowed: self.0.allowed,
-        });
-        redraw
+        self.0.on_key(surface, key, cx)
     }
 }
 
 /// Shows the frozen frame in the editor and returns how it ended.
-pub fn edit(frame: grab::Frame, mode: Mode, keep_locally: bool) -> std::io::Result<Outcome> {
+pub fn edit(frame: grab::Frame, mode: Mode, delivery: Delivery) -> std::io::Result<Outcome> {
     let (windows, scale) = if mode == Mode::PickWindow {
         grab::windows()?
     } else {
@@ -113,17 +99,17 @@ pub fn edit(frame: grab::Frame, mode: Mode, keep_locally: bool) -> std::io::Resu
         (frame.width * 120 / scale).clamp(480, 1600),
         (frame.height * 120 / scale).clamp(360, 1000),
     );
-    let mut editor = Editor::new(frame, mode, windows, scale as f32 / 120.0, keep_locally);
-    let mut outcome = Outcome::Cancelled;
+    let mut editor = Editor::new(frame, mode, windows, scale as f32 / 120.0, delivery);
     crystal_ui::run_with_options(
         SurfaceSpec::toplevel("Screenshot", "crystal.capture", size),
         crystal_ui::RunOptions::default(),
-        EditorRun(&mut editor, &mut outcome),
+        EditorRun(&mut editor),
     )?;
-    Ok(outcome)
+    Ok(editor.outcome)
 }
 
-struct EditorRun<'a>(&'a mut Editor, &'a mut Outcome);
+/// Runs a borrowed editor, so its outcome outlives the window.
+struct EditorRun<'a>(&'a mut Editor);
 
 impl crystal_ui::App for EditorRun<'_> {
     type Msg = ui::Msg;
@@ -144,9 +130,7 @@ impl crystal_ui::App for EditorRun<'_> {
         self.0.view(cx)
     }
     fn update(&mut self, msg: ui::Msg, cx: &mut crystal_ui::UpdateCx) -> crystal_ui::Redraw {
-        let redraw = self.0.update(msg, cx);
-        self.1.clone_from(&self.0.outcome);
-        redraw
+        self.0.update(msg, cx)
     }
     fn on_key(
         &mut self,
@@ -154,9 +138,7 @@ impl crystal_ui::App for EditorRun<'_> {
         key: &crystal_ui::event::KeyEvent,
         cx: &mut crystal_ui::UpdateCx,
     ) -> Option<crystal_ui::Redraw> {
-        let redraw = self.0.on_key(surface, key, cx);
-        self.1.clone_from(&self.0.outcome);
-        redraw
+        self.0.on_key(surface, key, cx)
     }
 }
 
@@ -172,7 +154,7 @@ fn screenshot() -> std::io::Result<()> {
         Area::Window => Mode::PickWindow,
         Area::Region => Mode::PickRegion,
     };
-    edit(frame, mode, true)?;
+    edit(frame, mode, Delivery::Local)?;
     Ok(())
 }
 
