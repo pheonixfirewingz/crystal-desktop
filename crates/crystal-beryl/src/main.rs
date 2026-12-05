@@ -10,14 +10,15 @@ use crystal_ui::widgets::{
     EditResult, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, TextArea,
     TextField, TextStats,
 };
-use crystal_ui::{App, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options};
+use crystal_ui::{
+    App, Breakpoint, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options,
+};
 use library::{
     BerylState, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionTab, default_note_path,
     delete_note, filename, format_date, home_dir, load_scratch, load_session, notes_dir,
-    now_unix_secs, open_note, remove_scratch, rename_note, save_note, save_scratch, save_session,
-    scan_notes, session_dir_path, state_file_path,
+    now_unix_secs, open_note, remove_scratch, rename_note, save_scratch, save_session, scan_notes,
+    session_dir_path, state_file_path, write_atomic,
 };
-use std::cell::Cell;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -28,8 +29,30 @@ const AUTOSAVE: Duration = Duration::from_secs(1);
 /// Longer autosave debounce in Power saver to reduce SSD writes and fsyncs.
 const POWER_SAVER_AUTOSAVE: Duration = Duration::from_secs(5);
 
+// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
+const KEY_W: u32 = 17;
+const KEY_T: u32 = 20;
+const KEY_O: u32 = 24;
+const KEY_S: u32 = 31;
+const KEY_D: u32 = 32;
+const KEY_F: u32 = 33;
+const KEY_G: u32 = 34;
+const KEY_H: u32 = 35;
+const KEY_L: u32 = 38;
+const KEY_B: u32 = 48;
+const KEY_N: u32 = 49;
+const KEY_F2: u32 = 60;
+const KEY_F3: u32 = 61;
+
+struct Paths {
+    notes_dir: PathBuf,
+    default_note: PathBuf,
+    state: PathBuf,
+    session: PathBuf,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusTarget {
+pub(crate) enum FocusTarget {
     Editor,
     SidebarFilter,
     FindQuery,
@@ -38,7 +61,7 @@ pub enum FocusTarget {
 }
 
 #[derive(Clone)]
-pub enum Message {
+pub(crate) enum Message {
     Noop,
     EditorPointer(EditorPointer),
     FilterPointer(EditorPointer),
@@ -70,7 +93,6 @@ pub enum Message {
     ReplaceAll,
     CloseFind,
     StartRename,
-    StartSaveAs,
     StartGoToLine,
     StartDelete,
     ShowInfo,
@@ -87,13 +109,13 @@ impl From<FileChooserMsg> for Message {
     }
 }
 
-pub struct FindState {
-    pub query: TextField,
-    pub replace: TextField,
-    pub show_replace: bool,
-    pub case_sensitive: bool,
-    pub matches: Vec<Range<usize>>,
-    pub active: Option<usize>,
+pub(crate) struct FindState {
+    pub(crate) query: TextField,
+    pub(crate) replace: TextField,
+    pub(crate) show_replace: bool,
+    pub(crate) case_sensitive: bool,
+    pub(crate) matches: Vec<Range<usize>>,
+    pub(crate) active: Option<usize>,
 }
 
 impl FindState {
@@ -109,7 +131,7 @@ impl FindState {
     }
 }
 
-pub enum Overlay {
+pub(crate) enum Overlay {
     Open(Box<FileChooser>),
     Rename(TextField),
     SaveAs(TextField),
@@ -118,16 +140,16 @@ pub enum Overlay {
     Info,
 }
 
-pub struct Tab {
-    pub id: u64,
-    pub title: String,
-    pub path: Option<PathBuf>,
-    pub destination: Option<PathBuf>,
-    pub scratch_id: Option<u64>,
-    pub editor: TextArea,
-    pub cached_stats: (u64, TextStats),
-    pub dirty: bool,
-    pub save_at: Option<Instant>,
+pub(crate) struct Tab {
+    pub(crate) id: u64,
+    pub(crate) title: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) destination: Option<PathBuf>,
+    scratch_id: Option<u64>,
+    pub(crate) editor: TextArea,
+    pub(crate) cached_stats: (u64, TextStats),
+    pub(crate) dirty: bool,
+    save_at: Option<Instant>,
 }
 
 impl Tab {
@@ -185,61 +207,52 @@ impl Tab {
     }
 }
 
-pub struct Beryl {
-    pub tabs: Vec<Tab>,
-    pub active_tab: usize,
-    pub hovered_tab: Option<usize>,
-    pub next_tab_id: u64,
-    pub next_scratch_id: u64,
-    pub persist_session: bool,
-    pub line_numbers: bool,
-    pub notes_dir: PathBuf,
-    pub default_note: PathBuf,
-    pub state_path: PathBuf,
-    pub session_dir: PathBuf,
-    pub state: BerylState,
-    pub notes: Vec<NoteEntry>,
-    pub sidebar_open: bool,
-    pub compact: Cell<bool>,
-    pub sidebar_scroll: f32,
-    pub filter: TextField,
-    pub find: Option<FindState>,
-    pub overlay: Option<Overlay>,
-    pub focus: FocusTarget,
-    pub error: Option<String>,
-    pub focused: bool,
-    pub drag_over: bool,
-    pub no_animations: bool,
-    pub config: Option<(ConfigStore, ConfigWatcher)>,
+pub(crate) struct Beryl {
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active_tab: usize,
+    pub(crate) hovered_tab: Option<usize>,
+    next_tab_id: u64,
+    next_scratch_id: u64,
+    persist_session: bool,
+    pub(crate) line_numbers: bool,
+    notes_dir: PathBuf,
+    default_note: PathBuf,
+    state_path: PathBuf,
+    session_dir: PathBuf,
+    pub(crate) state: BerylState,
+    pub(crate) notes: Vec<NoteEntry>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_scroll: f32,
+    pub(crate) filter: TextField,
+    pub(crate) find: Option<FindState>,
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) focus: FocusTarget,
+    pub(crate) error: Option<String>,
+    focused: bool,
+    pub(crate) drag_over: bool,
+    no_animations: bool,
+    config: Option<(ConfigStore, ConfigWatcher)>,
 }
 
 impl Beryl {
     fn new(explicit_path: Option<PathBuf>) -> io::Result<Self> {
-        let notes_dir = notes_dir();
-        let default_note = default_note_path();
-        let state_path = state_file_path();
-        let session_dir = session_dir_path();
-        let persist_session = explicit_path.is_none();
-        Self::with_paths(
-            explicit_path,
-            notes_dir,
-            default_note,
-            state_path,
-            session_dir,
-            persist_session,
-            true,
-        )
+        let paths = Paths {
+            notes_dir: notes_dir(),
+            default_note: default_note_path(),
+            state: state_file_path(),
+            session: session_dir_path(),
+        };
+        Ok(Self::with_paths(explicit_path, paths)?.with_config())
     }
 
-    fn with_paths(
-        explicit_path: Option<PathBuf>,
-        notes_dir: PathBuf,
-        default_note: PathBuf,
-        state_path: PathBuf,
-        session_dir: PathBuf,
-        persist_session: bool,
-        watch_config: bool,
-    ) -> io::Result<Self> {
+    fn with_paths(explicit_path: Option<PathBuf>, paths: Paths) -> io::Result<Self> {
+        let Paths {
+            notes_dir,
+            default_note,
+            state: state_path,
+            session: session_dir,
+        } = paths;
+        let persist_session = explicit_path.is_none();
         let mut state = BerylState::load(&state_path);
         let line_numbers = true;
         let mut next_tab_id = 1u64;
@@ -304,15 +317,6 @@ impl Beryl {
         }
 
         let notes = scan_tabs_notes(&tabs[active_tab], &notes_dir, &default_note, &state);
-        let config = if watch_config {
-            crystal_config::config_path().ok().and_then(|path| {
-                let (store, _) = ConfigStore::open_resilient(path).ok()?;
-                let watcher = ConfigWatcher::new(store.path()).ok()?;
-                Some((store, watcher))
-            })
-        } else {
-            None
-        };
 
         Ok(Self {
             tabs,
@@ -329,7 +333,6 @@ impl Beryl {
             state,
             notes,
             sidebar_open: false,
-            compact: Cell::new(false),
             sidebar_scroll: 0.0,
             filter: TextField::new(String::new()),
             find: None,
@@ -339,11 +342,20 @@ impl Beryl {
             focused: false,
             drag_over: false,
             no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
-            config,
+            config: None,
         })
     }
 
-    pub fn current_tab(&self) -> &Tab {
+    fn with_config(mut self) -> Self {
+        self.config = crystal_config::config_path().ok().and_then(|path| {
+            let (store, _) = ConfigStore::open_resilient(path).ok()?;
+            let watcher = ConfigWatcher::new(store.path()).ok()?;
+            Some((store, watcher))
+        });
+        self
+    }
+
+    pub(crate) fn current_tab(&self) -> &Tab {
         &self.tabs[self.active_tab]
     }
 
@@ -430,20 +442,26 @@ impl Beryl {
         let _ = self.state.save(&self.state_path);
     }
 
-    fn persist_session_snapshot(&self) {
+    fn persist_session_snapshot(&mut self) {
         if !self.persist_session {
             return;
         }
         let mut session_tabs = Vec::with_capacity(self.tabs.len());
-        for tab in &self.tabs {
+        for tab in &mut self.tabs {
             if let Some(dest) = &tab.destination {
                 session_tabs.push(SessionTab::File(dest.clone()));
             } else if let Some(id) = tab.scratch_id {
-                let empty = tab.editor.with_text(str::is_empty);
-                if !empty {
-                    let _ = tab
-                        .editor
-                        .with_text(|text| save_scratch(&self.session_dir, id, text));
+                if tab.dirty {
+                    let empty = tab.editor.with_text(str::is_empty);
+                    if empty
+                        || tab
+                            .editor
+                            .with_text(|text| save_scratch(&self.session_dir, id, text))
+                            .is_ok()
+                    {
+                        tab.dirty = false;
+                        tab.save_at = None;
+                    }
                 }
                 session_tabs.push(SessionTab::Scratch {
                     id,
@@ -655,7 +673,7 @@ impl Beryl {
         }
     }
 
-    fn save_tab(&mut self, index: usize, explicit: bool) -> bool {
+    fn save_tab_contents(&mut self, index: usize, explicit: bool) -> bool {
         let Some(tab) = self.tabs.get_mut(index) else {
             return true;
         };
@@ -664,7 +682,7 @@ impl Beryl {
             let name = tab.display_name();
             let mut did_save = false;
             if tab.dirty || explicit {
-                let status = tab.editor.with_text(|text| save_note(&dest, text));
+                let status = tab.editor.with_text(|text| write_atomic(&dest, text));
                 if let Err(error) = status {
                     self.error = Some(format!("Could not save {name}: {error}"));
                     return false;
@@ -683,23 +701,37 @@ impl Beryl {
             }
             return true;
         }
-        // Scratch tab: snapshot to session backup silently.
+        // Scratch tab: snapshot to session backup silently when changed.
         if let Some(scratch_id) = tab.scratch_id
             && self.persist_session
+            && (tab.dirty || explicit)
         {
             let _ = tab
                 .editor
                 .with_text(|text| save_scratch(&self.session_dir, scratch_id, text));
             tab.dirty = false;
-            self.persist_session_snapshot();
         }
         true
+    }
+
+    fn save_tab(&mut self, index: usize, explicit: bool) -> bool {
+        let ok = self.save_tab_contents(index, explicit);
+        if ok
+            && self.persist_session
+            && self
+                .tabs
+                .get(index)
+                .is_some_and(|tab| tab.destination.is_none() && tab.scratch_id.is_some())
+        {
+            self.persist_session_snapshot();
+        }
+        ok
     }
 
     fn save_all_tabs(&mut self) -> bool {
         let mut ok = true;
         for idx in 0..self.tabs.len() {
-            if !self.save_tab(idx, false) {
+            if !self.save_tab_contents(idx, false) {
                 ok = false;
             }
         }
@@ -911,7 +943,7 @@ impl Beryl {
                 let status = self
                     .current_tab()
                     .editor
-                    .with_text(|text| save_note(&target, text));
+                    .with_text(|text| write_atomic(&target, text));
                 match status {
                     Ok(()) => {
                         let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
@@ -1130,13 +1162,13 @@ impl App for Beryl {
                 }
             }
             Message::NewTab => {
-                if self.compact.get() {
+                if cx.breakpoint().is_some_and(Breakpoint::is_compact) {
                     self.sidebar_open = false;
                 }
                 self.new_scratch_tab(cx)
             }
             Message::OpenNoteInTab(path) => {
-                if self.compact.get() {
+                if cx.breakpoint().is_some_and(Breakpoint::is_compact) {
                     self.sidebar_open = false;
                 }
                 self.open_file_in_tab(path, cx)
@@ -1262,7 +1294,6 @@ impl App for Beryl {
                 self.set_focus_target(FocusTarget::PromptField, cx);
                 Redraw::View
             }
-            Message::StartSaveAs => self.open_save_as_prompt(cx),
             Message::StartGoToLine => {
                 let (line, _) = self.current_tab().editor.cursor_line_col();
                 let field = TextField::new(line.to_string());
@@ -1369,29 +1400,29 @@ impl App for Beryl {
                     return Some(Redraw::None);
                 }
                 _ => match key.code {
-                    49 | 20 => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
-                    24 => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
-                    17 => {
+                    KEY_N | KEY_T => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
+                    KEY_O => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
+                    KEY_W => {
                         if self.find.is_some() {
                             return Some(self.close_find(cx));
                         }
                         let active = self.active_tab;
                         return Some(self.close_tab(active, true, cx));
                     } // Ctrl+W
-                    31 if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
-                    31 => return Some(self.update(Message::SaveExplicit, cx)), // Ctrl+S
-                    33 => return Some(self.open_find(false, cx)),              // Ctrl+F
-                    35 => return Some(self.open_find(true, cx)),               // Ctrl+H
-                    34 => return Some(self.update(Message::StartGoToLine, cx)), // Ctrl+G
-                    48 => return Some(self.update(Message::ToggleSidebar, cx)), // Ctrl+B
-                    38 => return Some(self.update(Message::ToggleCheckbox, cx)), // Ctrl+L
-                    32 if key.modifiers.shift => {
+                    KEY_S if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
+                    KEY_S => return Some(self.update(Message::SaveExplicit, cx)), // Ctrl+S
+                    KEY_F => return Some(self.open_find(false, cx)),              // Ctrl+F
+                    KEY_H => return Some(self.open_find(true, cx)),               // Ctrl+H
+                    KEY_G => return Some(self.update(Message::StartGoToLine, cx)), // Ctrl+G
+                    KEY_B => return Some(self.update(Message::ToggleSidebar, cx)), // Ctrl+B
+                    KEY_L => return Some(self.update(Message::ToggleCheckbox, cx)), // Ctrl+L
+                    KEY_D if key.modifiers.shift => {
                         self.set_focus_target(FocusTarget::Editor, cx);
                         let stamp = format_date(now_unix_secs());
                         let res = self.current_tab().editor.insert_text(&stamp);
                         return Some(self.edited(res));
                     } // Ctrl+Shift+D
-                    32 => {
+                    KEY_D => {
                         self.set_focus_target(FocusTarget::Editor, cx);
                         let res = self.current_tab().editor.duplicate_line_or_selection();
                         return Some(self.edited(res));
@@ -1401,8 +1432,8 @@ impl App for Beryl {
             }
         } else {
             match key.key {
-                Key::Raw(60) => return Some(self.update(Message::StartRename, cx)), // F2
-                Key::Raw(61) if self.find.is_some() => {
+                Key::Raw(KEY_F2) => return Some(self.update(Message::StartRename, cx)), // F2
+                Key::Raw(KEY_F3) if self.find.is_some() => {
                     return Some(self.step_find(!key.modifiers.shift));
                 } // F3 / Shift+F3
                 Key::Escape => {
@@ -1519,15 +1550,14 @@ mod tests {
     use super::*;
 
     fn test_app(dir: &Path, explicit_path: Option<PathBuf>) -> Beryl {
-        let persist_session = explicit_path.is_none();
         Beryl::with_paths(
             explicit_path,
-            dir.join("Notes"),
-            dir.join("notes.txt"),
-            dir.join("beryl.json"),
-            dir.join("beryl-session"),
-            persist_session,
-            false,
+            Paths {
+                notes_dir: dir.join("Notes"),
+                default_note: dir.join("notes.txt"),
+                state: dir.join("beryl.json"),
+                session: dir.join("beryl-session"),
+            },
         )
         .unwrap()
     }

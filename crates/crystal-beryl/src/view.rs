@@ -20,7 +20,7 @@ use crystal_ui::widgets::{
 
 const SIDEBAR_WIDTH: f32 = 228.0;
 
-pub fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
+fn editor_node(editor: &TextArea, target: FocusTarget) -> Node<Message> {
     match target {
         FocusTarget::Editor => editor.scrolling_node(
             |p: Point| Message::EditorPointer(EditorPointer::Press(p)),
@@ -119,11 +119,10 @@ fn toolbar_icon(
 }
 
 impl Beryl {
-    pub fn build_view(&self, cx: &mut ViewCx<'_, Message>) -> Node<Message> {
+    pub(crate) fn build_view(&self, cx: &mut ViewCx<'_, Message>) -> Node<Message> {
         let breakpoint = cx.breakpoint();
         let viewport = cx.viewport();
         let compact = breakpoint.is_compact();
-        self.compact.set(compact);
 
         let toolbar = self.toolbar(compact);
         let tab_bar = self.tab_bar(breakpoint);
