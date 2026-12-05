@@ -11,6 +11,7 @@ pub struct Rect {
 impl Rect {
     /// The overlap of two rectangles. Edges are summed in 64 bits, since
     /// one side is often a client's (`set_window_geometry`, damage).
+    #[must_use]
     pub fn intersect(self, other: Self) -> Option<Self> {
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);

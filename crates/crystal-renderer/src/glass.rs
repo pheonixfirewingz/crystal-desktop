@@ -136,6 +136,21 @@ pub struct GlassCache {
     lines: RowLines,
 }
 
+impl std::fmt::Debug for GlassCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlassCache")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("small_width", &self.small_width)
+            .field("small_height", &self.small_height)
+            .field("scale", &self.scale)
+            .field("blur_radius", &self.blur_radius)
+            .field("rebuilds", &self.rebuilds)
+            .field("hits", &self.hits)
+            .finish()
+    }
+}
+
 impl GlassCache {
     pub fn clear(&mut self) {
         self.small_pixels.clear();
@@ -318,6 +333,23 @@ pub enum GlassMask<'a> {
     /// 64 alpha steps above it (anti-aliased edges), and fainter pixels
     /// such as soft drop shadows get no backdrop at all.
     Alpha(&'a [u32]),
+}
+
+impl std::fmt::Debug for GlassMask<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rounded { top, bottom } => f
+                .debug_struct("GlassMask::Rounded")
+                .field("top", top)
+                .field("bottom", bottom)
+                .finish(),
+            Self::Corners(radii) => f.debug_tuple("GlassMask::Corners").field(radii).finish(),
+            Self::Alpha(pixels) => f
+                .debug_struct("GlassMask::Alpha")
+                .field("pixels", &pixels.len())
+                .finish(),
+        }
+    }
 }
 
 impl Canvas<'_> {

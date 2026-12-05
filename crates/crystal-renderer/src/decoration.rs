@@ -38,6 +38,7 @@ pub struct DecorationLayout {
 }
 
 impl DecorationLayout {
+    #[must_use]
     pub fn for_window(content: Rect, state: WindowState) -> Self {
         Self::for_window_scaled(content, state, 120)
     }
@@ -45,6 +46,7 @@ impl DecorationLayout {
     /// Server-decoration geometry in physical pixels at `scale_120` (where
     /// `120` is 1.0×, `150` is 1.25×, `180` is 1.5×, `240` is 2.0×).
     /// At `scale_120 == 120`, this is identical to `for_window`.
+    #[must_use]
     pub fn for_window_scaled(content: Rect, state: WindowState, scale_120: u32) -> Self {
         let s = scale_120.max(120);
         let scale_u = |v: u32| {
@@ -91,6 +93,7 @@ impl DecorationLayout {
 
     /// Converts an outer window frame rectangle (including title bar and 1px
     /// border) into the client surface content rectangle.
+    #[must_use]
     pub fn content_for_frame(frame: Rect, state: WindowState) -> Rect {
         if state.fullscreen {
             return frame;
@@ -109,6 +112,7 @@ impl DecorationLayout {
     }
 
     /// Computes the outer frame rectangle for a client surface content rectangle.
+    #[must_use]
     pub fn frame_for_content(content: Rect, state: WindowState) -> Rect {
         if state.fullscreen {
             return content;
@@ -116,6 +120,7 @@ impl DecorationLayout {
         Self::for_window(content, state).frame
     }
 
+    #[must_use]
     pub fn control_at(self, x: i32, y: i32) -> Option<DecorationControl> {
         let contains =
             |r: Rect| x >= r.x && y >= r.y && x < r.x + r.width as i32 && y < r.y + r.height as i32;
@@ -130,6 +135,7 @@ impl DecorationLayout {
         }
     }
 
+    #[must_use]
     pub fn draggable_at(self, x: i32, y: i32) -> bool {
         x >= self.titlebar.x
             && y >= self.titlebar.y

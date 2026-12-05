@@ -26,12 +26,24 @@ pub struct BlurCache {
     pub(crate) lines: glass::RowLines,
 }
 
+impl std::fmt::Debug for BlurCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlurCache")
+            .field("entries", &self.entries.len())
+            .field("hits", &self.hits)
+            .field("partial_updates", &self.partial_updates)
+            .finish()
+    }
+}
+
 impl BlurCache {
+    #[must_use]
     pub fn hits(&self) -> u64 {
         self.hits
     }
 
     /// Glass regions updated only where damage touched them.
+    #[must_use]
     pub fn partial_updates(&self) -> u64 {
         self.partial_updates
     }
@@ -46,6 +58,7 @@ impl BlurCache {
     /// within `region`. Redrawing it from the layers beneath and calling
     /// [`Canvas::glass_backdrop`] with it as the clip gives the same pixels
     /// as recomposing the whole region.
+    #[must_use]
     pub fn live_area(region: Rect, radius: u32, changed: Rect) -> Option<Rect> {
         let (_, reach) = glass::live_grid(radius);
         let grown = Rect {
@@ -59,6 +72,7 @@ impl BlurCache {
 
     /// `rect` within live glass `region`, grown outward to whole blocks of
     /// its reduced-scale grid.
+    #[must_use]
     pub fn align_live(region: Rect, radius: u32, rect: Rect) -> Option<Rect> {
         let (factor, _) = glass::live_grid(radius);
         let inside = rect.intersect(region)?;
@@ -83,6 +97,7 @@ impl BlurCache {
     /// canvas) at `radius` from the cache where damage touches it, instead
     /// of recomposing it whole. True while the cache holds the region's
     /// source as of the last frame.
+    #[must_use]
     pub fn holds_glass(&self, rect: Rect, radius: u32) -> bool {
         self.entries
             .get(&(rect.x, rect.y, rect.width, rect.height, radius))

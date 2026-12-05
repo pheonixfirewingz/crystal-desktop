@@ -37,7 +37,20 @@ pub struct Canvas<'a> {
     pub(crate) damage_overflow: Vec<Rect>,
 }
 
+impl std::fmt::Debug for Canvas<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Canvas")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("clip", &self.clip)
+            .field("opacity", &self.opacity)
+            .field("damage_len", &self.damage().len())
+            .finish()
+    }
+}
+
 impl<'a> Canvas<'a> {
+    #[must_use]
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
         assert_eq!(pixels.len(), width as usize * height as usize);
         Self {

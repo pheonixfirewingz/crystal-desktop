@@ -490,6 +490,16 @@ pub struct SoftwareFont {
     contrast: Option<(u32, u16)>,
 }
 
+impl std::fmt::Debug for SoftwareFont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoftwareFont")
+            .field("has_mono", &self.mono.is_some())
+            .field("fallbacks", &self.fallbacks.len())
+            .field("contrast", &self.contrast)
+            .finish()
+    }
+}
+
 impl SoftwareFont {
     pub fn ui_measure(&self) -> FontMeasure {
         FontMeasure {

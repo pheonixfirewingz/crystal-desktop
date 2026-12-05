@@ -437,6 +437,7 @@ impl Tokens {
     }
 
     /// Color parameters for [`crate::Canvas::glass_tint`].
+    #[must_use]
     pub fn glass_colors(&self, elevation: GlassElevation) -> GlassColors {
         GlassColors {
             glass_hi: self.glass_hi,
@@ -450,6 +451,7 @@ impl Tokens {
 
     /// Solid/dense color parameters for [`crate::Canvas::glass_tint`] when
     /// blur is disabled or a denser fallback surface is requested.
+    #[must_use]
     pub fn glass_strong_colors(&self, elevation: GlassElevation) -> GlassColors {
         GlassColors {
             glass_hi: self.glass_strong,
@@ -582,6 +584,7 @@ fn cool_grey(v: f32) -> [u8; 3] {
 
 /// Geometry, blur, and animation constants shared by the compositor chrome,
 /// the shell, and `crystal-ui`. Adaptive color tokens live in [`Tokens`].
+#[derive(Clone, Copy, Debug)]
 pub struct Theme;
 
 impl Theme {
