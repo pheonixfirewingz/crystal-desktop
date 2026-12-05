@@ -114,12 +114,31 @@ struct Slots {
     running: bool,
 }
 
-/// Clears `Slots::running` when the decode thread exits, including on unwind.
-struct RunningGuard(Arc<Mutex<Slots>>);
+/// Clears `Slots::running` if the decode thread unwinds; disarmed under the
+/// same lock on normal exit so it can never clear a successor worker's flag.
+struct RunningGuard {
+    shared: Arc<Mutex<Slots>>,
+    armed: bool,
+}
+
+impl RunningGuard {
+    fn new(shared: Arc<Mutex<Slots>>) -> Self {
+        Self {
+            shared,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        if let Ok(mut slots) = self.0.lock() {
+        if self.armed
+            && let Ok(mut slots) = self.shared.lock()
+        {
             slots.running = false;
         }
     }
@@ -156,17 +175,21 @@ impl Worker {
         let spawned = std::thread::Builder::new()
             .name("opal-decode".into())
             .spawn(move || {
-                let _guard = RunningGuard(Arc::clone(&shared));
+                let mut guard = RunningGuard::new(Arc::clone(&shared));
                 loop {
                     let next = match shared.lock() {
                         Ok(mut slots) => {
                             let next = slots.request.take();
                             if next.is_none() {
                                 slots.running = false;
+                                guard.disarm();
                             }
                             next
                         }
-                        Err(_) => None,
+                        Err(_) => {
+                            guard.disarm();
+                            None
+                        }
                     };
                     let Some((generation, path)) = next else {
                         break;
