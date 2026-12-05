@@ -128,7 +128,6 @@ impl<Msg> Scrollbar<Msg> {
         constraints.constrain(desired)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         &self,
         canvas: &mut Canvas<'_>,
@@ -207,7 +206,10 @@ pub(crate) fn thumb_rect(
 
 /// Draws a thin pill overlay scrollbar thumb inside `track_rect`, inset from
 /// the trailing edge. Used by both [`Scrollbar`] and [`crate::layout::Scroll`].
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overlay thumb paint receives canvas, track bounds, scale, tokens, and opacity directly"
+)]
 pub(crate) fn paint_overlay_thumb(
     canvas: &mut Canvas<'_>,
     clip_px: crystal_renderer::Rect,

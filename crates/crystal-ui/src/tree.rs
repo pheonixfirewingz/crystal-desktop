@@ -1002,7 +1002,9 @@ impl<Msg> Tree<Msg> {
         if let Some(idx) = existing_idx {
             used_indices.insert(idx);
             let old_children = {
-                let slot = self.nodes[idx].as_mut().unwrap();
+                let slot = self.nodes[idx]
+                    .as_mut()
+                    .expect("reconciled node slot exists");
                 slot.parent = parent_idx;
                 std::mem::take(&mut slot.children)
             };
@@ -1016,7 +1018,9 @@ impl<Msg> Tree<Msg> {
             let children_changed = old_children != new_children;
 
             let (needs_layout, needs_paint, partial_damage, semantics_changed) = {
-                let slot = self.nodes[idx].as_mut().unwrap();
+                let slot = self.nodes[idx]
+                    .as_mut()
+                    .expect("reconciled node slot exists");
                 slot.children = new_children;
 
                 let mut layout_dirty = children_changed || slot.layout != decl.layout;
@@ -1192,7 +1196,10 @@ impl<Msg> Tree<Msg> {
                 );
                 children.push(child_slot);
             }
-            self.nodes[slot_idx].as_mut().unwrap().children = children;
+            self.nodes[slot_idx]
+                .as_mut()
+                .expect("allocated node slot exists")
+                .children = children;
             self.mark_layout_dirty(slot_idx);
             slot_idx
         }

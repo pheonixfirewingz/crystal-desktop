@@ -170,7 +170,10 @@ impl<Msg> Button<Msg> {
         constraints.constrain(Size::new(w, h))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "widget paint borrows disjoint canvas, theme, text, icon, and node state"
+    )]
     pub(crate) fn paint(
         &self,
         canvas: &mut Canvas<'_>,

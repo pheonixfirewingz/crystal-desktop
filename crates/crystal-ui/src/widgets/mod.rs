@@ -316,7 +316,10 @@ impl<Msg> LeafWidget<Msg> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "leaf paint dispatch borrows disjoint canvas, theme, text, icon, and node state"
+    )]
     pub(crate) fn paint(
         &self,
         canvas: &mut Canvas<'_>,
@@ -400,10 +403,16 @@ pub(crate) fn get_or_layout_text<'a>(
             layout,
         });
     }
-    &cached.as_ref().unwrap().layout
+    &cached
+        .as_ref()
+        .expect("cached text was just populated")
+        .layout
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared icon-and-label helper borrows disjoint canvas, text, icon, and cache state"
+)]
 pub(crate) fn paint_icon_and_label(
     canvas: &mut Canvas<'_>,
     inner: Rect,

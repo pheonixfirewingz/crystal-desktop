@@ -319,11 +319,10 @@ pub fn parse_svg_path(d: &str, out: &mut Path) -> Result<(), SvgError> {
         if let Some(next_cmd) = reader.peek_cmd() {
             reader.advance(1);
             cmd = Some(next_cmd);
-        } else if cmd.is_none() {
-            return Err(SvgError::UnexpectedCommand);
         }
-
-        let c = cmd.unwrap();
+        let Some(c) = cmd else {
+            return Err(SvgError::UnexpectedCommand);
+        };
         match c {
             b'M' | b'm' => {
                 let rel = c == b'm';
@@ -468,7 +467,10 @@ pub fn parse_svg_path(d: &str, out: &mut Path) -> Result<(), SvgError> {
 
 /// Converts an SVG elliptical arc into cubic Bézier curves using W3C SVG 1.1
 /// Appendix F.6.5 / F.6.6.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SVG elliptical arc parameterization has seven scalar inputs per the spec"
+)]
 fn arc_to_cubics(
     out: &mut Path,
     start: (f32, f32),
@@ -723,6 +725,16 @@ pub struct IconCache {
     parsed_paths: HashMap<IconName, ParsedSvg>,
     filler: PathFiller,
     mask_scratch: AlphaMask,
+}
+
+impl std::fmt::Debug for IconCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IconCache")
+            .field("entries", &self.index.len())
+            .field("bytes", &self.bytes)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for IconCache {

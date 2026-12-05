@@ -661,6 +661,7 @@ pub fn wallpaper_preview<M>(configured: &str) -> Node<M> {
 
 /// One-level push navigation for compact settings. The host builds the list
 /// when there is no detail and otherwise builds the selected detail only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PushStack<T> {
     detail: Option<T>,
 }

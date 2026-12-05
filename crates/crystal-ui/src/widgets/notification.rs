@@ -65,6 +65,7 @@ pub const IMAGE_SIZE: f32 = 44.0;
 
 /// What a notification offers under its text: action buttons and, while
 /// the user replies, a reply line with Send.
+#[derive(Clone, Debug)]
 pub struct NotificationFooter<Msg> {
     /// `(label, message)`, shown as small buttons in order.
     pub actions: Vec<(String, Msg)>,

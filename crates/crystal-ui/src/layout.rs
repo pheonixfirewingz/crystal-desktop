@@ -931,7 +931,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
     }
 
     let rect_changed = {
-        let node = tree.node_mut(idx).unwrap();
+        let node = tree.node_mut(idx).expect("arranged node exists");
         let changed = node.cached_rect != rect;
         node.prev_rect = Some(node.cached_rect);
         node.cached_rect = rect;
@@ -943,7 +943,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         if !prev_bounds.is_empty() {
             tree.push_damage_rect(prev_bounds);
         }
-        let new_bounds = tree.node(idx).unwrap().paint_bounds();
+        let new_bounds = tree.node(idx).expect("arranged node exists").paint_bounds();
         tree.push_damage_rect(new_bounds);
         if let Some(node) = tree.node_mut(idx) {
             node.dirty.insert(DirtyFlags::PAINT);
@@ -1025,7 +1025,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 };
                 let max_scroll = (content_ext - view_ext).max(0.0);
                 let offset = {
-                    let node = tree.node_mut(idx).unwrap();
+                    let node = tree.node_mut(idx).expect("arranged node exists");
                     node.state.scroll_content_extent = content_ext;
                     node.state.scroll_viewport_extent = view_ext;
                     if props.reveal != node.state.scroll_reveal {
@@ -1068,7 +1068,10 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flex arrangement receives axis, spacing, and alignment parameters directly"
+)]
 fn arrange_flex<Msg: Clone>(
     tree: &mut Tree<Msg>,
     children: &[usize],
@@ -1285,7 +1288,10 @@ fn combine_insets(a: Insets, b: Insets) -> Insets {
 
 /// Paints all nodes intersecting `damage_px`, setting `canvas.set_clip` to
 /// respect damage and `Scroll` viewports.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paint pass borrows disjoint canvas, theme, text, icon, and damage state"
+)]
 pub fn paint_tree<Msg: Clone>(
     tree: &mut Tree<Msg>,
     canvas: &mut Canvas<'_>,
@@ -1306,7 +1312,10 @@ pub fn paint_tree<Msg: Clone>(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive node paint borrows disjoint canvas, theme, text, icon, and clip state"
+)]
 fn paint_node<Msg: Clone>(
     tree: &mut Tree<Msg>,
     idx: usize,
@@ -1447,7 +1456,10 @@ fn paint_node<Msg: Clone>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "press highlight draws directly from canvas, rect, radii, scale, and state"
+)]
 fn paint_press(
     canvas: &mut Canvas<'_>,
     rect_px: crystal_renderer::Rect,
@@ -1559,7 +1571,10 @@ fn paint_press(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scrollbar paint receives geometry, scale, tokens, and scroll state directly"
+)]
 fn paint_scrollbar(
     canvas: &mut Canvas<'_>,
     clip_px: crystal_renderer::Rect,

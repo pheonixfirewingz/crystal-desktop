@@ -36,6 +36,7 @@ pub(super) fn scrim<M>(opacity: f32, close: M) -> Node<M> {
     .semantics(crate::a11y::Semantics::role(crate::a11y::Role::Button).with_label("Dismiss"))
 }
 
+#[derive(Debug)]
 pub struct Tooltip;
 
 impl Tooltip {
@@ -191,6 +192,7 @@ impl Dialog {
 /// optional input (a password [`crate::widgets::TextField`]), and Cancel and
 /// confirm buttons. Clicking outside the card cancels. Stack the node over
 /// the window content.
+#[derive(Debug)]
 pub struct Prompt<M> {
     pub title: String,
     pub message: Option<String>,

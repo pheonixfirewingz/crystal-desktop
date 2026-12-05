@@ -54,7 +54,10 @@ pub trait CustomWidget: Send + Sync + fmt::Debug {
 
     /// Paints into `canvas` within `rect` (logical coordinates); `canvas.clip()`
     /// is already restricted to the active physical damage rectangle.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "widget paint borrows disjoint canvas, theme, text, icon, and node state"
+    )]
     fn paint(
         &self,
         canvas: &mut Canvas<'_>,

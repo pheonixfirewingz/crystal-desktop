@@ -143,6 +143,7 @@ pub fn toggle_tile<Msg>(icon: IconName, label: &str, state: &str, on: bool, msg:
 }
 
 /// What a [`media_card`] shows and sends.
+#[derive(Clone, Debug)]
 pub struct MediaControls<Msg> {
     /// "Title — Artist".
     pub line: String,
