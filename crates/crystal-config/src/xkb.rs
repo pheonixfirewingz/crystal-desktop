@@ -4,6 +4,11 @@
 use crate::ConfigError;
 
 /// Validates a comma-separated list of 1–4 XKB layout codes (e.g. `"us"`, `"de"`, `"us,ru"`).
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] when empty, longer than 128 bytes, listing more
+/// than 4 layouts, or containing non-XKB characters.
 pub fn validate_xkb_layouts(layouts: &str) -> Result<(), ConfigError> {
     if layouts.is_empty() || layouts.len() > 128 {
         return Err(ConfigError::Invalid(
@@ -32,6 +37,11 @@ pub fn validate_xkb_layouts(layouts: &str) -> Result<(), ConfigError> {
 
 /// Validates comma-separated XKB variants aligned with `keyboard_layout`
 /// (empty entries like `",phonetic"` are valid).
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] when longer than 128 bytes, listing more than 4
+/// entries, or containing non-XKB characters.
 pub fn validate_xkb_variants(variants: &str) -> Result<(), ConfigError> {
     if variants.len() > 128 {
         return Err(ConfigError::Invalid(
@@ -61,6 +71,11 @@ pub fn validate_xkb_variants(variants: &str) -> Result<(), ConfigError> {
 }
 
 /// Validates comma-separated XKB options (e.g. `"compose:ralt,grp:alt_shift_toggle"`).
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] when longer than 256 bytes or containing empty or
+/// non-XKB entries.
 pub fn validate_xkb_options(options: &str) -> Result<(), ConfigError> {
     if options.len() > 256 {
         return Err(ConfigError::Invalid(
@@ -85,6 +100,11 @@ pub fn validate_xkb_options(options: &str) -> Result<(), ConfigError> {
 }
 
 /// Validates an optional XKB keyboard model name.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] when longer than 64 bytes or containing non-XKB
+/// characters.
 pub fn validate_xkb_model(model: &str) -> Result<(), ConfigError> {
     if model.len() > 64 {
         return Err(ConfigError::Invalid(

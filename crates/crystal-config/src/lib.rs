@@ -56,21 +56,31 @@ pub use xkb::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Supported `config.json` schema version.
 pub const SCHEMA_VERSION: u64 = 1;
+/// Default glass blur radius in pixels.
 pub const DEFAULT_BLUR: u8 = 28;
+/// Maximum glass blur radius in pixels.
 pub const MAX_BLUR: u8 = 64;
 
 /// Built-in wallpaper presets from `plan/ui_design_spec.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallpaperPreset {
+    /// Bright cool sky gradient (default).
     Aurora,
+    /// Deep navy night gradient.
     Midnight,
+    /// Warm bright twilight gradient.
     Dusk,
+    /// Dark amber ember gradient.
     Ember,
+    /// Bright pale snow gradient.
     Snow,
+    /// Deep violet nebula gradient.
     Nebula,
 }
 
+/// All built-in wallpaper presets in display order.
 pub const WALLPAPER_PRESETS: [WallpaperPreset; 6] = [
     WallpaperPreset::Aurora,
     WallpaperPreset::Midnight,
@@ -81,6 +91,7 @@ pub const WALLPAPER_PRESETS: [WallpaperPreset; 6] = [
 ];
 
 impl WallpaperPreset {
+    /// Serialization key used in `config.json`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Aurora => "aurora",
@@ -107,6 +118,7 @@ impl WallpaperPreset {
         }
     }
 
+    /// Parses a preset name from `config.json`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "aurora" => Some(Self::Aurora),
@@ -120,15 +132,22 @@ impl WallpaperPreset {
     }
 }
 
+/// Validated schema-v1 desktop configuration (`config.json`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    /// Schema version (must equal [`SCHEMA_VERSION`]).
     pub schema_version: u64,
+    /// `"system"` for the adaptive accent, or `"#RRGGBB"`.
     pub accent: String,
+    /// Built-in [`WallpaperPreset`] name or path to a `.png` wallpaper.
     pub wallpaper: String,
     /// Optional time/date/holiday/season wallpaper overrides.
     pub wallpaper_schedule: WallpaperSchedule,
+    /// Glass blur radius in pixels (`0..=MAX_BLUR`).
     pub blur: u8,
+    /// Whether desktop and app animations are enabled.
     pub animations: bool,
+    /// Whether desktop icons snap to a grid.
     pub desktop_snap_to_grid: bool,
     /// Comma-separated XKB layout names (1 to 4 layouts, e.g. `"us"`, `"de"`, `"us,ru"`).
     pub keyboard_layout: String,
@@ -183,10 +202,13 @@ pub const DEFAULT_TASKBAR_PINS: [&str; 4] = [
 /// argument is `%f`). `confirm` asks before a file's first run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunnerSpec {
+    /// Display name shown in Refract and confirmation prompts.
     pub name: String,
     /// Lower-case file extensions without the dot.
     pub extensions: Vec<String>,
+    /// Command and arguments; `%f` is substituted with the file path.
     pub command: Vec<String>,
+    /// Whether to ask the user before a file's first run.
     pub confirm: bool,
 }
 
@@ -215,6 +237,7 @@ impl Default for NotificationSettings {
 }
 
 impl NotificationSettings {
+    /// Banner display duration derived from [`Self::banner_seconds`].
     pub fn banner_time(&self) -> std::time::Duration {
         std::time::Duration::from_secs(u64::from(self.banner_seconds))
     }
@@ -228,6 +251,7 @@ impl NotificationSettings {
         }
     }
 
+    /// Whether notifications from `app` are allowed (not in [`Self::muted_apps`]).
     pub fn allowed(&self, app: &str) -> bool {
         !self
             .muted_apps
@@ -256,6 +280,7 @@ pub enum AssistantLevel {
 }
 
 impl AssistantLevel {
+    /// Serialization key used in `config.json`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OnRequest => "on_request",
@@ -263,6 +288,7 @@ impl AssistantLevel {
         }
     }
 
+    /// Parses an assistant level from `config.json`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "on_request" => Some(Self::OnRequest),
@@ -370,6 +396,7 @@ impl Default for QuickSettings {
     }
 }
 
+/// Minimum backlight percentage allowed in [`QuickSettings::brightness`].
 pub const MIN_BRIGHTNESS: u8 = 5;
 
 impl Default for Config {
@@ -403,18 +430,26 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns the default configuration with a keyboard layout chosen from a
+    /// POSIX locale string (`C`, `POSIX`, and `en_US*` use `"us"`; others use `"gb"`).
     pub fn defaults_for_locale(locale: Option<&str>) -> Self {
         let mut config = Self::default();
         if locale.is_some_and(|locale| {
             locale.eq_ignore_ascii_case("C")
                 || locale.eq_ignore_ascii_case("POSIX")
-                || locale.to_ascii_lowercase().starts_with("en_us")
+                || (locale.len() >= 5 && locale.as_bytes()[..5].eq_ignore_ascii_case(b"en_us"))
         }) {
             config.keyboard_layout = "us".into();
         }
         config
     }
 
+    /// Parses and validates a schema-v1 `config.json` document.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Json`] when `bytes` is not valid JSON, and
+    /// [`ConfigError::Invalid`] when any field breaks the schema.
     pub fn parse(bytes: &[u8]) -> Result<Self, ConfigError> {
         let value: Value = serde_json::from_slice(bytes)?;
         let object = value
@@ -556,6 +591,11 @@ impl Config {
         })
     }
 
+    /// Serializes this configuration as pretty-printed JSON with a trailing newline.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Json`] if serialization fails.
     pub fn to_pretty_json(&self) -> Result<Vec<u8>, ConfigError> {
         let value = json!({
             "schema_version": self.schema_version,
@@ -931,6 +971,7 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
 }
 
 impl Config {
+    /// Looks up a string preference by `key`, returning `default` if unset.
     pub fn preference<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         self.preferences.get(key).map_or(default, String::as_str)
     }
@@ -962,6 +1003,7 @@ impl Config {
         self.preference("show_hidden_files", "off") == "on"
     }
 
+    /// Sets whether Lattice shows hidden dotfiles and dot-directories.
     pub fn set_show_hidden_files(&mut self, show: bool) {
         self.preferences.insert(
             "show_hidden_files".into(),

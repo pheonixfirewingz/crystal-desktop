@@ -375,6 +375,10 @@ impl WallpaperWindow {
     /// Parses a CLI window specification such as `season:autumn`,
     /// `holiday:christmas`, `holiday:christmas:month_until_day_after`,
     /// `date:12-01..12-26`, or `time:20:00..06:00`.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseWindowError`] describing the expected syntax when `spec` is malformed.
     pub fn parse_spec(spec: &str) -> Result<Self, ParseWindowError> {
         let spec = spec.trim();
         let (kind, rest) = spec.split_once(':').ok_or(ParseWindowError(
@@ -433,6 +437,10 @@ impl WallpaperWindow {
 
     /// Parses a user-entered custom date range such as `"Birthday, 07-14"` or
     /// `"Holiday Season, 12-01 to 12-26"` or `"12-01 to 12-26"`.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseWindowError`] when `input` does not contain a valid `MM-DD` date or range.
     pub fn parse_date_dialog(input: &str) -> Result<(String, Self), ParseWindowError> {
         let trimmed = input.trim();
         let (custom_name, range_part) = match trimmed.split_once(',') {
@@ -460,6 +468,10 @@ impl WallpaperWindow {
 
     /// Parses a user-entered custom time range such as `"Night, 20:00 to 06:00"`
     /// or `"20:00 to 06:00"`.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseWindowError`] when `input` does not contain a valid `HH:MM` time range.
     pub fn parse_time_dialog(input: &str) -> Result<(String, Self), ParseWindowError> {
         let trimmed = input.trim();
         let (custom_name, range_part) = match trimmed.split_once(',') {

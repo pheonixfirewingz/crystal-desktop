@@ -127,6 +127,14 @@ fn environment_defaults() -> Config {
     Config::defaults_for_locale(locale.as_deref())
 }
 
+/// Writes `bytes` to `path` atomically: creates a temporary sibling file,
+/// syncs it, renames it into place, and syncs the parent directory. Removes
+/// the temporary file on error.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] when `path` has no parent directory, and
+/// [`ConfigError::Io`] when creating, writing, syncing, or renaming fails.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     let parent = path
         .parent()
@@ -155,11 +163,19 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     result.map_err(ConfigError::Io)
 }
 
+/// Inotify watcher on the configuration file's parent directory.
 pub struct ConfigWatcher {
     watcher: crystal_sys::watch::DirectoryWatcher,
 }
 
 impl ConfigWatcher {
+    /// Starts watching the parent directory of `path`, creating it if needed.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] when `path` has no parent or contains a NUL
+    /// byte, and [`ConfigError::Io`] when creating the directory or inotify
+    /// watch fails.
     pub fn new(path: &Path) -> Result<Self, ConfigError> {
         let parent = path
             .parent()
@@ -171,6 +187,13 @@ impl ConfigWatcher {
         let watcher = crystal_sys::watch::DirectoryWatcher::new(parent)?;
         Ok(Self { watcher })
     }
+
+    /// Drains pending inotify events and reports whether the configuration
+    /// directory changed since the last call.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Io`] when reading the inotify descriptor fails.
     pub fn changed(&mut self) -> Result<bool, ConfigError> {
         Ok(self.watcher.changed()?)
     }
