@@ -29,8 +29,22 @@ use std::time::{Duration, Instant};
 
 const APP_ID: &str = "crystal.quartz";
 
+/// Linux evdev keycodes for Quartz's keyboard shortcuts.
+const KEY_1: u32 = 2;
+const KEY_2: u32 = 3;
+const KEY_3: u32 = 4;
+const KEY_4: u32 = 5;
+const KEY_5: u32 = 6;
+const KEY_6: u32 = 7;
+const KEY_F: u32 = 33;
+const KEY_F5: u32 = 63;
+
+pub(crate) const TEAL_ICON: ColorToken = ColorToken::IconData(0x0022_a8a0);
+pub(crate) const VIOLET_ICON: ColorToken = ColorToken::IconData(0x007b_5cff);
+pub(crate) const AMBER_ICON: ColorToken = ColorToken::IconData(0x00f0_a01c);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
+pub(crate) enum Page {
     Processes,
     Performance,
     AppHistory,
@@ -71,20 +85,19 @@ impl Page {
         }
     }
 
-    pub const fn icon_color(self) -> ColorToken {
+    pub(crate) const fn icon_color(self) -> ColorToken {
         match self {
-            Self::Processes => ColorToken::IconData(0x22a8a0),
+            Self::Processes => TEAL_ICON,
             Self::Performance => ColorToken::Accent,
-            Self::AppHistory => ColorToken::IconData(0x7b5cff),
-            Self::Startup => ColorToken::IconData(0xf0a01c),
-            Self::Details => ColorToken::Text2,
-            Self::Services => ColorToken::Text2,
+            Self::AppHistory => VIOLET_ICON,
+            Self::Startup => AMBER_ICON,
+            Self::Details | Self::Services => ColorToken::Text2,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PerfTarget {
+pub(crate) enum PerfTarget {
     Cpu,
     Memory,
     Disk(usize),
@@ -94,7 +107,7 @@ pub enum PerfTarget {
 }
 
 #[derive(Clone)]
-pub enum Msg {
+pub(crate) enum Msg {
     SelectPage(Page),
     SelectPerf(PerfTarget),
     ToggleLogicalProcessors,
@@ -115,20 +128,20 @@ pub enum Msg {
     RunDialogPointer(EditorPointer),
 }
 
-pub struct Quartz {
-    pub page: Page,
-    pub perf_target: PerfTarget,
-    pub logical_processors: bool,
-    pub sort_column: SortColumn,
-    pub sort_ascending: bool,
-    pub selected_pid: Option<u32>,
-    pub expanded_groups: HashSet<String>,
-    pub speed: UpdateSpeed,
-    pub telemetry: TelemetryState,
-    pub search: TextField,
-    pub search_focused: bool,
-    pub run_dialog: Option<TextField>,
-    pub status_message: Option<String>,
+pub(crate) struct Quartz {
+    pub(crate) page: Page,
+    pub(crate) perf_target: PerfTarget,
+    pub(crate) logical_processors: bool,
+    pub(crate) sort_column: SortColumn,
+    pub(crate) sort_ascending: bool,
+    pub(crate) selected_pid: Option<u32>,
+    pub(crate) expanded_groups: HashSet<String>,
+    pub(crate) speed: UpdateSpeed,
+    pub(crate) telemetry: TelemetryState,
+    pub(crate) search: TextField,
+    pub(crate) search_focused: bool,
+    pub(crate) run_dialog: Option<TextField>,
+    pub(crate) status_message: Option<String>,
     status_expires: Option<Instant>,
     apps: Vec<AppEntry>,
     next_sample: Option<Instant>,
@@ -178,7 +191,7 @@ impl Quartz {
         }
     }
 
-    pub fn search_query(&self) -> String {
+    pub(crate) fn search_query(&self) -> String {
         self.search.with_text(|t| t.trim().to_lowercase())
     }
 
@@ -450,27 +463,25 @@ impl App for Quartz {
             return None;
         }
         if self.run_dialog.is_some() {
-            match key.key {
-                Key::Escape => return Some(self.update(Msg::CloseRunDialog, cx)),
-                Key::Enter => return Some(self.update(Msg::SubmitRunDialog, cx)),
-                _ => {
-                    if let Some(field) = &self.run_dialog {
-                        let res = field.key(key, cx);
-                        return Some(res.redraw());
-                    }
-                }
-            }
+            return match key.key {
+                Key::Escape => Some(self.update(Msg::CloseRunDialog, cx)),
+                Key::Enter => Some(self.update(Msg::SubmitRunDialog, cx)),
+                _ => self
+                    .run_dialog
+                    .as_ref()
+                    .map(|field| field.key(key, cx).redraw()),
+            };
         }
 
         // Ctrl+F focuses search bar
-        if key.modifiers.ctrl && key.code == 33 {
+        if key.modifiers.ctrl && key.code == KEY_F {
             self.search_focused = true;
             self.search.set_focus(true);
             return Some(Redraw::View);
         }
 
         // F5 refreshes telemetry immediately
-        if key.code == 63 {
+        if key.code == KEY_F5 {
             return Some(self.update(Msg::RefreshNow, cx));
         }
 
@@ -493,12 +504,12 @@ impl App for Quartz {
         // Number keys 1..=6 switch tabs when not typing in search
         if !key.modifiers.ctrl {
             let page = match key.code {
-                2 => Some(Page::Processes),
-                3 => Some(Page::Performance),
-                4 => Some(Page::AppHistory),
-                5 => Some(Page::Startup),
-                6 => Some(Page::Details),
-                7 => Some(Page::Services),
+                KEY_1 => Some(Page::Processes),
+                KEY_2 => Some(Page::Performance),
+                KEY_3 => Some(Page::AppHistory),
+                KEY_4 => Some(Page::Startup),
+                KEY_5 => Some(Page::Details),
+                KEY_6 => Some(Page::Services),
                 _ => None,
             };
             if let Some(page) = page {

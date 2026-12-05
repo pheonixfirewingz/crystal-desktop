@@ -11,7 +11,7 @@ use crate::telemetry::{
     format_disk_rate, format_kib, format_kib_pair, format_net_rate, format_uptime, format_watts,
     format_wh, subprocess_label,
 };
-use crate::{Msg, Page, PerfTarget, Quartz};
+use crate::{Msg, Page, PerfTarget, Quartz, TEAL_ICON, VIOLET_ICON};
 use crystal_sys::process::ProcessSignal;
 use crystal_sys::system::ProcessState;
 use crystal_ui::geom::{Insets, Point, Radii};
@@ -25,7 +25,7 @@ use crystal_ui::widgets::{
     Button, Chip, Divider, EditorPointer, Icon, IconButton, Label, LineGraph, Logo, TextField,
 };
 
-pub fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<Msg> {
+pub(crate) fn render(app: &Quartz, viewport_width: f32, compact: bool) -> Node<Msg> {
     let narrow_shell = compact || viewport_width < 760.0;
     let content_width = if narrow_shell {
         viewport_width
@@ -90,7 +90,7 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
                 Icon::new(IconName::Microchip)
                     .with_size(18.0)
                     .with_box_size(24.0)
-                    .with_color(ColorToken::IconData(0x22a8a0)),
+                    .with_color(TEAL_ICON),
             ),
             Node::column(Column::new(vec![
                 Node::label(
@@ -124,7 +124,7 @@ fn sidebar(app: &Quartz, width: f32) -> Node<Msg> {
                                     .with_weight(FontWeight::Semibold)
                                     .with_ellipsis(true),
                             )
-                            .with_color(ColorToken::IconData(0x22a8a0)),
+                            .with_color(TEAL_ICON),
                     ),
                     Node::label(
                         Label::new(format!(
@@ -304,12 +304,7 @@ fn page_content(app: &Quartz, content_width: f32) -> Node<Msg> {
 }
 
 fn status_footer(app: &Quartz, content_width: f32) -> Node<Msg> {
-    let mem = app.telemetry.memory;
-    let mem_pct = if mem.total_kib > 0 {
-        (mem.used_kib as f64 * 100.0 / mem.total_kib as f64).round() as u32
-    } else {
-        0
-    };
+    let mem_pct = memory_percent_u32(app.telemetry.memory);
     let left = if let Some(msg) = &app.status_message {
         Node::label(
             Label::new(msg).with_color(ColorToken::Accent).with_style(
@@ -459,7 +454,12 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .padding(Insets::new(10.0, 14.0, 8.0, 14.0))
         .fill_width();
 
-    let header = table_header(app.sort_column, app.sort_ascending, content_width, false);
+    let header = table_header(
+        app.sort_column,
+        app.sort_ascending,
+        content_width,
+        TableMode::Processes,
+    );
 
     let query = app.search_query();
     let mut groups: Vec<&ProcessGroup> = app
@@ -468,9 +468,9 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .iter()
         .filter(|g| {
             query.is_empty()
-                || g.name.to_lowercase().contains(&query)
+                || contains_query(&g.name, &query)
                 || g.members.iter().any(|m| {
-                    m.pid.to_string().contains(&query) || m.cmdline.to_lowercase().contains(&query)
+                    m.pid.to_string().contains(&query) || contains_query(&m.cmdline, &query)
                 })
         })
         .collect();
@@ -621,19 +621,26 @@ fn format_gpu_kib(kib: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableMode {
+    Processes,
+    Details,
+}
+
 fn table_header(
     active: SortColumn,
     ascending: bool,
     content_width: f32,
-    details_mode: bool,
+    mode: TableMode,
 ) -> Node<Msg> {
+    let details_mode = mode == TableMode::Details;
     let show_status = content_width >= 540.0;
     let show_disk = !details_mode && content_width >= 680.0;
     let show_power = !details_mode && content_width >= 760.0;
     let show_threads = content_width >= 620.0;
     let show_gpu = content_width >= GPU_COLUMN_WIDTH;
 
-    let col = |label: &str, key: SortColumn, width: Option<f32>, align_right: bool| {
+    let col = |label: &str, key: SortColumn, width: Option<f32>, align: TextAlign| {
         let text = if active == key {
             format!("{label} {}", if ascending { "▲" } else { "▼" })
         } else {
@@ -642,11 +649,7 @@ fn table_header(
         let style = TextStyle::caption()
             .with_size(11.5)
             .with_weight(FontWeight::Semibold)
-            .with_align(if align_right {
-                TextAlign::End
-            } else {
-                TextAlign::Start
-            });
+            .with_align(align);
         let node = Node::panel_box(
             PanelBox::new(
                 Node::label(
@@ -671,26 +674,51 @@ fn table_header(
         }
     };
 
-    let mut cols = vec![col("Name", SortColumn::Name, None, false)];
+    let mut cols = vec![col("Name", SortColumn::Name, None, TextAlign::Start)];
     if details_mode {
-        cols.push(col("PID", SortColumn::Pid, Some(68.0), true));
+        cols.push(col("PID", SortColumn::Pid, Some(68.0), TextAlign::End));
     }
     if show_status {
-        cols.push(col("Status", SortColumn::Status, Some(86.0), false));
+        cols.push(col(
+            "Status",
+            SortColumn::Status,
+            Some(86.0),
+            TextAlign::Start,
+        ));
     }
-    cols.push(col("CPU", SortColumn::Cpu, Some(68.0), true));
-    cols.push(col("Memory", SortColumn::Memory, Some(94.0), true));
+    cols.push(col("CPU", SortColumn::Cpu, Some(68.0), TextAlign::End));
+    cols.push(col(
+        "Memory",
+        SortColumn::Memory,
+        Some(94.0),
+        TextAlign::End,
+    ));
     if show_gpu {
-        cols.push(col("GPU memory", SortColumn::GpuMemory, Some(94.0), true));
+        cols.push(col(
+            "GPU memory",
+            SortColumn::GpuMemory,
+            Some(94.0),
+            TextAlign::End,
+        ));
     }
     if show_disk {
-        cols.push(col("Disk", SortColumn::Disk, Some(86.0), true));
+        cols.push(col("Disk", SortColumn::Disk, Some(86.0), TextAlign::End));
     }
     if show_power {
-        cols.push(col("Power", SortColumn::Power, Some(78.0), false));
+        cols.push(col(
+            "Power",
+            SortColumn::Power,
+            Some(78.0),
+            TextAlign::Start,
+        ));
     }
     if show_threads {
-        cols.push(col("Threads", SortColumn::Threads, Some(64.0), true));
+        cols.push(col(
+            "Threads",
+            SortColumn::Threads,
+            Some(64.0),
+            TextAlign::End,
+        ));
     }
 
     Node::row(Row::new(cols).with_gap(6.0).with_align(Align::Center))
@@ -714,16 +742,7 @@ fn process_group_row(
     } else {
         selected_pid == Some(g.primary_pid) || g.members.iter().any(|m| Some(m.pid) == selected_pid)
     };
-    let fg = if selected {
-        ColorToken::OnAccent
-    } else {
-        ColorToken::Text
-    };
-    let fg2 = if selected {
-        ColorToken::OnAccent
-    } else {
-        ColorToken::Text2
-    };
+    let (fg, fg2) = selection_colors(selected);
 
     let chevron = if g.count > 1 {
         Node::panel_box(
@@ -866,16 +885,7 @@ fn subprocess_row(
     let show_threads = content_width >= 620.0;
 
     let selected = selected_pid == Some(p.pid);
-    let fg = if selected {
-        ColorToken::OnAccent
-    } else {
-        ColorToken::Text
-    };
-    let fg2 = if selected {
-        ColorToken::OnAccent
-    } else {
-        ColorToken::Text2
-    };
+    let (fg, fg2) = selection_colors(selected);
 
     let title = subprocess_label(p, group_name);
     let mut cells = vec![
@@ -1019,26 +1029,18 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         "CPU",
         &format!("{:.0}%", t.cpu_percent),
         &cpu_sub,
-        LineGraph::sparkline(t.cpu_history.as_vec(), HISTORY_LEN, ColorToken::Accent),
+        LineGraph::sparkline(t.cpu_history.to_vec(), HISTORY_LEN, ColorToken::Accent),
         app.perf_target == PerfTarget::Cpu,
         Msg::SelectPerf(PerfTarget::Cpu),
     ));
 
     let mem = t.memory;
-    let mem_pct = if mem.total_kib > 0 {
-        (mem.used_kib as f64 * 100.0 / mem.total_kib as f64).round() as u32
-    } else {
-        0
-    };
+    let mem_pct = memory_percent_u32(mem);
     rail_items.push(perf_tile(
         "Memory",
         &format!("{mem_pct}%"),
         &format_kib_pair(mem.used_kib, mem.total_kib),
-        LineGraph::sparkline(
-            t.memory_history.as_vec(),
-            HISTORY_LEN,
-            ColorToken::IconData(0x7b5cff),
-        ),
+        LineGraph::sparkline(t.memory_history.to_vec(), HISTORY_LEN, VIOLET_ICON),
         app.perf_target == PerfTarget::Memory,
         Msg::SelectPerf(PerfTarget::Memory),
     ));
@@ -1052,8 +1054,8 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 format_disk_rate(disk.read_bps),
                 format_disk_rate(disk.write_bps)
             ),
-            LineGraph::sparkline(disk.read_history.as_vec(), HISTORY_LEN, ColorToken::Ok)
-                .with_secondary(disk.write_history.as_vec(), ColorToken::Warn),
+            LineGraph::sparkline(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
+                .with_secondary(disk.write_history.to_vec(), ColorToken::Warn),
             app.perf_target == PerfTarget::Disk(idx),
             Msg::SelectPerf(PerfTarget::Disk(idx)),
         ));
@@ -1069,12 +1071,8 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                 format_net_rate(net.tx_bps),
                 format_net_rate(net.rx_bps)
             ),
-            LineGraph::sparkline(
-                net.rx_history.as_vec(),
-                HISTORY_LEN,
-                ColorToken::IconData(0x22a8a0),
-            )
-            .with_secondary(net.tx_history.as_vec(), ColorToken::Accent),
+            LineGraph::sparkline(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+                .with_secondary(net.tx_history.to_vec(), ColorToken::Accent),
             app.perf_target == PerfTarget::Net(idx),
             Msg::SelectPerf(PerfTarget::Net(idx)),
         ));
@@ -1092,11 +1090,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             &format!("GPU {idx}"),
             &format!("{:.0}%", gpu.utilization_percent),
             &detail,
-            LineGraph::sparkline(
-                gpu.util_history.as_vec(),
-                HISTORY_LEN,
-                ColorToken::IconData(0x22a8a0),
-            ),
+            LineGraph::sparkline(gpu.util_history.to_vec(), HISTORY_LEN, TEAL_ICON),
             app.perf_target == PerfTarget::Gpu(idx),
             Msg::SelectPerf(PerfTarget::Gpu(idx)),
         ));
@@ -1112,7 +1106,7 @@ fn performance_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         "Power",
         &pwr_headline,
         &pwr_sub,
-        LineGraph::sparkline(pwr.history.as_vec(), HISTORY_LEN, ColorToken::Warn),
+        LineGraph::sparkline(pwr.history.to_vec(), HISTORY_LEN, ColorToken::Warn),
         app.perf_target == PerfTarget::Power,
         Msg::SelectPerf(PerfTarget::Power),
     ));
@@ -1189,16 +1183,7 @@ fn perf_tile(
     selected: bool,
     msg: Msg,
 ) -> Node<Msg> {
-    let fg = if selected {
-        ColorToken::OnAccent
-    } else {
-        ColorToken::Text
-    };
-    let fg2 = if selected {
-        ColorToken::OnAccent
-    } else {
-        ColorToken::Text2
-    };
+    let (fg, fg2) = selection_colors(selected);
     Node::panel_box(
         PanelBox::new(
             Node::row(
@@ -1327,7 +1312,7 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
                             ),
                         ]))
                         .fill_width(),
-                        LineGraph::new(hist.as_vec(), HISTORY_LEN, ColorToken::Accent)
+                        LineGraph::new(hist.to_vec(), HISTORY_LEN, ColorToken::Accent)
                             .with_height(64.0)
                             .node()
                             .fill_width(),
@@ -1354,7 +1339,7 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
                     ),
                 ]))
                 .fill_width(),
-                LineGraph::new(t.cpu_history.as_vec(), HISTORY_LEN, ColorToken::Accent)
+                LineGraph::new(t.cpu_history.to_vec(), HISTORY_LEN, ColorToken::Accent)
                     .with_height(200.0)
                     .node()
                     .fill_width(),
@@ -1404,11 +1389,7 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
 
 fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     let mem = app.telemetry.memory;
-    let pct = if mem.total_kib > 0 {
-        (mem.used_kib as f64 * 100.0 / mem.total_kib as f64).round() as u32
-    } else {
-        0
-    };
+    let pct = memory_percent_u32(mem);
     let header = Node::row(
         Row::new(vec![
             Node::label(
@@ -1433,9 +1414,9 @@ fn perf_memory_detail(app: &Quartz) -> Node<Msg> {
     .fill_width();
 
     let graph = LineGraph::new(
-        app.telemetry.memory_history.as_vec(),
+        app.telemetry.memory_history.to_vec(),
         HISTORY_LEN,
-        ColorToken::IconData(0x7b5cff),
+        VIOLET_ICON,
     )
     .with_height(200.0)
     .node()
@@ -1546,8 +1527,8 @@ fn perf_disk_detail(idx: usize, disk: &DiskTelemetry) -> Node<Msg> {
     )
     .fill_width();
 
-    let graph = LineGraph::new(disk.read_history.as_vec(), HISTORY_LEN, ColorToken::Ok)
-        .with_secondary(disk.write_history.as_vec(), ColorToken::Warn)
+    let graph = LineGraph::new(disk.read_history.to_vec(), HISTORY_LEN, ColorToken::Ok)
+        .with_secondary(disk.write_history.to_vec(), ColorToken::Warn)
         .with_height(200.0)
         .node()
         .fill_width();
@@ -1591,15 +1572,11 @@ fn perf_net_detail(net: &NetTelemetry) -> Node<Msg> {
     )
     .fill_width();
 
-    let graph = LineGraph::new(
-        net.rx_history.as_vec(),
-        HISTORY_LEN,
-        ColorToken::IconData(0x22a8a0),
-    )
-    .with_secondary(net.tx_history.as_vec(), ColorToken::Accent)
-    .with_height(200.0)
-    .node()
-    .fill_width();
+    let graph = LineGraph::new(net.rx_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+        .with_secondary(net.tx_history.to_vec(), ColorToken::Accent)
+        .with_height(200.0)
+        .node()
+        .fill_width();
 
     let addrs = if net.addresses.is_empty() {
         "None".into()
@@ -1671,14 +1648,10 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
                 ),
             ]))
             .fill_width(),
-            LineGraph::new(
-                gpu.util_history.as_vec(),
-                HISTORY_LEN,
-                ColorToken::IconData(0x22a8a0),
-            )
-            .with_height(185.0)
-            .node()
-            .fill_width(),
+            LineGraph::new(gpu.util_history.to_vec(), HISTORY_LEN, TEAL_ICON)
+                .with_height(185.0)
+                .node()
+                .fill_width(),
         ])
         .with_gap(4.0),
     )
@@ -1708,14 +1681,10 @@ fn perf_gpu_detail(idx: usize, gpu: &GpuTelemetry) -> Node<Msg> {
                         ),
                     ]))
                     .fill_width(),
-                    LineGraph::new(
-                        gpu.vram_history.as_vec(),
-                        HISTORY_LEN,
-                        ColorToken::IconData(0x7b5cff),
-                    )
-                    .with_height(96.0)
-                    .node()
-                    .fill_width(),
+                    LineGraph::new(gpu.vram_history.to_vec(), HISTORY_LEN, VIOLET_ICON)
+                        .with_height(96.0)
+                        .node()
+                        .fill_width(),
                 ])
                 .with_gap(4.0),
             )
@@ -1832,7 +1801,7 @@ fn perf_power_detail(pwr: &PowerTelemetry) -> Node<Msg> {
                 ),
             ]))
             .fill_width(),
-            LineGraph::new(pwr.history.as_vec(), HISTORY_LEN, ColorToken::Warn)
+            LineGraph::new(pwr.history.to_vec(), HISTORY_LEN, ColorToken::Warn)
                 .with_height(190.0)
                 .node()
                 .fill_width(),
@@ -2004,12 +1973,13 @@ fn app_history_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .telemetry
         .app_history
         .values()
-        .filter(|r| query.is_empty() || r.name.to_lowercase().contains(&query))
+        .filter(|r| query.is_empty() || contains_query(&r.name, &query))
         .collect();
     items.sort_by(|a, b| {
         b.cpu_ticks
             .cmp(&a.cpu_ticks)
             .then_with(|| b.peak_memory_kib.cmp(&a.peak_memory_kib))
+            .then_with(|| a.name.cmp(&b.name))
     });
 
     let top = Node::row(
@@ -2034,13 +2004,13 @@ fn app_history_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     .fill_width();
 
     let mut hcols = vec![
-        header_label("Name", None, false),
-        header_label("CPU time", Some(86.0), true),
-        header_label("Peak mem", Some(96.0), true),
+        header_label("Name", None, TextAlign::Start),
+        header_label("CPU time", Some(86.0), TextAlign::End),
+        header_label("Peak mem", Some(96.0), TextAlign::End),
     ];
     if show_io {
-        hcols.push(header_label("Disk read", Some(90.0), true));
-        hcols.push(header_label("Disk write", Some(90.0), true));
+        hcols.push(header_label("Disk read", Some(90.0), TextAlign::End));
+        hcols.push(header_label("Disk write", Some(90.0), TextAlign::End));
     }
     let header = Node::row(Row::new(hcols).with_gap(8.0))
         .padding(Insets::xy(16.0, 4.0))
@@ -2115,8 +2085,8 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             .iter()
             .filter(|e| {
                 query.is_empty()
-                    || e.name.to_lowercase().contains(&query)
-                    || e.command.to_lowercase().contains(&query)
+                    || contains_query(&e.name, &query)
+                    || contains_query(&e.command, &query)
             })
             .map(|entry| {
                 let status_color = if entry.enabled {
@@ -2180,12 +2150,12 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             })
             .collect();
 
-    let mut hcols = vec![header_label("Name & Command", None, false)];
+    let mut hcols = vec![header_label("Name & Command", None, TextAlign::Start)];
     if show_scope {
-        hcols.push(header_label("Scope", Some(68.0), false));
+        hcols.push(header_label("Scope", Some(68.0), TextAlign::Start));
     }
-    hcols.push(header_label("Status", Some(72.0), false));
-    hcols.push(header_label("Impact", Some(64.0), false));
+    hcols.push(header_label("Status", Some(72.0), TextAlign::Start));
+    hcols.push(header_label("Impact", Some(64.0), TextAlign::Start));
 
     let header = Node::row(Row::new(hcols).with_gap(8.0))
         .padding(Insets::xy(20.0, 8.0))
@@ -2227,14 +2197,19 @@ fn details_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .iter()
         .filter(|p| {
             query.is_empty()
-                || p.name.to_lowercase().contains(&query)
+                || contains_query(&p.name, &query)
                 || p.pid.to_string().contains(&query)
-                || p.cmdline.to_lowercase().contains(&query)
+                || contains_query(&p.cmdline, &query)
         })
         .collect();
     crate::telemetry::sort_process_refs(&mut rows, app.sort_column, app.sort_ascending);
 
-    let header = table_header(app.sort_column, app.sort_ascending, content_width, true);
+    let header = table_header(
+        app.sort_column,
+        app.sort_ascending,
+        content_width,
+        TableMode::Details,
+    );
 
     let list: Vec<Node<Msg>> = if rows.is_empty() {
         vec![empty_hint("No processes match the current filter.")]
@@ -2324,12 +2299,16 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
     let show_desc = content_width >= 540.0;
     let query = app.search_query();
     let mut hcols = vec![
-        header_label("Service", if show_desc { Some(200.0) } else { None }, false),
-        header_label("Scope", Some(64.0), false),
-        header_label("Status", Some(96.0), false),
+        header_label(
+            "Service",
+            if show_desc { Some(200.0) } else { None },
+            TextAlign::Start,
+        ),
+        header_label("Scope", Some(64.0), TextAlign::Start),
+        header_label("Status", Some(96.0), TextAlign::Start),
     ];
     if show_desc {
-        hcols.push(header_label("Description", None, false));
+        hcols.push(header_label("Description", None, TextAlign::Start));
     }
     let header = Node::row(Row::new(hcols).with_gap(8.0))
         .padding(Insets::xy(16.0, 6.0))
@@ -2341,8 +2320,8 @@ fn services_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .iter()
         .filter(|s| {
             query.is_empty()
-                || s.name.to_lowercase().contains(&query)
-                || s.description.to_lowercase().contains(&query)
+                || contains_query(&s.name, &query)
+                || contains_query(&s.description, &query)
         })
         .collect();
 
@@ -2533,17 +2512,46 @@ fn tabular_cell(text: String, color: ColorToken, width: f32) -> Node<Msg> {
     .width_px(width)
 }
 
-fn header_label(text: &str, width: Option<f32>, align_right: bool) -> Node<Msg> {
+fn memory_percent_u32(mem: crystal_sys::system::DetailedMemory) -> u32 {
+    if mem.total_kib > 0 {
+        (mem.used_kib as f64 * 100.0 / mem.total_kib as f64).round() as u32
+    } else {
+        0
+    }
+}
+
+fn selection_colors(selected: bool) -> (ColorToken, ColorToken) {
+    if selected {
+        (ColorToken::OnAccent, ColorToken::OnAccent)
+    } else {
+        (ColorToken::Text, ColorToken::Text2)
+    }
+}
+
+/// Case-insensitive substring match against an already-lowercased `query`,
+/// avoiding per-row `String` allocations on the common ASCII path.
+fn contains_query(haystack: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if query.is_ascii() && haystack.is_ascii() {
+        let needle = query.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(query)
+    }
+}
+
+fn header_label(text: &str, width: Option<f32>, align: TextAlign) -> Node<Msg> {
     let node = Node::label(
         Label::new(text).secondary().with_style(
             TextStyle::caption()
                 .with_size(11.5)
                 .with_weight(FontWeight::Semibold)
-                .with_align(if align_right {
-                    TextAlign::End
-                } else {
-                    TextAlign::Start
-                }),
+                .with_align(align),
         ),
     );
     match width {
