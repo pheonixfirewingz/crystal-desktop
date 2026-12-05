@@ -139,36 +139,56 @@ pub mod fs {
 
     pub fn read_as_user(
         path: &std::path::Path,
-        uid: u32,
-        gid: u32,
+        user: &crate::session::User,
         max: u64,
     ) -> std::io::Result<Vec<u8>> {
         use super::ffi;
         use std::io::{Error, ErrorKind, Read};
         use std::os::unix::fs::OpenOptionsExt;
-        // Open with the user's filesystem identity so the kernel applies
-        // their permissions to every path component and symbolic link.
+        let refuse = |why: &str| Error::new(ErrorKind::PermissionDenied, why.to_owned());
+        // Look the path up with the caller's identity first: a FUSE mount
+        // refuses other users (root included) before asking its server, so
+        // a server the user runs cannot stall this lookup. FIFOs and devices
+        // are refused here before anything opens them.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        // Then open with the user's filesystem identity and groups so the
+        // kernel applies their permissions to every path component and
+        // symbolic link. Raw setgroups changes only this thread.
+        let saved_groups = ffi::getgroups()?;
+        let swap_groups = saved_groups != user.groups;
+        if swap_groups {
+            // SAFETY: changes only this thread's groups; restored below.
+            unsafe { ffi::setgroups(&user.groups) }
+                .map_err(|_| refuse("cannot take the user's groups"))?;
+        }
         // SAFETY: setfsgid/setfsuid only change this thread's credentials,
         // and both are restored before returning.
-        let (old_gid, old_uid) = unsafe { (ffi::setfsgid(gid), ffi::setfsuid(uid)) };
+        let (old_gid, old_uid) = unsafe { (ffi::setfsgid(user.gid), ffi::setfsuid(user.uid)) };
         // SAFETY: as above; u32::MAX only reports the current value.
-        let switched = unsafe { ffi::setfsgid(u32::MAX) == gid && ffi::setfsuid(u32::MAX) == uid };
+        let switched =
+            unsafe { ffi::setfsgid(u32::MAX) == user.gid && ffi::setfsuid(u32::MAX) == user.uid };
         let opened = if switched {
-            // O_NONBLOCK: opening a FIFO or device must not stall the caller.
+            // O_NONBLOCK: a path swapped to a FIFO since the lookup must
+            // not stall the caller either.
             std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(ffi::O_NONBLOCK | ffi::O_NOCTTY)
                 .open(path)
         } else {
-            Err(Error::new(
-                ErrorKind::PermissionDenied,
-                "cannot switch to the user",
-            ))
+            Err(refuse("cannot switch to the user"))
         };
         // SAFETY: restores the identity saved above.
         unsafe {
             ffi::setfsuid(old_uid);
             ffi::setfsgid(old_gid);
+        }
+        if swap_groups {
+            // SAFETY: restores this thread's groups. Root dropping back to
+            // its own list cannot fail; carrying on with the wrong groups
+            // would be worse than stopping.
+            unsafe { ffi::setgroups(&saved_groups) }.expect("restore supplementary groups");
         }
         let file = opened?;
         let meta = file.metadata()?;
@@ -1788,20 +1808,25 @@ mod directory_watcher_tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let meta = std::fs::metadata(&base).unwrap();
-        let (uid, gid) = (meta.uid(), meta.gid());
+        let me = crate::session::User {
+            name: String::new(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            gecos: String::new(),
+            home: base.clone(),
+            shell: std::path::PathBuf::new(),
+            groups: super::ffi::getgroups().unwrap(),
+        };
         let file = base.join("file");
         std::fs::write(&file, b"hello").unwrap();
-        assert_eq!(
-            super::fs::read_as_user(&file, uid, gid, 5).unwrap(),
-            b"hello"
-        );
-        assert!(super::fs::read_as_user(&file, uid, gid, 4).is_err());
-        assert!(super::fs::read_as_user(&base, uid, gid, 5).is_err());
+        assert_eq!(super::fs::read_as_user(&file, &me, 5).unwrap(), b"hello");
+        assert!(super::fs::read_as_user(&file, &me, 4).is_err());
+        assert!(super::fs::read_as_user(&base, &me, 5).is_err());
         let fifo = base.join("fifo");
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         if made.is_ok_and(|status| status.success()) {
             // Would hang forever without O_NONBLOCK: no writer ever opens it.
-            assert!(super::fs::read_as_user(&fifo, uid, gid, 5).is_err());
+            assert!(super::fs::read_as_user(&fifo, &me, 5).is_err());
         }
         // The thread's identity is back to normal afterwards.
         std::fs::write(base.join("after"), b"x").unwrap();
@@ -1824,17 +1849,40 @@ mod directory_watcher_tests {
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let user = |uid, groups: Vec<u32>| crate::session::User {
+            name: String::new(),
+            uid,
+            gid: uid,
+            gecos: String::new(),
+            home: base.clone(),
+            shell: std::path::PathBuf::new(),
+            groups,
+        };
+        let nobody = user(65534, vec![65534]);
+        let root_groups = super::ffi::getgroups().unwrap();
         // nobody may not read root's 0600 file, directly or through a link.
-        assert!(super::fs::read_as_user(&secret, 65534, 65534, 64).is_err());
-        assert!(super::fs::read_as_user(&link, 65534, 65534, 64).is_err());
-        // Root's own access is back afterwards.
-        assert_eq!(super::fs::read_as_user(&link, 0, 0, 64).unwrap(), b"secret");
+        assert!(super::fs::read_as_user(&secret, &nobody, 64).is_err());
+        assert!(super::fs::read_as_user(&link, &nobody, 64).is_err());
+        // Group bits follow the user's groups, not the caller's.
+        let group = base.join("group");
+        std::fs::write(&group, b"group").unwrap();
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::chown(&group, Some(0), Some(0)).unwrap();
+        assert!(super::fs::read_as_user(&group, &nobody, 64).is_err());
+        std::os::unix::fs::chown(&group, Some(0), Some(4242)).unwrap();
+        let member = user(65534, vec![65534, 4242]);
+        assert_eq!(
+            super::fs::read_as_user(&group, &member, 64).unwrap(),
+            b"group"
+        );
+        // Root's own access and groups are back afterwards.
+        assert_eq!(super::ffi::getgroups().unwrap(), root_groups);
         assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
         let public = base.join("public");
         std::fs::write(&public, b"public").unwrap();
         std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            super::fs::read_as_user(&public, 65534, 65534, 64).unwrap(),
+            super::fs::read_as_user(&public, &nobody, 64).unwrap(),
             b"public"
         );
         std::fs::remove_dir_all(base).unwrap();

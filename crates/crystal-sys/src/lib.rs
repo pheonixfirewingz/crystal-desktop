@@ -108,18 +108,19 @@ pub mod fs {
         crate::platform::fs::chown(path, uid, gid)
     }
 
-    /// Reads a regular file of at most `max` bytes as user `uid`/`gid` would
-    /// be allowed to: a root process opening a path a user controls gets no
-    /// more than that user could read (no symbolic links to root's files).
-    /// FIFOs and devices are refused without blocking. Changes only the
-    /// calling thread's filesystem identity, and restores it.
+    /// Reads a regular file of at most `max` bytes as `user` (uid, gid, and
+    /// supplementary groups) would be allowed to: a root process opening a
+    /// path a user controls gets no more than that user could read (no
+    /// symbolic links to root's files). The path is looked up with the
+    /// caller's identity first, so FIFOs, devices, and a FUSE mount the user
+    /// serves are refused without blocking. Changes only the calling
+    /// thread's credentials, and restores them.
     pub fn read_as_user(
         path: &std::path::Path,
-        uid: u32,
-        gid: u32,
+        user: &crate::session::User,
         max: u64,
     ) -> std::io::Result<Vec<u8>> {
-        crate::platform::fs::read_as_user(path, uid, gid, max)
+        crate::platform::fs::read_as_user(path, user, max)
     }
 
     /// Checks that `path` is a root-owned install: an absolute path whose
@@ -2279,7 +2280,8 @@ mod parity {
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
             let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
-            let _: fn(&Path, u32, u32, u64) -> io::Result<Vec<u8>> = b::fs::read_as_user;
+            let _: fn(&Path, &crate::session::User, u64) -> io::Result<Vec<u8>> =
+                b::fs::read_as_user;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
             let _: fn(crate::fd::BorrowedFd<'_>) -> io::Result<std::path::PathBuf> = b::fs::fd_path;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;

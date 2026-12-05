@@ -256,12 +256,15 @@ impl Daemon {
         let generation = self.avatar_gen;
         let mut next = Vec::with_capacity(people.len());
         for (index, person) in people.iter().enumerate() {
-            let owner = session::user(&person.user).ok();
-            let staged = person
-                .avatar
-                .as_deref()
-                .zip(owner.as_ref())
-                .and_then(|(source, owner)| read_png_bytes(source, owner, MAX_AVATAR_BYTES))
+            // Newest picture the user can read; an unreadable or broken
+            // newer one falls back to the next.
+            let staged = session::user(&person.user)
+                .ok()
+                .and_then(|owner| {
+                    crystal_config::avatar_candidates(&person.user, Some(&owner.home))
+                        .iter()
+                        .find_map(|source| read_png_bytes(source, &owner, MAX_AVATAR_BYTES))
+                })
                 .and_then(|bytes| {
                     let dest = Path::new(config::SOCKET_DIR)
                         .join(format!("avatar-{generation}-{index}.png"));
@@ -302,8 +305,7 @@ impl Daemon {
             .as_ref()
             .and_then(|record| {
                 let path = record.home.join(".config/crystal/config.json");
-                crystal_sys::fs::read_as_user(&path, record.uid, record.gid, MAX_USER_CONFIG_BYTES)
-                    .ok()
+                crystal_sys::fs::read_as_user(&path, record, MAX_USER_CONFIG_BYTES).ok()
             })
             .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
             .unwrap_or_default();
@@ -1139,7 +1141,7 @@ impl Daemon {
 /// with only `owner`'s access rights (a symbolic link to a file `owner`
 /// cannot read is refused) and without blocking on a FIFO.
 fn read_png_bytes(source: &Path, owner: &User, max_bytes: u64) -> Option<Vec<u8>> {
-    let bytes = crystal_sys::fs::read_as_user(source, owner.uid, owner.gid, max_bytes).ok()?;
+    let bytes = crystal_sys::fs::read_as_user(source, owner, max_bytes).ok()?;
     png_bytes(bytes, max_bytes)
 }
 

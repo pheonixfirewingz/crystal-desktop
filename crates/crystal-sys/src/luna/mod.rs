@@ -101,11 +101,10 @@ pub mod fs {
 
     pub fn read_as_user(
         path: &std::path::Path,
-        uid: u32,
-        gid: u32,
+        user: &crate::session::User,
         max: u64,
     ) -> std::io::Result<Vec<u8>> {
-        luna_gap!("open a file with another user's access rights (setfsuid) without blocking")
+        luna_gap!("open a file with another user's access rights and groups without blocking")
     }
 
     pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {

@@ -23,6 +23,14 @@ pub fn avatar_path(user: &str, home: Option<&Path>) -> Option<PathBuf> {
     avatar_path_in(user, home, Path::new(ACCOUNTS_SERVICE_ROOT))
 }
 
+/// Every regular file that could be `user`'s picture, newest first, found
+/// without opening any of them (opening a FIFO would block). A reader that
+/// must not trust the paths, such as the root greeter daemon, opens them
+/// itself and falls back down the list.
+pub fn avatar_candidates(user: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    avatar_candidates_in(user, home, Path::new(ACCOUNTS_SERVICE_ROOT))
+}
+
 /// Returns the current session user's profile picture path, or `None` when
 /// `CRYSTAL_DETERMINISTIC` is set (so acceptance goldens never depend on the
 /// host user's picture).
@@ -74,6 +82,13 @@ fn valid_account_name(user: &str) -> bool {
 }
 
 fn avatar_path_in(user: &str, home: Option<&Path>, accounts_root: &Path) -> Option<PathBuf> {
+    // Stat says each is a regular file, so the open does not block.
+    avatar_candidates_in(user, home, accounts_root)
+        .into_iter()
+        .find(|path| std::fs::File::open(path).is_ok())
+}
+
+fn avatar_candidates_in(user: &str, home: Option<&Path>, accounts_root: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(4);
     if let Some(home) = home {
         candidates.push(home.join(".face"));
@@ -89,36 +104,22 @@ fn avatar_path_in(user: &str, home: Option<&Path>, accounts_root: &Path) -> Opti
         candidates.push(accounts_root.join("icons").join(user));
     }
 
-    let mut seen = Vec::with_capacity(candidates.len());
-    let mut best: Option<(PathBuf, Option<SystemTime>)> = None;
+    let mut found: Vec<(PathBuf, Option<SystemTime>)> = Vec::with_capacity(candidates.len());
     for path in candidates {
-        if seen.iter().any(|existing| existing == &path) {
+        if found.iter().any(|(existing, _)| existing == &path) {
             continue;
         }
-        seen.push(path.clone());
-        // Only stat: opening a FIFO here would block. Readers open the
-        // chosen path themselves (the greeter daemon as the user, without
-        // blocking).
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let modified = meta.modified().ok();
-        let replace = match &best {
-            None => true,
-            Some((_, best_time)) => match (modified, *best_time) {
-                (Some(t), Some(b)) => t > b,
-                (Some(_), None) => true,
-                _ => false,
-            },
-        };
-        if replace {
-            best = Some((path, modified));
+        if meta.is_file() {
+            found.push((path, meta.modified().ok()));
         }
     }
-    best.map(|(path, _)| path)
+    // Newest first; a stable sort keeps the listed order for ties, and
+    // files without a time go last.
+    found.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+    found.into_iter().map(|(path, _)| path).collect()
 }
 
 #[cfg(test)]
@@ -210,6 +211,30 @@ SystemAccount=false
         std::fs::write(&svc_icon, b"png5").unwrap();
         assert_eq!(avatar_path_in("alice", Some(&home), &acct), Some(svc_icon));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_newer_face_falls_back() {
+        let root = temp_dir("unreadable");
+        let home = root.join("home");
+        let acct = root.join("accounts");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(acct.join("icons")).unwrap();
+        let svc_icon = acct.join("icons/alice");
+        std::fs::write(&svc_icon, b"png").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let face = home.join(".face");
+        std::fs::write(&face, b"png2").unwrap();
+        crystal_sys::fs::set_mode(&face, 0o000).unwrap();
+        assert_eq!(
+            avatar_candidates_in("alice", Some(&home), &acct),
+            vec![face.clone(), svc_icon.clone()]
+        );
+        // Root can open anything, so the fallback shows only for others.
+        if std::fs::File::open(&face).is_err() {
+            assert_eq!(avatar_path_in("alice", Some(&home), &acct), Some(svc_icon));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
