@@ -451,17 +451,14 @@ impl Beryl {
             if let Some(dest) = &tab.destination {
                 session_tabs.push(SessionTab::File(dest.clone()));
             } else if let Some(id) = tab.scratch_id {
-                if tab.dirty {
-                    let empty = tab.editor.with_text(str::is_empty);
-                    if empty
-                        || tab
-                            .editor
-                            .with_text(|text| save_scratch(&self.session_dir, id, text))
-                            .is_ok()
-                    {
-                        tab.dirty = false;
-                        tab.save_at = None;
-                    }
+                if tab.dirty
+                    && tab
+                        .editor
+                        .with_text(|text| save_scratch(&self.session_dir, id, text))
+                        .is_ok()
+                {
+                    tab.dirty = false;
+                    tab.save_at = None;
                 }
                 session_tabs.push(SessionTab::Scratch {
                     id,
@@ -706,9 +703,14 @@ impl Beryl {
             && self.persist_session
             && (tab.dirty || explicit)
         {
-            let _ = tab
+            if let Err(error) = tab
                 .editor
-                .with_text(|text| save_scratch(&self.session_dir, scratch_id, text));
+                .with_text(|text| save_scratch(&self.session_dir, scratch_id, text))
+            {
+                let name = tab.display_name();
+                self.error = Some(format!("Could not save {name}: {error}"));
+                return false;
+            }
             tab.dirty = false;
         }
         true
