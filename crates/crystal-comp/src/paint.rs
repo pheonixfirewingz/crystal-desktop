@@ -201,7 +201,7 @@ impl Painter<'_> {
     pub fn glass_from_cache(&mut self, rect: Rect, mask: Mask<'_>, cache: &mut GlassCache) {
         match self {
             Self::Software(canvas) => {
-                canvas.glass_backdrop_from_cache(rect, mask.software(), cache)
+                canvas.glass_backdrop_from_cache(rect, mask.software(), cache);
             }
             Self::Gpu(gpu) => gpu.glass_from_cache(rect, mask),
         }

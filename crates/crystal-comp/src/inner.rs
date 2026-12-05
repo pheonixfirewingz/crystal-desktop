@@ -1524,7 +1524,7 @@ impl InnerServer {
         self.bell
             .compositor
             .as_ref()
-            .is_some_and(|waker| waker.drain())
+            .is_some_and(crystal_sys::poll::Waker::drain)
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -2907,7 +2907,7 @@ impl InnerServer {
                         // Clicking outside the open panel dismisses it, except
                         // for modal dialogs which must be explicitly dismissed.
                         None if pressed && hub.active_panel != Some(protocol::PANEL_MODAL) => {
-                            close_panel(&mut hub)
+                            close_panel(&mut hub);
                         }
                         None => {}
                     }
@@ -3215,7 +3215,7 @@ impl InnerServer {
                                     );
                                 }
                                 DecorationControl::Close => {
-                                    queue_input(&mut hub, client, RoutedInput::Close { surface })
+                                    queue_input(&mut hub, client, RoutedInput::Close { surface });
                                 }
                             }
                         }
@@ -6591,7 +6591,7 @@ fn dispatch(
                             .any(|object| matches!(object, Object::A11yProvider)) =>
                 {
                     connection.register_fd_event(id, a11y::wire::PROVIDER_REQ_SNAPSHOT, 1);
-                    with_a11y(context, |hub, client| hub.provider_bound(client));
+                    with_a11y(context, super::a11y::A11yHub::provider_bound);
                     Object::A11yProvider
                 }
                 (GLOBAL_A11Y_CONSUMER, "crystal_a11y_consumer_v1")
@@ -9040,7 +9040,7 @@ fn dispatch(
                     sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 }
                 protocol::SHELL_REQ_CLOSE => {
-                    queue_input(&mut input, client, RoutedInput::Close { surface })
+                    queue_input(&mut input, client, RoutedInput::Close { surface });
                 }
                 protocol::SHELL_REQ_MOVE_TO_WORKSPACE => {
                     let target = reader.uint()?.min(u32::from(wm::MAX_WORKSPACE)) as u8;
@@ -9258,7 +9258,7 @@ fn dispatch(
         | Object::ColorFeedback { .. }
         | Object::ColorParams(_)
         | Object::ImageDescription { .. } => {
-            color_management::dispatch(connection, objects, message, context)?
+            color_management::dispatch(connection, objects, message, context)?;
         }
         Object::TextInputManager
         | Object::TextInput(_)
@@ -9268,7 +9268,7 @@ fn dispatch(
         | Object::InputMethodGrab { .. }
         | Object::VirtualKeyboardManager
         | Object::VirtualKeyboard { .. } => {
-            input_method::dispatch(connection, objects, message, context)?
+            input_method::dispatch(connection, objects, message, context)?;
         }
         Object::FractionalScaleManager
         | Object::FractionalScale { .. }
@@ -10373,7 +10373,7 @@ fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
     }
     drop((hub, surfaces));
     with_a11y(context, |a11y, client| {
-        a11y.window_gone(client, surface, true)
+        a11y.window_gone(client, surface, true);
     });
     retire_dmabuf(context, surface, None);
     // An unmapped toplevel is detached from a toplevel drag.
@@ -13702,7 +13702,7 @@ fn dispatch_a11y_provider(
         PROVIDER_REQ_DESTROY => {
             objects.remove(&id);
             connection.unregister_interface(id);
-            with_a11y(context, |hub, client| hub.provider_destroyed(client));
+            with_a11y(context, super::a11y::A11yHub::provider_destroyed);
         }
         PROVIDER_REQ_SNAPSHOT => {
             let serial = reader.uint()?;
@@ -13780,7 +13780,7 @@ fn dispatch_a11y_provider(
                 return Err(protocol_error("a11y set_private names no wl_surface"));
             }
             with_a11y(context, |hub, client| {
-                hub.provider_set_private(client, surface)
+                hub.provider_set_private(client, surface);
             });
         }
         PROVIDER_REQ_PERFORMED => {
@@ -13843,7 +13843,7 @@ fn dispatch_a11y_consumer(
             ));
         }
         context.a11y.hello = true;
-        with_a11y(context, |hub, client| hub.consumer_hello(client));
+        with_a11y(context, super::a11y::A11yHub::consumer_hello);
         return Ok(());
     }
     if !context.a11y.hello {
@@ -13933,7 +13933,7 @@ fn send_a11y_state(
     }
     if let Some(provider) = provider {
         let (subscriptions, events) =
-            with_a11y(context, |hub, client| hub.take_provider_events(client));
+            with_a11y(context, super::a11y::A11yHub::take_provider_events);
         let alive = |surface: &u32| matches!(objects.get(surface), Some(Object::Surface { .. }));
         for (surface, on) in subscriptions {
             if alive(&surface) {

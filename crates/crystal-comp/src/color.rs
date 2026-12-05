@@ -217,7 +217,7 @@ mod tests {
         let timeout = controller
             .timeout()
             .expect("a custom schedule changes daily");
-        assert!(timeout <= Duration::from_secs(24 * 3600));
+        assert!(timeout <= Duration::from_hours(24));
     }
 
     #[test]

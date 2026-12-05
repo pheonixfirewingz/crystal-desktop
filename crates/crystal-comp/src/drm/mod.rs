@@ -110,7 +110,7 @@ impl Default for DrmOptions {
     fn default() -> Self {
         Self {
             device: None,
-            idle_blank: Some(Duration::from_secs(300)),
+            idle_blank: Some(Duration::from_mins(5)),
             renderer: RendererChoice::Auto,
             seamless_exit: false,
         }
@@ -452,7 +452,7 @@ impl DrmBackend {
         let cursor = card
             .create_cursor()
             .inspect_err(|error| {
-                eprintln!("crystal-drm: no cursor plane ({error}); drawing the pointer")
+                eprintln!("crystal-drm: no cursor plane ({error}); drawing the pointer");
             })
             .ok();
         console.enter_graphics()?;

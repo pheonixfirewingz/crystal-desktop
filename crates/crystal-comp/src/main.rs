@@ -299,13 +299,13 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             }
             "--acceptance-drag" => options.acceptance_drag = true,
             "--input-script" => {
-                options.input_script = Some(PathBuf::from(value("--input-script")?))
+                options.input_script = Some(PathBuf::from(value("--input-script")?));
             }
             "--log-host-pings" => options.log_host_pings = true,
             "--insecure-dev-consumers" => options.insecure_dev_consumers = true,
             "--floating" => options.floating = true,
             "--exit-delay-ms" => {
-                options.exit_delay = Some(Duration::from_millis(value("--exit-delay-ms")?.parse()?))
+                options.exit_delay = Some(Duration::from_millis(value("--exit-delay-ms")?.parse()?));
             }
             "--maximize-debug-app" => options.maximize_debug_app = true,
             "--unfocus-debug-app" => options.unfocus_debug_app = true,
@@ -1207,7 +1207,7 @@ impl InputScript {
                     }
                 }
                 ScriptStep::Button(button, pressed) => {
-                    send(InputEvent::PointerButton { button, pressed })
+                    send(InputEvent::PointerButton { button, pressed });
                 }
                 ScriptStep::Key(key, pressed) => send(InputEvent::Key { key, pressed }),
                 ScriptStep::Capture(path) => {
@@ -2430,7 +2430,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         fds.extend(
             xwayland
                 .iter()
-                .flat_map(|xwayland| xwayland.wait_fds())
+                .flat_map(crystal_comp::xwayland::Xwayland::wait_fds)
                 .map(PollFd::readable),
         );
         for process in [

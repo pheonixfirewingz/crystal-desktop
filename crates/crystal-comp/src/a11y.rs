@@ -2824,14 +2824,14 @@ mod tests {
         let cancels: [(&str, Cancel); 5] = [
             ("lock", |hub, _, _| hub.set_gate(true, true)),
             ("switched off", |hub, _, _| {
-                hub.close_consumers(ConsumerKind::Agent)
+                hub.close_consumers(ConsumerKind::Agent);
             }),
             ("disconnect", |hub, agent, _| hub.client_gone(agent)),
             ("unmapped", |hub, _, _| hub.window_gone(APP, 3, true)),
             ("policy", |hub, _, surfaces| {
                 let mut policy = agent_policy(true);
                 policy.assistant.deny_apps = vec!["crystal.onyx".into()];
-                hub.set_policy(policy, surfaces)
+                hub.set_policy(policy, surfaces);
             }),
         ];
         for (name, cancel) in cancels {

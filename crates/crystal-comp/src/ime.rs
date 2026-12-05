@@ -28,7 +28,7 @@ pub const EXECUTABLE: &str = "crystal-ime";
 /// A run at least this long resets the restart backoff.
 const STABLE_RUN: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_mins(1);
 
 /// The engine `crystal-ime` bridges to (`input_method` preference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
