@@ -3,26 +3,24 @@
 //! process puts in the taskbar (a StatusNotifierItem; activating it stops).
 //! Unchanged frames are not copied again; nothing runs after.
 
+use crate::stream::{Sink, Stream};
 use crate::ui::Request;
 use crystal_sys::fd::AsFd;
+use crystal_sys::poll::{PollFd, Waker};
 use crystal_ui::dbus::{Bus, BusKind, Kind, Value};
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const ITEM: &str = "org.kde.StatusNotifierItem";
+/// `RequestName` flag: fail rather than queue behind another owner.
+const DO_NOT_QUEUE: u32 = 0x4;
 
-/// Serves the tray icon until `stop` is set (with `wake` rung); activating
-/// it sets `stop`. It sleeps on the bus and the waker only.
-fn tray(
-    stop: Arc<AtomicBool>,
-    wake: Arc<crystal_sys::poll::Waker>,
-    ended: Arc<crystal_sys::poll::Waker>,
-) -> io::Result<()> {
+/// Serves the tray icon until it is activated or `ended` is rung (the
+/// recording stopped by itself). It sleeps on the bus and `ended` only.
+fn tray(ended: &Waker) -> io::Result<()> {
     let mut bus = Bus::open(BusKind::Session)?;
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
-    bus.request_name(&name, 0x4)?;
+    bus.request_name(&name, DO_NOT_QUEUE)?;
     bus.call(
         "org.kde.StatusNotifierWatcher",
         "/StatusNotifierWatcher",
@@ -41,18 +39,16 @@ fn tray(
             _ => return None,
         })
     };
-    while !stop.load(Ordering::Relaxed) {
+    loop {
         let mut fds = [
-            crystal_sys::poll::PollFd::readable(bus.as_fd()),
-            crystal_sys::poll::PollFd::readable(wake.as_fd()),
-            crystal_sys::poll::PollFd::readable(ended.as_fd()),
+            PollFd::readable(bus.as_fd()),
+            PollFd::readable(ended.as_fd()),
         ];
         crystal_sys::poll::wait(&mut fds, None)?;
-        if fds[2].is_ready() {
-            // The recording ended by itself.
+        if fds[1].is_ready() {
             return Ok(());
         }
-        if fds[1].is_ready() || !fds[0].is_ready() {
+        if !fds[0].is_ready() {
             continue;
         }
         for call in bus.receive()? {
@@ -86,17 +82,17 @@ fn tray(
                     bus.reply(&call, &[Value::properties(props)])?;
                 }
                 (ITEM, "Activate" | "SecondaryActivate" | "ContextMenu") => {
-                    stop.store(true, Ordering::Relaxed);
                     bus.reply(&call, &[])?;
+                    return Ok(());
                 }
                 _ if call.path == ITEM_PATH => bus.reply(&call, &[])?,
                 _ => {}
             }
         }
     }
-    Ok(())
 }
 
+/// `--record`: ask, then record until the tray icon is activated.
 pub fn run() -> io::Result<()> {
     let encoder = match (crate::stream::gst(), crate::stream::encoder()) {
         (Some(_), Some(encoder)) => encoder,
@@ -119,15 +115,10 @@ pub fn run() -> io::Result<()> {
         crate::local_stamp(),
         encoder.extension
     ));
-    let stream = crate::stream::Stream::start(crate::stream::Sink::File(&out, encoder))?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(crystal_sys::poll::Waker::new()?);
-    let (tray_stop, tray_wake) = (Arc::clone(&stop), Arc::clone(&wake));
-    let ended = Arc::clone(&stream.ended);
-    let tray_thread = std::thread::spawn(move || tray(tray_stop, tray_wake, ended));
-    let result = tray_thread.join();
+    let stream = Stream::start(Sink::File(&out, encoder))?;
+    let tray = tray(&stream.ended);
     let finished = stream.stop()?;
-    if let Ok(Err(error)) = result {
+    if let Err(error) = tray {
         eprintln!("crystal-capture: tray icon: {error}");
     }
     if !finished {
