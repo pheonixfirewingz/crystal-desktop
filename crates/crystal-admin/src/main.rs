@@ -105,21 +105,7 @@ fn run(args: &[&str]) -> Result {
             chpasswd(user, &password)
         }
         ["add-user", user, full_name, admin @ ("0" | "1")] => {
-            if !valid_user_name(user) || !valid_full_name(full_name) {
-                return Err(Error::Usage);
-            }
-            if account(user).is_some() {
-                return Err(Error::Failed(format!("{user} already exists")));
-            }
-            let password = read_secret()?;
-            let group = admin_group();
-            let mut useradd = vec!["-m", "-c", full_name];
-            if *admin == "1" {
-                useradd.extend(["-G", group.ok_or_else(no_admin_group)?]);
-            }
-            useradd.extend(["--", user]);
-            tool("useradd", &useradd, None)?;
-            chpasswd(user, &password)
+            add_user(user, full_name, *admin == "1")
         }
         ["remove-user", user] => {
             human_account(user)?;
@@ -134,20 +120,7 @@ fn run(args: &[&str]) -> Result {
             let flag = if *admin == "1" { "-a" } else { "-d" };
             tool("gpasswd", &[flag, user, group], None)
         }
-        ["autologin", user] => {
-            if *user != "none" {
-                human_account(user)?;
-            }
-            let greeter = [
-                "/usr/lib/crystal/crystal-greeter",
-                "/usr/bin/crystal-greeter",
-            ]
-            .into_iter()
-            .map(Path::new)
-            .find(|path| path.is_file())
-            .ok_or_else(|| Error::Failed("Crystal's login manager is not installed".into()))?;
-            status(Command::new(greeter).args(["--set", "autologin", user]))
-        }
+        ["autologin", user] => autologin(user),
         ["lid", battery, plugged] => {
             if !LID_ACTIONS.contains(battery) || !LID_ACTIONS.contains(plugged) {
                 return Err(Error::Usage);
@@ -166,72 +139,106 @@ fn run(args: &[&str]) -> Result {
             }
             write_root_file(SLEEP_DROPIN, &sleep_dropin(delay))
         }
-        ["disk-password", device] => {
-            let device = block_device(device)?;
-            let cryptsetup = trusted("cryptsetup")?;
-            let quiet = Command::new(&cryptsetup)
-                .args(["isLuks", "--"])
-                .arg(&device)
-                .stdin(Stdio::null())
-                .status()?;
-            if !quiet.success() {
-                return Err(Error::Failed("That disk is not encrypted".into()));
-            }
-            // cryptsetup asks for the current and new passwords on the
-            // terminal Refract opened for this run.
-            status(
-                Command::new(cryptsetup)
-                    .args(["luksChangeKey", "--"])
-                    .arg(&device),
-            )
-        }
-        ["system-upgrade"] => {
-            let (program, args) = match package_manager()? {
-                "pacman" => ("pacman", vec!["-Syu", "--noconfirm"]),
-                "apt-get" => ("apt-get", vec!["upgrade", "-y"]),
-                _ => ("dnf", vec!["upgrade", "-y"]),
-            };
-            status(
-                Command::new(trusted(program)?)
-                    .args(args)
-                    .env("DEBIAN_FRONTEND", "noninteractive"),
-            )
-        }
-        ["remove-package", name] => {
-            if !valid_package_name(name) {
-                return Err(Error::Usage);
-            }
-            let (program, args) = match package_manager()? {
-                "pacman" => ("pacman", vec!["-Rs", "--noconfirm", "--", name]),
-                "apt-get" => ("apt-get", vec!["remove", "-y", "--", name]),
-                _ => ("dnf", vec!["remove", "-y", "--", name]),
-            };
-            status(
-                Command::new(trusted(program)?)
-                    .args(args)
-                    .env("DEBIAN_FRONTEND", "noninteractive"),
-            )
-        }
-        ["avatar"] => {
-            // Only the caller's own picture: the name never comes from an
-            // argument, and the image comes from stdin, not a path root
-            // would follow.
-            let user = caller_name().ok_or(Error::Usage)?;
-            human_account(&user)?;
-            let mut image = Vec::new();
-            io::stdin()
-                .lock()
-                .take(MAX_AVATAR as u64 + 1)
-                .read_to_end(&mut image)?;
-            if !valid_avatar(&image) {
-                return Err(Error::Failed(
-                    "The picture is not a PNG image smaller than 4 MB".into(),
-                ));
-            }
-            write_avatar(&user, &image)
-        }
+        ["disk-password", device] => disk_password(device),
+        ["system-upgrade"] => system_upgrade(),
+        ["remove-package", name] => remove_package(name),
+        ["avatar"] => set_avatar(),
         _ => Err(Error::Usage),
     }
+}
+
+fn add_user(user: &str, full_name: &str, is_admin: bool) -> Result {
+    if !valid_user_name(user) || !valid_full_name(full_name) {
+        return Err(Error::Usage);
+    }
+    if account(user).is_some() {
+        return Err(Error::Failed(format!("{user} already exists")));
+    }
+    let password = read_secret()?;
+    let mut useradd = vec!["-m", "-c", full_name];
+    if is_admin {
+        let group = admin_group().ok_or_else(no_admin_group)?;
+        useradd.extend(["-G", group]);
+    }
+    useradd.extend(["--", user]);
+    tool("useradd", &useradd, None)?;
+    chpasswd(user, &password)
+}
+
+fn autologin(user: &str) -> Result {
+    if user != "none" {
+        human_account(user)?;
+    }
+    let greeter = [
+        "/usr/lib/crystal/crystal-greeter",
+        "/usr/bin/crystal-greeter",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|path| path.is_file())
+    .ok_or_else(|| Error::Failed("Crystal's login manager is not installed".into()))?;
+    status(Command::new(greeter).args(["--set", "autologin", user]))
+}
+
+fn disk_password(device: &str) -> Result {
+    let device = block_device(device)?;
+    let cryptsetup = trusted("cryptsetup")?;
+    let quiet = Command::new(&cryptsetup)
+        .args(["isLuks", "--"])
+        .arg(&device)
+        .stdin(Stdio::null())
+        .status()?;
+    if !quiet.success() {
+        return Err(Error::Failed("That disk is not encrypted".into()));
+    }
+    // cryptsetup asks for the current and new passwords on the
+    // terminal Refract opened for this run.
+    status(
+        Command::new(cryptsetup)
+            .args(["luksChangeKey", "--"])
+            .arg(&device),
+    )
+}
+
+fn system_upgrade() -> Result {
+    let pm = PackageManager::detect()?;
+    status(
+        Command::new(trusted(pm.program())?)
+            .args(pm.upgrade_args())
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+    )
+}
+
+fn remove_package(name: &str) -> Result {
+    if !valid_package_name(name) {
+        return Err(Error::Usage);
+    }
+    let pm = PackageManager::detect()?;
+    status(
+        Command::new(trusted(pm.program())?)
+            .args(pm.remove_prefix())
+            .arg(name)
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+    )
+}
+
+fn set_avatar() -> Result {
+    // Only the caller's own picture: the name never comes from an
+    // argument, and the image comes from stdin, not a path root
+    // would follow.
+    let user = caller_name().ok_or(Error::Usage)?;
+    human_account(&user)?;
+    let mut image = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_AVATAR as u64 + 1)
+        .read_to_end(&mut image)?;
+    if !valid_avatar(&image) {
+        return Err(Error::Failed(
+            "The picture is not a PNG image smaller than 4 MB".into(),
+        ));
+    }
+    write_avatar(&user, &image)
 }
 
 fn valid_avatar(image: &[u8]) -> bool {
@@ -264,11 +271,44 @@ fn trusted(name: &str) -> Result<PathBuf> {
         .ok_or_else(|| Error::Failed(format!("{name} is not installed")))
 }
 
-fn package_manager() -> Result<&'static str> {
-    ["pacman", "apt-get", "dnf"]
-        .into_iter()
-        .find(|name| trusted(name).is_ok())
-        .ok_or_else(|| Error::Failed("No supported package manager found".into()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageManager {
+    Pacman,
+    AptGet,
+    Dnf,
+}
+
+impl PackageManager {
+    const ALL: [Self; 3] = [Self::Pacman, Self::AptGet, Self::Dnf];
+
+    fn detect() -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|pm| trusted(pm.program()).is_ok())
+            .ok_or_else(|| Error::Failed("No supported package manager found".into()))
+    }
+
+    const fn program(self) -> &'static str {
+        match self {
+            Self::Pacman => "pacman",
+            Self::AptGet => "apt-get",
+            Self::Dnf => "dnf",
+        }
+    }
+
+    const fn upgrade_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Pacman => &["-Syu", "--noconfirm"],
+            Self::AptGet | Self::Dnf => &["upgrade", "-y"],
+        }
+    }
+
+    const fn remove_prefix(self) -> &'static [&'static str] {
+        match self {
+            Self::Pacman => &["-Rs", "--noconfirm", "--"],
+            Self::AptGet | Self::Dnf => &["remove", "-y", "--"],
+        }
+    }
 }
 
 /// Runs a command with the helper's own stdout and stderr, which Refract
@@ -367,9 +407,14 @@ fn passwd_uid(passwd: &str, user: &str) -> Option<u32> {
 fn caller_name() -> Option<String> {
     let uid = std::env::var("PKEXEC_UID").ok()?;
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd_user(&passwd, &uid)
+}
+
+fn passwd_user(passwd: &str, uid: &str) -> Option<String> {
     passwd.lines().find_map(|line| {
-        let fields: Vec<&str> = line.split(':').collect();
-        (fields.get(2) == Some(&uid.as_str())).then(|| fields[0].to_owned())
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        (fields.nth(1) == Some(uid)).then(|| name.to_owned())
     })
 }
 
@@ -502,6 +547,9 @@ mod tests {
         assert_eq!(passwd_uid(passwd, "alice"), Some(1000));
         assert_eq!(passwd_uid(passwd, "root"), Some(0));
         assert_eq!(passwd_uid(passwd, "bob"), None);
+        assert_eq!(passwd_user(passwd, "1000").as_deref(), Some("alice"));
+        assert_eq!(passwd_user(passwd, "0").as_deref(), Some("root"));
+        assert_eq!(passwd_user(passwd, "9999"), None);
         assert_eq!(uid_range(""), (1000, 60000));
         assert_eq!(uid_range("UID_MIN 500\n# x\nUID_MAX\t2000\n"), (500, 2000));
     }
