@@ -2825,41 +2825,42 @@ impl InnerServer {
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
+                const BTN_LEFT: u32 = 0x110;
+                const BTN_RIGHT: u32 = 0x111;
                 hub.super_tap = false;
                 hub.snap_hover = None;
-                if let Some(popup) = hub.snap_popup {
-                    const BTN_LEFT_SNAP: u32 = 0x110;
-                    if pressed {
-                        let px = hub.pointer_x as i32;
-                        let py = hub.pointer_y as i32;
-                        if button == BTN_LEFT_SNAP
-                            && let Some(target) = wm::snap_popup_zone_at(popup.rect, px, py)
-                        {
-                            hub.snap_popup = None;
-                            hub.wm.set_snap_preview(None);
-                            if hub
-                                .wm
-                                .snap_window(popup.window, target, output, reserved, now)
-                            {
-                                let max_state = hub.wm.window(popup.window).map(|w| w.maximized);
-                                if let Some(max) = max_state {
-                                    queue_input(
-                                        &mut hub,
-                                        popup.window.0,
-                                        RoutedInput::WindowState {
-                                            surface: popup.window.1,
-                                            maximized: Some(max),
-                                            fullscreen: None,
-                                        },
-                                    );
-                                }
-                                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-                            }
-                            return;
-                        }
+                if let Some(popup) = hub.snap_popup
+                    && pressed
+                {
+                    let px = hub.pointer_x as i32;
+                    let py = hub.pointer_y as i32;
+                    if button == BTN_LEFT
+                        && let Some(target) = wm::snap_popup_zone_at(popup.rect, px, py)
+                    {
                         hub.snap_popup = None;
                         hub.wm.set_snap_preview(None);
+                        if hub
+                            .wm
+                            .snap_window(popup.window, target, output, reserved, now)
+                        {
+                            let max_state = hub.wm.window(popup.window).map(|w| w.maximized);
+                            if let Some(max) = max_state {
+                                queue_input(
+                                    &mut hub,
+                                    popup.window.0,
+                                    RoutedInput::WindowState {
+                                        surface: popup.window.1,
+                                        maximized: Some(max),
+                                        fullscreen: None,
+                                    },
+                                );
+                            }
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
                     }
+                    hub.snap_popup = None;
+                    hub.wm.set_snap_preview(None);
                 }
                 if let Some((start_x, start_y)) = hub.home_swipe {
                     if !pressed {
@@ -2873,8 +2874,7 @@ impl InnerServer {
                     }
                     return;
                 }
-                const BTN_LEFT_PRESS: u32 = 0x110;
-                if button == BTN_LEFT_PRESS
+                if button == BTN_LEFT
                     && pressed
                     && hub.active_panel.is_none()
                     && hub.wm.is_phone()
@@ -2913,8 +2913,6 @@ impl InnerServer {
                     }
                     return;
                 }
-                const BTN_LEFT: u32 = 0x110;
-                const BTN_RIGHT: u32 = 0x111;
                 if button == BTN_LEFT && !pressed {
                     let mut clipboard = self.clipboard.lock().unwrap();
                     if let Some(drag) = clipboard.drag.as_mut()
@@ -5792,6 +5790,14 @@ fn serve_client_with_security(
     shared_state: ClientShared,
     security_context: Option<SecurityContext>,
 ) -> io::Result<()> {
+    // Unregister on every exit path, then wake peers for the cleanup below.
+    struct Departure<'a>(&'a Bell, u64);
+    impl Drop for Departure<'_> {
+        fn drop(&mut self) {
+            self.0.unregister(self.1);
+            self.0.ring_others(self.1);
+        }
+    }
     let shared_for_ctx = shared_state.clone();
     let ClientShared {
         bell,
@@ -5895,14 +5901,6 @@ fn serve_client_with_security(
     context.last_color_generation = context.gpu.color.lock().unwrap().0;
     context.last_refresh = context.gpu.refresh.load(Ordering::Acquire);
     let waker = bell.register(client_id)?;
-    // Unregister on every exit path, then wake peers for the cleanup below.
-    struct Departure<'a>(&'a Bell, u64);
-    impl Drop for Departure<'_> {
-        fn drop(&mut self) {
-            self.0.unregister(self.1);
-            self.0.ring_others(self.1);
-        }
-    }
     let _departure = Departure(&bell, client_id);
     let result = loop {
         waker.drain();
@@ -6314,7 +6312,7 @@ fn dispatch(
             return dispatch_a11y_provider(connection, objects, message, context);
         }
         Some(Object::A11yConsumer) => {
-            return dispatch_a11y_consumer(connection, message, context);
+            return dispatch_a11y_consumer(connection, &message, context);
         }
         _ => {}
     }
@@ -8171,9 +8169,9 @@ fn dispatch(
                 objects.remove(&message.sender_id);
             }
             1 => {
-                let mut reader = Reader::new(&message.body);
                 // `wl_fixed` (24.8) values: all -1.0 unsets the source.
                 const MINUS_ONE: i32 = -256;
+                let mut reader = Reader::new(&message.body);
                 let candidate = (reader.int()?, reader.int()?, reader.int()?, reader.int()?);
                 let unset = candidate == (MINUS_ONE, MINUS_ONE, MINUS_ONE, MINUS_ONE);
                 if !unset
@@ -9260,7 +9258,7 @@ fn dispatch(
         | Object::ColorFeedback { .. }
         | Object::ColorParams(_)
         | Object::ImageDescription { .. } => {
-            color_management::dispatch(connection, objects, message, context)?;
+            color_management::dispatch(connection, objects, &message, context)?;
         }
         Object::TextInputManager
         | Object::TextInput(_)
@@ -10322,6 +10320,7 @@ fn send_dmabuf_feedback(
     scanout: bool,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
+    const FLAG_SCANOUT: u32 = 1;
     let support = context.gpu.dmabuf.lock().unwrap().clone();
     let Some(support) = support else {
         return Err(protocol_error("dma-buf import is not enabled"));
@@ -10335,7 +10334,6 @@ fn send_dmabuf_feedback(
     )?;
     let device = support.main_device.to_ne_bytes();
     connection.send(feedback, 2, Arguments::new().array(&device))?;
-    const FLAG_SCANOUT: u32 = 1;
     let all: Vec<u16> = (0..support.formats.len() as u16).collect();
     let preferred = (scanout && !support.scanout.is_empty())
         .then_some((support.scanout.as_slice(), FLAG_SCANOUT));
@@ -13767,7 +13765,7 @@ fn dispatch_a11y_provider(
                 _ => None,
             };
             with_a11y_surfaces(context, |hub, _, surfaces| {
-                hub.deliver_snapshot(pending, rebuilt, surfaces);
+                hub.deliver_snapshot(&pending, rebuilt, surfaces);
             });
             if let Some((code, text)) = error {
                 return Err(a11y_error(connection, id, code, text));
@@ -13818,7 +13816,7 @@ fn dispatch_a11y_provider(
             match answer {
                 a11y::Answer::Pending(pending) => {
                     with_a11y_surfaces(context, |hub, _, surfaces| {
-                        hub.deliver_performed(pending, result, surfaces);
+                        hub.deliver_performed(&pending, result, surfaces);
                     });
                 }
                 a11y::Answer::Expired => {}
@@ -13840,7 +13838,7 @@ fn dispatch_a11y_provider(
 /// `crystal_a11y_consumer_v1` requests (only on consumer connections).
 fn dispatch_a11y_consumer(
     connection: &mut Connection,
-    message: Message,
+    message: &Message,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     use a11y::wire::*;

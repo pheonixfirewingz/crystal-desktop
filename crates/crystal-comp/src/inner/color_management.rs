@@ -302,7 +302,7 @@ fn send_information(
 pub(super) fn dispatch(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
-    message: Message,
+    message: &Message,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let id = message.sender_id;

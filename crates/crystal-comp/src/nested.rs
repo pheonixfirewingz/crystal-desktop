@@ -587,20 +587,17 @@ impl Backend for NestedBackend {
         {
             self.allocate_buffers()?;
         }
-        while self
-            .buffers
-            .iter()
-            .filter(|b| b.width == self.width && b.height == self.height)
-            .all(|b| b.busy)
-        {
+        let index = loop {
+            if let Some(index) = self
+                .buffers
+                .iter()
+                .position(|b| !b.busy && b.width == self.width && b.height == self.height)
+            {
+                break index;
+            }
             let message = self.connection.receive()?;
             self.handle_message(message)?;
-        }
-        let index = self
-            .buffers
-            .iter()
-            .position(|b| !b.busy && b.width == self.width && b.height == self.height)
-            .unwrap();
+        };
         self.frame_number = self.frame_number.saturating_add(1);
         let previous_frame = self.buffers[index].last_presented;
         self.last_buffer_age = if previous_frame == 0 {

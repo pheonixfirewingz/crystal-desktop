@@ -271,10 +271,10 @@ impl ScreenView {
     /// One enlarged row of the output, from column `x` on, interpolated
     /// between scene pixels.
     fn draw_row(&self, scene: &[u32], row: &mut [u32], size: (u32, u32), x: i32, y: i32) {
-        let stride = size.0 as usize;
         // Sample positions in 2^-32 scene pixels from pixel centres. They
         // depend on the output pixel alone, not on where a redraw starts.
         const ONE: f64 = (1u64 << 32) as f64;
+        let stride = size.0 as usize;
         let zoom = f64::from(self.zoom);
         let step = (ONE / zoom).round() as i64;
         let position = |p: i32, origin: f32| {
