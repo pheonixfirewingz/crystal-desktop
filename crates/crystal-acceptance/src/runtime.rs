@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -75,6 +75,33 @@ fn check_memory_budgets(after: &BTreeMap<u32, Process>, failures: &mut Vec<Strin
     Ok(())
 }
 
+/// Kills and reaps a spawned session child if the runner unwinds before waiting.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child still owned").id()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.0.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    fn wait_with_timeout(mut self, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().expect("child still owned");
+        wait_with_timeout(&mut child, timeout)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub fn idle_and_memory(root: &Path) -> Result<()> {
     let (folder, note, picture) = create_idle_fixtures(root)?;
 
@@ -100,8 +127,8 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         std::thread::sleep(Duration::from_secs(61 - second));
     }
     command.arg("--log-host-pings");
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take().ok_or("missing session output")?;
+    let mut child = ChildGuard(Some(command.spawn()?));
+    let stdout = child.take_stdout().ok_or("missing session output")?;
     // Hyprland and other hosts ping the nested window (xdg_wm_base.ping)
     // every few seconds. Each ping wakes the compositor's main thread once;
     // that is the host's work, so the sample allows exactly those wakeups.
@@ -184,7 +211,7 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         }
     })();
     // Startup, settling, and the sample fit inside `--exit-delay-ms` (40 s).
-    let status = wait_with_timeout(&mut child, Duration::from_secs(45))?;
+    let status = child.wait_with_timeout(Duration::from_secs(45))?;
     measured?;
     if !status.success() {
         return Err(format!("idle session exited with {status}").into());

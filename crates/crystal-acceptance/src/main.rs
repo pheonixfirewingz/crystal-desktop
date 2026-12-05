@@ -824,6 +824,10 @@ mod tests {
         assert!(validate_ppm(&ppm, 8, 2).is_err());
         ppm.pop();
         assert!(validate_ppm(&ppm, 4, 4).is_err());
+        let overflow =
+            validate_ppm(b"P6\n4294967295 4294967295\n255\n", u32::MAX, u32::MAX).unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::InvalidData);
+        assert!(overflow.to_string().contains("overflow"));
     }
 
     #[test]
