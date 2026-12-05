@@ -192,8 +192,8 @@ pub enum JobResult {
     Failed(String),
 }
 
-fn run_job(job: Job) -> JobResult {
-    let outcome = match &job {
+fn run_job(job: &Job) -> JobResult {
+    let outcome = match job {
         Job::Mode(modes, profile) => {
             let result = Bus::open(BusKind::System)
                 .and_then(|mut bus| power_profiles::set(&mut bus, modes.backend, profile));
@@ -248,7 +248,7 @@ impl Power {
             self.status = Some(admin::NO_HELPER.into());
             return;
         }
-        self.job = Task::spawn("refract-power-job", move || run_job(job)).ok();
+        self.job = Task::spawn("refract-power-job", move || run_job(&job)).ok();
     }
 
     pub fn fds(&self) -> (Option<BorrowedFd<'_>>, Option<BorrowedFd<'_>>) {

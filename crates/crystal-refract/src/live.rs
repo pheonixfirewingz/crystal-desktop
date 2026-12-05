@@ -2,7 +2,7 @@
 //! Displays, Battery, Date & Time, Keyboard, and Mouse & Touchpad.
 use crate::gui::{Msg, Refract};
 use crate::hardware::{APP_SLOTS, CARD_SLOTS};
-use crate::pages::{Item, action, action_sub, graphic, percent, section, shown};
+use crate::pages::{Item, action, action_sub, graphic, percent, section, shown, small};
 use crystal_config::Config;
 use crystal_sys::rfkill::RadioKind;
 use crystal_ui::ViewCx;
@@ -118,10 +118,6 @@ fn icon(name: IconName, color: ColorToken) -> Item {
             .with_box_size(18.0)
             .with_color(color),
     )
-}
-
-fn small(label: &str, msg: Msg) -> Item {
-    Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
 }
 
 fn device_icon(kind: &str) -> IconName {

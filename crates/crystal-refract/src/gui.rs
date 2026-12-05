@@ -1014,6 +1014,22 @@ impl Refract {
             .collect()
     }
 
+    fn open_window_rule_form(&mut self, error: Option<&str>, fields: [String; 5]) {
+        let [app_id, tag, ws, mode, opacity] = fields;
+        self.open_form(
+            Dialog::AddWindowRule {
+                error: error.map(str::to_owned),
+            },
+            vec![
+                ("App ID", TextField::new(app_id)),
+                ("Tag (optional)", TextField::new(tag)),
+                ("Workspace (1–9)", TextField::new(ws)),
+                ("Mode (floating/tiled/on-top/pip)", TextField::new(mode)),
+                ("Opacity % (10–100)", TextField::new(opacity)),
+            ],
+        );
+    }
+
     fn close_dialog(&mut self) {
         if matches!(self.dialog, Some(Dialog::Pairing)) {
             let _ = self.hardware.answer_agent(false, None);
@@ -1547,30 +1563,21 @@ impl Refract {
                 }
             }
             Dialog::AddWindowRule { .. } => {
-                let form: Vec<String> = self.form.iter().map(|(_, f)| f.take_text()).collect();
-                self.form.clear();
-                let app_id = form.first().cloned().unwrap_or_default().trim().to_owned();
-                let tag = form.get(1).cloned().unwrap_or_default().trim().to_owned();
-                let ws_raw = form.get(2).cloned().unwrap_or_default();
-                let mode_raw = form.get(3).cloned().unwrap_or_default();
-                let opacity_raw = form.get(4).cloned().unwrap_or_default();
+                let mut form = self.take_form().into_iter();
+                let app_id = form.next().unwrap_or_default().trim().to_owned();
+                let tag = form.next().unwrap_or_default().trim().to_owned();
+                let ws_raw = form.next().unwrap_or_default();
+                let mode_raw = form.next().unwrap_or_default();
+                let opacity_raw = form.next().unwrap_or_default();
                 let workspace = if ws_raw.trim().is_empty() {
                     None
                 } else {
                     match ws_raw.trim().parse::<u8>() {
                         Ok(n) if (1..=9).contains(&n) => Some(n),
                         _ => {
-                            self.open_form(
-                                Dialog::AddWindowRule {
-                                    error: Some("Workspace must be 1–9 or empty.".into()),
-                                },
-                                vec![
-                                    ("App ID", TextField::new(app_id)),
-                                    ("Tag (optional)", TextField::new(tag)),
-                                    ("Workspace (1–9)", TextField::new(ws_raw)),
-                                    ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
-                                    ("Opacity % (10–100)", TextField::new(opacity_raw)),
-                                ],
+                            self.open_window_rule_form(
+                                Some("Workspace must be 1–9 or empty."),
+                                [app_id, tag, ws_raw, mode_raw, opacity_raw],
                             );
                             return;
                         }
@@ -1582,17 +1589,9 @@ impl Refract {
                     match opacity_raw.trim().parse::<u8>() {
                         Ok(n) if (10..=100).contains(&n) => Some(n),
                         _ => {
-                            self.open_form(
-                                Dialog::AddWindowRule {
-                                    error: Some("Opacity must be 10–100 or empty.".into()),
-                                },
-                                vec![
-                                    ("App ID", TextField::new(app_id)),
-                                    ("Tag (optional)", TextField::new(tag)),
-                                    ("Workspace (1–9)", TextField::new(ws_raw)),
-                                    ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
-                                    ("Opacity % (10–100)", TextField::new(opacity_raw)),
-                                ],
+                            self.open_window_rule_form(
+                                Some("Opacity must be 10–100 or empty."),
+                                [app_id, tag, ws_raw, mode_raw, opacity_raw],
                             );
                             return;
                         }
@@ -1621,17 +1620,9 @@ impl Refract {
                     opacity,
                 };
                 if !rule.is_valid() {
-                    self.open_form(
-                        Dialog::AddWindowRule {
-                            error: Some("Enter at least an App ID or a Tag.".into()),
-                        },
-                        vec![
-                            ("App ID", TextField::new(app_id)),
-                            ("Tag (optional)", TextField::new(tag)),
-                            ("Workspace (1–9)", TextField::new(ws_raw)),
-                            ("Mode (floating/tiled/on-top/pip)", TextField::new(mode_raw)),
-                            ("Opacity % (10–100)", TextField::new(opacity_raw)),
-                        ],
+                    self.open_window_rule_form(
+                        Some("Enter at least an App ID or a Tag."),
+                        [app_id, tag, ws_raw, mode_raw, opacity_raw],
                     );
                     return;
                 }
@@ -2494,24 +2485,15 @@ fn apply(c: &mut Config, key: &str, value: String) {
         "screen_reader" => c.accessibility.screen_reader = on,
         "desktop_snap" => c.desktop_snap_to_grid = on,
         "session_restore" => c.session_restore = on,
-        "hot_corner_tl" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.top_left = a;
-            }
-        }
-        "hot_corner_tr" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.top_right = a;
-            }
-        }
-        "hot_corner_bl" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.bottom_left = a;
-            }
-        }
-        "hot_corner_br" => {
-            if let Some(a) = crystal_config::HotCornerAction::parse(&value) {
-                c.hot_corners.bottom_right = a;
+        "hot_corner_tl" | "hot_corner_tr" | "hot_corner_bl" | "hot_corner_br" => {
+            if let Some(action) = crystal_config::HotCornerAction::parse(&value) {
+                let corner = match key {
+                    "hot_corner_tl" => &mut c.hot_corners.top_left,
+                    "hot_corner_tr" => &mut c.hot_corners.top_right,
+                    "hot_corner_bl" => &mut c.hot_corners.bottom_left,
+                    _ => &mut c.hot_corners.bottom_right,
+                };
+                *corner = action;
             }
         }
         "keyboard" => {
@@ -2742,19 +2724,7 @@ impl App for Refract {
             }
             Msg::AddWindowRule => {
                 self.selected = None;
-                self.open_form(
-                    Dialog::AddWindowRule { error: None },
-                    vec![
-                        ("App ID", TextField::new(String::new())),
-                        ("Tag (optional)", TextField::new(String::new())),
-                        ("Workspace (1–9)", TextField::new(String::new())),
-                        (
-                            "Mode (floating/tiled/on-top/pip)",
-                            TextField::new(String::new()),
-                        ),
-                        ("Opacity % (10–100)", TextField::new(String::new())),
-                    ],
-                );
+                self.open_window_rule_form(None, Default::default());
             }
             Msg::RemoveWindowRule(index) => {
                 let _ = self.store.reload();

@@ -1,16 +1,12 @@
 //! Pages that administer the computer: Users & Accounts, Privacy &
 //! Security, Printers & Scanners, and the power policy on Battery.
 use crate::gui::{Msg, Refract};
-use crate::pages::{Item, action, section, shown};
+use crate::pages::{Item, action, section, shown, small};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::Row;
 use crystal_ui::tree::Node;
 use crystal_ui::widgets::settings::{detail_row, device_glyph, footnote, group, hero, row};
 use crystal_ui::widgets::{Avatar, Button, IconButton};
-
-pub(crate) fn small(label: &str, msg: Msg) -> Item {
-    Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
-}
 
 fn buttons(items: Vec<Item>) -> Item {
     Node::row(Row::new(items).with_gap(6.0))

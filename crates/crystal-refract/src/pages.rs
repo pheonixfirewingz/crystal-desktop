@@ -22,6 +22,9 @@ pub(crate) fn change(key: &'static str, on: bool) -> Msg {
 pub(crate) fn action(label: &str, title: &str, msg: Msg) -> Item {
     row(label, Node::button(Button::new(title).on_click(msg)))
 }
+pub(crate) fn small(label: &str, msg: Msg) -> Item {
+    Node::button(Button::new(label).ghost().on_click(msg)).height_px(28.0)
+}
 pub(crate) fn action_sub(
     label: impl Into<String>,
     sub: impl Into<String>,
