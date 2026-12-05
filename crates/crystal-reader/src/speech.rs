@@ -21,15 +21,22 @@ pub const MAX_SYNTH_BYTES: usize = 60 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A running child and the descriptor that turns readable when it exits.
+/// Dropping it kills and reaps the child if it is still running.
 struct Watched {
     child: Child,
     exit: OwnedFd,
 }
 
 impl Watched {
-    fn new(child: Child) -> io::Result<Self> {
-        let exit = crystal_sys::process::exit_notifier(&child)?;
-        Ok(Self { child, exit })
+    fn new(mut child: Child) -> io::Result<Self> {
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exit) => Ok(Self { child, exit }),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
     }
 
     fn exited(&mut self) -> bool {
@@ -39,6 +46,15 @@ impl Watched {
     fn kill(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -213,6 +229,7 @@ impl Speaker {
                 let mut failed = false;
                 while let Some(text) = self.queue.pop_front() {
                     if stream.write_all(ssip_speak(&text).as_bytes()).is_err() {
+                        self.queue.push_front(text);
                         failed = true;
                         break;
                     }
@@ -297,15 +314,6 @@ impl Speaker {
                 }
             }
             Backend::Silent => {}
-        }
-    }
-}
-
-impl Drop for Speaker {
-    fn drop(&mut self) {
-        match std::mem::replace(&mut self.backend, Backend::Silent) {
-            Backend::Synthesizer(Some(child)) | Backend::Starting(child) => child.kill(),
-            _ => {}
         }
     }
 }
