@@ -245,4 +245,26 @@ mod tests {
         assert_eq!(color.calibration, None);
         assert!(controller.icc_profile().is_none());
     }
+
+    #[test]
+    fn read_profile_preserves_error_kinds() {
+        let missing = read_profile(Path::new("/nonexistent/display.icc")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let malformed_path = dir.join(format!("crystal-comp-malformed-{pid}.icc"));
+        std::fs::write(&malformed_path, b"not an icc profile").unwrap();
+        let malformed = read_profile(&malformed_path).unwrap_err();
+        let _ = std::fs::remove_file(&malformed_path);
+        assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
+
+        let oversized_path = dir.join(format!("crystal-comp-oversized-{pid}.icc"));
+        let file = File::create(&oversized_path).unwrap();
+        file.set_len(MAX_ICC_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let oversized = read_profile(&oversized_path).unwrap_err();
+        let _ = std::fs::remove_file(&oversized_path);
+        assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
+    }
 }
