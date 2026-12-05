@@ -2663,9 +2663,17 @@ impl DesktopState {
         let square = CornerRadii::uniform(0.0);
         if blur && self.glass_cache.is_valid() {
             painter.glass_from_cache(screen, Mask::Corners(square), &mut self.glass_cache);
-            painter.glass_tint(screen, square, tokens.glass_strong_colors(GlassElevation::Flush));
+            painter.glass_tint(
+                screen,
+                square,
+                tokens.glass_strong_colors(GlassElevation::Flush),
+            );
         } else {
-            painter.glass_tint(screen, square, tokens.glass_strong_colors(GlassElevation::Flush));
+            painter.glass_tint(
+                screen,
+                square,
+                tokens.glass_strong_colors(GlassElevation::Flush),
+            );
         }
         painter.blend(painter.clip(), tokens.scrim);
         let card = self.lock_card_rect();
@@ -2775,7 +2783,11 @@ impl DesktopState {
             painter.glass_from_cache(screen, Mask::Corners(square), &mut self.glass_cache);
             painter.glass_tint(screen, square, tokens.glass_colors(GlassElevation::Flush));
         } else {
-            painter.glass_tint(screen, square, tokens.glass_strong_colors(GlassElevation::Flush));
+            painter.glass_tint(
+                screen,
+                square,
+                tokens.glass_strong_colors(GlassElevation::Flush),
+            );
         }
         let clip = painter.clip();
         let rect = |r: Rect| self.scale_scene_rect(r);
