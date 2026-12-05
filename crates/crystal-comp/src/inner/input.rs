@@ -1,0 +1,1258 @@
+//! Input routing helpers, hit testing, focus, window-manager sync, and views.
+
+use super::{
+    InputHub, Object, ResizeDrag, RoutedInput, SHELL_CLIENT, SubsurfaceAnchor, SurfaceKind,
+    SurfaceRole, SurfaceSnapshot, frame_of, input_method, protocol,
+};
+use crate::desktop::InputEvent;
+use crate::overview::{self as views, AltTab, Overview, ViewAction, WindowSource};
+use crate::phone::{CardDmabuf, CardSource, HomeGesture, Switcher, SwitcherAction};
+use crate::wm::{self, ResizeEdges, WindowManager};
+use crystal_renderer::{DecorationLayout, Rect, WindowState};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(super) fn toggle_floating_maximize(
+    hub: &mut InputHub,
+    _surfaces: &mut [SurfaceSnapshot],
+    id: (u64, u32),
+    maximized: bool,
+    _output: (u32, u32),
+    _now: Instant,
+) {
+    queue_input(
+        hub,
+        id.0,
+        RoutedInput::WindowState {
+            surface: id.1,
+            maximized: Some(maximized),
+            fullscreen: None,
+        },
+    );
+}
+
+pub(super) fn sync_surfaces_into_wm(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+    for surface in surfaces {
+        if surface.kind != SurfaceKind::Application {
+            continue;
+        }
+        let id = (surface.client_id, surface.surface_id);
+        if !hub.wm.contains(id) {
+            let flat_max = surface.maximized && !surface.tiled;
+            let frame = frame_of(
+                Rect {
+                    x: surface.x,
+                    y: surface.y,
+                    width: surface.width,
+                    height: surface.height,
+                },
+                flat_max,
+                surface.fullscreen,
+                surface.client_decorated,
+            );
+            hub.wm.adopt_window(
+                id,
+                surface.workspace,
+                frame,
+                surface.minimized,
+                surface.maximized,
+                surface.fullscreen,
+                surface.floating,
+            );
+            hub.wm.set_client_decorated(id, surface.client_decorated);
+        } else if let Some(w) = hub.wm.window_mut(id) {
+            w.minimized = surface.minimized;
+            w.maximized = surface.maximized;
+            w.fullscreen = surface.fullscreen;
+            w.workspace = surface.workspace;
+            w.client_decorated = surface.client_decorated;
+        }
+    }
+    if hub.keyboard_focus.is_none() {
+        hub.keyboard_focus = hub.wm.focused();
+    } else if hub.wm.focused() != hub.keyboard_focus {
+        hub.wm.set_focused(hub.keyboard_focus);
+    }
+}
+
+pub(super) fn sync_wm_to_surfaces_and_configure(
+    hub: &mut InputHub,
+    surfaces: &mut [SurfaceSnapshot],
+) {
+    let mode = hub.wm.layout_mode();
+    for surface in surfaces.iter_mut() {
+        if surface.kind != SurfaceKind::Application {
+            continue;
+        }
+        let id = (surface.client_id, surface.surface_id);
+        let Some(w) = hub.wm.window(id).cloned() else {
+            continue;
+        };
+        surface.workspace = w.workspace;
+        surface.minimized = w.minimized;
+        surface.maximized = w.maximized;
+        surface.fullscreen = w.fullscreen;
+        surface.tiled = w.is_tiled(mode);
+        surface.floating = w.floating;
+        if w.minimized {
+            continue;
+        }
+        if let Some(target) = hub.wm.target_content_rect(id) {
+            surface.x = target.x;
+            surface.y = target.y;
+            if (surface.width, surface.height) != (target.width, target.height) {
+                queue_input(
+                    hub,
+                    surface.client_id,
+                    RoutedInput::Configure {
+                        surface: surface.surface_id,
+                        width: target.width,
+                        height: target.height,
+                    },
+                );
+            }
+        }
+    }
+    follow_anchors(surfaces);
+}
+
+/// Stacking rank shared by rendering (`InnerServer::surfaces`) and hit
+/// testing, so the pointer always reaches what is drawn on top.
+/// In tiling mode, per-window floating windows sit above tiled windows,
+/// and fullscreen windows sit above the taskbar panel. Window popups
+/// (menus, submenus, tooltips) sit above both, so a menu that reaches the
+/// taskbar, or one opened from a fullscreen window, is not hidden.
+pub(super) fn surface_stack_key(wm: &WindowManager, surface: &SurfaceSnapshot) -> (u8, u8, u64) {
+    match surface.kind {
+        SurfaceKind::Wallpaper => (0, 0, 0),
+        SurfaceKind::Desktop => (1, 0, 0),
+        SurfaceKind::Application => {
+            let (sub_rank, z) = wm.stacking_key((surface.client_id, surface.surface_id));
+            if surface.fullscreen || sub_rank == 3 {
+                (5, 1, z)
+            } else {
+                (2, sub_rank, z)
+            }
+        }
+        SurfaceKind::Subsurface => (3, 0, 0),
+        SurfaceKind::Panel => (5, 0, 0),
+        SurfaceKind::Popup => (5, 2, 0),
+        SurfaceKind::TrayPopup => (6, 0, 0),
+        SurfaceKind::Notification => (7, 0, 0),
+        SurfaceKind::Overlay => (8, 0, 0),
+    }
+}
+
+/// The root a subsurface is anchored to, when it is in `surfaces`.
+pub(super) fn anchor_root<'a>(
+    surfaces: &'a [SurfaceSnapshot],
+    surface: &SurfaceSnapshot,
+) -> Option<&'a SurfaceSnapshot> {
+    let anchor = surface.anchor?;
+    surfaces.iter().find(|candidate| {
+        candidate.anchor.is_none()
+            && candidate.client_id == surface.client_id
+            && candidate.surface_id == anchor.root
+    })
+}
+
+/// [`surface_stack_key`] for each of `surfaces`: a subsurface stacks just
+/// above its root window instead of above every window.
+pub(super) fn stack_keys(
+    wm: &WindowManager,
+    surfaces: &[SurfaceSnapshot],
+) -> Vec<((u8, u8, u64), bool)> {
+    surfaces
+        .iter()
+        .map(|surface| match anchor_root(surfaces, surface) {
+            Some(root) => (surface_stack_key(wm, root), true),
+            None => (surface_stack_key(wm, surface), false),
+        })
+        .collect()
+}
+
+/// Moves anchored subsurfaces to their offsets from their roots.
+pub(super) fn follow_anchors(surfaces: &mut [SurfaceSnapshot]) {
+    for index in 0..surfaces.len() {
+        let Some(anchor) = surfaces[index].anchor else {
+            continue;
+        };
+        let Some((x, y)) = anchor_root(surfaces, &surfaces[index]).map(|root| (root.x, root.y))
+        else {
+            continue;
+        };
+        surfaces[index].x = x + anchor.offset.0;
+        surfaces[index].y = y + anchor.offset.1;
+    }
+}
+
+/// The surface at the root of `surface`'s subsurface tree, when it has one.
+pub(super) fn subsurface_root(objects: &HashMap<u32, Object>, mut surface: u32) -> Option<u32> {
+    const MAX_DEPTH: u32 = 8;
+    let mut root = None;
+    for _ in 0..=MAX_DEPTH {
+        let Some(Object::Surface {
+            role: Some(SurfaceRole::Subsurface(id)),
+            ..
+        }) = objects.get(&surface)
+        else {
+            return root;
+        };
+        let Some(&Object::Subsurface { parent, .. }) = objects.get(id) else {
+            return root;
+        };
+        surface = parent;
+        root = Some(parent);
+    }
+    None
+}
+
+/// Records where the subsurface `surface` sits on its root, so it follows
+/// the root without a commit of its own.
+pub(super) fn anchor_subsurface(
+    objects: &HashMap<u32, Object>,
+    client: u64,
+    surfaces: &mut [SurfaceSnapshot],
+    surface: u32,
+) {
+    let root = subsurface_root(objects, surface).and_then(|root| {
+        surfaces
+            .iter()
+            .find(|candidate| candidate.client_id == client && candidate.surface_id == root)
+            .map(|candidate| (root, candidate.x, candidate.y))
+    });
+    if let Some(snapshot) = surfaces
+        .iter_mut()
+        .find(|candidate| candidate.client_id == client && candidate.surface_id == surface)
+    {
+        snapshot.anchor = root.map(|(root, x, y)| SubsurfaceAnchor {
+            root,
+            offset: (snapshot.x - x, snapshot.y - y),
+        });
+    }
+}
+
+/// The client surface under `(x, y)`, topmost first, with surface-local
+/// coordinates. Application hits include the decoration frame (negative
+/// local `y` is the title bar). Floating shell surfaces let the pointer
+/// through where they are fully transparent, so the dock's and top bar's
+/// shapes, not their bounding boxes, take input. With `modal` (a shell panel
+/// is open), only the shell's popovers and menus can be hit.
+pub(super) fn content_rect(surface: &SurfaceSnapshot) -> Rect {
+    Rect {
+        x: surface.x,
+        y: surface.y,
+        width: surface.width,
+        height: surface.height,
+    }
+}
+
+pub(super) fn begin_resize(
+    hub: &mut InputHub,
+    id: (u64, u32),
+    pointer: (f64, f64),
+    start: Rect,
+    edges: ResizeEdges,
+) {
+    if !edges.any() {
+        return;
+    }
+    let min_size = hub.wm.window(id).map_or((0, 0), |w| w.min_content_size);
+    let resize = ResizeDrag::new(id, pointer, start, edges, min_size);
+    hub.resize_anchor = Some(resize.anchor());
+    hub.resize_hover = None;
+    if let Some(w) = hub.wm.window_mut(id) {
+        w.snapped = None;
+    }
+    hub.resizing = Some(resize);
+}
+
+/// Sends the size the pointer asks for. The window's position and frame
+/// follow when the client commits at its new size (`commit_buffer`).
+pub(super) fn send_resize_configure(hub: &mut InputHub, resize: &mut ResizeDrag) {
+    resize.sent = resize.desired;
+    resize.in_flight = true;
+    resize.configured = true;
+    queue_input(
+        hub,
+        resize.client,
+        RoutedInput::Configure {
+            surface: resize.surface,
+            width: resize.desired.0,
+            height: resize.desired.1,
+        },
+    );
+}
+
+/// Ends a resize. A last configure without the `resizing` state gives the
+/// client the final size; the anchor stays until it commits at that size.
+pub(super) fn end_resize(hub: &mut InputHub) {
+    let Some(mut resize) = hub.resizing.take() else {
+        return;
+    };
+    if resize.configured {
+        send_resize_configure(hub, &mut resize);
+    } else {
+        hub.resize_anchor = None;
+    }
+}
+
+/// A commit from a window being resized: place it so its anchored edges
+/// stay put, and send the size the pointer moved to meanwhile.
+pub(super) fn settle_resize(
+    hub: &mut InputHub,
+    id: (u64, u32),
+    size: (u32, u32),
+    acked: bool,
+    position: &mut (i32, i32),
+) {
+    if let Some(anchor) = hub.resize_anchor
+        && (anchor.client, anchor.surface) == id
+    {
+        if let Some(right) = anchor.right {
+            position.0 = right - size.0 as i32;
+        }
+        if let Some(bottom) = anchor.bottom {
+            position.1 = bottom - size.1 as i32;
+        }
+        let settled = hub
+            .resizing
+            .is_none_or(|resize| (resize.client, resize.surface) != id);
+        if settled && acked {
+            hub.resize_anchor = None;
+        }
+    }
+    if acked
+        && let Some(mut resize) = hub.resizing
+        && (resize.client, resize.surface) == id
+    {
+        resize.in_flight = false;
+        if resize.desired != resize.sent {
+            send_resize_configure(hub, &mut resize);
+        }
+        hub.resizing = Some(resize);
+    }
+}
+
+/// Picks the cursor for the border under the pointer.
+pub(super) fn refresh_resize_hover(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+    let (x, y) = (hub.pointer_x, hub.pointer_y);
+    hub.resize_hover =
+        resize_hit(surfaces, &hub.wm, hub.active_workspace, x, y).map(|(_, edges)| edges);
+}
+
+/// Whether the window can be resized by dragging its border.
+pub(super) fn resizable(wm: &WindowManager, surface: &SurfaceSnapshot) -> bool {
+    surface.kind == SurfaceKind::Application
+        && !surface.fullscreen
+        && !surface.maximized
+        && !wm.is_phone()
+        && !wm.is_window_tiled((surface.client_id, surface.surface_id))
+}
+
+/// The floating window whose resize border is under `(x, y)`, and the
+/// edges it grabs. Whatever is stacked above the border covers it.
+pub(super) fn resize_hit(
+    surfaces: &[SurfaceSnapshot],
+    wm: &WindowManager,
+    workspace: u8,
+    x: f64,
+    y: f64,
+) -> Option<((u64, u32), ResizeEdges)> {
+    for surface in stacked_candidates(surfaces, wm, workspace, false) {
+        if resizable(wm, surface) {
+            let frame = hit_bounds(surface, wm);
+            let inside = if surface.client_decorated {
+                0
+            } else {
+                wm::RESIZE_BORDER_INSIDE
+            };
+            if let Some(edges) = wm::resize_edges_at(frame, x, y, inside) {
+                return Some(((surface.client_id, surface.surface_id), edges));
+            }
+        }
+        if takes_hit(surface, wm, x, y) {
+            return None;
+        }
+    }
+    None
+}
+
+pub(super) fn hit_window(
+    surfaces: &[SurfaceSnapshot],
+    wm: &WindowManager,
+    workspace: u8,
+    x: f64,
+    y: f64,
+) -> Option<(u64, u32, f64, f64)> {
+    hit_surface(surfaces, wm, workspace, x, y, false)
+}
+
+pub(super) fn hit_menu(
+    surfaces: &[SurfaceSnapshot],
+    hub: &InputHub,
+) -> Option<(u64, u32, f64, f64)> {
+    let (client, id) = hub.keyboard_grab?;
+    let menu = surfaces.iter().find(|surface| {
+        (surface.client_id, surface.surface_id) == (client, id)
+            && surface.kind == SurfaceKind::Overlay
+    })?;
+    let x = hub.pointer_x - f64::from(menu.x);
+    let y = hub.pointer_y - f64::from(menu.y);
+    (x >= 0.0 && x < f64::from(menu.width) && y >= 0.0 && y < f64::from(menu.height))
+        .then_some((client, id, x, y))
+}
+
+pub(super) fn hit_surface(
+    surfaces: &[SurfaceSnapshot],
+    wm: &WindowManager,
+    workspace: u8,
+    x: f64,
+    y: f64,
+    modal: bool,
+) -> Option<(u64, u32, f64, f64)> {
+    stacked_candidates(surfaces, wm, workspace, modal)
+        .find(|surface| takes_hit(surface, wm, x, y))
+        .map(|surface| {
+            (
+                surface.client_id,
+                surface.surface_id,
+                x - f64::from(surface.x),
+                y - f64::from(surface.y),
+            )
+        })
+}
+
+/// The surfaces that take pointer input, topmost first.
+pub(super) fn stacked_candidates<'a>(
+    surfaces: &'a [SurfaceSnapshot],
+    wm: &WindowManager,
+    workspace: u8,
+    modal: bool,
+) -> impl Iterator<Item = &'a SurfaceSnapshot> {
+    let takes_input = |surface: &SurfaceSnapshot| match surface.kind {
+        SurfaceKind::Application => {
+            let id = (surface.client_id, surface.surface_id);
+            !modal
+                && !surface.minimized
+                && if wm.is_phone() {
+                    wm.shows_window(id, surface.workspace)
+                } else {
+                    surface.workspace == workspace
+                }
+        }
+        // Input method popups are hidden while no text field is active.
+        SurfaceKind::Popup => !modal && !surface.minimized,
+        SurfaceKind::Desktop | SurfaceKind::Panel | SurfaceKind::Notification => !modal,
+        // While a shell panel is open only the shell's popovers and
+        // menus take input.
+        SurfaceKind::TrayPopup => !modal || surface.client_id == SHELL_CLIENT,
+        // Drag icons are overlays too, but only the shell's take input.
+        SurfaceKind::Overlay => surface.client_id == SHELL_CLIENT,
+        // The wallpaper takes clicks on empty desktop (deselect, menus).
+        SurfaceKind::Wallpaper => !modal,
+        SurfaceKind::Subsurface => !modal,
+    };
+    let mut candidates = surfaces
+        .iter()
+        .enumerate()
+        .filter(|(_, surface)| {
+            // Sub-surfaces take input like any surface (Chromium draws its
+            // in-window menus and bubbles in them), but only while their
+            // window does.
+            takes_input(surface) && anchor_root(surfaces, surface).is_none_or(takes_input)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(index, surface)| {
+        let key = match anchor_root(surfaces, surface) {
+            Some(root) => (surface_stack_key(wm, root), true),
+            None => (surface_stack_key(wm, surface), false),
+        };
+        (key, *index)
+    });
+    candidates.into_iter().rev().map(|(_, surface)| surface)
+}
+
+/// The rectangle a surface takes the pointer in: the whole frame of a
+/// window Crystal decorates, otherwise the surface itself.
+pub(super) fn hit_bounds(surface: &SurfaceSnapshot, wm: &WindowManager) -> Rect {
+    if surface.kind == SurfaceKind::Application
+        && !surface.fullscreen
+        && !surface.client_decorated
+        && !wm.is_phone()
+    {
+        let tiled = wm.is_window_tiled((surface.client_id, surface.surface_id));
+        DecorationLayout::for_window(
+            content_rect(surface),
+            WindowState {
+                maximized: surface.maximized && !tiled,
+                tiled,
+                ..WindowState::FLOATING
+            },
+        )
+        .frame
+    } else {
+        content_rect(surface)
+    }
+}
+
+/// Whether `surface` takes a press at `(x, y)`.
+pub(super) fn takes_hit(surface: &SurfaceSnapshot, wm: &WindowManager, x: f64, y: f64) -> bool {
+    let bounds = hit_bounds(surface, wm);
+    let inside = x >= f64::from(bounds.x)
+        && x < f64::from(bounds.x + bounds.width as i32)
+        && y >= f64::from(bounds.y)
+        && y < f64::from(bounds.y + bounds.height as i32);
+    // Applications and the desktop take clicks on their whole area;
+    // floating shell glass only where it is drawn.
+    inside
+        && in_input_region(surface, x, y)
+        && (matches!(
+            surface.kind,
+            SurfaceKind::Application | SurfaceKind::Desktop
+        ) || opaque_at(surface, x, y))
+}
+
+/// Whether `(x, y)` is inside the surface's input region. Crystal's frame
+/// around the content always takes input.
+pub(super) fn in_input_region(surface: &SurfaceSnapshot, x: f64, y: f64) -> bool {
+    let Some(region) = surface.input_region.as_deref() else {
+        return true;
+    };
+    let (x, y) = (x - f64::from(surface.x), y - f64::from(surface.y));
+    let in_content =
+        x >= 0.0 && y >= 0.0 && x < f64::from(surface.width) && y < f64::from(surface.height);
+    !in_content
+        || region.iter().any(|&(left, top, width, height)| {
+            x >= f64::from(left)
+                && y >= f64::from(top)
+                && x < f64::from(left) + f64::from(width)
+                && y < f64::from(top) + f64::from(height)
+        })
+}
+
+const INPUT_ALPHA_THRESHOLD: u32 = 0x50;
+
+/// Whether a surface's pixel at output position `(x, y)` is solid enough to
+/// take input (above the glass alpha threshold, so soft shadows do not).
+/// Opaque (XRGB) buffers always are, and so are GPU buffers: Crystal holds
+/// no pixels of those, and their window geometry (shadows cropped off) is
+/// all that is shown.
+pub(super) fn opaque_at(surface: &SurfaceSnapshot, x: f64, y: f64) -> bool {
+    if !surface.argb || surface.dmabuf.is_some() {
+        return true;
+    }
+    let column = (x - f64::from(surface.x)) as usize;
+    let row = (y - f64::from(surface.y)) as usize;
+    surface
+        .pixels
+        .get(row * surface.width as usize + column)
+        .is_some_and(|pixel| pixel >> 24 > INPUT_ALPHA_THRESHOLD)
+}
+
+/// Super tap and Super+R: open Start (`panel` is `PANEL_START` or
+/// `PANEL_START_SEARCH`), or close it when it is already open. The shell
+/// owns Start itself and confirms with `set_active_panel`.
+/// Shows the phone home screen: nothing has focus, every app stays open.
+pub(super) fn phone_go_home(hub: &mut InputHub) {
+    hub.wm.phone_go_home();
+    set_keyboard_focus(hub, None);
+}
+
+/// Brings phone app `id` to the front.
+pub(super) fn phone_activate(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    id: (u64, u32),
+) {
+    if let Some(index) = surfaces
+        .iter()
+        .position(|s| (s.client_id, s.surface_id) == id)
+    {
+        surfaces[index].minimized = false;
+        let window = surfaces.remove(index);
+        surfaces.push(window);
+    }
+    hub.wm.set_focused(Some(id));
+    set_keyboard_focus(hub, Some(id));
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+pub(super) fn apply_home_gesture(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    gesture: HomeGesture,
+    output: (u32, u32),
+) {
+    match gesture {
+        HomeGesture::Home => phone_go_home(hub),
+        HomeGesture::Switcher => open_switcher(hub, surfaces, output),
+        HomeGesture::Previous | HomeGesture::Next => {
+            let step = if gesture == HomeGesture::Next { 1 } else { -1 };
+            if let Some(id) = hub.wm.phone_cycle(step) {
+                phone_activate(hub, surfaces, id);
+            }
+        }
+    }
+}
+
+pub(super) fn card_dmabuf(s: &SurfaceSnapshot) -> Option<CardDmabuf> {
+    s.dmabuf.as_ref().map(|buffer| CardDmabuf {
+        id: (s.client_id, s.surface_id),
+        buffer: Arc::clone(buffer),
+        buffer_size: s.buffer_size,
+        source_offset: s.source_offset,
+        argb: s.argb,
+        color: s.color,
+        history: s.history.clone(),
+    })
+}
+
+/// Opens the phone app switcher: closes shell panels and builds one card
+/// per open app from its last frame, scaled once.
+pub(super) fn open_switcher(hub: &mut InputHub, surfaces: &[SurfaceSnapshot], output: (u32, u32)) {
+    if !hub.wm.is_phone() || hub.switcher.is_some() {
+        return;
+    }
+    close_panel(hub);
+    hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+    hub.home_swipe = None;
+    hub.wm.set_phone_drag(None);
+    let sources: Vec<CardSource<'_>> = hub
+        .wm
+        .phone_recent()
+        .into_iter()
+        .filter_map(|id| {
+            surfaces
+                .iter()
+                .find(|s| s.kind == SurfaceKind::Application && (s.client_id, s.surface_id) == id)
+                .map(|s| CardSource {
+                    id,
+                    app_id: &s.app_id,
+                    title: &s.title,
+                    pixels: &s.pixels,
+                    buffer_size: s.buffer_size,
+                    argb: s.argb,
+                    dmabuf: card_dmabuf(s),
+                })
+        })
+        .collect();
+    let animations = hub.wm.animations_enabled();
+    hub.switcher = Some(Switcher::open(
+        &sources,
+        output,
+        wm::phone_area(output),
+        animations,
+    ));
+    update_pointer_focus(hub, None);
+}
+
+/// Input while the switcher is open: it takes the pointer and keyboard.
+pub(super) fn route_switcher_input(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    event: InputEvent,
+    now: Instant,
+) {
+    let Some(switcher) = hub.switcher.as_mut() else {
+        return;
+    };
+    let action = match event {
+        InputEvent::PointerMotion { x, y } => {
+            hub.pointer_x = x;
+            hub.pointer_y = y;
+            switcher.motion(x, y);
+            SwitcherAction::None
+        }
+        InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        } => switcher.press(hub.pointer_x, hub.pointer_y),
+        InputEvent::PointerButton {
+            button: 0x110,
+            pressed: false,
+        } => switcher.release(now),
+        InputEvent::PointerAxis { value, .. } if value.abs() > 0.01 => {
+            switcher.step(if value > 0.0 { 1 } else { -1 });
+            SwitcherAction::None
+        }
+        InputEvent::Key { key, pressed } => {
+            if matches!(key, 42 | 54) {
+                hub.shift_down = pressed;
+            }
+            if matches!(key, 100 | 125 | 126) {
+                hub.super_down = pressed;
+                hub.super_tap = false;
+                return;
+            }
+            match (pressed, key) {
+                (false, _) => SwitcherAction::None,
+                // Super+Tab again returns to the app.
+                (true, 15) if hub.super_down => SwitcherAction::Return,
+                (true, _) => switcher.key(key, now),
+            }
+        }
+        InputEvent::Focus(false) => {
+            hub.super_down = false;
+            hub.shift_down = false;
+            SwitcherAction::None
+        }
+        _ => SwitcherAction::None,
+    };
+    match action {
+        SwitcherAction::None => {}
+        SwitcherAction::Open(id) => {
+            hub.switcher = None;
+            phone_activate(hub, surfaces, id);
+        }
+        SwitcherAction::Close(id) => {
+            queue_input(hub, id.0, RoutedInput::Close { surface: id.1 });
+            if hub.switcher.as_ref().is_some_and(Switcher::finished) {
+                hub.switcher = None;
+                phone_go_home(hub);
+            }
+        }
+        SwitcherAction::Home => {
+            hub.switcher = None;
+            phone_go_home(hub);
+        }
+        SwitcherAction::Return => hub.switcher = None,
+    }
+}
+
+/// Every desktop window the switcher and overview show, most recently
+/// used first. Dialogs come with their parent.
+pub(super) fn window_sources<'a>(
+    hub: &InputHub,
+    surfaces: &'a [SurfaceSnapshot],
+) -> Vec<WindowSource<'a>> {
+    let mut windows: Vec<&wm::ManagedWindow> = hub
+        .wm
+        .windows()
+        .iter()
+        .filter(|w| w.parent.is_none())
+        .collect();
+    windows.sort_by_key(|w| std::cmp::Reverse(w.z_order));
+    windows
+        .into_iter()
+        .filter_map(|w| {
+            let s = surfaces.iter().find(|s| {
+                s.kind == SurfaceKind::Application && (s.client_id, s.surface_id) == w.id
+            })?;
+            Some(WindowSource {
+                id: w.id,
+                app_id: &s.app_id,
+                title: &s.title,
+                pixels: &s.pixels,
+                buffer_size: s.buffer_size,
+                argb: s.argb,
+                dmabuf: card_dmabuf(s),
+                workspace: w.workspace,
+                frame: Rect {
+                    x: s.x,
+                    y: s.y,
+                    width: s.width,
+                    height: s.height,
+                },
+            })
+        })
+        .take(views::MAX_WINDOWS)
+        .collect()
+}
+
+/// Takes the keyboard from the focused window while a view is open, so it
+/// does not see Alt or Super held forever.
+pub(super) fn take_keyboard_for_view(hub: &mut InputHub) {
+    close_panel(hub);
+    hub.view_focus = hub.keyboard_focus;
+    set_keyboard_focus(hub, None);
+    update_pointer_focus(hub, None);
+}
+
+pub(super) fn open_alt_tab(
+    hub: &mut InputHub,
+    surfaces: &[SurfaceSnapshot],
+    output: (u32, u32),
+    now: Instant,
+) {
+    if hub.wm.is_phone() || hub.alt_tab.is_some() || hub.overview.is_some() {
+        return;
+    }
+    let windows = window_sources(hub, surfaces);
+    if windows.is_empty() {
+        return;
+    }
+    let view = AltTab::open(
+        &windows,
+        output,
+        hub.shift_down,
+        hub.wm.animations_enabled(),
+        now,
+    );
+    drop(windows);
+    hub.alt_tab = Some(view);
+    take_keyboard_for_view(hub);
+}
+
+pub(super) fn open_overview(
+    hub: &mut InputHub,
+    surfaces: &[SurfaceSnapshot],
+    output: (u32, u32),
+    now: Instant,
+) {
+    if hub.wm.is_phone() || hub.alt_tab.is_some() || hub.overview.is_some() {
+        return;
+    }
+    let windows = window_sources(hub, surfaces);
+    let view = Overview::open(
+        &windows,
+        hub.wm.active_workspace(),
+        hub.wm.workspace_occupancy(),
+        output,
+        hub.wm.animations_enabled(),
+        now,
+    );
+    drop(windows);
+    hub.overview = Some(view);
+    take_keyboard_for_view(hub);
+    // The shell closes its panels and banner, as for the phone switcher.
+    hub.panel_requests.push_back(protocol::PANEL_SWITCHER);
+}
+
+/// Brings an open view in line with the windows (live thumbnails, closed
+/// windows, workspace moves).
+pub(super) fn refresh_views(hub: &mut InputHub, surfaces: &[SurfaceSnapshot]) {
+    if hub.alt_tab.is_none() && hub.overview.is_none() {
+        return;
+    }
+    let windows = window_sources(hub, surfaces);
+    let active = hub.wm.active_workspace();
+    let occupancy = hub.wm.workspace_occupancy();
+    // The sources borrow `surfaces`, not the hub, but the borrow checker
+    // sees `hub.wm`; collect what the views need first.
+    let InputHub {
+        alt_tab, overview, ..
+    } = hub;
+    if let Some(view) = alt_tab.as_mut() {
+        view.refresh(&windows);
+    }
+    if let Some(view) = overview.as_mut() {
+        view.refresh(&windows, active, occupancy);
+    }
+}
+
+/// Closes the switcher or overview, bringing `activate` to the front, or
+/// giving the keyboard back to the window that had it.
+pub(super) fn close_view(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    activate: Option<(u64, u32)>,
+    output: (u32, u32),
+    now: Instant,
+) {
+    hub.alt_tab = None;
+    hub.overview = None;
+    hub.search_xkb = None;
+    let previous = hub.view_focus.take();
+    match activate.filter(|&id| hub.wm.contains(id)) {
+        Some(id) => desk_activate(hub, surfaces, id, output, now),
+        None => {
+            let focus = previous
+                .filter(|&id| {
+                    hub.wm
+                        .window(id)
+                        .is_some_and(|w| w.workspace == hub.active_workspace && !w.minimized)
+                })
+                .or_else(|| hub.wm.focused());
+            set_keyboard_focus(hub, focus);
+        }
+    }
+}
+
+/// Shows `id`'s workspace, restores the window if minimized, and brings it
+/// to the front with the keyboard.
+pub(super) fn desk_activate(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    id: (u64, u32),
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    let Some(index) = surfaces
+        .iter()
+        .position(|s| (s.client_id, s.surface_id) == id)
+    else {
+        return;
+    };
+    surfaces[index].minimized = false;
+    let (workspace, minimized) = hub
+        .wm
+        .window(id)
+        .map_or((surfaces[index].workspace, false), |w| {
+            (w.workspace, w.minimized)
+        });
+    if hub.wm.set_workspace(workspace, output, reserved, now) {
+        hub.active_workspace = hub.wm.active_workspace();
+        hub.pointer_focus = None;
+    }
+    hub.wm.set_focused(Some(id));
+    if minimized {
+        hub.wm
+            .relayout_workspace(workspace, output, reserved, now, true);
+    }
+    let window = surfaces.remove(index);
+    surfaces.push(window);
+    set_keyboard_focus(hub, Some(id));
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+/// Moves a window to another workspace from the overview.
+pub(super) fn desk_move(
+    hub: &mut InputHub,
+    surfaces: &mut [SurfaceSnapshot],
+    id: (u64, u32),
+    workspace: u8,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    let target = workspace.min(wm::MAX_WORKSPACE);
+    if !hub.wm.move_to_workspace(id, target, output, reserved, now) {
+        return;
+    }
+    if let Some(surface) = surfaces
+        .iter_mut()
+        .find(|s| (s.client_id, s.surface_id) == id)
+    {
+        surface.workspace = target;
+    }
+    if hub.view_focus == Some(id) {
+        hub.view_focus = None;
+    }
+    sync_wm_to_surfaces_and_configure(hub, surfaces);
+}
+
+pub(super) fn apply_view_action(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    action: ViewAction,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let reserved = (hub.reserved_top, hub.reserved_bottom);
+    match action {
+        ViewAction::None => {}
+        ViewAction::Cancel => close_view(hub, surfaces, None, output, now),
+        ViewAction::Activate(id) => close_view(hub, surfaces, Some(id), output, now),
+        ViewAction::CloseWindow(id) => queue_input(hub, id.0, RoutedInput::Close { surface: id.1 }),
+        ViewAction::MoveWindow(id, workspace) => {
+            desk_move(hub, surfaces, id, workspace, output, now);
+            refresh_views(hub, surfaces);
+        }
+        ViewAction::Workspace(workspace) => {
+            if hub.wm.set_workspace(workspace, output, reserved, now) {
+                hub.active_workspace = hub.wm.active_workspace();
+                hub.pointer_focus = None;
+                hub.view_focus = hub.wm.focused();
+                sync_wm_to_surfaces_and_configure(hub, surfaces);
+            }
+            refresh_views(hub, surfaces);
+        }
+    }
+}
+
+/// Tracks Shift, Ctrl, Alt, and Super while a view holds the keyboard.
+/// Returns whether `key` was a modifier.
+pub(super) fn track_view_modifier(hub: &mut InputHub, key: u32, pressed: bool) -> bool {
+    match key {
+        42 | 54 => hub.shift_down = pressed,
+        29 | 97 => hub.ctrl_down = pressed,
+        56 => hub.alt_down = pressed,
+        100 if hub.right_alt_plain => hub.alt_down = pressed,
+        100 | 125 | 126 => {
+            if pressed && !hub.super_down {
+                hub.super_tap = true;
+            }
+            hub.super_down = pressed;
+        }
+        _ => {
+            if pressed {
+                hub.super_tap = false;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Input while `Alt+Tab` is open: it takes the pointer and keyboard until
+/// Alt goes up.
+pub(super) fn route_alt_tab_input(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    event: InputEvent,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let action = match event {
+        InputEvent::PointerMotion { x, y } => {
+            hub.pointer_x = x;
+            hub.pointer_y = y;
+            if let Some(view) = hub.alt_tab.as_mut().filter(|view| view.visible(now)) {
+                view.motion(x, y);
+            }
+            ViewAction::None
+        }
+        InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        } => {
+            let (x, y) = (hub.pointer_x, hub.pointer_y);
+            hub.alt_tab
+                .as_mut()
+                .filter(|view| view.visible(now))
+                .map_or(ViewAction::None, |view| view.press(x, y))
+        }
+        InputEvent::Key { key, pressed } => {
+            let was_alt = hub.alt_down;
+            if track_view_modifier(hub, key, pressed) {
+                if was_alt && !hub.alt_down {
+                    hub.alt_tab
+                        .as_ref()
+                        .map_or(ViewAction::Cancel, AltTab::release)
+                } else {
+                    ViewAction::None
+                }
+            } else if pressed {
+                let shift = hub.shift_down;
+                hub.alt_tab
+                    .as_mut()
+                    .map_or(ViewAction::None, |view| view.key(key, shift))
+            } else {
+                ViewAction::None
+            }
+        }
+        InputEvent::Focus(false) => {
+            hub.super_down = false;
+            hub.shift_down = false;
+            hub.ctrl_down = false;
+            hub.alt_down = false;
+            ViewAction::Cancel
+        }
+        _ => ViewAction::None,
+    };
+    apply_view_action(hub, surfaces, action, output, now);
+}
+
+/// The text a key types into the overview search, read with the
+/// configured layout.
+pub(super) fn search_text(hub: &mut InputHub, key: u32, pressed: bool) -> Option<String> {
+    if hub.search_xkb.is_none() && pressed {
+        let [layout, variant, options, model] = &hub.xkb_names;
+        let names = crystal_sys::xkb::RuleNames {
+            rules: None,
+            model: (!model.is_empty()).then_some(model.as_str()),
+            layout: (!layout.is_empty()).then_some(layout.as_str()),
+            variant: (!variant.is_empty()).then_some(variant.as_str()),
+            options: (!options.is_empty()).then_some(options.as_str()),
+        };
+        let mut state = crystal_sys::xkb::Keymap::from_names(&names)
+            .and_then(|keymap| keymap.new_state())
+            .ok()?;
+        state.set_locked_layout(hub.current_group);
+        if hub.shift_down {
+            state.update_key(42, true);
+        }
+        hub.search_xkb = Some(state);
+    }
+    let state = hub.search_xkb.as_mut()?;
+    state.update_key(key, pressed);
+    if !pressed || hub.ctrl_down || hub.alt_down || hub.super_down {
+        return None;
+    }
+    state.key_utf8(key)
+}
+
+/// Input while the overview is open: it takes the pointer and keyboard.
+pub(super) fn route_overview_input(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    event: InputEvent,
+    output: (u32, u32),
+    now: Instant,
+) {
+    let (x, y) = (hub.pointer_x, hub.pointer_y);
+    let action = match event {
+        InputEvent::PointerMotion { x, y } => {
+            hub.pointer_x = x;
+            hub.pointer_y = y;
+            if let Some(view) = hub.overview.as_mut() {
+                view.motion(x, y);
+            }
+            ViewAction::None
+        }
+        InputEvent::PointerButton { button, pressed } => match (button, pressed) {
+            (0x110, true) | (0x112, true) => hub
+                .overview
+                .as_mut()
+                .map_or(ViewAction::None, |view| view.press(x, y, button == 0x112)),
+            (0x110, false) => hub
+                .overview
+                .as_mut()
+                .map_or(ViewAction::None, Overview::release),
+            _ => ViewAction::None,
+        },
+        InputEvent::Key { key, pressed } => {
+            let was_super = hub.super_down;
+            if track_view_modifier(hub, key, pressed) {
+                if let Some(state) = hub.search_xkb.as_mut() {
+                    state.update_key(key, pressed);
+                }
+                // A tap on Super closes the overview, like Esc.
+                if was_super && !hub.super_down && std::mem::take(&mut hub.super_tap) {
+                    ViewAction::Cancel
+                } else {
+                    ViewAction::None
+                }
+            } else if pressed && key == 15 && hub.super_down {
+                // Super+Tab again closes it.
+                ViewAction::Cancel
+            } else if pressed && matches!(key, 1 | 14 | 15 | 28 | 96 | 103 | 105 | 106 | 108 | 111)
+            {
+                hub.overview
+                    .as_mut()
+                    .map_or(ViewAction::None, |view| view.key(key))
+            } else {
+                if let Some(text) = search_text(hub, key, pressed)
+                    && let Some(view) = hub.overview.as_mut()
+                {
+                    view.type_text(&text);
+                }
+                ViewAction::None
+            }
+        }
+        InputEvent::Focus(false) => {
+            hub.super_down = false;
+            hub.shift_down = false;
+            hub.ctrl_down = false;
+            hub.alt_down = false;
+            ViewAction::None
+        }
+        _ => ViewAction::None,
+    };
+    apply_view_action(hub, surfaces, action, output, now);
+}
+
+pub(super) fn toggle_start(hub: &mut InputHub, panel: u32) {
+    let open = matches!(
+        hub.active_panel,
+        Some(protocol::PANEL_START | protocol::PANEL_START_SEARCH)
+    );
+    if open {
+        close_panel(hub);
+    } else {
+        hub.active_panel = Some(panel);
+        hub.panel_requests.push_back(panel);
+    }
+}
+
+/// Closes whichever shell panel is open and returns the keyboard to the
+/// focused window.
+pub(super) fn close_panel(hub: &mut InputHub) {
+    if hub.active_panel.take().is_some() {
+        hub.panel_requests.push_back(protocol::PANEL_CLOSE);
+    }
+    set_keyboard_grab(hub, None);
+}
+
+/// Moves the keyboard to a shell surface (`Some`) or back to the focused
+/// window (`None`), sending leave and enter events on both sides.
+pub(super) fn set_keyboard_grab(hub: &mut InputHub, grab: Option<(u64, u32)>) {
+    if grab == hub.keyboard_grab {
+        return;
+    }
+    let previous = hub.keyboard_grab.or(hub.keyboard_focus);
+    if let Some((client, surface)) = previous {
+        queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
+    }
+    hub.keyboard_grab = grab;
+    if let Some((client, surface)) = grab.or(hub.keyboard_focus) {
+        queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
+    }
+    input_method::sync_focus(hub);
+}
+
+pub(super) fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f64, f64)>) {
+    let focus = hit.map(|(client, surface, _, _)| (client, surface));
+    if focus != hub.pointer_focus {
+        if let Some((client, surface)) = hub.pointer_focus {
+            queue_input(hub, client, RoutedInput::PointerLeave { surface });
+        }
+        if let Some((client, surface, x, y)) = hit {
+            queue_input(hub, client, RoutedInput::PointerEnter { surface, x, y });
+        }
+        hub.pointer_focus = focus;
+    }
+}
+pub(super) fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
+    // A window with a modal dialog open hands the keyboard to the dialog.
+    let focus = focus.map(|id| hub.wm.modal_target(id));
+    if focus == hub.keyboard_focus {
+        return;
+    }
+    if hub.keyboard_grab.is_some() {
+        // The shell holds the keyboard; the window gets it back on release.
+        hub.keyboard_focus = focus;
+        input_method::sync_focus(hub);
+        return;
+    }
+    if let Some((client, surface)) = hub.keyboard_focus {
+        if hub.per_window_layout && hub.num_layouts > 1 {
+            let group = hub.current_group;
+            hub.window_layouts.insert((client, surface), group);
+        }
+        queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
+    }
+    if let Some((client, surface)) = focus {
+        queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
+        if hub.per_window_layout && hub.num_layouts > 1 {
+            let target = hub
+                .window_layouts
+                .get(&(client, surface))
+                .copied()
+                .unwrap_or(0)
+                % hub.num_layouts;
+            if target != hub.current_group {
+                hub.current_group = target;
+                hub.pending_group_change = Some(target);
+                let depressed = hub.depressed_modifiers;
+                let latched = hub.latched_modifiers;
+                let locked = hub.locked_modifiers;
+                queue_input(
+                    hub,
+                    client,
+                    RoutedInput::Modifiers {
+                        depressed,
+                        latched,
+                        locked,
+                        group: target,
+                    },
+                );
+            }
+        }
+    }
+    hub.keyboard_focus = focus;
+    input_method::sync_focus(hub);
+}
+pub(super) fn hub_pointer_x(hub: &InputHub) -> f64 {
+    hub.pointer_x
+}
+pub(super) fn hub_pointer_y(hub: &InputHub) -> f64 {
+    hub.pointer_y
+}
+
+pub(super) fn queue_input(hub: &mut InputHub, client: u64, event: RoutedInput) {
+    hub.queues.entry(client).or_default().push_back(event);
+}

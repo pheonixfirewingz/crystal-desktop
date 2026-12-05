@@ -79,11 +79,11 @@ pub struct WindowIcon {
     /// The stock icon name; the shell resolves it from the icon theme.
     pub name: Option<String>,
     /// Side of `pixels` (0 without pixel data), at most
-    /// [`TOPLEVEL_ICON_PIXELS`].
+    /// [`crate::inner::TOPLEVEL_ICON_PIXELS`].
     pub size: u32,
     /// Premultiplied ARGB.
     pub pixels: Arc<[u32]>,
-    /// [`TITLEBAR_ICON_PIXELS`] square, when there is pixel data.
+    /// [`crate::inner::TITLEBAR_ICON_PIXELS`] square, when there is pixel data.
     pub titlebar: Option<Arc<[u32]>>,
 }
 
