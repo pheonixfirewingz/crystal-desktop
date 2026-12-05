@@ -2546,6 +2546,11 @@ impl Shell {
                     default_action,
                     critical,
                 } => {
+                    // Forget notifications that are gone (dismissed, opened,
+                    // or past the history), so the map stays within it.
+                    let notifications = &self.notifications;
+                    self.portal_notif_ids
+                        .retain(|_, id| notifications.get(*id).is_some());
                     let key = (app_id.clone(), id.clone());
                     let notif_id = *self.portal_notif_ids.entry(key).or_insert_with(|| {
                         let next = self.next_portal_notif_id;

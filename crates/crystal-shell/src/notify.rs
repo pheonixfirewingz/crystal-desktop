@@ -43,6 +43,9 @@ pub const MAX_HISTORY: usize = 50;
 pub const CONFIG_ERROR: u32 = u32::MAX;
 /// Id of the low-battery warning notification.
 pub const LOW_BATTERY: u32 = u32::MAX - 1;
+/// Ids of the notifications passed by `crystal-comp --notification`
+/// (goldens), counting down for at most [`MAX_HISTORY`].
+pub const STARTUP_FIRST: u32 = u32::MAX - 2;
 /// Id of the "Thunderbolt device waiting for approval" notification (below
 /// the goldens' startup notifications).
 pub const THUNDERBOLT: u32 = u32::MAX - 64;
@@ -318,7 +321,7 @@ pub fn startup_notifications() -> Vec<Notification> {
                 .take(MAX_HISTORY)
                 .enumerate()
                 .map(|(index, summary)| Notification {
-                    id: u32::MAX - 1 - index as u32,
+                    id: STARTUP_FIRST - index as u32,
                     app: "system".into(),
                     app_name: "Crystal".into(),
                     summary: summary.to_owned(),
