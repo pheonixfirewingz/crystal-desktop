@@ -245,6 +245,29 @@ const UEVENT_COOLDOWN: Duration = Duration::from_secs(2);
 /// the minute, so it costs at most one extra wakeup a minute.
 const UEVENT_CHATTY: Duration = Duration::from_secs(90);
 
+/// Below this charge, discharging, the battery warning shows once.
+const LOW_BATTERY_PERCENT: u8 = 30;
+/// Charging to this level turns Power saver back off.
+const AUTO_SAVER_OFF_PERCENT: u8 = 80;
+/// At this charge, discharging, the session shuts down safely after
+/// [`CRITICAL_SHUTDOWN_GRACE`].
+const CRITICAL_BATTERY_PERCENT: u8 = 10;
+const CRITICAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// Most windows, and window icons, the shell tracks.
+const MAX_WINDOWS: usize = 512;
+const MAX_WINDOW_ICONS: usize = 512;
+/// Clipboard history entries kept; the compositor sends at most 25.
+const MAX_CLIPBOARD_ITEMS: usize = 64;
+/// evdev `KEY_V`: Ctrl+V pastes into the shell's text fields.
+const KEY_V: u32 = 47;
+/// `org.freedesktop.Notifications` `NotificationClosed` reasons.
+const CLOSED_EXPIRED: u32 = 1;
+const CLOSED_DISMISSED: u32 = 2;
+/// `org.freedesktop.impl.portal.Background` app states.
+const APP_RUNNING: u32 = 1;
+const APP_ACTIVE: u32 = 2;
+
 const SOURCE_CONFIG: u32 = 1;
 const SOURCE_UEVENT: u32 = 2;
 const SOURCE_PULSE: u32 = 3;
@@ -1463,7 +1486,10 @@ impl Shell {
         {
             self.answer(
                 &notification,
-                crystal_ui::dbus::NotificationReply::Closed { id, reason: 1 },
+                crystal_ui::dbus::NotificationReply::Closed {
+                    id,
+                    reason: CLOSED_EXPIRED,
+                },
             );
             self.invalidate_chrome(cx);
         }
@@ -1962,7 +1988,10 @@ impl Shell {
             if let Some(notification) = self.notifications.remove(id) {
                 self.answer(
                     &notification,
-                    crystal_ui::dbus::NotificationReply::Closed { id, reason: 2 },
+                    crystal_ui::dbus::NotificationReply::Closed {
+                        id,
+                        reason: CLOSED_DISMISSED,
+                    },
                 );
             }
         }
@@ -2023,7 +2052,7 @@ impl Shell {
             Key::Backspace => {
                 text.pop();
             }
-            Key::Raw(47) if key.modifiers.ctrl => {
+            Key::Raw(KEY_V) if key.modifiers.ctrl => {
                 cx.request_clipboard();
                 return;
             }
@@ -2278,7 +2307,10 @@ impl Shell {
         };
         self.answer(
             &notification,
-            crystal_ui::dbus::NotificationReply::Closed { id, reason: 2 },
+            crystal_ui::dbus::NotificationReply::Closed {
+                id,
+                reason: CLOSED_DISMISSED,
+            },
         );
         self.after_list_change(cx);
         self.close_all(cx);
@@ -2526,7 +2558,9 @@ impl Shell {
                 portal::PortalEvent::SetWallpaper(path) => {
                     let mut cfg = self.config.current().clone();
                     cfg.wallpaper = path.to_string_lossy().into_owned();
-                    let _ = self.config.save(cfg);
+                    if let Err(error) = self.config.save(cfg) {
+                        eprintln!("crystal-shell: cannot save the wallpaper: {error}");
+                    }
                     self.sync_wallpaper(cx);
                 }
                 portal::PortalEvent::CloseDialog { handle } => {
@@ -2844,9 +2878,8 @@ impl Shell {
                 if app_id.is_empty() {
                     return None;
                 }
-                // 2 active, 1 running.
                 let active = window.id() == self.focus && !window.minimized;
-                Some((app_id, if active { 2 } else { 1 }))
+                Some((app_id, if active { APP_ACTIVE } else { APP_RUNNING }))
             })
             .collect();
         portal.update_app_states(states);
@@ -2888,7 +2921,7 @@ impl Shell {
             .and_then(|origin| origin.appdir.clone());
         let app_id_hint = window.app_id.clone();
         self.crashes.note_owner(pid, &key);
-        if self.windows.len() < 512 {
+        if self.windows.len() < MAX_WINDOWS {
             self.windows.push(window);
         }
         self.load_logo_for_key(&key, Some(&app_id_hint), appdir.as_deref());
@@ -2931,7 +2964,7 @@ impl Shell {
             None
         };
         match logo {
-            Some(logo) if self.window_icons.len() < 512 => {
+            Some(logo) if self.window_icons.len() < MAX_WINDOW_ICONS => {
                 self.window_icons.insert((client, surface), logo.clone());
                 // If this window belongs to a pinned app or a program file
                 // (e.g. an AppImage on the desktop) with no theme/program logo,
@@ -3196,7 +3229,7 @@ impl Shell {
 
     /// Pins `key` to the taskbar, or unpins it.
     fn toggle_taskbar_pin(&mut self, key: &str, cx: &mut UpdateCx) {
-        let _ = self.config.reload();
+        self.reload_before_save();
         let mut config = self.config.current().clone();
         let pinned = if let Some(index) = config.taskbar_pins.iter().position(|pin| pin == key) {
             config.taskbar_pins.remove(index);
@@ -3297,6 +3330,14 @@ impl Shell {
         }
     }
 
+    /// Picks up changes another program made before the shell saves on
+    /// top of them.
+    fn reload_before_save(&mut self) {
+        if let Err(error) = self.config.reload() {
+            eprintln!("crystal-shell: cannot reload the configuration: {error}");
+        }
+    }
+
     fn persist_layout(&mut self, mode: u32) {
         let layout = if mode == LAYOUT_FLOATING {
             "Floating"
@@ -3306,7 +3347,7 @@ impl Shell {
         if self.config.current().preference("window_layout", "Tiling") == layout {
             return;
         }
-        let _ = self.config.reload();
+        self.reload_before_save();
         let mut config = self.config.current().clone();
         config
             .preferences
@@ -3387,13 +3428,7 @@ impl Shell {
                 .unwrap_or_else(|| "/usr/lib/crystal/crystal-greeter".into());
             let mut command = std::process::Command::new(program);
             command.arg("--switch");
-            match crystal_sys::process::spawn(&mut command) {
-                Ok(child) => {
-                    let notifier = crystal_sys::process::exit_notifier(&child).ok();
-                    self.children.push((child, notifier));
-                }
-                Err(error) => eprintln!("crystal-shell: cannot switch users: {error}"),
-            }
+            self.track(crystal_sys::process::spawn(&mut command), "crystal-greeter");
             return;
         }
         if !self.system_session {
@@ -3415,10 +3450,7 @@ impl Shell {
             Power::Lock | Power::LogOut | Power::SwitchUser => return,
         };
         match crystal_sys::power::perform(system_action) {
-            Ok(Some(child)) => {
-                let notifier = crystal_sys::process::exit_notifier(&child).ok();
-                self.children.push((child, notifier));
-            }
+            Ok(Some(child)) => self.track(Ok(child), "the power helper"),
             Ok(None) => {}
             Err(error) => eprintln!("crystal-shell: power {system_action:?}: {error}"),
         }
@@ -3513,10 +3545,32 @@ impl Shell {
         );
     }
 
+    /// Replaces the battery warning. It shows its banner even in Do not
+    /// disturb: running out of power loses work.
+    fn post_battery_warning(&mut self, summary: String, body: &str, cx: &mut UpdateCx) {
+        self.notifications.remove(notify::LOW_BATTERY);
+        let centre = self.panel() == Some(Panel::Centre);
+        self.notifications.push(
+            Notification {
+                rich: notify::Rich::default(),
+                id: notify::LOW_BATTERY,
+                app: "battery".into(),
+                app_name: "Battery".into(),
+                summary,
+                body: body.into(),
+                at: Instant::now(),
+            },
+            !centre,
+        );
+        self.after_list_change(cx);
+        if !centre {
+            self.show_banner(notify::LOW_BATTERY, cx);
+        }
+    }
+
     /// Enable Power saver and show a low-battery warning popup once per
     /// discharge when battery drops to 30% (or the configured threshold).
     fn check_auto_saver(&mut self, cx: &mut UpdateCx) {
-        const LOW_BATTERY_PERCENT: u8 = 30;
         let pref = self.config.current().preference("auto_saver", "30%");
         let auto_saver_threshold = match pref {
             "10%" => Some(10),
@@ -3542,24 +3596,11 @@ impl Shell {
                     } else {
                         "Plug in your charger soon."
                     };
-                    self.notifications.remove(notify::LOW_BATTERY);
-                    let centre = self.panel() == Some(Panel::Centre);
-                    self.notifications.push(
-                        Notification {
-                            rich: notify::Rich::default(),
-                            id: notify::LOW_BATTERY,
-                            app: "battery".into(),
-                            app_name: "Battery".into(),
-                            summary: format!("Low battery ({}%)", battery.percent),
-                            body: body.into(),
-                            at: Instant::now(),
-                        },
-                        !centre,
+                    self.post_battery_warning(
+                        format!("Low battery ({}%)", battery.percent),
+                        body,
+                        cx,
                     );
-                    self.after_list_change(cx);
-                    if !centre {
-                        self.show_banner(notify::LOW_BATTERY, cx);
-                    }
                 }
             }
             Some(battery)
@@ -3589,7 +3630,6 @@ impl Shell {
             }
         }
         // Turn Power saver off automatically once charging reaches 80%.
-        const AUTO_SAVER_OFF_PERCENT: u8 = 80;
         match self.status.battery {
             Some(battery) if battery.charging && battery.percent >= AUTO_SAVER_OFF_PERCENT => {
                 if self.auto_saver_off_armed && self.quick().power_saver {
@@ -3602,33 +3642,17 @@ impl Shell {
             }
             _ => {}
         }
-        // Safe shutdown at <= 10% while discharging, with a 30-second grace
-        // window cancelled immediately if the charger is plugged in.
-        const CRITICAL_BATTERY_PERCENT: u8 = 10;
-        const CRITICAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+        // Safe shutdown at CRITICAL_BATTERY_PERCENT while discharging, after
+        // a grace window cancelled at once if the charger is plugged in.
         match self.status.battery {
             Some(battery) if !battery.charging && battery.percent <= CRITICAL_BATTERY_PERCENT => {
                 if !self.critical_shutdown_triggered && self.critical_shutdown_at.is_none() {
                     self.critical_shutdown_at = Some(Instant::now() + CRITICAL_SHUTDOWN_GRACE);
-                    self.notifications.remove(notify::LOW_BATTERY);
-                    let centre = self.panel() == Some(Panel::Centre);
-                    self.notifications.push(
-                        Notification {
-                            rich: notify::Rich::default(),
-                            id: notify::LOW_BATTERY,
-                            app: "battery".into(),
-                            app_name: "Battery".into(),
-                            summary: format!("Critical battery ({}%)", battery.percent),
-                            body: "Shutting down safely in 30 seconds — plug in your charger to cancel."
-                                .into(),
-                            at: Instant::now(),
-                        },
-                        !centre,
+                    self.post_battery_warning(
+                        format!("Critical battery ({}%)", battery.percent),
+                        "Shutting down safely in 30 seconds — plug in your charger to cancel.",
+                        cx,
                     );
-                    self.after_list_change(cx);
-                    if !centre {
-                        self.show_banner(notify::LOW_BATTERY, cx);
-                    }
                 }
             }
             Some(battery) if battery.charging || battery.percent > CRITICAL_BATTERY_PERCENT => {
@@ -3719,7 +3743,7 @@ impl Shell {
                 });
             }
             Key::Backspace => self.start.backspace(),
-            Key::Raw(47) if key.modifiers.ctrl => {
+            Key::Raw(KEY_V) if key.modifiers.ctrl => {
                 cx.request_clipboard();
                 return Redraw::None;
             }
@@ -3778,7 +3802,7 @@ impl Shell {
         let kind = clipboard::Kind::from_wire(reader.uint()?);
         let (width, height) = (reader.uint()?, reader.uint()?);
         let thumb = clipboard::thumbnail(width, height, reader.array()?);
-        if self.clipboard.items.len() < 64 {
+        if self.clipboard.items.len() < MAX_CLIPBOARD_ITEMS {
             self.clipboard.items.push(clipboard::ClipboardItem {
                 id,
                 text,
@@ -4778,10 +4802,8 @@ impl App for Shell {
                     if self.panel() == Some(Panel::Quick) {
                         cx.invalidate_surface(QUICK, Redraw::View);
                     }
-                    Redraw::None
-                } else {
-                    Redraw::None
                 }
+                Redraw::None
             }
             SOURCE_PULSE => {
                 let event = self.pulse.as_mut().map(|pulse| pulse.drain());
@@ -4917,11 +4939,9 @@ impl App for Shell {
         self.crashes.on_deadline(now);
         if self.critical_shutdown_at.is_some_and(|due| now >= due) {
             self.critical_shutdown_at = None;
-            if self
-                .status
-                .battery
-                .is_some_and(|battery| !battery.charging && battery.percent <= 10)
-            {
+            if self.status.battery.is_some_and(|battery| {
+                !battery.charging && battery.percent <= CRITICAL_BATTERY_PERCENT
+            }) {
                 self.critical_shutdown_triggered = true;
                 self.power(Power::ShutDown, cx);
                 return Redraw::None;
