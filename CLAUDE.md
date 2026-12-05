@@ -1,8 +1,9 @@
 # Crystal Desktop
 
-Standalone GPL-3.0-or-later Rust workspace inside LunaOS, with its own
-`Cargo.toml`, lock file, and toolchain. Run commands from this directory.
-LunaOS root rules (`cargo xtask`, no crates.io) do not apply here.
+Standalone GPL-3.0-or-later Rust workspace with its own `Cargo.toml`, lock
+file, and toolchain. LunaOS carries it as the submodule
+`os/userspace/crystal-desktop`; LunaOS rules (`cargo xtask`, no crates.io) do
+not apply here.
 Background, build, and run instructions: `README.md`.
 
 ## Priorities
@@ -92,8 +93,8 @@ cargo run -p crystal-acceptance -- --audit-lock
 cargo run -p crystal-acceptance   # isolated scale-1 Wayland session
 ```
 
-Build output goes to the LunaOS top-level `target/`. Do not hard-code
-`target/debug`.
+The target directory can be configured (inside a LunaOS checkout it is the
+LunaOS top-level `target/`). Do not hard-code `target/debug`.
 
 Idle check: in a nested session left alone,
 `grep voluntary_ctxt_switches /proc/$(pgrep -n crystal-comp)/status` must not
