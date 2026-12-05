@@ -3,17 +3,16 @@
 //! closed page holds no connection and wakes nothing.
 use crystal_config::Config;
 use crystal_sys::fd::AsFd;
-use crystal_sys::poll::Waker;
 use crystal_sys::rfkill::{RadioKind, Rfkill};
 use crystal_sys::{power, route, time, uevent};
 use crystal_ui::dbus::bluez::Bluetooth;
 use crystal_ui::dbus::nm::{Join, NetworkManager, Primary};
 use crystal_ui::dbus::system::TimeDate;
 use crystal_ui::dbus::{Bus, BusKind};
+use crystal_ui::task::Task;
 use crystal_ui::{Redraw, Source, SourceSet, pulse};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const BUS: u32 = 1;
@@ -53,87 +52,17 @@ pub const CARD_SLOTS: usize = 4;
 
 const SLIDER_PREVIEW_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Background `.desktop` app scanner so opening Notifications or Default Apps
-/// renders immediately without blocking on filesystem I/O.
-struct AppsLoader {
-    waker: Arc<Waker>,
-    cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Vec<crystal_ui::apps::AppEntry>>>>,
-}
-
-impl AppsLoader {
-    fn start() -> Option<Self> {
-        let waker = Arc::new(Waker::new().ok()?);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let waker_bg = Arc::clone(&waker);
-        let cancel_bg = Arc::clone(&cancel);
-        let result_bg = Arc::clone(&result);
-        std::thread::Builder::new()
-            .name("refract-apps".into())
-            .spawn(move || {
-                let apps = crystal_ui::apps::discover_apps();
-                if !cancel_bg.load(Ordering::Relaxed) {
-                    if let Ok(mut slot) = result_bg.lock() {
-                        *slot = Some(apps);
-                    }
-                    waker_bg.wake();
-                }
-            })
-            .ok()?;
-        Some(Self {
-            waker,
-            cancel,
-            result,
-        })
-    }
-
-    fn take(&self) -> Option<Vec<crystal_ui::apps::AppEntry>> {
-        let _ = self.waker.drain();
-        self.result.lock().ok()?.take()
-    }
-}
-
-impl Drop for AppsLoader {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Imports a VPN file with `nmcli` on a short-lived thread: NetworkManager
-/// has no D-Bus call for it, and each VPN plugin parses its own format.
-struct VpnImport {
-    waker: Arc<Waker>,
-    result: Arc<Mutex<Option<Result<String, String>>>>,
-}
-
-impl VpnImport {
-    fn start(path: std::path::PathBuf) -> io::Result<Self> {
-        let kind = vpn_file_kind(&path).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Choose a WireGuard (.conf), OpenVPN (.ovpn), or Cisco (.pcf) file",
-            )
-        })?;
-        let waker = Arc::new(Waker::new()?);
-        let result = Arc::new(Mutex::new(None));
-        let (waker_bg, result_bg) = (Arc::clone(&waker), Arc::clone(&result));
-        std::thread::Builder::new()
-            .name("refract-vpn-import".into())
-            .spawn(move || {
-                let outcome = run_import(kind, &path);
-                if let Ok(mut slot) = result_bg.lock() {
-                    *slot = Some(outcome);
-                }
-                waker_bg.wake();
-            })?;
-        Ok(Self { waker, result })
-    }
-
-    fn take(&self) -> Option<Result<String, String>> {
-        let _ = self.waker.drain();
-        self.result.lock().ok()?.take()
-    }
+/// Starts importing a VPN file with `nmcli` on a short-lived thread:
+/// NetworkManager has no D-Bus call for it, and each VPN plugin parses its
+/// own format.
+fn start_vpn_import(path: std::path::PathBuf) -> io::Result<Task<Result<String, String>>> {
+    let kind = vpn_file_kind(&path).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a WireGuard (.conf), OpenVPN (.ovpn), or Cisco (.pcf) file",
+        )
+    })?;
+    Task::spawn("refract-vpn-import", move || run_import(kind, &path))
 }
 
 /// The `nmcli connection import` type of a VPN file.
@@ -203,7 +132,9 @@ pub struct Hardware {
     links: Vec<route::Link>,
     pub hostname: String,
     pub apps: Vec<crystal_ui::apps::AppEntry>,
-    apps_loader: Option<AppsLoader>,
+    /// Scans `.desktop` files off the event loop, so opening Notifications
+    /// or Default Apps renders at once.
+    apps_loader: Option<Task<Vec<crystal_ui::apps::AppEntry>>>,
     power_events: Option<uevent::UeventSocket>,
     pub battery: Option<power::Battery>,
     pub charge_limit: Option<power::ChargeLimit>,
@@ -241,7 +172,7 @@ pub struct Hardware {
     pub printing: Option<crate::printing::Printing>,
     pub power: Option<crate::power::Power>,
     pub defaults: Option<crate::defaults::Defaults>,
-    vpn_import: Option<VpnImport>,
+    vpn_import: Option<Task<Result<String, String>>>,
     /// The last VPN import's outcome, for the Network page.
     pub vpn_status: Option<String>,
 }
@@ -264,7 +195,8 @@ impl Hardware {
             if deterministic() {
                 self.apps = crystal_ui::apps::discover_apps();
             } else {
-                self.apps_loader = AppsLoader::start();
+                self.apps_loader =
+                    Task::spawn("refract-apps", crystal_ui::apps::discover_apps).ok();
             }
         }
         if deterministic() {
@@ -707,7 +639,7 @@ impl Hardware {
             return Ok(());
         }
         self.vpn_status = Some("Adding the VPN…".into());
-        match VpnImport::start(path) {
+        match start_vpn_import(path) {
             Ok(import) => {
                 self.vpn_import = Some(import);
                 Ok(())
@@ -886,10 +818,10 @@ impl Hardware {
             sources.push(Source::new(UPDATES, updates.as_fd()));
         }
         if let Some(loader) = &self.apps_loader {
-            sources.push(Source::new(APPS, loader.waker.as_fd()));
+            sources.push(Source::new(APPS, loader.as_fd()));
         }
         if let Some(import) = &self.vpn_import {
-            sources.push(Source::new(VPN_IMPORT, import.waker.as_fd()));
+            sources.push(Source::new(VPN_IMPORT, import.as_fd()));
         }
         if let Some(meter) = &self.meter {
             sources.push(Source::new(METER, meter.as_fd()));
@@ -1125,7 +1057,7 @@ impl Hardware {
                 }
                 None => false,
             },
-            VPN_IMPORT => match self.vpn_import.as_ref().and_then(VpnImport::take) {
+            VPN_IMPORT => match self.vpn_import.as_ref().and_then(Task::take) {
                 Some(outcome) => {
                     self.vpn_import = None;
                     self.vpn_status = Some(outcome.unwrap_or_else(|error| error));
@@ -1134,7 +1066,7 @@ impl Hardware {
                 None => false,
             },
             APPS => {
-                if let Some(apps) = self.apps_loader.as_ref().and_then(AppsLoader::take) {
+                if let Some(apps) = self.apps_loader.as_ref().and_then(Task::take) {
                     self.apps = apps;
                     self.apps_loader = None;
                     true

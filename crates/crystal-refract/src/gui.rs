@@ -1,7 +1,6 @@
 use crate::admin::SecretString;
 use crystal_config::{Config, ConfigStore, ConfigWatcher, config_path};
 use crystal_sys::fd::AsFd;
-use crystal_sys::poll::Waker;
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
 use crystal_ui::client::{SurfaceId, SurfaceSpec};
 use crystal_ui::dbus::nm::{EapMethod, Join, Secret, Security, SignIn};
@@ -9,6 +8,7 @@ use crystal_ui::event::{Key, KeyEvent};
 use crystal_ui::geom::{Insets, Point};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Align, Column, Row, Scroll};
+use crystal_ui::task::Task;
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
@@ -22,8 +22,7 @@ use crystal_ui::widgets::{
 };
 use crystal_ui::{App, Redraw, Source, SourceSet, UpdateCx, ViewCx};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const PREVIEW_SOURCE: u32 = 10;
@@ -145,58 +144,26 @@ fn is_theme_key(key: &str) -> bool {
     )
 }
 
-type PreviewResult = (String, Option<Arc<Thumbnail>>);
-
-/// Background PNG thumbnail decoder so switching to the Wallpaper page with a
-/// large custom PNG never stalls the UI thread.
+/// The active custom wallpaper's thumbnail, decoded on a background thread
+/// so a large PNG never stalls the UI.
 struct PreviewLoader {
+    /// The configured wallpaper value the task is decoding.
     path_key: String,
-    waker: Arc<Waker>,
-    cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<PreviewResult>>>,
+    task: Task<Option<Arc<Thumbnail>>>,
 }
 
 impl PreviewLoader {
     fn start(wallpaper: String) -> Option<Self> {
-        let waker = Arc::new(Waker::new().ok()?);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let waker_bg = Arc::clone(&waker);
-        let cancel_bg = Arc::clone(&cancel);
-        let result_bg = Arc::clone(&result);
-        let key_bg = wallpaper.clone();
-        std::thread::Builder::new()
-            .name("refract-preview".into())
-            .spawn(move || {
-                let path = crystal_ui::wallpaper::expand_home(&key_bg);
-                let (width, height) = WALLPAPER_PREVIEW;
-                let thumb =
-                    Thumbnail::load_png(&path, (width * 2.0) as u32, (height * 2.0) as u32).ok();
-                if !cancel_bg.load(Ordering::Relaxed) {
-                    if let Ok(mut slot) = result_bg.lock() {
-                        *slot = Some((key_bg, thumb));
-                    }
-                    waker_bg.wake();
-                }
-            })
-            .ok()?;
+        let path = crystal_ui::wallpaper::expand_home(&wallpaper);
+        let task = Task::spawn("refract-preview", move || {
+            let (width, height) = WALLPAPER_PREVIEW;
+            Thumbnail::load_png(&path, (width * 2.0) as u32, (height * 2.0) as u32).ok()
+        })
+        .ok()?;
         Some(Self {
             path_key: wallpaper,
-            waker,
-            cancel,
-            result,
+            task,
         })
-    }
-
-    fn take(&self) -> Option<(String, Option<Arc<Thumbnail>>)> {
-        let _ = self.waker.drain();
-        self.result.lock().ok()?.take()
-    }
-}
-
-impl Drop for PreviewLoader {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -3431,17 +3398,17 @@ impl App for Refract {
         let mut sources = SourceSet::single(Source::new(0, self.watch.as_fd()));
         self.hardware.sources(&mut sources);
         if let Some(loader) = &self.preview_loader {
-            sources.push(Source::new(PREVIEW_SOURCE, loader.waker.as_fd()));
+            sources.push(Source::new(PREVIEW_SOURCE, loader.task.as_fd()));
         }
         sources
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
         if id == PREVIEW_SOURCE {
-            if let Some((path, thumb)) = self.preview_loader.as_ref().and_then(PreviewLoader::take)
+            if let Some(thumb) = self.preview_loader.as_ref().and_then(|l| l.task.take())
+                && let Some(loader) = self.preview_loader.take()
             {
-                self.preview_loader = None;
-                self.custom_preview = thumb.map(|t| (path, t));
+                self.custom_preview = thumb.map(|t| (loader.path_key, t));
                 return Redraw::View;
             }
             return Redraw::None;
