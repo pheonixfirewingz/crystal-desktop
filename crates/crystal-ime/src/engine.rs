@@ -141,13 +141,19 @@ pub fn open(engine: &str) -> io::Result<Box<dyn Engine>> {
     }
 }
 
-/// The character count of `text` up to byte `offset` (clamped to a
-/// boundary below it).
-pub fn chars_before(text: &str, offset: usize) -> u32 {
+/// `offset` clamped to `text.len()` and rounded down to a UTF-8 boundary.
+fn floor_char_boundary(text: &str, offset: usize) -> usize {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;
     }
+    offset
+}
+
+/// The character count of `text` up to byte `offset` (clamped to a
+/// boundary below it).
+pub fn chars_before(text: &str, offset: usize) -> u32 {
+    let offset = floor_char_boundary(text, offset);
     text[..offset].chars().count() as u32
 }
 
@@ -180,7 +186,7 @@ pub fn delete_bytes(
         // Without the text, assume one byte per character (ASCII).
         return Some((before_chars, after_chars));
     };
-    let cursor = cursor.min(text.len());
+    let cursor = floor_char_boundary(text, cursor);
     let before_text = &text[..cursor];
     let start = before_text
         .char_indices()
@@ -228,5 +234,7 @@ mod tests {
         assert_eq!(delete_bytes(Some((text, 6)), -3, 1), None);
         // Without text: one byte per character.
         assert_eq!(delete_bytes(None, -2, 3), Some((2, 1)));
+        // Mid-codepoint cursor rounds down safely instead of panicking.
+        assert_eq!(delete_bytes(Some((text, 2)), -1, 1), Some((1, 0)));
     }
 }

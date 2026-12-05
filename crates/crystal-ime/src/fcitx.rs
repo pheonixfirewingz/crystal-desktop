@@ -286,7 +286,7 @@ impl Engine for Fcitx {
             &[
                 Value::U32(keysym),
                 // Fcitx takes X keycodes.
-                Value::U32(keycode + 8),
+                Value::U32(keycode.saturating_add(8)),
                 Value::U32(state),
                 Value::Bool(release),
                 Value::U32(0),

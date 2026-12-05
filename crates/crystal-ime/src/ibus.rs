@@ -107,7 +107,16 @@ pub fn table_of(value: &Value) -> Option<Candidates> {
     let candidates = fields.get(7)?.items();
     let labels = fields.get(8).map(Value::items).unwrap_or(&[]);
     let start = cursor / page_size * page_size;
-    let end = (start + page_size).min(candidates.len());
+    if start >= candidates.len() {
+        return Some(Candidates {
+            selected: None,
+            items: Vec::new(),
+            aux: String::new(),
+            has_previous: !candidates.is_empty(),
+            has_next: false,
+        });
+    }
+    let end = start.saturating_add(page_size).min(candidates.len());
     let items = (start..end)
         .filter_map(|index| {
             let text = text_of(&candidates[index])?;
@@ -550,6 +559,10 @@ mod tests {
         let last = table_of(&table(&["a", "b", "c", "d", "e"], 2, 4)).unwrap();
         assert_eq!(last.items, vec![("1".into(), "e".into())]);
         assert!(!last.has_next);
+        // An out-of-range cursor does not overflow or slice past the list.
+        let past = table_of(&table(&["a", "b"], 2, u32::MAX)).unwrap();
+        assert!(past.items.is_empty());
+        assert_eq!(past.selected, None);
     }
 
     #[test]
