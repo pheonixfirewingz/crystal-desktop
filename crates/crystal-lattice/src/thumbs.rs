@@ -537,6 +537,9 @@ impl Thumbs {
         let Ok(waker) = Waker::new().map(Arc::new) else {
             return;
         };
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.finished = false;
+        }
         let (shared, cancel, waker_bg) = (
             Arc::clone(&self.shared),
             Arc::clone(&self.cancel),
@@ -579,7 +582,12 @@ impl Thumbs {
         let (done, finished) = self
             .shared
             .lock()
-            .map(|mut shared| (std::mem::take(&mut shared.done), shared.finished))
+            .map(|mut shared| {
+                (
+                    std::mem::take(&mut shared.done),
+                    std::mem::take(&mut shared.finished),
+                )
+            })
             .unwrap_or_else(|_| (Vec::new(), true));
         if finished {
             self.waker = None;
