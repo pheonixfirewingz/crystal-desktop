@@ -2362,7 +2362,7 @@ impl DesktopState {
                         match kind {
                             OsdKind::Tiling => icon::layout_tiling(canvas, x, y, 20, tokens.text),
                             OsdKind::Floating => {
-                                icon::layout_floating(canvas, x, y, 20, tokens.text)
+                                icon::layout_floating(canvas, x, y, 20, tokens.text);
                             }
                         }
                     },
@@ -3121,7 +3121,10 @@ fn merge_adjacent(rects: &mut Vec<Rect>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "independent drawing inputs; a struct would be built only to be taken apart"
+)]
 fn draw_window_chrome(
     painter: &mut Painter<'_>,
     cover: Option<Rect>,
@@ -3215,7 +3218,10 @@ fn draw_window_chrome(
 
 /// The title bar's tint, rim, edge, app glyph, and controls, offset by
 /// `(dx, dy)` and limited to the canvas clip.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "independent drawing inputs; a struct would be built only to be taken apart"
+)]
 fn draw_titlebar(
     canvas: &mut Canvas<'_>,
     (dx, dy): (i32, i32),
@@ -3323,7 +3329,7 @@ fn draw_titlebar(
         match control {
             DecorationControl::Minimize => icon::minimize(canvas, gx, gy, glyph, color),
             DecorationControl::Maximize if metadata.maximized => {
-                icon::restore(canvas, gx, gy, glyph, color)
+                icon::restore(canvas, gx, gy, glyph, color);
             }
             DecorationControl::Maximize => icon::maximize(canvas, gx, gy, glyph, color),
             DecorationControl::Close => icon::close(canvas, gx, gy, glyph, color),
@@ -5692,7 +5698,7 @@ mod tests {
         }
         assert_eq!(rate.rate, Some(24_000));
         // A pause keeps the rate; another surface starts over.
-        rate.update((1, 1), 100, start + Duration::from_secs(60));
+        rate.update((1, 1), 100, start + Duration::from_mins(1));
         assert_eq!(rate.rate, Some(24_000));
         rate.update((1, 2), 101, start + Duration::from_secs(61));
         assert_eq!(rate.rate, None);

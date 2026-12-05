@@ -23,7 +23,7 @@ pub const EXECUTABLE: &str = "xwayland-satellite";
 /// A run at least this long resets the restart backoff.
 const STABLE_RUN: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_mins(1);
 
 struct Running {
     child: Child,

@@ -1630,7 +1630,7 @@ impl A11yHub {
 
     pub(crate) fn deliver_snapshot(
         &mut self,
-        pending: Pending,
+        pending: &Pending,
         result: Result<Rebuilt, RebuildError>,
         surfaces: &[SurfaceSnapshot],
     ) {
@@ -1647,7 +1647,7 @@ impl A11yHub {
         {
             self.wake.extend(self.consumers.keys().copied());
         }
-        if !self.recheck(&pending, surfaces) {
+        if !self.recheck(pending, surfaces) {
             self.refresh_reading();
             return;
         }
@@ -1698,11 +1698,11 @@ impl A11yHub {
 
     pub(crate) fn deliver_performed(
         &mut self,
-        pending: Pending,
+        pending: &Pending,
         performed: u32,
         surfaces: &[SurfaceSnapshot],
     ) {
-        if !self.recheck(&pending, surfaces) {
+        if !self.recheck(pending, surfaces) {
             return;
         }
         let outcome = match performed {
@@ -2124,7 +2124,7 @@ mod tests {
         let Answer::Pending(pending) = hub.take_answer(APP, asked, Op::Snapshot) else {
             panic!("not pending");
         };
-        hub.deliver_snapshot(pending, rebuild(&file, size, kind), surfaces);
+        hub.deliver_snapshot(&pending, rebuild(&file, size, kind), surfaces);
         hub.take_consumer_events(consumer)
     }
 
@@ -2808,6 +2808,7 @@ mod tests {
     /// app, and a snapshot rebuilt before the lock is not delivered after.
     #[test]
     fn cancelled_requests_are_taken_back_from_the_app() {
+        type Cancel = fn(&mut A11yHub, u64, &[SurfaceSnapshot]);
         let now = Instant::now();
         let tree = button_tree(1);
         let perform = |hub: &mut A11yHub, agent, serial, surfaces: &[SurfaceSnapshot]| {
@@ -2820,18 +2821,17 @@ mod tests {
                 now,
             );
         };
-        type Cancel = fn(&mut A11yHub, u64, &[SurfaceSnapshot]);
         let cancels: [(&str, Cancel); 5] = [
             ("lock", |hub, _, _| hub.set_gate(true, true)),
             ("switched off", |hub, _, _| {
-                hub.close_consumers(ConsumerKind::Agent)
+                hub.close_consumers(ConsumerKind::Agent);
             }),
             ("disconnect", |hub, agent, _| hub.client_gone(agent)),
             ("unmapped", |hub, _, _| hub.window_gone(APP, 3, true)),
             ("policy", |hub, _, surfaces| {
                 let mut policy = agent_policy(true);
                 policy.assistant.deny_apps = vec!["crystal.onyx".into()];
-                hub.set_policy(policy, surfaces)
+                hub.set_policy(policy, surfaces);
             }),
         ];
         for (name, cancel) in cancels {
@@ -2865,7 +2865,7 @@ mod tests {
             panic!();
         };
         hub.deliver_snapshot(
-            pending,
+            &pending,
             rebuild(&file, size, ConsumerKind::ScreenReader),
             &surfaces,
         );

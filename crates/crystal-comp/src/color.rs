@@ -11,6 +11,8 @@
 use crate::desktop::OutputColor;
 use crystal_config::{Config, DisplayColor, NightLight};
 use crystal_renderer::color::{ColorFilter, IccProfile, MAX_ICC_BYTES, parse_icc, white_balance};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -136,17 +138,23 @@ impl ColorController {
 }
 
 /// Reads and parses an ICC profile of at most [`MAX_ICC_BYTES`].
-pub fn read_profile(path: &Path) -> Result<IccProfile, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+///
+/// # Errors
+///
+/// The file's own I/O error, or [`io::ErrorKind::InvalidData`] when it is
+/// too large or not an ICC profile.
+pub fn read_profile(path: &Path) -> io::Result<IccProfile> {
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_ICC_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ICC_BYTES {
-        return Err("larger than 4 MiB".into());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "larger than 4 MiB",
+        ));
     }
-    parse_icc(&bytes).map_err(str::to_owned)
+    parse_icc(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]
@@ -210,7 +218,7 @@ mod tests {
         let timeout = controller
             .timeout()
             .expect("a custom schedule changes daily");
-        assert!(timeout <= Duration::from_secs(24 * 3600));
+        assert!(timeout <= Duration::from_hours(24));
     }
 
     #[test]
@@ -236,5 +244,45 @@ mod tests {
         );
         assert_eq!(color.calibration, None);
         assert!(controller.icc_profile().is_none());
+    }
+
+    #[test]
+    fn read_profile_preserves_error_kinds() {
+        use std::io::Write;
+
+        let missing = read_profile(Path::new("/nonexistent/display.icc")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let mut nonce = [0u8; 16];
+        crystal_sys::random::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "crystal-comp-color-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let malformed_path = dir.join("malformed.icc");
+        let mut malformed_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&malformed_path)
+            .unwrap();
+        malformed_file.write_all(b"not an icc profile").unwrap();
+        drop(malformed_file);
+        let malformed = read_profile(&malformed_path).unwrap_err();
+        assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
+
+        let oversized_path = dir.join("oversized.icc");
+        let oversized_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&oversized_path)
+            .unwrap();
+        oversized_file.set_len(MAX_ICC_BYTES as u64 + 1).unwrap();
+        drop(oversized_file);
+        let oversized = read_profile(&oversized_path).unwrap_err();
+        assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

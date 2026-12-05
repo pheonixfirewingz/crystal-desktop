@@ -1524,7 +1524,7 @@ impl InnerServer {
         self.bell
             .compositor
             .as_ref()
-            .is_some_and(|waker| waker.drain())
+            .is_some_and(crystal_sys::poll::Waker::drain)
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -2825,41 +2825,42 @@ impl InnerServer {
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
+                const BTN_LEFT: u32 = 0x110;
+                const BTN_RIGHT: u32 = 0x111;
                 hub.super_tap = false;
                 hub.snap_hover = None;
-                if let Some(popup) = hub.snap_popup {
-                    const BTN_LEFT_SNAP: u32 = 0x110;
-                    if pressed {
-                        let px = hub.pointer_x as i32;
-                        let py = hub.pointer_y as i32;
-                        if button == BTN_LEFT_SNAP
-                            && let Some(target) = wm::snap_popup_zone_at(popup.rect, px, py)
-                        {
-                            hub.snap_popup = None;
-                            hub.wm.set_snap_preview(None);
-                            if hub
-                                .wm
-                                .snap_window(popup.window, target, output, reserved, now)
-                            {
-                                let max_state = hub.wm.window(popup.window).map(|w| w.maximized);
-                                if let Some(max) = max_state {
-                                    queue_input(
-                                        &mut hub,
-                                        popup.window.0,
-                                        RoutedInput::WindowState {
-                                            surface: popup.window.1,
-                                            maximized: Some(max),
-                                            fullscreen: None,
-                                        },
-                                    );
-                                }
-                                sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
-                            }
-                            return;
-                        }
+                if let Some(popup) = hub.snap_popup
+                    && pressed
+                {
+                    let px = hub.pointer_x as i32;
+                    let py = hub.pointer_y as i32;
+                    if button == BTN_LEFT
+                        && let Some(target) = wm::snap_popup_zone_at(popup.rect, px, py)
+                    {
                         hub.snap_popup = None;
                         hub.wm.set_snap_preview(None);
+                        if hub
+                            .wm
+                            .snap_window(popup.window, target, output, reserved, now)
+                        {
+                            let max_state = hub.wm.window(popup.window).map(|w| w.maximized);
+                            if let Some(max) = max_state {
+                                queue_input(
+                                    &mut hub,
+                                    popup.window.0,
+                                    RoutedInput::WindowState {
+                                        surface: popup.window.1,
+                                        maximized: Some(max),
+                                        fullscreen: None,
+                                    },
+                                );
+                            }
+                            sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
+                        }
+                        return;
                     }
+                    hub.snap_popup = None;
+                    hub.wm.set_snap_preview(None);
                 }
                 if let Some((start_x, start_y)) = hub.home_swipe {
                     if !pressed {
@@ -2873,8 +2874,7 @@ impl InnerServer {
                     }
                     return;
                 }
-                const BTN_LEFT_PRESS: u32 = 0x110;
-                if button == BTN_LEFT_PRESS
+                if button == BTN_LEFT
                     && pressed
                     && hub.active_panel.is_none()
                     && hub.wm.is_phone()
@@ -2907,14 +2907,12 @@ impl InnerServer {
                         // Clicking outside the open panel dismisses it, except
                         // for modal dialogs which must be explicitly dismissed.
                         None if pressed && hub.active_panel != Some(protocol::PANEL_MODAL) => {
-                            close_panel(&mut hub)
+                            close_panel(&mut hub);
                         }
                         None => {}
                     }
                     return;
                 }
-                const BTN_LEFT: u32 = 0x110;
-                const BTN_RIGHT: u32 = 0x111;
                 if button == BTN_LEFT && !pressed {
                     let mut clipboard = self.clipboard.lock().unwrap();
                     if let Some(drag) = clipboard.drag.as_mut()
@@ -3215,7 +3213,7 @@ impl InnerServer {
                                     );
                                 }
                                 DecorationControl::Close => {
-                                    queue_input(&mut hub, client, RoutedInput::Close { surface })
+                                    queue_input(&mut hub, client, RoutedInput::Close { surface });
                                 }
                             }
                         }
@@ -5115,7 +5113,7 @@ enum Object {
     },
     XdgPositioner(PositionerState),
     XdgSurface {
-        _surface: u32,
+        surface: u32,
         version: u32,
         configure_serial: Option<u32>,
         acked: bool,
@@ -5792,6 +5790,14 @@ fn serve_client_with_security(
     shared_state: ClientShared,
     security_context: Option<SecurityContext>,
 ) -> io::Result<()> {
+    // Unregister on every exit path, then wake peers for the cleanup below.
+    struct Departure<'a>(&'a Bell, u64);
+    impl Drop for Departure<'_> {
+        fn drop(&mut self) {
+            self.0.unregister(self.1);
+            self.0.ring_others(self.1);
+        }
+    }
     let shared_for_ctx = shared_state.clone();
     let ClientShared {
         bell,
@@ -5895,14 +5901,6 @@ fn serve_client_with_security(
     context.last_color_generation = context.gpu.color.lock().unwrap().0;
     context.last_refresh = context.gpu.refresh.load(Ordering::Acquire);
     let waker = bell.register(client_id)?;
-    // Unregister on every exit path, then wake peers for the cleanup below.
-    struct Departure<'a>(&'a Bell, u64);
-    impl Drop for Departure<'_> {
-        fn drop(&mut self) {
-            self.0.unregister(self.1);
-            self.0.ring_others(self.1);
-        }
-    }
     let _departure = Departure(&bell, client_id);
     let result = loop {
         waker.drain();
@@ -6314,7 +6312,7 @@ fn dispatch(
             return dispatch_a11y_provider(connection, objects, message, context);
         }
         Some(Object::A11yConsumer) => {
-            return dispatch_a11y_consumer(connection, message, context);
+            return dispatch_a11y_consumer(connection, &message, context);
         }
         _ => {}
     }
@@ -6399,17 +6397,19 @@ fn dispatch(
                         guard.as_ref().is_some_and(|s| s.syncobj.is_some()),
                     )
                 };
+                let sandboxed = context.security_context.is_some();
                 announce_globals(
                     connection,
                     id,
-                    context.trusted_shell && context.security_context.is_none(),
-                    context.a11y.kind.is_some() && context.security_context.is_none(),
-                    context.capture_client && context.security_context.is_none(),
-                    input_method::is_ime_client(context.client_id)
-                        && context.security_context.is_none(),
-                    dmabuf,
-                    syncobj,
-                    context.security_context.is_some(),
+                    GlobalOffer {
+                        trusted_shell: context.trusted_shell && !sandboxed,
+                        a11y_consumer: context.a11y.kind.is_some() && !sandboxed,
+                        capture: context.capture_client && !sandboxed,
+                        ime: input_method::is_ime_client(context.client_id) && !sandboxed,
+                        dmabuf,
+                        syncobj,
+                        sandboxed,
+                    },
                 )?;
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
@@ -6591,7 +6591,7 @@ fn dispatch(
                             .any(|object| matches!(object, Object::A11yProvider)) =>
                 {
                     connection.register_fd_event(id, a11y::wire::PROVIDER_REQ_SNAPSHOT, 1);
-                    with_a11y(context, |hub, client| hub.provider_bound(client));
+                    with_a11y(context, super::a11y::A11yHub::provider_bound);
                     Object::A11yProvider
                 }
                 (GLOBAL_A11Y_CONSUMER, "crystal_a11y_consumer_v1")
@@ -7012,7 +7012,7 @@ fn dispatch(
                 objects.insert(
                     id,
                     Object::XdgSurface {
-                        _surface: surface,
+                        surface,
                         version: wm_version,
                         configure_serial: None,
                         acked: false,
@@ -7025,7 +7025,7 @@ fn dispatch(
             _ => return Err(protocol_error("unsupported xdg_wm_base request")),
         },
         Object::XdgSurface {
-            _surface: _,
+            surface: _,
             version,
             configure_serial,
             acked,
@@ -7330,7 +7330,7 @@ fn dispatch(
             13 => {
                 let xdg = *xdg_surface;
                 let surface = match objects.get(&xdg) {
-                    Some(Object::XdgSurface { _surface, .. }) => *_surface,
+                    Some(Object::XdgSurface { surface, .. }) => *surface,
                     _ => return Err(protocol_error("minimized toplevel lost surface")),
                 };
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
@@ -7840,7 +7840,7 @@ fn dispatch(
                 let surface_id = match objects.get(&toplevel) {
                     Some(Object::XdgToplevel { xdg_surface, .. }) => match objects.get(xdg_surface)
                     {
-                        Some(Object::XdgSurface { _surface, .. }) => *_surface,
+                        Some(Object::XdgSurface { surface, .. }) => *surface,
                         _ => {
                             return Err(protocol_error(
                                 "xx_session_v1 toplevel has no xdg_surface",
@@ -8169,9 +8169,9 @@ fn dispatch(
                 objects.remove(&message.sender_id);
             }
             1 => {
-                let mut reader = Reader::new(&message.body);
                 // `wl_fixed` (24.8) values: all -1.0 unsets the source.
                 const MINUS_ONE: i32 = -256;
+                let mut reader = Reader::new(&message.body);
                 let candidate = (reader.int()?, reader.int()?, reader.int()?, reader.int()?);
                 let unset = candidate == (MINUS_ONE, MINUS_ONE, MINUS_ONE, MINUS_ONE);
                 if !unset
@@ -8447,13 +8447,13 @@ fn dispatch(
                     }
                     return Ok(());
                 }
-                let secret = selection.is_some() && capture_mime.is_none() && {
-                    let descriptor = selection.as_ref().unwrap();
-                    descriptor
-                        .mime_types
-                        .iter()
-                        .any(|mime| mime == PASSWORD_MANAGER_HINT)
-                };
+                let secret = capture_mime.is_none()
+                    && selection.as_ref().is_some_and(|descriptor| {
+                        descriptor
+                            .mime_types
+                            .iter()
+                            .any(|mime| mime == PASSWORD_MANAGER_HINT)
+                    });
                 let shell_ready =
                     capture_mime.is_some() && context.input.lock().unwrap().shell_ready;
                 let mut clipboard = context.clipboard.lock().unwrap();
@@ -9040,7 +9040,7 @@ fn dispatch(
                     sync_wm_to_surfaces_and_configure(&mut input, &mut surfaces);
                 }
                 protocol::SHELL_REQ_CLOSE => {
-                    queue_input(&mut input, client, RoutedInput::Close { surface })
+                    queue_input(&mut input, client, RoutedInput::Close { surface });
                 }
                 protocol::SHELL_REQ_MOVE_TO_WORKSPACE => {
                     let target = reader.uint()?.min(u32::from(wm::MAX_WORKSPACE)) as u8;
@@ -9258,7 +9258,7 @@ fn dispatch(
         | Object::ColorFeedback { .. }
         | Object::ColorParams(_)
         | Object::ImageDescription { .. } => {
-            color_management::dispatch(connection, objects, message, context)?
+            color_management::dispatch(connection, objects, &message, context)?;
         }
         Object::TextInputManager
         | Object::TextInput(_)
@@ -9268,7 +9268,7 @@ fn dispatch(
         | Object::InputMethodGrab { .. }
         | Object::VirtualKeyboardManager
         | Object::VirtualKeyboard { .. } => {
-            input_method::dispatch(connection, objects, message, context)?
+            input_method::dispatch(connection, objects, message, context)?;
         }
         Object::FractionalScaleManager
         | Object::FractionalScale { .. }
@@ -10320,6 +10320,7 @@ fn send_dmabuf_feedback(
     scanout: bool,
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
+    const FLAG_SCANOUT: u32 = 1;
     let support = context.gpu.dmabuf.lock().unwrap().clone();
     let Some(support) = support else {
         return Err(protocol_error("dma-buf import is not enabled"));
@@ -10333,7 +10334,6 @@ fn send_dmabuf_feedback(
     )?;
     let device = support.main_device.to_ne_bytes();
     connection.send(feedback, 2, Arguments::new().array(&device))?;
-    const FLAG_SCANOUT: u32 = 1;
     let all: Vec<u16> = (0..support.formats.len() as u16).collect();
     let preferred = (scanout && !support.scanout.is_empty())
         .then_some((support.scanout.as_slice(), FLAG_SCANOUT));
@@ -10373,7 +10373,7 @@ fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
     }
     drop((hub, surfaces));
     with_a11y(context, |a11y, client| {
-        a11y.window_gone(client, surface, true)
+        a11y.window_gone(client, surface, true);
     });
     retire_dmabuf(context, surface, None);
     // An unmapped toplevel is detached from a toplevel drag.
@@ -10654,7 +10654,7 @@ fn frame_of(content: Rect, maximized: bool, fullscreen: bool, client_decorated: 
 /// The `wl_surface` behind an xdg role object (toplevel or popup).
 fn xdg_role_surface(objects: &HashMap<u32, Object>, xdg_surface: u32) -> Option<u32> {
     match objects.get(&xdg_surface) {
-        Some(Object::XdgSurface { _surface, .. }) => Some(*_surface),
+        Some(Object::XdgSurface { surface, .. }) => Some(*surface),
         _ => None,
     }
 }
@@ -10701,7 +10701,7 @@ fn configure_window(
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let surface = match objects.get(&xdg_surface) {
-        Some(Object::XdgSurface { _surface, .. }) => *_surface,
+        Some(Object::XdgSurface { surface, .. }) => *surface,
         _ => return Err(protocol_error("toplevel lost its xdg_surface")),
     };
     let packed = context.output_size.load(Ordering::Acquire);
@@ -11625,7 +11625,10 @@ fn commit_surface(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the commit's pending state, unpacked by the one caller"
+)]
 fn commit_buffer(
     objects: &HashMap<u32, Object>,
     buffer_id: u32,
@@ -11838,7 +11841,7 @@ fn commit_buffer(
                 let (pixels, history) = read_whole(shm, read_shape, full, damaged, previous)?;
                 (pixels, history, None)
             }
-            (Some(_), Some(_), _) => unreachable!(),
+            (Some(_), Some(_), _) => unreachable!("a buffer is never both SHM and single-pixel"),
         };
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
@@ -11994,7 +11997,7 @@ fn commit_buffer(
     let popup_position = popup.map(|(parent, (x, y, _, _))| {
         let parent_position = parent
             .and_then(|parent_xdg| match objects.get(&parent_xdg) {
-                Some(Object::XdgSurface { _surface, .. }) => Some(*_surface),
+                Some(Object::XdgSurface { surface, .. }) => Some(*surface),
                 _ => None,
             })
             .and_then(|parent_surface| {
@@ -12508,18 +12511,39 @@ fn run_security_context_listener(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Which of the optional globals one connection is offered.
+#[derive(Clone, Copy, Debug)]
+struct GlobalOffer {
+    /// The shell's own globals (`crystal_shell`, theme, glass, …).
+    trusted_shell: bool,
+    /// `crystal_a11y_consumer_v1`.
+    a11y_consumer: bool,
+    /// `crystal_capture_v1`.
+    capture: bool,
+    /// The input-method and virtual-keyboard managers.
+    ime: bool,
+    /// `zwp_linux_dmabuf_v1`.
+    dmabuf: bool,
+    /// `wp_linux_drm_syncobj_manager_v1`.
+    syncobj: bool,
+    /// The connection came through a `wp_security_context_v1` listener.
+    sandboxed: bool,
+}
+
 fn announce_globals(
     connection: &mut Connection,
     registry: u32,
-    trusted_shell: bool,
-    a11y_consumer: bool,
-    capture: bool,
-    ime: bool,
-    dmabuf: bool,
-    syncobj: bool,
-    sandboxed: bool,
+    offer: GlobalOffer,
 ) -> io::Result<()> {
+    let GlobalOffer {
+        trusted_shell,
+        a11y_consumer,
+        capture,
+        ime,
+        dmabuf,
+        syncobj,
+        sandboxed,
+    } = offer;
     if dmabuf {
         connection.send(
             registry,
@@ -13702,7 +13726,7 @@ fn dispatch_a11y_provider(
         PROVIDER_REQ_DESTROY => {
             objects.remove(&id);
             connection.unregister_interface(id);
-            with_a11y(context, |hub, client| hub.provider_destroyed(client));
+            with_a11y(context, super::a11y::A11yHub::provider_destroyed);
         }
         PROVIDER_REQ_SNAPSHOT => {
             let serial = reader.uint()?;
@@ -13741,7 +13765,7 @@ fn dispatch_a11y_provider(
                 _ => None,
             };
             with_a11y_surfaces(context, |hub, _, surfaces| {
-                hub.deliver_snapshot(pending, rebuilt, surfaces);
+                hub.deliver_snapshot(&pending, rebuilt, surfaces);
             });
             if let Some((code, text)) = error {
                 return Err(a11y_error(connection, id, code, text));
@@ -13780,7 +13804,7 @@ fn dispatch_a11y_provider(
                 return Err(protocol_error("a11y set_private names no wl_surface"));
             }
             with_a11y(context, |hub, client| {
-                hub.provider_set_private(client, surface)
+                hub.provider_set_private(client, surface);
             });
         }
         PROVIDER_REQ_PERFORMED => {
@@ -13792,7 +13816,7 @@ fn dispatch_a11y_provider(
             match answer {
                 a11y::Answer::Pending(pending) => {
                     with_a11y_surfaces(context, |hub, _, surfaces| {
-                        hub.deliver_performed(pending, result, surfaces);
+                        hub.deliver_performed(&pending, result, surfaces);
                     });
                 }
                 a11y::Answer::Expired => {}
@@ -13814,7 +13838,7 @@ fn dispatch_a11y_provider(
 /// `crystal_a11y_consumer_v1` requests (only on consumer connections).
 fn dispatch_a11y_consumer(
     connection: &mut Connection,
-    message: Message,
+    message: &Message,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     use a11y::wire::*;
@@ -13843,7 +13867,7 @@ fn dispatch_a11y_consumer(
             ));
         }
         context.a11y.hello = true;
-        with_a11y(context, |hub, client| hub.consumer_hello(client));
+        with_a11y(context, super::a11y::A11yHub::consumer_hello);
         return Ok(());
     }
     if !context.a11y.hello {
@@ -13933,7 +13957,7 @@ fn send_a11y_state(
     }
     if let Some(provider) = provider {
         let (subscriptions, events) =
-            with_a11y(context, |hub, client| hub.take_provider_events(client));
+            with_a11y(context, super::a11y::A11yHub::take_provider_events);
         let alive = |surface: &u32| matches!(objects.get(surface), Some(Object::Surface { .. }));
         for (surface, on) in subscriptions {
             if alive(&surface) {
@@ -14700,10 +14724,10 @@ fn send_pending_input(
             RoutedInput::Close { surface } => {
                 let top = objects.values().find_map(|object| match object {
                     Object::XdgSurface {
-                        _surface,
+                        surface: xdg_surface,
                         toplevel: Some(top),
                         ..
-                    } if *_surface == surface => Some(*top),
+                    } if *xdg_surface == surface => Some(*top),
                     _ => None,
                 });
                 if let Some(top) = top {
@@ -14717,10 +14741,10 @@ fn send_pending_input(
             } => {
                 let target = objects.iter().find_map(|(id, object)| match object {
                     Object::XdgSurface {
-                        _surface,
+                        surface: xdg_surface,
                         toplevel: Some(top),
                         ..
-                    } if *_surface == surface => Some((*id, *top)),
+                    } if *xdg_surface == surface => Some((*id, *top)),
                     _ => None,
                 });
                 if let Some((xdg, top)) = target {
@@ -14777,10 +14801,10 @@ fn send_pending_input(
             } => {
                 let target = objects.iter().find_map(|(id, object)| match object {
                     Object::XdgSurface {
-                        _surface,
+                        surface: xdg_surface,
                         toplevel: Some(top),
                         ..
-                    } if *_surface == surface => Some((*id, *top)),
+                    } if *xdg_surface == surface => Some((*id, *top)),
                     _ => None,
                 });
                 if let Some((xdg, top)) = target {
@@ -16446,7 +16470,7 @@ mod tests {
             (
                 7,
                 Object::XdgSurface {
-                    _surface: 6,
+                    surface: 6,
                     version: 6,
                     configure_serial: None,
                     acked: true,
