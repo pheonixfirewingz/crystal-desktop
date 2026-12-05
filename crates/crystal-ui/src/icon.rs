@@ -467,7 +467,10 @@ pub fn parse_svg_path(d: &str, out: &mut Path) -> Result<(), SvgError> {
 
 /// Converts an SVG elliptical arc into cubic Bézier curves using W3C SVG 1.1
 /// Appendix F.6.5 / F.6.6.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SVG elliptical arc parameterization has seven scalar inputs per the spec"
+)]
 fn arc_to_cubics(
     out: &mut Path,
     start: (f32, f32),

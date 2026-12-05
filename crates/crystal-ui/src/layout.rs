@@ -1068,7 +1068,10 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flex arrangement receives axis, spacing, and alignment parameters directly"
+)]
 fn arrange_flex<Msg: Clone>(
     tree: &mut Tree<Msg>,
     children: &[usize],
@@ -1285,7 +1288,10 @@ fn combine_insets(a: Insets, b: Insets) -> Insets {
 
 /// Paints all nodes intersecting `damage_px`, setting `canvas.set_clip` to
 /// respect damage and `Scroll` viewports.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paint pass borrows disjoint canvas, theme, text, icon, and damage state"
+)]
 pub fn paint_tree<Msg: Clone>(
     tree: &mut Tree<Msg>,
     canvas: &mut Canvas<'_>,
@@ -1306,7 +1312,10 @@ pub fn paint_tree<Msg: Clone>(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive node paint borrows disjoint canvas, theme, text, icon, and clip state"
+)]
 fn paint_node<Msg: Clone>(
     tree: &mut Tree<Msg>,
     idx: usize,
@@ -1447,7 +1456,10 @@ fn paint_node<Msg: Clone>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "press highlight draws directly from canvas, rect, radii, scale, and state"
+)]
 fn paint_press(
     canvas: &mut Canvas<'_>,
     rect_px: crystal_renderer::Rect,
@@ -1559,7 +1571,10 @@ fn paint_press(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scrollbar paint receives geometry, scale, tokens, and scroll state directly"
+)]
 fn paint_scrollbar(
     canvas: &mut Canvas<'_>,
     clip_px: crystal_renderer::Rect,

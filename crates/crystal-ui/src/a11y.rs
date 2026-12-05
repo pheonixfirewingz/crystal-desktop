@@ -698,7 +698,10 @@ impl Builder {
         self.bytes += separator + text.len();
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive a11y tree walk carries inherited clip, focus, and table state"
+    )]
     fn visit<Msg: Clone>(
         &mut self,
         tree: &Tree<Msg>,

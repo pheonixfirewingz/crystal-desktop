@@ -238,7 +238,10 @@ impl SearchField {
         constraints.constrain(Size::new(fill_or(constraints, 280.0), SEARCH_HEIGHT))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "widget paint borrows disjoint canvas, theme, text, icon, and node state"
+    )]
     pub(crate) fn paint(
         &self,
         canvas: &mut Canvas<'_>,

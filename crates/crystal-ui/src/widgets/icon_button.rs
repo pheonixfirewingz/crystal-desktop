@@ -141,7 +141,10 @@ impl<Msg> IconButton<Msg> {
         constraints.constrain(Size::new(box_dim, box_dim))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "widget paint borrows disjoint canvas, theme, text, icon, and node state"
+    )]
     pub(crate) fn paint(
         &self,
         canvas: &mut Canvas<'_>,
