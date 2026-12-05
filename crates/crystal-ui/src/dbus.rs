@@ -876,9 +876,9 @@ fn read_message(stream: &mut impl Read) -> io::Result<WireMessage> {
             "unsupported D-Bus header",
         ));
     }
-    let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-    let serial = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
-    let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
+    let body_len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
+    let serial = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
+    let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
     if body_len > 16 * 1024 * 1024 || fields_len > 64 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -994,8 +994,11 @@ fn align_offset(offset: usize, alignment: usize) -> usize {
     (offset + alignment - 1) & !(alignment - 1)
 }
 fn read_u32(bytes: &[u8], offset: usize) -> io::Result<u32> {
-    let value = bytes.get(offset..offset + 4).ok_or_else(short)?;
-    Ok(u32::from_le_bytes(value.try_into().unwrap()))
+    let chunk = bytes
+        .get(offset..)
+        .and_then(<[u8]>::first_chunk::<4>)
+        .ok_or_else(short)?;
+    Ok(u32::from_le_bytes(*chunk))
 }
 fn read_text(bytes: &[u8], offset: usize, length: usize) -> io::Result<&str> {
     let value = bytes.get(offset..offset + length).ok_or_else(short)?;

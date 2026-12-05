@@ -774,8 +774,10 @@ impl LevelMeter {
             return Ok(None);
         }
         Ok(payload
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()).abs())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes).abs())
             .filter(|peak| peak.is_finite())
             .reduce(f32::max)
             .map(|peak| peak.min(1.0)))
@@ -1273,9 +1275,9 @@ fn read_packet(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
 fn read_frame(stream: &mut UnixStream) -> io::Result<(u32, Vec<u8>)> {
     let mut header = [0u8; 20];
     stream.read_exact(&mut header)?;
-    let length = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
-    let channel = u32::from_be_bytes(header[4..8].try_into().unwrap());
-    let flags = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let channel = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let flags = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     let control = channel == u32::MAX;
     // Control packets carry no flags; audio may carry a seek mode, but
     // never shared memory, which this client does not offer.
@@ -1377,16 +1379,13 @@ impl TagReader {
         Ok(byte)
     }
     fn raw_u32(&mut self) -> io::Result<u32> {
-        let end = self
-            .offset
-            .checked_add(4)
-            .ok_or_else(|| invalid("tag overflow"))?;
         let bytes = self
             .bytes
-            .get(self.offset..end)
+            .get(self.offset..)
+            .and_then(<[u8]>::first_chunk::<4>)
             .ok_or_else(|| invalid("truncated u32"))?;
-        self.offset = end;
-        Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
+        self.offset += 4;
+        Ok(u32::from_be_bytes(*bytes))
     }
     fn u32(&mut self) -> io::Result<u32> {
         if self.byte()? != b'L' {

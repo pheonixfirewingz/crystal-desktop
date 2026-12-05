@@ -227,13 +227,18 @@ pub fn decode(bytes: &[u8]) -> io::Result<Response> {
             });
             continue;
         }
-        let name_len = usize::from(u16::from_be_bytes(take(&mut at, 2)?.try_into().unwrap()));
+        let name_len = usize::from(u16::from_be_bytes(
+            *take(&mut at, 2)?.first_chunk::<2>().ok_or_else(bad)?,
+        ));
         let name = String::from_utf8_lossy(take(&mut at, name_len)?).into_owned();
-        let value_len = usize::from(u16::from_be_bytes(take(&mut at, 2)?.try_into().unwrap()));
+        let value_len = usize::from(u16::from_be_bytes(
+            *take(&mut at, 2)?.first_chunk::<2>().ok_or_else(bad)?,
+        ));
         let raw = take(&mut at, value_len)?;
         let value = match tag {
             INTEGER | ENUM if raw.len() == 4 => {
-                IppValue::Integer(i32::from_be_bytes(raw.try_into().unwrap()))
+                let bytes = raw.first_chunk::<4>().ok_or_else(bad)?;
+                IppValue::Integer(i32::from_be_bytes(*bytes))
             }
             BOOLEAN if raw.len() == 1 => IppValue::Boolean(raw[0] != 0),
             0x40..=0x4f => IppValue::Text(String::from_utf8_lossy(raw).into_owned()),

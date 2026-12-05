@@ -454,8 +454,15 @@ impl Reader<'_> {
         Ok(bytes)
     }
 
+    fn take_array<const N: usize>(&mut self, alignment: usize) -> io::Result<[u8; N]> {
+        self.take(alignment, N)?
+            .first_chunk::<N>()
+            .copied()
+            .ok_or_else(|| invalid("truncated D-Bus value"))
+    }
+
     fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4, 4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.take_array::<4>(4)?))
     }
 
     fn text(&mut self, length: usize) -> io::Result<String> {
@@ -479,14 +486,14 @@ impl Reader<'_> {
             Type::Basic(code) => match code {
                 b'y' => Value::Byte(self.take(1, 1)?[0]),
                 b'b' => Value::Bool(self.u32()? != 0),
-                b'n' => Value::I16(i16::from_le_bytes(self.take(2, 2)?.try_into().unwrap())),
-                b'q' => Value::U16(u16::from_le_bytes(self.take(2, 2)?.try_into().unwrap())),
+                b'n' => Value::I16(i16::from_le_bytes(self.take_array::<2>(2)?)),
+                b'q' => Value::U16(u16::from_le_bytes(self.take_array::<2>(2)?)),
                 b'i' => Value::I32(self.u32()? as i32),
                 b'u' => Value::U32(self.u32()?),
                 b'h' => Value::Fd(self.u32()?),
-                b'x' => Value::I64(i64::from_le_bytes(self.take(8, 8)?.try_into().unwrap())),
-                b't' => Value::U64(u64::from_le_bytes(self.take(8, 8)?.try_into().unwrap())),
-                b'd' => Value::F64(f64::from_le_bytes(self.take(8, 8)?.try_into().unwrap())),
+                b'x' => Value::I64(i64::from_le_bytes(self.take_array::<8>(8)?)),
+                b't' => Value::U64(u64::from_le_bytes(self.take_array::<8>(8)?)),
+                b'd' => Value::F64(f64::from_le_bytes(self.take_array::<8>(8)?)),
                 b's' | b'o' => {
                     let length = self.u32()? as usize;
                     let text = self.text(length)?;

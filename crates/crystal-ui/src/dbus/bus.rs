@@ -544,8 +544,8 @@ fn message_length(bytes: &[u8]) -> io::Result<Option<usize>> {
             "unsupported D-Bus message",
         ));
     }
-    let body = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let fields = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let body = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let fields = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     let length = 16 + fields.next_multiple_of(8) + body;
     if length > MAX_MESSAGE {
         return Err(io::Error::new(
@@ -557,17 +557,37 @@ fn message_length(bytes: &[u8]) -> io::Result<Option<usize>> {
 }
 
 fn decode_message(bytes: &[u8]) -> io::Result<Message> {
-    let fields_length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    let header = value::decode_at("a(yv)", &bytes[..16 + fields_length], 12)?;
+    let Some(header_bytes) = bytes.first_chunk::<16>() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated D-Bus header",
+        ));
+    };
+    let fields_length = u32::from_le_bytes([
+        header_bytes[12],
+        header_bytes[13],
+        header_bytes[14],
+        header_bytes[15],
+    ]) as usize;
+    let header_end = 16usize
+        .checked_add(fields_length)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated D-Bus header"))?;
+    let header = value::decode_at("a(yv)", &bytes[..header_end], 12)?;
     let mut message = Message {
-        kind: match bytes[1] {
+        kind: match header_bytes[1] {
             1 => Some(Kind::Call),
             2 => Some(Kind::Return),
             3 => Some(Kind::Error),
             4 => Some(Kind::Signal),
             _ => None,
         },
-        serial: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        serial: u32::from_le_bytes([
+            header_bytes[8],
+            header_bytes[9],
+            header_bytes[10],
+            header_bytes[11],
+        ]),
         ..Message::default()
     };
     let mut signature = String::new();

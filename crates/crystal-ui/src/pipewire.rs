@@ -250,23 +250,31 @@ fn read_pod(data: &[u8]) -> Option<(Pod<'_>, &[u8])> {
 
 impl<'a> Pod<'a> {
     fn as_bool(self) -> Option<bool> {
-        (self.kind == SPA_TYPE_BOOL && self.body.len() >= 4)
-            .then(|| u32::from_ne_bytes(self.body[0..4].try_into().unwrap()) != 0)
+        (self.kind == SPA_TYPE_BOOL)
+            .then(|| {
+                self.body
+                    .first_chunk::<4>()
+                    .map(|b| u32::from_ne_bytes(*b) != 0)
+            })
+            .flatten()
     }
 
     fn as_id(self) -> Option<u32> {
-        (self.kind == SPA_TYPE_ID && self.body.len() >= 4)
-            .then(|| u32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+        (self.kind == SPA_TYPE_ID)
+            .then(|| self.body.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b)))
+            .flatten()
     }
 
     fn as_int(self) -> Option<i32> {
-        (self.kind == SPA_TYPE_INT && self.body.len() >= 4)
-            .then(|| i32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+        (self.kind == SPA_TYPE_INT)
+            .then(|| self.body.first_chunk::<4>().map(|b| i32::from_ne_bytes(*b)))
+            .flatten()
     }
 
     fn as_float(self) -> Option<f32> {
-        (self.kind == SPA_TYPE_FLOAT && self.body.len() >= 4)
-            .then(|| f32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+        (self.kind == SPA_TYPE_FLOAT)
+            .then(|| self.body.first_chunk::<4>().map(|b| f32::from_ne_bytes(*b)))
+            .flatten()
     }
 
     fn as_str(self) -> Option<&'a str> {
@@ -292,9 +300,11 @@ impl<'a> Pod<'a> {
         }
         Some(
             self.body[8..]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(32)
-                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                .map(|c| f32::from_ne_bytes(*c))
                 .collect(),
         )
     }
@@ -310,9 +320,11 @@ impl<'a> Pod<'a> {
         }
         Some(
             self.body[8..]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(32)
-                .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                .map(|c| u32::from_ne_bytes(*c))
                 .collect(),
         )
     }
@@ -482,8 +494,8 @@ impl PwConn {
     /// loses framing: the next call resumes where this one stopped.
     fn read_msg(&mut self) -> io::Result<PwMessage> {
         loop {
-            if self.inbuf.len() >= 16 {
-                let word1 = u32::from_ne_bytes(self.inbuf[4..8].try_into().unwrap());
+            if let Some(header) = self.inbuf.first_chunk::<16>() {
+                let word1 = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
                 let size = (word1 & 0x00ff_ffff) as usize;
                 if size > MAX_MSG_SIZE {
                     return Err(io::Error::new(
@@ -492,7 +504,7 @@ impl PwConn {
                     ));
                 }
                 if self.inbuf.len() >= 16 + size {
-                    let id = u32::from_ne_bytes(self.inbuf[0..4].try_into().unwrap());
+                    let id = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
                     let body = self.inbuf[16..16 + size].to_vec();
                     self.inbuf.drain(..16 + size);
                     if self.inbuf.is_empty() {
