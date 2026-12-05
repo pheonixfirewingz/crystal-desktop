@@ -10,7 +10,8 @@
 //! samples them in place and waits for the app's fence on the GPU, so
 //! neither side blocks or copies.
 
-use crate::client::{GpuTarget, Rect, SurfaceId, WaylandRuntime};
+use crate::client::{GpuTarget, SurfaceId, WaylandRuntime};
+use crystal_renderer::Rect;
 use crystal_sys::fd::AsFd;
 use crystal_sys::gpu::{Device, Dmabuf, Format, Frame, Image};
 use std::io;

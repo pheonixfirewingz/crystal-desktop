@@ -5,7 +5,8 @@
 //! Run inside Crystal with the Vulkan renderer (`--renderer vulkan` on DRM,
 //! or `--backend offscreen`).
 
-use crystal_ui::client::{Rect, RuntimeEvent, SurfaceId, SurfaceSpec, WaylandRuntime};
+use crystal_renderer::Rect;
+use crystal_ui::client::{RuntimeEvent, SurfaceId, SurfaceSpec, WaylandRuntime};
 use crystal_ui::gpu::GpuSurface;
 
 fn main() -> std::io::Result<()> {
