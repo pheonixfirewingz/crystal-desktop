@@ -87,6 +87,9 @@ const TEXT_INPUT_MANAGER: u32 = 26;
 const TEXT_INPUT: u32 = 27;
 const FIRST_DYNAMIC_ID: u32 = 32;
 
+/// Largest clipboard paste or drag-and-drop payload read into memory.
+const MAX_TRANSFER_BYTES: usize = 4 << 20;
+
 /// `crystal_shell_v1` (trusted shell only) version and the requests the
 /// runtime issues itself.
 pub const CRYSTAL_SHELL_VERSION: u32 = 1;
@@ -1490,9 +1493,7 @@ impl WaylandRuntime {
         };
 
         let buffer_id = if let Some(slot_idx) = chosen_slot {
-            self.ensure_slot(id, slot_idx, width, height, argb)?;
-            let surf = self.surfaces.get_mut(&id).unwrap();
-            let slot = surf.slots[slot_idx].as_mut().unwrap();
+            let slot = self.ensure_slot(id, slot_idx, width, height, argb)?;
             slot.sync_damage(pixels, opacity);
             slot.busy = true;
             slot.buffer_id
@@ -1545,16 +1546,13 @@ impl WaylandRuntime {
         width: u32,
         height: u32,
         argb: bool,
-    ) -> io::Result<()> {
-        let needs_alloc = {
-            let surf = self.surfaces.get(&id).unwrap();
-            surf.slots[slot_idx]
-                .as_ref()
-                .is_none_or(|s| s.width != width || s.height != height || s.argb != argb)
-        };
+    ) -> io::Result<&mut ShmSlot> {
+        let surface = self.surface_mut(id)?;
+        let needs_alloc = surface.slots[slot_idx]
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height || s.argb != argb);
         if needs_alloc {
-            let old_slot = self.surfaces.get_mut(&id).unwrap().slots[slot_idx].take();
-            if let Some(old) = old_slot {
+            if let Some(old) = surface.slots[slot_idx].take() {
                 self.buffer_to_slot.remove(&old.buffer_id);
                 let _ = self.connection.send(old.buffer_id, 0, Arguments::new());
                 let _ = self.connection.send(old.pool_id, 1, Arguments::new());
@@ -1602,10 +1600,17 @@ impl WaylandRuntime {
                 zeroed: true,
             };
             self.buffer_to_slot.insert(new_buf_id, (id, slot_idx));
-            self.surfaces.get_mut(&id).unwrap().slots[slot_idx] = Some(slot);
+            return Ok(self.surface_mut(id)?.slots[slot_idx].insert(slot));
         }
+        Ok(self.surface_mut(id)?.slots[slot_idx]
+            .as_mut()
+            .expect("a slot that needs no allocation exists"))
+    }
 
-        Ok(())
+    fn surface_mut(&mut self, id: SurfaceId) -> io::Result<&mut RuntimeSurface> {
+        self.surfaces
+            .get_mut(&id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown surface id"))
     }
 
     /// Paint into a released client-owned buffer. A second slot is only
@@ -1618,7 +1623,7 @@ impl WaylandRuntime {
         paint: impl FnOnce(&mut [u32], DamageList, bool) -> T,
     ) -> io::Result<Option<(usize, T)>> {
         let (width, height) = dimensions;
-        let slots = &self.surfaces[&id].slots;
+        let slots = &self.surface_mut(id)?.slots;
         let idle = slots
             .iter()
             .position(|slot| {
@@ -1632,10 +1637,7 @@ impl WaylandRuntime {
                     .position(|slot| slot.as_ref().is_none_or(|s| !s.busy))
             });
         let Some(index) = idle else { return Ok(None) };
-        self.ensure_slot(id, index, width, height, argb)?;
-        let slot = self.surfaces.get_mut(&id).unwrap().slots[index]
-            .as_mut()
-            .unwrap();
+        let slot = self.ensure_slot(id, index, width, height, argb)?;
         let stale = std::mem::take(&mut slot.pending_sync);
         let zeroed = std::mem::replace(&mut slot.zeroed, false);
         let pixels = slot.mapping.pixels_mut();
@@ -1649,9 +1651,11 @@ impl WaylandRuntime {
         damage: &[Rect],
     ) -> io::Result<()> {
         let (wl_surface, buffer, buf_w, buf_h) = {
-            let surface = self.surfaces.get_mut(&id).unwrap();
+            let surface = self.surface_mut(id)?;
             let wl_surface = surface.wl_surface;
-            let slot = surface.slots[index].as_mut().unwrap();
+            let slot = surface.slots[index]
+                .as_mut()
+                .expect("present_shm follows a successful paint_shm");
             slot.busy = true;
             let buffer = slot.buffer_id;
             let (buf_w, buf_h) = (slot.width, slot.height);
@@ -1827,22 +1831,28 @@ impl WaylandRuntime {
         Ok(true)
     }
 
+    /// Drains the paste pipe opened by [`Self::request_clipboard_text`].
+    /// Answers `None` while the pipe has no more data yet (wait for its fd)
+    /// or when no paste is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Fails, abandoning the paste, when the text exceeds 4 MiB, is not
+    /// UTF-8, or the pipe fails.
     pub fn take_clipboard_text(&mut self) -> io::Result<Option<String>> {
-        let Some(pending) = self.pending_paste.as_mut() else {
+        let Some(mut pending) = self.pending_paste.take() else {
             return Ok(None);
         };
         let mut buffer = [0u8; 4096];
         loop {
             match std::io::Read::read(&mut pending.reader, &mut buffer) {
                 Ok(0) => {
-                    let pending = self.pending_paste.take().unwrap();
-                    return String::from_utf8(pending.bytes).map(Some).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "clipboard is not UTF-8")
-                    });
+                    return String::from_utf8(pending.bytes)
+                        .map(Some)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
                 }
                 Ok(count) => {
-                    if pending.bytes.len() + count > 4 * 1024 * 1024 {
-                        self.pending_paste = None;
+                    if pending.bytes.len() + count > MAX_TRANSFER_BYTES {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "clipboard exceeds 4 MiB",
@@ -1850,11 +1860,11 @@ impl WaylandRuntime {
                     }
                     pending.bytes.extend_from_slice(&buffer[..count]);
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) => {
-                    self.pending_paste = None;
-                    return Err(error);
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.pending_paste = Some(pending);
+                    return Ok(None);
                 }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1984,15 +1994,19 @@ impl WaylandRuntime {
 
     /// Drains an in-flight drag-and-drop transfer pipe, finishing the Wayland
     /// offer once EOF is reached.
+    ///
+    /// # Errors
+    ///
+    /// Fails, abandoning the drop, when the payload exceeds 4 MiB or the
+    /// pipe fails.
     pub fn take_drop_data(&mut self) -> io::Result<Option<DropPayload>> {
-        let Some(pending) = self.pending_drop.as_mut() else {
+        let Some(mut pending) = self.pending_drop.take() else {
             return Ok(None);
         };
         let mut buffer = [0u8; 4096];
         loop {
             match std::io::Read::read(&mut pending.reader, &mut buffer) {
                 Ok(0) => {
-                    let pending = self.pending_drop.take().unwrap();
                     self.data_offers.remove(&pending.offer);
                     let _ = self.connection.send(pending.offer, 3, Arguments::new());
                     let _ = self.connection.send(pending.offer, 2, Arguments::new());
@@ -2006,8 +2020,7 @@ impl WaylandRuntime {
                     }));
                 }
                 Ok(count) => {
-                    if pending.bytes.len() + count > 4 * 1024 * 1024 {
-                        let pending = self.pending_drop.take().unwrap();
+                    if pending.bytes.len() + count > MAX_TRANSFER_BYTES {
                         self.data_offers.remove(&pending.offer);
                         let _ = self.connection.send(pending.offer, 2, Arguments::new());
                         return Err(io::Error::new(
@@ -2017,9 +2030,11 @@ impl WaylandRuntime {
                     }
                     pending.bytes.extend_from_slice(&buffer[..count]);
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.pending_drop = Some(pending);
+                    return Ok(None);
+                }
                 Err(error) => {
-                    let pending = self.pending_drop.take().unwrap();
                     self.data_offers.remove(&pending.offer);
                     let _ = self.connection.send(pending.offer, 2, Arguments::new());
                     return Err(error);
