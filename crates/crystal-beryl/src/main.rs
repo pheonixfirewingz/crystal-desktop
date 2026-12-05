@@ -305,6 +305,9 @@ impl Beryl {
             if tabs.is_empty() {
                 let scratch_id = next_scratch_id;
                 next_scratch_id += 1;
+                if persist_session {
+                    remove_scratch(&session_dir, scratch_id);
+                }
                 tabs.push(Tab::scratch(
                     next_tab_id,
                     scratch_id,
@@ -447,7 +450,8 @@ impl Beryl {
             return;
         }
         let mut session_tabs = Vec::with_capacity(self.tabs.len());
-        for tab in &mut self.tabs {
+        let mut saved_scratch = Vec::new();
+        for (idx, tab) in self.tabs.iter().enumerate() {
             if let Some(dest) = &tab.destination {
                 session_tabs.push(SessionTab::File(dest.clone()));
             } else if let Some(id) = tab.scratch_id {
@@ -457,8 +461,7 @@ impl Beryl {
                         .with_text(|text| save_scratch(&self.session_dir, id, text))
                         .is_ok()
                 {
-                    tab.dirty = false;
-                    tab.save_at = None;
+                    saved_scratch.push(idx);
                 }
                 session_tabs.push(SessionTab::Scratch {
                     id,
@@ -471,7 +474,12 @@ impl Beryl {
             active: self.active_tab,
             next_scratch_id: self.next_scratch_id,
         };
-        let _ = save_session(&self.session_dir, &data);
+        if save_session(&self.session_dir, &data).is_ok() {
+            for idx in saved_scratch {
+                self.tabs[idx].dirty = false;
+                self.tabs[idx].save_at = None;
+            }
+        }
     }
 
     fn next_scratch_title(&self) -> String {
@@ -498,6 +506,9 @@ impl Beryl {
         self.next_tab_id += 1;
         let scratch_id = self.next_scratch_id;
         self.next_scratch_id += 1;
+        if self.persist_session {
+            remove_scratch(&self.session_dir, scratch_id);
+        }
         let title = self.next_scratch_title();
         let tab = Tab::scratch(id, scratch_id, title, String::new(), self.line_numbers);
         self.tabs.push(tab);
@@ -587,7 +598,10 @@ impl Beryl {
         if index >= self.tabs.len() {
             return Redraw::None;
         }
-        if save_before_close && !self.save_tab(index, false) {
+        if save_before_close
+            && self.tabs[index].destination.is_some()
+            && !self.save_tab(index, false)
+        {
             return Redraw::View;
         }
         self.active_field().set_focus(false);
@@ -600,6 +614,9 @@ impl Beryl {
             self.next_tab_id += 1;
             let scratch_id = self.next_scratch_id;
             self.next_scratch_id += 1;
+            if self.persist_session {
+                remove_scratch(&self.session_dir, scratch_id);
+            }
             self.tabs.push(Tab::scratch(
                 id,
                 scratch_id,
@@ -732,14 +749,19 @@ impl Beryl {
     }
 
     fn save_all_tabs(&mut self) -> bool {
-        let mut ok = true;
+        let mut first_error = None;
         for idx in 0..self.tabs.len() {
-            if !self.save_tab_contents(idx, false) {
-                ok = false;
+            if !self.save_tab_contents(idx, false) && first_error.is_none() {
+                first_error = self.error.clone();
             }
         }
         self.persist_session_snapshot();
-        ok
+        if let Some(error) = first_error {
+            self.error = Some(error);
+            false
+        } else {
+            true
+        }
     }
 
     fn open_save_as_prompt(&mut self, cx: &mut UpdateCx) -> Redraw {
