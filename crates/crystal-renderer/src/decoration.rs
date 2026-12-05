@@ -48,6 +48,22 @@ impl DecorationLayout {
     /// At `scale_120 == 120`, this is identical to `for_window`.
     #[must_use]
     pub fn for_window_scaled(content: Rect, state: WindowState, scale_120: u32) -> Self {
+        if state.fullscreen {
+            let empty = Rect {
+                x: content.x,
+                y: content.y,
+                width: 0,
+                height: 0,
+            };
+            return Self {
+                frame: content,
+                titlebar: empty,
+                minimize: empty,
+                maximize: empty,
+                close: empty,
+                tiled: state.tiled,
+            };
+        }
         let s = scale_120.max(120);
         let scale_u = |v: u32| {
             if s == 120 {
@@ -114,9 +130,6 @@ impl DecorationLayout {
     /// Computes the outer frame rectangle for a client surface content rectangle.
     #[must_use]
     pub fn frame_for_content(content: Rect, state: WindowState) -> Rect {
-        if state.fullscreen {
-            return content;
-        }
         Self::for_window(content, state).frame
     }
 
