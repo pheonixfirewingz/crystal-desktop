@@ -251,13 +251,11 @@ impl Portal {
             return self.bus.reply(call, &[]);
         }
         if call.interface == SESSION && call.member == "Close" {
-            // Only the frontend may end a share.
-            if self.sender_is_frontend(call)
-                && let Some(stream) = self.streams.remove(&call.path)
-            {
-                let _ = stream.stop();
+            // Only the frontend may end a share or announce its end.
+            if !self.sender_is_frontend(call) {
+                return self.refuse(call);
             }
-            let _ = self.bus.signal(&call.path, SESSION, "Closed", &[]);
+            self.close_session(&call.path);
             return self.bus.reply(call, &[]);
         }
         if call.path != PATH {
