@@ -7,7 +7,7 @@
 
 use crate::geom::{Rect, Scale};
 use crate::tree::Tree;
-use crystal_renderer::{Canvas, CornerRadii, MAX_GLASS_REGIONS};
+use crystal_renderer::{Canvas, CornerRadii, GlassElevation, MAX_GLASS_REGIONS};
 pub use crystal_renderer::{GlassKind, GlassRegion, Side, ThemeWire, Tokens, pick_side};
 
 /// Semantic adaptive color slot resolved against [`Tokens`].
@@ -176,10 +176,15 @@ impl WidgetGlass {
         match self {
             Self::None => {}
             Self::Glass { floating } => {
-                let colors = if tokens.glass_enabled {
-                    tokens.glass_colors(floating)
+                let elevation = if floating {
+                    GlassElevation::Floating
                 } else {
-                    tokens.glass_strong_colors(floating)
+                    GlassElevation::Flush
+                };
+                let colors = if tokens.glass_enabled {
+                    tokens.glass_colors(elevation)
+                } else {
+                    tokens.glass_strong_colors(elevation)
                 };
                 canvas.glass_tint(rect_px, radii_px, colors);
             }

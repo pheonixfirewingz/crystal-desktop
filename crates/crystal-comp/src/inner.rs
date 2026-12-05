@@ -10,7 +10,7 @@ use crate::wm::{
 };
 use crystal_renderer::icon::CursorShape;
 use crystal_renderer::{
-    DecorationControl, DecorationLayout, GlassRegion, Rect, Theme, ThemeWire, Tokens,
+    DecorationControl, DecorationLayout, GlassRegion, Rect, Theme, ThemeWire, Tokens, WindowState,
 };
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::fs::FileExt;
@@ -1581,8 +1581,11 @@ impl InnerServer {
                             width: snapshot.width,
                             height: snapshot.height,
                         },
-                        snapshot.maximized && !snapshot.tiled,
-                        snapshot.tiled,
+                        WindowState {
+                            maximized: snapshot.maximized && !snapshot.tiled,
+                            tiled: snapshot.tiled,
+                            ..WindowState::FLOATING
+                        },
                     )
                     .control_at(pointer_x, pointer_y)
                 })
@@ -2786,8 +2789,13 @@ impl InnerServer {
                     if win.fullscreen || win.client_decorated {
                         return None;
                     }
-                    let layout =
-                        DecorationLayout::for_window(content_rect(win), win.maximized, false);
+                    let layout = DecorationLayout::for_window(
+                        content_rect(win),
+                        WindowState {
+                            maximized: win.maximized,
+                            ..WindowState::FLOATING
+                        },
+                    );
                     (layout.control_at(x as i32, y as i32) == Some(DecorationControl::Maximize))
                         .then_some(((c, s), layout.maximize))
                 });
@@ -2984,8 +2992,11 @@ impl InnerServer {
                                     width: window.width,
                                     height: window.height,
                                 },
-                                window.maximized && !tiled,
-                                tiled,
+                                WindowState {
+                                    maximized: window.maximized && !tiled,
+                                    tiled,
+                                    ..WindowState::FLOATING
+                                },
                             );
                             if layout.draggable_at(px as i32, py as i32)
                                 || layout.control_at(px as i32, py as i32).is_some()
@@ -3071,8 +3082,11 @@ impl InnerServer {
                                 width: window.width,
                                 height: window.height,
                             },
-                            window.maximized && !tiled,
-                            tiled,
+                            WindowState {
+                                maximized: window.maximized && !tiled,
+                                tiled,
+                                ..WindowState::FLOATING
+                            },
                         );
                         if !window.fullscreen
                             && let Some(control) = layout.control_at(px as i32, py as i32)
@@ -3172,8 +3186,11 @@ impl InnerServer {
                                         width: window.width,
                                         height: window.height,
                                     },
-                                    window.maximized && !tiled,
-                                    tiled,
+                                    WindowState {
+                                        maximized: window.maximized && !tiled,
+                                        tiled,
+                                        ..WindowState::FLOATING
+                                    },
                                 )
                                 .control_at(hub.pointer_x as i32, hub.pointer_y as i32)
                                     == Some(control)
@@ -4223,8 +4240,15 @@ fn hit_bounds(surface: &SurfaceSnapshot, wm: &WindowManager) -> Rect {
         && !wm.is_phone()
     {
         let tiled = wm.is_window_tiled((surface.client_id, surface.surface_id));
-        DecorationLayout::for_window(content_rect(surface), surface.maximized && !tiled, tiled)
-            .frame
+        DecorationLayout::for_window(
+            content_rect(surface),
+            WindowState {
+                maximized: surface.maximized && !tiled,
+                tiled,
+                ..WindowState::FLOATING
+            },
+        )
+        .frame
     } else {
         content_rect(surface)
     }
@@ -10647,7 +10671,14 @@ fn frame_of(content: Rect, maximized: bool, fullscreen: bool, client_decorated: 
     if client_decorated {
         content
     } else {
-        DecorationLayout::frame_for_content(content, maximized, fullscreen)
+        DecorationLayout::frame_for_content(
+            content,
+            WindowState {
+                maximized,
+                fullscreen,
+                ..WindowState::FLOATING
+            },
+        )
     }
 }
 
@@ -10849,7 +10880,7 @@ fn configured_size_for_new_window(
             if client_decorated {
                 return (frame.width, frame.height);
             }
-            let content = DecorationLayout::content_for_frame(frame, false, false);
+            let content = DecorationLayout::content_for_frame(frame, WindowState::FLOATING);
             (content.width, content.height)
         }
     }

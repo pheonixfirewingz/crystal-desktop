@@ -28,9 +28,9 @@ pub use blend::{over, rgba};
 pub use blur_cache::BlurCache;
 pub(crate) use blur_cache::HARD_BLUR_CACHE_ENTRIES;
 pub use bmp::decode_bmp;
-pub use canvas::Canvas;
+pub use canvas::{Axis, Canvas};
 pub(crate) use coverage::{CornerMask, full_span, rounded_coverage};
-pub use decoration::{DecorationControl, DecorationLayout};
+pub use decoration::{DecorationControl, DecorationLayout, WindowState};
 pub use font::{
     FontBytes, FontFace, FontMeasure, FontMetrics, GLYPH_CACHE_BUDGET, PositionedGlyph,
     SoftwareFont, TextRun, default_fallback_font_paths, default_font_path, default_mono_font_path,
@@ -53,6 +53,7 @@ pub use rect::Rect;
 pub use shape::icon;
 pub use shaper::Script;
 pub use theme::{
-    ACCENT_PRESETS, AccentPreset, SIDE_HYSTERESIS, SIDE_THRESHOLD, Side, THEME_FLAG_CUSTOM_ACCENT,
-    THEME_FLAG_GLASS, THEME_SCALE, Theme, ThemeWire, Tokens, middle_factor, pick_side, rgb_luma,
+    ACCENT_PRESETS, AccentPreset, GlassElevation, SIDE_HYSTERESIS, SIDE_THRESHOLD, Side,
+    THEME_FLAG_CUSTOM_ACCENT, THEME_FLAG_GLASS, THEME_SCALE, Theme, ThemeWire, Tokens,
+    middle_factor, pick_side, rgb_luma,
 };

@@ -6,8 +6,9 @@ use crate::wm::OsdKind;
 use crystal_renderer::color::ColorFilter;
 use crystal_renderer::icon::CursorShape;
 use crystal_renderer::{
-    BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache, GlassKind,
-    GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme, ThemeWire, Tokens, icon,
+    BlurCache, Canvas, CornerRadii, DecorationControl, DecorationLayout, GlassCache,
+    GlassElevation, GlassKind, GlassRegion, InnerStroke, Rect, Side, SoftwareFont, Theme,
+    ThemeWire, Tokens, WindowState, icon,
 };
 use crystal_sys::fd::{BorrowedFd, OwnedFd};
 use std::collections::HashMap;
@@ -1818,8 +1819,11 @@ impl DesktopState {
                     let tiled = layer.decoration.as_ref().is_some_and(|d| d.tiled);
                     let titlebar = DecorationLayout::for_window_scaled(
                         bounds,
-                        maximized,
-                        tiled,
+                        WindowState {
+                            maximized,
+                            tiled,
+                            ..WindowState::FLOATING
+                        },
                         self.output_scale_120,
                     )
                     .titlebar;
@@ -1917,8 +1921,11 @@ impl DesktopState {
                 }
                 let decoration = DecorationLayout::for_window_scaled(
                     layer_rect(layer),
-                    metadata.maximized,
-                    metadata.tiled,
+                    WindowState {
+                        maximized: metadata.maximized,
+                        tiled: metadata.tiled,
+                        ..WindowState::FLOATING
+                    },
                     self.output_scale_120,
                 );
                 let title_x = decoration.titlebar.x + self.scale_i32(10 + 16 + 7);
@@ -2048,8 +2055,11 @@ impl DesktopState {
                 let metadata = layer.decoration.as_ref().unwrap_or(&fallback);
                 let decoration = DecorationLayout::for_window_scaled(
                     rect,
-                    metadata.maximized,
-                    metadata.tiled,
+                    WindowState {
+                        maximized: metadata.maximized,
+                        tiled: metadata.tiled,
+                        ..WindowState::FLOATING
+                    },
                     scale_120,
                 );
                 let radius = if metadata.scaled {
@@ -2309,9 +2319,9 @@ impl DesktopState {
                 );
             }
             let colors = if blur {
-                tokens.glass_colors(true)
+                tokens.glass_colors(GlassElevation::Floating)
             } else {
-                tokens.glass_strong_colors(true)
+                tokens.glass_strong_colors(GlassElevation::Floating)
             };
             painter.glass_tint(popup.rect, radii, colors);
             painter.rounded_border(popup.rect, 12, 1, tokens.edge);
@@ -2343,9 +2353,9 @@ impl DesktopState {
                     }
                 }
                 let colors = if blur {
-                    tokens.glass_colors(true)
+                    tokens.glass_colors(GlassElevation::Floating)
                 } else {
-                    tokens.glass_strong_colors(true)
+                    tokens.glass_strong_colors(GlassElevation::Floating)
                 };
                 painter.glass_tint(pill, radii, colors);
                 let glyph = Rect {
@@ -2653,9 +2663,9 @@ impl DesktopState {
         let square = CornerRadii::uniform(0.0);
         if blur && self.glass_cache.is_valid() {
             painter.glass_from_cache(screen, Mask::Corners(square), &mut self.glass_cache);
-            painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
+            painter.glass_tint(screen, square, tokens.glass_strong_colors(GlassElevation::Flush));
         } else {
-            painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
+            painter.glass_tint(screen, square, tokens.glass_strong_colors(GlassElevation::Flush));
         }
         painter.blend(painter.clip(), tokens.scrim);
         let card = self.lock_card_rect();
@@ -2670,7 +2680,7 @@ impl DesktopState {
         painter.glass_tint(
             card,
             CornerRadii::uniform(radius as f32),
-            tokens.glass_colors(true),
+            tokens.glass_colors(GlassElevation::Floating),
         );
         painter.rounded_border(card, radius, self.scale_u32(1).max(1), tokens.edge);
         let avatar_rect = self.lock_avatar_rect(card);
@@ -2708,7 +2718,7 @@ impl DesktopState {
             painter.glass_tint(
                 panel,
                 CornerRadii::uniform(radius as f32),
-                tokens.glass_colors(true),
+                tokens.glass_colors(GlassElevation::Floating),
             );
             painter.rounded_border(panel, radius, edge, tokens.edge);
         }
@@ -2722,7 +2732,7 @@ impl DesktopState {
             painter.glass_tint(
                 pill,
                 CornerRadii::uniform(radius as f32),
-                tokens.glass_colors(true),
+                tokens.glass_colors(GlassElevation::Floating),
             );
             painter.rounded_border(pill, radius, edge, tokens.edge);
             let glyph = self.scale_u32(16);
@@ -2763,9 +2773,9 @@ impl DesktopState {
         let square = CornerRadii::uniform(0.0);
         if blur && self.glass_cache.is_valid() {
             painter.glass_from_cache(screen, Mask::Corners(square), &mut self.glass_cache);
-            painter.glass_tint(screen, square, tokens.glass_colors(false));
+            painter.glass_tint(screen, square, tokens.glass_colors(GlassElevation::Flush));
         } else {
-            painter.glass_tint(screen, square, tokens.glass_strong_colors(false));
+            painter.glass_tint(screen, square, tokens.glass_strong_colors(GlassElevation::Flush));
         }
         let clip = painter.clip();
         let rect = |r: Rect| self.scale_scene_rect(r);
@@ -3002,8 +3012,15 @@ fn uncovered(above: &[SurfaceLayer], region: Rect) -> Vec<Rect> {
         }
         let cover = match &layer.decoration {
             Some(metadata) if layer.kind == LayerKind::Application && metadata.has_chrome() => {
-                DecorationLayout::for_window(layer_rect(layer), metadata.maximized, metadata.tiled)
-                    .frame
+                DecorationLayout::for_window(
+                    layer_rect(layer),
+                    WindowState {
+                        maximized: metadata.maximized,
+                        tiled: metadata.tiled,
+                        ..WindowState::FLOATING
+                    },
+                )
+                .frame
             }
             _ => layer_rect(layer),
         };

@@ -9,6 +9,23 @@ pub enum DecorationControl {
     Close,
 }
 
+/// Window state flags affecting server-side decoration geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowState {
+    pub maximized: bool,
+    pub tiled: bool,
+    pub fullscreen: bool,
+}
+
+impl WindowState {
+    /// A normal floating window with borders and all three titlebar controls.
+    pub const FLOATING: Self = Self {
+        maximized: false,
+        tiled: false,
+        fullscreen: false,
+    };
+}
+
 /// Exact server-decoration geometry. Rendering and input routing consume this API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecorationLayout {
@@ -21,18 +38,14 @@ pub struct DecorationLayout {
 }
 
 impl DecorationLayout {
-    pub fn new(content: Rect, maximized: bool) -> Self {
-        Self::for_window(content, maximized, false)
-    }
-
-    pub fn for_window(content: Rect, maximized: bool, tiled: bool) -> Self {
-        Self::for_window_scaled(content, maximized, tiled, 120)
+    pub fn for_window(content: Rect, state: WindowState) -> Self {
+        Self::for_window_scaled(content, state, 120)
     }
 
     /// Server-decoration geometry in physical pixels at `scale_120` (where
     /// `120` is 1.0×, `150` is 1.25×, `180` is 1.5×, `240` is 2.0×).
     /// At `scale_120 == 120`, this is identical to `for_window`.
-    pub fn for_window_scaled(content: Rect, maximized: bool, tiled: bool, scale_120: u32) -> Self {
+    pub fn for_window_scaled(content: Rect, state: WindowState, scale_120: u32) -> Self {
         let s = scale_120.max(120);
         let scale_u = |v: u32| {
             if s == 120 {
@@ -41,7 +54,11 @@ impl DecorationLayout {
                 ((u64::from(v) * u64::from(s) + 60) / 120).max(1) as u32
             }
         };
-        let border = if maximized { 0 } else { scale_u(1) as i32 };
+        let border = if state.maximized {
+            0
+        } else {
+            scale_u(1) as i32
+        };
         let title_height = scale_u(Theme::TITLEBAR_HEIGHT);
         let control_width = scale_u(Theme::CONTROL_WIDTH);
         let frame = Rect {
@@ -68,17 +85,17 @@ impl DecorationLayout {
             minimize: zone(3),
             maximize: zone(2),
             close: zone(1),
-            tiled,
+            tiled: state.tiled,
         }
     }
 
     /// Converts an outer window frame rectangle (including title bar and 1px
     /// border) into the client surface content rectangle.
-    pub fn content_for_frame(frame: Rect, maximized: bool, fullscreen: bool) -> Rect {
-        if fullscreen {
+    pub fn content_for_frame(frame: Rect, state: WindowState) -> Rect {
+        if state.fullscreen {
             return frame;
         }
-        let border = if maximized { 0 } else { 1 };
+        let border = if state.maximized { 0 } else { 1 };
         let title_height = Theme::TITLEBAR_HEIGHT;
         Rect {
             x: frame.x + border,
@@ -92,11 +109,11 @@ impl DecorationLayout {
     }
 
     /// Computes the outer frame rectangle for a client surface content rectangle.
-    pub fn frame_for_content(content: Rect, maximized: bool, fullscreen: bool) -> Rect {
-        if fullscreen {
+    pub fn frame_for_content(content: Rect, state: WindowState) -> Rect {
+        if state.fullscreen {
             return content;
         }
-        Self::new(content, maximized).frame
+        Self::for_window(content, state).frame
     }
 
     pub fn control_at(self, x: i32, y: i32) -> Option<DecorationControl> {
@@ -134,7 +151,7 @@ mod tests {
             width: 400,
             height: 240,
         };
-        let layout = DecorationLayout::new(content, false);
+        let layout = DecorationLayout::for_window(content, WindowState::FLOATING);
         assert_eq!(Theme::TITLEBAR_HEIGHT, 30);
         assert_eq!(Theme::CONTROL_WIDTH, 40);
         assert_eq!(Theme::WINDOW_RADIUS, 12);
@@ -148,7 +165,7 @@ mod tests {
             }
         );
         assert_eq!(
-            DecorationLayout::content_for_frame(layout.frame, false, false),
+            DecorationLayout::content_for_frame(layout.frame, WindowState::FLOATING),
             content
         );
         // Windows 11 order, 40x30 controls flush with the frame's right edge.
@@ -167,7 +184,13 @@ mod tests {
         assert!(layout.draggable_at(layout.titlebar.x + 12, layout.titlebar.y + 12));
 
         // Tiled windows show only Close; minimize/maximize regions are draggable for tile swap.
-        let tiled = DecorationLayout::for_window(content, false, true);
+        let tiled = DecorationLayout::for_window(
+            content,
+            WindowState {
+                tiled: true,
+                ..WindowState::FLOATING
+            },
+        );
         assert_eq!(
             tiled.control_at(tiled.close.x + 1, tiled.close.y + 1),
             Some(DecorationControl::Close)
@@ -185,14 +208,17 @@ mod tests {
 
     #[test]
     fn maximized_decoration_has_no_outer_border() {
-        let layout = DecorationLayout::new(
+        let layout = DecorationLayout::for_window(
             Rect {
                 x: 0,
                 y: 48,
                 width: 800,
                 height: 404,
             },
-            true,
+            WindowState {
+                maximized: true,
+                ..WindowState::FLOATING
+            },
         );
         assert_eq!(
             layout.frame,

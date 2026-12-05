@@ -225,6 +225,15 @@ impl Default for Tokens {
     }
 }
 
+/// Whether a glass surface sits flush with its container or floats with a drop shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassElevation {
+    /// No outer drop shadow.
+    Flush,
+    /// Casts the adaptive drop shadow around the surface.
+    Floating,
+}
+
 impl Tokens {
     /// Neutral black scrim used by modal overlays.
     pub fn overlay_scrim(alpha: u8) -> u32 {
@@ -428,27 +437,27 @@ impl Tokens {
     }
 
     /// Color parameters for [`crate::Canvas::glass_tint`].
-    pub fn glass_colors(&self, floating: bool) -> GlassColors {
+    pub fn glass_colors(&self, elevation: GlassElevation) -> GlassColors {
         GlassColors {
             glass_hi: self.glass_hi,
             glass: self.glass,
             rim: self.rim,
             edge: self.edge,
             shade: self.shade,
-            shadow: floating.then_some(self.shadow),
+            shadow: matches!(elevation, GlassElevation::Floating).then_some(self.shadow),
         }
     }
 
     /// Solid/dense color parameters for [`crate::Canvas::glass_tint`] when
     /// blur is disabled or a denser fallback surface is requested.
-    pub fn glass_strong_colors(&self, floating: bool) -> GlassColors {
+    pub fn glass_strong_colors(&self, elevation: GlassElevation) -> GlassColors {
         GlassColors {
             glass_hi: self.glass_strong,
             glass: self.glass_strong,
             rim: self.rim,
             edge: self.edge,
             shade: self.shade,
-            shadow: floating.then_some(self.shadow),
+            shadow: matches!(elevation, GlassElevation::Floating).then_some(self.shadow),
         }
     }
 

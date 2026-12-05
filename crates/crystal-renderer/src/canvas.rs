@@ -8,6 +8,13 @@ use crate::coverage::{
 use crate::path::{self, AlphaMask, CornerRadii, InnerStroke, Path, Transform2D};
 use crate::{BlurCache, Rect, image, over, over_span, scale_argb, with_row_scratch};
 
+/// Direction of a linear gradient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
 const INLINE_DAMAGE_CAP: usize = 16;
 const EMPTY_RECT: Rect = Rect {
     x: 0,
@@ -189,10 +196,11 @@ impl<'a> Canvas<'a> {
         entries[&key].upsample_into(self.pixels, self.width, target, columns, lines);
         self.push_damage(target);
     }
-    pub fn linear_gradient(&mut self, rect: Rect, start: u32, end: u32, vertical: bool) {
+    pub fn linear_gradient(&mut self, rect: Rect, start: u32, end: u32, axis: Axis) {
         let Some(target) = rect.intersect(self.clip) else {
             return;
         };
+        let vertical = matches!(axis, Axis::Vertical);
         let span = if vertical { rect.height } else { rect.width }.max(1);
         for y in target.y..target.y + target.height as i32 {
             for x in target.x..target.x + target.width as i32 {
@@ -1355,7 +1363,7 @@ mod tests {
             },
             0xff000000,
             0xffffffff,
-            false,
+            Axis::Horizontal,
         );
         canvas.blit_scaled_argb(1, 15, 6, 3, 2, 1, &[0xffff0000, 0xff0000ff]);
         assert_eq!(pixels[8 * 20 + 7], 0xff000000);

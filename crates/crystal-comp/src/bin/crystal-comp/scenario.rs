@@ -74,8 +74,11 @@ impl Scenario<'_> {
                         width: surface.width,
                         height: surface.height,
                     },
-                    surface.maximized && !surface.tiled,
-                    surface.tiled,
+                    crystal_renderer::WindowState {
+                        maximized: surface.maximized && !surface.tiled,
+                        tiled: surface.tiled,
+                        ..crystal_renderer::WindowState::FLOATING
+                    },
                 );
                 let rect = match control {
                     "minimize" => layout.minimize,
