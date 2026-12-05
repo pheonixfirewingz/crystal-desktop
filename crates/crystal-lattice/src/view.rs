@@ -1,6 +1,6 @@
 use super::{
-    CompressDialog, DropTarget, Entry, Lattice, Msg, ServerPrompt, Target, VolumeMsg, archive,
-    files,
+    ClipOp, CompressDialog, DropTarget, Entry, Lattice, Layout, Msg, NewItem, PendingRun,
+    ServerPrompt, Target, VolumeMsg, archive, files,
 };
 use crystal_sys::fs;
 use crystal_ui::{
@@ -22,14 +22,57 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub fn basename(path: &Path) -> String {
+const SIDEBAR_WIDTH: f32 = 180.0;
+const SIDEBAR_DIVIDER: f32 = 1.0;
+const PAGE_PAD_TOP: f32 = 4.0;
+const PAGE_PAD_X: f32 = 12.0;
+const TOOLBAR_HEIGHT: f32 = 44.0;
+const PAGE_GAP: f32 = 8.0;
+const PANEL_PAD: f32 = 8.0;
+const GRID_PADDING_H: f32 = 37.0;
+const GRID_COLUMN_GAP: f32 = 4.0;
+const GRID_CELL_WIDTH: f32 = 104.0;
+const GRID_ROW_HEIGHT: f32 = 92.0;
+const LIST_ROW_HEIGHT: f32 = 36.0;
+const GROUP_HEADER_HEIGHT: f32 = 30.0;
+const GROUP_GAP: f32 = 2.0;
+const PLACE_ROW_HEIGHT: f32 = 32.0;
+
+struct FileGrid {
+    columns: usize,
+    row_height: f32,
+    extents: [(usize, usize); 2],
+}
+
+impl FileGrid {
+    fn new(entries: &[Entry], layout: Layout, page_width: f32) -> Self {
+        let folders = entries.partition_point(|e| e.directory);
+        let columns = match layout {
+            Layout::Grid => ((page_width - GRID_PADDING_H + GRID_COLUMN_GAP) / GRID_CELL_WIDTH)
+                .floor()
+                .max(1.0) as usize,
+            Layout::List => 1,
+        };
+        let row_height = match layout {
+            Layout::Grid => GRID_ROW_HEIGHT,
+            Layout::List => LIST_ROW_HEIGHT,
+        };
+        Self {
+            columns,
+            row_height,
+            extents: [(0, folders), (folders, entries.len())],
+        }
+    }
+}
+
+pub(crate) fn basename(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
 }
 
-pub fn glyph(path: &Path, directory: bool) -> I {
+pub(crate) fn glyph(path: &Path, directory: bool) -> I {
     if directory {
         return I::Folder;
     }
@@ -60,7 +103,7 @@ fn button(name: I, title: &str, size: f32, msg: Msg) -> Node<Msg> {
 
 impl Lattice {
     /// The glyph an XDG user directory draws on its folder.
-    pub fn emblem(&self, path: &Path) -> Option<I> {
+    pub(crate) fn emblem(&self, path: &Path) -> Option<I> {
         self.user_dirs
             .iter()
             .find(|(_, dir)| dir == path)
@@ -69,14 +112,14 @@ impl Lattice {
 
     /// [`glyph`], with a user directory's own glyph in place of the folder
     /// where an emblem would be too small (lists, menus, Places).
-    pub fn small_glyph(&self, path: &Path, directory: bool) -> I {
+    pub(crate) fn small_glyph(&self, path: &Path, directory: bool) -> I {
         directory
             .then(|| self.emblem(path))
             .flatten()
             .unwrap_or_else(|| glyph(path, directory))
     }
 
-    pub fn place_name(&self, path: &Path) -> String {
+    pub(crate) fn place_name(&self, path: &Path) -> String {
         if path == self.home {
             "Home".into()
         } else if path == self.trash {
@@ -86,7 +129,7 @@ impl Lattice {
         }
     }
 
-    pub fn tab_glyph(&self, path: &Path) -> I {
+    pub(crate) fn tab_glyph(&self, path: &Path) -> I {
         if path == self.home {
             I::House
         } else if path == self.trash {
@@ -108,62 +151,57 @@ impl Lattice {
             .collect()
     }
 
-    pub fn entry_at(&self, point: Point) -> Option<&Entry> {
+    pub(crate) fn entry_at(&self, point: Point) -> Option<&Entry> {
         let compact = self.breakpoint.is_compact();
         let tab_h = Tabs::<Msg>::bar_height(self.breakpoint);
-        let sidebar = if compact { 0.0 } else { 181.0 };
-        let page_w = (self.viewport.width - if compact { 0.0 } else { 180.0 }).max(1.0);
-        // Page padding: top 4, left 12, right 12; toolbar: 44 + 8 gap = 52; panel padding: 8.
-        let files_x0 = sidebar + 12.0 + 8.0;
-        let files_w = (page_w - 24.0 - 16.0).max(1.0);
-        let files_y0 = tab_h + 4.0 + 44.0 + 8.0;
+        let sidebar = if compact {
+            0.0
+        } else {
+            SIDEBAR_WIDTH + SIDEBAR_DIVIDER
+        };
+        let page_w = (self.viewport.width - if compact { 0.0 } else { SIDEBAR_WIDTH }).max(1.0);
+        let files_x0 = sidebar + PAGE_PAD_X + PANEL_PAD;
+        let files_w = (page_w - 2.0 * PAGE_PAD_X - 2.0 * PANEL_PAD).max(1.0);
+        let files_y0 = tab_h + PAGE_PAD_TOP + TOOLBAR_HEIGHT + PAGE_GAP;
         if point.x < files_x0 || point.x > files_x0 + files_w || point.y < files_y0 {
             return None;
         }
         let local_x = point.x - files_x0;
         let local_y = point.y - files_y0 + self.scroll;
-        let folders = self.entries.partition_point(|e| e.directory);
-        let columns = if self.grid {
-            ((page_w - 37.0 + 4.0) / 104.0).floor().max(1.0) as usize
-        } else {
-            1
-        };
-        let row_height = if self.grid { 92.0 } else { 36.0 };
-        let extents = [(0, folders), (folders, self.entries.len())];
-        let mut cursor = 8.0_f32;
+        let grid = FileGrid::new(&self.entries, self.layout, page_w);
+        let mut cursor = PANEL_PAD;
         let mut group_count = 0usize;
-        for (group, (start, end)) in extents.into_iter().enumerate() {
+        for (group, (start, end)) in grid.extents.into_iter().enumerate() {
             if start == end {
                 continue;
             }
-            cursor += 30.0 + if group_count > 0 { 2.0 } else { 0.0 };
+            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
             group_count += 1;
             if self.collapsed[group] {
                 continue;
             }
-            cursor += 2.0;
-            let row_count = (end - start).div_ceil(columns);
-            let group_h = row_count as f32 * row_height;
+            cursor += GROUP_GAP;
+            let row_count = (end - start).div_ceil(grid.columns);
+            let group_h = row_count as f32 * grid.row_height;
             if local_y >= cursor && local_y < cursor + group_h {
-                let row = ((local_y - cursor) / row_height).floor() as usize;
-                let col = if self.grid {
-                    let cell_w = ((files_w + 4.0) / columns as f32).max(1.0);
-                    (local_x / cell_w).floor().clamp(0.0, (columns - 1) as f32) as usize
+                let row = ((local_y - cursor) / grid.row_height).floor() as usize;
+                let col = if self.layout == Layout::Grid {
+                    let cell_w = ((files_w + GRID_COLUMN_GAP) / grid.columns as f32).max(1.0);
+                    (local_x / cell_w)
+                        .floor()
+                        .clamp(0.0, (grid.columns - 1) as f32) as usize
                 } else {
                     0
                 };
-                let idx = start + row * columns + col;
-                if idx < end {
-                    return self.entries.get(idx);
-                }
-                return None;
+                let idx = start + row * grid.columns + col;
+                return (idx < end).then(|| &self.entries[idx]);
             }
             cursor += group_h;
         }
         None
     }
 
-    pub fn hit_drop_target(&self, point: Point) -> Option<DropTarget> {
+    pub(crate) fn hit_drop_target(&self, point: Point) -> DropTarget {
         let compact = self.breakpoint.is_compact();
         let tab_h = Tabs::<Msg>::bar_height(self.breakpoint);
         if point.y < tab_h {
@@ -172,36 +210,36 @@ impl Lattice {
             let close_extra = if self.tabs.len() > 1 { 24.0 } else { 0.0 };
             for (i, tab) in self.tabs.iter().enumerate() {
                 let name = self.place_name(&tab.path);
-                let approx_w = (name.chars().count() as f32 * 7.2).min(180.0)
+                let approx_w = (name.chars().count() as f32 * 7.2).min(SIDEBAR_WIDTH)
                     + 14.0
                     + 6.0
                     + 24.0
                     + close_extra;
                 if point.x >= x && point.x <= x + approx_w {
-                    return Some(DropTarget::Tab(i));
+                    return DropTarget::Tab(i);
                 }
                 x += approx_w + 6.0;
             }
-            return Some(DropTarget::CurrentDir);
+            return DropTarget::CurrentDir;
         }
-        if !compact && point.x < 180.0 {
+        if !compact && point.x < SIDEBAR_WIDTH {
             let places = self.place_entries();
             // Places column: 12px top padding + ~18px "Places" caption, then 32px rows.
             let y_places = tab_h + 12.0 + 18.0;
             if point.y >= y_places {
-                let idx = ((point.y - y_places) / 32.0).floor() as usize;
+                let idx = ((point.y - y_places) / PLACE_ROW_HEIGHT).floor() as usize;
                 if let Some((path, _)) = places.get(idx) {
-                    return Some(DropTarget::Place(path.clone()));
+                    return DropTarget::Place(path.clone());
                 }
             }
-            return Some(DropTarget::CurrentDir);
+            return DropTarget::CurrentDir;
         }
         if let Some(entry) = self.entry_at(point)
             && entry.directory
         {
-            return Some(DropTarget::Folder(entry.path.clone()));
+            return DropTarget::Folder(entry.path.clone());
         }
-        Some(DropTarget::CurrentDir)
+        DropTarget::CurrentDir
     }
 
     fn places(&self, compact: bool) -> Node<Msg> {
@@ -258,45 +296,6 @@ impl Lattice {
         .fill_height()
     }
 
-    /// A sidebar row for a drive, phone, or share, with an eject button
-    /// when it can be taken away.
-    fn device_row(
-        &self,
-        glyph: I,
-        name: &str,
-        selected: bool,
-        open: Msg,
-        eject: Option<Msg>,
-        compact: bool,
-    ) -> Node<Msg> {
-        let color = if selected { C::OnAccent } else { C::Text };
-        let mut items = vec![
-            icon(glyph, 16.0, color),
-            Node::label(Label::new(name).with_color(color).ellipsis(true)).grow(1.0),
-        ];
-        if let Some(eject) = eject {
-            items.push(
-                Node::icon_button(IconButton::new(I::Eject, "Eject").with_size(24.0))
-                    .on_click(eject),
-            );
-        }
-        Node::panel_box(
-            PanelBox::new(Node::row(
-                Row::new(items).with_gap(10.0).with_align(Align::Center),
-            ))
-            .with_padding(Insets::xy(8.0, 0.0))
-            .with_radii(Radii::uniform(8.0))
-            .pressable(if selected {
-                PressStyle::Accent
-            } else {
-                PressStyle::Hover
-            }),
-        )
-        .fill_width()
-        .height_px(if compact { 44.0 } else { 32.0 })
-        .on_click(open)
-    }
-
     fn volume_rows(&self, compact: bool) -> Vec<Node<Msg>> {
         let Some(volumes) = &self.volumes else {
             return Vec::new();
@@ -322,7 +321,7 @@ impl Lattice {
             };
             let eject = (drive.mount.is_some() || drive.ejectable)
                 .then(|| Msg::Volume(VolumeMsg::Eject(drive.clone())));
-            rows.push(self.device_row(
+            rows.push(device_row(
                 if drive.ejectable {
                     I::Usb
                 } else {
@@ -336,23 +335,21 @@ impl Lattice {
             ));
         }
         for phone in &volumes.phones {
-            rows.push(
-                self.device_row(
-                    I::MobileScreen,
-                    &phone.name,
-                    here(phone.mount.as_deref()),
-                    Msg::Volume(VolumeMsg::OpenPhone(phone.clone())),
-                    phone
-                        .mount
-                        .clone()
-                        .map(|mount| Msg::Volume(VolumeMsg::ClosePhone(mount))),
-                    compact,
-                ),
-            );
+            rows.push(device_row(
+                I::MobileScreen,
+                &phone.name,
+                here(phone.mount.as_deref()),
+                Msg::Volume(VolumeMsg::OpenPhone(phone.clone())),
+                phone
+                    .mount
+                    .clone()
+                    .map(|mount| Msg::Volume(VolumeMsg::ClosePhone(mount))),
+                compact,
+            ));
         }
         rows.push(caption("Network"));
         for share in &volumes.shares {
-            rows.push(self.device_row(
+            rows.push(device_row(
                 I::Server,
                 &share.name,
                 here(Some(&share.mount)),
@@ -361,7 +358,7 @@ impl Lattice {
                 compact,
             ));
         }
-        rows.push(self.device_row(
+        rows.push(device_row(
             I::Plus,
             "Connect to server…",
             false,
@@ -373,7 +370,7 @@ impl Lattice {
     }
 
     /// The server address or password question.
-    pub fn server_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+    pub(crate) fn server_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
         let prompt = self.server.as_ref()?;
         let (title, message, icon, confirm) = match prompt {
             ServerPrompt::Connect { error, .. } => (
@@ -430,18 +427,19 @@ impl Lattice {
     }
 
     fn item(&self, entry: &Entry, index: usize, compact: bool) -> Node<Msg> {
-        let editing = self.rename.as_ref().filter(|(p, _)| p == &entry.path);
+        let editing = self.rename.as_ref().filter(|r| r.path == entry.path);
         let cut = self
             .clipboard
             .as_ref()
-            .is_some_and(|(p, cut)| *cut && p == &entry.path);
+            .is_some_and(|clip| clip.op == ClipOp::Cut && clip.path == entry.path);
         let opacity = if cut { 0.5 } else { 1.0 };
-        let thumbnail = (self.grid && !entry.directory)
+        let is_grid = self.layout == Layout::Grid;
+        let thumbnail = (is_grid && !entry.directory)
             .then(|| self.thumbs.as_ref()?.get(&entry.path))
             .flatten();
         let image = if let Some(thumbnail) = thumbnail {
             thumbnail.node(6.0).width_px(48.0).height_px(48.0)
-        } else if entry.directory && self.grid {
+        } else if entry.directory && is_grid {
             folder_icon(
                 self.emblem(&entry.path),
                 36.0,
@@ -452,7 +450,7 @@ impl Lattice {
         } else {
             Node::icon(
                 Icon::new(self.small_glyph(&entry.path, entry.directory))
-                    .with_size(if self.grid { 36.0 } else { 16.0 })
+                    .with_size(if is_grid { 36.0 } else { 16.0 })
                     .with_color(if entry.directory { C::Accent } else { C::Text2 })
                     .with_opacity(opacity),
             )
@@ -466,9 +464,9 @@ impl Lattice {
                         .dimmed(cut),
                 )
             },
-            |(_, edit)| edit.view::<Msg>().on_click(Msg::Inside),
+            |rename| rename.edit.view::<Msg>().on_click(Msg::Inside),
         );
-        let content = if self.grid {
+        let content = if is_grid {
             Node::column(
                 Column::new(vec![image, name])
                     .with_align(Align::Center)
@@ -510,7 +508,7 @@ impl Lattice {
         let mut node = Node::panel_box(panel)
             .key(format!("file-{index}-{}", entry.name))
             .fill_width()
-            .height_px(if self.grid { 88.0 } else { 34.0 })
+            .height_px(if is_grid { 88.0 } else { 34.0 })
             .on_click(if editing.is_some() {
                 Msg::Inside
             } else if self.in_trash() {
@@ -551,72 +549,69 @@ impl Lattice {
             items.push(crumbs);
             items.push(empty_space(0.0).grow(1.0));
             if !self.in_trash() {
-                items.push(button(I::Plus, "New folder", 32.0, Msg::New(true)));
+                items.push(button(
+                    I::Plus,
+                    "New folder",
+                    32.0,
+                    Msg::New(NewItem::Folder),
+                ));
             }
-            Node::row(Row::new(items).with_gap(8.0).with_align(Align::Center))
-                .height_px(44.0)
+            Node::row(Row::new(items).with_gap(PAGE_GAP).with_align(Align::Center))
+                .height_px(TOOLBAR_HEIGHT)
                 .fill_width()
         };
-        let folders = self.entries.partition_point(|e| e.directory);
+        let grid = FileGrid::new(&self.entries, self.layout, width);
         let mut groups = Vec::new();
-        let columns = if self.grid {
-            ((width - 37.0 + 4.0) / 104.0).floor().max(1.0) as usize
-        } else {
-            1
-        };
-        let row_height = if self.grid { 92.0 } else { 36.0 };
-        let extents = [(0, folders), (folders, self.entries.len())];
-        let mut cursor = 8.0;
+        let mut cursor = PANEL_PAD;
         let mut group_count = 0;
         let mut offset = self.scroll;
         let visible_height = height.max(0.0);
-        for (group, (start, end)) in extents.into_iter().enumerate() {
+        for (group, (start, end)) in grid.extents.into_iter().enumerate() {
             if start == end {
                 continue;
             }
-            cursor += 30.0 + if group_count > 0 { 2.0 } else { 0.0 };
+            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
             group_count += 1;
             if !self.collapsed[group] {
-                cursor += 2.0;
+                cursor += GROUP_GAP;
                 if let Some(path) = &self.reveal
                     && let Some(index) = self.entries[start..end]
                         .iter()
                         .position(|entry| &entry.path == path)
                 {
-                    let top = cursor + (index / columns) as f32 * row_height;
-                    offset = offset.max(top + row_height - visible_height).min(top);
+                    let top = cursor + (index / grid.columns) as f32 * grid.row_height;
+                    offset = offset.max(top + grid.row_height - visible_height).min(top);
                 }
-                cursor += (end - start).div_ceil(columns) as f32 * row_height;
+                cursor += (end - start).div_ceil(grid.columns) as f32 * grid.row_height;
             }
         }
-        offset = offset.clamp(0.0, (cursor + 8.0 - visible_height).max(0.0));
-        cursor = 8.0;
+        offset = offset.clamp(0.0, (cursor + PANEL_PAD - visible_height).max(0.0));
+        cursor = PANEL_PAD;
         group_count = 0;
-        for (group, (start, end)) in extents.into_iter().enumerate() {
+        for (group, (start, end)) in grid.extents.into_iter().enumerate() {
             if start == end {
                 continue;
             }
-            cursor += 30.0 + if group_count > 0 { 2.0 } else { 0.0 };
+            cursor += GROUP_HEADER_HEIGHT + if group_count > 0 { GROUP_GAP } else { 0.0 };
             group_count += 1;
             let content = (!self.collapsed[group]).then(|| {
-                cursor += 2.0;
-                let row_count = (end - start).div_ceil(columns);
-                let row_at = |y: f32| ((y - cursor) / row_height).floor().max(0.0) as usize;
+                cursor += GROUP_GAP;
+                let row_count = (end - start).div_ceil(grid.columns);
+                let row_at = |y: f32| ((y - cursor) / grid.row_height).floor().max(0.0) as usize;
                 let first = row_at(offset).saturating_sub(1).min(row_count);
                 let last = (row_at(offset + visible_height) + 2).min(row_count);
-                let items = (start + first * columns..(start + last * columns).min(end))
+                let items = (start + first * grid.columns..(start + last * grid.columns).min(end))
                     .map(|i| self.item(&self.entries[i], i, compact))
                     .collect();
-                cursor += row_count as f32 * row_height;
-                let rows = if self.grid {
-                    GridView::fixed(items, columns)
-                } else {
-                    ListView::build(items)
+                cursor += row_count as f32 * grid.row_height;
+                let rows = match self.layout {
+                    Layout::Grid => GridView::fixed(items, grid.columns),
+                    Layout::List => ListView::build(items),
                 };
                 Node::column(Column::new(vec![
-                    empty_space(first as f32 * row_height),
-                    rows.height_px((last - first) as f32 * row_height),
-                    empty_space((row_count - last) as f32 * row_height),
+                    empty_space(first as f32 * grid.row_height),
+                    rows.height_px((last - first) as f32 * grid.row_height),
+                    empty_space((row_count - last) as f32 * grid.row_height),
                 ]))
                 .fill_width()
             });
@@ -676,15 +671,20 @@ impl Lattice {
             page.push(Node::label(Label::new(notice).secondary().ellipsis(true)));
         }
         Node::panel_box(
-            PanelBox::new(Node::column(Column::new(page).with_gap(8.0)))
+            PanelBox::new(Node::column(Column::new(page).with_gap(PAGE_GAP)))
                 .with_glass(WidgetGlass::Page)
-                .with_padding(Insets::new(4.0, 12.0, 12.0, 12.0)),
+                .with_padding(Insets::new(
+                    PAGE_PAD_TOP,
+                    PAGE_PAD_X,
+                    PAGE_PAD_X,
+                    PAGE_PAD_X,
+                )),
         )
         .grow(1.0)
         .fill_height()
     }
 
-    pub fn content(&self, cx: &ViewCx<'_, Msg>) -> Node<Msg> {
+    pub(crate) fn content(&self, cx: &ViewCx<'_, Msg>) -> Node<Msg> {
         let compact = cx.is_compact();
         let viewport = cx.viewport();
         let mut rows = Vec::new();
@@ -724,7 +724,7 @@ impl Lattice {
         };
         rows.extend(tabs);
         let mut body = Vec::new();
-        let sidebar = if compact { 0.0 } else { 180.0 };
+        let sidebar = if compact { 0.0 } else { SIDEBAR_WIDTH };
         if !compact {
             body.push(
                 Node::panel_box(PanelBox::new(self.places(false)).with_glass(WidgetGlass::Sidebar))
@@ -735,7 +735,7 @@ impl Lattice {
                 Node::panel_box(
                     PanelBox::new(Node::column(Column::new(vec![]))).with_background(C::Edge),
                 )
-                .width_px(1.0)
+                .width_px(SIDEBAR_DIVIDER)
                 .fill_height(),
             );
         }
@@ -787,8 +787,8 @@ impl Lattice {
     }
 
     /// The first-run question for a program.
-    pub fn run_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
-        let (path, runner) = self.confirm_run.as_ref()?;
+    pub(crate) fn run_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+        let PendingRun { path, runner } = self.confirm_run.as_ref()?;
         let name = basename(path);
         let with = match runner.as_str() {
             "AppImage" => "This app".to_owned(),
@@ -814,7 +814,7 @@ impl Lattice {
 
     /// Interactive ZIP compression dialog: archive name input, live progress
     /// bar with cancellation, and completion or error summary.
-    pub fn compress_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
+    pub(crate) fn compress_prompt(&self, cx: &ViewCx<'_, Msg>) -> Option<Node<Msg>> {
         let state = self.compress.as_ref()?;
         let viewport = cx.viewport();
         let width = (viewport.width - 16.0).max(0.0);
@@ -1094,6 +1094,43 @@ impl Lattice {
     }
 }
 
+/// A sidebar row for a drive, phone, or share, with an eject button
+/// when it can be taken away.
+fn device_row(
+    glyph: I,
+    name: &str,
+    selected: bool,
+    open: Msg,
+    eject: Option<Msg>,
+    compact: bool,
+) -> Node<Msg> {
+    let color = if selected { C::OnAccent } else { C::Text };
+    let mut items = vec![
+        icon(glyph, 16.0, color),
+        Node::label(Label::new(name).with_color(color).ellipsis(true)).grow(1.0),
+    ];
+    if let Some(eject) = eject {
+        items.push(
+            Node::icon_button(IconButton::new(I::Eject, "Eject").with_size(24.0)).on_click(eject),
+        );
+    }
+    Node::panel_box(
+        PanelBox::new(Node::row(
+            Row::new(items).with_gap(10.0).with_align(Align::Center),
+        ))
+        .with_padding(Insets::xy(8.0, 0.0))
+        .with_radii(Radii::uniform(8.0))
+        .pressable(if selected {
+            PressStyle::Accent
+        } else {
+            PressStyle::Hover
+        }),
+    )
+    .fill_width()
+    .height_px(if compact { 44.0 } else { PLACE_ROW_HEIGHT })
+    .on_click(open)
+}
+
 fn empty_space(height: f32) -> Node<Msg> {
     Node::column(Column::new(vec![])).height_px(height)
 }
@@ -1121,7 +1158,7 @@ fn kind(path: &Path, directory: bool) -> &'static str {
     }
 }
 
-pub fn properties(path: &Path, trashed: bool) -> io::Result<Dialog> {
+pub(crate) fn properties(path: &Path, trashed: bool) -> io::Result<Dialog> {
     let meta = fs::metadata(path)?;
     let directory = meta.is_dir();
     let kind = kind(path, directory);

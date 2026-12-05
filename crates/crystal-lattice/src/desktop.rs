@@ -1,4 +1,4 @@
-use super::{Lattice, Msg, Target, files, view};
+use super::{ClipOp, Lattice, Msg, Target, files, view};
 use crystal_sys::{fd::RawFd, fs, watch::DirectoryWatcher};
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
@@ -324,7 +324,7 @@ impl Lattice {
                 // Finishing an edit on the same icon requires a click elsewhere.
                 if item
                     .as_ref()
-                    .is_some_and(|p| self.rename.as_ref().is_some_and(|(edit, _)| edit == p))
+                    .is_some_and(|p| self.rename.as_ref().is_some_and(|r| &r.path == p))
                 {
                     return Ok(());
                 }
@@ -565,16 +565,12 @@ impl Lattice {
                 let cut = self
                     .clipboard
                     .as_ref()
-                    .is_some_and(|(item, cut)| *cut && item == &path);
+                    .is_some_and(|clip| clip.op == ClipOp::Cut && clip.path == path);
                 let opacity = if cut { 0.5 } else { 1.0 };
-                let label = self
-                    .rename
-                    .as_ref()
-                    .filter(|(renaming, _)| renaming == &path)
-                    .map_or_else(
-                        || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
-                        |(_, edit)| edit.view().on_click(Msg::Inside),
-                    );
+                let label = self.rename.as_ref().filter(|r| r.path == path).map_or_else(
+                    || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
+                    |r| r.edit.view().on_click(Msg::Inside),
+                );
                 let icon_size = (size * 0.42).round();
                 let visual = if let Some(logo) = logo {
                     Node::app_logo(AppLogoView::new(logo, icon_size).with_opacity(opacity))
