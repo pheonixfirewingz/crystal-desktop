@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -11,7 +11,9 @@ const SIZE: (u32, u32) = (1280, 720);
 const MIB: u64 = 1024 * 1024;
 const MB: u64 = 1_000_000;
 
-pub fn idle_and_memory(root: &Path) -> Result<()> {
+fn create_idle_fixtures(
+    root: &Path,
+) -> io::Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     let folder = root.join("thousand-files");
     fs::create_dir(&folder)?;
     for index in 0..1000 {
@@ -26,6 +28,82 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     // A full-HD picture for Opal: 8 MB decoded.
     let picture = root.join("picture.bmp");
     fs::write(&picture, gradient_bmp(1920, 1080))?;
+    Ok((folder, note, picture))
+}
+
+fn check_memory_budgets(after: &BTreeMap<u32, Process>, failures: &mut Vec<String>) -> Result<()> {
+    let rss = |name: &str| {
+        after
+            .values()
+            .filter(|process| process.name == name)
+            .map(|process| process.rss)
+            .sum::<u64>()
+    };
+    let desktop = rss("crystal-comp") + rss("crystal-shell");
+    let ceiling = 64 * MB + 64 * MB * u64::from(SIZE.0) * u64::from(SIZE.1) / (1920 * 1080);
+    if desktop > ceiling {
+        failures.push(format!(
+            "compositor and shell RSS {desktop} exceeds {ceiling} bytes"
+        ));
+    }
+    for (name, budget) in [
+        ("crystal-onyx", 12),
+        ("crystal-lattice", 16),
+        ("crystal-refract", 12),
+        ("crystal-beryl", 10),
+        // 8.3 MB of it is the picture (15.8 MB measured, release).
+        ("crystal-opal", 20),
+    ] {
+        let mut found = false;
+        for (pid, process) in after.iter().filter(|(_, process)| process.name == name) {
+            found = true;
+            let rss = process.rss.saturating_sub(window_rss(*pid)?);
+            if rss > budget * MB {
+                failures.push(format!(
+                    "{name} [{pid}] RSS excluding shared window buffers {rss} exceeds {} bytes",
+                    budget * MB
+                ));
+            }
+        }
+        if !found {
+            failures.push(format!("{name} is missing from idle session"));
+        }
+    }
+    if rss("crystal-shell") == 0 {
+        failures.push("shell is missing from idle session".into());
+    }
+    Ok(())
+}
+
+/// Kills and reaps a spawned session child if the runner unwinds before waiting.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child still owned").id()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.0.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    fn wait_with_timeout(mut self, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().expect("child still owned");
+        wait_with_timeout(&mut child, timeout)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub fn idle_and_memory(root: &Path) -> Result<()> {
+    let (folder, note, picture) = create_idle_fixtures(root)?;
 
     let mut command = session(root, SIZE, "aurora")?;
     let capture = root.join("idle-ready.ppm");
@@ -49,8 +127,8 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         std::thread::sleep(Duration::from_secs(61 - second));
     }
     command.arg("--log-host-pings");
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take().ok_or("missing session output")?;
+    let mut child = ChildGuard(Some(command.spawn()?));
+    let stdout = child.take_stdout().ok_or("missing session output")?;
     // Hyprland and other hosts ping the nested window (xdg_wm_base.ping)
     // every few seconds. Each ping wakes the compositor's main thread once;
     // that is the host's work, so the sample allows exactly those wakeups.
@@ -62,7 +140,10 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         let mut ready = Some(ready_tx);
         for line in BufReader::new(stdout).lines().map_while(io::Result::ok) {
             if line == "host-ping" {
-                reader_pings.lock().unwrap().push(Instant::now());
+                reader_pings
+                    .lock()
+                    .expect("host ping mutex poisoned")
+                    .push(Instant::now());
             } else if line.starts_with("captured ")
                 && let Some(ready) = ready.take()
             {
@@ -73,7 +154,7 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     let pings_between = |from: Instant, to: Instant| {
         pings
             .lock()
-            .unwrap()
+            .expect("host ping mutex poisoned")
             .iter()
             .filter(|at| **at >= from && **at <= to)
             .count() as u64
@@ -90,7 +171,10 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
             let before = snapshot(child.id())?;
             std::thread::sleep(Duration::from_secs(1));
             let after = snapshot(child.id())?;
-            let host = pings_between(start - PING_SLACK, Instant::now() + PING_SLACK);
+            let host = pings_between(
+                start.checked_sub(PING_SLACK).unwrap_or(start),
+                Instant::now() + PING_SLACK,
+            );
             if wakeup_failures(&before, &after, host, false)?.is_empty() {
                 break;
             }
@@ -101,57 +185,25 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         let start = Instant::now();
         // The shell's clock timer may fire a moment either side of the
         // minute, so a boundary within a second of the window counts.
-        let before_minute = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - 1) / 60;
+        let before_minute = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .saturating_sub(1)
+            / 60;
         let before = snapshot(child.id())?;
         std::thread::sleep(Duration::from_secs(10));
         let after_minute = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1) / 60;
         let after = snapshot(child.id())?;
-        let host = pings_between(start - PING_SLACK, Instant::now() + PING_SLACK);
+        let host = pings_between(
+            start.checked_sub(PING_SLACK).unwrap_or(start),
+            Instant::now() + PING_SLACK,
+        );
         let mut failures = wakeup_failures(&before, &after, host, before_minute != after_minute)?;
         for (pid, process) in &after {
             println!("{} [{pid}]: {} KiB RSS", process.name, process.rss / 1024);
         }
         println!("host pings during the idle sample: {host}");
-        let rss = |name: &str| {
-            after
-                .values()
-                .filter(|process| process.name == name)
-                .map(|process| process.rss)
-                .sum::<u64>()
-        };
-        let desktop = rss("crystal-comp") + rss("crystal-shell");
-        let ceiling = 64 * MB + 64 * MB * u64::from(SIZE.0) * u64::from(SIZE.1) / (1920 * 1080);
-        if desktop > ceiling {
-            failures.push(format!(
-                "compositor and shell RSS {desktop} exceeds {ceiling} bytes"
-            ));
-        }
-        for (name, budget) in [
-            ("crystal-onyx", 12),
-            ("crystal-lattice", 16),
-            ("crystal-refract", 12),
-            ("crystal-beryl", 10),
-            // 8.3 MB of it is the picture (15.8 MB measured, release).
-            ("crystal-opal", 20),
-        ] {
-            let mut found = false;
-            for (pid, process) in after.iter().filter(|(_, process)| process.name == name) {
-                found = true;
-                let rss = process.rss.saturating_sub(window_rss(*pid)?);
-                if rss > budget * MB {
-                    failures.push(format!(
-                        "{name} [{pid}] RSS excluding shared window buffers {rss} exceeds {} bytes",
-                        budget * MB
-                    ));
-                }
-            }
-            if !found {
-                failures.push(format!("{name} is missing from idle session"));
-            }
-        }
-        if rss("crystal-shell") == 0 {
-            failures.push("shell is missing from idle session".into());
-        }
+        check_memory_budgets(&after, &mut failures)?;
         if failures.is_empty() {
             Ok(())
         } else {
@@ -159,7 +211,7 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         }
     })();
     // Startup, settling, and the sample fit inside `--exit-delay-ms` (40 s).
-    let status = wait_with_timeout(&mut child, Duration::from_secs(45))?;
+    let status = child.wait_with_timeout(Duration::from_secs(45))?;
     measured?;
     if !status.success() {
         return Err(format!("idle session exited with {status}").into());

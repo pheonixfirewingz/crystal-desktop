@@ -230,39 +230,68 @@ const CASES: &[Case] = &[
     },
 ];
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut update = false;
-    let mut no_build = false;
-    let mut golden_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/goldens"));
-    let mut requested = Vec::new();
-    let mut audit_lock = false;
-    let mut arguments = std::env::args().skip(1);
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--update" => update = true,
-            "--audit-lock" => audit_lock = true,
-            "--no-build" => no_build = true,
-            "--golden-dir" => {
-                golden_dir = PathBuf::from(arguments.next().ok_or("--golden-dir needs a path")?)
+struct Options {
+    update: bool,
+    no_build: bool,
+    audit_lock: bool,
+    list: bool,
+    help: bool,
+    golden_dir: PathBuf,
+    requested: Vec<String>,
+}
+
+impl Options {
+    fn parse(
+        mut arguments: impl Iterator<Item = String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut options = Self {
+            update: false,
+            no_build: false,
+            audit_lock: false,
+            list: false,
+            help: false,
+            golden_dir: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/goldens")),
+            requested: Vec::new(),
+        };
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "--update" => options.update = true,
+                "--audit-lock" => options.audit_lock = true,
+                "--no-build" => options.no_build = true,
+                "--golden-dir" => {
+                    options.golden_dir =
+                        PathBuf::from(arguments.next().ok_or("--golden-dir needs a path")?);
+                }
+                "--case" => options
+                    .requested
+                    .push(arguments.next().ok_or("--case needs a name")?),
+                "--list" => options.list = true,
+                "--help" | "-h" => options.help = true,
+                _ => return Err(format!("unknown argument: {argument}").into()),
             }
-            "--case" => requested.push(arguments.next().ok_or("--case needs a name")?),
-            "--list" => {
-                ["idle", "damage"]
-                    .iter()
-                    .for_each(|name| println!("{name}"));
-                CASES.iter().for_each(|case| println!("{}", case.name));
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                println!(
-                    "crystal-acceptance [--audit-lock] [--update] [--no-build] [--golden-dir DIR] [--case NAME]"
-                );
-                return Ok(());
-            }
-            _ => return Err(format!("unknown argument: {argument}").into()),
         }
+        Ok(options)
     }
-    if audit_lock {
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut options = Options::parse(std::env::args().skip(1))?;
+    if options.list {
+        for name in ["idle", "damage"] {
+            println!("{name}");
+        }
+        for case in CASES {
+            println!("{}", case.name);
+        }
+        return Ok(());
+    }
+    if options.help {
+        println!(
+            "crystal-acceptance [--audit-lock] [--update] [--no-build] [--golden-dir DIR] [--case NAME]"
+        );
+        return Ok(());
+    }
+    if options.audit_lock {
         audit_cargo_lock(Path::new("Cargo.lock"))?;
         println!("Cargo.lock registry package allowlist verified");
         return Ok(());
@@ -270,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("nested acceptance requires WAYLAND_DISPLAY".into());
     }
-    if !no_build {
+    if !options.no_build {
         let status = Command::new("cargo")
             .args([
                 "build",
@@ -295,57 +324,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // `idle` and `damage` name the runtime checks; every other case is a scene.
-    let everything = requested.is_empty();
-    let run_idle = everything && !update || requested.iter().any(|name| name == "idle");
-    let run_damage = everything && !update || requested.iter().any(|name| name == "damage");
-    requested.retain(|name| name != "idle" && name != "damage");
-    let run_scenes = everything || !requested.is_empty();
+    let everything = options.requested.is_empty();
+    let run_idle =
+        everything && !options.update || options.requested.iter().any(|name| name == "idle");
+    let run_damage =
+        everything && !options.update || options.requested.iter().any(|name| name == "damage");
+    options
+        .requested
+        .retain(|name| name != "idle" && name != "damage");
+    let run_scenes = everything || !options.requested.is_empty();
+    if let Some(unknown) = options
+        .requested
+        .iter()
+        .find(|name| !CASES.iter().any(|case| case.name == name.as_str()))
+    {
+        return Err(format!("unknown acceptance case: {unknown}").into());
+    }
     let selected = CASES
         .iter()
-        .filter(|case| requested.is_empty() || requested.iter().any(|name| name == case.name))
+        .filter(|case| {
+            options.requested.is_empty() || options.requested.iter().any(|name| name == case.name)
+        })
         .collect::<Vec<_>>();
-    if selected.len() != requested.len().max(selected.len()) {
-        return Err("one or more requested cases do not exist".into());
+    if options.update {
+        fs::create_dir_all(&options.golden_dir)?;
     }
-    if update {
-        fs::create_dir_all(&golden_dir)?;
-    }
-    let temporary = std::env::temp_dir().join(format!(
+    let temporary = TempDir::create(std::env::temp_dir().join(format!(
         "crystal-acceptance-{}-{}",
         std::process::id(),
         monotonic_suffix()
-    ));
-    fs::create_dir_all(&temporary)?;
-    let result = (|| {
-        let home = temporary.join("home");
-        fs::create_dir(&home)?;
-        fs::write(
-            home.join("notes.txt"),
-            "Crystal acceptance\n\nA note in Beryl.\n",
-        )?;
-        create_lattice_fixture(&home)?;
-        let mut results = Vec::new();
-        if run_idle {
-            results.push(runtime::idle_and_memory(&temporary));
-        }
-        if run_damage {
-            results.push(runtime::damage(&temporary));
-        }
-        if run_scenes {
-            results.push(run_cases(&selected, &golden_dir, &temporary, update));
-        }
-        let failures: Vec<_> = results
-            .into_iter()
-            .filter_map(Result::err)
-            .map(|error| error.to_string())
-            .collect();
-        if !failures.is_empty() {
-            return Err(failures.join("\n").into());
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&temporary);
-    result
+    )))?;
+    let home = temporary.path().join("home");
+    fs::create_dir(&home)?;
+    fs::write(
+        home.join("notes.txt"),
+        "Crystal acceptance\n\nA note in Beryl.\n",
+    )?;
+    create_lattice_fixture(&home)?;
+    let mut results = Vec::new();
+    if run_idle {
+        results.push(runtime::idle_and_memory(temporary.path()));
+    }
+    if run_damage {
+        results.push(runtime::damage(temporary.path()));
+    }
+    if run_scenes {
+        results.push(run_cases(
+            &selected,
+            &options.golden_dir,
+            temporary.path(),
+            options.update,
+        ));
+    }
+    let failures: Vec<_> = results
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| error.to_string())
+        .collect();
+    if !failures.is_empty() {
+        return Err(failures.join("\n").into());
+    }
+    Ok(())
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Workspace binaries live beside this runner wherever the target directory
@@ -586,7 +644,11 @@ fn validate_ppm(bytes: &[u8], width: u32, height: u32) -> io::Result<()> {
     let pixels = bytes
         .strip_prefix(header.as_bytes())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid PPM header"))?;
-    let expected = width as usize * height as usize * 3;
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PPM dimensions overflow"))?;
     if pixels.len() != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -615,13 +677,20 @@ fn hash(bytes: &[u8]) -> u64 {
     })
 }
 
+struct LockPackage {
+    name: String,
+    version: String,
+    registry: bool,
+    dependencies: Vec<String>,
+}
+
 fn audit_cargo_lock(path: &Path) -> io::Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
     let lock = fs::read_to_string(path)?;
     // Every package: its version, whether it comes from the registry, and
     // its dependencies as written ("name" or "name version").
-    let mut packages: Vec<(String, String, bool, Vec<String>)> = Vec::new();
+    let mut packages: Vec<LockPackage> = Vec::new();
     for package in lock.split("[[package]]").skip(1) {
         let mut name = None;
         let mut version = None;
@@ -650,31 +719,27 @@ fn audit_cargo_lock(path: &Path) -> io::Result<()> {
                 in_dependencies = true;
             }
         }
-        packages.push((
-            name.ok_or_else(|| invalid("package has no name".into()))?,
-            version.ok_or_else(|| invalid("package has no version".into()))?,
+        packages.push(LockPackage {
+            name: name.ok_or_else(|| invalid("package has no name".into()))?,
+            version: version.ok_or_else(|| invalid("package has no version".into()))?,
             registry,
             dependencies,
-        ));
+        });
     }
-    let actual: BTreeSet<(String, String)> = packages
+    let actual: BTreeSet<(&str, &str)> = packages
         .iter()
-        .filter(|(_, _, registry, _)| *registry)
-        .map(|(name, version, _, _)| (name.clone(), version.clone()))
+        .filter(|pkg| pkg.registry)
+        .map(|pkg| (pkg.name.as_str(), pkg.version.as_str()))
         .collect();
-    let to_set = |list: &[(&str, &str)]| {
-        list.iter()
-            .map(|(name, version)| ((*name).to_owned(), (*version).to_owned()))
-            .collect::<BTreeSet<_>>()
-    };
-    let shared = to_set(ALLOWED_REGISTRY_PACKAGES);
-    let expected = shared
-        .union(&to_set(OPAL_ONLY_PACKAGES))
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let shared: BTreeSet<(&str, &str)> = ALLOWED_REGISTRY_PACKAGES.iter().copied().collect();
+    let expected: BTreeSet<(&str, &str)> = shared
+        .iter()
+        .copied()
+        .chain(OPAL_ONLY_PACKAGES.iter().copied())
+        .collect();
     if actual != expected {
-        let added = actual.difference(&expected).cloned().collect::<Vec<_>>();
-        let removed = expected.difference(&actual).cloned().collect::<Vec<_>>();
+        let added = actual.difference(&expected).copied().collect::<Vec<_>>();
+        let removed = expected.difference(&actual).copied().collect::<Vec<_>>();
         return Err(invalid(format!(
             "Cargo.lock allowlist mismatch; added={added:?} removed={removed:?}"
         )));
@@ -682,8 +747,8 @@ fn audit_cargo_lock(path: &Path) -> io::Result<()> {
     // Walk the dependency graph from every workspace crate but Opal: it
     // may reach only the shared allowlist.
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, (name, ..)) in packages.iter().enumerate() {
-        by_name.entry(name.as_str()).or_default().push(index);
+    for (index, pkg) in packages.iter().enumerate() {
+        by_name.entry(pkg.name.as_str()).or_default().push(index);
     }
     let resolve = |dependency: &str| -> Option<usize> {
         let mut parts = dependency.split_whitespace();
@@ -693,32 +758,34 @@ fn audit_cargo_lock(path: &Path) -> io::Result<()> {
             Some(version) => candidates
                 .iter()
                 .copied()
-                .find(|&index| packages[index].1 == version),
+                .find(|&index| packages[index].version == version),
             None => candidates.first().copied(),
         }
     };
     let mut stack: Vec<usize> = packages
         .iter()
         .enumerate()
-        .filter(|(_, (name, _, registry, _))| !registry && name != OPAL_CRATE)
+        .filter(|(_, pkg)| !pkg.registry && pkg.name != OPAL_CRATE)
         .map(|(index, _)| index)
         .collect();
     let mut seen: BTreeSet<usize> = stack.iter().copied().collect();
     while let Some(index) = stack.pop() {
-        for dependency in &packages[index].3 {
+        for dependency in &packages[index].dependencies {
             let target = resolve(dependency)
                 .ok_or_else(|| invalid(format!("Cargo.lock names unknown {dependency}")))?;
-            let (name, version, registry, _) = &packages[target];
-            if !registry && name == OPAL_CRATE {
+            let target_pkg = &packages[target];
+            if !target_pkg.registry && target_pkg.name == OPAL_CRATE {
                 return Err(invalid(format!(
                     "{} depends on {OPAL_CRATE}",
-                    packages[index].0
+                    packages[index].name
                 )));
             }
-            if *registry && !shared.contains(&(name.clone(), version.clone())) {
+            if target_pkg.registry
+                && !shared.contains(&(target_pkg.name.as_str(), target_pkg.version.as_str()))
+            {
                 return Err(invalid(format!(
-                    "{} reaches Opal-only package {name} {version}",
-                    packages[index].0
+                    "{} reaches Opal-only package {} {}",
+                    packages[index].name, target_pkg.name, target_pkg.version
                 )));
             }
             if seen.insert(target) {
@@ -730,8 +797,9 @@ fn audit_cargo_lock(path: &Path) -> io::Result<()> {
 }
 
 fn lock_value(line: &str, key: &str) -> Option<String> {
-    line.strip_prefix(&format!("{key} = \""))
-        .and_then(|value| value.strip_suffix('"'))
+    line.strip_prefix(key)?
+        .strip_prefix(" = \"")?
+        .strip_suffix('"')
         .map(str::to_owned)
 }
 
@@ -756,6 +824,10 @@ mod tests {
         assert!(validate_ppm(&ppm, 8, 2).is_err());
         ppm.pop();
         assert!(validate_ppm(&ppm, 4, 4).is_err());
+        let overflow =
+            validate_ppm(b"P6\n4294967295 4294967295\n255\n", u32::MAX, u32::MAX).unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::InvalidData);
+        assert!(overflow.to_string().contains("overflow"));
     }
 
     #[test]

@@ -51,14 +51,13 @@ fn rust_sources(directory: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Returns `file:line: reason` for every violation in `source`.
-fn violations(file: &Path, source: &str) -> Vec<String> {
-    let patterns = forbidden();
+fn violations_with(file: &Path, source: &str, patterns: &[(String, &'static str)]) -> Vec<String> {
     let std_os = ["std", "::os"].concat();
     let allowed_std_os = ["std", "::os::raw"].concat();
     let mut found = Vec::new();
     for (index, line) in source.lines().enumerate() {
         let location = format!("{}:{}", file.display(), index + 1);
-        for (pattern, reason) in &patterns {
+        for (pattern, reason) in patterns {
             if line.contains(pattern.as_str()) {
                 found.push(format!("{location}: {reason} (`{pattern}`)"));
             }
@@ -80,16 +79,21 @@ fn violations(file: &Path, source: &str) -> Vec<String> {
     found
 }
 
+fn violations(file: &Path, source: &str) -> Vec<String> {
+    violations_with(file, source, &forbidden())
+}
+
 #[test]
 fn only_crystal_sys_touches_the_operating_system() {
     let crates = crates_dir();
+    let patterns = forbidden();
     let mut scanned = 0;
     let mut found = Vec::new();
     for entry in fs::read_dir(&crates).expect("readable crates directory") {
         let crate_dir = entry.expect("readable crate entry").path();
         let name = crate_dir
             .file_name()
-            .unwrap()
+            .expect("crate directory entry has a file name")
             .to_string_lossy()
             .into_owned();
         if !crate_dir.is_dir() || BOUNDARY_CRATES.contains(&name.as_str()) {
@@ -101,7 +105,7 @@ fn only_crystal_sys_touches_the_operating_system() {
         for source in sources {
             scanned += 1;
             let text = fs::read_to_string(&source).expect("UTF-8 Rust source");
-            found.extend(violations(&source, &text));
+            found.extend(violations_with(&source, &text, &patterns));
         }
     }
     assert!(
