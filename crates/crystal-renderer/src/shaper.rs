@@ -582,7 +582,10 @@ fn prev_non_skipped(
 // GSUB Lookup Execution
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "OpenType GSUB/GPOS lookup evaluator passes face, buffers, and cursor state directly"
+)]
 fn apply_gsub_lookup(
     face: &Face<'_>,
     gsub: &LayoutTable<'_>,
@@ -662,7 +665,10 @@ fn apply_gsub_lookup(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "OpenType GSUB/GPOS lookup evaluator passes face, buffers, and cursor state directly"
+)]
 fn apply_gsub_at(
     face: &Face<'_>,
     gsub: &LayoutTable<'_>,
@@ -843,7 +849,10 @@ fn apply_gsub_at(
     0
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "OpenType GSUB/GPOS lookup evaluator passes face, buffers, and cursor state directly"
+)]
 fn apply_gsub_nested(
     face: &Face<'_>,
     gsub: &LayoutTable<'_>,

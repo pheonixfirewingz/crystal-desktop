@@ -9,7 +9,7 @@
 //! and the home screen when nothing has focus. Workspaces, floating, and the
 //! desktop layout mode are kept untouched for when the screen grows.
 
-use crystal_renderer::{DecorationLayout, Rect, Theme};
+use crystal_renderer::{DecorationLayout, Rect, Theme, WindowState};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -2133,8 +2133,11 @@ impl WindowManager {
         let flat = w.fullscreen || (w.maximized && w.is_floating(self.layout_mode));
         Some(DecorationLayout::content_for_frame(
             w.target_frame,
-            flat && !w.fullscreen,
-            w.fullscreen,
+            WindowState {
+                maximized: flat && !w.fullscreen,
+                fullscreen: w.fullscreen,
+                ..WindowState::FLOATING
+            },
         ))
     }
 
@@ -2158,7 +2161,14 @@ impl WindowManager {
         let mut content = if w.client_decorated {
             frame
         } else {
-            DecorationLayout::content_for_frame(frame, flat && !w.fullscreen, w.fullscreen)
+            DecorationLayout::content_for_frame(
+                frame,
+                WindowState {
+                    maximized: flat && !w.fullscreen,
+                    fullscreen: w.fullscreen,
+                    ..WindowState::FLOATING
+                },
+            )
         };
         if let Some(slide) = self.workspace_slide
             && slide.is_active(now)

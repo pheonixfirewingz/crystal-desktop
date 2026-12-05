@@ -196,10 +196,10 @@ impl Picture {
 pub fn decode_picture(data: &[u8], max_pixels: usize) -> io::Result<Picture> {
     match PictureFormat::sniff(&data[..data.len().min(512)], None) {
         Some(PictureFormat::Png) => {
-            let (frames, loops) = decode_png_frames(data, max_pixels)?;
+            let decoded = decode_png_frames(data, max_pixels)?;
             Ok(Picture {
-                frames,
-                loops,
+                frames: decoded.frames,
+                loops: decoded.loops,
                 orientation: Orientation::UPRIGHT,
             })
         }

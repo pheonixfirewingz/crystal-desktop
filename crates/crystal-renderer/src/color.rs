@@ -433,39 +433,88 @@ fn s15f16(bytes: &[u8], at: usize) -> Option<f64> {
     Some(f64::from(be_u32(bytes, at)? as i32) / 65536.0)
 }
 
+/// Failure while parsing an ICC display profile with [`parse_icc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseIccError {
+    /// Input is smaller than an ICC header or larger than [`MAX_ICC_BYTES`].
+    BadSize,
+    /// Input lacks the `acsp` signature at byte offset 36.
+    MissingSignature,
+    /// Input ended before the profile header completed.
+    TruncatedHeader,
+    /// Input is shorter than the profile's declared size.
+    TruncatedProfile,
+    /// Profile color space is not `RGB `.
+    NotRgbDisplay,
+    /// Tag table is shorter than its declared entry count.
+    TruncatedTagTable,
+    /// Profile declares more than the supported tag limit.
+    TooManyTags,
+    /// A tag's offset or length falls outside the profile.
+    TagOutOfRange,
+    /// The `vcgt` calibration tag is malformed.
+    MalformedVcgt,
+}
+
+impl std::fmt::Display for ParseIccError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BadSize => "not an ICC profile (bad size)",
+            Self::MissingSignature => "not an ICC profile (no acsp signature)",
+            Self::TruncatedHeader => "truncated header",
+            Self::TruncatedProfile => "ICC profile is truncated",
+            Self::NotRgbDisplay => "ICC profile is not for an RGB display",
+            Self::TruncatedTagTable => "truncated tag table",
+            Self::TooManyTags => "ICC profile has too many tags",
+            Self::TagOutOfRange => "tag out of range",
+            Self::MalformedVcgt => "malformed vcgt tag",
+        })
+    }
+}
+
+impl std::error::Error for ParseIccError {}
+
 /// Parses the parts of an ICC v2 or v4 display profile Crystal uses.
-pub fn parse_icc(bytes: &[u8]) -> Result<IccProfile, &'static str> {
+///
+/// # Errors
+///
+/// Returns [`ParseIccError`] if `bytes` is not a well-formed RGB display
+/// profile within [`MAX_ICC_BYTES`].
+pub fn parse_icc(bytes: &[u8]) -> Result<IccProfile, ParseIccError> {
     if bytes.len() < 132 || bytes.len() > MAX_ICC_BYTES {
-        return Err("not an ICC profile (bad size)");
+        return Err(ParseIccError::BadSize);
     }
     if bytes.get(36..40) != Some(b"acsp") {
-        return Err("not an ICC profile (no acsp signature)");
+        return Err(ParseIccError::MissingSignature);
     }
-    let declared = be_u32(bytes, 0).ok_or("truncated header")? as usize;
+    let declared = be_u32(bytes, 0).ok_or(ParseIccError::TruncatedHeader)? as usize;
     if declared > bytes.len() || declared < 132 {
-        return Err("ICC profile is truncated");
+        return Err(ParseIccError::TruncatedProfile);
     }
     if bytes.get(16..20) != Some(b"RGB ") {
-        return Err("ICC profile is not for an RGB display");
+        return Err(ParseIccError::NotRgbDisplay);
     }
     let bytes = &bytes[..declared];
-    let count = be_u32(bytes, 128).ok_or("truncated tag table")? as usize;
+    let count = be_u32(bytes, 128).ok_or(ParseIccError::TruncatedTagTable)? as usize;
     if count > 1024 {
-        return Err("ICC profile has too many tags");
+        return Err(ParseIccError::TooManyTags);
     }
     let mut tags = Vec::with_capacity(count);
     for index in 0..count {
         let at = 132 + index * 12;
         let signature: [u8; 4] = bytes
             .get(at..at + 4)
-            .ok_or("truncated tag table")?
+            .ok_or(ParseIccError::TruncatedTagTable)?
             .try_into()
-            .map_err(|_| "truncated tag table")?;
-        let offset = be_u32(bytes, at + 4).ok_or("truncated tag table")? as usize;
-        let size = be_u32(bytes, at + 8).ok_or("truncated tag table")? as usize;
-        let end = offset.checked_add(size).ok_or("tag out of range")?;
+            .map_err(|_| ParseIccError::TruncatedTagTable)?;
+        let offset = be_u32(bytes, at + 4).ok_or(ParseIccError::TruncatedTagTable)? as usize;
+        let size = be_u32(bytes, at + 8).ok_or(ParseIccError::TruncatedTagTable)? as usize;
+        let end = offset
+            .checked_add(size)
+            .ok_or(ParseIccError::TagOutOfRange)?;
         if size < 8 || end > bytes.len() {
-            return Err("tag out of range");
+            return Err(ParseIccError::TagOutOfRange);
         }
         tags.push((signature, &bytes[offset..end]));
     }
@@ -612,8 +661,8 @@ fn parse_gamma(data: &[u8]) -> Option<f64> {
         .filter(|gamma| (0.3..=5.0).contains(gamma))
 }
 
-fn parse_vcgt(data: &[u8]) -> Result<Vcgt, &'static str> {
-    const BAD: &str = "malformed vcgt tag";
+fn parse_vcgt(data: &[u8]) -> Result<Vcgt, ParseIccError> {
+    const BAD: ParseIccError = ParseIccError::MalformedVcgt;
     if data.get(0..4) != Some(b"vcgt") {
         return Err(BAD);
     }
@@ -625,7 +674,7 @@ fn parse_vcgt(data: &[u8]) -> Result<Vcgt, &'static str> {
             if !(channels == 1 || channels == 3) || !(size == 1 || size == 2) || entries > 65536 {
                 return Err(BAD);
             }
-            let read = |channel: usize| -> Result<Vec<u16>, &'static str> {
+            let read = |channel: usize| -> Result<Vec<u16>, ParseIccError> {
                 (0..entries)
                     .map(|index| {
                         let at = 18 + (channel * entries + index) * size;
@@ -973,13 +1022,13 @@ mod tests {
 
     #[test]
     fn malformed_icc_profiles_are_rejected() {
-        assert!(parse_icc(b"not a profile").is_err());
+        assert_eq!(parse_icc(b"not a profile"), Err(ParseIccError::BadSize));
         let mut truncated = sample_icc();
         truncated.truncate(200);
-        assert!(parse_icc(&truncated).is_err());
+        assert_eq!(parse_icc(&truncated), Err(ParseIccError::TruncatedProfile));
         let mut bad_tag = sample_icc();
         bad_tag[136..140].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(parse_icc(&bad_tag).is_err());
+        assert_eq!(parse_icc(&bad_tag), Err(ParseIccError::TagOutOfRange));
     }
 
     pub(crate) fn sample_edid(hdr: bool) -> Vec<u8> {

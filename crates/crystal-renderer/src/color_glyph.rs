@@ -374,7 +374,10 @@ struct ColrPainter<'a, 'b> {
 
 impl<'a> ColrPainter<'a, '_> {
     fn current_xf(&self) -> Affine {
-        *self.transforms.last().unwrap()
+        self.transforms
+            .last()
+            .copied()
+            .expect("COLR transform stack keeps its base matrix")
     }
 
     fn rasterize_current_path(&mut self) -> Vec<u8> {
@@ -568,14 +571,16 @@ fn extend_t(t: f32, extend: GradientExtend) -> f32 {
 }
 
 fn sample_stops(stops: &[ColorStop], t: f32, extend: GradientExtend) -> RgbaColor {
-    if stops.len() == 1 {
-        return stops[0].color;
-    }
-    let min_o = stops.first().unwrap().stop_offset;
-    let max_o = stops.last().unwrap().stop_offset;
+    let [first, .., last] = stops else {
+        return stops
+            .first()
+            .map_or(RgbaColor::new(0, 0, 0, 0), |stop| stop.color);
+    };
+    let min_o = first.stop_offset;
+    let max_o = last.stop_offset;
     let span = max_o - min_o;
     if span.abs() < 1e-6 {
-        return stops.last().unwrap().color;
+        return last.color;
     }
     let norm = extend_t((t - min_o) / span, extend);
     let target = min_o + norm * span;
@@ -587,7 +592,7 @@ fn sample_stops(stops: &[ColorStop], t: f32, extend: GradientExtend) -> RgbaColo
             return lerp_rgba(pair[0].color, pair[1].color, f);
         }
     }
-    stops.last().unwrap().color
+    last.color
 }
 
 fn lerp_rgba(a: RgbaColor, b: RgbaColor, t: f32) -> RgbaColor {

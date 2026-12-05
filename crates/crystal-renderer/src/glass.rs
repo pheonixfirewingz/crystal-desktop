@@ -95,12 +95,15 @@ impl GlassRegion {
         }
         let mut regions = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(Self::WIRE_SIZE) {
-            let x = i32::from_ne_bytes(chunk[0..4].try_into().unwrap());
-            let y = i32::from_ne_bytes(chunk[4..8].try_into().unwrap());
-            let width = u32::from_ne_bytes(chunk[8..12].try_into().unwrap());
-            let height = u32::from_ne_bytes(chunk[12..16].try_into().unwrap());
-            let radius = u32::from_ne_bytes(chunk[16..20].try_into().unwrap());
-            let kind = GlassKind::from_u32(u32::from_ne_bytes(chunk[20..24].try_into().unwrap()))?;
+            let field = |offset: usize| -> Option<[u8; 4]> {
+                chunk.get(offset..offset + 4)?.try_into().ok()
+            };
+            let x = i32::from_ne_bytes(field(0)?);
+            let y = i32::from_ne_bytes(field(4)?);
+            let width = u32::from_ne_bytes(field(8)?);
+            let height = u32::from_ne_bytes(field(12)?);
+            let radius = u32::from_ne_bytes(field(16)?);
+            let kind = GlassKind::from_u32(u32::from_ne_bytes(field(20)?))?;
             regions.push(Self {
                 rect: Rect {
                     x,
@@ -134,6 +137,21 @@ pub struct GlassCache {
     hits: u64,
     /// Interpolated rows of the region being composited, reused per call.
     lines: RowLines,
+}
+
+impl std::fmt::Debug for GlassCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlassCache")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("small_width", &self.small_width)
+            .field("small_height", &self.small_height)
+            .field("scale", &self.scale)
+            .field("blur_radius", &self.blur_radius)
+            .field("rebuilds", &self.rebuilds)
+            .field("hits", &self.hits)
+            .finish()
+    }
 }
 
 impl GlassCache {
@@ -320,6 +338,23 @@ pub enum GlassMask<'a> {
     Alpha(&'a [u32]),
 }
 
+impl std::fmt::Debug for GlassMask<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rounded { top, bottom } => f
+                .debug_struct("GlassMask::Rounded")
+                .field("top", top)
+                .field("bottom", bottom)
+                .finish(),
+            Self::Corners(radii) => f.debug_tuple("GlassMask::Corners").field(radii).finish(),
+            Self::Alpha(pixels) => f
+                .debug_struct("GlassMask::Alpha")
+                .field("pixels", &pixels.len())
+                .finish(),
+        }
+    }
+}
+
 impl Canvas<'_> {
     /// Draws the Crystal Glass material over pixels the compositor has already
     /// blurred: optional floating shadow (`0 12 32 -8`), vertical tint gradient
@@ -397,7 +432,7 @@ impl Canvas<'_> {
             cache.partial_update(self.pixels, self.width, target, area, radius)
         } else {
             area = target;
-            cache.blurred(self.pixels, self.width, target, radius, GLASS_SALT)
+            cache.blurred(self.pixels, self.width, target, radius, GLASS_TAG)
         };
         let mask = PreparedMask::new(rect, mask);
         let scale = saturation_scale(DEFAULT_SATURATION);
@@ -513,7 +548,7 @@ impl Canvas<'_> {
 }
 
 /// Salt that keeps glass and plain-blur signatures of one region apart.
-const GLASS_SALT: u32 = 0x5a00_0000;
+const GLASS_TAG: u32 = 0x5a00_0000;
 
 /// One bilinear tap along an axis: the two source indices and the weight of
 /// the second, in 1/256 units.
@@ -718,13 +753,13 @@ pub(crate) struct SmallBlur {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) factor: u32,
-    pub(crate) salt: u32,
+    pub(crate) tag: u32,
     pub(crate) last_used: u64,
 }
 
 impl SmallBlur {
     pub(crate) fn is_glass(&self) -> bool {
-        self.salt == GLASS_SALT && !self.source.is_empty()
+        self.tag == GLASS_TAG && !self.source.is_empty()
     }
 
     fn image(&self) -> SmallImage<'_> {
@@ -820,12 +855,12 @@ impl BlurCache {
         stride: u32,
         rect: Rect,
         radius: u32,
-        salt: u32,
+        tag: u32,
     ) -> (i32, i32, u32, u32, u32) {
         let key = (rect.x, rect.y, rect.width, rect.height, radius);
         let tick = self.tick;
         self.tick += 1;
-        let signature = region_signature(pixels, stride, rect, radius ^ salt);
+        let signature = region_signature(pixels, stride, rect, radius ^ tag);
         if let Some(entry) = self.entries.get_mut(&key)
             && entry.signature == Some(signature)
         {
@@ -853,7 +888,7 @@ impl BlurCache {
             .unwrap_or_default();
         downsample_region(pixels, stride, rect, factor, &mut small);
         source.clear();
-        if salt == GLASS_SALT {
+        if tag == GLASS_TAG {
             source.extend_from_slice(&small);
         }
         blur_passes(
@@ -872,7 +907,7 @@ impl BlurCache {
                 width,
                 height,
                 factor,
-                salt,
+                tag,
                 last_used: tick,
             },
         );
@@ -967,10 +1002,10 @@ impl BlurCache {
 
 /// An order-sensitive 64-bit signature of a region. Four independent lanes
 /// keep the multiply chain from serialising the loop.
-fn region_signature(pixels: &[u32], stride: u32, rect: Rect, salt: u32) -> u64 {
+fn region_signature(pixels: &[u32], stride: u32, rect: Rect, tag: u32) -> u64 {
     const PRIME: u64 = 0x100_0000_01b3;
     let mut lanes = [
-        0xcbf2_9ce4_8422_2325 ^ u64::from(salt),
+        0xcbf2_9ce4_8422_2325 ^ u64::from(tag),
         0x8422_2325_cbf2_9ce4,
         0x9e37_79b9_7f4a_7c15,
         0xd1b5_4a32_d192_ed03,
@@ -1247,7 +1282,10 @@ fn downsample_region(source: &[u32], stride: u32, rect: Rect, factor: u32, outpu
 
 /// [`downsample_region`] for the blocks `columns` × `rows` only, written
 /// into `output` (`out_w` blocks a row).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "blur upsample hot path passes source/destination dimensions and scratch slices directly"
+)]
 fn downsample_blocks(
     source: &[u32],
     stride: u32,

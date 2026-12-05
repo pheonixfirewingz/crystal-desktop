@@ -678,7 +678,10 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "JPEG scan decoder inner loop passes component and MCU geometry directly"
+    )]
     fn decode_block(
         &mut self,
         frame: &mut Frame,

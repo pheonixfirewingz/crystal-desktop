@@ -7,7 +7,7 @@ use crate::icon::IconCache;
 use crate::text::TextEngine;
 use crate::theme::{ColorToken, Theme, WidgetGlass, with_alpha_factor};
 use crate::tree::{CachedMeasure, DirtyFlags, Node, NodeKind, Tree};
-use crystal_renderer::{Canvas, CornerRadii, InnerStroke};
+use crystal_renderer::{Canvas, CornerRadii, GlassElevation, InnerStroke};
 use std::time::Instant;
 
 /// Sizing rule along one axis.
@@ -1544,9 +1544,9 @@ fn paint_press(
         PressStyle::GlassPill => {
             if selected {
                 let colors = if tokens.glass_enabled {
-                    tokens.glass_colors(false)
+                    tokens.glass_colors(GlassElevation::Flush)
                 } else {
-                    tokens.glass_strong_colors(false)
+                    tokens.glass_strong_colors(GlassElevation::Flush)
                 };
                 canvas.glass_tint(rect_px, radii_px, colors);
                 if state.pressed {

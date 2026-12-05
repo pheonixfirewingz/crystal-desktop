@@ -4,7 +4,7 @@
 //! Matches `plan/ui_design_spec.md` ("Color tokens" and "Adaptive look").
 //! Shared by the compositor's window decorations, the shell, and `crystal-ui`.
 
-use crate::glass::GlassColors;
+use crate::glass::{self, GlassColors};
 use crate::rgba;
 
 /// Luminance midpoint separating bright and dim sides.
@@ -225,6 +225,15 @@ impl Default for Tokens {
     }
 }
 
+/// Whether a glass surface sits flush with its container or floats with a drop shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassElevation {
+    /// No outer drop shadow.
+    Flush,
+    /// Casts the adaptive drop shadow around the surface.
+    Floating,
+}
+
 impl Tokens {
     /// Neutral black scrim used by modal overlays.
     pub fn overlay_scrim(alpha: u8) -> u32 {
@@ -428,27 +437,29 @@ impl Tokens {
     }
 
     /// Color parameters for [`crate::Canvas::glass_tint`].
-    pub fn glass_colors(&self, floating: bool) -> GlassColors {
+    #[must_use]
+    pub fn glass_colors(&self, elevation: GlassElevation) -> GlassColors {
         GlassColors {
             glass_hi: self.glass_hi,
             glass: self.glass,
             rim: self.rim,
             edge: self.edge,
             shade: self.shade,
-            shadow: floating.then_some(self.shadow),
+            shadow: matches!(elevation, GlassElevation::Floating).then_some(self.shadow),
         }
     }
 
     /// Solid/dense color parameters for [`crate::Canvas::glass_tint`] when
     /// blur is disabled or a denser fallback surface is requested.
-    pub fn glass_strong_colors(&self, floating: bool) -> GlassColors {
+    #[must_use]
+    pub fn glass_strong_colors(&self, elevation: GlassElevation) -> GlassColors {
         GlassColors {
             glass_hi: self.glass_strong,
             glass: self.glass_strong,
             rim: self.rim,
             edge: self.edge,
             shade: self.shade,
-            shadow: floating.then_some(self.shadow),
+            shadow: matches!(elevation, GlassElevation::Floating).then_some(self.shadow),
         }
     }
 
@@ -569,6 +580,59 @@ fn cool_grey(v: f32) -> [u8; 3] {
         x.clamp(0, 255) as u8,
         (x + 7).clamp(0, 255) as u8,
     ]
+}
+
+/// Geometry, blur, and animation constants shared by the compositor chrome,
+/// the shell, and `crystal-ui`. Adaptive color tokens live in [`Tokens`].
+#[derive(Clone, Copy, Debug)]
+pub struct Theme;
+
+impl Theme {
+    pub const SPACING: u32 = 4;
+    pub const WINDOW_RADIUS: u32 = 12;
+    pub const MENU_RADIUS: u32 = 14;
+    pub const POPOVER_RADIUS: u32 = 18;
+    pub const TASKBAR_RADIUS: u32 = 16;
+    pub const TASKBAR_HEIGHT: u32 = 48;
+    pub const TASKBAR_MARGIN: u32 = 8;
+    pub const TASKBAR_RESERVE: u32 = Self::TASKBAR_HEIGHT + Self::TASKBAR_MARGIN * 2;
+    pub const TILING_GAP: u32 = 10;
+    pub const CONTROL_RADIUS: u32 = 10;
+    pub const TITLEBAR_HEIGHT: u32 = 30;
+    pub const CONTROL_WIDTH: u32 = 40;
+    /// Start menu width and its gap above the taskbar.
+    pub const START_WIDTH: u32 = 600;
+    pub const PANEL_GAP: u32 = 8;
+    /// Quick Settings width.
+    pub const QUICK_SETTINGS_WIDTH: u32 = 360;
+    /// Phone taskbar (home-screen dock) height and radius.
+    pub const PHONE_TASKBAR_HEIGHT: u32 = 56;
+    pub const PHONE_TASKBAR_RADIUS: u32 = 22;
+    /// Phone dock reserve: the 56px dock 8px above the bottom edge, plus
+    /// the 8px gap Start keeps above it.
+    pub const PHONE_TASKBAR_RESERVE: u32 = Self::PHONE_TASKBAR_HEIGHT + Self::TASKBAR_MARGIN * 2;
+    /// Phone status strip at the top edge.
+    pub const PHONE_STATUS_HEIGHT: u32 = 36;
+    /// Phone home bar: a 134×5 pill centred in a 24px strip at the bottom.
+    pub const PHONE_HOME_BAR_HEIGHT: u32 = 24;
+    pub const PHONE_HOME_BAR_PILL: (u32, u32) = (134, 5);
+    /// App switcher cards: 66% of the screen width, 22px radius.
+    pub const PHONE_CARD_WIDTH_PERCENT: u32 = 66;
+    pub const PHONE_CARD_RADIUS: u32 = 22;
+    pub const PHONE_CARD_GAP: u32 = 14;
+    /// Logical widths below this use the phone layout.
+    pub const PHONE_MAX_WIDTH: u32 = 640;
+    pub const BLUR_RADIUS: u32 = glass::DEFAULT_BLUR_RADIUS;
+    pub const SATURATION: f32 = glass::DEFAULT_SATURATION;
+    pub const ANIMATION_FAST_MS: u64 = 120;
+    pub const ANIMATION_BASE_MS: u64 = 160;
+    pub const ANIMATION_TILING_MS: u64 = 200;
+    pub const ANIMATION_WORKSPACE_MS: u64 = 240;
+    pub const OSD_DURATION_MS: u64 = 1100;
+    /// Phone dock hide and show.
+    pub const ANIMATION_DOCK_MS: u64 = 220;
+    /// Switcher card closing (fly up).
+    pub const ANIMATION_CARD_CLOSE_MS: u64 = 200;
 }
 
 #[cfg(test)]

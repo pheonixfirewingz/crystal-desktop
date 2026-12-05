@@ -659,7 +659,18 @@ pub struct PathFiller {
     accum: Vec<f32>,
 }
 
+impl std::fmt::Debug for PathFiller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PathFiller")
+            .field("edges_capacity", &self.edges.capacity())
+            .field("active_capacity", &self.active.capacity())
+            .field("accum_capacity", &self.accum.capacity())
+            .finish()
+    }
+}
+
 impl PathFiller {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
