@@ -65,7 +65,8 @@ impl Season {
         }
     }
 
-    pub const fn matches(self, month: u8, _day: u8) -> bool {
+    /// Whether `month` (1–12) falls in this meteorological season.
+    pub const fn matches(self, month: u8) -> bool {
         match self {
             Self::Spring => matches!(month, 3..=5),
             Self::Summer => matches!(month, 6..=8),
@@ -314,7 +315,7 @@ impl WallpaperWindow {
             return false;
         }
         match self {
-            Self::Season(season) => season.matches(month, day),
+            Self::Season(season) => season.matches(month),
             Self::Holiday { holiday, span } => holiday.matches(now.year, month, day, span),
             Self::DateRange {
                 start_month,
@@ -331,6 +332,7 @@ impl WallpaperWindow {
         }
     }
 
+    /// A default human-readable name for a rule with this window.
     pub fn default_name(self) -> String {
         match self {
             Self::Season(season) => season.label().into(),
@@ -340,26 +342,17 @@ impl WallpaperWindow {
                 start_day,
                 end_month,
                 end_day,
-            } => {
-                if (start_month, start_day) == (end_month, end_day) {
-                    format_month_day(start_month, start_day)
-                } else {
-                    format!(
-                        "{} – {}",
-                        format_month_day(start_month, start_day),
-                        format_month_day(end_month, end_day)
-                    )
-                }
-            }
+            } => format_date_range(start_month, start_day, end_month, end_day),
             Self::TimeRange {
                 start_hour,
                 start_minute,
                 end_hour,
                 end_minute,
-            } => format!("{start_hour:02}:{start_minute:02} – {end_hour:02}:{end_minute:02}"),
+            } => format_time_range(start_hour, start_minute, end_hour, end_minute),
         }
     }
 
+    /// A short description of when this window is active.
     pub fn summary(self) -> String {
         match self {
             Self::Season(season) => season.summary().into(),
@@ -369,23 +362,13 @@ impl WallpaperWindow {
                 start_day,
                 end_month,
                 end_day,
-            } => {
-                if (start_month, start_day) == (end_month, end_day) {
-                    format_month_day(start_month, start_day)
-                } else {
-                    format!(
-                        "{} – {}",
-                        format_month_day(start_month, start_day),
-                        format_month_day(end_month, end_day)
-                    )
-                }
-            }
+            } => format_date_range(start_month, start_day, end_month, end_day),
             Self::TimeRange {
                 start_hour,
                 start_minute,
                 end_hour,
                 end_minute,
-            } => format!("{start_hour:02}:{start_minute:02} – {end_hour:02}:{end_minute:02}"),
+            } => format_time_range(start_hour, start_minute, end_hour, end_minute),
         }
     }
 
@@ -853,6 +836,22 @@ fn format_month_day(month: u8, day: u8) -> String {
     format!("{name} {day}")
 }
 
+fn format_date_range(start_month: u8, start_day: u8, end_month: u8, end_day: u8) -> String {
+    if (start_month, start_day) == (end_month, end_day) {
+        format_month_day(start_month, start_day)
+    } else {
+        format!(
+            "{} – {}",
+            format_month_day(start_month, start_day),
+            format_month_day(end_month, end_day)
+        )
+    }
+}
+
+fn format_time_range(start_hour: u8, start_minute: u8, end_hour: u8, end_minute: u8) -> String {
+    format!("{start_hour:02}:{start_minute:02} – {end_hour:02}:{end_minute:02}")
+}
+
 const fn date_in_range(
     month: u8,
     day: u8,
@@ -950,11 +949,11 @@ mod tests {
                 .collect();
             assert_eq!(matching.len(), 1, "month {month}");
         }
-        assert!(Season::Winter.matches(12, 1));
-        assert!(Season::Winter.matches(2, 29));
-        assert!(Season::Spring.matches(3, 1));
-        assert!(Season::Summer.matches(7, 15));
-        assert!(Season::Autumn.matches(11, 23));
+        assert!(Season::Winter.matches(12));
+        assert!(Season::Winter.matches(2));
+        assert!(Season::Spring.matches(3));
+        assert!(Season::Summer.matches(7));
+        assert!(Season::Autumn.matches(11));
     }
 
     #[test]

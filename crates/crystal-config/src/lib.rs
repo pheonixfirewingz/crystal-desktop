@@ -435,18 +435,13 @@ impl Config {
             .unwrap_or("system")
             .to_owned();
         validate_accent(&accent)?;
-        let wallpaper = match object.get("wallpaper") {
-            None | Some(Value::Null) => WallpaperPreset::Aurora.as_str().to_owned(),
-            Some(Value::String(value)) => {
-                validate_wallpaper(value)?;
-                value.clone()
-            }
-            _ => {
-                return Err(ConfigError::Invalid(
-                    "wallpaper must be a preset name, a .png path, or null",
-                ));
-            }
-        };
+        let wallpaper = optional_string(
+            object,
+            "wallpaper",
+            WallpaperPreset::Aurora.as_str(),
+            validate_wallpaper,
+            "wallpaper must be a preset name, a .png path, or null",
+        )?;
         let blur = match object.get("blur") {
             None => u64::from(DEFAULT_BLUR),
             Some(value) => value.as_u64().ok_or(ConfigError::Invalid(
@@ -460,60 +455,45 @@ impl Config {
             .get("animations")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let desktop_snap_to_grid = match object.get("desktop_snap_to_grid") {
-            None => false,
-            Some(Value::Bool(value)) => *value,
-            Some(_) => {
-                return Err(ConfigError::Invalid(
-                    "desktop_snap_to_grid must be true or false",
-                ));
-            }
-        };
+        let desktop_snap_to_grid = strict_bool(
+            object,
+            "desktop_snap_to_grid",
+            false,
+            "desktop_snap_to_grid must be true or false",
+        )?;
         let keyboard_layout = object
             .get("keyboard_layout")
             .and_then(Value::as_str)
             .unwrap_or("gb")
             .to_owned();
         validate_xkb_layouts(&keyboard_layout)?;
-        let keyboard_variant = match object.get("keyboard_variant") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(value)) => {
-                validate_xkb_variants(value)?;
-                value.clone()
-            }
-            Some(_) => {
-                return Err(ConfigError::Invalid("keyboard_variant must be a string"));
-            }
-        };
-        let keyboard_options = match object.get("keyboard_options") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(value)) => {
-                validate_xkb_options(value)?;
-                value.clone()
-            }
-            Some(_) => {
-                return Err(ConfigError::Invalid("keyboard_options must be a string"));
-            }
-        };
-        let keyboard_model = match object.get("keyboard_model") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(value)) => {
-                validate_xkb_model(value)?;
-                value.clone()
-            }
-            Some(_) => {
-                return Err(ConfigError::Invalid("keyboard_model must be a string"));
-            }
-        };
-        let keyboard_per_window = match object.get("keyboard_per_window") {
-            None => false,
-            Some(Value::Bool(value)) => *value,
-            Some(_) => {
-                return Err(ConfigError::Invalid(
-                    "keyboard_per_window must be true or false",
-                ));
-            }
-        };
+        let keyboard_variant = optional_string(
+            object,
+            "keyboard_variant",
+            "",
+            validate_xkb_variants,
+            "keyboard_variant must be a string",
+        )?;
+        let keyboard_options = optional_string(
+            object,
+            "keyboard_options",
+            "",
+            validate_xkb_options,
+            "keyboard_options must be a string",
+        )?;
+        let keyboard_model = optional_string(
+            object,
+            "keyboard_model",
+            "",
+            validate_xkb_model,
+            "keyboard_model must be a string",
+        )?;
+        let keyboard_per_window = strict_bool(
+            object,
+            "keyboard_per_window",
+            false,
+            "keyboard_per_window must be true or false",
+        )?;
         let quick = parse_quick(object)?;
         let notifications = parse_notifications(object)?;
         let taskbar_pins = parse_taskbar_pins(object)?;
@@ -530,14 +510,14 @@ impl Config {
             .unwrap_or(true);
         let preferences = match object.get("preferences") {
             None => Default::default(),
-            Some(Value::Object(values)) if values.len() <= 128 => values
+            Some(Value::Object(values)) if values.len() <= MAX_PREFERENCES => values
                 .iter()
                 .map(|(key, value)| {
                     let value = value
                         .as_str()
-                        .filter(|value| value.len() <= 512)
+                        .filter(|value| value.len() <= MAX_PREFERENCE_VALUE_BYTES)
                         .ok_or(ConfigError::Invalid("invalid preference value"))?;
-                    if key.is_empty() || key.len() > 64 {
+                    if key.is_empty() || key.len() > MAX_PREFERENCE_KEY_BYTES {
                         return Err(ConfigError::Invalid("invalid preference key"));
                     }
                     Ok((key.clone(), value.to_owned()))
@@ -634,6 +614,7 @@ impl Config {
     /// # Errors
     ///
     /// [`ConfigError::Invalid`] naming the first field out of bounds.
+    #[must_use = "validation result must be checked"]
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.to_validated_json().map(|_| ())
     }
@@ -653,17 +634,52 @@ impl Config {
     }
 }
 
-fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings, ConfigError> {
-    let defaults = QuickSettings::default();
-    let flag = |key: &str, default: bool| -> Result<bool, ConfigError> {
-        match object.get(key) {
-            None => Ok(default),
-            Some(Value::Bool(value)) => Ok(*value),
-            Some(_) => Err(ConfigError::Invalid(
-                "wifi, bluetooth, do_not_disturb, power_saver, and block_sleep must be true or false",
-            )),
+const MAX_PREFERENCES: usize = 128;
+const MAX_PREFERENCE_KEY_BYTES: usize = 64;
+const MAX_PREFERENCE_VALUE_BYTES: usize = 512;
+const MAX_MUTED_APP_BYTES: usize = 128;
+const MAX_TASKBAR_PIN_BYTES: usize = 4096;
+const MAX_RUNNER_NAME_BYTES: usize = 64;
+const MAX_RUNNER_EXTENSIONS: usize = 16;
+const MAX_RUNNER_EXTENSION_BYTES: usize = 16;
+const MAX_RUNNER_ARGS: usize = 32;
+const MAX_RUNNER_ARG_BYTES: usize = 512;
+
+fn strict_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+    message: &'static str,
+) -> Result<bool, ConfigError> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(ConfigError::Invalid(message)),
+    }
+}
+
+fn optional_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: &str,
+    validate: fn(&str) -> Result<(), ConfigError>,
+    type_message: &'static str,
+) -> Result<String, ConfigError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default.to_owned()),
+        Some(Value::String(value)) => {
+            validate(value)?;
+            Ok(value.clone())
         }
-    };
+        Some(_) => Err(ConfigError::Invalid(type_message)),
+    }
+}
+
+fn parse_quick(object: &serde_json::Map<String, Value>) -> Result<QuickSettings, ConfigError> {
+    const BOOL_MSG: &str =
+        "wifi, bluetooth, do_not_disturb, power_saver, and block_sleep must be true or false";
+    let defaults = QuickSettings::default();
+    let flag = |key: &str, default: bool| strict_bool(object, key, default, BOOL_MSG);
     let percent = |key: &str, default: u8, min: u8| -> Result<u8, ConfigError> {
         match object.get(key) {
             None => Ok(default),
@@ -776,7 +792,7 @@ fn parse_notifications(
             .iter()
             .map(|app| {
                 app.as_str()
-                    .filter(|app| !app.is_empty() && app.len() <= 128)
+                    .filter(|app| !app.is_empty() && app.len() <= MAX_MUTED_APP_BYTES)
                     .map(str::to_owned)
                     .ok_or(ConfigError::Invalid(
                         "muted_apps must hold app names of 1–128 bytes",
@@ -810,7 +826,9 @@ fn parse_taskbar_pins(object: &serde_json::Map<String, Value>) -> Result<Vec<Str
     for pin in pins {
         let pin = pin
             .as_str()
-            .filter(|pin| !pin.is_empty() && pin.len() <= 4096 && !pin.contains('\0'))
+            .filter(|pin| {
+                !pin.is_empty() && pin.len() <= MAX_TASKBAR_PIN_BYTES && !pin.contains('\0')
+            })
             .ok_or(INVALID)?;
         if !out.iter().any(|known| known == pin) {
             out.push(pin.to_owned());
@@ -853,18 +871,18 @@ fn parse_runners(object: &serde_json::Map<String, Value>) -> Result<Vec<RunnerSp
             let name = runner
                 .get("name")
                 .and_then(Value::as_str)
-                .filter(|name| !name.is_empty() && name.len() <= 64)
+                .filter(|name| !name.is_empty() && name.len() <= MAX_RUNNER_NAME_BYTES)
                 .ok_or(INVALID)?
                 .to_owned();
-            let extensions = strings("extensions", 16, &|ext| {
+            let extensions = strings("extensions", MAX_RUNNER_EXTENSIONS, &|ext| {
                 !ext.is_empty()
-                    && ext.len() <= 16
+                    && ext.len() <= MAX_RUNNER_EXTENSION_BYTES
                     && ext
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
             })?;
-            let command = strings("command", 32, &|arg| {
-                !arg.is_empty() && arg.len() <= 512 && !arg.contains('\0')
+            let command = strings("command", MAX_RUNNER_ARGS, &|arg| {
+                !arg.is_empty() && arg.len() <= MAX_RUNNER_ARG_BYTES && !arg.contains('\0')
             })?;
             let confirm = match runner.get("confirm") {
                 None => true,
@@ -901,7 +919,8 @@ fn validate_wallpaper(wallpaper: &str) -> Result<(), ConfigError> {
     }
     if !wallpaper.is_empty()
         && !wallpaper.contains('\0')
-        && wallpaper.to_ascii_lowercase().ends_with(".png")
+        && wallpaper.len() >= 4
+        && wallpaper.as_bytes()[wallpaper.len() - 4..].eq_ignore_ascii_case(b".png")
     {
         Ok(())
     } else {
