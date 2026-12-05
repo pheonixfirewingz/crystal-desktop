@@ -114,6 +114,23 @@ struct Slots {
     running: bool,
 }
 
+/// Clears `Slots::running` when the decode thread exits, including on unwind.
+struct RunningGuard(Arc<Mutex<Slots>>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.0.lock() {
+            slots.running = false;
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum Step {
+    Previous,
+    Next,
+}
+
 impl Worker {
     fn new() -> io::Result<Self> {
         Ok(Self {
@@ -139,6 +156,7 @@ impl Worker {
         let spawned = std::thread::Builder::new()
             .name("opal-decode".into())
             .spawn(move || {
+                let _guard = RunningGuard(Arc::clone(&shared));
                 loop {
                     let next = match shared.lock() {
                         Ok(mut slots) => {
@@ -239,11 +257,7 @@ impl Opal {
     fn open_path(&mut self, path: PathBuf) {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         if path.is_dir() {
-            let (entries, _) = folder::siblings(&path.join("."));
-            let pictures: Vec<PathBuf> = entries
-                .into_iter()
-                .filter(|entry| entry.file_name().is_some_and(|name| name != "."))
-                .collect();
+            let pictures = folder::pictures_in_dir(&path);
             let Some(first) = pictures.first().cloned() else {
                 self.error = Some(format!("There are no pictures in {}.", path.display()));
                 return;
@@ -265,13 +279,16 @@ impl Opal {
         self.worker.request(path);
     }
 
-    /// Steps `delta` pictures through the folder, wrapping around.
-    fn step(&mut self, delta: isize) -> Redraw {
+    /// Steps one picture backward or forward through the folder, wrapping around.
+    fn step(&mut self, direction: Step) -> Redraw {
         let count = self.entries.len();
         if count < 2 {
             return Redraw::None;
         }
-        self.index = (self.index as isize + delta).rem_euclid(count as isize) as usize;
+        self.index = match direction {
+            Step::Previous => (self.index + count - 1) % count,
+            Step::Next => (self.index + 1) % count,
+        };
         let path = self.entries[self.index].clone();
         self.load(path);
         Redraw::View
@@ -433,7 +450,16 @@ impl Opal {
         match result {
             Ok(decoded) => {
                 let picture = decoded.picture;
-                let (width, height) = (picture.image().width, picture.image().height);
+                let Some(first_frame) = picture.frames.first() else {
+                    self.shown = None;
+                    self.error = Some(format!(
+                        "Opal can't show {}. The picture has no frames.",
+                        folder::display_name(&path),
+                    ));
+                    cx.set_title(self.title());
+                    return;
+                };
+                let (width, height) = (first_frame.image.width, first_frame.image.height);
                 let animated = picture.is_animated();
                 let description = format!(
                     "{}, {}{} picture, {width} by {height} pixels",
@@ -444,13 +470,19 @@ impl Opal {
                 // Free the old picture before keeping the new one.
                 self.shown = None;
                 let orientation = picture.orientation;
-                let mut frames = picture.frames;
-                let (first, playback) = if animated {
-                    let playback = Playback::new(frames, picture.loops, self.autoplay());
-                    let first = playback.as_ref().map(|p| p.frame().clone());
-                    (first.expect("an animation has frames"), playback)
+                let loops = picture.loops;
+                let (first, playback) = if picture.frames.len() == 1 {
+                    let Some(frame) = picture.frames.into_iter().next() else {
+                        unreachable!("checked picture.frames.len() == 1");
+                    };
+                    (Arc::new(frame.image), None)
                 } else {
-                    (Arc::new(frames.swap_remove(0).image), None)
+                    let Some(playback) = Playback::new(picture.frames, loops, self.autoplay())
+                    else {
+                        unreachable!("checked picture.frames has at least two frames");
+                    };
+                    let first = playback.frame().clone();
+                    (first, Some(playback))
                 };
                 self.shown = Some(Shown {
                     view: PictureView::new(first, orientation, &description),
@@ -522,11 +554,12 @@ fn error_text(error: &io::Error) -> String {
         _ => {
             let text = error.to_string();
             let mut text = text.trim_end_matches('.').to_owned();
-            if let Some(first) = text.get(..1) {
-                let upper = first.to_uppercase();
-                text.replace_range(..1, &upper);
+            if let Some(first) = text.chars().next() {
+                let upper = first.to_uppercase().to_string();
+                text.replace_range(..first.len_utf8(), &upper);
             }
-            text + "."
+            text.push('.');
+            text
         }
     }
 }
@@ -629,7 +662,7 @@ impl App for Opal {
         if playback.advance(now) {
             shown.view.image = playback.frame().clone();
             Redraw::View
-        } else if !playback.playing {
+        } else if !playback.is_playing() {
             // Finished: the Play button changes to show it.
             Redraw::View
         } else {
@@ -692,12 +725,12 @@ impl App for Opal {
                 self.handle_chooser(event, cx)
             }
             Message::Previous => {
-                let redraw = self.step(-1);
+                let redraw = self.step(Step::Previous);
                 cx.set_title(self.title());
                 redraw
             }
             Message::Next => {
-                let redraw = self.step(1);
+                let redraw = self.step(Step::Next);
                 cx.set_title(self.title());
                 redraw
             }
@@ -742,7 +775,7 @@ impl App for Opal {
                 if pannable || dx.abs() < SWIPE_DISTANCE || dx.abs() < dy.abs() * 2.0 {
                     return Redraw::None;
                 }
-                let redraw = self.step(if dx < 0.0 { 1 } else { -1 });
+                let redraw = self.step(if dx < 0.0 { Step::Next } else { Step::Previous });
                 cx.set_title(self.title());
                 redraw
             }
@@ -796,8 +829,8 @@ impl App for Opal {
             Key::Down if pannable => {
                 self.with_view(|v, a, s| v.pan(0.0, nudge(-1.0, area.height), a, s))
             }
-            Key::Left | Key::PageUp | Key::Backspace => self.step(-1),
-            Key::Right | Key::PageDown | Key::Space => self.step(1),
+            Key::Left | Key::PageUp | Key::Backspace => self.step(Step::Previous),
+            Key::Right | Key::PageDown | Key::Space => self.step(Step::Next),
             Key::Home => self.go_to(0),
             Key::End => self.go_to(self.entries.len().saturating_sub(1)),
             Key::Escape if self.fullscreen => self.set_fullscreen(false, cx),
