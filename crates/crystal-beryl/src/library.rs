@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const NOTE_LIMIT: usize = 1024 * 1024;
-pub const MAX_TABS: usize = 16;
+pub(crate) const NOTE_LIMIT: usize = 1024 * 1024;
+pub(crate) const MAX_TABS: usize = 16;
 const MAX_NOTES: usize = 512;
 const PREVIEW_BYTES: usize = 256;
 const MAX_PREVIEW_CHARS: usize = 72;
@@ -19,23 +19,23 @@ const MAX_PINNED: usize = 64;
 static TEMP_ID: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoteEntry {
-    pub path: PathBuf,
-    pub title: String,
-    pub preview: String,
-    pub modified: u64,
-    pub size: u64,
-    pub pinned: bool,
+pub(crate) struct NoteEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) title: String,
+    pub(crate) preview: String,
+    pub(crate) modified: u64,
+    pub(crate) size: u64,
+    pub(crate) pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BerylState {
-    pub pinned: Vec<PathBuf>,
-    pub recent: Vec<PathBuf>,
+pub(crate) struct BerylState {
+    pub(crate) pinned: Vec<PathBuf>,
+    pub(crate) recent: Vec<PathBuf>,
 }
 
 impl BerylState {
-    pub fn load(path: &Path) -> Self {
+    pub(crate) fn load(path: &Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
@@ -62,7 +62,7 @@ impl BerylState {
         }
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -84,14 +84,14 @@ impl BerylState {
         );
         let payload = serde_json::to_string_pretty(&serde_json::Value::Object(map))
             .map_err(io::Error::other)?;
-        save_note(path, &payload)
+        write_atomic(path, &payload)
     }
 
-    pub fn is_pinned(&self, path: &Path) -> bool {
+    pub(crate) fn is_pinned(&self, path: &Path) -> bool {
         self.pinned.iter().any(|p| p == path)
     }
 
-    pub fn toggle_pin(&mut self, path: &Path) -> bool {
+    pub(crate) fn toggle_pin(&mut self, path: &Path) -> bool {
         if let Some(idx) = self.pinned.iter().position(|p| p == path) {
             self.pinned.remove(idx);
             false
@@ -104,13 +104,13 @@ impl BerylState {
         }
     }
 
-    pub fn record_recent(&mut self, path: &Path) {
+    pub(crate) fn record_recent(&mut self, path: &Path) {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
     }
 
-    pub fn replace_path(&mut self, old: &Path, new: &Path) {
+    pub(crate) fn replace_path(&mut self, old: &Path, new: &Path) {
         for list in [&mut self.pinned, &mut self.recent] {
             for item in list.iter_mut() {
                 if item == old {
@@ -120,29 +120,29 @@ impl BerylState {
         }
     }
 
-    pub fn remove_path(&mut self, target: &Path) {
+    pub(crate) fn remove_path(&mut self, target: &Path) {
         self.pinned.retain(|p| p != target);
         self.recent.retain(|p| p != target);
     }
 }
 
-pub fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from)
 }
 
-pub fn notes_dir() -> PathBuf {
+pub(crate) fn notes_dir() -> PathBuf {
     home_dir().join("Notes")
 }
 
-pub fn default_note_path() -> PathBuf {
+pub(crate) fn default_note_path() -> PathBuf {
     home_dir().join("notes.txt")
 }
 
-pub fn state_file_path() -> PathBuf {
+pub(crate) fn state_file_path() -> PathBuf {
     config_dir().join("beryl.json")
 }
 
-pub fn session_dir_path() -> PathBuf {
+pub(crate) fn session_dir_path() -> PathBuf {
     config_dir().join("beryl-session")
 }
 
@@ -155,27 +155,27 @@ fn config_dir() -> PathBuf {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionTab {
+pub(crate) enum SessionTab {
     File(PathBuf),
     Scratch { id: u64, title: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SessionData {
-    pub tabs: Vec<SessionTab>,
-    pub active: usize,
-    pub next_scratch_id: u64,
+pub(crate) struct SessionData {
+    pub(crate) tabs: Vec<SessionTab>,
+    pub(crate) active: usize,
+    pub(crate) next_scratch_id: u64,
 }
 
-pub fn scratch_backup_path(session_dir: &Path, id: u64) -> PathBuf {
+pub(crate) fn scratch_backup_path(session_dir: &Path, id: u64) -> PathBuf {
     session_dir.join(format!("scratch-{id}.txt"))
 }
 
-pub fn save_scratch(session_dir: &Path, id: u64, text: &str) -> io::Result<()> {
-    save_note(&scratch_backup_path(session_dir, id), text)
+pub(crate) fn save_scratch(session_dir: &Path, id: u64, text: &str) -> io::Result<()> {
+    write_atomic(&scratch_backup_path(session_dir, id), text)
 }
 
-pub fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
+pub(crate) fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
     let path = scratch_backup_path(session_dir, id);
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > NOTE_LIMIT as u64 {
@@ -190,11 +190,11 @@ pub fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
     (text.len() <= NOTE_LIMIT).then_some(text)
 }
 
-pub fn remove_scratch(session_dir: &Path, id: u64) {
+pub(crate) fn remove_scratch(session_dir: &Path, id: u64) {
     let _ = delete_note(&scratch_backup_path(session_dir, id));
 }
 
-pub fn load_session(session_dir: &Path) -> Option<SessionData> {
+pub(crate) fn load_session(session_dir: &Path) -> Option<SessionData> {
     let text = fs::read_to_string(session_dir.join("session.json")).ok()?;
     let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(&text).ok()?
     else {
@@ -246,7 +246,7 @@ pub fn load_session(session_dir: &Path) -> Option<SessionData> {
     })
 }
 
-pub fn save_session(session_dir: &Path, data: &SessionData) -> io::Result<()> {
+pub(crate) fn save_session(session_dir: &Path, data: &SessionData) -> io::Result<()> {
     fs::create_dir_all(session_dir)?;
     let tabs: Vec<serde_json::Value> = data
         .tabs
@@ -280,23 +280,23 @@ pub fn save_session(session_dir: &Path, data: &SessionData) -> io::Result<()> {
     map.insert("tabs".into(), serde_json::Value::Array(tabs));
     let payload =
         serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(io::Error::other)?;
-    save_note(&session_dir.join("session.json"), &payload)
+    write_atomic(&session_dir.join("session.json"), &payload)
 }
 
-pub fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-pub fn filename(path: &Path) -> String {
+pub(crate) fn filename(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
 }
 
-pub fn display_title(path: &Path) -> String {
+pub(crate) fn display_title(path: &Path) -> String {
     let name = filename(path);
     for ext in [".md", ".txt", ".markdown"] {
         if let Some(stem) = name.strip_suffix(ext)
@@ -308,7 +308,7 @@ pub fn display_title(path: &Path) -> String {
     name
 }
 
-pub fn short_dir(path: &Path) -> String {
+pub(crate) fn short_dir(path: &Path) -> String {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -325,7 +325,7 @@ pub fn short_dir(path: &Path) -> String {
     parent.to_string_lossy().into_owned()
 }
 
-pub fn is_note_file(path: &Path) -> bool {
+pub(crate) fn is_note_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -347,7 +347,7 @@ fn read_preview(path: &Path) -> String {
     extract_preview(&text)
 }
 
-pub fn extract_preview(text: &str) -> String {
+pub(crate) fn extract_preview(text: &str) -> String {
     for raw in text.lines() {
         let trimmed = raw.trim().trim_start_matches('#').trim();
         if !trimmed.is_empty() {
@@ -396,7 +396,7 @@ fn entry_from_path(path: PathBuf, pinned: bool, active_preview: Option<&str>) ->
 
 /// Scans `notes_dir`, `default_note`, pinned/recent paths, and the optional
 /// active note without reading full files into memory.
-pub fn scan_notes(
+pub(crate) fn scan_notes(
     notes_dir: &Path,
     default_note: &Path,
     active: Option<(&Path, &str)>,
@@ -466,7 +466,7 @@ pub fn scan_notes(
     entries
 }
 
-pub fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {
+pub(crate) fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("expected a file path"))?;
@@ -502,7 +502,24 @@ pub fn open_note(path: &Path) -> io::Result<(PathBuf, TextArea)> {
     Ok((destination, TextArea::new(text, NOTE_LIMIT)))
 }
 
-pub fn save_note(path: &Path, text: &str) -> io::Result<()> {
+fn commit_temp_file(
+    output: &mut fs::File,
+    temp: &Path,
+    path: &Path,
+    parent: &Path,
+    metadata: Option<fs::Metadata>,
+    text: &str,
+) -> io::Result<()> {
+    if let Some(metadata) = metadata {
+        output.set_permissions(metadata.permissions())?;
+    }
+    output.write_all(text.as_bytes())?;
+    output.sync_all()?;
+    fs::rename(temp, path)?;
+    fs::File::open(parent)?.sync_all()
+}
+
+pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("note path has no parent directory"))?;
@@ -528,22 +545,14 @@ pub fn save_note(path: &Path, text: &str) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     };
-    let result = (|| {
-        if let Some(metadata) = metadata {
-            output.set_permissions(metadata.permissions())?;
-        }
-        output.write_all(text.as_bytes())?;
-        output.sync_all()?;
-        fs::rename(&temp, path)?;
-        fs::File::open(parent)?.sync_all()
-    })();
+    let result = commit_temp_file(&mut output, &temp, path, parent, metadata, text);
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
     result
 }
 
-pub fn rename_note(old_path: &Path, new_name: &str) -> io::Result<PathBuf> {
+pub(crate) fn rename_note(old_path: &Path, new_name: &str) -> io::Result<PathBuf> {
     let trimmed = new_name.trim();
     if trimmed.is_empty()
         || trimmed == "."
@@ -581,7 +590,7 @@ pub fn rename_note(old_path: &Path, new_name: &str) -> io::Result<PathBuf> {
     Ok(new_path)
 }
 
-pub fn delete_note(path: &Path) -> io::Result<()> {
+pub(crate) fn delete_note(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -591,7 +600,7 @@ pub fn delete_note(path: &Path) -> io::Result<()> {
 
 /// Converts a Unix timestamp in seconds to `(year, month, day)` in UTC
 /// using Howard Hinnant's civil-from-days algorithm.
-pub fn civil_date(unix_secs: u64) -> (i64, u32, u32) {
+pub(crate) fn civil_date(unix_secs: u64) -> (i64, u32, u32) {
     let z = (unix_secs / 86_400) as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -605,12 +614,12 @@ pub fn civil_date(unix_secs: u64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-pub fn format_date(unix_secs: u64) -> String {
+pub(crate) fn format_date(unix_secs: u64) -> String {
     let (y, m, d) = civil_date(unix_secs);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-pub fn format_relative_time(modified_secs: u64, now_secs: u64) -> String {
+pub(crate) fn format_relative_time(modified_secs: u64, now_secs: u64) -> String {
     if modified_secs == 0 {
         return String::new();
     }
@@ -630,7 +639,7 @@ pub fn format_relative_time(modified_secs: u64, now_secs: u64) -> String {
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
