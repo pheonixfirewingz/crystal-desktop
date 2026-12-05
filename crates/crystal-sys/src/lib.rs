@@ -108,13 +108,11 @@ pub mod fs {
         crate::platform::fs::chown(path, uid, gid)
     }
 
-    /// Reads a regular file of at most `max` bytes as `user` (uid, gid, and
-    /// supplementary groups) would be allowed to: a root process opening a
-    /// path a user controls gets no more than that user could read (no
-    /// symbolic links to root's files). The path is looked up with the
-    /// caller's identity first, so FIFOs, devices, and a FUSE mount the user
-    /// serves are refused without blocking. Changes only the calling
-    /// thread's credentials, and restores them.
+    /// Reads a file of at most `max` bytes as `user` (uid, gid, and
+    /// supplementary groups): a root process reading a path a user controls
+    /// gets no more than that user could read (no symbolic links to root's
+    /// files). A child process does the read under a deadline, so a FIFO or
+    /// a stalled NFS or FUSE server cannot block the caller for long.
     pub fn read_as_user(
         path: &std::path::Path,
         user: &crate::session::User,

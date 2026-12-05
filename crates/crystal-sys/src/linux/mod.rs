@@ -137,71 +137,99 @@ pub mod fs {
         std::os::unix::fs::chown(path, Some(uid), Some(gid))
     }
 
+    /// How long a read on a user's behalf may take before it is killed.
+    const READ_AS_USER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
     pub fn read_as_user(
         path: &std::path::Path,
         user: &crate::session::User,
         max: u64,
     ) -> std::io::Result<Vec<u8>> {
+        read_as_user_within(path, user, max, READ_AS_USER_DEADLINE)
+    }
+
+    /// Runs a root-owned `cat` as the user (uid, gid, and groups) and takes
+    /// at most `max` bytes of its output before `deadline`. The caller never
+    /// touches the path: a FIFO, a stalled NFS or FUSE server, or a symbolic
+    /// link swapped mid-lookup can only stall the child, which is killed.
+    pub(crate) fn read_as_user_within(
+        path: &std::path::Path,
+        user: &crate::session::User,
+        max: u64,
+        deadline: std::time::Duration,
+    ) -> std::io::Result<Vec<u8>> {
         use super::ffi;
         use std::io::{Error, ErrorKind, Read};
-        use std::os::unix::fs::OpenOptionsExt;
-        let refuse = |why: &str| Error::new(ErrorKind::PermissionDenied, why.to_owned());
-        // Look the path up with the caller's identity first: a FUSE mount
-        // refuses other users (root included) before asking its server, so
-        // a server the user runs cannot stall this lookup. FIFOs and devices
-        // are refused here before anything opens them.
-        if !std::fs::metadata(path)?.is_file() {
-            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
-        }
-        // Then open with the user's filesystem identity and groups so the
-        // kernel applies their permissions to every path component and
-        // symbolic link. Raw setgroups changes only this thread.
-        let saved_groups = ffi::getgroups()?;
-        let swap_groups = saved_groups != user.groups;
-        if swap_groups {
-            // SAFETY: changes only this thread's groups; restored below.
-            unsafe { ffi::setgroups(&user.groups) }
-                .map_err(|_| refuse("cannot take the user's groups"))?;
-        }
-        // SAFETY: setfsgid/setfsuid only change this thread's credentials,
-        // and both are restored before returning.
-        let (old_gid, old_uid) = unsafe { (ffi::setfsgid(user.gid), ffi::setfsuid(user.uid)) };
-        // SAFETY: as above; u32::MAX only reports the current value.
-        let switched =
-            unsafe { ffi::setfsgid(u32::MAX) == user.gid && ffi::setfsuid(u32::MAX) == user.uid };
-        let opened = if switched {
-            // O_NONBLOCK: a path swapped to a FIFO since the lookup must
-            // not stall the caller either.
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(ffi::O_NONBLOCK | ffi::O_NOCTTY)
-                .open(path)
-        } else {
-            Err(refuse("cannot switch to the user"))
-        };
-        // SAFETY: restores the identity saved above.
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let cat = ["/usr/bin/cat", "/bin/cat"]
+            .into_iter()
+            .find(|cat| std::fs::metadata(cat).is_ok_and(|meta| is_root_owned_and_protected(&meta)))
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "no root-owned cat"))?;
+        let (uid, gid, groups) = (user.uid, user.gid, user.groups.clone());
+        let same_groups = ffi::getgroups()? == groups;
+        let mut command = Command::new(cat);
+        command
+            .arg("--")
+            .arg(path)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: only direct system calls run between fork and exec.
         unsafe {
-            ffi::setfsuid(old_uid);
-            ffi::setfsgid(old_gid);
+            command.pre_exec(move || {
+                super::process::reset_signal_mask();
+                if !same_groups {
+                    ffi::setgroups(&groups)?;
+                }
+                ffi::setresgid(gid)?;
+                ffi::setresuid(uid)?;
+                Ok(())
+            });
         }
-        if swap_groups {
-            // SAFETY: restores this thread's groups. Root dropping back to
-            // its own list cannot fail; carrying on with the wrong groups
-            // would be worse than stopping.
-            unsafe { ffi::setgroups(&saved_groups) }.expect("restore supplementary groups");
+        let mut child = command.spawn()?;
+        let mut output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        let end = std::time::Instant::now() + deadline;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        let result = loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break Err(Error::new(ErrorKind::TimedOut, "reading took too long"));
+            }
+            let mut fds = [crate::poll::PollFd::readable(std::os::fd::AsFd::as_fd(
+                &output,
+            ))];
+            match crate::poll::wait(&mut fds, Some(left)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => break Err(error),
+            }
+            match output.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) if (bytes.len() + n) as u64 > max => {
+                    break Err(Error::new(ErrorKind::FileTooLarge, "file too large"));
+                }
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        drop(output);
+        if result.is_err() {
+            let _ = child.kill();
         }
-        let file = opened?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
-        }
-        if meta.len() > max {
-            return Err(Error::new(ErrorKind::FileTooLarge, "file too large"));
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(max + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max {
-            return Err(Error::new(ErrorKind::FileTooLarge, "file too large"));
+        // Reap it; a killed read in FUSE or NFS ends promptly.
+        let status = child.wait()?;
+        result?;
+        if !status.success() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the user cannot read it",
+            ));
         }
         Ok(bytes)
     }
@@ -1801,7 +1829,7 @@ mod directory_watcher_tests {
     }
 
     #[test]
-    fn read_as_user_reads_files_and_refuses_fifos_without_blocking() {
+    fn read_as_user_reads_files_and_gives_up_on_fifos() {
         use std::os::unix::fs::MetadataExt;
         let base =
             std::env::temp_dir().join(format!("crystal-read-as-user-{}", std::process::id()));
@@ -1825,10 +1853,12 @@ mod directory_watcher_tests {
         let fifo = base.join("fifo");
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         if made.is_ok_and(|status| status.success()) {
-            // Would hang forever without O_NONBLOCK: no writer ever opens it.
-            assert!(super::fs::read_as_user(&fifo, &me, 5).is_err());
+            // No writer ever opens it: the child stalls and is killed.
+            let started = std::time::Instant::now();
+            let deadline = std::time::Duration::from_millis(200);
+            assert!(super::fs::read_as_user_within(&fifo, &me, 5, deadline).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
         }
-        // The thread's identity is back to normal afterwards.
         std::fs::write(base.join("after"), b"x").unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }

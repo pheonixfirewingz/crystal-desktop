@@ -123,8 +123,6 @@ const SYS_SETRESUID: usize = 117;
 const SYS_SETRESGID: usize = 119;
 const SYS_GETGROUPS: usize = 115;
 const SYS_SETGROUPS: usize = 116;
-const SYS_SETFSUID: usize = 122;
-const SYS_SETFSGID: usize = 123;
 const SYS_CHDIR: usize = 80;
 const SYS_STATFS: usize = 137;
 const SYS_PRCTL: usize = 157;
@@ -675,20 +673,6 @@ pub fn getgroups() -> io::Result<Vec<u32>> {
     let got = cvt_syscall(unsafe { syscall2(SYS_GETGROUPS, count, groups.as_mut_ptr() as usize) })?;
     groups.truncate(got);
     Ok(groups)
-}
-
-/// Raw `setfsuid`: sets the calling thread's filesystem uid and returns the
-/// previous one. Passing `u32::MAX` (-1) only reports the current value.
-/// Leaving uid 0 drops the filesystem capabilities until it is restored.
-pub unsafe fn setfsuid(uid: u32) -> u32 {
-    // SAFETY: forwarded to `SYS_setfsuid`; it cannot fail, only refuse.
-    unsafe { syscall1(SYS_SETFSUID, uid as usize) as u32 }
-}
-
-/// Raw `setfsgid`: as [`setfsuid`] for the filesystem gid.
-pub unsafe fn setfsgid(gid: u32) -> u32 {
-    // SAFETY: forwarded to `SYS_setfsgid`; it cannot fail, only refuse.
-    unsafe { syscall1(SYS_SETFSGID, gid as usize) as u32 }
 }
 
 pub unsafe fn setresgid(gid: u32) -> io::Result<()> {
