@@ -19,11 +19,15 @@ use std::time::{Duration, Instant};
 /// focused, or the one last typed into. Weak, so a dropped field leaves.
 static INPUT_FIELD: Mutex<Option<Weak<Mutex<State>>>> = Mutex::new(None);
 
+fn input_field_lock() -> std::sync::MutexGuard<'static, Option<Weak<Mutex<State>>>> {
+    INPUT_FIELD.lock().expect("input field lock poisoned")
+}
+
 /// The text field that has the keyboard, for the runtime's text input.
 pub(crate) fn input_field() -> Option<TextArea> {
-    let guard = INPUT_FIELD.lock().unwrap();
+    let guard = input_field_lock();
     let state = guard.as_ref()?.upgrade()?;
-    let focused = state.lock().unwrap().focused;
+    let focused = state.lock().expect("text field state poisoned").focused;
     focused.then_some(TextArea(state))
 }
 
@@ -254,7 +258,9 @@ impl State {
         let mut word_break = 0;
         if let Some(m) = &self.metrics {
             for (offset, width) in m.font.positions(tail, m.size) {
-                let ch = tail[..offset].chars().next_back().unwrap();
+                let Some(ch) = tail[..offset].chars().next_back() else {
+                    continue;
+                };
                 if ch == '\n' {
                     let next = start + offset;
                     let end = next
@@ -386,10 +392,11 @@ impl State {
             .top
             .min(row)
             .max((row + 1).saturating_sub(self.visible_rows()));
-        if !self.multiline {
+        if !self.multiline
+            && let Some(metrics) = &self.metrics
+        {
             let x = self.x(line, self.selection.caret);
-            let width = self.metrics.as_ref().unwrap().width;
-            self.left = self.left.min(x).max(x - width + 1);
+            self.left = self.left.min(x).max(x - metrics.width + 1);
         }
     }
 
@@ -430,7 +437,9 @@ impl State {
         while self.undo.len() > HISTORY_STEPS
             || (self.undo.len() > 1 && self.history_bytes > self.limit * 2)
         {
-            self.history_bytes -= self.undo.pop_front().unwrap().bytes();
+            if let Some(oldest) = self.undo.pop_front() {
+                self.history_bytes -= oldest.bytes();
+            }
         }
         true
     }
@@ -489,11 +498,19 @@ impl State {
             let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
             let mut chars = chars.peekable();
             let mut bytes = 0;
-            while chars.peek().is_some_and(|&ch| !is_word(ch)) {
-                bytes += chars.next().unwrap().len_utf8();
+            while let Some(&ch) = chars.peek() {
+                if is_word(ch) {
+                    break;
+                }
+                bytes += ch.len_utf8();
+                chars.next();
             }
-            while chars.peek().is_some_and(|&ch| is_word(ch)) {
-                bytes += chars.next().unwrap().len_utf8();
+            while let Some(&ch) = chars.peek() {
+                if !is_word(ch) {
+                    break;
+                }
+                bytes += ch.len_utf8();
+                chars.next();
             }
             bytes
         }
@@ -537,21 +554,24 @@ impl State {
 pub struct TextArea(Arc<Mutex<State>>);
 
 impl TextArea {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().expect("text field state poisoned")
+    }
     pub fn new(text: String, byte_limit: usize) -> Self {
         Self(Arc::new(Mutex::new(State::new(text, byte_limit, true))))
     }
 
     pub fn with_text<T>(&self, read: impl FnOnce(&str) -> T) -> T {
-        read(&self.0.lock().unwrap().text)
+        read(&self.state().text)
     }
 
     pub fn revision(&self) -> u64 {
-        self.0.lock().unwrap().revision
+        self.state().revision
     }
 
     /// 1-based logical `(line, column)` of the caret.
     pub fn cursor_line_col(&self) -> (usize, usize) {
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         let caret = state.selection.caret.min(state.text.len());
         let before = &state.text[..caret];
         let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -562,7 +582,7 @@ impl TextArea {
 
     /// Counts lines, words, characters, and bytes in the document.
     pub fn stats(&self) -> TextStats {
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         let text = state.text.as_str();
         let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
         let words = text.split_whitespace().count();
@@ -576,11 +596,11 @@ impl TextArea {
     }
 
     pub fn selection_range(&self) -> Range<usize> {
-        self.0.lock().unwrap().selection.range()
+        self.state().selection.range()
     }
 
     pub fn selected_text(&self) -> String {
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         if state.masked {
             return String::new();
         }
@@ -589,7 +609,7 @@ impl TextArea {
     }
 
     pub fn set_selection(&self, start: usize, end: usize) -> Redraw {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         let len = state.text.len();
         let start = state.text.floor_char_boundary(start.min(len));
         let end = state.text.floor_char_boundary(end.min(len));
@@ -608,7 +628,7 @@ impl TextArea {
     }
 
     pub fn undo(&self) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.history(false) {
             state.finish(true)
         } else {
@@ -617,7 +637,7 @@ impl TextArea {
     }
 
     pub fn redo(&self) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.history(true) {
             state.finish(true)
         } else {
@@ -626,11 +646,11 @@ impl TextArea {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.0.lock().unwrap().undo.is_empty()
+        !self.state().undo.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.0.lock().unwrap().redo.is_empty()
+        !self.state().redo.is_empty()
     }
 
     /// Finds all non-overlapping matches of `query` in the document, capped at
@@ -639,7 +659,7 @@ impl TextArea {
         if query.is_empty() {
             return Vec::new();
         }
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         if state.masked {
             return Vec::new();
         }
@@ -648,7 +668,7 @@ impl TextArea {
 
     /// Sets search match highlights drawn behind matching text.
     pub fn set_highlights(&self, ranges: Vec<Range<usize>>, active: Option<usize>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.highlights != ranges || state.active_highlight != active {
             state.highlights = ranges;
             state.active_highlight = active;
@@ -662,7 +682,7 @@ impl TextArea {
 
     /// Replaces `range` with `replacement` as a single undoable edit.
     pub fn replace_range(&self, range: Range<usize>, replacement: &str) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         let len = state.text.len();
         let start = state.text.floor_char_boundary(range.start.min(len));
         let end = state
@@ -686,16 +706,16 @@ impl TextArea {
         if query.is_empty() {
             return (0, EditResult::default());
         }
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.masked {
             return (0, EditResult::default());
         }
         let matches = find_matches_in(&state.text, query, case_sensitive);
-        if matches.is_empty() {
+        let (Some(first_match), Some(last_match)) = (matches.first(), matches.last()) else {
             return (0, EditResult::default());
-        }
-        let first = matches.first().unwrap().start;
-        let last = matches.last().unwrap().end;
+        };
+        let first = first_match.start;
+        let last = last_match.end;
         let mut rebuilt = String::new();
         let mut cursor = first;
         for m in &matches {
@@ -711,7 +731,7 @@ impl TextArea {
     }
 
     pub fn set_line_numbers(&self, enabled: bool) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.line_numbers != enabled {
             state.line_numbers = enabled;
             state.metrics = None;
@@ -720,13 +740,13 @@ impl TextArea {
     }
 
     pub fn line_numbers(&self) -> bool {
-        self.0.lock().unwrap().line_numbers
+        self.state().line_numbers
     }
 
     /// Moves the caret to the start of the given 1-based logical line and
     /// reveals it in the viewport.
     pub fn goto_line(&self, line_1_based: usize) -> Redraw {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         let target = line_1_based.saturating_sub(1);
         let mut offset = 0;
         let mut current = 0;
@@ -746,7 +766,7 @@ impl TextArea {
     /// Duplicates the current selection, or the current logical line below
     /// itself when nothing is selected (Notepad++ `Ctrl+D`).
     pub fn duplicate_line_or_selection(&self) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if !state.multiline || state.masked {
             return EditResult::default();
         }
@@ -776,7 +796,7 @@ impl TextArea {
     /// Toggles a Markdown task checkbox (`- [ ] ` / `- [x] `) on the current
     /// logical line as an undoable edit.
     pub fn toggle_checkbox_on_current_line(&self) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if !state.multiline || state.masked {
             return EditResult::default();
         }
@@ -816,7 +836,7 @@ impl TextArea {
         up: Msg,
         down: Msg,
     ) -> Node<Msg> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         let selection = state.selection.range();
         let caret_row = state.caret_line().0;
         let selection_rows = (!selection.is_empty())
@@ -853,7 +873,7 @@ impl TextArea {
     ) -> Node<Msg> {
         let editor = self.node(press, drag, up.clone(), down.clone());
         let bar = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state();
             if state.multiline && state.metrics.is_some() {
                 if state.top != state.bar_top {
                     state.bar_top = state.top;
@@ -882,7 +902,7 @@ impl TextArea {
     }
 
     pub fn pointer(&self, event: EditorPointer, extend: bool) -> Redraw {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         let Some(m) = &state.metrics else {
             return Redraw::None;
         };
@@ -943,7 +963,7 @@ impl TextArea {
     }
 
     pub fn paste(&self, text: &str) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if text.len() > state.limit {
             return EditResult::default();
         }
@@ -961,7 +981,7 @@ impl TextArea {
     }
 
     pub fn key(&self, key: &KeyEvent, cx: &mut UpdateCx) -> EditResult {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if !key.pressed || key.modifiers.alt || key.modifiers.super_key {
             return EditResult::default();
         }
@@ -1045,7 +1065,7 @@ impl TextArea {
                 };
                 changed = state.replace(range, ch.encode_utf8(&mut [0; 4]));
                 if state.focused {
-                    *INPUT_FIELD.lock().unwrap() = Some(Arc::downgrade(&self.0));
+                    *input_field_lock() = Some(Arc::downgrade(&self.0));
                 }
             }
             _ => return EditResult::default(),
@@ -1058,7 +1078,7 @@ impl TextArea {
 
     pub fn set_focus(&self, focused: bool) {
         {
-            let mut field = INPUT_FIELD.lock().unwrap();
+            let mut field = input_field_lock();
             let this = Arc::downgrade(&self.0);
             if focused {
                 *field = Some(this);
@@ -1066,7 +1086,7 @@ impl TextArea {
                 *field = None;
             }
         }
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if !focused && state.preedit.take().is_some() {
             state.preedit_version += 1;
         }
@@ -1080,7 +1100,7 @@ impl TextArea {
     /// changes with its text, caret, or place, whether it is masked (a
     /// password) or multiline, and the caret in surface coordinates.
     pub(crate) fn input_state(&self) -> FieldInput {
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         FieldInput {
             revision: state.revision,
             selection: (state.selection.anchor, state.selection.caret),
@@ -1093,7 +1113,7 @@ impl TextArea {
     /// Up to `max` bytes around the caret, with the caret and anchor as
     /// offsets into them.
     pub(crate) fn surrounding(&self, max: usize) -> (String, u32, u32) {
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         let text = state.text.as_str();
         let caret = text.floor_char_boundary(state.selection.caret.min(text.len()));
         let anchor = text.floor_char_boundary(state.selection.anchor.min(text.len()));
@@ -1106,7 +1126,7 @@ impl TextArea {
     /// bytes after it (the input method deletes by bytes, keys by
     /// characters).
     pub(crate) fn chars_around(&self, before: usize, after: usize) -> (usize, usize) {
-        let state = self.0.lock().unwrap();
+        let state = self.state();
         let text = state.text.as_str();
         let caret = text.floor_char_boundary(state.selection.caret.min(text.len()));
         let start = text.floor_char_boundary(caret.saturating_sub(before));
@@ -1120,7 +1140,7 @@ impl TextArea {
     /// Shows composed text at the caret (`None` clears it). Returns
     /// whether it changed.
     pub(crate) fn set_preedit(&self, preedit: Option<(String, Option<usize>)>) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         let preedit = preedit.filter(|(text, _)| !text.is_empty() && !state.masked);
         if state.preedit == preedit {
             return false;
@@ -1131,7 +1151,7 @@ impl TextArea {
     }
 
     pub fn set_steady_caret(&self, steady: bool) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.steady_caret != steady {
             state.steady_caret = steady;
             state.next_blink = None;
@@ -1140,11 +1160,11 @@ impl TextArea {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.0.lock().unwrap().next_blink
+        self.state().next_blink
     }
 
     pub fn tick(&self, now: Instant) -> Redraw {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         if state.next_blink.is_none_or(|next| now < next) {
             return Redraw::None;
         }
@@ -1184,13 +1204,13 @@ impl TextField {
     /// from. The text is cleared from memory when the field is dropped.
     pub fn password() -> Self {
         let field = Self::new(String::new());
-        field.0.0.lock().unwrap().masked = true;
+        field.0.state().masked = true;
         field
     }
 
     /// Toggles bullet masking (for a password show/hide button).
     pub fn set_masked(&self, masked: bool) {
-        let mut state = self.0.0.lock().unwrap();
+        let mut state = self.0.state();
         if state.masked != masked {
             state.masked = masked;
             state.revision = state.revision.wrapping_add(1);
@@ -1199,12 +1219,12 @@ impl TextField {
 
     /// Whether the field currently masks characters as bullets.
     pub fn is_masked(&self) -> bool {
-        self.0.0.lock().unwrap().masked
+        self.0.state().masked
     }
 
     /// Takes the text out, leaving the field empty.
     pub fn take_text(&self) -> String {
-        let mut guard = self.0.0.lock().unwrap();
+        let mut guard = self.0.state();
         let state = &mut *guard;
         if state.masked {
             for change in state.undo.iter_mut().chain(state.redo.iter_mut()) {
@@ -1377,7 +1397,7 @@ impl CustomWidget for EditorPaint {
         {
             return CustomDiff::PaintAll;
         }
-        let state = next.editor.0.lock().unwrap();
+        let state = next.editor.state();
         let Some(m) = &state.metrics else {
             return CustomDiff::PaintAll;
         };
@@ -1448,7 +1468,7 @@ impl CustomWidget for EditorPaint {
         text: &mut TextEngine,
         _: &mut IconCache,
     ) {
-        let mut state = self.editor.0.lock().unwrap();
+        let mut state = self.editor.state();
         // Coalesced input may change state while the current tree waits for
         // presentation. Build geometry only for the current viewport.
         state.dirty_row = None;
@@ -1879,7 +1899,7 @@ mod tests {
         let field = TextField::password();
         assert!(field.paste("pässwörd").changed);
         {
-            let state = field.0.0.lock().unwrap();
+            let state = field.0.state();
             assert_eq!(state.shown(0..state.text.len()), "\u{2022}".repeat(8));
         }
         let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {
@@ -1893,7 +1913,7 @@ mod tests {
             EditorPointer::Scroll(1),
         ));
         {
-            let state = field.0.0.lock().unwrap();
+            let state = field.0.state();
             let line = state.line(0);
             let end = state.x(line, state.text.len());
             // Every bullet has the same advance, whatever the character.
