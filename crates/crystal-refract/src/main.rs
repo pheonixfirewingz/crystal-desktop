@@ -310,3 +310,19 @@ fn parse_on_off(flag: &str, value: Option<String>) -> Result<bool, Box<dyn std::
         _ => Err(format!("{flag} requires on or off").into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_on_off;
+
+    #[test]
+    fn on_off_options_accept_only_the_documented_values() {
+        assert!(parse_on_off("--animations", Some("on".into())).unwrap());
+        assert!(!parse_on_off("--wallpaper-schedule", Some("off".into())).unwrap());
+
+        for invalid in [None, Some(""), Some("ON"), Some("off "), Some("--hdr")] {
+            let error = parse_on_off("--night-light", invalid.map(str::to_owned)).unwrap_err();
+            assert_eq!(error.to_string(), "--night-light requires on or off");
+        }
+    }
+}

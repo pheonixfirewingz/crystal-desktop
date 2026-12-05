@@ -1195,3 +1195,47 @@ fn display_edid() -> Option<crystal_renderer::color::EdidInfo> {
     let bytes = std::fs::read(connectors.first()?.join("edid")).ok()?;
     crystal_renderer::color::parse_edid(&bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crystal_sys::poll::{PollFd, wait};
+
+    #[test]
+    fn unsupported_vpn_file_does_not_leave_a_pending_import() {
+        let mut hardware = Hardware::default();
+        let error = hardware.import_vpn("office.zip".into()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(hardware.vpn_import.is_none());
+        assert!(hardware.vpn_status.is_none());
+    }
+
+    #[test]
+    fn vpn_worker_completion_reports_the_outcome_and_retires_the_source() {
+        let mut hardware = Hardware::default();
+        for outcome in [
+            Ok("Added Office.".to_owned()),
+            Err("Could not import the VPN".to_owned()),
+        ] {
+            let message = outcome.as_ref().unwrap_or_else(|error| error).clone();
+            hardware.vpn_import = Some(Task::spawn("test-vpn-import", move || outcome).unwrap());
+
+            {
+                let mut sources = SourceSet::new();
+                hardware.sources(&mut sources);
+                let source = sources
+                    .iter()
+                    .find(|source| source.id == VPN_IMPORT)
+                    .unwrap();
+                let mut fds = [PollFd::readable(source.fd)];
+                assert_eq!(wait(&mut fds, Some(Duration::from_secs(3))).unwrap(), 1);
+            }
+            assert_eq!(hardware.ready(VPN_IMPORT), Redraw::View);
+            assert_eq!(hardware.vpn_status.as_deref(), Some(message.as_str()));
+            let mut sources = SourceSet::new();
+            hardware.sources(&mut sources);
+            assert!(sources.iter().all(|source| source.id != VPN_IMPORT));
+            assert_eq!(hardware.ready(VPN_IMPORT), Redraw::None);
+        }
+    }
+}

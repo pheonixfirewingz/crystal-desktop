@@ -3429,6 +3429,238 @@ impl App for Refract {
 mod tests {
     use super::*;
 
+    struct TestSettings(std::path::PathBuf);
+
+    impl TestSettings {
+        fn new(case: &str, page: Page, phone_list: bool) -> (Self, Refract) {
+            let root = Self(std::env::temp_dir().join(format!(
+                "crystal-refract-{case}-test-{}",
+                std::process::id()
+            )));
+            let store = ConfigStore::open(root.0.join("config.json")).unwrap();
+            let watch = ConfigWatcher::new(store.path()).unwrap();
+            (root, Refract::new(store, watch, page, phone_list, None))
+        }
+    }
+
+    impl Drop for TestSettings {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn page_ids_preserve_settings_deep_links_and_titles() {
+        let links = [
+            ("wifi", Page::Wifi, "Wi-Fi"),
+            ("bluetooth", Page::Bluetooth, "Bluetooth"),
+            ("network", Page::Network, "Network"),
+            ("notifications", Page::Notifications, "Notifications"),
+            ("sound", Page::Sound, "Sound"),
+            ("appearance", Page::Appearance, "Appearance"),
+            ("windows", Page::Windows, "Desktop & Windows"),
+            ("wallpaper", Page::Wallpaper, "Wallpaper"),
+            ("display", Page::Display, "Displays"),
+            ("accessibility", Page::Accessibility, "Accessibility"),
+            ("battery", Page::Battery, "Battery"),
+            ("storage", Page::Storage, "Storage"),
+            ("keyboard", Page::Keyboard, "Keyboard"),
+            ("mouse", Page::Mouse, "Mouse & Touchpad"),
+            ("printers", Page::Printers, "Printers & Scanners"),
+            ("users", Page::Users, "Users & Accounts"),
+            ("privacy", Page::Privacy, "Privacy & Security"),
+            ("datetime", Page::DateTime, "Date & Time"),
+            ("language", Page::Language, "Language & Region"),
+            ("defaults", Page::Defaults, "Default Apps"),
+            ("startup", Page::Startup, "Startup Apps"),
+            ("updates", Page::Updates, "Software Update"),
+            ("about", Page::About, "About"),
+        ];
+        for (id, page, title) in links {
+            assert_eq!(Page::from_id(id), Some(page), "{id}");
+            assert_eq!(page.title(), title, "{id}");
+        }
+        for invalid in ["", "Wi-Fi", "unknown"] {
+            assert_eq!(Page::from_id(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn phone_back_hides_detail_and_disarms_its_clock() {
+        let (_root, mut app) = TestSettings::new("phone-back", Page::DateTime, true);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.compact = true;
+        app.sync_page(true);
+        assert_eq!(app.phone_stack.detail(), None);
+        assert!(app.next_minute.is_none());
+
+        app.update(Msg::Go(Page::DateTime), &mut cx);
+        assert_eq!(app.phone_stack.detail(), Some(&Page::DateTime));
+        assert!(app.next_minute.is_some());
+
+        app.update(Msg::PhoneBack, &mut cx);
+        assert_eq!(app.phone_stack.detail(), None);
+        assert!(app.next_minute.is_none());
+    }
+
+    #[test]
+    fn rejected_window_rules_keep_the_form_values_for_retry() {
+        let (_root, mut app) = TestSettings::new("rule-retry", Page::Windows, false);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        for (fields, expected_error) in [
+            (
+                ["org.example.Editor", "draft", " 10 ", " PiP ", " 70 "],
+                "Workspace must be 1–9 or empty.",
+            ),
+            (
+                ["org.example.Editor", "draft", " 9 ", " PiP ", " 101 "],
+                "Opacity must be 10–100 or empty.",
+            ),
+            (
+                ["", "", " 9 ", " PiP ", " 10 "],
+                "Enter at least an App ID or a Tag.",
+            ),
+        ] {
+            app.open_window_rule_form(None, fields.map(str::to_owned));
+            app.update(Msg::Confirm, &mut cx);
+            assert!(app.store.current().window_rules.is_empty());
+            let Some(Dialog::AddWindowRule { error }) = &app.dialog else {
+                panic!("expected the rule editor to reopen");
+            };
+            assert_eq!(error.as_deref(), Some(expected_error));
+            assert_eq!(app.take_form(), fields);
+        }
+
+        app.open_window_rule_form(
+            None,
+            ["", "draft", " 9 ", " PiP ", " 10 "].map(str::to_owned),
+        );
+        app.update(Msg::Confirm, &mut cx);
+        assert!(app.dialog.is_none());
+        let [rule] = app.store.current().window_rules.as_slice() else {
+            panic!("expected exactly one saved rule");
+        };
+        assert!(rule.app_id.is_empty());
+        assert_eq!(rule.tag, "draft");
+        assert_eq!(rule.workspace, Some(9));
+        assert_eq!(rule.pip, Some(true));
+        assert_eq!(rule.opacity, Some(10));
+    }
+
+    #[test]
+    fn each_hot_corner_updates_independently_and_ignores_invalid_actions() {
+        use crystal_config::HotCornerAction::{Lock, Overview, QuickSettings, Start};
+
+        let mut config = Config::default();
+        for (key, action) in [
+            ("hot_corner_tl", "overview"),
+            ("hot_corner_tr", "start"),
+            ("hot_corner_bl", "quick_settings"),
+            ("hot_corner_br", "lock"),
+        ] {
+            apply(&mut config, key, action.into());
+            apply(&mut config, key, "invalid action".into());
+        }
+        let corners = config.hot_corners;
+        assert_eq!(
+            [
+                corners.top_left,
+                corners.top_right,
+                corners.bottom_left,
+                corners.bottom_right
+            ],
+            [Overview, Start, QuickSettings, Lock]
+        );
+    }
+
+    #[test]
+    fn wallpaper_decode_failure_is_consumed_once_and_leaves_no_preview() {
+        use crystal_sys::poll::{PollFd, wait};
+
+        let (root, mut app) = TestSettings::new("preview-failure", Page::Wallpaper, false);
+        let invalid_image = root.0.join("invalid.png");
+        std::fs::write(&invalid_image, b"not a PNG").unwrap();
+        app.preview_loader = PreviewLoader::start(invalid_image.to_str().unwrap().to_owned());
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        {
+            let sources = app.sources();
+            let source = sources
+                .iter()
+                .find(|source| source.id == PREVIEW_SOURCE)
+                .unwrap();
+            let mut fds = [PollFd::readable(source.fd)];
+            assert_eq!(wait(&mut fds, Some(Duration::from_secs(3))).unwrap(), 1);
+        }
+        assert_eq!(app.on_source(PREVIEW_SOURCE, &mut cx), Redraw::View);
+        assert!(app.custom_preview.is_none());
+        assert!(
+            app.sources()
+                .iter()
+                .all(|source| source.id != PREVIEW_SOURCE)
+        );
+        assert_eq!(app.on_source(PREVIEW_SOURCE, &mut cx), Redraw::None);
+    }
+
+    #[test]
+    fn installed_package_filters_show_only_the_selected_source_and_reset_pagination() {
+        use crate::updates::{InstalledPackage, UpdateSnapshot, Updates};
+        use crystal_ui::tree::NodeKind;
+        use crystal_ui::widgets::LeafWidget;
+
+        fn collect_labels<'a>(nodes: &'a [Node<Msg>], text: &mut Vec<&'a str>) {
+            for node in nodes {
+                if let NodeKind::Leaf(LeafWidget::Label(label)) = &node.kind {
+                    text.push(&label.text);
+                }
+                collect_labels(&node.children, text);
+            }
+        }
+
+        let (_root, mut app) = TestSettings::new("installed-filter", Page::Updates, false);
+        let packages = [
+            ("native-tool", PackageSource::System),
+            ("community-tool", PackageSource::Aur),
+            ("sandboxed-player", PackageSource::Flatpak),
+        ];
+        app.hardware.updates = Some(Updates::with_test_snapshot(UpdateSnapshot {
+            installed: packages
+                .iter()
+                .map(|&(name, source)| InstalledPackage {
+                    name: name.into(),
+                    source,
+                    id: String::new(),
+                    version: "1.2".into(),
+                })
+                .collect(),
+            total_installed: packages.len(),
+            ..UpdateSnapshot::default()
+        }));
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+
+        for filter in [
+            Some(PackageSource::Aur),
+            Some(PackageSource::Flatpak),
+            Some(PackageSource::System),
+            None,
+        ] {
+            app.update(Msg::InstalledPage(3), &mut cx);
+            app.update(Msg::InstalledFilter(filter), &mut cx);
+            assert_eq!(app.installed_page, 0);
+
+            let page = app.updates_page(app.store.current());
+            let mut text = Vec::new();
+            collect_labels(&page, &mut text);
+            for (name, source) in packages {
+                assert_eq!(
+                    text.contains(&name),
+                    filter.is_none_or(|selected| selected == source),
+                    "{name} with filter {filter:?}"
+                );
+            }
+            assert_eq!(text.contains(&"1.2 · AUR"), filter.is_none());
+        }
+    }
+
     #[test]
     fn printer_addresses_become_uris() {
         assert_eq!(

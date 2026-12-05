@@ -1376,8 +1376,119 @@ pub fn parse_flatpak_updates(output: &str) -> Vec<PendingUpdate> {
 }
 
 #[cfg(test)]
+impl Updates {
+    pub(crate) fn with_test_snapshot(snapshot: UpdateSnapshot) -> Self {
+        Self {
+            snapshot,
+            activity: Activity::Idle,
+            current_progress: None,
+            waker: Arc::new(Waker::new().unwrap()),
+            cancel: Arc::default(),
+            progress: Arc::default(),
+            result: Arc::default(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_update_cache_preserves_all_known_sources_and_skips_unknown_ones() {
+        let root = std::env::temp_dir().join(format!(
+            "crystal-refract-legacy-updates-cache-{}",
+            std::process::id()
+        ));
+        let path = root.join("updates-check.cache");
+        crystal_sys::fs::create_dir_all(&root).unwrap();
+        let legacy = "v=1\nchecked_at=1700000000\nmanager=pacman\naur_helper=paru\nhas_flatpak=1\n\
+                      u=System\tlinux\t6.1\t6.2\n\
+                      u=All\tunknown\t1\t2\n\
+                      u=AUR\tparu-bin\t1\t2\n\
+                      u=Flatpak\tFirefox\t159\t160\n";
+        crystal_sys::fs::write(&path, legacy).unwrap();
+        let snapshot = load_updates_cache(&path).unwrap();
+        save_updates_cache(&path, &snapshot).unwrap();
+        let rewritten = crystal_sys::fs::read_to_string(&path).unwrap();
+        crystal_sys::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(rewritten, legacy.replace("u=All\tunknown\t1\t2\n", ""));
+        assert_eq!(
+            snapshot
+                .pending
+                .iter()
+                .map(|item| item.source)
+                .collect::<Vec<_>>(),
+            [
+                PackageSource::System,
+                PackageSource::Aur,
+                PackageSource::Flatpak
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_updates_only_enable_actions_for_their_own_source() {
+        for (pending, expected) in [
+            (Vec::new(), [false, false, false]),
+            (
+                parse_apt_updates("curl/stable 2 amd64 [upgradable from: 1]\n"),
+                [true, false, false],
+            ),
+            (
+                parse_pacman_updates("paru-bin 1 -> 2\n", PackageSource::Aur),
+                [false, true, false],
+            ),
+            (
+                parse_flatpak_updates("Firefox\t160\n"),
+                [false, false, true],
+            ),
+        ] {
+            let snapshot = UpdateSnapshot {
+                pending,
+                ..UpdateSnapshot::default()
+            };
+            assert_eq!(
+                [
+                    snapshot.has_system_updates(),
+                    snapshot.has_aur_updates(),
+                    snapshot.has_flatpak_updates()
+                ],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_wakes_for_the_first_progress_line_but_not_for_blank_output() {
+        for (output, expected) in [
+            (
+                "  preparing transaction  \n\n",
+                Some("preparing transaction"),
+            ),
+            (" \n\t\n", None),
+        ] {
+            let waker = Arc::new(Waker::new().unwrap());
+            let progress = Arc::new(Mutex::new(None));
+            let result = run_streaming(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "printf '%s' \"$1\"; printf '%s' diagnostic >&2; exit 7",
+                    "sh",
+                    output,
+                ],
+                &progress,
+                &waker,
+            )
+            .unwrap();
+
+            assert_eq!(result, (7, "diagnostic".to_owned()));
+            assert_eq!(progress.lock().unwrap().as_deref(), expected);
+            assert_eq!(waker.drain(), expected.is_some());
+        }
+    }
 
     #[test]
     fn parses_pacman_installed_and_updates() {
