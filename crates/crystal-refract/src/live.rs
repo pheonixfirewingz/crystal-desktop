@@ -1474,7 +1474,7 @@ impl Refract {
                         ),
                         &item.name,
                         &format!("{} → {}", item.current, item.available),
-                        vec![value(item.source)],
+                        vec![value(item.source.label())],
                         None,
                     )
                 })
@@ -1508,31 +1508,32 @@ impl Refract {
 
         // Installed packages browser
         if !snap.installed.is_empty() {
+            use crate::updates::PackageSource;
             let (sys_count, aur_count, fp_count) = snap.installed_source_counts();
             let mut filter_options: Vec<(&'static str, bool, Msg)> = vec![(
                 "All",
-                self.installed_filter == "All",
-                Msg::InstalledFilter("All"),
+                self.installed_filter.is_none(),
+                Msg::InstalledFilter(None),
             )];
             for (source, count) in [
-                ("System", sys_count),
-                ("AUR", aur_count),
-                ("Flatpak", fp_count),
+                (PackageSource::System, sys_count),
+                (PackageSource::Aur, aur_count),
+                (PackageSource::Flatpak, fp_count),
             ] {
                 if count > 0 {
                     filter_options.push((
-                        source,
-                        self.installed_filter == source,
-                        Msg::InstalledFilter(source),
+                        source.label(),
+                        self.installed_filter == Some(source),
+                        Msg::InstalledFilter(Some(source)),
                     ));
                 }
             }
 
             let filtered_len = match self.installed_filter {
-                "System" => sys_count,
-                "AUR" => aur_count,
-                "Flatpak" => fp_count,
-                _ => snap.installed.len(),
+                Some(PackageSource::System) => sys_count,
+                Some(PackageSource::Aur) => aur_count,
+                Some(PackageSource::Flatpak) => fp_count,
+                None => snap.installed.len(),
             };
             let pages = filtered_len.div_ceil(INSTALLED_PER_PAGE).max(1);
             let page = self.installed_page.min(pages.saturating_sub(1));
@@ -1544,18 +1545,21 @@ impl Refract {
             for pkg in snap
                 .installed
                 .iter()
-                .filter(|pkg| self.installed_filter == "All" || pkg.source == self.installed_filter)
+                .filter(|pkg| {
+                    self.installed_filter
+                        .is_none_or(|filter| pkg.source == filter)
+                })
                 .skip(page * INSTALLED_PER_PAGE)
                 .take(INSTALLED_PER_PAGE)
             {
-                let meta = if self.installed_filter == "All" {
+                let meta = if self.installed_filter.is_none() {
                     if pkg.version.is_empty() {
-                        pkg.source.to_owned()
+                        pkg.source.label().to_owned()
                     } else {
-                        format!("{} · {}", pkg.version, pkg.source)
+                        format!("{} · {}", pkg.version, pkg.source.label())
                     }
                 } else if pkg.version.is_empty() {
-                    pkg.source.to_owned()
+                    pkg.source.label().to_owned()
                 } else {
                     pkg.version.clone()
                 };

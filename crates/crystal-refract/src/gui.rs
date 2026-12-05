@@ -1,4 +1,5 @@
 use crate::admin::SecretString;
+use crate::updates::PackageSource;
 use crystal_config::{Config, ConfigStore, ConfigWatcher, config_path};
 use crystal_sys::fd::AsFd;
 use crystal_ui::anim::{MotionPolicy, POPOVER_DURATION, Tween};
@@ -405,11 +406,11 @@ pub enum Msg {
     UninstallPackage {
         name: String,
         id: String,
-        source: &'static str,
+        source: PackageSource,
     },
     UpdatesPage(usize),
     InstalledPage(usize),
-    InstalledFilter(&'static str),
+    InstalledFilter(Option<PackageSource>),
     ChangeOwnPassword,
     ChangeAvatar,
     /// Enrol the next finger on the fingerprint reader.
@@ -499,7 +500,7 @@ enum Dialog {
     UninstallPackage {
         name: String,
         id: String,
-        source: &'static str,
+        source: PackageSource,
     },
     /// Change your own password: current, new, and again.
     OwnPassword { error: Option<String> },
@@ -576,7 +577,7 @@ pub struct Refract {
     pub startup_apps: Vec<crystal_ui::autostart::AutostartEntry>,
     pub updates_page: usize,
     pub installed_page: usize,
-    pub installed_filter: &'static str,
+    pub installed_filter: Option<PackageSource>,
     pub slider: Option<(&'static str, u8)>,
     pub selected: Option<&'static str>,
     pub selected_rule_span: Option<usize>,
@@ -666,7 +667,7 @@ impl Refract {
             },
             updates_page: 0,
             installed_page: 0,
-            installed_filter: "All",
+            installed_filter: None,
             chooser: None,
             chooser_target: ChooserTarget::DefaultWallpaper,
             custom_preview: None,
@@ -822,7 +823,7 @@ impl Refract {
         self.app_page = 0;
         self.updates_page = 0;
         self.installed_page = 0;
-        self.installed_filter = "All";
+        self.installed_filter = None;
         self.selected = None;
         self.selected_rule_span = None;
         self.searching = false;
@@ -1839,7 +1840,7 @@ impl Refract {
                 ),
                 Dialog::UninstallPackage { name, source, .. } => (
                     format!("Uninstall “{name}”?"),
-                    Some(if *source == "Flatpak" {
+                    Some(if *source == PackageSource::Flatpak {
                         "Remove this Flatpak app from your system?".into()
                     } else {
                         "Remove this package and its unused dependencies? An administrator approves it."
