@@ -1855,9 +1855,9 @@ impl WaylandRuntime {
         loop {
             match std::io::Read::read(&mut pending.reader, &mut buffer) {
                 Ok(0) => {
-                    return String::from_utf8(pending.bytes)
-                        .map(Some)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+                    return String::from_utf8(pending.bytes).map(Some).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
+                    });
                 }
                 Ok(count) => {
                     if pending.bytes.len() + count > MAX_TRANSFER_BYTES {

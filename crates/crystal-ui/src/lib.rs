@@ -256,7 +256,6 @@ pub struct Fit {
 
 /// Mutable action queue provided to [`App::update`], [`App::on_source`], and
 /// [`App::on_deadline`].
-#[derive(Debug)]
 pub struct UpdateCx {
     surface: SurfaceId,
     pointer: Option<crate::geom::Point>,
@@ -269,6 +268,19 @@ pub struct UpdateCx {
     bold_text: Option<bool>,
     reduce_transparency: Option<bool>,
     frame_unseen: bool,
+}
+
+impl std::fmt::Debug for UpdateCx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateCx")
+            .field("surface", &self.surface)
+            .field("pointer", &self.pointer)
+            .field("modifiers", &self.modifiers)
+            .field("breakpoint", &self.breakpoint)
+            .field("quit", &self.quit)
+            .field("actions", &self.actions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl UpdateCx {
