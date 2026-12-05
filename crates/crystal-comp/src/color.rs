@@ -11,6 +11,8 @@
 use crate::desktop::OutputColor;
 use crystal_config::{Config, DisplayColor, NightLight};
 use crystal_renderer::color::{ColorFilter, IccProfile, MAX_ICC_BYTES, parse_icc, white_balance};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -136,17 +138,22 @@ impl ColorController {
 }
 
 /// Reads and parses an ICC profile of at most [`MAX_ICC_BYTES`].
-pub fn read_profile(path: &Path) -> Result<IccProfile, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+///
+/// # Errors
+///
+/// The file's own I/O error, or [`io::ErrorKind::InvalidData`] when it is
+/// too large or not an ICC profile.
+pub fn read_profile(path: &Path) -> io::Result<IccProfile> {
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_ICC_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    file.take(MAX_ICC_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ICC_BYTES {
-        return Err("larger than 4 MiB".into());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "larger than 4 MiB",
+        ));
     }
-    parse_icc(&bytes).map_err(str::to_owned)
+    parse_icc(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]

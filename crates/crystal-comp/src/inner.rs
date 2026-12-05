@@ -8447,13 +8447,13 @@ fn dispatch(
                     }
                     return Ok(());
                 }
-                let secret = selection.is_some() && capture_mime.is_none() && {
-                    let descriptor = selection.as_ref().unwrap();
-                    descriptor
-                        .mime_types
-                        .iter()
-                        .any(|mime| mime == PASSWORD_MANAGER_HINT)
-                };
+                let secret = capture_mime.is_none()
+                    && selection.as_ref().is_some_and(|descriptor| {
+                        descriptor
+                            .mime_types
+                            .iter()
+                            .any(|mime| mime == PASSWORD_MANAGER_HINT)
+                    });
                 let shell_ready =
                     capture_mime.is_some() && context.input.lock().unwrap().shell_ready;
                 let mut clipboard = context.clipboard.lock().unwrap();
@@ -11838,7 +11838,7 @@ fn commit_buffer(
                 let (pixels, history) = read_whole(shm, read_shape, full, damaged, previous)?;
                 (pixels, history, None)
             }
-            (Some(_), Some(_), _) => unreachable!(),
+            (Some(_), Some(_), _) => unreachable!("a buffer is never both SHM and single-pixel"),
         };
     let popup = role.and_then(|role| {
         let SurfaceRole::Xdg(xdg) = role else {
