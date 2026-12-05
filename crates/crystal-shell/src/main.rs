@@ -2646,11 +2646,6 @@ impl Shell {
                     default_action,
                     critical,
                 } => {
-                    // Forget notifications that are gone (dismissed, opened,
-                    // or past the history), so the map stays within it.
-                    let notifications = &self.notifications;
-                    self.portal_notif_ids
-                        .retain(|_, id| notifications.get(*id).is_some());
                     let key = (app_id.clone(), id.clone());
                     let notif_id = *self.portal_notif_ids.entry(key).or_insert_with(|| {
                         let next = self.next_portal_notif_id;
@@ -2686,6 +2681,11 @@ impl Shell {
                         notification.rich.origin = notify::Origin::Portal { app_id, id };
                         notification.rich.default_action = default_action;
                     }
+                    // Forget notifications that are gone (dismissed, muted,
+                    // or evicted from history), keeping the map within MAX_HISTORY.
+                    let notifications = &self.notifications;
+                    self.portal_notif_ids
+                        .retain(|_, id| notifications.get(*id).is_some());
                 }
                 portal::PortalEvent::RemoveNotification { app_id, id } => {
                     if let Some(notif_id) = self.portal_notif_ids.remove(&(app_id, id)) {
