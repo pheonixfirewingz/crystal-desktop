@@ -4,7 +4,10 @@ use crystal_ui::icon::IconName;
 use crystal_ui::layout::{Column, Grid, Row};
 use crystal_ui::theme::Side;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{
+    detail_row, device_glyph, footnote, gauge, group, hero, icon_row, row, select, stacked_row,
+    swatches, value, wallpaper_preview, wallpaper_tile,
+};
 use crystal_ui::widgets::{Button, DiagramKind, Icon, IconButton, Logo, Slider, radio_cards};
 
 pub(crate) type Item = Node<Msg>;

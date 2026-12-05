@@ -5,7 +5,7 @@ use crate::pages::{Item, action, section, shown};
 use crystal_ui::icon::IconName;
 use crystal_ui::layout::Row;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{detail_row, device_glyph, footnote, group, hero, row};
 use crystal_ui::widgets::{Avatar, Button, IconButton};
 
 pub(crate) fn small(label: &str, msg: Msg) -> Item {

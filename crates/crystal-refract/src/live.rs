@@ -13,7 +13,10 @@ use crystal_ui::layout::{Align, Row};
 use crystal_ui::sound::Alert;
 use crystal_ui::theme::ColorToken;
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{
+    color_dot_row, detail_row, device_glyph, footnote, group, hero, row, segmented, signal_bars,
+    stacked_row, storage_hero, usage_bar, value,
+};
 use crystal_ui::widgets::{Button, Icon};
 
 /// Keys for the app volume sliders, by position in the stream list.

@@ -12,7 +12,10 @@ use crystal_ui::layout::{Align, Column, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::{Node, WidgetId};
-use crystal_ui::widgets::settings::*;
+use crystal_ui::widgets::settings::{
+    PushStack, category, footnote, group, row, sidebar, switch_animated, toolbar, toolbar_back,
+    value,
+};
 use crystal_ui::widgets::{
     Avatar, AvatarCache, Button, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg,
     FileFilter, IconButton, Label, Prompt, SearchField, TextField, Thumbnail, prompt_field,
@@ -207,7 +210,11 @@ type Category = (
 
 pub const PAGES: &[&[Category]] = {
     use ColorToken::{IconData, Text, Text2};
-    use IconName::*;
+    use IconName::{
+        ArrowsRotate, BatteryThreeQuarters, Bell, Bluetooth, Bolt, CircleHalfStroke, CircleInfo,
+        Clock, ComputerMouse, Display, Globe, HardDrive, Image, Keyboard, Language, Print,
+        ShieldHalved, TableCellsLarge, TableColumns, UniversalAccess, UserGroup, VolumeHigh, Wifi,
+    };
     &[
         &[
             (
