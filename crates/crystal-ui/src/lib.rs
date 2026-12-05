@@ -1275,7 +1275,7 @@ impl RunStats {
 }
 
 /// Optional configuration for [`run_with_options`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RunOptions {
     pub wayland_socket: Option<PathBuf>,
     pub extra_surfaces: Vec<(SurfaceId, SurfaceSpec)>,
@@ -1287,6 +1287,23 @@ pub struct RunOptions {
     /// An already-connected compositor socket (the trusted shell's inherited
     /// descriptor) used instead of `WAYLAND_DISPLAY`.
     pub stream: Option<Arc<crystal_sys::net::UnixStream>>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("wayland_socket", &self.wayland_socket)
+            .field("extra_surfaces", &self.extra_surfaces)
+            .field("scale", &self.scale)
+            .field(
+                "font_override_bytes",
+                &self.font_override.as_ref().map(|bytes| bytes.len()),
+            )
+            .field("ui_font_only", &self.ui_font_only)
+            .field("stats", &self.stats)
+            .field("has_stream", &self.stream.is_some())
+            .finish()
+    }
 }
 
 /// Runs `app` with a primary surface over the ambient Wayland display.
