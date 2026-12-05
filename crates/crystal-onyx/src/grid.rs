@@ -97,12 +97,12 @@ impl CustomWidget for TerminalGrid {
             .search_query
             .as_deref()
             .filter(|q| !q.is_empty())
-            .map(|q| q.to_ascii_lowercase());
+            .map(str::to_ascii_lowercase);
         let new_query_lc = other
             .search_query
             .as_deref()
             .filter(|q| !q.is_empty())
-            .map(|q| q.to_ascii_lowercase());
+            .map(str::to_ascii_lowercase);
 
         let mut dirty_rows = vec![false; row_count];
         for (r, flag) in dirty_rows.iter_mut().enumerate() {
@@ -481,7 +481,13 @@ pub fn hit_test_cell(
     columns: usize,
     rows: usize,
 ) -> Option<(usize, usize)> {
-    if cell_size.width <= 0.0 || cell_size.height <= 0.0 || columns == 0 || rows == 0 {
+    if cell_size.width <= 0.0
+        || cell_size.height <= 0.0
+        || columns == 0
+        || rows == 0
+        || !local.x.is_finite()
+        || !local.y.is_finite()
+    {
         return None;
     }
     let x = local.x - GRID_PADDING.left;
@@ -526,4 +532,22 @@ fn row_has_query(row: &VisibleRow, columns: usize, query_lower: &str) -> bool {
         text.push(row.cells.cell_at(col).character.to_ascii_lowercase());
     }
     text.contains(query_lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_rejects_non_finite_coordinates() {
+        let cell = Size::new(8.0, 16.0);
+        assert_eq!(
+            hit_test_cell(Point::new(f32::NAN, 10.0), cell, 80, 24),
+            None
+        );
+        assert_eq!(
+            hit_test_cell(Point::new(10.0, f32::INFINITY), cell, 80, 24),
+            None
+        );
+    }
 }
