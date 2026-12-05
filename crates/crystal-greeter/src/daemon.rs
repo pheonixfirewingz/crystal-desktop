@@ -42,6 +42,8 @@ const MAX_CLIENTS: usize = 16;
 const RESTART_DELAYS: [u64; 4] = [0, 1, 5, 30];
 const MAX_WALLPAPER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_AVATAR_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest `~/.config/crystal/config.json` the daemon reads.
+const MAX_USER_CONFIG_BYTES: u64 = 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 fn tty(vt: u16) -> PathBuf {
@@ -216,8 +218,8 @@ impl Daemon {
     /// Stages a user's custom PNG wallpaper into `/run/crystal-greeter` owned
     /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
     /// compositor can read it even when the user's home directory is `0700`.
-    fn stage_wallpaper(&mut self, source: &Path, greeter: &User) -> Option<String> {
-        let bytes = read_png_bytes(source, MAX_WALLPAPER_BYTES)?;
+    fn stage_wallpaper(&mut self, source: &Path, owner: &User, greeter: &User) -> Option<String> {
+        let bytes = read_png_bytes(source, owner, MAX_WALLPAPER_BYTES)?;
         self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
         let dest =
             Path::new(config::SOCKET_DIR).join(format!("wallpaper-{}.png", self.wallpaper_gen));
@@ -254,10 +256,12 @@ impl Daemon {
         let generation = self.avatar_gen;
         let mut next = Vec::with_capacity(people.len());
         for (index, person) in people.iter().enumerate() {
+            let owner = session::user(&person.user).ok();
             let staged = person
                 .avatar
                 .as_deref()
-                .and_then(|source| read_png_bytes(source, MAX_AVATAR_BYTES))
+                .zip(owner.as_ref())
+                .and_then(|(source, owner)| read_png_bytes(source, owner, MAX_AVATAR_BYTES))
                 .and_then(|bytes| {
                     let dest = Path::new(config::SOCKET_DIR)
                         .join(format!("avatar-{generation}-{index}.png"));
@@ -293,17 +297,17 @@ impl Daemon {
         let Ok(greeter) = session::user(&self.config.greeter_user) else {
             return self.current_theme.clone();
         };
-        let (user_config, user_home) = selected_user
-            .and_then(|name| session::user(name).ok())
-            .map(|record| {
+        let owner = selected_user.and_then(|name| session::user(name).ok());
+        let user_config = owner
+            .as_ref()
+            .and_then(|record| {
                 let path = record.home.join(".config/crystal/config.json");
-                let loaded = std::fs::read(&path)
+                crystal_sys::fs::read_as_user(&path, record.uid, record.gid, MAX_USER_CONFIG_BYTES)
                     .ok()
-                    .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
-                    .unwrap_or_default();
-                (loaded, Some(record.home))
             })
-            .unwrap_or_else(|| (crystal_config::Config::default(), None));
+            .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
+            .unwrap_or_default();
+        let user_home = owner.as_ref().map(|record| record.home.as_path());
 
         let now = crystal_sys::time::local_time();
         let effective = user_config.effective_wallpaper(now);
@@ -311,8 +315,11 @@ impl Daemon {
             self.remove_staged_wallpaper();
             effective.to_owned()
         } else {
-            let source = expand_user_path(effective, user_home.as_deref());
-            match self.stage_wallpaper(&source, &greeter) {
+            let source = expand_user_path(effective, user_home);
+            let staged = owner
+                .as_ref()
+                .and_then(|owner| self.stage_wallpaper(&source, owner, &greeter));
+            match staged {
                 Some(staged) => staged,
                 None => {
                     self.remove_staged_wallpaper();
@@ -1128,20 +1135,17 @@ impl Daemon {
     }
 }
 
-fn read_png_bytes(source: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read as _;
+/// Reads a user's picture as root without trusting the path: it is opened
+/// with only `owner`'s access rights (a symbolic link to a file `owner`
+/// cannot read is refused) and without blocking on a FIFO.
+fn read_png_bytes(source: &Path, owner: &User, max_bytes: u64) -> Option<Vec<u8>> {
+    let bytes = crystal_sys::fs::read_as_user(source, owner.uid, owner.gid, max_bytes).ok()?;
+    png_bytes(bytes, max_bytes)
+}
 
-    let file = std::fs::File::open(source).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > max_bytes || !bytes.starts_with(PNG_SIGNATURE) {
-        return None;
-    }
-    Some(bytes)
+fn png_bytes(bytes: Vec<u8>, max_bytes: u64) -> Option<Vec<u8>> {
+    (!bytes.is_empty() && bytes.len() as u64 <= max_bytes && bytes.starts_with(PNG_SIGNATURE))
+        .then_some(bytes)
 }
 
 fn expand_user_path(value: &str, home: Option<&Path>) -> PathBuf {
@@ -1267,28 +1271,11 @@ mod tests {
 
     #[test]
     fn validates_staged_png_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "crystal-greeter-daemon-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let valid = dir.join("avatar.png");
         let mut png_data = PNG_SIGNATURE.to_vec();
         png_data.extend_from_slice(&[0, 0, 0, 0]);
-        std::fs::write(&valid, &png_data).unwrap();
-        assert_eq!(read_png_bytes(&valid, 64), Some(png_data.clone()));
-        assert_eq!(read_png_bytes(&valid, 4), None);
-
-        let invalid = dir.join("not-png.txt");
-        std::fs::write(&invalid, b"not a png").unwrap();
-        assert_eq!(read_png_bytes(&invalid, 64), None);
-
-        let empty = dir.join("empty.png");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(read_png_bytes(&empty, 64), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(png_bytes(png_data.clone(), 64), Some(png_data.clone()));
+        assert_eq!(png_bytes(png_data, 4), None);
+        assert_eq!(png_bytes(b"not a png".to_vec(), 64), None);
+        assert_eq!(png_bytes(Vec::new(), 64), None);
     }
 }

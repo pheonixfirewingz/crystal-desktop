@@ -137,6 +137,55 @@ pub mod fs {
         std::os::unix::fs::chown(path, Some(uid), Some(gid))
     }
 
+    pub fn read_as_user(
+        path: &std::path::Path,
+        uid: u32,
+        gid: u32,
+        max: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        use super::ffi;
+        use std::io::{Error, ErrorKind, Read};
+        use std::os::unix::fs::OpenOptionsExt;
+        // Open with the user's filesystem identity so the kernel applies
+        // their permissions to every path component and symbolic link.
+        // SAFETY: setfsgid/setfsuid only change this thread's credentials,
+        // and both are restored before returning.
+        let (old_gid, old_uid) = unsafe { (ffi::setfsgid(gid), ffi::setfsuid(uid)) };
+        // SAFETY: as above; u32::MAX only reports the current value.
+        let switched = unsafe { ffi::setfsgid(u32::MAX) == gid && ffi::setfsuid(u32::MAX) == uid };
+        let opened = if switched {
+            // O_NONBLOCK: opening a FIFO or device must not stall the caller.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(ffi::O_NONBLOCK | ffi::O_NOCTTY)
+                .open(path)
+        } else {
+            Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "cannot switch to the user",
+            ))
+        };
+        // SAFETY: restores the identity saved above.
+        unsafe {
+            ffi::setfsuid(old_uid);
+            ffi::setfsgid(old_gid);
+        }
+        let file = opened?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        if meta.len() > max {
+            return Err(Error::new(ErrorKind::FileTooLarge, "file too large"));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(Error::new(ErrorKind::FileTooLarge, "file too large"));
+        }
+        Ok(bytes)
+    }
+
     pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         use std::io::{Error, ErrorKind};
         use std::os::unix::fs::MetadataExt;
@@ -1728,6 +1777,66 @@ mod directory_watcher_tests {
         assert_changed(&mut watcher);
         std::fs::rename(&moved, base.join("moved")).unwrap();
         assert_changed(&mut watcher);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn read_as_user_reads_files_and_refuses_fifos_without_blocking() {
+        use std::os::unix::fs::MetadataExt;
+        let base =
+            std::env::temp_dir().join(format!("crystal-read-as-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let meta = std::fs::metadata(&base).unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let file = base.join("file");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(
+            super::fs::read_as_user(&file, uid, gid, 5).unwrap(),
+            b"hello"
+        );
+        assert!(super::fs::read_as_user(&file, uid, gid, 4).is_err());
+        assert!(super::fs::read_as_user(&base, uid, gid, 5).is_err());
+        let fifo = base.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|status| status.success()) {
+            // Would hang forever without O_NONBLOCK: no writer ever opens it.
+            assert!(super::fs::read_as_user(&fifo, uid, gid, 5).is_err());
+        }
+        // The thread's identity is back to normal afterwards.
+        std::fs::write(base.join("after"), b"x").unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Run as root: `sudo <test binary> --ignored read_as_user_as_root`.
+    #[test]
+    #[ignore = "needs root"]
+    fn read_as_user_as_root_refuses_links_to_root_files() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(super::process::user_id(), 0, "run this test as root");
+        let base =
+            std::env::temp_dir().join(format!("crystal-read-as-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let secret = base.join("secret");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        // nobody may not read root's 0600 file, directly or through a link.
+        assert!(super::fs::read_as_user(&secret, 65534, 65534, 64).is_err());
+        assert!(super::fs::read_as_user(&link, 65534, 65534, 64).is_err());
+        // Root's own access is back afterwards.
+        assert_eq!(super::fs::read_as_user(&link, 0, 0, 64).unwrap(), b"secret");
+        assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
+        let public = base.join("public");
+        std::fs::write(&public, b"public").unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            super::fs::read_as_user(&public, 65534, 65534, 64).unwrap(),
+            b"public"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -3,9 +3,8 @@
 //! Resolves a user's avatar from `~/.face`, `~/.face.icon`, the `Icon=` key in
 //! `/var/lib/AccountsService/users/<user>`, and
 //! `/var/lib/AccountsService/icons/<user>`, preferring the most recently
-//! modified readable regular file.
+//! modified regular file.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -97,10 +96,10 @@ fn avatar_path_in(user: &str, home: Option<&Path>, accounts_root: &Path) -> Opti
             continue;
         }
         seen.push(path.clone());
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
+        // Only stat: opening a FIFO here would block. Readers open the
+        // chosen path themselves (the greeter daemon as the user, without
+        // blocking).
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
         if !meta.is_file() {

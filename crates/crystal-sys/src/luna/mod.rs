@@ -99,6 +99,15 @@ pub mod fs {
         luna_gap!("filesystem capacity query (statvfs)")
     }
 
+    pub fn read_as_user(
+        path: &std::path::Path,
+        uid: u32,
+        gid: u32,
+        max: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        luna_gap!("open a file with another user's access rights (setfsuid) without blocking")
+    }
+
     pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         luna_gap!(
             "file owner and POSIX permission bits through std::fs::Metadata, and symbolic link resolution"
