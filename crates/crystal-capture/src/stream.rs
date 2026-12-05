@@ -162,6 +162,8 @@ impl Stream {
             .next(false, &mut bytes)?
             .ok_or_else(|| io::Error::other("the compositor sent no frame"))?;
         let args = pipeline_args(width, height, &sink);
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(crystal_sys::poll::Waker::new()?);
         let mut child = Command::new(gst)
             .args(&args)
             .stdin(Stdio::piped())
@@ -171,8 +173,6 @@ impl Stream {
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("no GStreamer input"))?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let ended = Arc::new(crystal_sys::poll::Waker::new()?);
         let (pump_stop, pump_ended) = (Arc::clone(&stop), Arc::clone(&ended));
         let spawned = std::thread::Builder::new()
             .name("capture-pump".into())
