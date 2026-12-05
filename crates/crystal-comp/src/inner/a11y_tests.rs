@@ -287,7 +287,6 @@ fn ask_snapshot(consumer: &mut Connection, serial: u32, window: u32) {
         .unwrap();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ask_perform(
     consumer: &mut Connection,
     serial: u32,

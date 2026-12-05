@@ -5115,7 +5115,7 @@ enum Object {
     },
     XdgPositioner(PositionerState),
     XdgSurface {
-        _surface: u32,
+        surface: u32,
         version: u32,
         configure_serial: Option<u32>,
         acked: bool,
@@ -6399,17 +6399,19 @@ fn dispatch(
                         guard.as_ref().is_some_and(|s| s.syncobj.is_some()),
                     )
                 };
+                let sandboxed = context.security_context.is_some();
                 announce_globals(
                     connection,
                     id,
-                    context.trusted_shell && context.security_context.is_none(),
-                    context.a11y.kind.is_some() && context.security_context.is_none(),
-                    context.capture_client && context.security_context.is_none(),
-                    input_method::is_ime_client(context.client_id)
-                        && context.security_context.is_none(),
-                    dmabuf,
-                    syncobj,
-                    context.security_context.is_some(),
+                    GlobalOffer {
+                        trusted_shell: context.trusted_shell && !sandboxed,
+                        a11y_consumer: context.a11y.kind.is_some() && !sandboxed,
+                        capture: context.capture_client && !sandboxed,
+                        ime: input_method::is_ime_client(context.client_id) && !sandboxed,
+                        dmabuf,
+                        syncobj,
+                        sandboxed,
+                    },
                 )?;
             }
             _ => return Err(protocol_error("invalid wl_display opcode")),
@@ -7012,7 +7014,7 @@ fn dispatch(
                 objects.insert(
                     id,
                     Object::XdgSurface {
-                        _surface: surface,
+                        surface,
                         version: wm_version,
                         configure_serial: None,
                         acked: false,
@@ -7025,7 +7027,7 @@ fn dispatch(
             _ => return Err(protocol_error("unsupported xdg_wm_base request")),
         },
         Object::XdgSurface {
-            _surface: _,
+            surface: _,
             version,
             configure_serial,
             acked,
@@ -7330,7 +7332,7 @@ fn dispatch(
             13 => {
                 let xdg = *xdg_surface;
                 let surface = match objects.get(&xdg) {
-                    Some(Object::XdgSurface { _surface, .. }) => *_surface,
+                    Some(Object::XdgSurface { surface, .. }) => *surface,
                     _ => return Err(protocol_error("minimized toplevel lost surface")),
                 };
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
@@ -7840,7 +7842,7 @@ fn dispatch(
                 let surface_id = match objects.get(&toplevel) {
                     Some(Object::XdgToplevel { xdg_surface, .. }) => match objects.get(xdg_surface)
                     {
-                        Some(Object::XdgSurface { _surface, .. }) => *_surface,
+                        Some(Object::XdgSurface { surface, .. }) => *surface,
                         _ => {
                             return Err(protocol_error(
                                 "xx_session_v1 toplevel has no xdg_surface",
@@ -10654,7 +10656,7 @@ fn frame_of(content: Rect, maximized: bool, fullscreen: bool, client_decorated: 
 /// The `wl_surface` behind an xdg role object (toplevel or popup).
 fn xdg_role_surface(objects: &HashMap<u32, Object>, xdg_surface: u32) -> Option<u32> {
     match objects.get(&xdg_surface) {
-        Some(Object::XdgSurface { _surface, .. }) => Some(*_surface),
+        Some(Object::XdgSurface { surface, .. }) => Some(*surface),
         _ => None,
     }
 }
@@ -10701,7 +10703,7 @@ fn configure_window(
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
     let surface = match objects.get(&xdg_surface) {
-        Some(Object::XdgSurface { _surface, .. }) => *_surface,
+        Some(Object::XdgSurface { surface, .. }) => *surface,
         _ => return Err(protocol_error("toplevel lost its xdg_surface")),
     };
     let packed = context.output_size.load(Ordering::Acquire);
@@ -11625,7 +11627,10 @@ fn commit_surface(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the commit's pending state, unpacked by the one caller"
+)]
 fn commit_buffer(
     objects: &HashMap<u32, Object>,
     buffer_id: u32,
@@ -11994,7 +11999,7 @@ fn commit_buffer(
     let popup_position = popup.map(|(parent, (x, y, _, _))| {
         let parent_position = parent
             .and_then(|parent_xdg| match objects.get(&parent_xdg) {
-                Some(Object::XdgSurface { _surface, .. }) => Some(*_surface),
+                Some(Object::XdgSurface { surface, .. }) => Some(*surface),
                 _ => None,
             })
             .and_then(|parent_surface| {
@@ -12508,18 +12513,39 @@ fn run_security_context_listener(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Which of the optional globals one connection is offered.
+#[derive(Clone, Copy, Debug)]
+struct GlobalOffer {
+    /// The shell's own globals (`crystal_shell`, theme, glass, …).
+    trusted_shell: bool,
+    /// `crystal_a11y_consumer_v1`.
+    a11y_consumer: bool,
+    /// `crystal_capture_v1`.
+    capture: bool,
+    /// The input-method and virtual-keyboard managers.
+    ime: bool,
+    /// `zwp_linux_dmabuf_v1`.
+    dmabuf: bool,
+    /// `wp_linux_drm_syncobj_manager_v1`.
+    syncobj: bool,
+    /// The connection came through a `wp_security_context_v1` listener.
+    sandboxed: bool,
+}
+
 fn announce_globals(
     connection: &mut Connection,
     registry: u32,
-    trusted_shell: bool,
-    a11y_consumer: bool,
-    capture: bool,
-    ime: bool,
-    dmabuf: bool,
-    syncobj: bool,
-    sandboxed: bool,
+    offer: GlobalOffer,
 ) -> io::Result<()> {
+    let GlobalOffer {
+        trusted_shell,
+        a11y_consumer,
+        capture,
+        ime,
+        dmabuf,
+        syncobj,
+        sandboxed,
+    } = offer;
     if dmabuf {
         connection.send(
             registry,
@@ -14700,10 +14726,10 @@ fn send_pending_input(
             RoutedInput::Close { surface } => {
                 let top = objects.values().find_map(|object| match object {
                     Object::XdgSurface {
-                        _surface,
+                        surface: xdg_surface,
                         toplevel: Some(top),
                         ..
-                    } if *_surface == surface => Some(*top),
+                    } if *xdg_surface == surface => Some(*top),
                     _ => None,
                 });
                 if let Some(top) = top {
@@ -14717,10 +14743,10 @@ fn send_pending_input(
             } => {
                 let target = objects.iter().find_map(|(id, object)| match object {
                     Object::XdgSurface {
-                        _surface,
+                        surface: xdg_surface,
                         toplevel: Some(top),
                         ..
-                    } if *_surface == surface => Some((*id, *top)),
+                    } if *xdg_surface == surface => Some((*id, *top)),
                     _ => None,
                 });
                 if let Some((xdg, top)) = target {
@@ -14777,10 +14803,10 @@ fn send_pending_input(
             } => {
                 let target = objects.iter().find_map(|(id, object)| match object {
                     Object::XdgSurface {
-                        _surface,
+                        surface: xdg_surface,
                         toplevel: Some(top),
                         ..
-                    } if *_surface == surface => Some((*id, *top)),
+                    } if *xdg_surface == surface => Some((*id, *top)),
                     _ => None,
                 });
                 if let Some((xdg, top)) = target {
@@ -16446,7 +16472,7 @@ mod tests {
             (
                 7,
                 Object::XdgSurface {
-                    _surface: 6,
+                    surface: 6,
                     version: 6,
                     configure_serial: None,
                     acked: true,

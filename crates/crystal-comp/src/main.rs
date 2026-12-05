@@ -305,7 +305,8 @@ fn parse_options() -> Result<Option<Options>, Box<dyn std::error::Error>> {
             "--insecure-dev-consumers" => options.insecure_dev_consumers = true,
             "--floating" => options.floating = true,
             "--exit-delay-ms" => {
-                options.exit_delay = Some(Duration::from_millis(value("--exit-delay-ms")?.parse()?));
+                options.exit_delay =
+                    Some(Duration::from_millis(value("--exit-delay-ms")?.parse()?));
             }
             "--maximize-debug-app" => options.maximize_debug_app = true,
             "--unfocus-debug-app" => options.unfocus_debug_app = true,

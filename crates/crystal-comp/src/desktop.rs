@@ -3121,7 +3121,10 @@ fn merge_adjacent(rects: &mut Vec<Rect>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "independent drawing inputs; a struct would be built only to be taken apart"
+)]
 fn draw_window_chrome(
     painter: &mut Painter<'_>,
     cover: Option<Rect>,
@@ -3215,7 +3218,10 @@ fn draw_window_chrome(
 
 /// The title bar's tint, rim, edge, app glyph, and controls, offset by
 /// `(dx, dy)` and limited to the canvas clip.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "independent drawing inputs; a struct would be built only to be taken apart"
+)]
 fn draw_titlebar(
     canvas: &mut Canvas<'_>,
     (dx, dy): (i32, i32),

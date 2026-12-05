@@ -146,7 +146,8 @@ impl ColorController {
 pub fn read_profile(path: &Path) -> io::Result<IccProfile> {
     let file = File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_ICC_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(MAX_ICC_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ICC_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

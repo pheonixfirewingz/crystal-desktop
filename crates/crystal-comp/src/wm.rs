@@ -1346,7 +1346,10 @@ impl WindowManager {
 
     /// Adopts an existing window at its current frame without disturbing its
     /// rectangle until the next layout or user action.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the snapshot's window state, field for field"
+    )]
     pub fn adopt_window(
         &mut self,
         id: WindowId,

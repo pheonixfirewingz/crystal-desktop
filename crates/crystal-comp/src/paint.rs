@@ -43,8 +43,10 @@ impl<'a> Mask<'a> {
 }
 
 /// A renderer for one frame. Every operation is limited to the clip.
-// One per frame on the stack; boxing the canvas would allocate every frame.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per frame on the stack; boxing the canvas would allocate every frame"
+)]
 pub enum Painter<'a> {
     Software(Canvas<'a>),
     Gpu(&'a mut GpuPainter),
@@ -291,7 +293,6 @@ impl Painter<'_> {
     }
 
     /// `pixels` (`size`) scaled into `rect` with all corners rounded.
-    #[allow(clippy::too_many_arguments)]
     pub fn scaled(
         &mut self,
         rect: Rect,
@@ -381,7 +382,10 @@ impl Painter<'_> {
     }
 
     /// One line of UI text with its top-left corner at `(x, top)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "independent drawing inputs; a struct would be built only to be taken apart"
+    )]
     pub fn text(
         &mut self,
         font: &mut SoftwareFont,

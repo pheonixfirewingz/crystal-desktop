@@ -1200,7 +1200,10 @@ impl GpuPainter {
         self.surfaces.insert(key, surface);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "independent drawing inputs; a struct would be built only to be taken apart"
+    )]
     fn draw_window_image(
         &mut self,
         rect: Rect,
@@ -1278,7 +1281,6 @@ impl GpuPainter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn scaled(
         &mut self,
         rect: Rect,
