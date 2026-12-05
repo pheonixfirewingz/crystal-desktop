@@ -252,14 +252,7 @@ fn write_avatar(user: &str, image: &[u8]) -> Result {
     crystal_sys::fs::set_mode(dir, 0o755)?;
     let path = dir.join(user);
     let temp = dir.join(format!(".{user}.new.{}", std::process::id()));
-    std::fs::write(&temp, image)?;
-    if let Err(err) =
-        crystal_sys::fs::set_mode(&temp, 0o644).and_then(|()| std::fs::rename(&temp, &path))
-    {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err.into());
-    }
-    Ok(())
+    write_atomic(&path, &temp, image)
 }
 
 fn no_admin_group() -> Error {
@@ -521,11 +514,15 @@ fn write_root_file(path: &str, content: &str) -> Result {
         std::fs::create_dir_all(dir)?;
     }
     let temp = path.with_extension(format!("conf.new.{}", std::process::id()));
-    std::fs::write(&temp, content)?;
-    if let Err(err) =
-        crystal_sys::fs::set_mode(&temp, 0o644).and_then(|()| std::fs::rename(&temp, path))
+    write_atomic(path, &temp, content.as_bytes())
+}
+
+fn write_atomic(path: &Path, temp: &Path, content: &[u8]) -> Result {
+    if let Err(err) = std::fs::write(temp, content)
+        .and_then(|()| crystal_sys::fs::set_mode(temp, 0o644))
+        .and_then(|()| std::fs::rename(temp, path))
     {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(temp);
         return Err(err.into());
     }
     Ok(())
