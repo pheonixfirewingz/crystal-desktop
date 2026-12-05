@@ -731,6 +731,18 @@ pub struct NetworkManager {
     pub vpn_failure: Option<VpnFailure>,
 }
 
+impl std::fmt::Debug for NetworkManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkManager")
+            .field("present", &self.present)
+            .field("wireless_enabled", &self.wireless_enabled)
+            .field("primary", &self.primary)
+            .field("device_state", &self.device_state)
+            .field("interface", &self.interface)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NetworkManager {
     /// The shell's view: radio state and primary connection only.
     pub fn light() -> Self {

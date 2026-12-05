@@ -140,6 +140,18 @@ pub struct Bluetooth {
     made_discoverable: bool,
 }
 
+impl std::fmt::Debug for Bluetooth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bluetooth")
+            .field("present", &self.present)
+            .field("powered", &self.powered)
+            .field("discovering", &self.discovering)
+            .field("discoverable", &self.discoverable)
+            .field("devices", &self.devices.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Bluetooth {
     pub fn light() -> Self {
         Self::default()

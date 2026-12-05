@@ -61,6 +61,18 @@ pub struct TimeDate {
     pending: Vec<(u32, Pending)>,
 }
 
+impl std::fmt::Debug for TimeDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimeDate")
+            .field("present", &self.present)
+            .field("timezone", &self.timezone)
+            .field("ntp", &self.ntp)
+            .field("can_ntp", &self.can_ntp)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TimeDate {
     pub fn start(&mut self, bus: &mut Bus) -> io::Result<()> {
         bus.add_match(&format!(

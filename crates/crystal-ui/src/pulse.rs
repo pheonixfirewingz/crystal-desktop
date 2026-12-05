@@ -332,7 +332,7 @@ pub struct Mixer {
 impl Mixer {
     pub fn read() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(mixer) = crate::pipewire::read_mixer(false)
+            && let Ok(mixer) = crate::pipewire::read_mixer(crate::pipewire::MixerDetail::Summary)
         {
             return Ok(mixer);
         }
@@ -341,7 +341,7 @@ impl Mixer {
 
     pub fn read_detailed() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(mixer) = crate::pipewire::read_mixer(true)
+            && let Ok(mixer) = crate::pipewire::read_mixer(crate::pipewire::MixerDetail::Full)
         {
             return Ok(mixer);
         }
@@ -627,11 +627,25 @@ pub enum Change {
     Card,
 }
 
+impl std::fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let backend = match self.inner {
+            SubscriptionInner::PipeWire(_) => "PipeWire",
+            SubscriptionInner::Pulse(_) => "Pulse",
+            SubscriptionInner::Alsa(_) => "Alsa",
+        };
+        f.debug_struct("Subscription")
+            .field("backend", &backend)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Subscription {
     /// Device and default changes: what the shell shows.
     pub fn connect() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(pw) = crate::pipewire::PwSubscription::connect(false)
+            && let Ok(pw) =
+                crate::pipewire::PwSubscription::connect(crate::pipewire::MixerDetail::Summary)
         {
             return Ok(Self {
                 inner: SubscriptionInner::PipeWire(pw),
@@ -646,7 +660,8 @@ impl Subscription {
     /// Also app streams, recordings, and cards: what the Sound page shows.
     pub fn connect_detailed() -> io::Result<Self> {
         if crate::pipewire::is_available()
-            && let Ok(pw) = crate::pipewire::PwSubscription::connect(true)
+            && let Ok(pw) =
+                crate::pipewire::PwSubscription::connect(crate::pipewire::MixerDetail::Full)
         {
             return Ok(Self {
                 inner: SubscriptionInner::PipeWire(pw),
@@ -726,6 +741,14 @@ pub struct LevelMeter {
     channel: u32,
 }
 
+impl std::fmt::Debug for LevelMeter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LevelMeter")
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LevelMeter {
     pub fn start(source: &str) -> io::Result<Self> {
         let mut client = Client::connect()?;
@@ -772,8 +795,10 @@ impl LevelMeter {
             return Ok(None);
         }
         Ok(payload
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()).abs())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes).abs())
             .filter(|peak| peak.is_finite())
             .reduce(f32::max)
             .map(|peak| peak.min(1.0)))
@@ -1271,9 +1296,9 @@ fn read_packet(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
 fn read_frame(stream: &mut UnixStream) -> io::Result<(u32, Vec<u8>)> {
     let mut header = [0u8; 20];
     stream.read_exact(&mut header)?;
-    let length = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
-    let channel = u32::from_be_bytes(header[4..8].try_into().unwrap());
-    let flags = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let channel = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let flags = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     let control = channel == u32::MAX;
     // Control packets carry no flags; audio may carry a seek mode, but
     // never shared memory, which this client does not offer.
@@ -1375,16 +1400,13 @@ impl TagReader {
         Ok(byte)
     }
     fn raw_u32(&mut self) -> io::Result<u32> {
-        let end = self
-            .offset
-            .checked_add(4)
-            .ok_or_else(|| invalid("tag overflow"))?;
         let bytes = self
             .bytes
-            .get(self.offset..end)
+            .get(self.offset..)
+            .and_then(<[u8]>::first_chunk::<4>)
             .ok_or_else(|| invalid("truncated u32"))?;
-        self.offset = end;
-        Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
+        self.offset += 4;
+        Ok(u32::from_be_bytes(*bytes))
     }
     fn u32(&mut self) -> io::Result<u32> {
         if self.byte()? != b'L' {

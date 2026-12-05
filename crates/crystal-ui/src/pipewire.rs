@@ -250,23 +250,31 @@ fn read_pod(data: &[u8]) -> Option<(Pod<'_>, &[u8])> {
 
 impl<'a> Pod<'a> {
     fn as_bool(self) -> Option<bool> {
-        (self.kind == SPA_TYPE_BOOL && self.body.len() >= 4)
-            .then(|| u32::from_ne_bytes(self.body[0..4].try_into().unwrap()) != 0)
+        (self.kind == SPA_TYPE_BOOL)
+            .then(|| {
+                self.body
+                    .first_chunk::<4>()
+                    .map(|b| u32::from_ne_bytes(*b) != 0)
+            })
+            .flatten()
     }
 
     fn as_id(self) -> Option<u32> {
-        (self.kind == SPA_TYPE_ID && self.body.len() >= 4)
-            .then(|| u32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+        (self.kind == SPA_TYPE_ID)
+            .then(|| self.body.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b)))
+            .flatten()
     }
 
     fn as_int(self) -> Option<i32> {
-        (self.kind == SPA_TYPE_INT && self.body.len() >= 4)
-            .then(|| i32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+        (self.kind == SPA_TYPE_INT)
+            .then(|| self.body.first_chunk::<4>().map(|b| i32::from_ne_bytes(*b)))
+            .flatten()
     }
 
     fn as_float(self) -> Option<f32> {
-        (self.kind == SPA_TYPE_FLOAT && self.body.len() >= 4)
-            .then(|| f32::from_ne_bytes(self.body[0..4].try_into().unwrap()))
+        (self.kind == SPA_TYPE_FLOAT)
+            .then(|| self.body.first_chunk::<4>().map(|b| f32::from_ne_bytes(*b)))
+            .flatten()
     }
 
     fn as_str(self) -> Option<&'a str> {
@@ -292,9 +300,11 @@ impl<'a> Pod<'a> {
         }
         Some(
             self.body[8..]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(32)
-                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                .map(|c| f32::from_ne_bytes(*c))
                 .collect(),
         )
     }
@@ -310,9 +320,11 @@ impl<'a> Pod<'a> {
         }
         Some(
             self.body[8..]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(32)
-                .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                .map(|c| u32::from_ne_bytes(*c))
                 .collect(),
         )
     }
@@ -482,8 +494,8 @@ impl PwConn {
     /// loses framing: the next call resumes where this one stopped.
     fn read_msg(&mut self) -> io::Result<PwMessage> {
         loop {
-            if self.inbuf.len() >= 16 {
-                let word1 = u32::from_ne_bytes(self.inbuf[4..8].try_into().unwrap());
+            if let Some(header) = self.inbuf.first_chunk::<16>() {
+                let word1 = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]);
                 let size = (word1 & 0x00ff_ffff) as usize;
                 if size > MAX_MSG_SIZE {
                     return Err(io::Error::new(
@@ -492,7 +504,7 @@ impl PwConn {
                     ));
                 }
                 if self.inbuf.len() >= 16 + size {
-                    let id = u32::from_ne_bytes(self.inbuf[0..4].try_into().unwrap());
+                    let id = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
                     let body = self.inbuf[16..16 + size].to_vec();
                     self.inbuf.drain(..16 + size);
                     if self.inbuf.is_empty() {
@@ -781,7 +793,23 @@ pub fn wait_for_node(name: &str, timeout: Duration) -> io::Result<u32> {
     }
 }
 
-pub fn read_mixer(detailed: bool) -> io::Result<Mixer> {
+/// How much audio state [`read_mixer`] and [`PwSubscription::connect`] track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixerDetail {
+    /// Sinks, sources, and default metadata (what the shell shows).
+    Summary,
+    /// Also application streams, recordings, and sound cards (what Settings shows).
+    Full,
+}
+
+impl MixerDetail {
+    const fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+pub fn read_mixer(detail: MixerDetail) -> io::Result<Mixer> {
+    let detailed = detail.is_full();
     let mut conn = PwConn::connect()?;
     let globals = collect_globals(&mut conn)?;
 
@@ -967,7 +995,7 @@ pub fn read_mixer(detailed: bool) -> io::Result<Mixer> {
 }
 
 pub fn read_default_sink() -> io::Result<SinkState> {
-    let mixer = read_mixer(false)?;
+    let mixer = read_mixer(MixerDetail::Summary)?;
     let sink = mixer
         .sink()
         .or_else(|| mixer.sinks.first())
@@ -1184,7 +1212,7 @@ pub fn set_card_profile(card_id: u32, profile_name: &str) -> io::Result<()> {
 
 pub struct PwSubscription {
     conn: PwConn,
-    detailed: bool,
+    detail: MixerDetail,
     device_proxies: Vec<u32>,
     node_proxies: Vec<u32>,
     metadata_proxy: Option<u32>,
@@ -1193,7 +1221,8 @@ pub struct PwSubscription {
 }
 
 /// Whether a registry global is an audio object the mixer shows.
-fn watches(g: &GlobalEntry, detailed: bool) -> bool {
+fn watches(g: &GlobalEntry, detail: MixerDetail) -> bool {
+    let detailed = detail.is_full();
     let class = g.props.get("media.class").map(String::as_str).unwrap_or("");
     match g.iface.as_str() {
         "PipeWire:Interface:Metadata" => {
@@ -1210,15 +1239,24 @@ fn watches(g: &GlobalEntry, detailed: bool) -> bool {
     }
 }
 
+impl std::fmt::Debug for PwSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PwSubscription")
+            .field("detail", &self.detail)
+            .field("watched", &self.watched.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl PwSubscription {
-    pub fn connect(detailed: bool) -> io::Result<Self> {
+    pub fn connect(detail: MixerDetail) -> io::Result<Self> {
         let mut conn = PwConn::connect()?;
         let globals = collect_globals(&mut conn)?;
         let mut device_proxies = Vec::new();
         let mut node_proxies = Vec::new();
         let mut metadata_proxy = None;
         let mut watched = std::collections::HashSet::new();
-        for g in globals.iter().filter(|g| watches(g, detailed)) {
+        for g in globals.iter().filter(|g| watches(g, detail)) {
             watched.insert(g.id);
             match g.iface.as_str() {
                 "PipeWire:Interface:Metadata" => {
@@ -1251,7 +1289,7 @@ impl PwSubscription {
         conn.stream.set_nonblocking(true)?;
         Ok(Self {
             conn,
-            detailed,
+            detail,
             device_proxies,
             node_proxies,
             metadata_proxy,
@@ -1285,7 +1323,7 @@ impl PwSubscription {
                     // reacting to anything else made a re-read feedback loop.
                     return Ok(match msg.opcode {
                         REGISTRY_EVENT_GLOBAL => parse_global(&msg.body)
-                            .filter(|g| watches(g, self.detailed))
+                            .filter(|g| watches(g, self.detail))
                             .map(|g| {
                                 self.watched.insert(g.id);
                                 Change::Mixer
@@ -1336,9 +1374,10 @@ mod tests {
         if !is_available() {
             return;
         }
-        let mixer = read_mixer(true).expect("live PipeWire mixer read");
+        let mixer = read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
         assert!(!mixer.sinks.is_empty() || !mixer.sources.is_empty());
-        let mut sub = PwSubscription::connect(true).expect("live PipeWire subscription");
+        let mut sub =
+            PwSubscription::connect(MixerDetail::Full).expect("live PipeWire subscription");
         let _ = sub.next_change();
     }
 
@@ -1350,9 +1389,10 @@ mod tests {
         if !is_available() {
             return;
         }
-        let mut sub = PwSubscription::connect(true).expect("live PipeWire subscription");
+        let mut sub =
+            PwSubscription::connect(MixerDetail::Full).expect("live PipeWire subscription");
         for _ in 0..3 {
-            read_mixer(true).expect("live PipeWire mixer read");
+            read_mixer(MixerDetail::Full).expect("live PipeWire mixer read");
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
         let mut changes = 0;
