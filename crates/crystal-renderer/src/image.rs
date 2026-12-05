@@ -114,11 +114,18 @@ pub fn frame_delay(milliseconds: u64) -> std::time::Duration {
     })
 }
 
+/// Decoded frames and loop count from a PNG or APNG.
+pub(crate) struct DecodedPngFrames {
+    pub(crate) frames: Vec<Frame>,
+    /// Number of plays (`0` means loop forever).
+    pub(crate) loops: u32,
+}
+
 /// Decodes a PNG and, for an animated PNG (APNG), every frame composited
 /// over the previous ones, with the number of plays (0: forever). The
 /// frames together may hold at most `max_pixels`; a longer animation comes
 /// back as its first frame alone.
-pub fn decode_png_frames(data: &[u8], max_pixels: usize) -> io::Result<(Vec<Frame>, u32)> {
+pub(crate) fn decode_png_frames(data: &[u8], max_pixels: usize) -> io::Result<DecodedPngFrames> {
     let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
     // The decoder's own buffers: one frame, plus room for small pictures.
     let limits = png::Limits {
@@ -129,13 +136,13 @@ pub fn decode_png_frames(data: &[u8], max_pixels: usize) -> io::Result<(Vec<Fram
     let mut reader = decoder.read_info().map_err(png_error)?;
     let Some(animation) = reader.info().animation_control else {
         let image = decode_png_limited(io::Cursor::new(data), max_pixels.saturating_mul(4))?;
-        return Ok((
-            vec![Frame {
+        return Ok(DecodedPngFrames {
+            frames: vec![Frame {
                 image,
                 delay: std::time::Duration::ZERO,
             }],
-            0,
-        ));
+            loops: 0,
+        });
     };
     let (width, height) = reader.info().size();
     let (w, h) = (width as usize, height as usize);
@@ -204,7 +211,7 @@ pub fn decode_png_frames(data: &[u8], max_pixels: usize) -> io::Result<(Vec<Fram
         if budget < w * h {
             // Too long to keep in memory: show the first frame only.
             frames.truncate(1);
-            return Ok((frames, 0));
+            return Ok(DecodedPngFrames { frames, loops: 0 });
         }
         budget -= w * h;
         let denominator = if control.delay_den == 0 {
@@ -239,15 +246,18 @@ pub fn decode_png_frames(data: &[u8], max_pixels: usize) -> io::Result<(Vec<Fram
     }
     if frames.is_empty() {
         let image = default_image.ok_or_else(|| invalid("APNG has no frames"))?;
-        return Ok((
-            vec![Frame {
+        return Ok(DecodedPngFrames {
+            frames: vec![Frame {
                 image,
                 delay: std::time::Duration::ZERO,
             }],
-            0,
-        ));
+            loops: 0,
+        });
     }
-    Ok((frames, animation.num_plays))
+    Ok(DecodedPngFrames {
+        frames,
+        loops: animation.num_plays,
+    })
 }
 
 pub fn open_png(path: &std::path::Path) -> io::Result<ArgbImage> {
@@ -542,8 +552,9 @@ mod apng_tests {
             ([0, 255, 0, 255], Over, Background),
             ([0, 0, 0, 0], Over, None),
         ]);
-        let (frames, loops) = decode_png_frames(&data, 16).unwrap();
-        assert_eq!(loops, 2);
+        let decoded = decode_png_frames(&data, 16).unwrap();
+        assert_eq!(decoded.loops, 2);
+        let frames = decoded.frames;
         let pixels: Vec<u32> = frames.iter().map(|f| f.image.pixels[0]).collect();
         // Red at half alpha; blue over it (Porter-Duff); back to red (the
         // blue frame disposed to previous) under opaque green; then
@@ -551,7 +562,7 @@ mod apng_tests {
         assert_eq!(pixels, [0x8080_0000, 0xc040_0080, 0xff00_ff00, 0x0000_0000]);
         assert_eq!(frames[0].delay, std::time::Duration::from_millis(50));
         // Too long for the pixel budget: the first frame alone.
-        let (frames, _) = decode_png_frames(&data, 2).unwrap();
-        assert_eq!(frames.len(), 1);
+        let decoded = decode_png_frames(&data, 2).unwrap();
+        assert_eq!(decoded.frames.len(), 1);
     }
 }
