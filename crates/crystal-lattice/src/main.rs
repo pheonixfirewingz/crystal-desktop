@@ -37,9 +37,108 @@ use std::{
 const MAX_TABS: usize = 32;
 const MAX_PINS: usize = 32;
 const MAX_CHILDREN: usize = 16;
+const WATCH_SOURCE: u32 = 0;
+const FIRST_CHILD_SOURCE: u32 = 1;
+const CONFIG_SOURCE: u32 = u32::MAX;
 const COMPRESS_SOURCE: u32 = u32::MAX - 1;
 const LOGO_CACHE_SOURCE: u32 = u32::MAX - 2;
 const THUMB_SOURCE: u32 = u32::MAX - 3;
+const DRAG_THRESHOLD: f32 = 6.0;
+const MAX_FILENAME_BYTES: usize = 255;
+
+// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
+const KEY_1: u32 = 2;
+const KEY_9: u32 = 10;
+const KEY_W: u32 = 17;
+const KEY_T: u32 = 20;
+const KEY_H: u32 = 35;
+const KEY_X: u32 = 45;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
+const KEY_N: u32 = 49;
+const KEY_F2: u32 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewItem {
+    Folder,
+    TextFile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Grid,
+    List,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortBy {
+    Name,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipOp {
+    Cut,
+    Copy,
+}
+
+struct Clipboard {
+    path: PathBuf,
+    op: ClipOp,
+}
+
+struct RenameState {
+    path: PathBuf,
+    edit: InlineRename,
+}
+
+struct PendingDrag {
+    path: PathBuf,
+    origin: Point,
+    started: bool,
+}
+
+struct PendingRun {
+    path: PathBuf,
+    runner: String,
+}
+
+enum EditKey {
+    Edited,
+    Moved,
+    Ignored,
+}
+
+fn edit_key(edit: &mut InlineRename, key: &KeyEvent) -> EditKey {
+    match key.key {
+        Key::Delete => {
+            edit.delete();
+            EditKey::Edited
+        }
+        Key::Left | Key::Right | Key::Home | Key::End => {
+            edit.move_caret(
+                matches!(key.key, Key::Right | Key::End),
+                matches!(key.key, Key::Home | Key::End),
+            );
+            EditKey::Moved
+        }
+        Key::Backspace => {
+            edit.backspace();
+            EditKey::Edited
+        }
+        _ => {
+            if let Some(ch) = key.text {
+                if edit.text.len() - edit.selection.len() + ch.len_utf8() <= MAX_FILENAME_BYTES {
+                    edit.insert(ch);
+                    return EditKey::Edited;
+                }
+                EditKey::Moved
+            } else {
+                EditKey::Ignored
+            }
+        }
+    }
+}
 
 enum CompressDialog {
     Setup {
@@ -156,11 +255,11 @@ enum Msg {
     DragDown(Point),
     DragMove(Point),
     DragUp(Point),
-    New(bool),
+    New(NewItem),
     Group(usize),
     Scroll(f32),
-    Grid(bool),
-    Sort(bool),
+    Layout(Layout),
+    Sort(SortBy),
     ShowHidden,
     Context(Target, Point),
     Menu(MenuEvent),
@@ -184,7 +283,8 @@ enum Target {
 enum Action {
     Open(PathBuf),
     Launch(&'static str, PathBuf),
-    Cut(PathBuf, bool),
+    Cut(PathBuf),
+    Copy(PathBuf),
     Paste,
     Rename(PathBuf),
     Trash(PathBuf),
@@ -209,20 +309,20 @@ struct Lattice {
     hovered_tab: Option<usize>,
     entries: Vec<Entry>,
     selected: Option<PathBuf>,
-    grid: bool,
-    sort_date: bool,
+    layout: Layout,
+    sort_by: SortBy,
     show_hidden: bool,
     collapsed: [bool; 2],
     watch: Option<DirectoryWatcher>,
     watching_parent: bool,
     pins: Vec<PathBuf>,
-    clipboard: Option<(PathBuf, bool)>,
-    rename: Option<(PathBuf, InlineRename)>,
+    clipboard: Option<Clipboard>,
+    rename: Option<RenameState>,
     reveal: Option<PathBuf>,
     scroll: f32,
     viewport: Size,
-    /// Active pointer drag candidate `(item_path, press_point, started_wayland_drag)`.
-    drag_origin: Option<(PathBuf, Point, bool)>,
+    /// Active pointer drag candidate.
+    drag_origin: Option<PendingDrag>,
     /// Whether an incoming Wayland drag offers `text/uri-list`.
     drag_accepts_uri: bool,
     /// Actions offered by the incoming Wayland drag source.
@@ -232,7 +332,7 @@ struct Lattice {
     menu: Option<MenuState<Msg>>,
     dialog: Option<Dialog>,
     /// A program waiting for its first-run confirmation, and its runner.
-    confirm_run: Option<(PathBuf, String)>,
+    confirm_run: Option<PendingRun>,
     /// Interactive ZIP compression dialog and background job.
     compress: Option<CompressDialog>,
     drawer: Drawer,
@@ -297,7 +397,7 @@ impl Lattice {
             self.user_dirs = userdirs::load(&self.home);
         }
         self.entries = files::read_entries(self.path(), self.show_hidden || self.in_trash())?;
-        if self.sort_date {
+        if self.sort_by == SortBy::Modified {
             self.entries
                 .sort_by_key(|entry| (!entry.directory, std::cmp::Reverse(entry.modified)));
         }
@@ -315,7 +415,7 @@ impl Lattice {
 
     /// Asks for thumbnails of this folder's files while the grid shows.
     fn queue_thumbnails(&mut self) {
-        if !self.grid {
+        if self.layout != Layout::Grid {
             return;
         }
         let folder = self.tabs[self.active].path.clone();
@@ -431,7 +531,7 @@ impl Lattice {
             Some(Launch::Ready(command)) => return self.launch(command),
             Some(Launch::Confirm(runner)) => {
                 self.menu = None;
-                self.confirm_run = Some((path, runner));
+                self.confirm_run = Some(PendingRun { path, runner });
                 return Ok(());
             }
             None => {}
@@ -441,7 +541,7 @@ impl Lattice {
     }
 
     fn confirm_run(&mut self) -> io::Result<()> {
-        let Some((path, _)) = self.confirm_run.take() else {
+        let Some(PendingRun { path, .. }) = self.confirm_run.take() else {
             return Ok(());
         };
         let command = runner::confirm(self.config.current(), &path)?;
@@ -493,12 +593,15 @@ impl Lattice {
         };
         self.selected = Some(path.clone());
         self.reveal = Some(path.clone());
-        self.rename = Some((path, InlineRename::new(name, stem)));
+        self.rename = Some(RenameState {
+            path,
+            edit: InlineRename::new(name, stem),
+        });
         Ok(())
     }
 
     fn finish_rename(&mut self) -> io::Result<()> {
-        let Some((path, edit)) = &self.rename else {
+        let Some(RenameState { path, edit }) = &self.rename else {
             return Ok(());
         };
         files::validate_filename(&edit.text)?;
@@ -656,22 +759,35 @@ impl Lattice {
         match action {
             Action::Open(path) => self.open(path),
             Action::Launch(program, path) => self.spawn(program, &path),
-            Action::Cut(path, cut) => {
-                self.clipboard = Some((path, cut));
+            Action::Cut(path) => {
+                self.clipboard = Some(Clipboard {
+                    path,
+                    op: ClipOp::Cut,
+                });
+                Ok(())
+            }
+            Action::Copy(path) => {
+                self.clipboard = Some(Clipboard {
+                    path,
+                    op: ClipOp::Copy,
+                });
                 Ok(())
             }
             Action::Paste => {
                 if self.in_trash() {
                     return Ok(());
                 }
-                if let Some((source, cut)) = self.clipboard.as_ref() {
-                    let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                if let Some(clip) = self.clipboard.as_ref() {
+                    let name = clip.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
                     let destination = unique_destination(self.path(), name);
-                    if *cut {
-                        files::move_path(source, &destination)?;
-                        self.clipboard = None;
-                    } else {
-                        files::copy_item(source, &destination)?;
+                    match clip.op {
+                        ClipOp::Cut => {
+                            files::move_path(&clip.path, &destination)?;
+                            self.clipboard = None;
+                        }
+                        ClipOp::Copy => {
+                            files::copy_item(&clip.path, &destination)?;
+                        }
                     }
                     self.reload()?;
                     self.selected = Some(destination.clone());
@@ -889,19 +1005,22 @@ impl Lattice {
                     return Ok(Redraw::None);
                 }
                 let point = cx.pointer().unwrap_or(point);
-                self.drag_origin = self
-                    .entry_at(point)
-                    .map(|entry| (entry.path.clone(), point, false));
+                self.drag_origin = self.entry_at(point).map(|entry| PendingDrag {
+                    path: entry.path.clone(),
+                    origin: point,
+                    started: false,
+                });
                 return Ok(Redraw::None);
             }
             Msg::DragMove(point) => {
                 let point = cx.pointer().unwrap_or(point);
-                if let Some((path, origin, started)) = self.drag_origin.as_mut()
-                    && !*started
-                    && (point.x - origin.x).abs() + (point.y - origin.y).abs() > 6.0
+                if let Some(drag) = self.drag_origin.as_mut()
+                    && !drag.started
+                    && (point.x - drag.origin.x).abs() + (point.y - drag.origin.y).abs()
+                        > DRAG_THRESHOLD
                 {
-                    *started = true;
-                    let dragged_path = path.clone();
+                    drag.started = true;
+                    let dragged_path = drag.path.clone();
                     let label = view::basename(&dragged_path);
                     cx.start_file_drag(
                         vec![dragged_path],
@@ -915,26 +1034,27 @@ impl Lattice {
                 self.drag_origin = None;
                 return Ok(Redraw::None);
             }
-            Msg::New(folder) if !self.in_trash() => {
+            Msg::New(kind) if !self.in_trash() => {
                 if self.desktop.is_some() && !files::is_directory(self.path()) {
                     fs::create_dir_all(self.path())?;
                     self.arm_watch();
                 }
-                let name = if folder {
-                    "New folder"
-                } else {
-                    "New text file.txt"
+                let is_folder = kind == NewItem::Folder;
+                let name = match kind {
+                    NewItem::Folder => "New folder",
+                    NewItem::TextFile => "New text file.txt",
                 };
                 let path = unique_destination(self.path(), name.as_ref());
-                if folder {
-                    fs::create_dir(&path)?;
-                } else {
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)?;
+                match kind {
+                    NewItem::Folder => fs::create_dir(&path)?,
+                    NewItem::TextFile => {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)?;
+                    }
                 }
-                self.collapsed[usize::from(!folder)] = false;
+                self.collapsed[usize::from(!is_folder)] = false;
                 self.reload()?;
                 self.begin_rename(path)?;
             }
@@ -943,14 +1063,14 @@ impl Lattice {
                 self.scroll = offset;
                 self.reveal = None;
             }
-            Msg::Grid(grid) => {
-                self.grid = grid;
+            Msg::Layout(layout) => {
+                self.layout = layout;
                 self.scroll = 0.0;
                 self.reveal = None;
                 self.queue_thumbnails();
             }
-            Msg::Sort(date) => {
-                self.sort_date = date;
+            Msg::Sort(sort_by) => {
+                self.sort_by = sort_by;
                 self.reload()?;
             }
             Msg::ShowHidden => {
@@ -1051,13 +1171,13 @@ impl Lattice {
 
     fn window_drop(
         &mut self,
-        target: Option<DropTarget>,
+        target: DropTarget,
         action: u32,
         paths: &[PathBuf],
     ) -> io::Result<()> {
         let destination_dir = match target {
-            Some(DropTarget::Folder(dir)) | Some(DropTarget::Place(dir)) => dir,
-            Some(DropTarget::Tab(idx)) if idx < self.tabs.len() => self.tabs[idx].path.clone(),
+            DropTarget::Folder(dir) | DropTarget::Place(dir) => dir,
+            DropTarget::Tab(idx) if idx < self.tabs.len() => self.tabs[idx].path.clone(),
             _ => self.path().to_path_buf(),
         };
         let is_copy = action == dnd::action::COPY;
@@ -1092,17 +1212,266 @@ impl Lattice {
         }
         Ok(())
     }
+    fn on_compress_source(&mut self) -> Redraw {
+        let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress else {
+            return Redraw::None;
+        };
+        let next = job.progress();
+        match next.phase {
+            archive::Phase::Scanning | archive::Phase::Writing => {
+                *snapshot = next;
+                Redraw::View
+            }
+            archive::Phase::Done { size, skipped } => {
+                let destination = job.destination().to_path_buf();
+                let extracted = job.extracting();
+                self.compress = Some(CompressDialog::Finished {
+                    destination: destination.clone(),
+                    size,
+                    skipped,
+                    extracted,
+                });
+                if self.desktop.is_none() || files::is_directory(self.path()) {
+                    let _ = self.reload();
+                }
+                if destination.parent() == Some(self.path()) {
+                    self.selected = Some(destination.clone());
+                    self.reveal = Some(destination);
+                }
+                Redraw::View
+            }
+            archive::Phase::Cancelled => {
+                self.compress = None;
+                Redraw::View
+            }
+            archive::Phase::Error(error) => {
+                let name = view::basename(job.destination());
+                let extracting = job.extracting();
+                self.compress = Some(CompressDialog::Failed {
+                    name,
+                    error,
+                    extracting,
+                });
+                Redraw::View
+            }
+        }
+    }
+
+    fn on_config_source(&mut self, cx: &mut UpdateCx) -> Redraw {
+        if self.config_watch.changed().unwrap_or(false) && self.config.reload().unwrap_or(false) {
+            self.apply_motion(cx);
+            let show_hidden = self.config.current().show_hidden_files();
+            if self.show_hidden != show_hidden {
+                self.show_hidden = show_hidden;
+                if self.desktop.is_none() || files::is_directory(self.path()) {
+                    let _ = self.reload();
+                }
+            }
+            self.refresh_desktop_programs(true);
+            return Redraw::View;
+        }
+        Redraw::None
+    }
+
+    fn on_watch_source(&mut self) -> Redraw {
+        if let Some(watch) = &mut self.watch {
+            match watch.changed() {
+                Ok(true) => {}
+                Ok(false) => return Redraw::None,
+                Err(e) => {
+                    self.watch = None;
+                    return self.report(Err(e));
+                }
+            }
+        }
+        if self.desktop.is_some() {
+            let exists = files::is_directory(self.path());
+            if self.watching_parent == exists {
+                self.arm_watch();
+            }
+            if !exists {
+                if self.entries.is_empty() {
+                    return Redraw::None;
+                }
+                self.entries.clear();
+                self.selected = None;
+                return Redraw::View;
+            }
+        }
+        let result = self.reload().map(|()| Redraw::View);
+        self.report(result)
+    }
+
+    fn overlay_key(&mut self, key: &KeyEvent, cx: &mut UpdateCx) -> Option<Redraw> {
+        if let Some(prompt) = &self.server {
+            return Some(match key.key {
+                Key::Escape => self.update(Msg::PromptCancel, cx),
+                Key::Enter => self.update(Msg::PromptConfirm, cx),
+                _ => prompt.field().key(key, cx).redraw(),
+            });
+        }
+        if let Some(menu) = &mut self.menu {
+            let event = menu.key(key, self.now, self.motion);
+            let result = self.menu_result(event, cx);
+            return Some(self.report(result));
+        }
+        if let Some(compress) = &mut self.compress {
+            return Some(match compress {
+                CompressDialog::Setup { edit, error, .. } => match key.key {
+                    Key::Escape => {
+                        self.compress = None;
+                        Redraw::View
+                    }
+                    Key::Enter => self.update(Msg::CompressStart, cx),
+                    _ => match edit_key(edit, key) {
+                        EditKey::Edited => {
+                            *error = None;
+                            Redraw::View
+                        }
+                        EditKey::Moved => Redraw::View,
+                        EditKey::Ignored => Redraw::None,
+                    },
+                },
+                CompressDialog::Running { job, .. } => {
+                    if key.key == Key::Escape {
+                        job.cancel();
+                        Redraw::View
+                    } else {
+                        Redraw::None
+                    }
+                }
+                CompressDialog::Finished { .. } | CompressDialog::Failed { .. } => {
+                    if matches!(key.key, Key::Enter | Key::Escape) {
+                        self.compress = None;
+                        Redraw::View
+                    } else {
+                        Redraw::None
+                    }
+                }
+            });
+        }
+        if self.confirm_run.is_some() {
+            let msg = match key.key {
+                Key::Enter => Msg::Run,
+                Key::Escape => Msg::Dismiss,
+                _ => return Some(Redraw::None),
+            };
+            return Some(self.update(msg, cx));
+        }
+        if let Some(rename) = &mut self.rename {
+            let result = match key.key {
+                Key::Escape => {
+                    self.rename = None;
+                    Ok(())
+                }
+                Key::Enter => self.finish_rename(),
+                _ => match edit_key(&mut rename.edit, key) {
+                    EditKey::Edited | EditKey::Moved => Ok(()),
+                    EditKey::Ignored => return Some(Redraw::None),
+                },
+            };
+            return Some(self.report(result.map(|()| Redraw::View)));
+        }
+        None
+    }
+
+    fn move_selection(&mut self, up: bool) -> Redraw {
+        let mut visible = self
+            .entries
+            .iter()
+            .filter(|entry| !self.collapsed[usize::from(!entry.directory)]);
+        let mut previous = None;
+        let mut next = None;
+        for entry in &mut visible {
+            if self.selected.as_ref() == Some(&entry.path) {
+                next = if up {
+                    previous.or(Some(entry))
+                } else {
+                    visible.next().or(Some(entry))
+                };
+                break;
+            }
+            previous = Some(entry);
+        }
+        if let Some(entry) = next.or_else(|| {
+            self.entries
+                .iter()
+                .find(|e| !self.collapsed[usize::from(!e.directory)])
+        }) {
+            self.selected = Some(entry.path.clone());
+            self.reveal = self.selected.clone();
+            return Redraw::View;
+        }
+        Redraw::None
+    }
+
+    fn shortcut(&self, key: &KeyEvent) -> Option<Msg> {
+        let modifiers = key.modifiers;
+        let selected = self.selected.clone();
+        let action = Msg::Action;
+        match (key.key, modifiers.ctrl, modifiers.shift, modifiers.alt) {
+            (Key::Escape, ..) => Some(Msg::Dismiss),
+            (Key::Backspace, false, false, false) if self.desktop.is_none() => {
+                Some(Msg::Go(self.path().parent()?.into()))
+            }
+            (Key::Raw(KEY_T), true, false, false) if self.desktop.is_none() => {
+                Some(Msg::NewTab(None))
+            }
+            (Key::Raw(KEY_W), true, false, false) => Some(Msg::CloseTab(self.active)),
+            (Key::Tab, true, false, false) | (Key::PageDown, true, false, false)
+                if self.desktop.is_none() && self.tabs.len() > 1 =>
+            {
+                Some(Msg::Tab((self.active + 1) % self.tabs.len()))
+            }
+            (Key::Tab, true, true, false) | (Key::PageUp, true, false, false)
+                if self.desktop.is_none() && self.tabs.len() > 1 =>
+            {
+                Some(Msg::Tab(
+                    (self.active + self.tabs.len() - 1) % self.tabs.len(),
+                ))
+            }
+            (Key::Raw(code @ KEY_1..=KEY_9), true, false, false)
+                if self.desktop.is_none() && !self.tabs.is_empty() =>
+            {
+                let target = if code == KEY_9 && self.tabs.len() >= 9 {
+                    self.tabs.len() - 1
+                } else {
+                    (code - KEY_1) as usize
+                };
+                (target < self.tabs.len()).then_some(Msg::Tab(target))
+            }
+            (Key::Raw(KEY_H), true, false, false) => Some(Msg::ShowHidden),
+            (Key::Raw(KEY_N), true, true, false) => Some(Msg::New(NewItem::Folder)),
+            (Key::Raw(KEY_C), true, true, false) => Some(action(Action::CopyPath(
+                selected.unwrap_or_else(|| self.path().into()),
+            ))),
+            (Key::Raw(KEY_C), true, false, false) => Some(action(Action::Copy(selected?))),
+            (Key::Raw(KEY_X), true, false, false) => Some(action(Action::Cut(selected?))),
+            (Key::Raw(KEY_V), true, false, false) => Some(action(Action::Paste)),
+            (Key::Enter, false, false, true) => Some(action(Action::Properties(
+                selected.unwrap_or_else(|| self.path().into()),
+            ))),
+            (Key::Enter, false, false, false) if !self.in_trash() => Some(Msg::Open(selected?)),
+            (Key::Raw(KEY_F2), false, false, false) if !self.in_trash() => {
+                Some(action(Action::Rename(selected?)))
+            }
+            (Key::Delete, false, false, false) if !self.in_trash() => {
+                Some(action(Action::Trash(selected?)))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl App for Lattice {
     /// An inline rename takes composed input and the emoji picker.
     fn text_entry(&self, _surface: SurfaceId) -> Option<crystal_ui::TextEntry> {
-        let (_, edit) = self.rename.as_ref()?;
+        let rename = self.rename.as_ref()?;
         Some(crystal_ui::TextEntry {
             surrounding: Some((
-                edit.text.clone(),
-                edit.selection.end as u32,
-                edit.selection.start as u32,
+                rename.edit.text.clone(),
+                rename.edit.selection.end as u32,
+                rename.edit.selection.start as u32,
             )),
             ..crystal_ui::TextEntry::default()
         })
@@ -1170,7 +1539,7 @@ impl App for Lattice {
         self.drag_accepts_uri = true;
         self.drag_source_actions = source_actions;
         if self.desktop.is_none() {
-            self.drop_target = self.hit_drop_target(point);
+            self.drop_target = Some(self.hit_drop_target(point));
         }
         self.send_drag_acceptance(cx);
         Redraw::View
@@ -1184,7 +1553,7 @@ impl App for Lattice {
         if self.desktop.is_some() {
             return Redraw::None;
         }
-        let next = self.hit_drop_target(point);
+        let next = Some(self.hit_drop_target(point));
         if next != self.drop_target {
             self.drop_target = next;
             Redraw::View
@@ -1220,7 +1589,7 @@ impl App for Lattice {
         let result = if self.desktop.is_some() {
             self.desktop_drop(point, action, &paths)
         } else {
-            let target = target.or_else(|| self.hit_drop_target(point));
+            let target = target.unwrap_or_else(|| self.hit_drop_target(point));
             self.window_drop(target, action, &paths)
         };
         self.report(result.map(|()| Redraw::View))
@@ -1248,7 +1617,7 @@ impl App for Lattice {
         if let Some(fd) = self.thumbs.as_ref().and_then(thumbs::Thumbs::as_fd) {
             sources.push(Source::new(THUMB_SOURCE, fd));
         }
-        sources.push(Source::new(u32::MAX, self.config_watch.as_fd()));
+        sources.push(Source::new(CONFIG_SOURCE, self.config_watch.as_fd()));
         if let Some(CompressDialog::Running { job, .. }) = &self.compress {
             sources.push(Source::new(COMPRESS_SOURCE, job.as_fd()));
         }
@@ -1256,143 +1625,58 @@ impl App for Lattice {
             sources.push(Source::new(LOGO_CACHE_SOURCE, watch.as_fd()));
         }
         if let Some(watch) = &self.watch {
-            sources.push(Source::new(0, watch.as_fd()));
+            sources.push(Source::new(WATCH_SOURCE, watch.as_fd()));
         }
         for (i, (_, fd)) in self.children.iter().enumerate() {
-            sources.push(Source::new(i as u32 + 1, fd.as_fd()));
+            sources.push(Source::new(FIRST_CHILD_SOURCE + i as u32, fd.as_fd()));
         }
         sources
     }
 
     fn on_source(&mut self, id: u32, cx: &mut UpdateCx) -> Redraw {
-        if id == THUMB_SOURCE {
-            return if self.thumbs.as_mut().is_some_and(thumbs::Thumbs::ready) {
-                Redraw::View
-            } else {
-                Redraw::None
-            };
-        }
-        if matches!(
-            id,
-            volumes::BUS_SOURCE | volumes::UEVENT_SOURCE | volumes::JOB_SOURCE
-        ) {
-            let Some(volumes) = &mut self.volumes else {
-                return Redraw::None;
-            };
-            let (changed, result) = volumes.ready(id);
-            if let Some(result) = result {
-                self.volume_done(result);
-                return Redraw::View;
-            }
-            return if changed { Redraw::View } else { Redraw::None };
-        }
-        if id == COMPRESS_SOURCE {
-            if let Some(CompressDialog::Running { job, snapshot }) = &mut self.compress {
-                job.drain();
-                let next = job.snapshot();
-                match next.phase {
-                    archive::Phase::Scanning | archive::Phase::Writing => {
-                        *snapshot = next;
-                        return Redraw::View;
-                    }
-                    archive::Phase::Done { size, skipped } => {
-                        let destination = job.destination().to_path_buf();
-                        let extracted = job.extracting();
-                        self.compress = Some(CompressDialog::Finished {
-                            destination: destination.clone(),
-                            size,
-                            skipped,
-                            extracted,
-                        });
-                        if self.desktop.is_none() || files::is_directory(self.path()) {
-                            let _ = self.reload();
-                        }
-                        if destination.parent() == Some(self.path()) {
-                            self.selected = Some(destination.clone());
-                            self.reveal = Some(destination);
-                        }
-                        return Redraw::View;
-                    }
-                    archive::Phase::Cancelled => {
-                        self.compress = None;
-                        return Redraw::View;
-                    }
-                    archive::Phase::Error(error) => {
-                        let name = view::basename(job.destination());
-                        let extracting = job.extracting();
-                        self.compress = Some(CompressDialog::Failed {
-                            name,
-                            error,
-                            extracting,
-                        });
-                        return Redraw::View;
-                    }
+        match id {
+            THUMB_SOURCE => {
+                if self.thumbs.as_mut().is_some_and(thumbs::Thumbs::ready) {
+                    Redraw::View
+                } else {
+                    Redraw::None
                 }
             }
-            return Redraw::None;
-        }
-        if id == LOGO_CACHE_SOURCE {
-            if let Some(watch) = self.desktop.as_mut().and_then(|d| d.logo_watch.as_mut())
-                && watch.changed().unwrap_or(false)
-            {
-                self.refresh_desktop_programs(true);
-                return Redraw::View;
-            }
-            return Redraw::None;
-        }
-        if id == u32::MAX {
-            if self.config_watch.changed().unwrap_or(false) && self.config.reload().unwrap_or(false)
-            {
-                self.apply_motion(cx);
-                let show_hidden = self.config.current().show_hidden_files();
-                if self.show_hidden != show_hidden {
-                    self.show_hidden = show_hidden;
-                    if self.desktop.is_none() || files::is_directory(self.path()) {
-                        let _ = self.reload();
-                    }
-                }
-                self.refresh_desktop_programs(true);
-                return Redraw::View;
-            }
-            return Redraw::None;
-        }
-        if id != 0 {
-            // Several descriptors can be returned in the same poll batch.
-            self.children
-                .retain_mut(|(child, _)| !matches!(child.try_wait(), Ok(Some(_))));
-            return Redraw::None;
-        }
-        if let Some(watch) = &mut self.watch {
-            match watch.changed() {
-                Ok(true) => {}
-                Ok(false) => return Redraw::None,
-                Err(e) => {
-                    self.watch = None;
-                    return self.report(Err(e));
-                }
-            }
-        }
-        if self.desktop.is_some() {
-            let exists = files::is_directory(self.path());
-            if self.watching_parent == exists {
-                self.arm_watch();
-            }
-            if !exists {
-                if self.entries.is_empty() {
+            volumes::BUS_SOURCE | volumes::UEVENT_SOURCE | volumes::JOB_SOURCE => {
+                let Some(volumes) = &mut self.volumes else {
                     return Redraw::None;
+                };
+                let (changed, result) = volumes.ready(id);
+                if let Some(result) = result {
+                    self.volume_done(result);
+                    return Redraw::View;
                 }
-                self.entries.clear();
-                self.selected = None;
-                return Redraw::View;
+                if changed { Redraw::View } else { Redraw::None }
+            }
+            COMPRESS_SOURCE => self.on_compress_source(),
+            LOGO_CACHE_SOURCE => {
+                if let Some(watch) = self.desktop.as_mut().and_then(|d| d.logo_watch.as_mut())
+                    && watch.changed().unwrap_or(false)
+                {
+                    self.refresh_desktop_programs(true);
+                    return Redraw::View;
+                }
+                Redraw::None
+            }
+            CONFIG_SOURCE => self.on_config_source(cx),
+            WATCH_SOURCE => self.on_watch_source(),
+            _ => {
+                // Several descriptors can be returned in the same poll batch.
+                self.children
+                    .retain_mut(|(child, _)| !matches!(child.try_wait(), Ok(Some(_))));
+                Redraw::None
             }
         }
-        let result = self.reload().map(|()| Redraw::View);
-        self.report(result)
     }
 
     fn on_protocol(&mut self, opcode: u16, body: &[u8], cx: &mut UpdateCx) -> Redraw {
         if self.desktop.is_some() {
-            if opcode == 2 {
+            if opcode == desktop::SHELL_EVT_STATE {
                 let result = self.desktop_state(body, cx);
                 return self.report(result);
             }
@@ -1434,195 +1718,13 @@ impl App for Lattice {
             return None;
         }
         self.now = Instant::now();
-        if let Some(prompt) = &self.server {
-            return Some(match key.key {
-                Key::Escape => self.update(Msg::PromptCancel, cx),
-                Key::Enter => self.update(Msg::PromptConfirm, cx),
-                _ => prompt.field().key(key, cx).redraw(),
-            });
-        }
-        if let Some(menu) = &mut self.menu {
-            let event = menu.key(key, self.now, self.motion);
-            let result = self.menu_result(event, cx);
-            return Some(self.report(result));
-        }
-        if let Some(compress) = &mut self.compress {
-            match compress {
-                CompressDialog::Setup { edit, error, .. } => {
-                    match key.key {
-                        Key::Escape => {
-                            self.compress = None;
-                            return Some(Redraw::View);
-                        }
-                        Key::Enter => return Some(self.update(Msg::CompressStart, cx)),
-                        Key::Delete => {
-                            edit.delete();
-                            *error = None;
-                        }
-                        Key::Left | Key::Right | Key::Home | Key::End => {
-                            edit.move_caret(
-                                matches!(key.key, Key::Right | Key::End),
-                                matches!(key.key, Key::Home | Key::End),
-                            );
-                        }
-                        Key::Backspace => {
-                            edit.backspace();
-                            *error = None;
-                        }
-                        _ => {
-                            if let Some(ch) = key.text {
-                                if edit.text.len() - edit.selection.len() + ch.len_utf8() <= 255 {
-                                    edit.insert(ch);
-                                    *error = None;
-                                }
-                            } else {
-                                return Some(Redraw::None);
-                            }
-                        }
-                    }
-                    return Some(Redraw::View);
-                }
-                CompressDialog::Running { job, .. } => {
-                    if key.key == Key::Escape {
-                        job.cancel();
-                        return Some(Redraw::View);
-                    }
-                    return Some(Redraw::None);
-                }
-                CompressDialog::Finished { .. } | CompressDialog::Failed { .. } => {
-                    if matches!(key.key, Key::Enter | Key::Escape) {
-                        self.compress = None;
-                        return Some(Redraw::View);
-                    }
-                    return Some(Redraw::None);
-                }
-            }
-        }
-        if self.confirm_run.is_some() {
-            let msg = match key.key {
-                Key::Enter => Msg::Run,
-                Key::Escape => Msg::Dismiss,
-                _ => return Some(Redraw::None),
-            };
-            return Some(self.update(msg, cx));
-        }
-        if let Some((_, edit)) = &mut self.rename {
-            let result = match key.key {
-                Key::Escape => {
-                    self.rename = None;
-                    Ok(())
-                }
-                Key::Enter => self.finish_rename(),
-                Key::Delete => {
-                    edit.delete();
-                    Ok(())
-                }
-                Key::Left | Key::Right | Key::Home | Key::End => {
-                    edit.move_caret(
-                        matches!(key.key, Key::Right | Key::End),
-                        matches!(key.key, Key::Home | Key::End),
-                    );
-                    Ok(())
-                }
-                Key::Backspace => {
-                    edit.backspace();
-                    Ok(())
-                }
-                _ => {
-                    if let Some(ch) = key.text {
-                        if edit.text.len() - edit.selection.len() + ch.len_utf8() <= 255 {
-                            edit.insert(ch);
-                        }
-                    } else {
-                        return Some(Redraw::None);
-                    }
-                    Ok(())
-                }
-            };
-            return Some(self.report(result.map(|()| Redraw::View)));
+        if let Some(redraw) = self.overlay_key(key, cx) {
+            return Some(redraw);
         }
         if !modifiers.ctrl && !modifiers.alt && matches!(key.key, Key::Up | Key::Down) {
-            let mut visible = self
-                .entries
-                .iter()
-                .filter(|entry| !self.collapsed[usize::from(!entry.directory)]);
-            let mut previous = None;
-            let mut next = None;
-            for entry in &mut visible {
-                if self.selected.as_ref() == Some(&entry.path) {
-                    next = if key.key == Key::Up {
-                        previous.or(Some(entry))
-                    } else {
-                        visible.next().or(Some(entry))
-                    };
-                    break;
-                }
-                previous = Some(entry);
-            }
-            if let Some(entry) = next.or_else(|| {
-                self.entries
-                    .iter()
-                    .find(|e| !self.collapsed[usize::from(!e.directory)])
-            }) {
-                self.selected = Some(entry.path.clone());
-                self.reveal = self.selected.clone();
-                return Some(Redraw::View);
-            }
-            return Some(Redraw::None);
+            return Some(self.move_selection(key.key == Key::Up));
         }
-        let selected = self.selected.clone();
-        let action = Msg::Action;
-        let msg = match (key.key, modifiers.ctrl, modifiers.shift, modifiers.alt) {
-            (Key::Escape, ..) => Msg::Dismiss,
-            (Key::Backspace, false, false, false) if self.desktop.is_none() => {
-                Msg::Go(self.path().parent()?.into())
-            }
-            (Key::Raw(20), true, false, false) if self.desktop.is_none() => Msg::NewTab(None),
-            (Key::Raw(17), true, false, false) => Msg::CloseTab(self.active),
-            (Key::Tab, true, false, false) | (Key::PageDown, true, false, false)
-                if self.desktop.is_none() && self.tabs.len() > 1 =>
-            {
-                Msg::Tab((self.active + 1) % self.tabs.len())
-            }
-            (Key::Tab, true, true, false) | (Key::PageUp, true, false, false)
-                if self.desktop.is_none() && self.tabs.len() > 1 =>
-            {
-                Msg::Tab((self.active + self.tabs.len() - 1) % self.tabs.len())
-            }
-            (Key::Raw(code @ 2..=10), true, false, false)
-                if self.desktop.is_none() && !self.tabs.is_empty() =>
-            {
-                let target = if code == 10 && self.tabs.len() >= 9 {
-                    self.tabs.len() - 1
-                } else {
-                    (code - 2) as usize
-                };
-                if target < self.tabs.len() {
-                    Msg::Tab(target)
-                } else {
-                    return Some(Redraw::None);
-                }
-            }
-            (Key::Raw(35), true, false, false) => Msg::ShowHidden,
-            (Key::Raw(49), true, true, false) => Msg::New(true),
-            (Key::Raw(46), true, true, false) => action(Action::CopyPath(
-                selected.unwrap_or_else(|| self.path().into()),
-            )),
-            (Key::Raw(46), true, false, false) => action(Action::Cut(selected?, false)),
-            (Key::Raw(45), true, false, false) => action(Action::Cut(selected?, true)),
-            (Key::Raw(47), true, false, false) => action(Action::Paste),
-            (Key::Enter, false, false, true) => action(Action::Properties(
-                selected.unwrap_or_else(|| self.path().into()),
-            )),
-            (Key::Enter, false, false, false) if !self.in_trash() => Msg::Open(selected?),
-            (Key::Raw(60), false, false, false) if !self.in_trash() => {
-                action(Action::Rename(selected?))
-            }
-            (Key::Delete, false, false, false) if !self.in_trash() => {
-                action(Action::Trash(selected?))
-            }
-            _ => return None,
-        };
+        let msg = self.shortcut(key)?;
         Some(self.update(msg, cx))
     }
 }
@@ -1642,9 +1744,10 @@ impl Drop for Lattice {
 fn main() -> io::Result<()> {
     // Surface buffers are large; give them back to the system when freed.
     let _ = crystal_sys::process::return_large_allocations();
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir()?);
+    let home = match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home),
+        None => std::env::current_dir()?,
+    };
     let trash = data_home()?.join("Trash/files");
     fs::create_dir_all(&trash)?;
     let mut initial = None;
@@ -1699,8 +1802,8 @@ fn main() -> io::Result<()> {
         hovered_tab: None,
         entries: Vec::new(),
         selected: None,
-        grid: true,
-        sort_date: false,
+        layout: Layout::Grid,
+        sort_by: SortBy::Name,
         show_hidden: config.current().show_hidden_files(),
         collapsed: [false; 2],
         watch: None,
@@ -1727,7 +1830,7 @@ fn main() -> io::Result<()> {
         status: None,
         children: Vec::new(),
         open_menu,
-        desktop: desktop.then(desktop::Desktop::default),
+        desktop: desktop.then(desktop::Desktop::new),
         config,
         config_watch,
         volumes: (!desktop).then(volumes::Volumes::open),
@@ -1777,8 +1880,8 @@ mod tests {
             hovered_tab: None,
             entries: Vec::new(),
             selected: None,
-            grid: true,
-            sort_date: false,
+            layout: Layout::Grid,
+            sort_by: SortBy::Name,
             show_hidden: false,
             collapsed: [false; 2],
             watch: None,

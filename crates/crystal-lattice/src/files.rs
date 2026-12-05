@@ -5,19 +5,34 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
-pub struct Entry {
-    pub name: String,
-    pub path: PathBuf,
-    pub directory: bool,
-    pub size: u64,
-    pub modified: SystemTime,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) directory: bool,
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
 }
 
-pub fn is_directory(path: &Path) -> bool {
+pub(crate) fn is_directory(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-pub fn validate_filename(name: &str) -> io::Result<()> {
+/// Finds an executable program by path or on `PATH`.
+pub(crate) fn which(program: &str) -> Option<PathBuf> {
+    let is_exec = |candidate: &Path| {
+        fs::metadata(candidate).is_ok_and(|meta| meta.is_file() && fs::is_executable(&meta))
+    };
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return is_exec(&path).then_some(path);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_exec(candidate))
+}
+
+pub(crate) fn validate_filename(name: &str) -> io::Result<()> {
     let mut components = Path::new(name).components();
     if name.is_empty()
         || name.contains(['/', '\0'])
@@ -32,7 +47,7 @@ pub fn validate_filename(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
     let destination_parent = destination
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "move has no destination"))?;
@@ -58,7 +73,7 @@ pub fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-pub fn remove_path(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
         fs::remove_dir_all(path)
     } else {
@@ -66,7 +81,7 @@ pub fn remove_path(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn unique_destination(directory: &Path, name: &std::ffi::OsStr) -> PathBuf {
+pub(crate) fn unique_destination(directory: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let direct = directory.join(name);
     if fs::symlink_metadata(&direct).is_err() {
         return direct;
@@ -87,7 +102,19 @@ pub fn unique_destination(directory: &Path, name: &std::ffi::OsStr) -> PathBuf {
     unreachable!()
 }
 
-pub fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
+fn copy_dir_entries(source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        copy_path(
+            &entry.path(),
+            &destination.join(entry.file_name()),
+            depth + 1,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -102,17 +129,7 @@ pub fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::Result<
     }
     if metadata.is_dir() {
         fs::create_dir(destination)?;
-        let result: io::Result<()> = (|| {
-            for entry in fs::read_dir(source)? {
-                let entry = entry?;
-                copy_path(
-                    &entry.path(),
-                    &destination.join(entry.file_name()),
-                    depth + 1,
-                )?;
-            }
-            Ok(())
-        })();
+        let result = copy_dir_entries(source, destination, depth);
         if result.is_err() {
             let _ = fs::remove_dir_all(destination);
         }
@@ -140,7 +157,7 @@ pub fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::Result<
     Ok(())
 }
 
-pub fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+pub(crate) fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = fs::read_dir(path)?
         .filter_map(Result::ok)
         .filter_map(|entry| {
@@ -165,7 +182,7 @@ pub fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub fn data_home() -> io::Result<PathBuf> {
+pub(crate) fn data_home() -> io::Result<PathBuf> {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
@@ -173,7 +190,7 @@ pub fn data_home() -> io::Result<PathBuf> {
     Ok(data_home)
 }
 
-pub fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> {
+pub(crate) fn move_to_trash_at(path: &Path, data_home: &Path) -> io::Result<()> {
     let trash = data_home.join("Trash");
     let files = trash.join("files");
     let info = trash.join("info");
@@ -293,7 +310,7 @@ pub fn directory_size(path: &Path) -> u64 {
     walk(path, 0)
 }
 
-pub fn format_size(size: u64) -> String {
+pub(crate) fn format_size(size: u64) -> String {
     if size >= 1024 * 1024 * 1024 {
         format!("{} GB", size / (1024 * 1024 * 1024))
     } else if size >= 1024 * 1024 {
@@ -305,14 +322,14 @@ pub fn format_size(size: u64) -> String {
     }
 }
 
-pub fn trash_info(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn trash_info(path: &Path) -> io::Result<PathBuf> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let mut info = name.to_os_string();
     info.push(".trashinfo");
     Ok(data_home()?.join("Trash/info").join(info))
 }
 
-pub fn original_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn original_path(path: &Path) -> io::Result<PathBuf> {
     decode_origin(&fs::read_to_string(trash_info(path)?)?)
 }
 

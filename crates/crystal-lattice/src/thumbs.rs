@@ -110,24 +110,14 @@ fn cache_home() -> Option<PathBuf> {
         .map(|cache| cache.join("thumbnails"))
 }
 
-// CRC-32 (ISO-HDLC) for PNG chunks.
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    let mut crc = super::flate::Crc::default();
+    crc.update(data);
+    crc.value()
 }
 
 /// Inserts `tEXt` chunks right after the PNG's `IHDR`.
-pub fn with_text(png: &[u8], texts: &[(&str, &str)]) -> Option<Vec<u8>> {
+pub(crate) fn with_text(png: &[u8], texts: &[(&str, &str)]) -> Option<Vec<u8>> {
     // Signature (8) + IHDR chunk (4 + 4 + 13 + 4).
     const AFTER_IHDR: usize = 33;
     if png.len() < AFTER_IHDR || &png[12..16] != b"IHDR" {
@@ -212,7 +202,7 @@ pub fn parse_thumbnailer(text: &str) -> Option<Thumbnailer> {
         }
     }
     if let Some(program) = try_exec
-        && which(&program).is_none()
+        && super::files::which(&program).is_none()
     {
         return None;
     }
@@ -220,16 +210,6 @@ pub fn parse_thumbnailer(text: &str) -> Option<Thumbnailer> {
         exec: exec?,
         mime_types: mime,
     })
-}
-
-fn which(program: &str) -> Option<PathBuf> {
-    if program.contains('/') {
-        return Path::new(program).is_file().then(|| PathBuf::from(program));
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
 }
 
 fn load_thumbnailers() -> Vec<Thumbnailer> {
@@ -343,6 +323,7 @@ fn run_thumbnailer(args: &[String], cancel: &AtomicBool) -> bool {
 
 struct Shared {
     done: Vec<(PathBuf, Option<Arc<Thumbnail>>)>,
+    finished: bool,
 }
 
 /// Makes or finds one thumbnail; `None` when there is none to show.
@@ -469,9 +450,12 @@ impl Default for Thumbs {
         Self {
             folder: PathBuf::new(),
             decoded: HashMap::new(),
-            missing: Default::default(),
+            missing: std::collections::HashSet::default(),
             waker: None,
-            shared: Arc::new(Mutex::new(Shared { done: Vec::new() })),
+            shared: Arc::new(Mutex::new(Shared {
+                done: Vec::new(),
+                finished: false,
+            })),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -553,6 +537,9 @@ impl Thumbs {
         let Ok(waker) = Waker::new().map(Arc::new) else {
             return;
         };
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.finished = false;
+        }
         let (shared, cancel, waker_bg) = (
             Arc::clone(&self.shared),
             Arc::clone(&self.cancel),
@@ -573,9 +560,8 @@ impl Thumbs {
                     }
                     waker_bg.wake();
                 }
-                // An empty entry tells the UI the worker finished.
                 if let Ok(mut shared) = shared.lock() {
-                    shared.done.push((PathBuf::new(), None));
+                    shared.finished = true;
                 }
                 waker_bg.wake();
             });
@@ -584,26 +570,30 @@ impl Thumbs {
         }
     }
 
-    pub fn as_fd(&self) -> Option<BorrowedFd<'_>> {
+    pub(crate) fn as_fd(&self) -> Option<BorrowedFd<'_>> {
         self.waker.as_ref().map(|waker| waker.as_fd())
     }
 
     /// Takes finished thumbnails; returns whether any arrived.
-    pub fn ready(&mut self) -> bool {
+    pub(crate) fn ready(&mut self) -> bool {
         if let Some(waker) = &self.waker {
             let _ = waker.drain();
         }
-        let done = self
+        let (done, finished) = self
             .shared
             .lock()
-            .map(|mut shared| std::mem::take(&mut shared.done))
-            .unwrap_or_default();
+            .map(|mut shared| {
+                (
+                    std::mem::take(&mut shared.done),
+                    std::mem::take(&mut shared.finished),
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), true));
+        if finished {
+            self.waker = None;
+        }
         let mut changed = false;
         for (path, thumb) in done {
-            if path.as_os_str().is_empty() {
-                self.waker = None;
-                continue;
-            }
             match thumb {
                 Some(thumb) if self.decoded.len() < MAX_DECODED => {
                     self.decoded.insert(path, thumb);
@@ -617,7 +607,7 @@ impl Thumbs {
         changed
     }
 
-    pub fn get(&self, path: &Path) -> Option<&Arc<Thumbnail>> {
+    pub(crate) fn get(&self, path: &Path) -> Option<&Arc<Thumbnail>> {
         self.decoded.get(path)
     }
 }

@@ -1,4 +1,4 @@
-use super::{Action, Lattice, Msg, Target, view::basename};
+use super::{Action, Lattice, Layout, Msg, NewItem, SortBy, Target, view::basename};
 use crystal_ui::{
     icon::IconName as I,
     widgets::{MenuAction, MenuItem, MenuSpec},
@@ -17,11 +17,12 @@ fn submenu(label: &str, glyph: I, items: Vec<MenuItem<Msg>>) -> MenuItem<Msg> {
 }
 
 impl Lattice {
-    pub fn menu_spec(&self, target: Target) -> MenuSpec<Msg> {
-        use Action::*;
+    pub(crate) fn menu_spec(&self, target: Target) -> MenuSpec<Msg> {
         let action = Msg::Action;
-        if self.desktop.is_some() && target == Target::Background {
-            return self.desktop_menu();
+        if let Some(desk) = self.desktop.as_ref()
+            && target == Target::Background
+        {
+            return self.desktop_menu(desk);
         }
         let shortcut = matches!(target, Target::Shortcut(_));
         match target {
@@ -30,16 +31,20 @@ impl Lattice {
                 let properties = row(
                     "Properties",
                     I::CircleInfo,
-                    action(Properties(path.clone())),
+                    action(Action::Properties(path.clone())),
                 );
                 let icon = self.small_glyph(&path, directory);
                 if self.in_trash() {
                     return MenuSpec::new(vec![
-                        row("Restore", I::RotateLeft, action(Restore(path.clone()))),
+                        row(
+                            "Restore",
+                            I::RotateLeft,
+                            action(Action::Restore(path.clone())),
+                        ),
                         MenuAction::new(
                             "Delete forever",
                             Some(I::TrashCan),
-                            action(Delete(path.clone())),
+                            action(Action::Delete(path.clone())),
                         )
                         .destructive()
                         .into(),
@@ -47,12 +52,12 @@ impl Lattice {
                     ])
                     .with_header(basename(&path), icon);
                 }
-                let mut rows = vec![row("Open", icon, action(Open(path.clone())))];
+                let mut rows = vec![row("Open", icon, action(Action::Open(path.clone())))];
                 if directory {
                     rows.extend([row(
                         "Open in new window",
                         I::WindowRestore,
-                        action(Launch("crystal-lattice", path.clone())),
+                        action(Action::Launch("crystal-lattice", path.clone())),
                     )]);
                     if self.desktop.is_none() {
                         rows.push(row(
@@ -76,38 +81,42 @@ impl Lattice {
                     open_with.push(row(
                         "Opal",
                         I::Image,
-                        action(Launch("crystal-opal", path.clone())),
+                        action(Action::Launch("crystal-opal", path.clone())),
                     ));
                 }
                 open_with.push(if directory {
                     row(
                         "Lattice",
                         I::Folder,
-                        action(Launch("crystal-lattice", path.clone())),
+                        action(Action::Launch("crystal-lattice", path.clone())),
                     )
                 } else {
                     row(
                         "Beryl",
                         I::PenToSquare,
-                        action(Launch("crystal-beryl", path.clone())),
+                        action(Action::Launch("crystal-beryl", path.clone())),
                     )
                 });
                 open_with.push(row(
                     "Onyx",
                     I::Terminal,
-                    action(Launch("crystal-onyx", path.clone())),
+                    action(Action::Launch("crystal-onyx", path.clone())),
                 ));
                 rows.push(submenu("Open with", I::Folder, open_with));
                 if !directory && super::archive::kind_of(&path).is_some() {
                     rows.push(row(
                         "Extract here",
                         I::FileZipper,
-                        action(Extract(path.clone())),
+                        action(Action::Extract(path.clone())),
                     ));
                 }
                 rows.extend([
-                    row("Compress…", I::FileZipper, action(Zip(path.clone()))),
-                    row("Copy path", I::Link, action(CopyPath(path.clone()))),
+                    row(
+                        "Compress…",
+                        I::FileZipper,
+                        action(Action::Zip(path.clone())),
+                    ),
+                    row("Copy path", I::Link, action(Action::CopyPath(path.clone()))),
                 ]);
                 if directory {
                     let label = if self.pins.contains(&path) {
@@ -115,7 +124,7 @@ impl Lattice {
                     } else {
                         "Add to Places"
                     };
-                    rows.push(row(label, I::Star, action(Pin(path.clone()))));
+                    rows.push(row(label, I::Star, action(Action::Pin(path.clone()))));
                 } else if self.taskbar_pinned(&path)
                     || crystal_ui::runner::find(self.config.current(), &path).is_some()
                 {
@@ -124,18 +133,26 @@ impl Lattice {
                     } else {
                         "Pin to taskbar"
                     };
-                    rows.push(row(label, I::Star, action(PinTaskbar(path.clone()))));
+                    rows.push(row(
+                        label,
+                        I::Star,
+                        action(Action::PinTaskbar(path.clone())),
+                    ));
                 }
                 rows.push(properties);
                 let mut spec = MenuSpec::new(rows).with_header(basename(&path), icon);
                 spec.strip = vec![
-                    MenuAction::new("Cut", Some(I::Scissors), action(Cut(path.clone(), true)))
+                    MenuAction::new("Cut", Some(I::Scissors), action(Action::Cut(path.clone())))
                         .with_shortcut("Ctrl+X"),
-                    MenuAction::new("Copy", Some(I::Copy), action(Cut(path.clone(), false)))
+                    MenuAction::new("Copy", Some(I::Copy), action(Action::Copy(path.clone())))
                         .with_shortcut("Ctrl+C"),
-                    MenuAction::new("Rename", Some(I::PenToSquare), action(Rename(path.clone())))
-                        .with_shortcut("F2"),
-                    MenuAction::new("Delete", Some(I::TrashCan), action(Trash(path)))
+                    MenuAction::new(
+                        "Rename",
+                        Some(I::PenToSquare),
+                        action(Action::Rename(path.clone())),
+                    )
+                    .with_shortcut("F2"),
+                    MenuAction::new("Delete", Some(I::TrashCan), action(Action::Trash(path)))
                         .with_shortcut("Delete")
                         .destructive(),
                 ];
@@ -158,7 +175,7 @@ impl Lattice {
                     row(
                         "Open in new window",
                         I::WindowRestore,
-                        action(Launch("crystal-lattice", path.clone())),
+                        action(Action::Launch("crystal-lattice", path.clone())),
                     ),
                 ];
                 if !shortcut && self.desktop.is_none() {
@@ -172,7 +189,7 @@ impl Lattice {
                     rows.push(row(
                         "Remove from Places",
                         I::Star,
-                        action(Pin(path.clone())),
+                        action(Action::Pin(path.clone())),
                     ));
                 }
                 if path == self.trash {
@@ -181,7 +198,7 @@ impl Lattice {
                 rows.push(row(
                     "Properties",
                     I::CircleInfo,
-                    action(Properties(path.clone())),
+                    action(Action::Properties(path.clone())),
                 ));
                 MenuSpec::new(rows).with_header(self.place_name(&path), I::Folder)
             }
@@ -189,16 +206,16 @@ impl Lattice {
                 let mut paste = MenuAction::new(
                     self.clipboard.as_ref().map_or_else(
                         || "Paste".into(),
-                        |(path, _)| format!("Paste “{}”", basename(path)),
+                        |clip| format!("Paste “{}”", basename(&clip.path)),
                     ),
                     Some(I::Paste),
-                    action(Paste),
+                    action(Action::Paste),
                 )
                 .with_shortcut("Ctrl+V");
                 paste.disabled = self.clipboard.is_none() || self.in_trash();
                 let mut new = vec![
-                    row("Folder", I::FolderPlus, Msg::New(true)),
-                    row("Text file", I::FileCirclePlus, Msg::New(false)),
+                    row("Folder", I::FolderPlus, Msg::New(NewItem::Folder)),
+                    row("Text file", I::FileCirclePlus, Msg::New(NewItem::TextFile)),
                 ];
                 if self.in_trash() {
                     for item in &mut new {
@@ -211,14 +228,24 @@ impl Lattice {
                     submenu(
                         "View",
                         I::TableCellsLarge,
-                        view_items(self.grid, self.show_hidden),
+                        view_items(self.layout, self.show_hidden),
                     ),
                     submenu(
                         "Sort by",
                         I::ArrowDownAZ,
                         vec![
-                            checked("Name", I::ArrowDownAZ, Msg::Sort(false), !self.sort_date),
-                            checked("Date modified", I::Clock, Msg::Sort(true), self.sort_date),
+                            checked(
+                                "Name",
+                                I::ArrowDownAZ,
+                                Msg::Sort(SortBy::Name),
+                                self.sort_by == SortBy::Name,
+                            ),
+                            checked(
+                                "Date modified",
+                                I::Clock,
+                                Msg::Sort(SortBy::Modified),
+                                self.sort_by == SortBy::Modified,
+                            ),
                         ],
                     ),
                     submenu("New", I::Plus, new),
@@ -231,12 +258,12 @@ impl Lattice {
                     row(
                         "Open terminal here",
                         I::Terminal,
-                        action(Launch("crystal-onyx", self.path().into())),
+                        action(Action::Launch("crystal-onyx", self.path().into())),
                     ),
                     row(
                         "Properties",
                         I::CircleInfo,
-                        action(Properties(self.path().into())),
+                        action(Action::Properties(self.path().into())),
                     ),
                 ]);
                 MenuSpec::new(rows)
@@ -268,27 +295,52 @@ fn show_hidden_item(shown: bool) -> MenuItem<Msg> {
     item.into()
 }
 
-fn view_items(grid: bool, show_hidden: bool) -> Vec<MenuItem<Msg>> {
+fn view_items(layout: Layout, show_hidden: bool) -> Vec<MenuItem<Msg>> {
     vec![
-        checked("Grid", I::Grip, Msg::Grid(true), grid),
-        checked("List", I::List, Msg::Grid(false), !grid),
+        checked(
+            "Grid",
+            I::Grip,
+            Msg::Layout(Layout::Grid),
+            layout == Layout::Grid,
+        ),
+        checked(
+            "List",
+            I::List,
+            Msg::Layout(Layout::List),
+            layout == Layout::List,
+        ),
         MenuItem::Separator,
         show_hidden_item(show_hidden),
     ]
 }
 
 fn desktop_view_items(
-    icon_size: u32,
+    icon_size: super::desktop::IconSize,
     shown: bool,
     snap: bool,
     show_hidden: bool,
 ) -> Vec<MenuItem<Msg>> {
-    use super::desktop::Action as D;
+    use super::desktop::{Action as D, IconSize};
     let desk = Msg::Desktop;
     vec![
-        checked("Large icons", I::Grip, desk(D::Size(2)), icon_size == 2),
-        checked("Medium icons", I::Grip, desk(D::Size(1)), icon_size == 1),
-        checked("Small icons", I::Grip, desk(D::Size(0)), icon_size == 0),
+        checked(
+            "Large icons",
+            I::Grip,
+            desk(D::Size(IconSize::Large)),
+            icon_size == IconSize::Large,
+        ),
+        checked(
+            "Medium icons",
+            I::Grip,
+            desk(D::Size(IconSize::Medium)),
+            icon_size == IconSize::Medium,
+        ),
+        checked(
+            "Small icons",
+            I::Grip,
+            desk(D::Size(IconSize::Small)),
+            icon_size == IconSize::Small,
+        ),
         MenuItem::Separator,
         checked("Show desktop icons", I::Eye, desk(D::Show), shown),
         checked("Snap to grid", I::Grip, desk(D::Snap), snap),
@@ -297,15 +349,16 @@ fn desktop_view_items(
 }
 
 impl Lattice {
-    fn desktop_menu(&self) -> MenuSpec<Msg> {
+    fn desktop_menu(&self, desktop: &super::desktop::Desktop) -> MenuSpec<Msg> {
         use super::desktop::Action as D;
-        let (layout, icon_size, shown, snap) = self.desktop_layout();
+        let layout = desktop.layout;
+        let snap = self.config.current().desktop_snap_to_grid;
         let desk = Msg::Desktop;
         let action = Msg::Action;
         let mut paste = MenuAction::new(
             self.clipboard.as_ref().map_or_else(
                 || "Paste".into(),
-                |(path, _)| format!("Paste “{}”", basename(path)),
+                |clip| format!("Paste “{}”", basename(&clip.path)),
             ),
             Some(I::Paste),
             action(Action::Paste),
@@ -315,22 +368,32 @@ impl Lattice {
             submenu(
                 "View",
                 I::TableCellsLarge,
-                desktop_view_items(icon_size, shown, snap, self.show_hidden),
+                desktop_view_items(desktop.size, desktop.shown, snap, self.show_hidden),
             ),
             submenu(
                 "Sort by",
                 I::ArrowDownAZ,
                 vec![
-                    checked("Name", I::ArrowDownAZ, Msg::Sort(false), !self.sort_date),
-                    checked("Date modified", I::Clock, Msg::Sort(true), self.sort_date),
+                    checked(
+                        "Name",
+                        I::ArrowDownAZ,
+                        Msg::Sort(SortBy::Name),
+                        self.sort_by == SortBy::Name,
+                    ),
+                    checked(
+                        "Date modified",
+                        I::Clock,
+                        Msg::Sort(SortBy::Modified),
+                        self.sort_by == SortBy::Modified,
+                    ),
                 ],
             ),
             submenu(
                 "New",
                 I::Plus,
                 vec![
-                    row("Folder", I::FolderPlus, Msg::New(true)),
-                    row("Text file", I::FileCirclePlus, Msg::New(false)),
+                    row("Folder", I::FolderPlus, Msg::New(NewItem::Folder)),
+                    row("Text file", I::FileCirclePlus, Msg::New(NewItem::TextFile)),
                 ],
             ),
             paste.into(),
@@ -381,16 +444,16 @@ mod tests {
 
     #[test]
     fn view_menus_include_show_hidden_files_toggle() {
-        let hidden_off = view_items(true, false);
+        let hidden_off = view_items(Layout::Grid, false);
         let item = find_hidden(&hidden_off);
         assert!(!item.checked);
         assert_eq!(item.shortcut.as_deref(), Some("Ctrl+H"));
         assert_eq!(item.msg, Msg::ShowHidden);
 
-        let hidden_on = view_items(false, true);
+        let hidden_on = view_items(Layout::List, true);
         assert!(find_hidden(&hidden_on).checked);
 
-        let desktop_on = desktop_view_items(1, true, false, true);
+        let desktop_on = desktop_view_items(crate::desktop::IconSize::Medium, true, false, true);
         let desktop_item = find_hidden(&desktop_on);
         assert!(desktop_item.checked);
         assert_eq!(desktop_item.msg, Msg::ShowHidden);

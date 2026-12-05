@@ -1,4 +1,4 @@
-use super::{Lattice, Msg, Target, files, view};
+use super::{ClipOp, Lattice, Msg, Target, files, view};
 use crystal_sys::{fd::RawFd, fs, watch::DirectoryWatcher};
 use crystal_ui::{
     Breakpoint, Redraw, RunOptions, SurfaceId, SurfaceRoleSpec, SurfaceSpec, UpdateCx, ViewCx,
@@ -17,9 +17,47 @@ use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::SystemTime};
 
 const ROLE_DESKTOP: u32 = 1;
 const SET_LAYOUT_MODE: u16 = 13;
+/// Shell event opcode for desktop state updates (`crystal_comp::inner::SHELL_EVT_STATE`).
+pub(super) const SHELL_EVT_STATE: u16 = 2;
+/// Shell event opcode for wallpaper luminance grids (`crystal_comp::inner::SHELL_EVT_WALLPAPER_LUMA`).
 pub(super) const SHELL_EVT_WALLPAPER_LUMA: u16 = 9;
+/// Leading header words in `SHELL_EVT_STATE` before output dimensions.
+const STATE_LEADING_WORDS: usize = 4;
 const PHONE_APP: u32 = 1;
 const MAX_PLACEMENTS: usize = 1024;
+const TASKBAR_CLEARANCE: f32 = 56.0;
+const DRAG_THRESHOLD: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum IconSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl IconSize {
+    pub(super) const fn cell(self) -> f32 {
+        match self {
+            Self::Small => 76.0,
+            Self::Medium => 96.0,
+            Self::Large => 120.0,
+        }
+    }
+}
+
+struct Gesture {
+    origin: Point,
+    end: Point,
+    item: Option<PathBuf>,
+}
+
+/// Desktop icon drag that transitioned into a Wayland cross-app drag.
+struct IconDrag {
+    origin: Point,
+    item_at: Point,
+    path: PathBuf,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WallpaperLuma {
@@ -81,24 +119,23 @@ struct ProgramInfo {
 }
 
 pub(super) struct Desktop {
-    size: u32,
-    shown: bool,
-    layout: u32,
+    pub(super) size: IconSize,
+    pub(super) shown: bool,
+    pub(super) layout: u32,
     phone: u32,
     output: (u32, u32),
     positions: HashMap<PathBuf, Point>,
     selection: Vec<PathBuf>,
-    gesture: Option<(Point, Point, Option<PathBuf>)>,
-    /// Desktop icon drag that transitioned into a Wayland cross-app drag.
-    wayland_drag: Option<(Point, Point, PathBuf)>,
+    gesture: Option<Gesture>,
+    wayland_drag: Option<IconDrag>,
     programs: HashMap<PathBuf, ProgramInfo>,
     wallpaper_luma: Option<WallpaperLuma>,
     pub(super) logo_watch: Option<DirectoryWatcher>,
     deterministic: bool,
 }
 
-impl Default for Desktop {
-    fn default() -> Self {
+impl Desktop {
+    pub(super) fn new() -> Self {
         let deterministic = std::env::var_os("CRYSTAL_DETERMINISTIC").is_some();
         let logo_watch = (!deterministic)
             .then(appicon::pin_logo_cache_dir)
@@ -108,7 +145,7 @@ impl Default for Desktop {
                 DirectoryWatcher::new(&dir).ok()
             });
         Self {
-            size: 1,
+            size: IconSize::Medium,
             shown: true,
             layout: 0,
             phone: 0,
@@ -123,9 +160,26 @@ impl Default for Desktop {
             deterministic,
         }
     }
-}
 
-impl Desktop {
+    #[cfg(test)]
+    fn for_test(output: (u32, u32)) -> Self {
+        Self {
+            size: IconSize::Medium,
+            shown: true,
+            layout: 0,
+            phone: 0,
+            output,
+            positions: HashMap::new(),
+            selection: Vec::new(),
+            gesture: None,
+            wayland_drag: None,
+            programs: HashMap::new(),
+            wallpaper_luma: None,
+            logo_watch: None,
+            deterministic: true,
+        }
+    }
+
     pub(super) fn clear_drag(&mut self) {
         self.wayland_drag = None;
         self.gesture = None;
@@ -134,7 +188,7 @@ impl Desktop {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
-    Size(u32),
+    Size(IconSize),
     Show,
     Snap,
     Layout(u32),
@@ -175,14 +229,16 @@ impl Lattice {
     pub(super) fn desktop_state(&mut self, body: &[u8], cx: &mut UpdateCx) -> io::Result<Redraw> {
         let mut reader = crystal_wayland::Reader::new(body);
         let mut word = || reader.uint().map_err(io::Error::other);
-        for _ in 0..4 {
+        for _ in 0..STATE_LEADING_WORDS {
             word()?;
         }
         let output = (word()?, word()?);
         let layout = word()?;
         word()?;
         let phone = word()?;
-        let desk = self.desktop.as_mut().unwrap();
+        let Some(desk) = self.desktop.as_mut() else {
+            return Ok(Redraw::None);
+        };
         let changed = (desk.output, desk.layout, desk.phone) != (output, layout, phone);
         if !changed {
             return Ok(Redraw::None);
@@ -230,7 +286,9 @@ impl Lattice {
             height,
             cells,
         };
-        let desk = self.desktop.as_mut().unwrap();
+        let Some(desk) = self.desktop.as_mut() else {
+            return Ok(Redraw::None);
+        };
         if desk.wallpaper_luma.as_ref() == Some(&next) {
             return Ok(Redraw::None);
         }
@@ -259,20 +317,22 @@ impl Lattice {
             }
             Action::Start(point) => {
                 let point = cx.pointer().unwrap_or(point);
-                let item = self
-                    .desktop_items()
+                let item = items(desk, &self.entries, &self.trash)
                     .into_iter()
                     .find(|item| inside(point, item.at, item.size))
                     .and_then(|item| (!item.shortcut).then_some(item.path));
                 // Finishing an edit on the same icon requires a click elsewhere.
-                let desk = self.desktop.as_mut().unwrap();
                 if item
                     .as_ref()
-                    .is_some_and(|p| self.rename.as_ref().is_some_and(|(edit, _)| edit == p))
+                    .is_some_and(|p| self.rename.as_ref().is_some_and(|r| &r.path == p))
                 {
                     return Ok(());
                 }
-                desk.gesture = Some((point, point, item));
+                desk.gesture = Some(Gesture {
+                    origin: point,
+                    end: point,
+                    item,
+                });
             }
             Action::Drag(point) => self.move_gesture(cx.pointer().unwrap_or(point), false, cx),
             Action::End(point) => self.move_gesture(cx.pointer().unwrap_or(point), true, cx),
@@ -286,34 +346,24 @@ impl Lattice {
         action: u32,
         paths: &[PathBuf],
     ) -> io::Result<()> {
-        let cell_size = [72.0, 92.0, 116.0][self.desktop.as_ref().unwrap().size.min(2) as usize];
+        let Some(desk) = self.desktop.as_mut() else {
+            return Ok(());
+        };
+        let cell_size = desk.size.cell();
+        let output = desk.output;
+        let wayland_drag = desk.wayland_drag.take();
         let snap_grid = self.config.current().desktop_snap_to_grid;
-        let output = self.desktop.as_ref().unwrap().output;
-        let wayland_drag = self.desktop.as_mut().unwrap().wayland_drag.take();
         let desktop_dir = self.path().to_path_buf();
         let is_copy = action == dnd::action::COPY;
-        let place_at = |raw: Point| {
-            let snap = |v: f32| {
-                if snap_grid {
-                    (v / cell_size).round() * cell_size
-                } else {
-                    v
-                }
-            };
-            Point::new(
-                snap(raw.x).clamp(0.0, (output.0 as f32 - cell_size).max(0.0)),
-                snap(raw.y).clamp(0.0, (output.1 as f32 - cell_size - 56.0).max(0.0)),
-            )
-        };
         let mut needs_reload = false;
         for (idx, src) in paths.iter().enumerate() {
             if !is_copy && src.parent() == Some(desktop_dir.as_path()) {
-                let raw = if let Some((origin, item_at, ref dragged)) = wayland_drag
-                    && dragged == src
+                let raw = if let Some(ref drag) = wayland_drag
+                    && &drag.path == src
                 {
                     Point::new(
-                        item_at.x + (point.x - origin.x),
-                        item_at.y + (point.y - origin.y),
+                        drag.item_at.x + (point.x - drag.origin.x),
+                        drag.item_at.y + (point.y - drag.origin.y),
                     )
                 } else {
                     Point::new(
@@ -321,9 +371,11 @@ impl Lattice {
                         point.y - cell_size * 0.5 + idx as f32 * cell_size,
                     )
                 };
-                let desk = self.desktop.as_mut().unwrap();
-                if desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(src) {
-                    desk.positions.insert(src.clone(), place_at(raw));
+                if let Some(desk) = self.desktop.as_mut()
+                    && (desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(src))
+                {
+                    desk.positions
+                        .insert(src.clone(), place_at(raw, cell_size, output, snap_grid));
                 }
                 continue;
             }
@@ -344,9 +396,11 @@ impl Lattice {
                 point.x - cell_size * 0.5,
                 point.y - cell_size * 0.5 + idx as f32 * cell_size,
             );
-            let desk = self.desktop.as_mut().unwrap();
-            if desk.positions.len() < MAX_PLACEMENTS {
-                desk.positions.insert(dest, place_at(raw));
+            if let Some(desk) = self.desktop.as_mut()
+                && desk.positions.len() < MAX_PLACEMENTS
+            {
+                desk.positions
+                    .insert(dest, place_at(raw, cell_size, output, snap_grid));
             }
             needs_reload = true;
         }
@@ -357,25 +411,27 @@ impl Lattice {
     }
 
     fn move_gesture(&mut self, point: Point, done: bool, cx: &mut UpdateCx) {
-        let items = self.desktop_items();
-        let desk = self.desktop.as_mut().unwrap();
-        let Some((origin, end, item)) = desk.gesture.as_mut() else {
+        let Some(desk) = self.desktop.as_mut() else {
             return;
         };
-        *end = point;
+        let items = items(desk, &self.entries, &self.trash);
+        let Some(gesture) = desk.gesture.as_mut() else {
+            return;
+        };
+        gesture.end = point;
+        let origin = gesture.origin;
         let dx = point.x - origin.x;
         let dy = point.y - origin.y;
-        let moved = dx.abs() + dy.abs() > 6.0;
+        let moved = dx.abs() + dy.abs() > DRAG_THRESHOLD;
         if !done
             && moved
             && desk.wayland_drag.is_none()
-            && let Some(path) = item.clone()
+            && let Some(path) = gesture.item.clone()
         {
-            let origin_pt = *origin;
             let item_at = items
                 .iter()
                 .find(|it| it.path == path)
-                .map_or(origin_pt, |it| it.at);
+                .map_or(origin, |it| it.at);
             let paths = if desk.selection.contains(&path) && desk.selection.len() > 1 {
                 desk.selection.clone()
             } else {
@@ -386,12 +442,16 @@ impl Lattice {
             } else {
                 format!("{} items", paths.len())
             };
-            desk.wayland_drag = Some((origin_pt, item_at, path));
+            desk.wayland_drag = Some(IconDrag {
+                origin,
+                item_at,
+                path,
+            });
             desk.gesture = None;
             cx.start_file_drag(paths, dnd::action::COPY | dnd::action::MOVE, Some(label));
             return;
         }
-        if item.is_none() && (moved || done) {
+        if gesture.item.is_none() && (moved || done) {
             desk.selection = items
                 .iter()
                 .filter_map(|item| {
@@ -407,26 +467,17 @@ impl Lattice {
         }
         if done {
             if moved
-                && let Some(path) = item.as_ref()
+                && let Some(path) = gesture.item.as_ref()
                 && (desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(path))
                 && let Some(found) = items.iter().find(|item| &item.path == path)
             {
-                let size = found.size;
-                let at = found.at;
-                let snap = |v: f32| {
-                    if self.config.current().desktop_snap_to_grid {
-                        (v / size).round() * size
-                    } else {
-                        v
-                    }
-                };
-                desk.positions.insert(
-                    path.clone(),
-                    Point::new(
-                        snap(at.x + dx).clamp(0.0, (desk.output.0 as f32 - size).max(0.0)),
-                        snap(at.y + dy).clamp(0.0, (desk.output.1 as f32 - size - 56.0).max(0.0)),
-                    ),
+                let placed = place_at(
+                    Point::new(found.at.x + dx, found.at.y + dy),
+                    found.size,
+                    desk.output,
+                    self.config.current().desktop_snap_to_grid,
                 );
+                desk.positions.insert(path.clone(), placed);
             }
             desk.gesture = None;
         }
@@ -474,12 +525,10 @@ impl Lattice {
         desk.programs = next;
     }
 
-    pub(super) fn desktop_items(&self) -> Vec<DesktopItem> {
-        items(self.desktop.as_ref().unwrap(), &self.entries, &self.trash)
-    }
-
     pub(super) fn desktop_view(&self, cx: &ViewCx<'_, Msg>) -> Node<Msg> {
-        let desk = self.desktop.as_ref().unwrap();
+        let Some(desk) = self.desktop.as_ref() else {
+            return Node::column(Column::new(vec![]));
+        };
         if desk.phone == PHONE_APP {
             return Node::column(Column::new(vec![]));
         }
@@ -497,7 +546,7 @@ impl Lattice {
         }
         let mut layers = vec![background];
         if desk.shown {
-            for item in self.desktop_items() {
+            for item in items(desk, &self.entries, &self.trash) {
                 let path = item.path;
                 let name = item.name;
                 let glyph = item.glyph;
@@ -516,16 +565,12 @@ impl Lattice {
                 let cut = self
                     .clipboard
                     .as_ref()
-                    .is_some_and(|(item, cut)| *cut && item == &path);
+                    .is_some_and(|clip| clip.op == ClipOp::Cut && clip.path == path);
                 let opacity = if cut { 0.5 } else { 1.0 };
-                let label = self
-                    .rename
-                    .as_ref()
-                    .filter(|(renaming, _)| renaming == &path)
-                    .map_or_else(
-                        || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
-                        |(_, edit)| edit.view().on_click(Msg::Inside),
-                    );
+                let label = self.rename.as_ref().filter(|r| r.path == path).map_or_else(
+                    || Node::label(Label::new(name).with_halo(true).ellipsis(true).dimmed(cut)),
+                    |r| r.edit.view().on_click(Msg::Inside),
+                );
                 let icon_size = (size * 0.42).round();
                 let visual = if let Some(logo) = logo {
                     Node::app_logo(AppLogoView::new(logo, icon_size).with_opacity(opacity))
@@ -587,7 +632,12 @@ impl Lattice {
                 layers.push(node);
             }
         }
-        if let Some((a, b, None)) = &desk.gesture {
+        if let Some(Gesture {
+            origin: a,
+            end: b,
+            item: None,
+        }) = &desk.gesture
+        {
             let w = (a.x - b.x).abs();
             let h = (a.y - b.y).abs();
             if w > 2.0 && h > 2.0 {
@@ -628,16 +678,23 @@ impl Lattice {
             .get(path)
             .and_then(|info| info.logo.clone())
     }
+}
 
-    pub(super) fn desktop_layout(&self) -> (u32, u32, bool, bool) {
-        let desk = self.desktop.as_ref().unwrap();
-        (
-            desk.layout,
-            desk.size,
-            desk.shown,
-            self.config.current().desktop_snap_to_grid,
-        )
-    }
+fn place_at(raw: Point, cell_size: f32, output: (u32, u32), snap_grid: bool) -> Point {
+    let snap = |v: f32| {
+        if snap_grid {
+            (v / cell_size).round() * cell_size
+        } else {
+            v
+        }
+    };
+    Point::new(
+        snap(raw.x).clamp(0.0, (output.0 as f32 - cell_size).max(0.0)),
+        snap(raw.y).clamp(
+            0.0,
+            (output.1 as f32 - cell_size - TASKBAR_CLEARANCE).max(0.0),
+        ),
+    )
 }
 
 pub(super) struct DesktopItem {
@@ -663,7 +720,7 @@ fn display_name(name: &str, is_program: bool) -> String {
 }
 
 fn items(desk: &Desktop, files: &[super::Entry], trash: &std::path::Path) -> Vec<DesktopItem> {
-    let size = [76.0, 96.0, 120.0][desk.size as usize];
+    let size = desk.size.cell();
     let top = if desk.phone == 0 { 8.0 } else { 44.0 };
     let rows = ((desk.output.1 as f32 - top - 64.0) / size)
         .floor()
@@ -725,10 +782,7 @@ mod tests {
 
     #[test]
     fn desktop_shows_only_trash_and_desktop_directory_entries() {
-        let desk = Desktop {
-            output: (1280, 720),
-            ..Desktop::default()
-        };
+        let desk = Desktop::for_test((1280, 720));
         let trash = PathBuf::from("/home/user/.local/share/Trash/files");
         let empty = items(&desk, &[], &trash);
         assert_eq!(empty.len(), 1);
@@ -762,10 +816,7 @@ mod tests {
 
     #[test]
     fn desktop_hides_program_extension_and_attaches_logo() {
-        let mut desk = Desktop {
-            output: (1280, 720),
-            ..Desktop::default()
-        };
+        let mut desk = Desktop::for_test((1280, 720));
         let trash = PathBuf::from("/home/user/.local/share/Trash/files");
         let app_path = PathBuf::from("/home/user/Desktop/Obsidian.v1.AppImage");
         let note_path = PathBuf::from("/home/user/Desktop/notes.txt");
@@ -839,5 +890,14 @@ mod tests {
             grid.side_for_rect(Point::new(960.0, 8.0), 96.0, output),
             Some(Side::Bright)
         );
+    }
+
+    #[test]
+    fn snap_uses_icon_size_cell() {
+        for size in [IconSize::Small, IconSize::Medium, IconSize::Large] {
+            let cell = size.cell();
+            let snapped = place_at(Point::new(cell * 1.4, cell * 2.6), cell, (1280, 720), true);
+            assert_eq!(snapped, Point::new(cell, cell * 3.0));
+        }
     }
 }
