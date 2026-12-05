@@ -300,52 +300,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_damage = everything && !update || requested.iter().any(|name| name == "damage");
     requested.retain(|name| name != "idle" && name != "damage");
     let run_scenes = everything || !requested.is_empty();
+    if let Some(unknown) = requested
+        .iter()
+        .find(|name| !CASES.iter().any(|case| case.name == name.as_str()))
+    {
+        return Err(format!("unknown acceptance case: {unknown}").into());
+    }
     let selected = CASES
         .iter()
         .filter(|case| requested.is_empty() || requested.iter().any(|name| name == case.name))
         .collect::<Vec<_>>();
-    if selected.len() != requested.len().max(selected.len()) {
-        return Err("one or more requested cases do not exist".into());
-    }
     if update {
         fs::create_dir_all(&golden_dir)?;
     }
-    let temporary = std::env::temp_dir().join(format!(
+    let temporary = TempDir::create(std::env::temp_dir().join(format!(
         "crystal-acceptance-{}-{}",
         std::process::id(),
         monotonic_suffix()
-    ));
-    fs::create_dir_all(&temporary)?;
-    let result = (|| {
-        let home = temporary.join("home");
-        fs::create_dir(&home)?;
-        fs::write(
-            home.join("notes.txt"),
-            "Crystal acceptance\n\nA note in Beryl.\n",
-        )?;
-        create_lattice_fixture(&home)?;
-        let mut results = Vec::new();
-        if run_idle {
-            results.push(runtime::idle_and_memory(&temporary));
-        }
-        if run_damage {
-            results.push(runtime::damage(&temporary));
-        }
-        if run_scenes {
-            results.push(run_cases(&selected, &golden_dir, &temporary, update));
-        }
-        let failures: Vec<_> = results
-            .into_iter()
-            .filter_map(Result::err)
-            .map(|error| error.to_string())
-            .collect();
-        if !failures.is_empty() {
-            return Err(failures.join("\n").into());
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&temporary);
-    result
+    )))?;
+    let home = temporary.path().join("home");
+    fs::create_dir(&home)?;
+    fs::write(
+        home.join("notes.txt"),
+        "Crystal acceptance\n\nA note in Beryl.\n",
+    )?;
+    create_lattice_fixture(&home)?;
+    let mut results = Vec::new();
+    if run_idle {
+        results.push(runtime::idle_and_memory(temporary.path()));
+    }
+    if run_damage {
+        results.push(runtime::damage(temporary.path()));
+    }
+    if run_scenes {
+        results.push(run_cases(&selected, &golden_dir, temporary.path(), update));
+    }
+    let failures: Vec<_> = results
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| error.to_string())
+        .collect();
+    if !failures.is_empty() {
+        return Err(failures.join("\n").into());
+    }
+    Ok(())
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Workspace binaries live beside this runner wherever the target directory
@@ -586,7 +603,11 @@ fn validate_ppm(bytes: &[u8], width: u32, height: u32) -> io::Result<()> {
     let pixels = bytes
         .strip_prefix(header.as_bytes())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid PPM header"))?;
-    let expected = width as usize * height as usize * 3;
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PPM dimensions overflow"))?;
     if pixels.len() != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

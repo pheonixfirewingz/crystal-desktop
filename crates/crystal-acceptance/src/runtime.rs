@@ -62,7 +62,10 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         let mut ready = Some(ready_tx);
         for line in BufReader::new(stdout).lines().map_while(io::Result::ok) {
             if line == "host-ping" {
-                reader_pings.lock().unwrap().push(Instant::now());
+                reader_pings
+                    .lock()
+                    .expect("host ping mutex poisoned")
+                    .push(Instant::now());
             } else if line.starts_with("captured ")
                 && let Some(ready) = ready.take()
             {
@@ -73,7 +76,7 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     let pings_between = |from: Instant, to: Instant| {
         pings
             .lock()
-            .unwrap()
+            .expect("host ping mutex poisoned")
             .iter()
             .filter(|at| **at >= from && **at <= to)
             .count() as u64
@@ -90,7 +93,10 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
             let before = snapshot(child.id())?;
             std::thread::sleep(Duration::from_secs(1));
             let after = snapshot(child.id())?;
-            let host = pings_between(start - PING_SLACK, Instant::now() + PING_SLACK);
+            let host = pings_between(
+                start.checked_sub(PING_SLACK).unwrap_or(start),
+                Instant::now() + PING_SLACK,
+            );
             if wakeup_failures(&before, &after, host, false)?.is_empty() {
                 break;
             }
@@ -101,12 +107,19 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
         let start = Instant::now();
         // The shell's clock timer may fire a moment either side of the
         // minute, so a boundary within a second of the window counts.
-        let before_minute = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - 1) / 60;
+        let before_minute = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .saturating_sub(1)
+            / 60;
         let before = snapshot(child.id())?;
         std::thread::sleep(Duration::from_secs(10));
         let after_minute = (SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1) / 60;
         let after = snapshot(child.id())?;
-        let host = pings_between(start - PING_SLACK, Instant::now() + PING_SLACK);
+        let host = pings_between(
+            start.checked_sub(PING_SLACK).unwrap_or(start),
+            Instant::now() + PING_SLACK,
+        );
         let mut failures = wakeup_failures(&before, &after, host, before_minute != after_minute)?;
         for (pid, process) in &after {
             println!("{} [{pid}]: {} KiB RSS", process.name, process.rss / 1024);
