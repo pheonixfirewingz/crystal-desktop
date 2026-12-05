@@ -248,23 +248,41 @@ mod tests {
 
     #[test]
     fn read_profile_preserves_error_kinds() {
+        use std::io::Write;
+
         let missing = read_profile(Path::new("/nonexistent/display.icc")).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let malformed_path = dir.join(format!("crystal-comp-malformed-{pid}.icc"));
-        std::fs::write(&malformed_path, b"not an icc profile").unwrap();
+        let mut nonce = [0u8; 16];
+        crystal_sys::random::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "crystal-comp-color-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let malformed_path = dir.join("malformed.icc");
+        let mut malformed_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&malformed_path)
+            .unwrap();
+        malformed_file.write_all(b"not an icc profile").unwrap();
+        drop(malformed_file);
         let malformed = read_profile(&malformed_path).unwrap_err();
-        let _ = std::fs::remove_file(&malformed_path);
         assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
 
-        let oversized_path = dir.join(format!("crystal-comp-oversized-{pid}.icc"));
-        let file = File::create(&oversized_path).unwrap();
-        file.set_len(MAX_ICC_BYTES as u64 + 1).unwrap();
-        drop(file);
+        let oversized_path = dir.join("oversized.icc");
+        let oversized_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&oversized_path)
+            .unwrap();
+        oversized_file.set_len(MAX_ICC_BYTES as u64 + 1).unwrap();
+        drop(oversized_file);
         let oversized = read_profile(&oversized_path).unwrap_err();
-        let _ = std::fs::remove_file(&oversized_path);
         assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
