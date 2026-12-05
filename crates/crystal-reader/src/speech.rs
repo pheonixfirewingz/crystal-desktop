@@ -21,15 +21,22 @@ pub const MAX_SYNTH_BYTES: usize = 60 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A running child and the descriptor that turns readable when it exits.
+/// Dropping it kills and reaps the child if it is still running.
 struct Watched {
     child: Child,
     exit: OwnedFd,
 }
 
 impl Watched {
-    fn new(child: Child) -> io::Result<Self> {
-        let exit = crystal_sys::process::exit_notifier(&child)?;
-        Ok(Self { child, exit })
+    fn new(mut child: Child) -> io::Result<Self> {
+        match crystal_sys::process::exit_notifier(&child) {
+            Ok(exit) => Ok(Self { child, exit }),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
     }
 
     fn exited(&mut self) -> bool {
@@ -42,6 +49,15 @@ impl Watched {
     }
 }
 
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 enum Backend {
     /// `speech-dispatcher --spawn` is starting the daemon.
     Starting(Watched),
@@ -50,6 +66,15 @@ enum Backend {
     Synthesizer(Option<Watched>),
     /// Neither is installed: the reader runs, but says nothing.
     Silent,
+}
+
+/// Whether an utterance interrupts current speech or queues behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    /// Silence pending speech first (focus moves, commands).
+    Interrupt,
+    /// Queue behind what is currently spoken (live regions).
+    Queue,
 }
 
 /// How the reader sounds (Refract › Accessibility).
@@ -139,13 +164,13 @@ impl Speaker {
         }
     }
 
-    /// Speaks `text`, first silencing everything pending when `interrupt`.
-    pub fn speak(&mut self, text: &str, interrupt: bool) {
+    /// Speaks `text`, either interrupting pending speech or queueing behind it.
+    pub fn speak(&mut self, text: &str, priority: Priority) {
         let text = one_line(text);
         if text.is_empty() {
             return;
         }
-        if interrupt {
+        if priority == Priority::Interrupt {
             self.stop();
         }
         match &mut self.backend {
@@ -213,6 +238,7 @@ impl Speaker {
                 let mut failed = false;
                 while let Some(text) = self.queue.pop_front() {
                     if stream.write_all(ssip_speak(&text).as_bytes()).is_err() {
+                        self.queue.push_front(text);
                         failed = true;
                         break;
                     }
@@ -297,15 +323,6 @@ impl Speaker {
                 }
             }
             Backend::Silent => {}
-        }
-    }
-}
-
-impl Drop for Speaker {
-    fn drop(&mut self) {
-        match std::mem::replace(&mut self.backend, Backend::Silent) {
-            Backend::Synthesizer(Some(child)) | Backend::Starting(child) => child.kill(),
-            _ => {}
         }
     }
 }
@@ -426,12 +443,12 @@ mod tests {
             voice: Voice::default(),
             reported: false,
         };
-        speaker.speak("Files, button", true);
+        speaker.speak("Files, button", Priority::Interrupt);
         speaker.set_voice(Voice {
             rate: 40,
             kind: VoiceKind::Female,
         });
-        speaker.speak("Saved", false);
+        speaker.speak("Saved", Priority::Queue);
         drop(speaker);
         let mut received = String::new();
         theirs.read_to_string(&mut received).unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use crystal_wayland::a11y::wire::OUTCOME_REFUSED;
 use crystal_wayland::a11y::{Rect, TextSelection};
 
 const WINDOW: u64 = 1 << 40;
@@ -46,7 +47,9 @@ fn spoken(outputs: &[Output]) -> Vec<(&str, bool)> {
     outputs
         .iter()
         .filter_map(|output| match output {
-            Output::Speak { text, interrupt } => Some((text.as_str(), *interrupt)),
+            Output::Speak { text, priority } => {
+                Some((text.as_str(), *priority == Priority::Interrupt))
+            }
             _ => None,
         })
         .collect()
@@ -158,22 +161,56 @@ fn state_flips_of_the_focused_item_are_spoken() {
 
 #[test]
 fn secret_fields_are_protected_and_typing_into_them_is_silent() {
-    let password = |generation| {
-        tree(
-            generation,
-            vec![with(
-                node(1, Role::TextField, "Password"),
-                StateFlags::FOCUSED.union(StateFlags::SECRET),
-                ActionFlags::FOCUS,
-            )],
-        )
+    let password = |generation, value: Option<&str>| {
+        let mut field = with(
+            node(1, Role::TextField, "Password"),
+            StateFlags::FOCUSED.union(StateFlags::SECRET),
+            ActionFlags::FOCUS,
+        );
+        field.value = value.map(str::to_owned);
+        tree(generation, vec![field])
     };
-    let (mut reader, out) = reading(password(1));
+    let (mut reader, out) = reading(password(1, None));
     assert_eq!(
         spoken(&out),
         [("Notes, Beryl. Password, text field, protected", true)]
     );
-    assert!(spoken(&update(&mut reader, password(2))).is_empty());
+    assert!(spoken(&update(&mut reader, password(2, None))).is_empty());
+    // Defense in depth: even if a value is present on a secret node, never speak it.
+    assert!(spoken(&update(&mut reader, password(3, Some("hunter2")))).is_empty());
+}
+
+#[test]
+fn caret_speech_handles_out_of_bounds_or_mid_codepoint_offsets() {
+    let text = "aé";
+    assert_eq!(
+        caret_speech(
+            text,
+            Some(TextSelection {
+                anchor: 0,
+                caret: 0
+            }),
+            TextSelection {
+                anchor: 0,
+                caret: 2
+            }
+        ),
+        None
+    );
+    assert!(
+        caret_speech(
+            text,
+            Some(TextSelection {
+                anchor: 2,
+                caret: 2
+            }),
+            TextSelection {
+                anchor: 99,
+                caret: 99
+            }
+        )
+        .is_some()
+    );
 }
 
 #[test]
