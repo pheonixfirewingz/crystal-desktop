@@ -109,11 +109,11 @@ pub struct Daemon {
     staged_wallpaper: Option<PathBuf>,
     wallpaper_gen: u64,
     staged_avatars: Vec<(String, Option<PathBuf>)>,
-    /// Users whose files once took longer than the read deadline (a FIFO,
-    /// a stalled NFS or FUSE server). Their files are not read again, so
-    /// repeated `switch` requests cannot keep the daemon waiting. At most
-    /// one entry per account.
-    stalled: Vec<u32>,
+    /// Reads that took longer than the deadline (a FIFO, a stalled NFS or
+    /// FUSE server), by user and kind of file. That file kind is not read
+    /// again for `STALL_BACKOFF`, so repeated `switch` requests cannot keep
+    /// the daemon waiting. At most one entry per account and kind.
+    stalled: Vec<Stall>,
     avatar_gen: u64,
     current_theme: (String, bool),
     greeter_config: crystal_config::Config,
@@ -225,7 +225,13 @@ impl Daemon {
     /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
     /// compositor can read it even when the user's home directory is `0700`.
     fn stage_wallpaper(&mut self, source: &Path, owner: &User, greeter: &User) -> Option<String> {
-        let bytes = read_png_bytes(&mut self.stalled, source, owner, MAX_WALLPAPER_BYTES)?;
+        let bytes = read_png_bytes(
+            &mut self.stalled,
+            UserFile::Wallpaper,
+            source,
+            owner,
+            MAX_WALLPAPER_BYTES,
+        )?;
         self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
         let dest =
             Path::new(config::SOCKET_DIR).join(format!("wallpaper-{}.png", self.wallpaper_gen));
@@ -271,7 +277,13 @@ impl Daemon {
                     crystal_config::avatar_candidates(&person.user, Some(&owner.home))
                         .iter()
                         .find_map(|source| {
-                            read_png_bytes(stalled, source, &owner, MAX_AVATAR_BYTES)
+                            read_png_bytes(
+                                stalled,
+                                UserFile::Avatar,
+                                source,
+                                &owner,
+                                MAX_AVATAR_BYTES,
+                            )
                         })
                 })
                 .and_then(|bytes| {
@@ -314,7 +326,13 @@ impl Daemon {
             .as_ref()
             .and_then(|record| {
                 let path = record.home.join(".config/crystal/config.json");
-                read_user_file(&mut self.stalled, &path, record, MAX_USER_CONFIG_BYTES)
+                read_user_file(
+                    &mut self.stalled,
+                    UserFile::Config,
+                    &path,
+                    record,
+                    MAX_USER_CONFIG_BYTES,
+                )
             })
             .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
             .unwrap_or_default();
@@ -1146,17 +1164,42 @@ impl Daemon {
     }
 }
 
+/// What a user's file is for, so a stalled picture does not stop the
+/// daemon reading that user's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserFile {
+    Avatar,
+    Wallpaper,
+    Config,
+}
+
+/// A user file kind whose read timed out, and when.
+struct Stall {
+    uid: u32,
+    kind: UserFile,
+    at: Instant,
+}
+
+/// How long a user file kind is skipped after its read timed out.
+const STALL_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
 /// Reads a file of `owner`'s as root without trusting the path: only with
 /// `owner`'s access rights (a symbolic link to a file `owner` cannot read is
-/// refused) and under a deadline. A user whose read ran out of time joins
-/// `stalled` and is not read again.
+/// refused) and under a deadline. A read that runs out of time skips that
+/// user's `kind` of file for `STALL_BACKOFF`.
 fn read_user_file(
-    stalled: &mut Vec<u32>,
+    stalled: &mut Vec<Stall>,
+    kind: UserFile,
     source: &Path,
     owner: &User,
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
-    if stalled.contains(&owner.uid) {
+    let now = Instant::now();
+    stalled.retain(|stall| now.duration_since(stall.at) < STALL_BACKOFF);
+    if stalled
+        .iter()
+        .any(|stall| stall.uid == owner.uid && stall.kind == kind)
+    {
         return None;
     }
     match crystal_sys::fs::read_as_user(source, owner, max_bytes) {
@@ -1164,7 +1207,11 @@ fn read_user_file(
         Err(error) => {
             if error.kind() == io::ErrorKind::TimedOut {
                 log(format_args!("reading {} timed out", source.display()));
-                stalled.push(owner.uid);
+                stalled.push(Stall {
+                    uid: owner.uid,
+                    kind,
+                    at: now,
+                });
             }
             None
         }
@@ -1172,13 +1219,14 @@ fn read_user_file(
 }
 
 fn read_png_bytes(
-    stalled: &mut Vec<u32>,
+    stalled: &mut Vec<Stall>,
+    kind: UserFile,
     source: &Path,
     owner: &User,
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
     png_bytes(
-        read_user_file(stalled, source, owner, max_bytes)?,
+        read_user_file(stalled, kind, source, owner, max_bytes)?,
         max_bytes,
     )
 }

@@ -182,7 +182,7 @@ pub mod fs {
         abandoned.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         if abandoned.len() >= MAX_ABANDONED_READS {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
+                std::io::ErrorKind::ResourceBusy,
                 "too many reads are stuck",
             ));
         }
