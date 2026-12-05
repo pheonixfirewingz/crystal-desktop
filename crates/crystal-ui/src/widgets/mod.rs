@@ -400,7 +400,10 @@ pub(crate) fn get_or_layout_text<'a>(
             layout,
         });
     }
-    &cached.as_ref().unwrap().layout
+    &cached
+        .as_ref()
+        .expect("cached text was just populated")
+        .layout
 }
 
 #[allow(clippy::too_many_arguments)]

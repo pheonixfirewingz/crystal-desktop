@@ -931,7 +931,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
     }
 
     let rect_changed = {
-        let node = tree.node_mut(idx).unwrap();
+        let node = tree.node_mut(idx).expect("arranged node exists");
         let changed = node.cached_rect != rect;
         node.prev_rect = Some(node.cached_rect);
         node.cached_rect = rect;
@@ -943,7 +943,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         if !prev_bounds.is_empty() {
             tree.push_damage_rect(prev_bounds);
         }
-        let new_bounds = tree.node(idx).unwrap().paint_bounds();
+        let new_bounds = tree.node(idx).expect("arranged node exists").paint_bounds();
         tree.push_damage_rect(new_bounds);
         if let Some(node) = tree.node_mut(idx) {
             node.dirty.insert(DirtyFlags::PAINT);
@@ -1025,7 +1025,7 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 };
                 let max_scroll = (content_ext - view_ext).max(0.0);
                 let offset = {
-                    let node = tree.node_mut(idx).unwrap();
+                    let node = tree.node_mut(idx).expect("arranged node exists");
                     node.state.scroll_content_extent = content_ext;
                     node.state.scroll_viewport_extent = view_ext;
                     if props.reveal != node.state.scroll_reveal {

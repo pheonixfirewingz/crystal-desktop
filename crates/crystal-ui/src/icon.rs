@@ -319,11 +319,10 @@ pub fn parse_svg_path(d: &str, out: &mut Path) -> Result<(), SvgError> {
         if let Some(next_cmd) = reader.peek_cmd() {
             reader.advance(1);
             cmd = Some(next_cmd);
-        } else if cmd.is_none() {
-            return Err(SvgError::UnexpectedCommand);
         }
-
-        let c = cmd.unwrap();
+        let Some(c) = cmd else {
+            return Err(SvgError::UnexpectedCommand);
+        };
         match c {
             b'M' | b'm' => {
                 let rel = c == b'm';

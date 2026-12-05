@@ -218,7 +218,7 @@ impl<Msg: Clone> MenuState<Msg> {
         let mut items = self.spec.items.as_slice();
         for &i in &self.path[..level] {
             let MenuItem::Submenu { items: sub, .. } = &items[i] else {
-                unreachable!()
+                unreachable!("menu path entry {i} is not a submenu")
             };
             items = sub;
         }
@@ -580,7 +580,7 @@ impl ActionSheet {
         if level > 0 {
             let MenuItem::Submenu { label, .. } = &state.items(level - 1)[state.path[level - 1]]
             else {
-                unreachable!()
+                unreachable!("menu path entry {} is not a submenu", state.path[level - 1])
             };
             let target = MenuTarget {
                 level,
