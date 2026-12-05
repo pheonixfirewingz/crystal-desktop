@@ -63,12 +63,12 @@ fn main() -> ExitCode {
     }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Error::Usage) => {
-            eprintln!("crystal-admin: invalid arguments");
+        Err(err @ Error::Usage) => {
+            eprintln!("{err}");
             ExitCode::from(2)
         }
-        Err(Error::Failed(message)) => {
-            eprintln!("{message}");
+        Err(err @ Error::Failed(_)) => {
+            eprintln!("{err}");
             ExitCode::from(1)
         }
     }
@@ -78,6 +78,15 @@ fn main() -> ExitCode {
 enum Error {
     Usage,
     Failed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage => f.write_str("crystal-admin: invalid arguments"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
 }
 
 impl From<io::Error> for Error {
@@ -170,7 +179,11 @@ fn run(args: &[&str]) -> Result {
             }
             // cryptsetup asks for the current and new passwords on the
             // terminal Refract opened for this run.
-            status(Command::new(cryptsetup).arg("luksChangeKey").arg(&device))
+            status(
+                Command::new(cryptsetup)
+                    .args(["luksChangeKey", "--"])
+                    .arg(&device),
+            )
         }
         ["system-upgrade"] => {
             let (program, args) = match package_manager()? {
@@ -285,18 +298,22 @@ fn tool(name: &str, args: &[&str], input: Option<&[u8]>) -> Result {
         })
         .stdout(Stdio::null());
     let mut child = command.spawn()?;
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        let _ = stdin.write_all(input);
-    }
-    let status = child.wait()?;
-    if status.success() {
-        Ok(())
+    let write_err = if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin.write_all(input).err()
     } else {
-        Err(Error::Failed(format!(
+        None
+    };
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(Error::Failed(format!(
             "{name} failed (exit {})",
             status.code().unwrap_or(-1)
-        )))
+        )));
     }
+    if let Some(err) = write_err {
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn chpasswd(user: &str, password: &Secret) -> Result {
@@ -313,7 +330,7 @@ struct Secret(Vec<u8>);
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        self.0.iter_mut().for_each(|byte| *byte = 0);
+        self.0.fill(0);
         std::hint::black_box(&self.0);
     }
 }
@@ -456,6 +473,7 @@ fn write_root_file(path: &str, content: &str) -> Result {
     }
     let temp = path.with_extension("conf.new");
     std::fs::write(&temp, content)?;
+    crystal_sys::fs::set_mode(&temp, 0o644)?;
     std::fs::rename(&temp, path)?;
     Ok(())
 }
