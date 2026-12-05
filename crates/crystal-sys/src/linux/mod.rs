@@ -1,5 +1,6 @@
 //! Linux implementation of the Crystal OS boundary.
 
+mod bytes;
 pub mod drm;
 mod ffi;
 pub mod gpu;
@@ -82,9 +83,9 @@ pub mod fs {
             CString::new(path.as_os_str().as_encoded_bytes())
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
         };
+        const RENAME_NOREPLACE: u32 = 1;
         let source = path(source)?;
         let target = path(target)?;
-        const RENAME_NOREPLACE: u32 = 1;
         // SAFETY: both path pointers are valid NUL-terminated strings for the call.
         unsafe {
             ffi::renameat2(
@@ -275,11 +276,12 @@ pub mod shm {
     fn kernel_page_size() -> usize {
         const AT_PAGESZ: usize = 6;
         if let Ok(bytes) = std::fs::read("/proc/self/auxv") {
-            let entry_size = std::mem::size_of::<usize>() * 2;
-            for chunk in bytes.chunks_exact(entry_size) {
-                let half = std::mem::size_of::<usize>();
-                let key = usize::from_ne_bytes(chunk[..half].try_into().unwrap());
-                let val = usize::from_ne_bytes(chunk[half..].try_into().unwrap());
+            const WORD: usize = std::mem::size_of::<usize>();
+            let (words, _) = bytes.as_chunks::<WORD>();
+            let (entries, _) = words.as_chunks::<2>();
+            for [key, val] in entries {
+                let key = usize::from_ne_bytes(*key);
+                let val = usize::from_ne_bytes(*val);
                 if key == AT_PAGESZ && val.is_power_of_two() {
                     return val;
                 }
@@ -385,6 +387,7 @@ pub mod pipe {
     pub(super) fn set_nonblocking(fd: i32) -> io::Result<()> {
         // SAFETY: F_GETFL/F_SETFL take only integer arguments on a live descriptor.
         let flags = unsafe { ffi::fcntl(fd, ffi::F_GETFL, 0) }?;
+        // SAFETY: as above.
         unsafe { ffi::fcntl(fd, ffi::F_SETFL, (flags | ffi::O_NONBLOCK) as usize) }?;
         Ok(())
     }
@@ -849,7 +852,7 @@ pub mod process {
             return None;
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (_, _, ppid, _, _) = crate::system::parse_process_stat_full(&stat)?;
+        let ppid = crate::system::parse_process_stat(&stat)?.ppid;
         (ppid != 0).then_some(ppid)
     }
 
@@ -966,8 +969,8 @@ pub mod poll {
         pub fn new() -> io::Result<Self> {
             // SAFETY: eventfd2 has no pointer arguments and returns a new fd.
             let fd = unsafe { ffi::eventfd2(0, ffi::EFD_NONBLOCK | ffi::EFD_CLOEXEC) }?;
-            // SAFETY: fd is uniquely owned after a successful eventfd2 call.
             Ok(Self {
+                // SAFETY: fd is uniquely owned after a successful eventfd2 call.
                 file: unsafe { File::from_raw_fd(fd) },
             })
         }
@@ -1021,8 +1024,8 @@ pub mod signal {
             unsafe { ffi::rt_sigprocmask(ffi::SIG_BLOCK, &mask, std::ptr::null_mut()) }?;
             // SAFETY: -1 requests a new signalfd for the initialized mask.
             let fd = unsafe { ffi::signalfd4(-1, &mask, ffi::SFD_NONBLOCK | ffi::SFD_CLOEXEC) }?;
-            // SAFETY: fd is uniquely owned after a successful signalfd4 call.
             Ok(Self {
+                // SAFETY: fd is uniquely owned after a successful signalfd4 call.
                 file: unsafe { File::from_raw_fd(fd) },
             })
         }
@@ -1033,7 +1036,7 @@ pub mod signal {
             loop {
                 match self.file.read(&mut info) {
                     Ok(128) => {
-                        let signo = i32::from_ne_bytes(info[..4].try_into().unwrap());
+                        let signo = i32::from_ne_bytes([info[0], info[1], info[2], info[3]]);
                         let signal = [
                             Signal::Hangup,
                             Signal::Interrupt,
@@ -1134,8 +1137,6 @@ pub mod uevent {
     use std::io::{self, Read};
     use std::os::fd::FromRawFd;
 
-    const ENOBUFS: i32 = 105;
-
     /// Nonblocking `NETLINK_KOBJECT_UEVENT` socket subscribed to the kernel's
     /// uevent broadcast group.
     pub struct UeventSocket {
@@ -1187,7 +1188,7 @@ pub mod uevent {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     // The receive queue overflowed while nobody read it; the
                     // lost events are skipped and reading continues.
-                    Err(error) if error.raw_os_error() == Some(ENOBUFS) => {}
+                    Err(error) if error.raw_os_error() == Some(ffi::ENOBUFS) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -1257,8 +1258,8 @@ mod tests {
         let (mine, theirs) = crate::net::UnixStream::pair().unwrap();
         let fd = theirs.into_raw_fd();
         let mut taken = crate::net::take_inherited_stream(fd).unwrap();
-        // SAFETY: F_GETFD reads descriptor flags.
         assert_ne!(
+            // SAFETY: F_GETFD reads descriptor flags.
             unsafe { ffi::fcntl(taken.as_raw_fd(), ffi::F_GETFD, 0) }.unwrap() & 1,
             0,
             "close-on-exec"
@@ -1597,6 +1598,7 @@ mod tests {
             .unwrap();
         let pinned = process::prefer_efficiency_cores().unwrap();
         let mut after = ffi::CpuSet::empty();
+        // SAFETY: as above.
         unsafe { ffi::sched_getaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &mut after) }
             .unwrap();
         if pinned {
@@ -1616,6 +1618,7 @@ mod tests {
                 .unwrap();
             child.wait().unwrap();
             // Restore the test thread's affinity before asserting.
+            // SAFETY: `original` is a full CPU set read above.
             unsafe {
                 let _ = ffi::sched_setaffinity(0, std::mem::size_of::<ffi::CpuSet>(), &original);
             }

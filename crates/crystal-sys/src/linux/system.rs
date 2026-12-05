@@ -1,10 +1,9 @@
 use crate::system::{
-    CgroupUsage, CpuTimes, DetailedMemory, DiskStat, GpuStat, Memory, NetStat, PowerStat,
-    ProcessInfo, ProcessUsage, SystemSummary, lookup_pci_name, parse_cgroup_path,
+    CgroupUsage, CpuTimes, DetailedMemory, DiskStat, DrmUevent, GpuStat, Memory, NetStat, PciId,
+    PowerStat, ProcessInfo, ProcessUsage, SystemSummary, lookup_pci_name, parse_cgroup_path,
     parse_cgroup_private_kib, parse_cpu_times, parse_cpuinfo, parse_detailed_memory,
     parse_disk_stats, parse_drm_uevent, parse_loadavg, parse_memory, parse_net_stats,
-    parse_per_cpu_times, parse_process_stat, parse_process_stat_full, parse_stat_counters,
-    parse_uptime,
+    parse_per_cpu_times, parse_process_stat, parse_stat_counters, parse_uptime,
 };
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -119,13 +118,13 @@ pub fn processes() -> io::Result<Vec<ProcessUsage>> {
         if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
             continue;
         }
-        let Some((name, cpu_ticks)) = parse_process_stat(&stat_buf) else {
+        let Some(stat) = parse_process_stat(&stat_buf) else {
             continue;
         };
         list.push(ProcessUsage {
             pid,
-            name,
-            cpu_ticks,
+            name: stat.name,
+            cpu_ticks: stat.cpu_ticks,
             memory_kib,
         });
         if list.len() == MAX_PROCESSES {
@@ -213,7 +212,13 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
         if read_into_string(&path.join("stat"), &mut stat_buf).is_err() {
             continue;
         }
-        let Some((name, state, ppid, cpu_ticks, threads)) = parse_process_stat_full(&stat_buf)
+        let Some(crate::system::ProcessStat {
+            name,
+            state,
+            ppid,
+            cpu_ticks,
+            threads,
+        }) = parse_process_stat(&stat_buf)
         else {
             continue;
         };
@@ -313,6 +318,8 @@ pub fn gpu_memory_kib() -> io::Result<u64> {
 }
 
 pub fn cgroup_usage(cgroup: &str) -> io::Result<CgroupUsage> {
+    /// Deepest child cgroup visited below `cgroup`.
+    const MAX_DEPTH: usize = 8;
     if cgroup.split('/').any(|part| part == "..") {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -321,7 +328,6 @@ pub fn cgroup_usage(cgroup: &str) -> io::Result<CgroupUsage> {
     let private_kib = parse_cgroup_private_kib(&stat).ok_or_else(|| invalid("memory.stat"))?;
     // Processes of the whole subtree: services such as systemd-udevd put
     // their processes in child groups without memory accounting of their own.
-    const MAX_DEPTH: usize = 8;
     let mut pids = Vec::new();
     let mut pending = vec![(root, 0)];
     while let Some((directory, depth)) = pending.pop() {
@@ -366,8 +372,8 @@ fn read_i32_file(path: &Path) -> Option<i32> {
 
 /// Resolves and caches PCI GPU names so the ~1.5 MB `pci.ids` database is
 /// scanned at most once per `(vendor, device)` pair across the app's lifetime.
-fn resolve_gpu_name(driver: &str, pci_id: Option<&(String, String)>) -> String {
-    static PCI_CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+fn resolve_gpu_name(driver: &str, pci_id: Option<&PciId>) -> String {
+    static PCI_CACHE: OnceLock<Mutex<HashMap<PciId, String>>> = OnceLock::new();
     if let Some(key) = pci_id {
         let cache = PCI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
@@ -375,7 +381,10 @@ fn resolve_gpu_name(driver: &str, pci_id: Option<&(String, String)>) -> String {
         {
             return cached.clone();
         }
-        let (ven, dev) = key;
+        let PciId {
+            vendor: ven,
+            device: dev,
+        } = key;
         let mut resolved = None;
         for path in ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"] {
             if let Ok(text) = std::fs::read_to_string(path)
@@ -431,7 +440,11 @@ pub fn gpu_stats() -> io::Result<Vec<GpuStat>> {
     for (card, path) in cards.into_iter().take(8) {
         let dev = path.join("device");
         let uevent = std::fs::read_to_string(dev.join("uevent")).unwrap_or_default();
-        let (driver, pci_id, pci_slot) = parse_drm_uevent(&uevent);
+        let DrmUevent {
+            driver,
+            pci_id,
+            pci_slot,
+        } = parse_drm_uevent(&uevent);
         let name = resolve_gpu_name(&driver, pci_id.as_ref());
 
         // AMD amdgpu exposes gpu_busy_percent directly.
@@ -562,7 +575,11 @@ fn static_host_info() -> &'static StaticHostInfo {
     static INFO: OnceLock<StaticHostInfo> = OnceLock::new();
     INFO.get_or_init(|| {
         let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-        let (cpu_model, cpu_cores, _) = parse_cpuinfo(&cpuinfo);
+        let crate::system::CpuInfo {
+            model: cpu_model,
+            cores: cpu_cores,
+            ..
+        } = parse_cpuinfo(&cpuinfo);
         let kernel_version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .unwrap_or_default()
             .trim()
@@ -588,7 +605,7 @@ pub fn system_summary() -> io::Result<SystemSummary> {
     .map(|khz| (khz / 1000) as u32)
     .or_else(|| {
         let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-        parse_cpuinfo(&cpuinfo).2
+        parse_cpuinfo(&cpuinfo).mhz
     });
     let uptime_secs = std::fs::read_to_string("/proc/uptime")
         .ok()
@@ -596,17 +613,18 @@ pub fn system_summary() -> io::Result<SystemSummary> {
     let load_avg = std::fs::read_to_string("/proc/loadavg")
         .ok()
         .map_or([0.0; 3], |s| parse_loadavg(&s));
-    let (context_switches, processes_created) = std::fs::read_to_string("/proc/stat")
+    let counters = std::fs::read_to_string("/proc/stat")
         .ok()
-        .map_or((0, 0), |s| parse_stat_counters(&s));
+        .map(|s| parse_stat_counters(&s))
+        .unwrap_or_default();
     Ok(SystemSummary {
         cpu_model: host.cpu_model.clone(),
         cpu_cores: host.cpu_cores,
         cpu_freq_mhz,
         uptime_secs,
         load_avg,
-        context_switches,
-        processes_created,
+        context_switches: counters.context_switches,
+        processes_created: counters.processes_created,
         kernel_version: host.kernel_version.clone(),
     })
 }

@@ -144,6 +144,7 @@ struct Api {
 // SAFETY: `Api` holds only immutable function pointers loaded from process-wide
 // shared libraries that stay loaded for the lifetime of the process.
 unsafe impl Send for Api {}
+// SAFETY: as for `Send`; the pointers are never written after loading.
 unsafe impl Sync for Api {}
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -165,6 +166,7 @@ fn load_api() -> io::Result<&'static Api> {
         if libudev.is_null() {
             return Err("cannot load libudev.so.1".into());
         }
+        // SAFETY: as above.
         let libinput = unsafe { ffi::dlopen(c"libinput.so.10".as_ptr(), ffi::RTLD_NOW) };
         if libinput.is_null() {
             return Err("cannot load libinput.so.10".into());
@@ -290,6 +292,7 @@ impl InputSession {
         // SAFETY: `INTERFACE` is `'static` and `udev` is valid.
         let ctx = unsafe { (api.udev_create_context)(&INTERFACE, std::ptr::null_mut(), udev) };
         if ctx.is_null() {
+            // SAFETY: releases the only reference to `udev`, which is not used again.
             unsafe {
                 (api.udev_unref)(udev);
             }
@@ -298,6 +301,7 @@ impl InputSession {
         // SAFETY: `ctx` is valid and `"seat0"` is NUL-terminated.
         let rc = unsafe { (api.udev_assign_seat)(ctx, c"seat0".as_ptr()) };
         if rc != 0 {
+            // SAFETY: releases the only references to `ctx` and `udev`, which are not used again.
             unsafe {
                 (api.unref)(ctx);
                 (api.udev_unref)(udev);
@@ -334,6 +338,7 @@ impl InputSession {
                 if ptr.is_null() {
                     String::new()
                 } else {
+                    // SAFETY: libinput returns a NUL-terminated name owned by the live device.
                     unsafe { CStr::from_ptr(ptr) }
                         .to_string_lossy()
                         .into_owned()
@@ -440,7 +445,9 @@ impl InputSession {
             LIBINPUT_EVENT_KEYBOARD_KEY => {
                 // SAFETY: `event` is a keyboard event.
                 let kb = unsafe { (self.api.event_get_keyboard_event)(event) };
+                // SAFETY: `kb` is the keyboard view of the live `event`.
                 let key = unsafe { (self.api.event_keyboard_get_key)(kb) };
+                // SAFETY: as above.
                 let state = unsafe { (self.api.event_keyboard_get_key_state)(kb) };
                 if let Ok(code) = u16::try_from(key) {
                     out.push(SeatEvent::Key {
@@ -452,14 +459,18 @@ impl InputSession {
             LIBINPUT_EVENT_POINTER_MOTION => {
                 // SAFETY: `event` is a pointer motion event.
                 let ptr = unsafe { (self.api.event_get_pointer_event)(event) };
+                // SAFETY: `ptr` is the pointer view of the live `event`.
                 let dx = unsafe { (self.api.event_pointer_get_dx)(ptr) };
+                // SAFETY: as above.
                 let dy = unsafe { (self.api.event_pointer_get_dy)(ptr) };
                 out.push(SeatEvent::PointerMotion { dx, dy });
             }
             LIBINPUT_EVENT_POINTER_BUTTON => {
                 // SAFETY: `event` is a pointer button event.
                 let ptr = unsafe { (self.api.event_get_pointer_event)(event) };
+                // SAFETY: `ptr` is the pointer view of the live `event`.
                 let button = unsafe { (self.api.event_pointer_get_button)(ptr) };
+                // SAFETY: as above.
                 let state = unsafe { (self.api.event_pointer_get_button_state)(ptr) };
                 out.push(SeatEvent::PointerButton {
                     button,
@@ -473,8 +484,10 @@ impl InputSession {
                     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
                     LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL,
                 ] {
+                    // SAFETY: `ptr` is the pointer view of the live `event`.
                     if unsafe { (self.api.event_pointer_has_axis)(ptr, axis) } != 0 {
                         let v120 =
+                            // SAFETY: `ptr` is live and reports this axis.
                             unsafe { (self.api.event_pointer_get_scroll_value_v120)(ptr, axis) };
                         let value = (v120 / 120.0) * WHEEL_STEP;
                         if value != 0.0 {
@@ -502,7 +515,9 @@ impl InputSession {
             LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
             LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL,
         ] {
+            // SAFETY: `ptr` is the pointer view of the live `event`.
             if unsafe { (self.api.event_pointer_has_axis)(ptr, axis) } != 0 {
+                // SAFETY: `ptr` is live and reports this axis.
                 let value = unsafe { (self.api.event_pointer_get_scroll_value)(ptr, axis) };
                 if value != 0.0 {
                     out.push(SeatEvent::PointerAxis { axis, value });

@@ -412,8 +412,8 @@ impl Device {
             ppEnabledExtensionNames: ptr::null(),
         };
         let mut instance = ptr::null_mut();
-        // SAFETY: valid create info; the loader fills `instance`.
         check(
+            // SAFETY: valid create info; the loader fills `instance`.
             unsafe { (library.global.vkCreateInstance)(&create, ptr::null(), &mut instance) },
             "vkCreateInstance",
         )?;
@@ -1178,8 +1178,8 @@ impl Device {
                 pCode: code.as_ptr(),
             };
             let mut module = 0;
-            // SAFETY: the code slice outlives the call.
             check(
+                // SAFETY: the code slice outlives the call.
                 unsafe { (fns.vkCreateShaderModule)(device, &info, ptr::null(), &mut module) },
                 "vkCreateShaderModule",
             )?;
@@ -1663,8 +1663,8 @@ impl ExternalMemory for Import {
             pNext: ptr::null_mut(),
             memoryTypeBits: 0,
         };
-        // SAFETY: the descriptor is valid.
         check(
+            // SAFETY: the descriptor is valid.
             unsafe {
                 (inner.fns.vkGetMemoryFdPropertiesKHR)(
                     inner.device,
@@ -2078,8 +2078,8 @@ impl Frame {
                 flags: vk::BEGIN_ONE_TIME_SUBMIT,
                 pInheritanceInfo: ptr::null(),
             };
-            // SAFETY: the setup buffer was reset in `begin_frame`.
             check(
+                // SAFETY: the setup buffer was reset in `begin_frame`.
                 unsafe { (inner.fns.vkBeginCommandBuffer)(self.setup, &begin) },
                 "vkBeginCommandBuffer",
             )?;
@@ -2408,8 +2408,8 @@ impl Frame {
                     flags: 0,
                 };
                 let mut semaphore = 0;
-                // SAFETY: valid create info.
                 check(
+                    // SAFETY: valid create info.
                     unsafe {
                         (inner.fns.vkCreateSemaphore)(
                             inner.device,

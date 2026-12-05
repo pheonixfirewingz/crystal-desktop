@@ -310,8 +310,8 @@ mod tests {
             controllen: 24,
             flags: 0,
         };
-        // SAFETY: all message pointers refer to writable storage for this call.
         assert_eq!(
+            // SAFETY: all message pointers refer to writable storage for this call.
             unsafe { ffi::recvmsg(receiver.as_raw_fd(), &mut message, 0) }.unwrap(),
             5
         );
