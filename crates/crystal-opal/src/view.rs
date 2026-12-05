@@ -70,17 +70,16 @@ impl Opal {
             parts.push(format!("{} of {}", self.index + 1, self.entries.len()));
         }
         if let Some(shown) = &self.shown {
-            let (width, height) = match shown.vector_size {
-                Some((width, height)) => (width.round() as u32, height.round() as u32),
-                None => {
-                    let (w, h) = shown.view.shown_size();
-                    (w as u32, h as u32)
-                }
+            let (width, height) = if let Some((width, height)) = shown.vector_size {
+                (width.round() as u32, height.round() as u32)
+            } else {
+                let (w, h) = shown.view.shown_size();
+                (w as u32, h as u32)
             };
             parts.push(format!("{width} × {height}"));
             parts.push(shown.format.name().to_owned());
             if let Some(playback) = &shown.playback {
-                parts.push(format!("{} frames", playback.len()));
+                parts.push(format!("{} frames", playback.frame_count()));
             }
         }
         parts.join(" · ")
@@ -192,7 +191,7 @@ impl Opal {
             ));
         }
         if let Some(playback) = self.shown.as_ref().and_then(|s| s.playback.as_ref()) {
-            let (icon, label) = if playback.playing {
+            let (icon, label) = if playback.is_playing() {
                 (IconName::Pause, "Pause animation")
             } else {
                 (IconName::Play, "Play animation")

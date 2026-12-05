@@ -9,13 +9,14 @@ use crystal_renderer::{ArgbImage, Frame};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Debug)]
 pub struct Playback {
     frames: Vec<(Arc<ArgbImage>, Duration)>,
-    pub index: usize,
+    index: usize,
     /// Times the animation plays; 0 is forever.
     loops: u32,
     played: u32,
-    pub playing: bool,
+    playing: bool,
     /// When the next frame is due, set once the current frame is shown.
     due: Option<Instant>,
 }
@@ -39,8 +40,12 @@ impl Playback {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub fn frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
     }
 
     pub fn frame(&self) -> &Arc<ArgbImage> {
@@ -69,7 +74,7 @@ impl Playback {
             self.index += 1;
             return true;
         }
-        self.played += 1;
+        self.played = self.played.saturating_add(1);
         if self.loops != 0 && self.played >= self.loops {
             // Finished: stay on the last frame.
             self.playing = false;

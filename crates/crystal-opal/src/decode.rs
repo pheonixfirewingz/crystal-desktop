@@ -54,7 +54,10 @@ pub fn decode_file(path: &Path) -> io::Result<Decoded> {
         return Err(unsupported("The file is larger than 256 MB."));
     }
     let mut data = Vec::new();
-    file.take(MAX_FILE_BYTES).read_to_end(&mut data)?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_FILE_BYTES {
+        return Err(unsupported("The file is larger than 256 MB."));
+    }
     let extension = path.extension().and_then(|ext| ext.to_str());
     decode_bytes(&data, extension)
 }
@@ -136,6 +139,13 @@ fn decode_webp(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
         .output_buffer_size()
         .ok_or_else(|| invalid("The WebP picture is too large."))?;
     let alpha = decoder.has_alpha();
+    let bpp = if alpha { 4 } else { 3 };
+    let expected = pixels
+        .checked_mul(bpp)
+        .ok_or_else(|| invalid("The WebP picture is too large."))?;
+    if size != expected {
+        return Err(invalid("The WebP picture size does not match its buffer."));
+    }
     let convert = |bytes: &[u8]| -> ArgbImage {
         let pixels = if alpha {
             bytes
@@ -226,6 +236,7 @@ fn decode_jxl(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
         1
     };
     let mut frames = Vec::new();
+    let mut bytes = Vec::new();
     for index in 0..keyframes {
         if !frame_fits(&frames, pixels) {
             frames.truncate(1);
@@ -238,7 +249,25 @@ fn decode_jxl(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
         };
         let mut stream = render.stream();
         let channels = stream.channels() as usize;
-        let mut bytes = vec![0u8; pixels * channels];
+        if stream.width() != width || stream.height() != height {
+            return Err(invalid(
+                "The JPEG XL frame size does not match the picture.",
+            ));
+        }
+        let supported = matches!(
+            (format, channels),
+            (PixelFormat::Gray, 1)
+                | (PixelFormat::Graya, 2)
+                | (PixelFormat::Rgb, 3)
+                | (PixelFormat::Rgba, 4)
+        );
+        if !supported {
+            return Err(unsupported("CMYK JPEG XL pictures are not supported."));
+        }
+        let needed = pixels
+            .checked_mul(channels)
+            .ok_or_else(|| invalid("The JPEG XL picture is too large."))?;
+        bytes.resize(needed, 0);
         stream.write_to_buffer::<u8>(&mut bytes);
         let out: Vec<u32> = match (format, channels) {
             (PixelFormat::Gray, 1) => bytes.iter().map(|&g| opaque(g, g, g)).collect(),
@@ -260,12 +289,12 @@ fn decode_jxl(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
                 .iter()
                 .map(|p| premultiplied(p[0], p[1], p[2], p[3]))
                 .collect(),
-            _ => return Err(unsupported("CMYK JPEG XL pictures are not supported.")),
+            _ => unreachable!("validated supported format and channel count above"),
         };
         // Ticks per second come from the animation header.
         let milliseconds = animation.map_or(0, |(numerator, denominator, _)| {
-            u64::from(render.duration()) * 1000 * u64::from(denominator)
-                / u64::from(numerator.max(1))
+            let ticks = u128::from(render.duration()) * 1000 * u128::from(denominator);
+            u64::try_from(ticks / u128::from(numerator.max(1))).unwrap_or(u64::MAX)
         });
         frames.push(Frame {
             image: ArgbImage {
@@ -279,6 +308,9 @@ fn decode_jxl(data: &[u8]) -> io::Result<(Vec<Frame>, u32)> {
                 std::time::Duration::ZERO
             },
         });
+    }
+    if frames.is_empty() {
+        return Err(invalid("The JPEG XL picture has no frames."));
     }
     let loops = animation.map_or(0, |(_, _, loops)| loops);
     Ok((frames, loops))
@@ -326,8 +358,9 @@ fn decode_svg(data: &[u8]) -> io::Result<(ArgbImage, (f32, f32))> {
         resources_dir: None,
         ..usvg::Options::default()
     };
-    // Only pay for the font scan when the drawing has text.
-    if data.windows(5).any(|w| w == b"<text") {
+    // Only pay for the font scan when the drawing has text (or is gzipped,
+    // where `<text` is hidden behind compression).
+    if data.starts_with(&[0x1f, 0x8b]) || data.windows(5).any(|w| w == b"<text") {
         options.fontdb = fonts();
         // Text without a font-family gets the serif face, as in browsers.
         options.font_family = "serif".into();
@@ -335,6 +368,9 @@ fn decode_svg(data: &[u8]) -> io::Result<(ArgbImage, (f32, f32))> {
     let tree = usvg::Tree::from_data(data, &options).map_err(invalid)?;
     let size = tree.size();
     let (svg_width, svg_height) = (size.width(), size.height());
+    if !svg_width.is_finite() || !svg_height.is_finite() || svg_width <= 0.0 || svg_height <= 0.0 {
+        return Err(invalid("The SVG picture has no area."));
+    }
     let longest = svg_width.max(svg_height).max(1.0);
     let factor = longest.clamp(SVG_MIN_SIDE, SVG_MAX_SIDE) / longest;
     let width = (svg_width * factor).round().max(1.0) as u32;
@@ -394,5 +430,39 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(is_picture_path(Path::new("/a/B.JPG")));
         assert!(!is_picture_path(Path::new("/a/notes.txt")));
+    }
+
+    #[test]
+    fn malformed_headers_return_errors_without_panicking() {
+        let cases: &[(&[u8], Option<&str>)] = &[
+            (b"", None),
+            (b"\x89PNG\r\n\x1a\n", Some("png")),
+            (b"\xff\xd8\xff\xe0\x00", Some("jpg")),
+            (b"BM\x00\x00\x00\x00", Some("bmp")),
+            (b"RIFF\x00\x00\x00\x00WEBP", Some("webp")),
+            (
+                b"RIFF\x10\x00\x00\x00WEBPVP8 \x00\x00\x00\x00",
+                Some("webp"),
+            ),
+            (b"\xff\x0a\x00\x00\x00", Some("jxl")),
+            (b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a\x00\x00", Some("jxl")),
+            (
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\"/>",
+                Some("svg"),
+            ),
+            (
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"-5\" height=\"10\"/>",
+                Some("svg"),
+            ),
+            (b"<svg><unclosed", Some("svg")),
+            (b"\x1f\x8b\x08\x00corrupt", Some("svgz")),
+        ];
+        for (bytes, ext) in cases {
+            assert!(
+                decode_bytes(bytes, *ext).is_err(),
+                "expected error for {ext:?} ({} bytes)",
+                bytes.len()
+            );
+        }
     }
 }

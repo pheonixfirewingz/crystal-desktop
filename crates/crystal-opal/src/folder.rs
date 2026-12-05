@@ -1,23 +1,23 @@
 //! The pictures beside the one on screen, for previous and next.
 
 use crate::decode::is_picture_path;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 /// Pictures listed per folder at most.
 pub const MAX_ENTRIES: usize = 10_000;
 
-/// The pictures in `path`'s folder in name order, and `path`'s place
-/// among them (it is included even when its extension is unusual).
-pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
+/// The pictures in `dir` in natural name order, skipping hidden files
+/// and subdirectories.
+pub fn pictures_in_dir(dir: &Path) -> Vec<PathBuf> {
     let mut entries = Vec::new();
-    if let Some(dir) = path.parent()
-        && let Ok(read) = std::fs::read_dir(if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        })
-    {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    if let Ok(read) = std::fs::read_dir(target) {
         for entry in read.flatten().take(MAX_ENTRIES * 4) {
             let candidate = entry.path();
             let hidden = candidate
@@ -36,11 +36,19 @@ pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
             }
         }
     }
+    entries.sort_by(|a, b| natural_order(&file_name_lossy(a), &file_name_lossy(b)));
+    entries
+}
+
+/// The pictures in `path`'s folder in name order, and `path`'s place
+/// among them (it is included even when its extension is unusual).
+pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
+    let mut entries = path.parent().map(pictures_in_dir).unwrap_or_default();
     let file_name = path.file_name();
     if !entries.iter().any(|entry| entry.file_name() == file_name) {
         entries.push(path.to_path_buf());
+        entries.sort_by(|a, b| natural_order(&file_name_lossy(a), &file_name_lossy(b)));
     }
-    entries.sort_by(|a, b| natural_order(&display_name(a), &display_name(b)));
     let index = entries
         .iter()
         .position(|entry| entry.file_name() == file_name)
@@ -48,31 +56,35 @@ pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
     (entries, index)
 }
 
+fn file_name_lossy(path: &Path) -> Cow<'_, str> {
+    path.file_name().map_or_else(
+        || Cow::Owned(path.display().to_string()),
+        |name| name.to_string_lossy(),
+    )
+}
+
 pub fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+    file_name_lossy(path).into_owned()
+}
+
+fn split_digits(s: &str) -> (&str, &str) {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s.split_at(end)
 }
 
 /// Case-insensitive order with digit runs compared as numbers, so
 /// `IMG_9` comes before `IMG_10`.
-pub fn natural_order(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+pub fn natural_order(mut a: &str, mut b: &str) -> Ordering {
     loop {
-        match (a.peek().copied(), b.peek().copied()) {
+        match (a.chars().next(), b.chars().next()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-                    let mut digits = String::new();
-                    while let Some(&c) = chars.peek().filter(|c| c.is_ascii_digit()) {
-                        digits.push(c);
-                        chars.next();
-                    }
-                    digits
-                };
-                let (left, right) = (take(&mut a), take(&mut b));
+                let (left, rest_a) = split_digits(a);
+                let (right, rest_b) = split_digits(b);
+                a = rest_a;
+                b = rest_b;
                 let (left_trim, right_trim) =
                     (left.trim_start_matches('0'), right.trim_start_matches('0'));
                 let order = left_trim
@@ -89,8 +101,8 @@ pub fn natural_order(a: &str, b: &str) -> Ordering {
                 if order != Ordering::Equal {
                     return order;
                 }
-                a.next();
-                b.next();
+                a = &a[x.len_utf8()..];
+                b = &b[y.len_utf8()..];
             }
         }
     }
