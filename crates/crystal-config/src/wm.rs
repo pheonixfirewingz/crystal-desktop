@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Maximum number of configured window rules.
 pub const MAX_WINDOW_RULES: usize = 64;
@@ -75,10 +76,12 @@ impl WindowRule {
             return false;
         }
         if !self.app_id.is_empty() {
-            let needle = self.app_id.to_ascii_lowercase();
-            let hay = app_id.to_ascii_lowercase();
-            let exact = hay == needle;
-            let suffix = hay.ends_with(&format!(".{needle}"));
+            let (needle, hay) = (self.app_id.as_bytes(), app_id.as_bytes());
+            let exact = hay.eq_ignore_ascii_case(needle);
+            let suffix = hay.len() > needle.len() && {
+                let (head, tail) = hay.split_at(hay.len() - needle.len());
+                head.ends_with(b".") && tail.eq_ignore_ascii_case(needle)
+            };
             if !exact && !suffix {
                 return false;
             }
@@ -231,18 +234,19 @@ impl KeyCombo {
             if token.is_empty() {
                 return None;
             }
-            match token.to_ascii_lowercase().as_str() {
-                "shift" | "⇧" => mods |= MOD_SHIFT,
-                "ctrl" | "control" => mods |= MOD_CTRL,
-                "alt" => mods |= MOD_ALT,
-                "super" | "meta" | "logo" => mods |= MOD_SUPER,
-                other => {
-                    if key.is_some() {
-                        return None;
-                    }
-                    key = parse_evdev_key(other);
-                    key?;
-                }
+            let is = |names: &[&str]| names.iter().any(|name| token.eq_ignore_ascii_case(name));
+            if is(&["shift", "⇧"]) {
+                mods |= MOD_SHIFT;
+            } else if is(&["ctrl", "control"]) {
+                mods |= MOD_CTRL;
+            } else if is(&["alt"]) {
+                mods |= MOD_ALT;
+            } else if is(&["super", "meta", "logo"]) {
+                mods |= MOD_SUPER;
+            } else if key.is_some() {
+                return None;
+            } else {
+                key = Some(parse_evdev_key(token)?);
             }
         }
         // Compositor shortcuts require at least one modifier unless it's a function key.
@@ -253,24 +257,23 @@ impl KeyCombo {
         }
         Some(Self { mods, key })
     }
+}
 
-    /// Formats the combo in canonical human-readable order (`Super+Ctrl+Alt+Shift+Key`).
-    pub fn format(self) -> String {
-        let mut parts: Vec<&str> = Vec::with_capacity(5);
-        if self.mods & MOD_SUPER != 0 {
-            parts.push("Super");
+/// The canonical spelling, modifiers first: `Super+Ctrl+Alt+Shift+Key`.
+/// [`KeyCombo::parse`] reads it back.
+impl fmt::Display for KeyCombo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (bit, name) in [
+            (MOD_SUPER, "Super"),
+            (MOD_CTRL, "Ctrl"),
+            (MOD_ALT, "Alt"),
+            (MOD_SHIFT, "Shift"),
+        ] {
+            if self.mods & bit != 0 {
+                write!(formatter, "{name}+")?;
+            }
         }
-        if self.mods & MOD_CTRL != 0 {
-            parts.push("Ctrl");
-        }
-        if self.mods & MOD_ALT != 0 {
-            parts.push("Alt");
-        }
-        if self.mods & MOD_SHIFT != 0 {
-            parts.push("Shift");
-        }
-        parts.push(evdev_key_name(self.key).unwrap_or("Unknown"));
-        parts.join("+")
+        formatter.write_str(evdev_key_name(self.key).unwrap_or("Unknown"))
     }
 }
 
@@ -556,164 +559,125 @@ pub fn shortcut_action_for(
         .find(|&action| effective_shortcut(shortcuts, action) == Some(combo))
 }
 
+/// Linux evdev keycodes Crystal can bind, with their display names.
+/// [`parse_evdev_key`] accepts every name in any case.
+const KEY_NAMES: [(u32, &str); 73] = [
+    (1, "Escape"),
+    (2, "1"),
+    (3, "2"),
+    (4, "3"),
+    (5, "4"),
+    (6, "5"),
+    (7, "6"),
+    (8, "7"),
+    (9, "8"),
+    (10, "9"),
+    (11, "0"),
+    (12, "Minus"),
+    (13, "Equal"),
+    (14, "Backspace"),
+    (15, "Tab"),
+    (16, "Q"),
+    (17, "W"),
+    (18, "E"),
+    (19, "R"),
+    (20, "T"),
+    (21, "Y"),
+    (22, "U"),
+    (23, "I"),
+    (24, "O"),
+    (25, "P"),
+    (26, "LeftBracket"),
+    (27, "RightBracket"),
+    (28, "Return"),
+    (30, "A"),
+    (31, "S"),
+    (32, "D"),
+    (33, "F"),
+    (34, "G"),
+    (35, "H"),
+    (36, "J"),
+    (37, "K"),
+    (38, "L"),
+    (39, "Semicolon"),
+    (40, "Apostrophe"),
+    (41, "Grave"),
+    (43, "Backslash"),
+    (44, "Z"),
+    (45, "X"),
+    (46, "C"),
+    (47, "V"),
+    (48, "B"),
+    (49, "N"),
+    (50, "M"),
+    (51, "Comma"),
+    (52, "Period"),
+    (53, "Slash"),
+    (57, "Space"),
+    (59, "F1"),
+    (60, "F2"),
+    (61, "F3"),
+    (62, "F4"),
+    (63, "F5"),
+    (64, "F6"),
+    (65, "F7"),
+    (66, "F8"),
+    (67, "F9"),
+    (68, "F10"),
+    (87, "F11"),
+    (88, "F12"),
+    (102, "Home"),
+    (103, "Up"),
+    (104, "PageUp"),
+    (105, "Left"),
+    (106, "Right"),
+    (107, "End"),
+    (108, "Down"),
+    (109, "PageDown"),
+    (111, "Delete"),
+];
+
+/// Further spellings [`parse_evdev_key`] accepts.
+const KEY_ALIASES: [(&str, u32); 14] = [
+    ("esc", 1),
+    ("-", 12),
+    ("=", 13),
+    ("[", 26),
+    ("]", 27),
+    ("enter", 28),
+    (";", 39),
+    ("'", 40),
+    ("`", 41),
+    ("\\", 43),
+    (",", 51),
+    (".", 52),
+    ("/", 53),
+    ("del", 111),
+];
+
 /// Maps a Linux evdev keycode to a display name.
 pub const fn evdev_key_name(key: u32) -> Option<&'static str> {
-    match key {
-        1 => Some("Escape"),
-        2 => Some("1"),
-        3 => Some("2"),
-        4 => Some("3"),
-        5 => Some("4"),
-        6 => Some("5"),
-        7 => Some("6"),
-        8 => Some("7"),
-        9 => Some("8"),
-        10 => Some("9"),
-        11 => Some("0"),
-        12 => Some("Minus"),
-        13 => Some("Equal"),
-        14 => Some("Backspace"),
-        15 => Some("Tab"),
-        16 => Some("Q"),
-        17 => Some("W"),
-        18 => Some("E"),
-        19 => Some("R"),
-        20 => Some("T"),
-        21 => Some("Y"),
-        22 => Some("U"),
-        23 => Some("I"),
-        24 => Some("O"),
-        25 => Some("P"),
-        26 => Some("LeftBracket"),
-        27 => Some("RightBracket"),
-        28 => Some("Return"),
-        30 => Some("A"),
-        31 => Some("S"),
-        32 => Some("D"),
-        33 => Some("F"),
-        34 => Some("G"),
-        35 => Some("H"),
-        36 => Some("J"),
-        37 => Some("K"),
-        38 => Some("L"),
-        39 => Some("Semicolon"),
-        40 => Some("Apostrophe"),
-        41 => Some("Grave"),
-        43 => Some("Backslash"),
-        44 => Some("Z"),
-        45 => Some("X"),
-        46 => Some("C"),
-        47 => Some("V"),
-        48 => Some("B"),
-        49 => Some("N"),
-        50 => Some("M"),
-        51 => Some("Comma"),
-        52 => Some("Period"),
-        53 => Some("Slash"),
-        57 => Some("Space"),
-        59 => Some("F1"),
-        60 => Some("F2"),
-        61 => Some("F3"),
-        62 => Some("F4"),
-        63 => Some("F5"),
-        64 => Some("F6"),
-        65 => Some("F7"),
-        66 => Some("F8"),
-        67 => Some("F9"),
-        68 => Some("F10"),
-        87 => Some("F11"),
-        88 => Some("F12"),
-        102 => Some("Home"),
-        103 => Some("Up"),
-        104 => Some("PageUp"),
-        105 => Some("Left"),
-        106 => Some("Right"),
-        107 => Some("End"),
-        108 => Some("Down"),
-        109 => Some("PageDown"),
-        111 => Some("Delete"),
-        _ => None,
+    let mut index = 0;
+    while index < KEY_NAMES.len() {
+        if KEY_NAMES[index].0 == key {
+            return Some(KEY_NAMES[index].1);
+        }
+        index += 1;
     }
+    None
 }
 
 /// Parses a key name (case-insensitive) into a Linux evdev keycode.
 pub fn parse_evdev_key(name: &str) -> Option<u32> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "escape" | "esc" => Some(1),
-        "1" => Some(2),
-        "2" => Some(3),
-        "3" => Some(4),
-        "4" => Some(5),
-        "5" => Some(6),
-        "6" => Some(7),
-        "7" => Some(8),
-        "8" => Some(9),
-        "9" => Some(10),
-        "0" => Some(11),
-        "minus" | "-" => Some(12),
-        "equal" | "=" => Some(13),
-        "backspace" => Some(14),
-        "tab" => Some(15),
-        "q" => Some(16),
-        "w" => Some(17),
-        "e" => Some(18),
-        "r" => Some(19),
-        "t" => Some(20),
-        "y" => Some(21),
-        "u" => Some(22),
-        "i" => Some(23),
-        "o" => Some(24),
-        "p" => Some(25),
-        "leftbracket" | "[" => Some(26),
-        "rightbracket" | "]" => Some(27),
-        "return" | "enter" => Some(28),
-        "a" => Some(30),
-        "s" => Some(31),
-        "d" => Some(32),
-        "f" => Some(33),
-        "g" => Some(34),
-        "h" => Some(35),
-        "j" => Some(36),
-        "k" => Some(37),
-        "l" => Some(38),
-        "semicolon" | ";" => Some(39),
-        "apostrophe" | "'" => Some(40),
-        "grave" | "`" => Some(41),
-        "backslash" | "\\" => Some(43),
-        "z" => Some(44),
-        "x" => Some(45),
-        "c" => Some(46),
-        "v" => Some(47),
-        "b" => Some(48),
-        "n" => Some(49),
-        "m" => Some(50),
-        "comma" | "," => Some(51),
-        "period" | "." => Some(52),
-        "slash" | "/" => Some(53),
-        "space" => Some(57),
-        "f1" => Some(59),
-        "f2" => Some(60),
-        "f3" => Some(61),
-        "f4" => Some(62),
-        "f5" => Some(63),
-        "f6" => Some(64),
-        "f7" => Some(65),
-        "f8" => Some(66),
-        "f9" => Some(67),
-        "f10" => Some(68),
-        "f11" => Some(87),
-        "f12" => Some(88),
-        "home" => Some(102),
-        "up" => Some(103),
-        "pageup" => Some(104),
-        "left" => Some(105),
-        "right" => Some(106),
-        "end" => Some(107),
-        "down" => Some(108),
-        "pagedown" => Some(109),
-        "delete" | "del" => Some(111),
-        _ => None,
-    }
+    let name = name.trim();
+    KEY_NAMES
+        .iter()
+        .find_map(|&(key, known)| name.eq_ignore_ascii_case(known).then_some(key))
+        .or_else(|| {
+            KEY_ALIASES
+                .iter()
+                .find_map(|&(alias, key)| name.eq_ignore_ascii_case(alias).then_some(key))
+        })
 }
 
 pub(crate) fn parse_window_rules(object: &Map<String, Value>) -> Vec<WindowRule> {
@@ -869,7 +833,7 @@ pub(crate) fn parse_shortcuts(object: &Map<String, Value>) -> BTreeMap<String, S
         if raw.trim().is_empty() {
             out.insert(key.clone(), String::new());
         } else if let Some(combo) = KeyCombo::parse(raw) {
-            out.insert(key.clone(), combo.format());
+            out.insert(key.clone(), combo.to_string());
         }
     }
     out
@@ -899,9 +863,9 @@ mod tests {
     #[test]
     fn key_combo_roundtrip_and_conflict_detection() {
         let combo = KeyCombo::parse("super+shift+space").unwrap();
-        assert_eq!(combo.format(), "Super+Shift+Space");
+        assert_eq!(combo.to_string(), "Super+Shift+Space");
         assert_eq!(KeyCombo::parse("plain_a"), None);
-        assert_eq!(KeyCombo::parse("F11").unwrap().format(), "F11");
+        assert_eq!(KeyCombo::parse("F11").unwrap().to_string(), "F11");
 
         let mut map = BTreeMap::new();
         // Bind CloseWindow to Super+Q, which conflicts with OpenTerminal.
@@ -912,6 +876,46 @@ mod tests {
         map.insert(ShortcutAction::OpenTerminal.id().into(), String::new());
         assert!(shortcut_conflicts(&map, ShortcutAction::CloseWindow, conflict_combo).is_empty());
         assert_eq!(effective_shortcut(&map, ShortcutAction::OpenTerminal), None);
+    }
+
+    #[test]
+    fn key_names_and_aliases_parse_back() {
+        for key in 0..256 {
+            if let Some(name) = evdev_key_name(key) {
+                assert_eq!(parse_evdev_key(name), Some(key), "{name}");
+                assert_eq!(parse_evdev_key(&name.to_ascii_uppercase()), Some(key));
+            }
+        }
+        for (alias, key) in [
+            ("esc", 1),
+            ("Enter", 28),
+            ("\\", 43),
+            ("DEL", 111),
+            (" . ", 52),
+        ] {
+            assert_eq!(parse_evdev_key(alias), Some(key), "{alias}");
+        }
+        assert_eq!(parse_evdev_key("nope"), None);
+        assert_eq!(
+            KeyCombo::parse("CONTROL+⇧+enter"),
+            Some(KeyCombo::new(MOD_CTRL | MOD_SHIFT, 28))
+        );
+        assert_eq!(KeyCombo::parse("Super+A+B"), None);
+        assert_eq!(KeyCombo::parse("Super+"), None);
+    }
+
+    #[test]
+    fn window_rule_app_id_matches_whole_or_after_a_dot() {
+        let rule = WindowRule {
+            app_id: "Onyx".into(),
+            ..Default::default()
+        };
+        assert!(rule.matches("onyx", None));
+        assert!(rule.matches("CRYSTAL.ONYX", None));
+        assert!(!rule.matches("crystalonyx", None));
+        assert!(!rule.matches("x.onyx2", None));
+        assert!(!rule.matches("é.onyxé", None));
+        assert!(rule.matches("é.onyx", None));
     }
 
     #[test]
