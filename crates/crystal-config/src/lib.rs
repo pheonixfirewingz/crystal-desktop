@@ -659,8 +659,8 @@ impl Config {
         self.to_validated_json().map(|_| ())
     }
 
-    /// The bytes to save and the configuration they parse back to.
-    pub(crate) fn to_validated_json(&self) -> Result<(Vec<u8>, Self), ConfigError> {
+    /// The validated JSON bytes to save.
+    pub(crate) fn to_validated_json(&self) -> Result<Vec<u8>, ConfigError> {
         // Parsing turns an invalid assistant section off rather than failing,
         // so refuse to save one here instead of silently changing it.
         if !self.assistant.is_valid() {
@@ -669,8 +669,8 @@ impl Config {
             ));
         }
         let bytes = self.to_pretty_json()?;
-        let parsed = Self::parse(&bytes)?;
-        Ok((bytes, parsed))
+        let _ = Self::parse(&bytes)?;
+        Ok(bytes)
     }
 }
 

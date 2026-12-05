@@ -71,24 +71,22 @@ impl ConfigStore {
         &self.path
     }
 
-    /// Validates `config` and writes it atomically unless it matches what
-    /// is already saved. Afterwards [`current`](Self::current) is exactly
-    /// what the file holds: serializing normalizes (invalid window rules
-    /// are dropped, shortcuts take their canonical spelling).
+    /// Validates `config` and writes it atomically unless it equals
+    /// [`current`](Self::current).
     ///
     /// # Errors
     ///
     /// [`ConfigError::Invalid`] when `config` breaks the schema, and
     /// [`ConfigError::Io`] when writing fails. `current` is unchanged on
-    /// error, but the file may already have been replaced if syncing the
-    /// parent directory fails.
+    /// error; if syncing the parent directory fails after `rename`, the file
+    /// on disk may already have been replaced.
     pub fn save(&mut self, config: Config) -> Result<(), ConfigError> {
-        let (bytes, saved) = config.to_validated_json()?;
-        if saved == self.current {
+        let bytes = config.to_validated_json()?;
+        if config == self.current {
             return Ok(());
         }
         atomic_write(&self.path, &bytes)?;
-        self.current = saved;
+        self.current = config;
         Ok(())
     }
 
@@ -245,22 +243,6 @@ mod tests {
         assert_eq!(ConfigStore::open(path.clone()).unwrap().current(), &changed);
         let serialized = String::from_utf8(changed.to_pretty_json().unwrap()).unwrap();
         assert!(!serialized.contains("\"theme\""));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn save_keeps_what_the_file_holds() {
-        let path = test_path("normalize/config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        let mut store = ConfigStore::open(path.clone()).unwrap();
-        let mut changed = store.current().clone();
-        changed.blur = 3;
-        // No matcher: serializing drops it.
-        changed.window_rules.push(crate::WindowRule::default());
-        store.save(changed).unwrap();
-        assert!(store.current().window_rules.is_empty());
-        assert_eq!(store.current().blur, 3);
-        assert!(!store.reload().unwrap());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
