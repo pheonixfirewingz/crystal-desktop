@@ -36,9 +36,9 @@ pub use display_color::{
 pub use error::ConfigError;
 pub use proxy::{DEFAULT_PROXY_IGNORE, PROXY_VARIABLES, ProxyMode};
 pub use schedule::{
-    HOLIDAY_SPANS, HOLIDAYS, Holiday, HolidaySpan, MAX_WALLPAPER_RULES, SEASONS, Season,
-    WallpaperRule, WallpaperSchedule, WallpaperWindow, discover_wallpapers_in_dir, easter_sunday,
-    thanksgiving_day,
+    HOLIDAY_SPANS, HOLIDAYS, Holiday, HolidaySpan, MAX_WALLPAPER_RULES, ParseWindowError, SEASONS,
+    Season, WallpaperRule, WallpaperSchedule, WallpaperWindow, discover_wallpapers_in_dir,
+    easter_sunday, thanksgiving_day,
 };
 pub use store::{ConfigStore, ConfigWatcher, atomic_write, config_path};
 pub use wm::{
@@ -628,7 +628,18 @@ impl Config {
         Ok(bytes)
     }
 
+    /// Checks that `self` would survive a save and reload unchanged in
+    /// meaning.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] naming the first field out of bounds.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.to_validated_json().map(|_| ())
+    }
+
+    /// The bytes to save and the configuration they parse back to.
+    pub(crate) fn to_validated_json(&self) -> Result<(Vec<u8>, Self), ConfigError> {
         // Parsing turns an invalid assistant section off rather than failing,
         // so refuse to save one here instead of silently changing it.
         if !self.assistant.is_valid() {
@@ -636,7 +647,9 @@ impl Config {
                 "allow_apps and deny_apps must hold at most 256 app ids of 1–255 bytes",
             ));
         }
-        Self::parse(&self.to_pretty_json()?).map(|_| ())
+        let bytes = self.to_pretty_json()?;
+        let parsed = Self::parse(&bytes)?;
+        Ok((bytes, parsed))
     }
 }
 

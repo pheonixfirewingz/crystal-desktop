@@ -5118,7 +5118,7 @@ fn main() -> Result<()> {
         config,
         config_watcher,
         apps_watcher: (!deterministic).then(AppWatcher::open).flatten(),
-        config_error,
+        config_error: config_error.map(|e| e.to_string()),
         applied_quick,
         deterministic,
         animations_env: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_none(),

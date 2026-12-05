@@ -610,6 +610,7 @@ pub struct Refract {
 
 pub fn run(page: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let (store, status) = ConfigStore::open_resilient(config_path()?)?;
+    let status = status.map(|e| e.to_string());
     let watch = ConfigWatcher::new(store.path())?;
     let page_id = match page {
         Some("desktop") | None => Page::Appearance,
@@ -1539,7 +1540,7 @@ impl Refract {
                     Err(error) => {
                         self.open_dialog(
                             Dialog::AddDateRule {
-                                error: Some(error.into()),
+                                error: Some(error.to_string()),
                             },
                             Some(TextField::new(raw)),
                         );
@@ -1555,7 +1556,7 @@ impl Refract {
                     Err(error) => {
                         self.open_dialog(
                             Dialog::AddTimeRule {
-                                error: Some(error.into()),
+                                error: Some(error.to_string()),
                             },
                             Some(TextField::new(raw)),
                         );
