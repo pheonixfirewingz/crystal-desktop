@@ -443,14 +443,8 @@ impl Output {
 
 /// The (fourcc, modifier) pairs of a `struct drm_format_modifier_blob`.
 fn parse_in_formats(blob: &[u8]) -> Vec<(u32, u64)> {
-    let u32_at = |offset: usize| {
-        let bytes = blob.get(offset..offset.checked_add(4)?)?;
-        Some(u32::from_ne_bytes(bytes.try_into().ok()?))
-    };
-    let u64_at = |offset: usize| {
-        let bytes = blob.get(offset..offset.checked_add(8)?)?;
-        Some(u64::from_ne_bytes(bytes.try_into().ok()?))
-    };
+    let u32_at = |offset| super::bytes::u32_at(blob, offset);
+    let u64_at = |offset| super::bytes::u64_at(blob, offset);
     let header = |index: usize| u32_at(index * 4).map(|value| value as usize);
     let (Some(formats), Some(formats_at), Some(modifiers), Some(modifiers_at)) =
         (header(2), header(3), header(4), header(5))
@@ -1427,11 +1421,13 @@ impl Card {
             if count == 0 {
                 return Ok(completed);
             }
+            let events = &buffer[..count];
             let mut offset = 0;
-            while offset + 8 <= count {
-                let kind = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
-                let length =
-                    u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            while let (Some(kind), Some(length)) = (
+                super::bytes::u32_at(events, offset),
+                super::bytes::u32_at(events, offset + 4),
+            ) {
+                let length = length as usize;
                 if length < 8 {
                     break;
                 }

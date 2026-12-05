@@ -146,11 +146,12 @@ impl InputDevice {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => return Err(error),
             };
-            for record in buffer[..count].chunks_exact(EVENT_SIZE) {
+            let (records, _) = buffer[..count].as_chunks::<EVENT_SIZE>();
+            for record in records {
                 out.push(RawInputEvent {
                     kind: u16::from_ne_bytes([record[16], record[17]]),
                     code: u16::from_ne_bytes([record[18], record[19]]),
-                    value: i32::from_ne_bytes(record[20..24].try_into().unwrap()),
+                    value: i32::from_ne_bytes([record[20], record[21], record[22], record[23]]),
                 });
             }
         }
@@ -198,13 +199,15 @@ mod tests {
             caps_lock: true,
             scroll_lock: false,
         });
-        let decoded: Vec<(u16, u16, i32)> = bytes
-            .chunks_exact(EVENT_SIZE)
+        let (records, rest) = bytes.as_chunks::<EVENT_SIZE>();
+        assert!(rest.is_empty(), "{} trailing bytes", rest.len());
+        let decoded: Vec<(u16, u16, i32)> = records
+            .iter()
             .map(|record| {
                 (
                     u16::from_ne_bytes([record[16], record[17]]),
                     u16::from_ne_bytes([record[18], record[19]]),
-                    i32::from_ne_bytes(record[20..24].try_into().unwrap()),
+                    i32::from_ne_bytes([record[20], record[21], record[22], record[23]]),
                 )
             })
             .collect();

@@ -138,12 +138,12 @@ pub mod fs {
         }
     }
 
-    /// Queries capacity statistics for the filesystem containing `path`.
     /// Resolves an open file descriptor to its canonical filesystem path.
     pub fn fd_path(fd: crate::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
         crate::platform::fs::fd_path(fd)
     }
 
+    /// Queries capacity statistics for the filesystem containing `path`.
     pub fn statvfs(path: &std::path::Path) -> std::io::Result<FsSpace> {
         crate::platform::fs::statvfs(path)
     }
@@ -166,7 +166,9 @@ pub mod net {
     pub fn take_inherited_stream(fd: crate::fd::RawFd) -> io::Result<UnixStream> {
         use std::sync::Mutex;
         static TAKEN: Mutex<Vec<crate::fd::RawFd>> = Mutex::new(Vec::new());
-        let mut taken = TAKEN.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut taken = TAKEN
+            .lock()
+            .expect("inherited-descriptor list lock poisoned");
         if fd < 3 || taken.contains(&fd) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1508,23 +1510,44 @@ pub mod system {
         pub rapl_package_uj: Option<u64>,
     }
 
-    /// Parses `(driver, vendor_hex, device_hex, pci_slot)` from `/sys/class/drm/cardN/device/uevent`.
-    pub fn parse_drm_uevent(uevent: &str) -> (String, Option<(String, String)>, String) {
-        let mut driver = String::new();
-        let mut pci_id = None;
-        let mut pci_slot = String::new();
+    /// A PCI vendor and device ID pair, as lowercase hex without `0x`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct PciId {
+        /// Vendor ID (`8086` for Intel).
+        pub vendor: String,
+        /// Device ID within the vendor's range.
+        pub device: String,
+    }
+
+    /// The fields of a DRM card's `device/uevent` that name the hardware.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct DrmUevent {
+        /// Kernel driver bound to the device (`i915`, `amdgpu`); empty if absent.
+        pub driver: String,
+        /// PCI IDs, absent for non-PCI devices.
+        pub pci_id: Option<PciId>,
+        /// PCI slot (`0000:00:02.0`); empty if absent.
+        pub pci_slot: String,
+    }
+
+    /// Parses `/sys/class/drm/cardN/device/uevent`.
+    pub fn parse_drm_uevent(uevent: &str) -> DrmUevent {
+        let mut parsed = DrmUevent::default();
         for line in uevent.lines() {
             if let Some(v) = line.strip_prefix("DRIVER=") {
-                driver = v.trim().to_owned();
+                v.trim().clone_into(&mut parsed.driver);
             } else if let Some(v) = line.strip_prefix("PCI_ID=")
-                && let Some((ven, dev)) = v.trim().split_once(':')
+                && let Some((vendor, device)) = v.trim().split_once(':')
             {
-                pci_id = Some((ven.to_ascii_lowercase(), dev.to_ascii_lowercase()));
+                parsed.pci_id = Some(PciId {
+                    vendor: vendor.to_ascii_lowercase(),
+                    device: device.to_ascii_lowercase(),
+                });
             } else if let Some(v) = line.strip_prefix("PCI_SLOT_NAME=") {
-                pci_slot = v.trim().to_owned();
+                v.trim().clone_into(&mut parsed.pci_slot);
             }
         }
-        (driver, pci_id, pci_slot)
+        parsed
     }
 
     /// Looks up a human-readable PCI vendor + device name in `pci.ids` text.
@@ -1551,10 +1574,11 @@ pub mod system {
                     && id.trim().eq_ignore_ascii_case(device)
                 {
                     let dev_name = name.trim();
+                    let lower = dev_name.to_lowercase();
                     return Some(
-                        if dev_name.to_lowercase().contains("intel")
-                            || dev_name.to_lowercase().contains("amd")
-                            || dev_name.to_lowercase().contains("nvidia")
+                        if ["intel", "amd", "nvidia"]
+                            .iter()
+                            .any(|maker| lower.contains(maker))
                         {
                             dev_name.to_owned()
                         } else if vendor_name.contains("Intel") {
@@ -1623,18 +1647,27 @@ pub mod system {
             .collect()
     }
 
-    /// Parses `ctxt` and `processes` counters from `/proc/stat`.
-    pub fn parse_stat_counters(stat: &str) -> (u64, u64) {
-        let mut ctxt = 0;
-        let mut procs = 0;
+    /// Boot-time counters from `/proc/stat`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct StatCounters {
+        /// Context switches since boot (`ctxt`).
+        pub context_switches: u64,
+        /// Processes and threads created since boot (`processes`).
+        pub processes_created: u64,
+    }
+
+    /// Parses the `ctxt` and `processes` counters from `/proc/stat`; a
+    /// missing or malformed counter reads as zero.
+    pub fn parse_stat_counters(stat: &str) -> StatCounters {
+        let mut counters = StatCounters::default();
         for line in stat.lines() {
             if let Some(rest) = line.strip_prefix("ctxt ") {
-                ctxt = rest.trim().parse().unwrap_or(0);
+                counters.context_switches = rest.trim().parse().unwrap_or(0);
             } else if let Some(rest) = line.strip_prefix("processes ") {
-                procs = rest.trim().parse().unwrap_or(0);
+                counters.processes_created = rest.trim().parse().unwrap_or(0);
             }
         }
-        (ctxt, procs)
+        counters
     }
 
     /// Parses memory totals from a `/proc/meminfo`-style text.
@@ -1780,15 +1813,24 @@ pub mod system {
         })
     }
 
-    /// Parses the name and user plus system ticks from a `/proc/PID/stat`
-    /// line. The name is in parentheses and may itself contain spaces or `)`.
-    pub fn parse_process_stat(stat: &str) -> Option<(String, u64)> {
-        let (name, _state, _ppid, ticks, _threads) = parse_process_stat_full(stat)?;
-        Some((name, ticks))
+    /// The fields of a `/proc/PID/stat` line Crystal reads.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProcessStat {
+        /// Command name (`comm`), at most 15 bytes.
+        pub name: String,
+        /// Scheduler state.
+        pub state: ProcessState,
+        /// Parent process ID; zero for the kernel's own threads.
+        pub ppid: u32,
+        /// User plus system CPU time in clock ticks.
+        pub cpu_ticks: u64,
+        /// Threads in the process, at least one.
+        pub threads: u32,
     }
 
-    /// Parses `(name, state, ppid, cpu_ticks, num_threads)` from `/proc/PID/stat`.
-    pub fn parse_process_stat_full(stat: &str) -> Option<(String, ProcessState, u32, u64, u32)> {
+    /// Parses a `/proc/PID/stat` line. The name is in parentheses and may
+    /// itself contain spaces or `)`.
+    pub fn parse_process_stat(stat: &str) -> Option<ProcessStat> {
         let open = stat.find('(')?;
         let close = stat.rfind(')')?;
         let name = stat.get(open + 1..close)?.to_owned();
@@ -1799,13 +1841,13 @@ pub mod system {
         let utime: u64 = fields.nth(9)?.parse().ok()?;
         let stime: u64 = fields.next()?.parse().ok()?;
         let threads: u32 = fields.nth(4).and_then(|s| s.parse().ok()).unwrap_or(1);
-        Some((
+        Some(ProcessStat {
             name,
-            ProcessState::from_proc_char(state_ch),
+            state: ProcessState::from_proc_char(state_ch),
             ppid,
-            utime + stime,
-            threads.max(1),
-        ))
+            cpu_ticks: utime.saturating_add(stime),
+            threads: threads.max(1),
+        })
     }
 
     /// Parses physical block device counters from `/proc/diskstats`.
@@ -1893,8 +1935,19 @@ pub mod system {
         [next(&mut it), next(&mut it), next(&mut it)]
     }
 
-    /// Parses `(model_name, logical_cores, current_mhz)` from `/proc/cpuinfo`.
-    pub fn parse_cpuinfo(text: &str) -> (String, u32, Option<u32>) {
+    /// The processor summary in `/proc/cpuinfo`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct CpuInfo {
+        /// The first `model name`; empty if absent.
+        pub model: String,
+        /// Logical cores, at least one.
+        pub cores: u32,
+        /// Mean `cpu MHz` across cores, if any reports it.
+        pub mhz: Option<u32>,
+    }
+
+    /// Parses `/proc/cpuinfo`.
+    pub fn parse_cpuinfo(text: &str) -> CpuInfo {
         let mut model = String::new();
         let mut cores = 0u32;
         let mut mhz_sum = 0.0f64;
@@ -1908,7 +1961,7 @@ pub mod system {
             if key == "processor" {
                 cores = cores.saturating_add(1);
             } else if key == "model name" && model.is_empty() {
-                model = val.to_owned();
+                val.clone_into(&mut model);
             } else if key == "cpu MHz"
                 && let Ok(mhz) = val.parse::<f64>()
             {
@@ -1916,8 +1969,12 @@ pub mod system {
                 mhz_count += 1;
             }
         }
-        let avg_mhz = (mhz_count > 0).then(|| (mhz_sum / f64::from(mhz_count)).round() as u32);
-        (model, cores.max(1), avg_mhz)
+        let mhz = (mhz_count > 0).then(|| (mhz_sum / f64::from(mhz_count)).round() as u32);
+        CpuInfo {
+            model,
+            cores: cores.max(1),
+            mhz,
+        }
     }
 
     #[cfg(test)]
@@ -1985,7 +2042,13 @@ pub mod system {
                     total: 100
                 }
             );
-            assert_eq!(parse_stat_counters(stat), (98765, 1234));
+            assert_eq!(
+                parse_stat_counters(stat),
+                StatCounters {
+                    context_switches: 98765,
+                    processes_created: 1234,
+                }
+            );
             let later = CpuTimes {
                 busy: 260,
                 total: 1400,
@@ -2018,15 +2081,15 @@ CommitLimit:    12000000 kB
             assert_eq!(full_memory.committed_kib, 5_000_000);
             assert_eq!(
                 parse_process_stat(
-                    "42 (Web Content) S 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7"
-                ),
-                Some(("Web Content".into(), 42))
-            );
-            assert_eq!(
-                parse_process_stat_full(
                     "42 (Web Content) R 1 42 42 0 -1 4194560 1 0 0 0 30 12 0 0 20 0 7"
                 ),
-                Some(("Web Content".into(), ProcessState::Running, 1, 42, 7))
+                Some(ProcessStat {
+                    name: "Web Content".into(),
+                    state: ProcessState::Running,
+                    ppid: 1,
+                    cpu_ticks: 42,
+                    threads: 7,
+                })
             );
             let disks = parse_disk_stats(
                 " 259 0 nvme0n1 10 0 200 5 20 0 400 8 0 13 13\n 259 1 nvme0n1p1 1 0 2 0 0 0 0 0 0 0 0\n 7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n",
@@ -2085,7 +2148,7 @@ pub mod uevent {
                 continue;
             };
             if let Some(subsystem) = field.strip_prefix("SUBSYSTEM=") {
-                event.subsystem = subsystem.to_owned();
+                subsystem.clone_into(&mut event.subsystem);
             }
         }
         (!event.action.is_empty()).then_some(event)

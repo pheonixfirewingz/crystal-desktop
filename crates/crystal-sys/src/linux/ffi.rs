@@ -28,6 +28,7 @@ pub const F_SEAL_SHRINK: i32 = 2;
 pub const F_SEAL_GROW: i32 = 4;
 pub const F_SEAL_WRITE: i32 = 8;
 pub const EINVAL: i32 = 22;
+pub const ENOBUFS: i32 = 105;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_ATTACH_FILTER: i32 = 26;
 

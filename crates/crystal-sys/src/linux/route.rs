@@ -99,7 +99,8 @@ impl Monitor {
                 Ok(_) => changed = true,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.raw_os_error() == Some(105) => changed = true,
+                // The socket buffer overflowed: events were lost, so assume a change.
+                Err(e) if e.raw_os_error() == Some(ffi::ENOBUFS) => changed = true,
                 Err(e) => return Err(e),
             }
         }
@@ -229,22 +230,26 @@ fn read_dump(sock: &mut File, mut on_msg: impl FnMut(u16, &[u8])) -> io::Result<
             Err(e) => return Err(e),
         };
         let mut offset = 0usize;
-        while offset + 16 <= n {
-            let nlmsg_len =
-                u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-            let nlmsg_type = u16::from_ne_bytes(buf[offset + 4..offset + 6].try_into().unwrap());
-            if nlmsg_len < 16 || offset + nlmsg_len > n {
+        let received = &buf[..n];
+        while let (Some(nlmsg_len), Some(nlmsg_type)) = (
+            super::bytes::u32_at(received, offset),
+            super::bytes::u16_at(received, offset + 4),
+        ) {
+            let nlmsg_len = nlmsg_len as usize;
+            let Some(payload) = received
+                .get(offset..)
+                .and_then(|rest| rest.get(..nlmsg_len))
+                .and_then(|message| message.get(16..))
+            else {
                 break;
-            }
-            let payload = &buf[offset + 16..offset + nlmsg_len];
+            };
             match nlmsg_type {
                 NLMSG_DONE => return Ok(()),
                 NLMSG_ERROR => {
-                    if payload.len() >= 4 {
-                        let code = i32::from_ne_bytes(payload[0..4].try_into().unwrap());
-                        if code < 0 {
-                            return Err(io::Error::from_raw_os_error(-code));
-                        }
+                    if let Some(code) = super::bytes::i32_at(payload, 0)
+                        && code < 0
+                    {
+                        return Err(io::Error::from_raw_os_error(-code));
                     }
                     return Ok(());
                 }
@@ -256,13 +261,14 @@ fn read_dump(sock: &mut File, mut on_msg: impl FnMut(u16, &[u8])) -> io::Result<
 }
 
 fn parse_rtattrs(mut data: &[u8], mut on_attr: impl FnMut(u16, &[u8])) {
-    while data.len() >= 4 {
-        let rta_len = u16::from_ne_bytes(data[0..2].try_into().unwrap()) as usize;
-        let rta_type = u16::from_ne_bytes(data[2..4].try_into().unwrap()) & 0x3fff;
-        if rta_len < 4 || rta_len > data.len() {
+    while let (Some(rta_len), Some(rta_type)) =
+        (super::bytes::u16_at(data, 0), super::bytes::u16_at(data, 2))
+    {
+        let rta_len = usize::from(rta_len);
+        let Some(value) = data.get(4..rta_len) else {
             break;
-        }
-        on_attr(rta_type, &data[4..rta_len]);
+        };
+        on_attr(rta_type & 0x3fff, value);
         let step = align4(rta_len);
         if step >= data.len() {
             break;
@@ -282,8 +288,12 @@ pub fn links() -> io::Result<Vec<Link>> {
         if kind != RTM_NEWLINK || payload.len() < 16 || entries.len() >= 64 {
             return;
         }
-        let ifindex = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
-        let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap());
+        let (Some(ifindex), Some(flags)) = (
+            super::bytes::i32_at(payload, 4),
+            super::bytes::u32_at(payload, 8),
+        ) else {
+            return;
+        };
         if flags & IFF_LOOPBACK != 0 {
             return;
         }
@@ -321,7 +331,9 @@ pub fn links() -> io::Result<Vec<Link>> {
             return;
         }
         let family = payload[0];
-        let ifindex = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
+        let Some(ifindex) = super::bytes::i32_at(payload, 4) else {
+            return;
+        };
         let Some((_, link)) = entries.iter_mut().find(|(idx, _)| *idx == ifindex) else {
             return;
         };
@@ -331,13 +343,13 @@ pub fn links() -> io::Result<Vec<Link>> {
         let mut local: Option<IpAddr> = None;
         let mut address: Option<IpAddr> = None;
         parse_rtattrs(&payload[8..], |attr_type, attr_val| {
-            let parsed = match (family, attr_val.len()) {
-                (AF_INET, 4) => Some(IpAddr::V4(Ipv4Addr::from(
-                    <[u8; 4]>::try_from(attr_val).unwrap(),
-                ))),
-                (AF_INET6, 16) => Some(IpAddr::V6(Ipv6Addr::from(
-                    <[u8; 16]>::try_from(attr_val).unwrap(),
-                ))),
+            let parsed = match family {
+                AF_INET => <[u8; 4]>::try_from(attr_val)
+                    .ok()
+                    .map(|octets| IpAddr::V4(Ipv4Addr::from(octets))),
+                AF_INET6 => <[u8; 16]>::try_from(attr_val)
+                    .ok()
+                    .map(|octets| IpAddr::V6(Ipv6Addr::from(octets))),
                 _ => None,
             };
             if let Some(ip) = parsed {
