@@ -1391,7 +1391,7 @@ impl App for Lattice {
 
     fn on_protocol(&mut self, opcode: u16, body: &[u8], cx: &mut UpdateCx) -> Redraw {
         if self.desktop.is_some() {
-            if opcode == 2 {
+            if opcode == desktop::SHELL_EVT_STATE {
                 let result = self.desktop_state(body, cx);
                 return self.report(result);
             }
@@ -1726,7 +1726,7 @@ fn main() -> io::Result<()> {
         status: None,
         children: Vec::new(),
         open_menu,
-        desktop: desktop.then(desktop::Desktop::default),
+        desktop: desktop.then(desktop::Desktop::new),
         config,
         config_watch,
         volumes: (!desktop).then(volumes::Volumes::open),

@@ -20,8 +20,10 @@ impl Lattice {
     pub fn menu_spec(&self, target: Target) -> MenuSpec<Msg> {
         use Action::*;
         let action = Msg::Action;
-        if self.desktop.is_some() && target == Target::Background {
-            return self.desktop_menu();
+        if let Some(desk) = self.desktop.as_ref()
+            && target == Target::Background
+        {
+            return self.desktop_menu(desk);
         }
         let shortcut = matches!(target, Target::Shortcut(_));
         match target {
@@ -278,17 +280,32 @@ fn view_items(grid: bool, show_hidden: bool) -> Vec<MenuItem<Msg>> {
 }
 
 fn desktop_view_items(
-    icon_size: u32,
+    icon_size: super::desktop::IconSize,
     shown: bool,
     snap: bool,
     show_hidden: bool,
 ) -> Vec<MenuItem<Msg>> {
-    use super::desktop::Action as D;
+    use super::desktop::{Action as D, IconSize};
     let desk = Msg::Desktop;
     vec![
-        checked("Large icons", I::Grip, desk(D::Size(2)), icon_size == 2),
-        checked("Medium icons", I::Grip, desk(D::Size(1)), icon_size == 1),
-        checked("Small icons", I::Grip, desk(D::Size(0)), icon_size == 0),
+        checked(
+            "Large icons",
+            I::Grip,
+            desk(D::Size(IconSize::Large)),
+            icon_size == IconSize::Large,
+        ),
+        checked(
+            "Medium icons",
+            I::Grip,
+            desk(D::Size(IconSize::Medium)),
+            icon_size == IconSize::Medium,
+        ),
+        checked(
+            "Small icons",
+            I::Grip,
+            desk(D::Size(IconSize::Small)),
+            icon_size == IconSize::Small,
+        ),
         MenuItem::Separator,
         checked("Show desktop icons", I::Eye, desk(D::Show), shown),
         checked("Snap to grid", I::Grip, desk(D::Snap), snap),
@@ -297,9 +314,10 @@ fn desktop_view_items(
 }
 
 impl Lattice {
-    fn desktop_menu(&self) -> MenuSpec<Msg> {
+    fn desktop_menu(&self, desktop: &super::desktop::Desktop) -> MenuSpec<Msg> {
         use super::desktop::Action as D;
-        let (layout, icon_size, shown, snap) = self.desktop_layout();
+        let layout = desktop.layout;
+        let snap = self.config.current().desktop_snap_to_grid;
         let desk = Msg::Desktop;
         let action = Msg::Action;
         let mut paste = MenuAction::new(
@@ -315,7 +333,7 @@ impl Lattice {
             submenu(
                 "View",
                 I::TableCellsLarge,
-                desktop_view_items(icon_size, shown, snap, self.show_hidden),
+                desktop_view_items(desktop.size, desktop.shown, snap, self.show_hidden),
             ),
             submenu(
                 "Sort by",
@@ -390,7 +408,7 @@ mod tests {
         let hidden_on = view_items(false, true);
         assert!(find_hidden(&hidden_on).checked);
 
-        let desktop_on = desktop_view_items(1, true, false, true);
+        let desktop_on = desktop_view_items(crate::desktop::IconSize::Medium, true, false, true);
         let desktop_item = find_hidden(&desktop_on);
         assert!(desktop_item.checked);
         assert_eq!(desktop_item.msg, Msg::ShowHidden);
