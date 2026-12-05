@@ -11,7 +11,9 @@ const SIZE: (u32, u32) = (1280, 720);
 const MIB: u64 = 1024 * 1024;
 const MB: u64 = 1_000_000;
 
-pub fn idle_and_memory(root: &Path) -> Result<()> {
+fn create_idle_fixtures(
+    root: &Path,
+) -> io::Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     let folder = root.join("thousand-files");
     fs::create_dir(&folder)?;
     for index in 0..1000 {
@@ -26,6 +28,55 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
     // A full-HD picture for Opal: 8 MB decoded.
     let picture = root.join("picture.bmp");
     fs::write(&picture, gradient_bmp(1920, 1080))?;
+    Ok((folder, note, picture))
+}
+
+fn check_memory_budgets(after: &BTreeMap<u32, Process>, failures: &mut Vec<String>) -> Result<()> {
+    let rss = |name: &str| {
+        after
+            .values()
+            .filter(|process| process.name == name)
+            .map(|process| process.rss)
+            .sum::<u64>()
+    };
+    let desktop = rss("crystal-comp") + rss("crystal-shell");
+    let ceiling = 64 * MB + 64 * MB * u64::from(SIZE.0) * u64::from(SIZE.1) / (1920 * 1080);
+    if desktop > ceiling {
+        failures.push(format!(
+            "compositor and shell RSS {desktop} exceeds {ceiling} bytes"
+        ));
+    }
+    for (name, budget) in [
+        ("crystal-onyx", 12),
+        ("crystal-lattice", 16),
+        ("crystal-refract", 12),
+        ("crystal-beryl", 10),
+        // 8.3 MB of it is the picture (15.8 MB measured, release).
+        ("crystal-opal", 20),
+    ] {
+        let mut found = false;
+        for (pid, process) in after.iter().filter(|(_, process)| process.name == name) {
+            found = true;
+            let rss = process.rss.saturating_sub(window_rss(*pid)?);
+            if rss > budget * MB {
+                failures.push(format!(
+                    "{name} [{pid}] RSS excluding shared window buffers {rss} exceeds {} bytes",
+                    budget * MB
+                ));
+            }
+        }
+        if !found {
+            failures.push(format!("{name} is missing from idle session"));
+        }
+    }
+    if rss("crystal-shell") == 0 {
+        failures.push("shell is missing from idle session".into());
+    }
+    Ok(())
+}
+
+pub fn idle_and_memory(root: &Path) -> Result<()> {
+    let (folder, note, picture) = create_idle_fixtures(root)?;
 
     let mut command = session(root, SIZE, "aurora")?;
     let capture = root.join("idle-ready.ppm");
@@ -125,46 +176,7 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
             println!("{} [{pid}]: {} KiB RSS", process.name, process.rss / 1024);
         }
         println!("host pings during the idle sample: {host}");
-        let rss = |name: &str| {
-            after
-                .values()
-                .filter(|process| process.name == name)
-                .map(|process| process.rss)
-                .sum::<u64>()
-        };
-        let desktop = rss("crystal-comp") + rss("crystal-shell");
-        let ceiling = 64 * MB + 64 * MB * u64::from(SIZE.0) * u64::from(SIZE.1) / (1920 * 1080);
-        if desktop > ceiling {
-            failures.push(format!(
-                "compositor and shell RSS {desktop} exceeds {ceiling} bytes"
-            ));
-        }
-        for (name, budget) in [
-            ("crystal-onyx", 12),
-            ("crystal-lattice", 16),
-            ("crystal-refract", 12),
-            ("crystal-beryl", 10),
-            // 8.3 MB of it is the picture (15.8 MB measured, release).
-            ("crystal-opal", 20),
-        ] {
-            let mut found = false;
-            for (pid, process) in after.iter().filter(|(_, process)| process.name == name) {
-                found = true;
-                let rss = process.rss.saturating_sub(window_rss(*pid)?);
-                if rss > budget * MB {
-                    failures.push(format!(
-                        "{name} [{pid}] RSS excluding shared window buffers {rss} exceeds {} bytes",
-                        budget * MB
-                    ));
-                }
-            }
-            if !found {
-                failures.push(format!("{name} is missing from idle session"));
-            }
-        }
-        if rss("crystal-shell") == 0 {
-            failures.push("shell is missing from idle session".into());
-        }
+        check_memory_budgets(&after, &mut failures)?;
         if failures.is_empty() {
             Ok(())
         } else {
