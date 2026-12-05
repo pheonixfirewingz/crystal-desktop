@@ -139,6 +139,55 @@ pub mod fs {
 
     /// How long a read on a user's behalf may take before it is killed.
     const READ_AS_USER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+    /// How long a finished or killed read may take to exit before it is
+    /// left behind.
+    const READ_AS_USER_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+    /// Reads left behind, stuck in a filesystem that never answers; at most
+    /// this many at once.
+    const MAX_ABANDONED_READS: usize = 8;
+    static ABANDONED_READS: std::sync::Mutex<Vec<std::process::Child>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Waits for `child` to exit for at most `grace`, through its pidfd.
+    pub(crate) fn reap_within(
+        child: &mut std::process::Child,
+        grace: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if let Ok(exit) = super::process::exit_notifier(child) {
+            let mut fds = [crate::poll::PollFd::readable(std::os::fd::AsFd::as_fd(
+                &exit,
+            ))];
+            let _ = crate::poll::wait(&mut fds, Some(grace));
+        }
+        child.try_wait().ok().flatten()
+    }
+
+    /// Keeps a stuck child to reap later (it was already sent SIGKILL).
+    pub(crate) fn abandon(mut child: std::process::Child) {
+        let _ = child.kill();
+        if let Ok(mut abandoned) = ABANDONED_READS.lock() {
+            abandoned.push(child);
+        }
+    }
+
+    /// Reaps abandoned reads that have since ended. Refuses a new read
+    /// while too many are still stuck, so they stay bounded.
+    pub(crate) fn reap_abandoned() -> std::io::Result<()> {
+        let mut abandoned = ABANDONED_READS
+            .lock()
+            .map_err(|_| std::io::Error::other("abandoned reads poisoned"))?;
+        abandoned.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if abandoned.len() >= MAX_ABANDONED_READS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "too many reads are stuck",
+            ));
+        }
+        Ok(())
+    }
 
     pub fn read_as_user(
         path: &std::path::Path,
@@ -166,6 +215,7 @@ pub mod fs {
             .into_iter()
             .find(|cat| std::fs::metadata(cat).is_ok_and(|meta| is_root_owned_and_protected(&meta)))
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "no root-owned cat"))?;
+        reap_abandoned()?;
         let (uid, gid, groups) = (user.uid, user.gid, user.groups.clone());
         let same_groups = ffi::getgroups()? == groups;
         let mut command = Command::new(cat);
@@ -222,8 +272,15 @@ pub mod fs {
         if result.is_err() {
             let _ = child.kill();
         }
-        // Reap it; a killed read in FUSE or NFS ends promptly.
-        let status = child.wait()?;
+        // A read the FUSE server took and never answers ignores even
+        // SIGKILL (and closing the file can wait on the server too), so
+        // never wait on the child unbounded: give it a moment, then leave
+        // it for a later call to reap.
+        let status = reap_within(&mut child, READ_AS_USER_REAP_GRACE);
+        let Some(status) = status else {
+            abandon(child);
+            return Err(Error::new(ErrorKind::TimedOut, "the read did not end"));
+        };
         result?;
         if !status.success() {
             return Err(Error::new(
@@ -1861,6 +1918,31 @@ mod directory_watcher_tests {
         }
         std::fs::write(base.join("after"), b"x").unwrap();
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stuck_reads_are_left_behind_and_reaped_later() {
+        let grace = std::time::Duration::from_millis(50);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(super::fs::reap_within(&mut child, grace).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let pid = child.id();
+        super::fs::abandon(child);
+        // The kill lands; a later call reaps it.
+        let exit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{pid}/stat"))
+            .exists()
+            .then(|| super::fs::reap_abandoned().unwrap())
+            .is_some()
+            && std::time::Instant::now() < exit
+        {
+            std::thread::yield_now();
+        }
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     /// Run as root: `sudo <test binary> --ignored read_as_user_as_root`.
