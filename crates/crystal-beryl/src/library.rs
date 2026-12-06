@@ -165,7 +165,13 @@ pub(crate) struct SessionData {
     pub(crate) tabs: Vec<SessionTab>,
     pub(crate) active: usize,
     pub(crate) next_scratch_id: u64,
+    /// Scratch ids no tab uses whose backups may still be on disk; removed
+    /// on the next launch if this process stops before removing them.
+    pub(crate) discarded: Vec<u64>,
 }
+
+/// The most discarded scratch ids an index records.
+pub(crate) const MAX_DISCARDED: usize = 256;
 
 pub(crate) fn scratch_backup_path(session_dir: &Path, id: u64) -> PathBuf {
     session_dir.join(format!("scratch-{id}.txt"))
@@ -190,13 +196,24 @@ pub(crate) fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
     (text.len() <= NOTE_LIMIT).then_some(text)
 }
 
-/// Whether a backup file (or anything else) holds scratch slot `id`.
-pub(crate) fn scratch_backup_exists(session_dir: &Path, id: u64) -> bool {
-    fs::symlink_metadata(scratch_backup_path(session_dir, id)).is_ok()
+/// Claims scratch slot `id` by creating its empty backup file exclusively,
+/// so neither an earlier draft nor another Beryl process holds it. `Ok(false)`
+/// means the slot is taken; an error means it could not be determined.
+pub(crate) fn reserve_scratch(session_dir: &Path, id: u64) -> io::Result<bool> {
+    fs::create_dir_all(session_dir)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(scratch_backup_path(session_dir, id))
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-pub(crate) fn remove_scratch(session_dir: &Path, id: u64) {
-    let _ = delete_note(&scratch_backup_path(session_dir, id));
+pub(crate) fn remove_scratch(session_dir: &Path, id: u64) -> io::Result<()> {
+    delete_note(&scratch_backup_path(session_dir, id))
 }
 
 pub(crate) fn load_session(session_dir: &Path) -> Option<SessionData> {
@@ -211,6 +228,16 @@ pub(crate) fn load_session(session_dir: &Path) -> Option<SessionData> {
         .and_then(|v| v.as_u64())
         .unwrap_or(1)
         .max(1);
+    let discarded: Vec<u64> = map
+        .get("discarded")
+        .and_then(|v| v.as_array())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(serde_json::Value::as_u64)
+                .take(MAX_DISCARDED)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut tabs = Vec::new();
     if let Some(arr) = map.get("tabs").and_then(|v| v.as_array()) {
         for item in arr.iter().take(MAX_TABS) {
@@ -241,13 +268,14 @@ pub(crate) fn load_session(session_dir: &Path) -> Option<SessionData> {
             }
         }
     }
-    if tabs.is_empty() {
+    if tabs.is_empty() && discarded.is_empty() {
         return None;
     }
     Some(SessionData {
-        active: active.min(tabs.len() - 1),
+        active: active.min(tabs.len().saturating_sub(1)),
         tabs,
         next_scratch_id,
+        discarded,
     })
 }
 
@@ -283,6 +311,13 @@ pub(crate) fn save_session(session_dir: &Path, data: &SessionData) -> io::Result
         serde_json::Value::from(data.next_scratch_id),
     );
     map.insert("tabs".into(), serde_json::Value::Array(tabs));
+    if !data.discarded.is_empty() {
+        let ids = data.discarded.iter().take(MAX_DISCARDED).copied();
+        map.insert(
+            "discarded".into(),
+            ids.map(serde_json::Value::from).collect(),
+        );
+    }
     let payload =
         serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(io::Error::other)?;
     write_atomic(&session_dir.join("session.json"), &payload)

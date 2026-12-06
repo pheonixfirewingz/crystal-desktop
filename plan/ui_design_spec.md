@@ -291,7 +291,12 @@ toggles the files sidebar, Ctrl+L toggles a Markdown checklist item (`- [ ]` /
 `- [x]`), Ctrl+Shift+D inserts today's date, and F2 renames the active file.
 Edits autosave silently a second after the last editing keystroke (5 seconds in
 power saver). Closing the window flushes dirty files and snapshots unsaved
-scratch tabs. The web demo simulates files in memory and uses a browser prompt
+scratch tabs. A scratch buffer counts as saved only once the session index
+listing it is written; if that fails Beryl retries, shows the error, and quits
+only on a second close while that warning is still shown and nothing new was
+typed. Each new scratch tab reserves its backup file exclusively, and a closed
+tab's backup is removed once an index without it is written (or on the next
+launch). The web demo simulates files in memory and uses a browser prompt
 for opening a named note.
 
 Notes are limited to 1 MiB. Undo and redo share up to 100 edit deltas and
