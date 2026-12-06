@@ -190,6 +190,11 @@ pub(crate) fn load_scratch(session_dir: &Path, id: u64) -> Option<String> {
     (text.len() <= NOTE_LIMIT).then_some(text)
 }
 
+/// Whether a backup file (or anything else) holds scratch slot `id`.
+pub(crate) fn scratch_backup_exists(session_dir: &Path, id: u64) -> bool {
+    fs::symlink_metadata(scratch_backup_path(session_dir, id)).is_ok()
+}
+
 pub(crate) fn remove_scratch(session_dir: &Path, id: u64) {
     let _ = delete_note(&scratch_backup_path(session_dir, id));
 }
