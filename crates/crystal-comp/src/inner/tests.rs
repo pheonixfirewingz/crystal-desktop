@@ -1,7 +1,9 @@
 /// Globals every client sees (the shell and dma-buf add one each).
 const PUBLIC_GLOBALS: usize = 34;
 use super::clipboard::{CLIP_FILES, CLIP_IMAGE, descends_from, files_entry, image_entry};
+use super::input::surface_stack_key;
 use super::*;
+use crate::overview as views;
 use crystal_sys::fd::AsFd;
 use std::io::{Read, Seek, SeekFrom, Write};
 
