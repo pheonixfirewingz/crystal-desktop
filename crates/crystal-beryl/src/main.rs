@@ -14,10 +14,11 @@ use crystal_ui::{
     App, Breakpoint, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options,
 };
 use library::{
-    BerylState, MAX_DISCARDED, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionTab,
-    default_note_path, delete_note, filename, format_date, home_dir, load_scratch, load_session,
-    notes_dir, now_unix_secs, open_note, remove_scratch, rename_note, reserve_scratch,
-    save_scratch, save_session, scan_notes, session_dir_path, state_file_path, write_atomic,
+    BerylState, MAX_DISCARDED, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionLock,
+    SessionTab, default_note_path, delete_note, filename, format_date, highest_scratch_backup,
+    home_dir, load_scratch, load_session, lock_session, notes_dir, now_unix_secs, open_note,
+    remove_scratch, rename_note, reserve_scratch, save_scratch, save_session, scan_notes,
+    session_dir_path, state_file_path, write_atomic,
 };
 use std::io;
 use std::ops::Range;
@@ -43,11 +44,35 @@ enum SaveAll {
     DraftsFailed,
 }
 
-/// A scratch tab for a fresh slot. The slot is reserved by creating its
-/// empty backup exclusively, so it never belongs to a leftover draft or to
-/// another Beryl process. A slot that cannot be reserved (a lookup error,
-/// or every probe taken) starts dirty, so the tab's own text is written
-/// before any session index names it.
+/// The scratch id after `id`, wrapping past the counter limit.
+fn next_scratch(id: u64) -> u64 {
+    id.checked_add(1).unwrap_or(1)
+}
+
+fn scratch_in_use(tabs: &[Tab], id: u64) -> bool {
+    tabs.iter().any(|tab| tab.scratch_id == Some(id))
+}
+
+/// Reserves a free scratch slot by creating its empty backup exclusively,
+/// so it never belongs to a leftover draft. `None` when every probed slot
+/// was taken or could not be created.
+fn reserve_slot(next: &mut u64, session_dir: &Path, tabs: &[Tab]) -> Option<u64> {
+    let mut candidate = *next;
+    for _ in 0..MAX_SCRATCH_PROBES {
+        let id = candidate;
+        candidate = next_scratch(id);
+        if !scratch_in_use(tabs, id) && matches!(reserve_scratch(session_dir, id), Ok(true)) {
+            *next = candidate;
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// A scratch tab for a fresh slot. When no slot can be reserved the tab
+/// holds a placeholder id and starts dirty: no backup is written, no index
+/// lists it, and nothing is removed for it until a later session write
+/// reserves a real slot.
 fn new_scratch(
     next: &mut u64,
     session_dir: &Path,
@@ -57,32 +82,27 @@ fn new_scratch(
     title: String,
     line_numbers: bool,
 ) -> Tab {
-    let in_use = |id: u64| tabs.iter().any(|tab| tab.scratch_id == Some(id));
-    let advance = |id: u64| id.checked_add(1).unwrap_or(1);
-    let mut reserved = None;
-    let mut candidate = *next;
-    for _ in 0..MAX_SCRATCH_PROBES {
-        let id = candidate;
-        candidate = advance(id);
-        if in_use(id) {
-            continue;
-        }
-        if !persist || matches!(reserve_scratch(session_dir, id), Ok(true)) {
-            reserved = Some(id);
-            break;
-        }
-    }
-    let unreserved = reserved.is_none();
+    let reserved = if persist {
+        reserve_slot(next, session_dir, tabs)
+    } else {
+        None
+    };
     let id = reserved.unwrap_or_else(|| {
         // At most MAX_TABS ids are in use, so this ends.
-        while in_use(candidate) {
-            candidate = advance(candidate);
+        let mut id = *next;
+        while scratch_in_use(tabs, id) {
+            id = next_scratch(id);
         }
-        candidate
+        if !persist {
+            *next = next_scratch(id);
+        }
+        id
     });
-    *next = advance(id);
     let mut tab = Tab::scratch(tab_id, id, title, String::new(), line_numbers);
-    tab.dirty = persist && unreserved;
+    if persist && reserved.is_none() {
+        tab.reserved = false;
+        tab.dirty = true;
+    }
     tab
 }
 
@@ -203,6 +223,9 @@ pub(crate) struct Tab {
     pub(crate) path: Option<PathBuf>,
     pub(crate) destination: Option<PathBuf>,
     scratch_id: Option<u64>,
+    /// Whether this process holds `scratch_id`'s backup slot. An unreserved
+    /// id is a placeholder that is never written, listed, or removed.
+    reserved: bool,
     pub(crate) editor: TextArea,
     pub(crate) cached_stats: (u64, TextStats),
     pub(crate) dirty: bool,
@@ -221,6 +244,7 @@ impl Tab {
             path: Some(path),
             destination: Some(destination),
             scratch_id: None,
+            reserved: false,
             editor,
             cached_stats,
             dirty: false,
@@ -238,6 +262,7 @@ impl Tab {
             path: None,
             destination: None,
             scratch_id: Some(scratch_id),
+            reserved: true,
             editor,
             cached_stats,
             dirty: false,
@@ -271,16 +296,20 @@ pub(crate) struct Beryl {
     next_tab_id: u64,
     next_scratch_id: u64,
     persist_session: bool,
+    /// Held for the process's lifetime so one Beryl owns the session.
+    _session_lock: Option<fs::File>,
+    /// When a failed session write is retried.
+    session_retry_at: Option<Instant>,
     /// Scratch ids of closed or saved tabs; their backups are removed once
     /// a session index that no longer lists them is written.
     discarded_scratch: Vec<u64>,
     /// The error shown for the last failed session write, cleared from the
     /// screen once a later write succeeds.
     session_error: Option<String>,
-    /// The warning shown when closing would lose unsaved drafts. A second
-    /// close quits only while exactly this warning is still on screen and
-    /// nothing was typed since.
-    close_warning: Option<String>,
+    /// The warning shown when closing would lose unsaved drafts, with each
+    /// tab's text revision at that moment. A second close quits only while
+    /// exactly this warning is on screen and no tab's text has changed.
+    close_warning: Option<(String, Vec<(u64, u64)>)>,
     pub(crate) line_numbers: bool,
     notes_dir: PathBuf,
     default_note: PathBuf,
@@ -319,7 +348,23 @@ impl Beryl {
             state: state_path,
             session: session_dir,
         } = paths;
-        let persist_session = explicit_path.is_none();
+        let mut session_lock = None;
+        let mut startup_error = None;
+        let persist_session = explicit_path.is_none()
+            && match lock_session(&session_dir) {
+                SessionLock::Owned(file) => {
+                    session_lock = Some(file);
+                    true
+                }
+                SessionLock::Held => {
+                    startup_error = Some(
+                        "Another Beryl window keeps the saved session; drafts here are not kept."
+                            .to_owned(),
+                    );
+                    false
+                }
+                SessionLock::Unavailable => true,
+            };
         let mut state = BerylState::load(&state_path);
         let line_numbers = true;
         let mut next_tab_id = 1u64;
@@ -336,8 +381,15 @@ impl Beryl {
             }
             tabs.push(tab);
         } else {
-            if let Some(session) = load_session(&session_dir) {
-                next_scratch_id = session.next_scratch_id.max(1);
+            if persist_session && let Some(id) = highest_scratch_backup(&session_dir) {
+                // Start past every backup on disk so new tabs rarely probe.
+                next_scratch_id = next_scratch(id);
+            }
+            if let Some(session) = persist_session
+                .then(|| load_session(&session_dir))
+                .flatten()
+            {
+                next_scratch_id = next_scratch_id.max(session.next_scratch_id);
                 discarded_scratch = session.discarded;
                 for st in session.tabs {
                     if tabs.len() >= MAX_TABS {
@@ -401,6 +453,8 @@ impl Beryl {
             next_tab_id,
             next_scratch_id,
             persist_session,
+            _session_lock: session_lock,
+            session_retry_at: None,
             discarded_scratch,
             session_error: None,
             close_warning: None,
@@ -417,7 +471,7 @@ impl Beryl {
             find: None,
             overlay: None,
             focus: FocusTarget::Editor,
-            error: None,
+            error: startup_error,
             focused: false,
             drag_over: false,
             no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
@@ -530,6 +584,20 @@ impl Beryl {
         if !self.persist_session {
             return Ok(());
         }
+        // Give placeholder tabs a real slot before anything names them.
+        for idx in 0..self.tabs.len() {
+            let tab = &self.tabs[idx];
+            if tab.destination.is_none()
+                && tab.scratch_id.is_some()
+                && !tab.reserved
+                && let Some(id) =
+                    reserve_slot(&mut self.next_scratch_id, &self.session_dir, &self.tabs)
+            {
+                let tab = &mut self.tabs[idx];
+                tab.scratch_id = Some(id);
+                tab.reserved = true;
+            }
+        }
         let mut session_tabs = Vec::with_capacity(self.tabs.len());
         let mut written = Vec::new();
         let mut failure = None;
@@ -537,6 +605,10 @@ impl Beryl {
             if let Some(dest) = &tab.destination {
                 session_tabs.push(SessionTab::File(dest.clone()));
             } else if let Some(id) = tab.scratch_id {
+                if !tab.reserved {
+                    failure.get_or_insert_with(|| io::Error::other("no free draft slot"));
+                    continue;
+                }
                 if tab.dirty {
                     match tab
                         .editor
@@ -581,14 +653,12 @@ impl Beryl {
                 self.error = None;
             }
             self.close_warning = None;
+            self.session_retry_at = None;
             return Ok(());
         };
-        let retry = Instant::now() + SESSION_RETRY;
-        for tab in &mut self.tabs {
-            if tab.destination.is_none() && tab.scratch_id.is_some() && tab.dirty {
-                tab.save_at = Some(tab.save_at.map_or(retry, |at| at.min(retry)));
-            }
-        }
+        // Retry the whole snapshot, even when every draft is clean and only
+        // the index failed.
+        self.session_retry_at = Some(Instant::now() + SESSION_RETRY);
         Err(error)
     }
 
@@ -597,6 +667,14 @@ impl Beryl {
         if let Err(error) = self.persist_session_snapshot() {
             self.show_session_error(&error);
         }
+    }
+
+    /// Each tab's id and text revision, to tell whether any text changed.
+    fn text_revisions(&self) -> Vec<(u64, u64)> {
+        self.tabs
+            .iter()
+            .map(|tab| (tab.id, tab.editor.revision()))
+            .collect()
     }
 
     fn show_session_error(&mut self, error: &io::Error) {
@@ -706,7 +784,8 @@ impl Beryl {
                     self.persist_state();
                 }
                 if replace_empty_scratch {
-                    if let Some(old_id) = self.tabs[0].scratch_id {
+                    if let Some(old_id) = self.tabs[0].scratch_id.filter(|_| self.tabs[0].reserved)
+                    {
                         self.discard_scratch(old_id);
                     }
                     self.tabs[0] = tab;
@@ -746,7 +825,7 @@ impl Beryl {
         }
         self.active_field().set_focus(false);
         let removed = self.tabs.remove(index);
-        if let Some(scratch_id) = removed.scratch_id {
+        if let Some(scratch_id) = removed.scratch_id.filter(|_| removed.reserved) {
             self.discard_scratch(scratch_id);
         }
         if self.tabs.is_empty() {
@@ -791,8 +870,6 @@ impl Beryl {
                     tab.dirty = true;
                     tab.save_at = Some(Instant::now() + delay);
                     tab.refresh_stats();
-                    // New text is not covered by an earlier close warning.
-                    self.close_warning = None;
                     if self.find.is_some() {
                         self.recompute_find(false);
                     }
@@ -1109,7 +1186,8 @@ impl Beryl {
                 match status {
                     Ok(()) => {
                         let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
-                        let old_scratch = self.current_tab_mut().scratch_id.take();
+                        let tab = self.current_tab_mut();
+                        let old_scratch = tab.scratch_id.take().filter(|_| tab.reserved);
                         if let Some(old_id) = old_scratch {
                             self.discard_scratch(old_id);
                         }
@@ -1666,7 +1744,11 @@ impl App for Beryl {
     fn next_deadline(&self) -> Option<Instant> {
         let blink = self.active_field().deadline();
         let save_at = self.tabs.iter().filter_map(|t| t.save_at).min();
-        blink.into_iter().chain(save_at).min()
+        blink
+            .into_iter()
+            .chain(save_at)
+            .chain(self.session_retry_at)
+            .min()
     }
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
@@ -1680,21 +1762,37 @@ impl App for Beryl {
                 redraw = Redraw::View;
             }
         }
+        if self
+            .session_retry_at
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.persist_session();
+            redraw = Redraw::View;
+        }
         redraw
     }
 
     fn on_surface_close(&mut self, _: SurfaceId, cx: &mut UpdateCx) {
-        // The warning still on screen, with nothing typed since, is the
+        // The warning still on screen, with no text changed since, is the
         // user's consent to lose exactly the drafts it was about.
-        let warned = self.close_warning.is_some() && self.error == self.close_warning;
+        let revisions = self.text_revisions();
+        let warned = self
+            .close_warning
+            .as_ref()
+            .is_some_and(|(message, at)| self.error.as_ref() == Some(message) && *at == revisions);
         match self.save_all_tabs() {
             SaveAll::Saved => cx.quit(),
             SaveAll::DraftsFailed if warned => cx.quit(),
             SaveAll::DraftsFailed => {
+                let tracked = self.session_error.is_some() && self.session_error == self.error;
                 if let Some(error) = &mut self.error {
                     error.push_str(". Close again to quit without them.");
+                    if tracked {
+                        // A later successful write clears the warning too.
+                        self.session_error = Some(error.clone());
+                    }
                 }
-                self.close_warning = self.error.clone();
+                self.close_warning = self.error.clone().map(|message| (message, revisions));
                 cx.invalidate_surface(SurfaceId::PRIMARY, Redraw::View);
             }
             SaveAll::FileFailed => cx.invalidate_surface(SurfaceId::PRIMARY, Redraw::View),
@@ -1814,11 +1912,11 @@ mod tests {
         let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
         assert_ne!(app.current_tab().scratch_id, Some(1));
         assert!(app.current_tab().editor.with_text(str::is_empty));
-        // A second process starting before any index exists reserves
-        // another slot.
+        // A second process leaves the session to the first.
         let other = test_app(&directory, None);
-        assert_ne!(other.current_tab().scratch_id, app.current_tab().scratch_id);
-        assert_ne!(other.current_tab().scratch_id, Some(1));
+        assert!(!other.persist_session);
+        assert!(other.error.is_some());
+        drop(other);
         app.update(Message::NewTab, &mut cx);
         assert!(app.tabs.iter().all(|tab| tab.scratch_id != Some(1)));
         assert_eq!(
@@ -1837,6 +1935,30 @@ mod tests {
         app.update(Message::CloseTab(active), &mut cx);
         assert!(!backup.exists());
 
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn leftover_backups_never_receive_a_new_tab() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-orphans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let session = directory.join("beryl-session");
+        fs::create_dir_all(&session).unwrap();
+        // More orphans than the allocator probes, and no index.
+        for id in 1..=(MAX_SCRATCH_PROBES as u64 + 1) {
+            fs::write(library::scratch_backup_path(&session, id), "orphan").unwrap();
+        }
+        let mut app = test_app(&directory, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.update(Message::NewTab, &mut cx);
+        assert!(app.tabs.iter().all(|tab| tab.reserved));
+        assert_eq!(app.save_all_tabs(), SaveAll::Saved);
+        for id in 1..=(MAX_SCRATCH_PROBES as u64 + 1) {
+            assert!(app.tabs.iter().all(|tab| tab.scratch_id != Some(id)));
+            let text = fs::read_to_string(library::scratch_backup_path(&session, id)).unwrap();
+            assert_eq!(text, "orphan");
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1911,7 +2033,7 @@ mod tests {
 
         assert_eq!(app.save_all_tabs(), SaveAll::DraftsFailed);
         assert!(app.current_tab().dirty);
-        assert!(app.current_tab().save_at.is_some(), "a retry is pending");
+        assert!(app.session_retry_at.is_some(), "a retry is pending");
         assert!(app.error.is_some());
 
         let quits = |app: &mut Beryl| {
@@ -1937,6 +2059,19 @@ mod tests {
         assert_eq!(app.save_all_tabs(), SaveAll::Saved);
         assert!(app.tabs.iter().all(|tab| !tab.dirty));
         assert!(app.close_warning.is_none());
+        assert!(app.session_retry_at.is_none());
+        assert!(app.error.is_none());
+
+        // An index-only failure, with every draft clean, is retried too.
+        fs::rename(&session, directory.join("moved")).unwrap();
+        fs::write(&session, b"not a directory").unwrap();
+        app.persist_session();
+        let retry = app.session_retry_at.expect("index retry scheduled");
+        assert_eq!(app.next_deadline(), Some(retry));
+        fs::remove_file(&session).unwrap();
+        fs::rename(directory.join("moved"), &session).unwrap();
+        app.on_deadline(retry, &mut cx);
+        assert!(app.session_retry_at.is_none());
         assert!(app.error.is_none());
         fs::remove_dir_all(directory).unwrap();
     }

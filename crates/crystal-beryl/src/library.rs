@@ -212,6 +212,52 @@ pub(crate) fn reserve_scratch(session_dir: &Path, id: u64) -> io::Result<bool> {
     }
 }
 
+/// Whether this process owns the session directory.
+pub(crate) enum SessionLock {
+    /// Held until the file is dropped or the process exits.
+    Owned(fs::File),
+    /// Another Beryl process owns the session.
+    Held,
+    /// The lock could not be taken (no directory, or a filesystem without
+    /// locks); the session is used unlocked.
+    Unavailable,
+}
+
+/// Takes the exclusive lock that lets one Beryl process own the session's
+/// index and backups. The kernel drops it when the process exits.
+pub(crate) fn lock_session(session_dir: &Path) -> SessionLock {
+    let file = fs::create_dir_all(session_dir).and_then(|()| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(session_dir.join("lock"))
+    });
+    let Ok(file) = file else {
+        return SessionLock::Unavailable;
+    };
+    match file.try_lock() {
+        Ok(()) => SessionLock::Owned(file),
+        Err(std::fs::TryLockError::WouldBlock) => SessionLock::Held,
+        Err(std::fs::TryLockError::Error(_)) => SessionLock::Unavailable,
+    }
+}
+
+/// The highest scratch id with a backup file in `session_dir`.
+pub(crate) fn highest_scratch_backup(session_dir: &Path) -> Option<u64> {
+    fs::read_dir(session_dir)
+        .ok()?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            name.to_str()?
+                .strip_prefix("scratch-")?
+                .strip_suffix(".txt")?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+}
+
 pub(crate) fn remove_scratch(session_dir: &Path, id: u64) -> io::Result<()> {
     delete_note(&scratch_backup_path(session_dir, id))
 }
