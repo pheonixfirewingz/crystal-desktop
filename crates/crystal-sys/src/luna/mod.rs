@@ -99,6 +99,40 @@ pub mod fs {
         luna_gap!("filesystem capacity query (statvfs)")
     }
 
+    #[derive(Debug, Default)]
+    pub struct StuckReads;
+
+    impl StuckReads {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+            luna_gap!("process exit handles for reads left running")
+        }
+
+        pub fn reap(&mut self) {
+            luna_gap!("reaping reads left running")
+        }
+
+        pub fn len(&self) -> usize {
+            0
+        }
+
+        pub fn is_empty(&self) -> bool {
+            true
+        }
+    }
+
+    pub fn read_as_user(
+        path: &std::path::Path,
+        user: &crate::session::User,
+        max: u64,
+        stuck: &mut StuckReads,
+    ) -> std::io::Result<Vec<u8>> {
+        luna_gap!("open a file with another user's access rights and groups without blocking")
+    }
+
     pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         luna_gap!(
             "file owner and POSIX permission bits through std::fs::Metadata, and symbolic link resolution"

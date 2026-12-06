@@ -42,6 +42,8 @@ const MAX_CLIENTS: usize = 16;
 const RESTART_DELAYS: [u64; 4] = [0, 1, 5, 30];
 const MAX_WALLPAPER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_AVATAR_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest `~/.config/crystal/config.json` the daemon reads.
+const MAX_USER_CONFIG_BYTES: u64 = 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 fn tty(vt: u16) -> PathBuf {
@@ -107,6 +109,9 @@ pub struct Daemon {
     staged_wallpaper: Option<PathBuf>,
     wallpaper_gen: u64,
     staged_avatars: Vec<(String, Option<PathBuf>)>,
+    /// Reads of users' files: timed-out kinds to skip, and readers that
+    /// would not exit, still to reap.
+    reads: UserReads,
     avatar_gen: u64,
     current_theme: (String, bool),
     greeter_config: crystal_config::Config,
@@ -144,6 +149,7 @@ impl Daemon {
             staged_wallpaper: None,
             wallpaper_gen: 0,
             staged_avatars: Vec::new(),
+            reads: UserReads::default(),
             avatar_gen: 0,
             current_theme: (crystal_config::Config::default().wallpaper, true),
             greeter_config: crystal_config::Config::default(),
@@ -216,8 +222,14 @@ impl Daemon {
     /// Stages a user's custom PNG wallpaper into `/run/crystal-greeter` owned
     /// by `greeter_user` (mode `0600`) so the unprivileged login screen and
     /// compositor can read it even when the user's home directory is `0700`.
-    fn stage_wallpaper(&mut self, source: &Path, greeter: &User) -> Option<String> {
-        let bytes = read_png_bytes(source, MAX_WALLPAPER_BYTES)?;
+    fn stage_wallpaper(&mut self, source: &Path, owner: &User, greeter: &User) -> Option<String> {
+        let bytes = read_png_bytes(
+            &mut self.reads,
+            UserFile::Wallpaper,
+            source,
+            owner,
+            MAX_WALLPAPER_BYTES,
+        )?;
         self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
         let dest =
             Path::new(config::SOCKET_DIR).join(format!("wallpaper-{}.png", self.wallpaper_gen));
@@ -253,11 +265,25 @@ impl Daemon {
         self.avatar_gen = self.avatar_gen.wrapping_add(1);
         let generation = self.avatar_gen;
         let mut next = Vec::with_capacity(people.len());
+        let reads = &mut self.reads;
         for (index, person) in people.iter().enumerate() {
-            let staged = person
-                .avatar
-                .as_deref()
-                .and_then(|source| read_png_bytes(source, MAX_AVATAR_BYTES))
+            // Newest picture the user can read; an unreadable or broken
+            // newer one falls back to the next.
+            let staged = session::user(&person.user)
+                .ok()
+                .and_then(|owner| {
+                    crystal_config::avatar_candidates(&person.user, Some(&owner.home))
+                        .iter()
+                        .find_map(|source| {
+                            read_png_bytes(
+                                reads,
+                                UserFile::Avatar,
+                                source,
+                                &owner,
+                                MAX_AVATAR_BYTES,
+                            )
+                        })
+                })
                 .and_then(|bytes| {
                     let dest = Path::new(config::SOCKET_DIR)
                         .join(format!("avatar-{generation}-{index}.png"));
@@ -293,17 +319,22 @@ impl Daemon {
         let Ok(greeter) = session::user(&self.config.greeter_user) else {
             return self.current_theme.clone();
         };
-        let (user_config, user_home) = selected_user
-            .and_then(|name| session::user(name).ok())
-            .map(|record| {
+        let owner = selected_user.and_then(|name| session::user(name).ok());
+        let user_config = owner
+            .as_ref()
+            .and_then(|record| {
                 let path = record.home.join(".config/crystal/config.json");
-                let loaded = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
-                    .unwrap_or_default();
-                (loaded, Some(record.home))
+                read_user_file(
+                    &mut self.reads,
+                    UserFile::Config,
+                    &path,
+                    record,
+                    MAX_USER_CONFIG_BYTES,
+                )
             })
-            .unwrap_or_else(|| (crystal_config::Config::default(), None));
+            .and_then(|bytes| crystal_config::Config::parse(&bytes).ok())
+            .unwrap_or_default();
+        let user_home = owner.as_ref().map(|record| record.home.as_path());
 
         let now = crystal_sys::time::local_time();
         let effective = user_config.effective_wallpaper(now);
@@ -311,8 +342,11 @@ impl Daemon {
             self.remove_staged_wallpaper();
             effective.to_owned()
         } else {
-            let source = expand_user_path(effective, user_home.as_deref());
-            match self.stage_wallpaper(&source, &greeter) {
+            let source = expand_user_path(effective, user_home);
+            let staged = owner
+                .as_ref()
+                .and_then(|owner| self.stage_wallpaper(&source, owner, &greeter));
+            match staged {
                 Some(staged) => staged,
                 None => {
                     self.remove_staged_wallpaper();
@@ -960,6 +994,7 @@ impl Daemon {
     }
 
     fn reap(&mut self) {
+        self.reads.stuck.reap();
         // The login screen.
         let greeter_vt = self.greeter.as_mut().and_then(|greeter| {
             (!matches!(greeter.child.try_wait(), Ok(None))).then_some(greeter.vt)
@@ -1051,6 +1086,10 @@ impl Daemon {
                 fds.push(PollFd::readable(running.exit.as_fd()));
                 kinds.push(1);
             }
+            for exit in self.reads.stuck.fds() {
+                fds.push(PollFd::readable(exit));
+                kinds.push(1);
+            }
             for client in &self.controls {
                 fds.push(PollFd::readable(client.stream.as_fd()));
                 kinds.push(4);
@@ -1128,29 +1167,106 @@ impl Daemon {
     }
 }
 
-fn read_png_bytes(source: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-
-    let file = std::fs::File::open(source).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > max_bytes || !bytes.starts_with(PNG_SIGNATURE) {
-        return None;
-    }
-    Some(bytes)
+/// What a user's file is for, so a stalled picture does not stop the
+/// daemon reading that user's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserFile {
+    Avatar,
+    Wallpaper,
+    Config,
 }
 
-fn expand_user_path(value: &str, home: Option<&Path>) -> PathBuf {
-    if let Some(relative) = value.strip_prefix("~/")
-        && let Some(home) = home
+/// The daemon's reads of users' files.
+#[derive(Default)]
+struct UserReads {
+    /// Kinds of file whose read was slow or missed the deadline (a FIFO, a
+    /// stalled NFS or FUSE server), skipped for `STALL_BACKOFF` so repeated
+    /// `switch` requests cannot keep the daemon waiting. At most one entry
+    /// per account and kind.
+    stalled: Vec<Stall>,
+    /// Readers that did not exit even when killed; polled and reaped with
+    /// the other children.
+    stuck: crystal_sys::fs::StuckReads,
+}
+
+/// A user file kind whose read stalled, and when.
+struct Stall {
+    uid: u32,
+    kind: UserFile,
+    at: Instant,
+}
+
+/// How long a user file kind is skipped after its read stalled.
+const STALL_BACKOFF: Duration = Duration::from_secs(10 * 60);
+/// A read taking this long counts as stalled even when it finishes.
+const SLOW_READ: Duration = Duration::from_secs(1);
+
+/// Reads a file of `owner`'s as root without trusting the path: only with
+/// `owner`'s access rights (a symbolic link to a file `owner` cannot read is
+/// refused) and under a deadline. A read that takes `SLOW_READ` or longer
+/// skips that user's `kind` of file for `STALL_BACKOFF`, so each user can
+/// hold the daemon for at most one deadline per kind in that time.
+fn read_user_file(
+    reads: &mut UserReads,
+    kind: UserFile,
+    source: &Path,
+    owner: &User,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let UserReads { stalled, stuck } = reads;
+    let now = Instant::now();
+    stalled.retain(|stall| now.duration_since(stall.at) < STALL_BACKOFF);
+    if stalled
+        .iter()
+        .any(|stall| stall.uid == owner.uid && stall.kind == kind)
     {
-        return home.join(relative);
+        return None;
     }
-    PathBuf::from(value)
+    let result = crystal_sys::fs::read_as_user(source, owner, max_bytes, stuck);
+    // A read that only just beats the deadline stalls the daemon nearly as
+    // long as one that misses it, so both back off.
+    let slow = now.elapsed() >= SLOW_READ;
+    if slow
+        || result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    {
+        log(format_args!("reading {} stalled", source.display()));
+        stalled.push(Stall {
+            uid: owner.uid,
+            kind,
+            at: now,
+        });
+    }
+    result.ok()
+}
+
+fn read_png_bytes(
+    reads: &mut UserReads,
+    kind: UserFile,
+    source: &Path,
+    owner: &User,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    png_bytes(
+        read_user_file(reads, kind, source, owner, max_bytes)?,
+        max_bytes,
+    )
+}
+
+fn png_bytes(bytes: Vec<u8>, max_bytes: u64) -> Option<Vec<u8>> {
+    (!bytes.is_empty() && bytes.len() as u64 <= max_bytes && bytes.starts_with(PNG_SIGNATURE))
+        .then_some(bytes)
+}
+
+/// Resolves `~/` and relative paths against the user's home, where their
+/// session starts.
+fn expand_user_path(value: &str, home: Option<&Path>) -> PathBuf {
+    let relative = value.strip_prefix("~/").unwrap_or(value);
+    match home {
+        Some(home) if Path::new(relative).is_relative() => home.join(relative),
+        _ => PathBuf::from(value),
+    }
 }
 
 /// Builds the greeter's Crystal config from the selected user's visual,
@@ -1263,32 +1379,19 @@ mod tests {
             expand_user_path("/usr/share/wall.png", Some(Path::new("/home/ada"))),
             PathBuf::from("/usr/share/wall.png")
         );
+        assert_eq!(
+            expand_user_path("Pictures/wall.png", Some(Path::new("/home/ada"))),
+            PathBuf::from("/home/ada/Pictures/wall.png")
+        );
     }
 
     #[test]
     fn validates_staged_png_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "crystal-greeter-daemon-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let valid = dir.join("avatar.png");
         let mut png_data = PNG_SIGNATURE.to_vec();
         png_data.extend_from_slice(&[0, 0, 0, 0]);
-        std::fs::write(&valid, &png_data).unwrap();
-        assert_eq!(read_png_bytes(&valid, 64), Some(png_data.clone()));
-        assert_eq!(read_png_bytes(&valid, 4), None);
-
-        let invalid = dir.join("not-png.txt");
-        std::fs::write(&invalid, b"not a png").unwrap();
-        assert_eq!(read_png_bytes(&invalid, 64), None);
-
-        let empty = dir.join("empty.png");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(read_png_bytes(&empty, 64), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(png_bytes(png_data.clone(), 64), Some(png_data.clone()));
+        assert_eq!(png_bytes(png_data, 4), None);
+        assert_eq!(png_bytes(b"not a png".to_vec(), 64), None);
+        assert_eq!(png_bytes(Vec::new(), 64), None);
     }
 }

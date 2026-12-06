@@ -233,6 +233,9 @@ fn create_account(admin: &Path, account: Account<'_>) -> Result<(), String> {
         .collect();
     let mut child = std::process::Command::new(admin)
         .args(["add-user", account.user, full_name.trim(), "1"])
+        // crystal-admin refuses runs that pkexec did not start. The daemon is
+        // already root, so it vouches for itself as uid 0.
+        .env("PKEXEC_UID", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())

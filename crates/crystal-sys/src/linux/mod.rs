@@ -137,6 +137,195 @@ pub mod fs {
         std::os::unix::fs::chown(path, Some(uid), Some(gid))
     }
 
+    /// How long a read on a user's behalf may take before it is killed.
+    const READ_AS_USER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+    /// How long a finished or killed read may take to exit before it is
+    /// left behind.
+    const READ_AS_USER_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+    /// Reads left behind, stuck in a filesystem that never answers; at most
+    /// this many at once.
+    const MAX_STUCK_READS: usize = 8;
+
+    /// Read children left behind by `read_as_user`, already killed, each
+    /// with its pidfd. The owner polls `fds` with the rest of its event
+    /// loop and calls `reap` when one is readable.
+    #[derive(Debug, Default)]
+    pub struct StuckReads {
+        children: Vec<(std::process::Child, std::os::fd::OwnedFd)>,
+    }
+
+    impl StuckReads {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Readable once a stuck child has exited.
+        pub fn fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+            self.children
+                .iter()
+                .map(|(_, exit)| std::os::fd::AsFd::as_fd(exit))
+                .collect()
+        }
+
+        /// Reaps the children that have exited.
+        pub fn reap(&mut self) {
+            self.children
+                .retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
+        }
+
+        pub fn len(&self) -> usize {
+            self.children.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.children.is_empty()
+        }
+
+        /// Keeps a stuck child to reap later, after killing it. Without a
+        /// pidfd to watch it is waited for here instead, as a last resort.
+        pub(crate) fn abandon(&mut self, mut child: std::process::Child) {
+            let _ = child.kill();
+            match super::process::exit_notifier(&child) {
+                Ok(exit) => self.children.push((child, exit)),
+                Err(_) => {
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    /// Waits for `child` to exit for at most `grace`, through its pidfd.
+    pub(crate) fn reap_within(
+        child: &mut std::process::Child,
+        grace: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if let Ok(exit) = super::process::exit_notifier(child) {
+            let mut fds = [crate::poll::PollFd::readable(std::os::fd::AsFd::as_fd(
+                &exit,
+            ))];
+            let _ = crate::poll::wait(&mut fds, Some(grace));
+        }
+        child.try_wait().ok().flatten()
+    }
+
+    pub fn read_as_user(
+        path: &std::path::Path,
+        user: &crate::session::User,
+        max: u64,
+        stuck: &mut StuckReads,
+    ) -> std::io::Result<Vec<u8>> {
+        read_as_user_within(path, user, max, stuck, READ_AS_USER_DEADLINE)
+    }
+
+    /// Runs a root-owned `cat` as the user (uid, gid, and groups) and takes
+    /// at most `max` bytes of its output before `deadline`. The caller never
+    /// touches the path: a FIFO, a stalled NFS or FUSE server, or a symbolic
+    /// link swapped mid-lookup can only stall the child, which is killed.
+    pub(crate) fn read_as_user_within(
+        path: &std::path::Path,
+        user: &crate::session::User,
+        max: u64,
+        stuck: &mut StuckReads,
+        deadline: std::time::Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        use super::ffi;
+        use std::io::{Error, ErrorKind, Read};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        if !path.is_absolute() {
+            // The child runs in `/`, so a relative path would name a
+            // different file than the caller meant.
+            return Err(Error::new(ErrorKind::InvalidInput, "path is not absolute"));
+        }
+        let cat = ["/usr/bin/cat", "/bin/cat"]
+            .into_iter()
+            .find(|cat| std::fs::metadata(cat).is_ok_and(|meta| is_root_owned_and_protected(&meta)))
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "no root-owned cat"))?;
+        stuck.reap();
+        if stuck.len() >= MAX_STUCK_READS {
+            return Err(Error::new(
+                ErrorKind::ResourceBusy,
+                "too many reads are stuck",
+            ));
+        }
+        let (uid, gid, groups) = (user.uid, user.gid, user.groups.clone());
+        let same_groups = ffi::getgroups()? == groups;
+        let mut command = Command::new(cat);
+        command
+            .arg("--")
+            .arg(path)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: only direct system calls run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                super::process::reset_signal_mask();
+                if !same_groups {
+                    ffi::setgroups(&groups)?;
+                }
+                ffi::setresgid(gid)?;
+                ffi::setresuid(uid)?;
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        let mut output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        let end = std::time::Instant::now() + deadline;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        let result = loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break Err(Error::new(ErrorKind::TimedOut, "reading took too long"));
+            }
+            let mut fds = [crate::poll::PollFd::readable(std::os::fd::AsFd::as_fd(
+                &output,
+            ))];
+            match crate::poll::wait(&mut fds, Some(left)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => break Err(error),
+            }
+            match output.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) if (bytes.len() + n) as u64 > max => {
+                    break Err(Error::new(ErrorKind::FileTooLarge, "file too large"));
+                }
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        drop(output);
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        // A read the FUSE server took and never answers ignores even
+        // SIGKILL (and closing the file can wait on the server too), so
+        // never wait on the child unbounded: give it a moment, then leave
+        // it for a later call to reap.
+        let status = reap_within(&mut child, READ_AS_USER_REAP_GRACE);
+        let Some(status) = status else {
+            stuck.abandon(child);
+            return Err(Error::new(ErrorKind::TimedOut, "the read did not end"));
+        };
+        result?;
+        if !status.success() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the user cannot read it",
+            ));
+        }
+        Ok(bytes)
+    }
+
     pub fn root_owned_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         use std::io::{Error, ErrorKind};
         use std::os::unix::fs::MetadataExt;
@@ -1728,6 +1917,135 @@ mod directory_watcher_tests {
         assert_changed(&mut watcher);
         std::fs::rename(&moved, base.join("moved")).unwrap();
         assert_changed(&mut watcher);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn read_as_user_reads_files_and_gives_up_on_fifos() {
+        use std::os::unix::fs::MetadataExt;
+        let base =
+            std::env::temp_dir().join(format!("crystal-read-as-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let meta = std::fs::metadata(&base).unwrap();
+        let me = crate::session::User {
+            name: String::new(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            gecos: String::new(),
+            home: base.clone(),
+            shell: std::path::PathBuf::new(),
+            groups: super::ffi::getgroups().unwrap(),
+        };
+        let mut stuck = super::fs::StuckReads::new();
+        let file = base.join("file");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(
+            super::fs::read_as_user(&file, &me, 5, &mut stuck).unwrap(),
+            b"hello"
+        );
+        assert!(super::fs::read_as_user(&file, &me, 4, &mut stuck).is_err());
+        assert!(super::fs::read_as_user(&base, &me, 5, &mut stuck).is_err());
+        assert_eq!(
+            super::fs::read_as_user(std::path::Path::new("file"), &me, 5, &mut stuck)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let fifo = base.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|status| status.success()) {
+            // No writer ever opens it: the child stalls and is killed.
+            let started = std::time::Instant::now();
+            let deadline = std::time::Duration::from_millis(200);
+            assert!(super::fs::read_as_user_within(&fifo, &me, 5, &mut stuck, deadline).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+        std::fs::write(base.join("after"), b"x").unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stuck_reads_are_left_behind_and_reaped_later() {
+        let grace = std::time::Duration::from_millis(50);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(super::fs::reap_within(&mut child, grace).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let mut stuck = super::fs::StuckReads::new();
+        stuck.abandon(child);
+        assert_eq!(stuck.len(), 1);
+        // The kill lands: its pidfd turns readable, and reap collects it.
+        let mut fds: Vec<_> = stuck
+            .fds()
+            .into_iter()
+            .map(poll::PollFd::readable)
+            .collect();
+        assert_eq!(
+            poll::wait(&mut fds, Some(std::time::Duration::from_secs(5))).unwrap(),
+            1
+        );
+        drop(fds);
+        stuck.reap();
+        assert!(stuck.is_empty());
+    }
+
+    /// Run as root: `sudo <test binary> --ignored read_as_user_as_root`.
+    #[test]
+    #[ignore = "needs root"]
+    fn read_as_user_as_root_refuses_links_to_root_files() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(super::process::user_id(), 0, "run this test as root");
+        let base =
+            std::env::temp_dir().join(format!("crystal-read-as-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let secret = base.join("secret");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let user = |uid, groups: Vec<u32>| crate::session::User {
+            name: String::new(),
+            uid,
+            gid: uid,
+            gecos: String::new(),
+            home: base.clone(),
+            shell: std::path::PathBuf::new(),
+            groups,
+        };
+        let nobody = user(65534, vec![65534]);
+        let mut stuck = super::fs::StuckReads::new();
+        let root_groups = super::ffi::getgroups().unwrap();
+        // nobody may not read root's 0600 file, directly or through a link.
+        assert!(super::fs::read_as_user(&secret, &nobody, 64, &mut stuck).is_err());
+        assert!(super::fs::read_as_user(&link, &nobody, 64, &mut stuck).is_err());
+        // Group bits follow the user's groups, not the caller's.
+        let group = base.join("group");
+        std::fs::write(&group, b"group").unwrap();
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::chown(&group, Some(0), Some(0)).unwrap();
+        assert!(super::fs::read_as_user(&group, &nobody, 64, &mut stuck).is_err());
+        std::os::unix::fs::chown(&group, Some(0), Some(4242)).unwrap();
+        let member = user(65534, vec![65534, 4242]);
+        assert_eq!(
+            super::fs::read_as_user(&group, &member, 64, &mut stuck).unwrap(),
+            b"group"
+        );
+        // Root's own access and groups are back afterwards.
+        assert_eq!(super::ffi::getgroups().unwrap(), root_groups);
+        assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
+        let public = base.join("public");
+        std::fs::write(&public, b"public").unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            super::fs::read_as_user(&public, &nobody, 64, &mut stuck).unwrap(),
+            b"public"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 }
