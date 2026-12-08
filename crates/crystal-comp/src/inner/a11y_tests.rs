@@ -5,6 +5,7 @@
 use super::*;
 use crate::a11y::wire::*;
 use crate::a11y::{A11yPolicy, CHANGE_INTERVAL, FLOOD_LIMIT, MAX_PENDING_PER_APP};
+use crate::sync::Locked;
 use crystal_config::AssistantSettings;
 use crystal_wayland::a11y::{
     self as codec, A11yNode, A11ySnapshot, ActionFlags, Rect as NodeRect, Role, StateFlags,
@@ -38,7 +39,7 @@ impl Session {
             a11y: Arc::default(),
         };
         {
-            let mut hub = shared.a11y.lock().unwrap();
+            let mut hub = shared.a11y.locked();
             hub.set_policy(policy, &[]);
             hub.set_reading_latch(Duration::from_millis(50));
         }
@@ -64,7 +65,7 @@ impl Session {
     /// Runs broker work the way `InnerServer` does, then wakes threads.
     fn hub(&self, f: impl FnOnce(&mut A11yHub)) {
         let wake = {
-            let mut hub = self.shared.a11y.lock().unwrap();
+            let mut hub = self.shared.a11y.locked();
             f(&mut hub);
             hub.take_wake()
         };
@@ -77,7 +78,7 @@ impl Session {
     /// Applies a policy against the current surface list, as `InnerServer`
     /// does.
     fn set_policy(&self, policy: A11yPolicy) {
-        let surfaces = self.shared.surfaces.lock().unwrap().clone();
+        let surfaces = self.shared.surfaces.locked().clone();
         self.hub(|hub| hub.set_policy(policy, &surfaces));
     }
 
@@ -96,8 +97,7 @@ impl Session {
     fn map(&self, client: u64, surface: u32, kind: SurfaceKind, app_id: &str, title: &str) {
         self.shared
             .surfaces
-            .lock()
-            .unwrap()
+            .locked()
             .push(snapshot_of(client, surface, kind, app_id, title));
         self.hub(|hub| hub.window_mapped(client, surface, kind));
     }
@@ -117,7 +117,7 @@ impl Session {
     }
 
     fn bare_consumer(&mut self, kind: ConsumerKind) -> Connection {
-        let id = self.shared.a11y.lock().unwrap().register_consumer(kind);
+        let id = self.shared.a11y.locked().register_consumer(kind);
         let mut consumer = self.connect(id, false);
         let globals = globals(&mut consumer);
         bind(
@@ -417,8 +417,7 @@ fn consumer_global_is_only_on_consumer_connections() {
     let id = session
         .shared
         .a11y
-        .lock()
-        .unwrap()
+        .locked()
         .register_consumer(ConsumerKind::ScreenReader);
     let mut consumer = session.connect(id, false);
     assert!(globals(&mut consumer).contains_key("crystal_a11y_consumer_v1"));
@@ -603,10 +602,7 @@ fn window_identity_comes_from_the_compositor() {
         "crystal.shell",
         "Taskbar",
     );
-    assert_eq!(
-        session.shared.a11y.lock().unwrap().crystal_app(APP),
-        Some(false)
-    );
+    assert_eq!(session.shared.a11y.locked().crystal_app(APP), Some(false));
     let mut reader = session.consumer(ConsumerKind::ScreenReader);
     let mut windows = HashMap::new();
     for _ in 0..2 {
@@ -650,14 +646,11 @@ fn window_identity_comes_from_the_compositor() {
     let own = crate::a11y::own_directory();
     session.hub(|hub| hub.set_crystal_dir(own.clone()));
     let _sibling = session.app(APP, "org.example.Anything", "Anything");
-    assert_eq!(
-        session.shared.a11y.lock().unwrap().crystal_app(APP),
-        Some(true)
-    );
+    assert_eq!(session.shared.a11y.locked().crystal_app(APP), Some(true));
     session.hub(|hub| hub.set_crystal_dir(Some("/nonexistent/crystal".into())));
     let _stranger = session.app(APP + 1, "crystal.onyx", "Onyx");
     assert_eq!(
-        session.shared.a11y.lock().unwrap().crystal_app(APP + 1),
+        session.shared.a11y.locked().crystal_app(APP + 1),
         Some(false)
     );
     // H1: without the development override, a sibling that is not a
@@ -669,7 +662,7 @@ fn window_identity_comes_from_the_compositor() {
         });
         let _unowned = session.app(APP + 2, "crystal.onyx", "Onyx");
         assert_eq!(
-            session.shared.a11y.lock().unwrap().crystal_app(APP + 2),
+            session.shared.a11y.locked().crystal_app(APP + 2),
             Some(false)
         );
     }
@@ -1006,8 +999,7 @@ fn pending_requests_are_bounded_and_time_out_only_while_pending() {
     let consumer_id = *session
         .shared
         .a11y
-        .lock()
-        .unwrap()
+        .locked()
         .consumers_for_test()
         .first()
         .unwrap();
@@ -1015,8 +1007,7 @@ fn pending_requests_are_bounded_and_time_out_only_while_pending() {
         session
             .shared
             .a11y
-            .lock()
-            .unwrap()
+            .locked()
             .next_deadline(consumer_id)
             .is_some()
     );
@@ -1028,12 +1019,7 @@ fn pending_requests_are_bounded_and_time_out_only_while_pending() {
         timed_out.insert(serial);
     }
     assert_eq!(
-        session
-            .shared
-            .a11y
-            .lock()
-            .unwrap()
-            .next_deadline(consumer_id),
+        session.shared.a11y.locked().next_deadline(consumer_id),
         None
     );
     // A late answer is dropped quietly.

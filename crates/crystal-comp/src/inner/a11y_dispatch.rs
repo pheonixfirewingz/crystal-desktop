@@ -4,6 +4,7 @@ use super::{
     A11yHub, ClientContext, Object, SHELL_CLIENT, SurfaceSnapshot, protocol, protocol_error,
 };
 use crate::a11y::{self, ConsumerKind};
+use crate::sync::Locked;
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection, Message, Reader};
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ pub(super) fn with_a11y<R>(
     f: impl FnOnce(&mut A11yHub, u64) -> R,
 ) -> R {
     let (result, wake) = {
-        let mut hub = context.a11y.hub.lock().unwrap();
+        let mut hub = context.a11y.hub.locked();
         let result = f(&mut hub, context.client_id);
         (result, hub.take_wake())
     };
@@ -35,8 +36,8 @@ pub(super) fn with_a11y_surfaces<R>(
     f: impl FnOnce(&mut A11yHub, u64, &[SurfaceSnapshot]) -> R,
 ) -> R {
     let (result, wake) = {
-        let surfaces = context.shared.lock().unwrap();
-        let mut hub = context.a11y.hub.lock().unwrap();
+        let surfaces = context.shared.locked();
+        let mut hub = context.a11y.hub.locked();
         let result = f(&mut hub, context.client_id, &surfaces);
         (result, hub.take_wake())
     };
@@ -358,9 +359,9 @@ pub(super) fn send_a11y_state(
     if let Some(consumer) = consumer.filter(|_| context.a11y.hello) {
         let now = Instant::now();
         let (windows, events) = {
-            let surfaces = context.shared.lock().unwrap();
-            let focus = context.input.lock().unwrap().keyboard_focus;
-            let mut hub = context.a11y.hub.lock().unwrap();
+            let surfaces = context.shared.locked();
+            let focus = context.input.locked().keyboard_focus;
+            let mut hub = context.a11y.hub.locked();
             hub.expire(context.client_id, now);
             let windows = hub.consumer_windows(context.client_id, &surfaces, focus);
             let events = hub.take_consumer_events(context.client_id);
@@ -480,12 +481,7 @@ pub(super) fn send_a11y_state(
             .find(|(_, object)| matches!(object, Object::CrystalShell { .. }))
             .map(|(&id, _)| id);
         if let Some(shell) = shell {
-            let kinds = context
-                .a11y
-                .hub
-                .lock()
-                .unwrap()
-                .reading_kinds_at(Instant::now());
+            let kinds = context.a11y.hub.locked().reading_kinds_at(Instant::now());
             if kinds != context.a11y.reading_sent {
                 context.a11y.reading_sent = kinds;
                 connection.send(

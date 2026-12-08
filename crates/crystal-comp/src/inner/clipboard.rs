@@ -5,6 +5,7 @@ use super::{
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGES, MAX_PROCESS_DEPTH, Object, SHELL_CLIENT,
     next_serial, to_fixed,
 };
+use crate::sync::Locked;
 use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::poll::PollFd;
 use crystal_wayland::{Arguments, Connection};
@@ -470,8 +471,7 @@ pub(super) fn may_set_selection(context: &ClientContext<'_>) -> bool {
     if client == SHELL_CLIENT
         || context
             .clipboard
-            .lock()
-            .unwrap()
+            .locked()
             .selection
             .as_ref()
             .is_some_and(|current| current.client == client)
@@ -479,7 +479,7 @@ pub(super) fn may_set_selection(context: &ClientContext<'_>) -> bool {
         return true;
     }
     let (own, focused) = {
-        let input = context.input.lock().unwrap();
+        let input = context.input.locked();
         let Some((focus_client, _)) = input.keyboard_focus else {
             return false;
         };
@@ -627,8 +627,7 @@ pub(super) fn spawn_clipboard_capture(
                 return;
             };
             let recorded = clipboard
-                .lock()
-                .unwrap()
+                .locked()
                 .record(label, CLIP_IMAGE, Some(data))
                 .is_some();
             if recorded {
@@ -646,8 +645,7 @@ pub(super) fn spawn_clipboard_capture(
             && let Some((label, data)) = files_entry(&text)
         {
             let recorded = clipboard
-                .lock()
-                .unwrap()
+                .locked()
                 .record(label, CLIP_FILES, Some(data))
                 .is_some();
             if recorded {
@@ -655,7 +653,7 @@ pub(super) fn spawn_clipboard_capture(
             }
             return;
         }
-        let mut hub = clipboard.lock().unwrap();
+        let mut hub = clipboard.locked();
         let arc: Arc<str> = Arc::from(text.as_str());
         let still_current = hub
             .selection
@@ -765,8 +763,7 @@ pub(super) fn send_pending_clipboard(
 ) -> io::Result<()> {
     let events = context
         .clipboard
-        .lock()
-        .unwrap()
+        .locked()
         .queues
         .entry(context.client_id)
         .or_default()
@@ -917,7 +914,7 @@ pub(super) fn send_pending_clipboard(
                         }
                     }
                     if let Some((source_client, source)) = rejected_v3 {
-                        let mut clipboard = context.clipboard.lock().unwrap();
+                        let mut clipboard = context.clipboard.locked();
                         clipboard
                             .queues
                             .entry(source_client)
@@ -928,7 +925,7 @@ pub(super) fn send_pending_clipboard(
                         continue;
                     }
                     if let Some((source_client, source, accepted)) = legacy_result {
-                        let mut clipboard = context.clipboard.lock().unwrap();
+                        let mut clipboard = context.clipboard.locked();
                         if !accepted {
                             clipboard
                                 .queues

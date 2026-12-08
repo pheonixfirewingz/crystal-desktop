@@ -20,6 +20,7 @@ use super::{
     Arguments, ClientContext, Connection, InputHub, Keymap, Message, Object, Reader, RoutedInput,
     SurfaceRole, SurfaceSnapshot, ensure_new_id, next_serial, protocol_error, queue_input,
 };
+use crate::sync::Locked;
 use crystal_renderer::Rect;
 use crystal_sys::fd::AsFd;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -462,7 +463,7 @@ pub(super) fn dispatch(
                 return Err(protocol_error("text input seat is invalid"));
             }
             let focused = {
-                let hub = context.input.lock().unwrap();
+                let hub = context.input.locked();
                 hub.keyboard_grab
                     .or(hub.keyboard_focus)
                     .filter(|(c, _)| *c == context.client_id)
@@ -545,7 +546,7 @@ pub(super) fn dispatch(
             }
             connection.register_interface(new_id, "zwp_input_method_v2");
             let live = {
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 let free = hub.ime.method.is_none();
                 if free {
                     hub.ime.method = Some((context.client_id, new_id));
@@ -624,7 +625,7 @@ pub(super) fn dispatch(
                 return Err(protocol_error("input popup surface already has a role"));
             }
             let live = matches!(objects.get(&id), Some(Object::InputMethod(m)) if m.live);
-            let mut hub = context.input.lock().unwrap();
+            let mut hub = context.input.locked();
             if live && hub.ime.popups.len() >= MAX_POPUPS {
                 return Err(protocol_error("too many input popups"));
             }
@@ -643,7 +644,7 @@ pub(super) fn dispatch(
             ensure_new_id(objects, new_id)?;
             let live = matches!(objects.get(&id), Some(Object::InputMethod(m)) if m.live);
             {
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 if live {
                     if hub.ime.grab.is_some() {
                         return Err(protocol_error("the keyboard is already grabbed"));
@@ -668,7 +669,7 @@ pub(super) fn dispatch(
             objects.remove(&id);
             connection.unregister_interface(id);
             if live {
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 hub.ime.method = None;
                 hub.ime.grab = None;
                 hub.ime.popups.clear();
@@ -683,7 +684,7 @@ pub(super) fn dispatch(
             objects.remove(&id);
             connection.unregister_interface(id);
             {
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 hub.ime.popups.retain(|&(_, popup)| popup != id);
                 if hub.ime.popups.is_empty() {
                     hub.ime.free_picker = false;
@@ -697,7 +698,7 @@ pub(super) fn dispatch(
         (Some(Object::InputMethodGrab { .. }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
-            let mut hub = context.input.lock().unwrap();
+            let mut hub = context.input.locked();
             if hub.ime.method_client() == Some(context.client_id) && hub.ime.grab == Some(id) {
                 hub.ime.grab = None;
             }
@@ -752,7 +753,7 @@ pub(super) fn dispatch(
                 }
             };
             let target = {
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 let target = hub.keyboard_grab.or(hub.keyboard_focus);
                 if let Some((client, _)) = target {
                     queue_input(&mut hub, client, event);
@@ -778,7 +779,7 @@ fn destroy(connection: &mut Connection, objects: &mut HashMap<u32, Object>, id: 
 /// A destroyed text input stops being served.
 fn text_input_gone(context: &ClientContext<'_>, id: u32) {
     let ring = {
-        let mut hub = context.input.lock().unwrap();
+        let mut hub = context.input.locked();
         if hub
             .ime
             .active
@@ -847,8 +848,8 @@ fn commit_text_input(objects: &mut HashMap<u32, Object>, id: u32, context: &Clie
         })
     });
     let output = super::unpack_size(context.output_size.load(Ordering::Acquire));
-    let mut surfaces = context.shared.lock().unwrap();
-    let mut hub = context.input.lock().unwrap();
+    let mut surfaces = context.shared.locked();
+    let mut hub = context.input.locked();
     let focused = hub.keyboard_grab.or(hub.keyboard_focus);
     let serves = enabled && focus.is_some_and(|surface| focused == Some((client, surface)));
     let was_active = hub
@@ -905,7 +906,7 @@ fn commit_input_method(
     delete: (u32, u32),
 ) {
     let target = {
-        let mut hub = context.input.lock().unwrap();
+        let mut hub = context.input.locked();
         if hub.ime.method_client() != Some(context.client_id) {
             return;
         }
@@ -915,7 +916,7 @@ fn commit_input_method(
                 && let Some(text) = commit.filter(|text| !text.is_empty())
             {
                 drop(hub);
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 clipboard.record_text(text.clone());
                 clipboard.set_compositor_selection(Arc::from(text));
                 drop(clipboard);
@@ -976,7 +977,7 @@ pub(super) fn send_pending(
     keymap: &Mutex<Option<Keymap>>,
 ) -> io::Result<()> {
     let (inputs, method) = {
-        let mut hub = context.input.lock().unwrap();
+        let mut hub = context.input.locked();
         let inputs = hub.ime.to_inputs.remove(&context.client_id);
         let method = if hub.ime.method_client() == Some(context.client_id) {
             std::mem::take(&mut hub.ime.to_method)
@@ -1120,7 +1121,7 @@ fn send_grab_keymap(
     let Some(Object::InputMethodGrab { keymap_sent }) = objects.get_mut(&grab) else {
         return Ok(());
     };
-    let guard = keymap.lock().unwrap();
+    let guard = keymap.locked();
     let Some(keymap) = guard.as_ref().filter(|k| k.generation != *keymap_sent) else {
         return Ok(());
     };

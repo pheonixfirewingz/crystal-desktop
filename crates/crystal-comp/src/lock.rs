@@ -12,6 +12,7 @@
 //! locks. Either unlocks. PAM's messages ("Touch your security key") show
 //! under the password field.
 
+use crate::sync::Locked;
 use crystal_sys::fd::{AsFd, BorrowedFd};
 use crystal_sys::poll::Waker;
 use crystal_sys::session::{Message, Pam};
@@ -23,6 +24,7 @@ use crystal_wayland::a11y::{
     A11yNode, A11ySnapshot, ActionFlags, Rect, Role, SanitizePolicy, StateFlags,
 };
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -242,19 +244,22 @@ impl LockScreen {
             .name("crystal-lock-fprint".into())
             .spawn(move || {
                 let start = Instant::now();
-                let ok = Pam::start(FINGERPRINT_SERVICE, &username).is_ok_and(|mut pam| {
-                    let mut converse = |message: Message<'_>| {
-                        if let Message::Info(text) | Message::Error(text) = message {
-                            report_hint(&shared, &waker, generation, text);
-                        }
-                        None
-                    };
-                    pam.authenticate(&mut converse).is_ok()
-                        && pam.account(&mut converse).is_ok_and(|expired| !expired)
-                });
-                if let Ok(mut slot) = shared.lock() {
-                    slot.fingerprint = Some((generation, ok, start.elapsed()));
-                }
+                // A panic reports a failed scan, so the lock screen never
+                // waits on a reader that is gone.
+                let ok = catch_unwind(AssertUnwindSafe(|| {
+                    Pam::start(FINGERPRINT_SERVICE, &username).is_ok_and(|mut pam| {
+                        let mut converse = |message: Message<'_>| {
+                            if let Message::Info(text) | Message::Error(text) = message {
+                                report_hint(&shared, &waker, generation, text);
+                            }
+                            None
+                        };
+                        pam.authenticate(&mut converse).is_ok()
+                            && pam.account(&mut converse).is_ok_and(|expired| !expired)
+                    })
+                }))
+                .unwrap_or(false);
+                shared.locked().fingerprint = Some((generation, ok, start.elapsed()));
                 waker.wake();
             });
         self.fingerprint_running = started.is_ok();
@@ -368,13 +373,13 @@ impl LockScreen {
     /// if the lock screen state changed (unlocked, error, or hint shown).
     pub fn poll_auth(&mut self) -> bool {
         let _ = self.waker.drain();
-        let (password, fingerprint, hint) = match self.shared.lock() {
-            Ok(mut shared) => (
+        let (password, fingerprint, hint) = {
+            let mut shared = self.shared.locked();
+            (
                 shared.password.take(),
                 shared.fingerprint.take(),
                 shared.hint.take(),
-            ),
-            Err(_) => return false,
+            )
         };
         let current = |generation: &u64| *generation == self.generation;
         let mut changed = false;
@@ -491,14 +496,14 @@ impl LockScreen {
         let generation = self.generation;
         let (shared, waker) = (Arc::clone(&self.shared), Arc::clone(&self.waker));
         std::thread::spawn(move || {
-            let outcome = match std::str::from_utf8(&pw_bytes) {
+            // A panic still answers, so the field never stays "checking".
+            let outcome = catch_unwind(AssertUnwindSafe(|| match std::str::from_utf8(&pw_bytes) {
                 Ok(password) => verify(&username, password, &shared, &waker, generation),
                 Err(_) => Ok(false),
-            };
+            }))
+            .unwrap_or_else(|_| Err("Authentication failed unexpectedly".into()));
             zeroize(&mut pw_bytes);
-            if let Ok(mut slot) = shared.lock() {
-                slot.password = Some((generation, outcome));
-            }
+            shared.locked().password = Some((generation, outcome));
             waker.wake();
         });
     }
@@ -518,9 +523,7 @@ fn report_hint(shared: &Mutex<Shared>, waker: &Waker, generation: u64, text: &st
     if text.is_empty() {
         return;
     }
-    if let Ok(mut slot) = shared.lock() {
-        slot.hint = Some((generation, text));
-    }
+    shared.locked().hint = Some((generation, text));
     waker.wake();
 }
 

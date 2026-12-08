@@ -13,6 +13,7 @@ use super::{
     Arguments, ClientContext, Connection, Message, Object, Reader, ensure_new_id, protocol_error,
 };
 use crate::desktop::{ColorPrimaries, SurfaceColor, Transfer};
+use crate::sync::Locked;
 use crystal_renderer::color::Primaries;
 use std::collections::HashMap;
 use std::io;
@@ -157,7 +158,7 @@ impl Params {
 
 /// Converting non-sRGB content needs the GPU renderer.
 fn converts(context: &ClientContext<'_>) -> bool {
-    context.gpu.dmabuf.lock().unwrap().is_some()
+    context.gpu.dmabuf.locked().is_some()
 }
 
 fn supported_transfers(context: &ClientContext<'_>) -> &'static [u32] {
@@ -200,7 +201,7 @@ pub(super) fn send_capabilities(
 }
 
 fn current_output(context: &ClientContext<'_>) -> OutputDescription {
-    context.gpu.color.lock().unwrap().1
+    context.gpu.color.locked().1
 }
 
 fn new_description(
