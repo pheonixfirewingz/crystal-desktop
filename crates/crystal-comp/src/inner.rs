@@ -3,6 +3,7 @@ use crate::a11y::{self, A11yConn, A11yHub, ConsumerKind, SharedHub};
 use crate::desktop::{ClientBuffer, DamageHistory, InputEvent};
 use crate::overview::{AltTab, Overview};
 use crate::phone::{self, Switcher, SwitcherScene};
+use crate::sync::Locked;
 use crate::wm::{
     self, Direction, LayoutMode, OsdKind, PhoneDrag, ResizeEdges, SnapTarget, WindowManager,
 };
@@ -1003,7 +1004,7 @@ impl InnerServer {
         let syncobj = crystal_sys::drm::SyncobjDevice::open_device(main_device)
             .ok()
             .map(Arc::new);
-        *self.gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
+        *self.gpu.dmabuf.locked() = Some(Arc::new(DmabufSupport {
             main_device,
             formats: formats.to_vec(),
             scanout: (0u16..)
@@ -1019,10 +1020,10 @@ impl InnerServer {
     /// Stops offering `zwp_linux_dmabuf_v1` (the renderer fell back to
     /// software). Buffers already shared show their fallback colour.
     pub fn disable_dmabuf(&self) {
-        *self.gpu.dmabuf.lock().unwrap() = None;
+        *self.gpu.dmabuf.locked() = None;
     }
     pub fn dmabuf_enabled(&self) -> bool {
-        self.gpu.dmabuf.lock().unwrap().is_some()
+        self.gpu.dmabuf.locked().is_some()
     }
     /// Counts buffer replacements. Read it before taking the snapshots a
     /// frame is drawn from, and pass it to [`Self::release_buffers`] once
@@ -1067,7 +1068,7 @@ impl InnerServer {
     /// `crystal_a11y_consumer_v1`, and `kind` is fixed here: the consumer's
     /// `hello` must repeat it.
     pub fn attach_a11y_consumer(&self, stream: UnixStream, kind: ConsumerKind) {
-        let client_id = self.a11y.lock().unwrap().register_consumer(kind);
+        let client_id = self.a11y.locked().register_consumer(kind);
         let shared = self.client_shared();
         let protocol_errors = Arc::clone(&self.protocol_errors);
         std::thread::spawn(move || {
@@ -1102,14 +1103,14 @@ impl InnerServer {
 
     /// `Super+.` was pressed since the last call: show the emoji picker.
     pub fn take_emoji_picker_request(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().ime.picker_requested)
+        std::mem::take(&mut self.input.locked().ime.picker_requested)
     }
 
     /// Disconnects every consumer of `kind` now and drops its subscriptions
     /// and pending requests (the consumer was switched off).
     pub fn close_a11y_consumers(&self, kind: ConsumerKind) {
         let wake = {
-            let mut hub = self.a11y.lock().unwrap();
+            let mut hub = self.a11y.locked();
             hub.close_consumers(kind);
             hub.take_wake()
         };
@@ -1121,7 +1122,7 @@ impl InnerServer {
     /// `--insecure-dev-consumers`: executables next to the compositor count
     /// as Crystal apps whoever owns them. Development only.
     pub fn trust_insecure_a11y_install(&self) {
-        self.a11y.lock().unwrap().trust_insecure_install();
+        self.a11y.locked().trust_insecure_install();
     }
 
     /// Applies `accessibility.screen_reader` and `assistant` live: pending
@@ -1133,8 +1134,8 @@ impl InnerServer {
         assistant: crystal_config::AssistantSettings,
     ) {
         let wake = {
-            let surfaces = self.surfaces.lock().unwrap();
-            let mut hub = self.a11y.lock().unwrap();
+            let surfaces = self.surfaces.locked();
+            let mut hub = self.a11y.locked();
             hub.set_policy(
                 a11y::A11yPolicy {
                     screen_reader,
@@ -1153,7 +1154,7 @@ impl InnerServer {
     /// inactive VT (I6). Cheap when nothing changed.
     pub fn set_a11y_gate(&self, locked: bool, output_active: bool) {
         let wake = {
-            let mut hub = self.a11y.lock().unwrap();
+            let mut hub = self.a11y.locked();
             hub.set_gate(locked, output_active);
             hub.take_wake()
         };
@@ -1182,7 +1183,7 @@ impl InnerServer {
     /// Publishes the global adaptive theme wire state to connected Crystal
     /// clients only when it changes.
     pub fn set_theme(&self, state: ThemeWire) {
-        let mut theme = self.theme.lock().unwrap();
+        let mut theme = self.theme.locked();
         if theme.global != state {
             theme.global = state;
             drop(theme);
@@ -1191,7 +1192,7 @@ impl InnerServer {
     }
     /// Publishes per-surface adaptive theme overrides only when they change.
     pub fn set_surface_themes(&self, states: HashMap<(u64, u32), ThemeWire>) {
-        let mut theme = self.theme.lock().unwrap();
+        let mut theme = self.theme.locked();
         if theme.surfaces != states {
             theme.surfaces = states;
             drop(theme);
@@ -1201,7 +1202,7 @@ impl InnerServer {
     /// Publishes the coarse wallpaper luminance grid to the desktop client
     /// only when the wallpaper changes.
     pub fn set_wallpaper_luma(&self, luma: Option<(u32, u32, Arc<[u8]>)>) {
-        let mut theme = self.theme.lock().unwrap();
+        let mut theme = self.theme.locked();
         let same = match (&theme.wallpaper_luma, &luma) {
             (Some((aw, ah, ap)), Some((bw, bh, bp))) => aw == bw && ah == bh && Arc::ptr_eq(ap, bp),
             (None, None) => true,
@@ -1237,8 +1238,8 @@ impl InnerServer {
     pub fn surfaces(&self) -> Vec<SurfaceSnapshot> {
         let now = Instant::now();
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
-        let raw_surfaces = self.surfaces.lock().unwrap();
-        let mut input = self.input.lock().unwrap();
+        let raw_surfaces = self.surfaces.locked();
+        let mut input = self.input.locked();
         sync_surfaces_into_wm(&mut input, &raw_surfaces);
         let focus = input.keyboard_focus;
         let pointer_x = input.pointer_x as i32;
@@ -1322,8 +1323,8 @@ impl InnerServer {
         surfaces
     }
     pub fn windows(&self) -> Vec<WindowInfo> {
-        let raw_surfaces = self.surfaces.lock().unwrap();
-        let input = self.input.lock().unwrap();
+        let raw_surfaces = self.surfaces.locked();
+        let input = self.input.locked();
         raw_surfaces
             .iter()
             .filter(|window| window.kind == SurfaceKind::Application)
@@ -1356,8 +1357,8 @@ impl InnerServer {
             .collect()
     }
     pub fn debug_state(&self) -> DebugState {
-        let surfaces = self.surfaces.lock().unwrap();
-        let input = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let input = self.input.locked();
         let focused_window = input
             .keyboard_focus
             .and_then(|(client, surface)| {
@@ -1378,13 +1379,13 @@ impl InnerServer {
         }
     }
     pub fn layout_mode(&self) -> LayoutMode {
-        self.input.lock().unwrap().wm.layout_mode()
+        self.input.locked().wm.layout_mode()
     }
     pub fn set_layout_mode(&self, mode: LayoutMode) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let now = Instant::now();
-        let mut surfaces = self.surfaces.lock().unwrap();
-        let mut hub = self.input.lock().unwrap();
+        let mut surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
         sync_surfaces_into_wm(&mut hub, &surfaces);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         if hub.wm.set_layout_mode(mode, output, reserved, now) {
@@ -1395,15 +1396,11 @@ impl InnerServer {
         }
     }
     pub fn set_animations_enabled(&self, enabled: bool) {
-        self.input
-            .lock()
-            .unwrap()
-            .wm
-            .set_animations_enabled(enabled);
+        self.input.locked().wm.set_animations_enabled(enabled);
     }
     pub fn workspace_occupancy(&self) -> u16 {
-        let surfaces = self.surfaces.lock().unwrap();
-        let hub = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
         let mut mask = hub.wm.workspace_occupancy();
         for s in surfaces.iter() {
             if s.kind == SurfaceKind::Application && (s.workspace as usize) < wm::WORKSPACE_COUNT {
@@ -1413,10 +1410,10 @@ impl InnerServer {
         mask
     }
     pub fn snap_preview(&self) -> Option<Rect> {
-        self.input.lock().unwrap().wm.snap_preview()
+        self.input.locked().wm.snap_preview()
     }
     pub fn snap_popup(&self) -> Option<wm::SnapLayoutPopup> {
-        self.input.lock().unwrap().snap_popup
+        self.input.locked().snap_popup
     }
     /// Applies hot-reloaded window management configuration (window rules, hot
     /// corners, custom shortcuts, and session restore).
@@ -1427,7 +1424,7 @@ impl InnerServer {
         shortcuts: std::collections::BTreeMap<String, String>,
         session_restore: bool,
     ) {
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         hub.window_rules = window_rules;
         hub.hot_corners = hot_corners;
         hub.shortcuts = shortcuts;
@@ -1437,13 +1434,13 @@ impl InnerServer {
     /// Loads saved window session state from disk (`session-windows.json`).
     pub fn load_session(&self) {
         let store = crate::session::SessionStore::load_default();
-        self.input.lock().unwrap().session_store = store;
+        self.input.locked().session_store = store;
     }
     /// Persists open windows' positions, sizes, workspaces, and flags to disk
     /// when `session_restore` is enabled.
     pub fn save_session(&self) {
-        let surfaces = self.surfaces.lock().unwrap();
-        let mut hub = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
         if !hub.session_restore {
             return;
         }
@@ -1485,7 +1482,7 @@ impl InnerServer {
     /// The pointer image: a resize arrow over a floating window's border
     /// and during a resize, otherwise the arrow.
     pub fn cursor_shape(&self) -> CursorShape {
-        let hub = self.input.lock().unwrap();
+        let hub = self.input.locked();
         if let Some(edges) = hub.resizing.map(|resize| resize.edges).or(hub.resize_hover) {
             return edges.cursor();
         }
@@ -1499,19 +1496,19 @@ impl InnerServer {
     /// Whether any client currently holds an active `zwp_idle_inhibitor_v1` or
     /// XDG portal `Inhibit` session.
     pub fn idle_inhibited(&self) -> bool {
-        let hub = self.input.lock().unwrap();
+        let hub = self.input.locked();
         !hub.idle_inhibitors.is_empty() || hub.portal_inhibited
     }
     /// The lock screen's notification and media lines, when the shell sent
     /// new ones.
     pub fn take_lock_info(&self) -> Option<(String, String)> {
-        self.input.lock().unwrap().lock_info.take()
+        self.input.locked().lock_info.take()
     }
     /// Hands a media key to the shell as if it was pressed (the lock
     /// screen's playback buttons, and media keys while locked).
     pub fn shell_media_key(&self, key: u32) {
         {
-            let mut hub = self.input.lock().unwrap();
+            let mut hub = self.input.locked();
             if hub.media_keys.len() < MAX_MEDIA_KEYS {
                 hub.media_keys.push_back(key);
             }
@@ -1520,22 +1517,16 @@ impl InnerServer {
     }
     /// Whether `crystal-shell` has any pending framebuffer capture requests.
     pub fn has_capture_requests(&self) -> bool {
-        !self.input.lock().unwrap().capture_requests.is_empty()
+        !self.input.locked().capture_requests.is_empty()
     }
     /// Drains pending frame requests from `crystal-capture`.
     pub fn take_capture_requests(&self) -> Vec<CaptureRequest> {
-        self.input
-            .lock()
-            .unwrap()
-            .capture_requests
-            .drain(..)
-            .collect()
+        self.input.locked().capture_requests.drain(..).collect()
     }
     /// Queues a `done` event for the `crystal-capture` that asked and wakes it.
     pub fn complete_capture(&self, client: u64, id: u32, width: u32, height: u32, status: u32) {
         self.input
-            .lock()
-            .unwrap()
+            .locked()
             .capture_results
             .push_back((client, id, width, height, status));
         self.bell.ring_clients();
@@ -1543,15 +1534,14 @@ impl InnerServer {
     pub fn osd_pill(&self) -> Option<(OsdKind, String)> {
         let now = Instant::now();
         self.input
-            .lock()
-            .unwrap()
+            .locked()
             .wm
             .osd_pill(now)
             .map(|pill| (pill.kind, pill.text.to_owned()))
     }
     pub fn tick_animations(&self, now: Instant) -> bool {
         let before = self.motion_view();
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         let mut changed = hub.wm.tick(now);
         if let Some((win_id, button_rect, open_at)) = hub.snap_hover
             && now >= open_at
@@ -1596,7 +1586,7 @@ impl InnerServer {
         changed
     }
     pub fn wake_timeout(&self, now: Instant) -> Option<Duration> {
-        let hub = self.input.lock().unwrap();
+        let hub = self.input.locked();
         let switcher = hub
             .switcher
             .as_ref()
@@ -1631,8 +1621,8 @@ impl InnerServer {
     /// since the last frame are cut again here (live thumbnails).
     pub fn switcher_scene(&self) -> Option<SwitcherScene> {
         let now = Instant::now();
-        let surfaces = self.surfaces.lock().unwrap();
-        let mut hub = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
         if let Some(open) = hub.switcher.as_ref() {
             return Some(open.scene(now));
         }
@@ -1648,8 +1638,8 @@ impl InnerServer {
     /// Opens the desktop overview (`crystal-comp --open overview`).
     pub fn open_overview(&self) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
-        let surfaces = self.surfaces.lock().unwrap();
-        let mut hub = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
         sync_surfaces_into_wm(&mut hub, &surfaces);
         open_overview(&mut hub, &surfaces, output, Instant::now());
         drop(hub);
@@ -1658,11 +1648,11 @@ impl InnerServer {
     }
     /// Whether the desktop overview is open.
     pub fn overview_open(&self) -> bool {
-        self.input.lock().unwrap().overview.is_some()
+        self.input.locked().overview.is_some()
     }
     /// The keyboard layout the overview search reads typed text with.
     pub fn set_search_layout(&self, layout: &str, variant: &str, options: &str, model: &str) {
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         let names = [layout, variant, options, model].map(str::to_owned);
         if hub.xkb_names != names {
             hub.xkb_names = names;
@@ -1671,12 +1661,12 @@ impl InnerServer {
     }
     /// Whether the output is currently in phone layout (`width < 640`).
     pub fn is_phone(&self) -> bool {
-        self.input.lock().unwrap().wm.is_phone()
+        self.input.locked().wm.is_phone()
     }
     /// Whether the phone home bar shows: an app is in front, not full
     /// screen, and the switcher is closed.
     pub fn home_bar_visible(&self) -> bool {
-        let hub = self.input.lock().unwrap();
+        let hub = self.input.locked();
         hub.switcher.is_none()
             && hub
                 .wm
@@ -1686,7 +1676,7 @@ impl InnerServer {
     }
     /// Shows the phone home screen (`crystal-comp --open home`).
     pub fn phone_go_home(&self) {
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         if hub.wm.is_phone() {
             hub.switcher = None;
             phone_go_home(&mut hub);
@@ -1697,8 +1687,8 @@ impl InnerServer {
     /// Opens the phone app switcher (`crystal-comp --open switcher`).
     pub fn phone_open_switcher(&self) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
-        let surfaces = self.surfaces.lock().unwrap();
-        let mut hub = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
         sync_surfaces_into_wm(&mut hub, &surfaces);
         open_switcher(&mut hub, &surfaces, output);
         drop(hub);
@@ -1713,7 +1703,7 @@ impl InnerServer {
     fn apply_window_action(&self, client: u64, surface: u32, action: WindowAction) -> bool {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let now = Instant::now();
-        let mut surfaces = self.surfaces.lock().unwrap();
+        let mut surfaces = self.surfaces.locked();
         let Some(index) = surfaces
             .iter()
             .position(|window| window.client_id == client && window.surface_id == surface)
@@ -1721,7 +1711,7 @@ impl InnerServer {
         else {
             return false;
         };
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         sync_surfaces_into_wm(&mut hub, &surfaces);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         let id = (client, surface);
@@ -1813,7 +1803,7 @@ impl InnerServer {
         true
     }
     pub fn clear_window_focus(&self) {
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         hub.wm.set_focused(None);
         set_keyboard_focus(&mut hub, None);
         drop(hub);
@@ -1829,7 +1819,7 @@ impl InnerServer {
     /// ones get theirs only from a real frame, so they stay asleep.
     pub fn take_frame_surfaces(&self) -> HashSet<(u64, u32)> {
         self.bell.frame_wanted.store(false, Ordering::Release);
-        std::mem::take(&mut *self.bell.frame_surfaces.lock().unwrap())
+        std::mem::take(&mut *self.bell.frame_surfaces.locked())
     }
     pub fn presented(&self) {
         // Every waiting callback is released below.
@@ -1869,7 +1859,7 @@ impl InnerServer {
     /// Publishes the output's colour description (`wp_color_management_v1`)
     /// and tells clients when it changed.
     pub fn set_output_color(&self, description: OutputDescription) {
-        let mut color = self.gpu.color.lock().unwrap();
+        let mut color = self.gpu.color.locked();
         if color.1 == description {
             return;
         }
@@ -1898,9 +1888,9 @@ impl InnerServer {
         let size_changed = self.output_size.swap(size, Ordering::AcqRel) != size;
         if size_changed {
             let phone = wm::is_phone_output((width, height));
-            self.theme.lock().unwrap().compact = phone;
-            let mut surfaces = self.surfaces.lock().unwrap();
-            let mut hub = self.input.lock().unwrap();
+            self.theme.locked().compact = phone;
+            let mut surfaces = self.surfaces.locked();
+            let mut hub = self.input.locked();
             let reserved = (hub.reserved_top, hub.reserved_bottom);
             let now = Instant::now();
             if !hub.wm.set_phone(phone, (width, height), reserved, now) {
@@ -1928,8 +1918,8 @@ impl InnerServer {
         }
     }
     pub fn set_keymap(&self, format: u32, fd: OwnedFd, size: u32) {
-        let repeat = *self.repeat.lock().unwrap();
-        let mut keymap = self.keymap.lock().unwrap();
+        let repeat = *self.repeat.locked();
+        let mut keymap = self.keymap.locked();
         let generation = keymap.as_ref().map_or(0, |old| old.generation);
         *keymap = Some(Keymap {
             format,
@@ -1944,13 +1934,13 @@ impl InnerServer {
 
     /// Whether Right Alt works as Super for Crystal's shortcuts.
     pub fn set_right_alt_super(&self, on: bool) {
-        self.input.lock().unwrap().right_alt_plain = !on;
+        self.input.locked().right_alt_plain = !on;
     }
 
     /// Configures the number of active XKB layout groups and whether layout
     /// groups are tracked per focused window.
     pub fn set_keyboard_layout_config(&self, num_layouts: u32, per_window: bool) {
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         let num_layouts = num_layouts.max(1);
         hub.num_layouts = num_layouts;
         hub.per_window_layout = per_window;
@@ -1971,14 +1961,14 @@ impl InnerServer {
     /// Returns a pending layout group switch requested by `Super+Space` or
     /// per-window focus restoration.
     pub fn take_keyboard_group_request(&self) -> Option<u32> {
-        self.input.lock().unwrap().pending_group_change.take()
+        self.input.locked().pending_group_change.take()
     }
 
     /// Sets the key repeat every keyboard is told about. It takes effect
     /// once a keymap exists, and clients already connected are updated.
     pub fn set_repeat_info(&self, rate: i32, delay_ms: i32) {
-        *self.repeat.lock().unwrap() = (rate, delay_ms);
-        let mut keymap = self.keymap.lock().unwrap();
+        *self.repeat.locked() = (rate, delay_ms);
+        let mut keymap = self.keymap.locked();
         let Some(keymap) = keymap.as_mut() else {
             return;
         };
@@ -1990,7 +1980,7 @@ impl InnerServer {
     }
     /// Content size new toplevels are configured with right now.
     pub fn new_window_size(&self) -> (u32, u32) {
-        let input = self.input.lock().unwrap();
+        let input = self.input.locked();
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let reserved = (input.reserved_top, input.reserved_bottom);
         if input.wm.is_phone() {
@@ -2016,31 +2006,31 @@ impl InnerServer {
     }
     /// The shell asked to end the session.
     pub fn take_logout_request(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().logout_requested)
+        std::mem::take(&mut self.input.locked().logout_requested)
     }
 
     /// Whether bells flash the screen.
     pub fn set_visual_bell(&self, on: bool) {
-        let mut hub = self.input.lock().unwrap();
+        let mut hub = self.input.locked();
         hub.visual_bell = on;
         hub.bell_flash &= on;
     }
     /// A bell rang since the last call, with the visual bell on.
     pub fn take_bell_flash(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().bell_flash)
+        std::mem::take(&mut self.input.locked().bell_flash)
     }
 
     /// Magnifier steps the zoom shortcuts asked for since the last call
     /// (positive: in).
     pub fn take_zoom_steps(&self) -> i32 {
-        std::mem::take(&mut self.input.lock().unwrap().zoom_steps)
+        std::mem::take(&mut self.input.locked().zoom_steps)
     }
 
     /// The lock screen's tree for the screen reader (`None` once unlocked).
     /// Cheap when nothing changed.
     pub fn set_a11y_lock_screen(&self, tree: Option<crystal_wayland::a11y::A11ySnapshot>) {
         let wake = {
-            let mut hub = self.a11y.lock().unwrap();
+            let mut hub = self.a11y.locked();
             hub.set_lock_tree(tree);
             hub.take_wake()
         };
@@ -2052,13 +2042,13 @@ impl InnerServer {
     /// A screen reader is listening, so Super+Alt keys are its commands
     /// (on the lock screen too).
     pub fn reader_listening(&self) -> bool {
-        self.a11y.lock().unwrap().reader_listening()
+        self.a11y.locked().reader_listening()
     }
 
     /// Sends a screen reader command from a key the lock screen kept.
     pub fn reader_command(&self, command: u32) {
         let wake = {
-            let mut hub = self.a11y.lock().unwrap();
+            let mut hub = self.a11y.locked();
             hub.reader_command(command);
             hub.take_wake()
         };
@@ -2070,51 +2060,51 @@ impl InnerServer {
     /// The screen reader shortcut was pressed where the inner server does
     /// not route keys (the lock screen).
     pub fn request_screen_reader_toggle(&self) {
-        self.input.lock().unwrap().screen_reader_toggle = true;
+        self.input.locked().screen_reader_toggle = true;
     }
 
     /// The screen reader shortcut was pressed since the last call.
     pub fn take_screen_reader_toggle(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().screen_reader_toggle)
+        std::mem::take(&mut self.input.locked().screen_reader_toggle)
     }
     pub fn take_lock_request(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().lock_requested)
+        std::mem::take(&mut self.input.locked().lock_requested)
     }
     pub fn take_terminal_request(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().terminal_requested)
+        std::mem::take(&mut self.input.locked().terminal_requested)
     }
     pub fn take_capture_launch(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().capture_requested)
+        std::mem::take(&mut self.input.locked().capture_requested)
     }
     pub fn take_files_request(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().files_requested)
+        std::mem::take(&mut self.input.locked().files_requested)
     }
 
     pub fn take_browser_request(&self) -> bool {
-        std::mem::take(&mut self.input.lock().unwrap().browser_requested)
+        std::mem::take(&mut self.input.locked().browser_requested)
     }
     pub fn take_panel_request(&self) -> Option<u32> {
-        self.input.lock().unwrap().panel_requests.pop_front()
+        self.input.locked().panel_requests.pop_front()
     }
     pub fn take_window_menu_request(&self) -> Option<(u64, u32, i32, i32)> {
-        self.input.lock().unwrap().window_menu_requests.pop_front()
+        self.input.locked().window_menu_requests.pop_front()
     }
     /// Whether the notification centre or a modal dialog is open (the desktop
     /// draws its scrim).
     pub fn scrim(&self) -> bool {
         matches!(
-            self.input.lock().unwrap().active_panel,
+            self.input.locked().active_panel,
             Some(protocol::PANEL_NOTIFICATION_CENTRE | protocol::PANEL_MODAL)
         )
     }
     pub fn shell_ready(&self) -> bool {
-        self.input.lock().unwrap().shell_ready
+        self.input.locked().shell_ready
     }
     pub fn forward_input(&self, event: InputEvent) {
         if let InputEvent::Key { .. } = event {
             // Lock order is input before a11y, so read this first.
-            let listening = self.a11y.lock().unwrap().reader_listening();
-            self.input.lock().unwrap().reader_listening = listening;
+            let listening = self.a11y.locked().reader_listening();
+            self.input.locked().reader_listening = listening;
         }
         if !matches!(event, InputEvent::PointerMotion { .. }) {
             self.route_input(event);
@@ -2127,18 +2117,18 @@ impl InnerServer {
         // shared state (a drag, focus, a window's state).
         let before = self.motion_view();
         self.route_input(event);
-        let dragging = self.clipboard.lock().unwrap().drag.is_some();
+        let dragging = self.clipboard.locked().drag.is_some();
         self.ring_affected(before, dragging);
     }
     /// Hands screen reader keys to the broker, which queues them for the
     /// reader's connection.
     fn pass_reader_commands(&self) {
-        let commands = std::mem::take(&mut self.input.lock().unwrap().reader_commands);
+        let commands = std::mem::take(&mut self.input.locked().reader_commands);
         if commands.is_empty() {
             return;
         }
         let wake = {
-            let mut hub = self.a11y.lock().unwrap();
+            let mut hub = self.a11y.locked();
             for command in commands {
                 hub.reader_command(command);
             }
@@ -2151,12 +2141,12 @@ impl InnerServer {
     /// Wakes every client when [`Self::motion_view`] moved from `before`
     /// (or `always`), otherwise only clients with queued events.
     fn ring_affected(&self, before: u64, always: bool) {
-        if always || self.motion_view() != before || self.a11y.lock().unwrap().has_consumers() {
+        if always || self.motion_view() != before || self.a11y.locked().has_consumers() {
             self.bell.ring_clients();
             return;
         }
         let queued: Vec<u64> = {
-            let hub = self.input.lock().unwrap();
+            let hub = self.input.locked();
             hub.queues
                 .iter()
                 .filter(|(_, queue)| !queue.is_empty())
@@ -2172,8 +2162,8 @@ impl InnerServer {
     fn motion_view(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let surfaces = self.surfaces.lock().unwrap();
-        let hub = self.input.lock().unwrap();
+        let surfaces = self.surfaces.locked();
+        let hub = self.input.locked();
         for surface in surfaces.iter() {
             (surface.client_id, surface.surface_id).hash(&mut hasher);
             (surface.maximized, surface.fullscreen, surface.minimized).hash(&mut hasher);
@@ -2198,8 +2188,8 @@ impl InnerServer {
     fn route_input(&self, event: InputEvent) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let now = Instant::now();
-        let mut surfaces = self.surfaces.lock().unwrap();
-        let mut hub = self.input.lock().unwrap();
+        let mut surfaces = self.surfaces.locked();
+        let mut hub = self.input.locked();
         sync_surfaces_into_wm(&mut hub, &surfaces);
         input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
@@ -2260,7 +2250,7 @@ impl InnerServer {
                     return;
                 }
                 {
-                    let mut clipboard = self.clipboard.lock().unwrap();
+                    let mut clipboard = self.clipboard.locked();
                     if clipboard.drag.as_ref().is_some_and(|drag| !drag.dropped) {
                         if let Some(drag) = clipboard.drag.as_ref()
                             && let Some(icon) = drag.icon_surface
@@ -2627,7 +2617,7 @@ impl InnerServer {
                     return;
                 }
                 if button == BTN_LEFT && !pressed {
-                    let mut clipboard = self.clipboard.lock().unwrap();
+                    let mut clipboard = self.clipboard.locked();
                     if let Some(drag) = clipboard.drag.as_mut()
                         && !drag.dropped
                     {
@@ -3477,7 +3467,7 @@ impl InnerServer {
                 hub.snap_hover = None;
                 hub.snap_popup = None;
                 set_keyboard_focus(&mut hub, None);
-                cancel_drag(&mut self.clipboard.lock().unwrap());
+                cancel_drag(&mut self.clipboard.locked());
             }
             _ => {}
         }
@@ -3974,39 +3964,36 @@ impl Bell {
 
     fn register(&self, client: u64) -> io::Result<Arc<Waker>> {
         let waker = Arc::new(Waker::new()?);
-        self.clients
-            .lock()
-            .unwrap()
-            .insert(client, Arc::clone(&waker));
+        self.clients.locked().insert(client, Arc::clone(&waker));
         Ok(waker)
     }
 
     fn unregister(&self, client: u64) {
-        self.clients.lock().unwrap().remove(&client);
-        self.frame_waiters.lock().unwrap().remove(&client);
+        self.clients.locked().remove(&client);
+        self.frame_waiters.locked().remove(&client);
         self.ring_compositor();
     }
 
     /// Wakes one client thread.
     fn ring(&self, client: u64) {
-        if let Some(waker) = self.clients.lock().unwrap().get(&client) {
+        if let Some(waker) = self.clients.locked().get(&client) {
             waker.wake();
         }
     }
 
     /// `client` sleeps until the next presented frame or buffer release.
     fn wait_for_frame(&self, client: u64) {
-        self.frame_waiters.lock().unwrap().insert(client);
+        self.frame_waiters.locked().insert(client);
     }
 
     /// Wakes the clients registered with [`Self::wait_for_frame`]; each
     /// registers again while it still waits.
     fn ring_frame_waiters(&self) {
-        let waiters = std::mem::take(&mut *self.frame_waiters.lock().unwrap());
+        let waiters = std::mem::take(&mut *self.frame_waiters.locked());
         if waiters.is_empty() {
             return;
         }
-        let clients = self.clients.lock().unwrap();
+        let clients = self.clients.locked();
         for client in waiters {
             if let Some(waker) = clients.get(&client) {
                 waker.wake();
@@ -4015,14 +4002,14 @@ impl Bell {
     }
 
     fn ring_clients(&self) {
-        for waker in self.clients.lock().unwrap().values() {
+        for waker in self.clients.locked().values() {
             waker.wake();
         }
     }
 
     /// Announces that `client` changed shared state.
     fn ring_others(&self, client: u64) {
-        for (id, waker) in self.clients.lock().unwrap().iter() {
+        for (id, waker) in self.clients.locked().iter() {
             if *id != client {
                 waker.wake();
             }
@@ -4236,11 +4223,7 @@ fn serve_client_with_security(
     } = shared_state;
     let client_pid = crystal_sys::net::peer_pid(&stream).unwrap_or(0);
     if client_pid > 0 {
-        input
-            .lock()
-            .unwrap()
-            .client_pids
-            .insert(client_id, client_pid);
+        input.locked().client_pids.insert(client_id, client_pid);
     }
     // I4: whether the peer runs a root-owned executable next to the
     // compositor's own, decided here from the peer's process (a pidfd where
@@ -4249,7 +4232,7 @@ fn serve_client_with_security(
     let mut a11y_conn = A11yConn::new(Arc::clone(&a11y_hub));
     let capture_client;
     {
-        let (crystal_dir, insecure) = a11y_hub.lock().unwrap().install_trust();
+        let (crystal_dir, insecure) = a11y_hub.locked().install_trust();
         let executable = (!trusted_shell && crystal_dir.is_some())
             .then(|| crystal_sys::net::peer_executable(&stream))
             .flatten();
@@ -4262,7 +4245,7 @@ fn serve_client_with_security(
                 .is_some_and(|name| name == capture_wire::EXECUTABLE);
         let crystal_app = trusted_shell || sibling;
         let agent_sensitive = sibling && a11y::agent_sensitive(executable.as_deref());
-        let mut hub = a11y_hub.lock().unwrap();
+        let mut hub = a11y_hub.locked();
         hub.register_client(client_id, trusted_shell, crystal_app, agent_sensitive);
         a11y_conn.kind = hub.consumer_kind(client_id);
     }
@@ -4318,58 +4301,32 @@ fn serve_client_with_security(
         shared_state: Some(shared_for_ctx),
         wake_peers: false,
     };
-    context.last_color_generation = context.gpu.color.lock().unwrap().0;
+    context.last_color_generation = context.gpu.color.locked().0;
     context.last_refresh = context.gpu.refresh.load(Ordering::Acquire);
     let waker = bell.register(client_id)?;
     let _departure = Departure(&bell, client_id);
-    let result = loop {
-        waker.drain();
-        // A secret this client copied is withdrawn when its time is up.
-        if context
-            .clipboard
-            .lock()
-            .unwrap()
-            .expire_secret(client_id, Instant::now())
-        {
-            bell.ring_others(client_id);
-        }
-        // A consumer that was switched off is disconnected at once.
-        if context.a11y.kind.is_some() && a11y_hub.lock().unwrap().consumer_closed(client_id) {
-            break Ok(());
-        }
-        for (&id, object) in &objects {
-            connection.register_interface(id, object_interface(object));
-        }
-        // Errors break out of the loop so the disconnect cleanup below runs.
-        if let Err(error) = send_pending_state(
-            &mut connection,
-            &mut objects,
-            &mut context,
-            &keymap,
-            &presentation,
-        ) {
-            break Err(error);
-        }
-        let mut dispatched = false;
-        let failure = loop {
-            let message = match connection.receive() {
-                Ok(message) => message,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break None,
-                Err(error) => break Some(error),
-            };
-            dispatched = true;
-            if objects.len() >= MAX_OBJECTS {
-                break Some(protocol_error("client object limit exceeded"));
+    // A panic serving this client ends only this client: it is treated as
+    // a protocol failure, so the cleanup below still removes its windows,
+    // focus, and selections. Locks it held stay usable (`sync::Locked`).
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            waker.drain();
+            // A secret this client copied is withdrawn when its time is up.
+            if context
+                .clipboard
+                .locked()
+                .expire_secret(client_id, Instant::now())
+            {
+                bell.ring_others(client_id);
             }
-            if !content_only_request(&objects, &message) {
-                context.wake_peers = true;
+            // A consumer that was switched off is disconnected at once.
+            if context.a11y.kind.is_some() && a11y_hub.locked().consumer_closed(client_id) {
+                break Ok(());
             }
-            if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
-                break Some(error);
+            for (&id, object) in &objects {
+                connection.register_interface(id, object_interface(object));
             }
-            // Flush state each request produced before the next request runs,
-            // so a following wl_display.sync observes it (initial-state
-            // roundtrips depend on this ordering).
+            // Errors break out of the loop so the disconnect cleanup below runs.
             if let Err(error) = send_pending_state(
                 &mut connection,
                 &mut objects,
@@ -4377,73 +4334,104 @@ fn serve_client_with_security(
                 &keymap,
                 &presentation,
             ) {
-                break Some(error);
+                break Err(error);
             }
-        };
-        if dispatched {
-            // Requests may have queued events for peers, the shell, or the
-            // compositor; this thread re-runs its own send step next. A
-            // batch that only drew new content concerns the compositor
-            // alone, so an animating app does not wake every other client.
-            if std::mem::take(&mut context.wake_peers) || a11y_hub.lock().unwrap().has_consumers() {
-                bell.ring_others(client_id);
+            let mut dispatched = false;
+            let failure = loop {
+                let message = match connection.receive() {
+                    Ok(message) => message,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break None,
+                    Err(error) => break Some(error),
+                };
+                dispatched = true;
+                if objects.len() >= MAX_OBJECTS {
+                    break Some(protocol_error("client object limit exceeded"));
+                }
+                if !content_only_request(&objects, &message) {
+                    context.wake_peers = true;
+                }
+                if let Err(error) = dispatch(&mut connection, &mut objects, message, &mut context) {
+                    break Some(error);
+                }
+                // Flush state each request produced before the next request runs,
+                // so a following wl_display.sync observes it (initial-state
+                // roundtrips depend on this ordering).
+                if let Err(error) = send_pending_state(
+                    &mut connection,
+                    &mut objects,
+                    &mut context,
+                    &keymap,
+                    &presentation,
+                ) {
+                    break Some(error);
+                }
+            };
+            if dispatched {
+                // Requests may have queued events for peers, the shell, or the
+                // compositor; this thread re-runs its own send step next. A
+                // batch that only drew new content concerns the compositor
+                // alone, so an animating app does not wake every other client.
+                if std::mem::take(&mut context.wake_peers) || a11y_hub.locked().has_consumers() {
+                    bell.ring_others(client_id);
+                } else {
+                    bell.ring_compositor();
+                }
+            }
+            if let Some(error) = failure {
+                break Err(error);
+            }
+            if waits_for_frame(&context) {
+                bell.wait_for_frame(client_id);
+                // A frame presented before the registration rang nobody.
+                if frame_ready(&context) {
+                    continue;
+                }
+            }
+            let mut fds = [
+                PollFd::readable(connection.as_fd()),
+                PollFd::readable(waker.as_fd()),
+            ];
+            // Deadlines are real and exist only while needed: a consumer's
+            // pending requests, the shell's reading-indicator latch, an app's
+            // held (rate-limited) change, and a copied secret's expiry.
+            // Otherwise the thread sleeps until an event.
+            let secret_deadline = context.clipboard.locked().secret_deadline(client_id);
+            let timeout = if context.a11y.kind.is_some()
+                || client_id == SHELL_CLIENT
+                || context.a11y.changes_held
+            {
+                let hub = a11y_hub.locked();
+                [
+                    context.a11y.kind.and_then(|_| hub.next_deadline(client_id)),
+                    (client_id == SHELL_CLIENT)
+                        .then(|| hub.reading_deadline())
+                        .flatten(),
+                    context
+                        .a11y
+                        .changes_held
+                        .then(|| hub.change_deadline(client_id))
+                        .flatten(),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
             } else {
-                bell.ring_compositor();
+                None
             }
-        }
-        if let Some(error) = failure {
-            break Err(error);
-        }
-        if waits_for_frame(&context) {
-            bell.wait_for_frame(client_id);
-            // A frame presented before the registration rang nobody.
-            if frame_ready(&context) {
-                continue;
-            }
-        }
-        let mut fds = [
-            PollFd::readable(connection.as_fd()),
-            PollFd::readable(waker.as_fd()),
-        ];
-        // Deadlines are real and exist only while needed: a consumer's
-        // pending requests, the shell's reading-indicator latch, an app's
-        // held (rate-limited) change, and a copied secret's expiry.
-        // Otherwise the thread sleeps until an event.
-        let secret_deadline = context.clipboard.lock().unwrap().secret_deadline(client_id);
-        let timeout = if context.a11y.kind.is_some()
-            || client_id == SHELL_CLIENT
-            || context.a11y.changes_held
-        {
-            let hub = a11y_hub.lock().unwrap();
-            [
-                context.a11y.kind.and_then(|_| hub.next_deadline(client_id)),
-                (client_id == SHELL_CLIENT)
-                    .then(|| hub.reading_deadline())
-                    .flatten(),
-                context
-                    .a11y
-                    .changes_held
-                    .then(|| hub.change_deadline(client_id))
-                    .flatten(),
-            ]
             .into_iter()
-            .flatten()
+            .chain(secret_deadline)
             .min()
-        } else {
-            None
+            .map(|at| at.saturating_duration_since(Instant::now()));
+            if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
+                break Err(error);
+            }
         }
-        .into_iter()
-        .chain(secret_deadline)
-        .min()
-        .map(|at| at.saturating_duration_since(Instant::now()));
-        if let Err(error) = crystal_sys::poll::wait(&mut fds, timeout) {
-            break Err(error);
-        }
-    };
+    }))
+    .unwrap_or_else(|_| Err(io::Error::other("client thread panicked")));
     bell.unregister(client_id);
     {
         let wake = {
-            let mut hub = a11y_hub.lock().unwrap();
+            let mut hub = a11y_hub.locked();
             hub.client_gone(client_id);
             hub.take_wake()
         };
@@ -4454,8 +4442,8 @@ fn serve_client_with_security(
     {
         let output = unpack_size(output_size.load(Ordering::Acquire));
         let now = Instant::now();
-        let mut surfaces = shared.lock().unwrap();
-        let mut hub = input.lock().unwrap();
+        let mut surfaces = shared.locked();
+        let mut hub = input.locked();
         let removed: Vec<(u64, u32)> = surfaces
             .iter()
             .filter(|s| s.client_id == client_id && s.kind == SurfaceKind::Application)
@@ -4488,7 +4476,7 @@ fn serve_client_with_security(
             bell.ring(method);
         }
     }
-    let mut clipboard = clipboard.lock().unwrap();
+    let mut clipboard = clipboard.locked();
     clipboard.devices.remove(&client_id);
     clipboard.primary_devices.remove(&client_id);
     clipboard.queues.remove(&client_id);
@@ -4584,7 +4572,7 @@ fn peer_view(context: &ClientContext<'_>, surface_id: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     {
-        let surfaces = context.shared.lock().unwrap();
+        let surfaces = context.shared.locked();
         if let Some(surface) = surfaces
             .iter()
             .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
@@ -4602,7 +4590,7 @@ fn peer_view(context: &ClientContext<'_>, surface_id: u32) -> u64 {
                 .hash(&mut hasher);
         }
     }
-    let hub = context.input.lock().unwrap();
+    let hub = context.input.locked();
     hub.keyboard_focus.hash(&mut hasher);
     hub.active_workspace.hash(&mut hasher);
     hub.active_panel.hash(&mut hasher);

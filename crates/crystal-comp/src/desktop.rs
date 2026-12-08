@@ -1,6 +1,7 @@
 use crate::lock::LockView;
 use crate::paint::{Mask, Painter, hash};
 use crate::phone::{self, SwitcherScene};
+use crate::sync::Locked;
 use crate::view::{Magnifier, ScreenView};
 use crate::wm::OsdKind;
 use crystal_renderer::color::ColorFilter;
@@ -381,11 +382,11 @@ impl ClientBuffer {
     }
 
     pub fn set_acquire_fence(&self, fence: Option<crystal_sys::fd::OwnedFd>) {
-        *self.acquire_fence.lock().unwrap() = fence;
+        *self.acquire_fence.locked() = fence;
     }
 
     pub fn take_acquire_fence(&self) -> Option<crystal_sys::fd::OwnedFd> {
-        self.acquire_fence.lock().unwrap().take()
+        self.acquire_fence.locked().take()
     }
 }
 

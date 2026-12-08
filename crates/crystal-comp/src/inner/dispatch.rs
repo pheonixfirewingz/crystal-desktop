@@ -31,6 +31,7 @@ use super::{
 };
 use crate::a11y;
 use crate::desktop::ClientBuffer;
+use crate::sync::Locked;
 use crate::wm::{self, LayoutMode, ResizeEdges, SnapTarget};
 use crystal_renderer::icon::CursorShape;
 use crystal_renderer::{GlassRegion, Rect};
@@ -133,7 +134,7 @@ pub(super) fn dispatch(
                 objects.insert(id, Object::Registry);
                 connection.register_interface(id, "wl_registry");
                 let (dmabuf, syncobj) = {
-                    let guard = context.gpu.dmabuf.lock().unwrap();
+                    let guard = context.gpu.dmabuf.locked();
                     (
                         guard.is_some(),
                         guard.as_ref().is_some_and(|s| s.syncobj.is_some()),
@@ -273,8 +274,7 @@ pub(super) fn dispatch(
                         && context
                             .gpu
                             .dmabuf
-                            .lock()
-                            .unwrap()
+                            .locked()
                             .as_ref()
                             .is_some_and(|s| s.syncobj.is_some()) =>
                 {
@@ -347,7 +347,7 @@ pub(super) fn dispatch(
                 }
                 (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1")
                     if (3..=LINUX_DMABUF_VERSION).contains(&version)
-                        && context.gpu.dmabuf.lock().unwrap().is_some() =>
+                        && context.gpu.dmabuf.locked().is_some() =>
                 {
                     Object::LinuxDmabuf { version }
                 }
@@ -396,7 +396,7 @@ pub(super) fn dispatch(
                     connection.send(id, 1, Arguments::new())?;
                 }
                 Some(Object::LinuxDmabuf { version: 3 }) => {
-                    let support = context.gpu.dmabuf.lock().unwrap().clone();
+                    let support = context.gpu.dmabuf.locked().clone();
                     for (format, modifier) in support.iter().flat_map(|s| s.formats.iter()) {
                         connection.send(
                             id,
@@ -578,8 +578,8 @@ pub(super) fn dispatch(
                 {
                     let output = unpack_size(context.output_size.load(Ordering::Acquire));
                     let now = Instant::now();
-                    let mut surfaces = context.shared.lock().unwrap();
-                    let mut hub = context.input.lock().unwrap();
+                    let mut surfaces = context.shared.locked();
+                    let mut hub = context.input.locked();
                     surfaces.retain(|s| !(s.client_id == context.client_id && s.surface_id == id));
                     let reserved = (hub.reserved_top, hub.reserved_bottom);
                     if hub
@@ -613,7 +613,7 @@ pub(super) fn dispatch(
                 with_a11y(context, |a11y, client| a11y.window_gone(client, id, false));
                 context.a11y.changed.remove(&id);
                 retire_dmabuf(context, id, None);
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 if clipboard.drag.as_ref().is_some_and(|drag| {
                     drag.origin_client == context.client_id && drag.origin_surface == id
                 }) {
@@ -1048,8 +1048,8 @@ pub(super) fn dispatch(
                     let id = (context.client_id, surface);
                     let output = unpack_size(context.output_size.load(Ordering::Acquire));
                     let now = Instant::now();
-                    let mut surfaces = context.shared.lock().unwrap();
-                    let mut hub = context.input.lock().unwrap();
+                    let mut surfaces = context.shared.locked();
+                    let mut hub = context.input.locked();
                     let area = wm::work_area(output, (hub.reserved_top, hub.reserved_bottom));
                     let ws = if let Some(w) = hub.wm.window_mut(id) {
                         w.min_content_size = next;
@@ -1077,8 +1077,8 @@ pub(super) fn dispatch(
                 };
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
                 let now = Instant::now();
-                let mut surfaces = context.shared.lock().unwrap();
-                let mut hub = context.input.lock().unwrap();
+                let mut surfaces = context.shared.locked();
+                let mut hub = context.input.locked();
                 if let Some(window) = surfaces.iter_mut().find(|window| {
                     window.client_id == context.client_id && window.surface_id == surface
                 }) {
@@ -1099,7 +1099,7 @@ pub(super) fn dispatch(
                 }
             }
             9..=12 => {
-                let is_phone = context.input.lock().unwrap().wm.is_phone();
+                let is_phone = context.input.locked().wm.is_phone();
                 match message.opcode {
                     9 if !is_phone => *maximized = true,
                     10 if !is_phone => *maximized = false,
@@ -1502,7 +1502,7 @@ pub(super) fn dispatch(
                     ));
                 }
                 // Rings between two shell updates sound once.
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 hub.system_bell = Some((context.client_id, surface));
                 if hub.visual_bell {
                     hub.bell_flash = true;
@@ -1523,7 +1523,7 @@ pub(super) fn dispatch(
                 let _reason = reader.uint()?;
                 let requested = reader.string().unwrap_or_default().to_owned();
                 let (session_id, restored) = {
-                    let mut input = context.input.lock().unwrap();
+                    let mut input = context.input.locked();
                     if !requested.is_empty()
                         && input.session_store.sessions.contains_key(&requested)
                     {
@@ -1564,12 +1564,7 @@ pub(super) fn dispatch(
             }
             1 => {
                 let sid = session_id.clone();
-                context
-                    .input
-                    .lock()
-                    .unwrap()
-                    .session_store
-                    .remove_session(&sid);
+                context.input.locked().session_store.remove_session(&sid);
                 objects.remove(&message.sender_id);
             }
             2 | 3 => {
@@ -1603,7 +1598,7 @@ pub(super) fn dispatch(
                     },
                 );
                 let win_id = (context.client_id, surface_id);
-                let mut input = context.input.lock().unwrap();
+                let mut input = context.input.locked();
                 input
                     .session_bindings
                     .insert(win_id, (sid.clone(), name.clone()));
@@ -1631,8 +1626,7 @@ pub(super) fn dispatch(
                 let tl_name = name.clone();
                 context
                     .input
-                    .lock()
-                    .unwrap()
+                    .locked()
                     .session_store
                     .remove_session_toplevel(&sid, &tl_name);
                 objects.remove(&message.sender_id);
@@ -1861,7 +1855,7 @@ pub(super) fn dispatch(
                     {
                         *attached = Some((toplevel, offset.0, offset.1));
                     }
-                    let mut clipboard = context.clipboard.lock().unwrap();
+                    let mut clipboard = context.clipboard.locked();
                     if let Some(drag) = clipboard.drag.as_mut()
                         && !drag.dropped
                         && drag.source.as_ref().is_some_and(|drag_source| {
@@ -1967,12 +1961,12 @@ pub(super) fn dispatch(
                 // (and while focused), never to an unfocused client: Qt 6
                 // crashes on a selection that arrives during startup.
                 let focused = {
-                    let hub = context.input.lock().unwrap();
+                    let hub = context.input.locked();
                     hub.keyboard_grab
                         .or(hub.keyboard_focus)
                         .is_some_and(|(client, _)| client == context.client_id)
                 };
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 clipboard.devices.insert(context.client_id);
                 let selection = clipboard.selection.clone();
                 if focused {
@@ -2003,7 +1997,7 @@ pub(super) fn dispatch(
             1 => {
                 let source = message.sender_id;
                 objects.remove(&message.sender_id);
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 clipboard.promote_or_clear_client_selection(context.client_id, Some(source));
                 if clipboard.drag.as_ref().is_some_and(|drag| {
                     drag.source.as_ref().is_some_and(|drag_source| {
@@ -2037,8 +2031,7 @@ pub(super) fn dispatch(
                 if !matches!(objects.get(&origin), Some(Object::Surface { .. })) {
                     return Err(protocol_error("drag origin is not a client surface"));
                 }
-                if context.input.lock().unwrap().pointer_focus != Some((context.client_id, origin))
-                {
+                if context.input.locked().pointer_focus != Some((context.client_id, origin)) {
                     return Err(protocol_error("drag origin has no active pointer grab"));
                 }
                 if context.last_pointer_button_serial != Some(serial) {
@@ -2095,7 +2088,7 @@ pub(super) fn dispatch(
                         toplevel_surface(objects, toplevel)
                             .map(|surface| DraggedToplevel { surface, offset })
                     });
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 if clipboard.drag.is_some() {
                     return Err(protocol_error("another drag is already active"));
                 }
@@ -2180,8 +2173,7 @@ pub(super) fn dispatch(
                     if source != 0 {
                         context
                             .clipboard
-                            .lock()
-                            .unwrap()
+                            .locked()
                             .queues
                             .entry(context.client_id)
                             .or_default()
@@ -2196,9 +2188,8 @@ pub(super) fn dispatch(
                             .iter()
                             .any(|mime| mime == PASSWORD_MANAGER_HINT)
                     });
-                let shell_ready =
-                    capture_mime.is_some() && context.input.lock().unwrap().shell_ready;
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let shell_ready = capture_mime.is_some() && context.input.locked().shell_ready;
+                let mut clipboard = context.clipboard.locked();
                 clipboard.secret = secret.then(|| {
                     (
                         context.client_id,
@@ -2256,8 +2247,7 @@ pub(super) fn dispatch(
                 objects.remove(&message.sender_id);
                 context
                     .clipboard
-                    .lock()
-                    .unwrap()
+                    .locked()
                     .devices
                     .remove(&context.client_id);
             }
@@ -2292,8 +2282,7 @@ pub(super) fn dispatch(
                 if *drag {
                     context
                         .clipboard
-                        .lock()
-                        .unwrap()
+                        .locked()
                         .queues
                         .entry(*source_client)
                         .or_default()
@@ -2330,8 +2319,7 @@ pub(super) fn dispatch(
                 } else if *source_client != 0 {
                     context
                         .clipboard
-                        .lock()
-                        .unwrap()
+                        .locked()
                         .queues
                         .entry(*source_client)
                         .or_default()
@@ -2344,7 +2332,7 @@ pub(super) fn dispatch(
             }
             2 => {
                 if *drag && !*finished {
-                    let mut clipboard = context.clipboard.lock().unwrap();
+                    let mut clipboard = context.clipboard.locked();
                     clipboard
                         .queues
                         .entry(*source_client)
@@ -2365,7 +2353,7 @@ pub(super) fn dispatch(
                     return Err(protocol_error("data offer cannot be finished"));
                 }
                 *finished = true;
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 clipboard
                     .queues
                     .entry(*source_client)
@@ -2397,8 +2385,7 @@ pub(super) fn dispatch(
                     connection.send(message.sender_id, 2, Arguments::new().uint(action))?;
                     context
                         .clipboard
-                        .lock()
-                        .unwrap()
+                        .locked()
                         .queues
                         .entry(*source_client)
                         .or_default()
@@ -2455,8 +2442,8 @@ pub(super) fn dispatch(
                 }
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
                 let now = Instant::now();
-                let mut surfaces = context.shared.lock().unwrap();
-                let mut input = context.input.lock().unwrap();
+                let mut surfaces = context.shared.locked();
+                let mut input = context.input.locked();
                 match edge {
                     0 => input.reserved_top = size,
                     3 => input.reserved_bottom = size,
@@ -2482,28 +2469,26 @@ pub(super) fn dispatch(
                     ));
                 }
                 context.shell_positions.insert(surface, position);
-                if let Some(snapshot) =
-                    context.shared.lock().unwrap().iter_mut().find(|candidate| {
-                        candidate.client_id == context.client_id && candidate.surface_id == surface
-                    })
-                {
+                if let Some(snapshot) = context.shared.locked().iter_mut().find(|candidate| {
+                    candidate.client_id == context.client_id && candidate.surface_id == surface
+                }) {
                     snapshot.x = position.0;
                     snapshot.y = position.1;
                 }
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_LOGOUT {
-                context.input.lock().unwrap().logout_requested = true;
+                context.input.locked().logout_requested = true;
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_LOCK {
-                context.input.lock().unwrap().lock_requested = true;
+                context.input.locked().lock_requested = true;
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_OPEN_OVERVIEW {
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
-                let mut surfaces = context.shared.lock().unwrap();
-                let mut input = context.input.lock().unwrap();
+                let mut surfaces = context.shared.locked();
+                let mut input = context.input.locked();
                 sync_surfaces_into_wm(&mut input, &surfaces);
                 if input.overview.is_some() {
                     close_view(&mut input, &mut surfaces, None, output, Instant::now());
@@ -2517,8 +2502,8 @@ pub(super) fn dispatch(
             if message.opcode == protocol::SHELL_REQ_SHOW_DESKTOP {
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
                 let now = Instant::now();
-                let mut surfaces = context.shared.lock().unwrap();
-                let mut input = context.input.lock().unwrap();
+                let mut surfaces = context.shared.locked();
+                let mut input = context.input.locked();
                 sync_surfaces_into_wm(&mut input, &surfaces);
                 let reserved = (input.reserved_top, input.reserved_bottom);
                 input.wm.toggle_show_desktop(output, reserved, now);
@@ -2528,15 +2513,15 @@ pub(super) fn dispatch(
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_READY {
-                context.input.lock().unwrap().shell_ready = true;
+                context.input.locked().shell_ready = true;
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_SET_WORKSPACE {
                 let target = reader.uint()?.min(u32::from(wm::MAX_WORKSPACE)) as u8;
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
                 let now = Instant::now();
-                let mut surfaces = context.shared.lock().unwrap();
-                let mut input = context.input.lock().unwrap();
+                let mut surfaces = context.shared.locked();
+                let mut input = context.input.locked();
                 sync_surfaces_into_wm(&mut input, &surfaces);
                 let reserved = (input.reserved_top, input.reserved_bottom);
                 if input.wm.set_workspace(target, output, reserved, now) {
@@ -2567,7 +2552,7 @@ pub(super) fn dispatch(
                 {
                     return Err(protocol_error("keyboard panel is not a shell surface"));
                 }
-                let mut input = context.input.lock().unwrap();
+                let mut input = context.input.locked();
                 input.active_panel = (panel != protocol::PANEL_CLOSE).then_some(panel);
                 let grab = (surface != 0 && input.active_panel.is_some())
                     .then_some((context.client_id, surface));
@@ -2580,7 +2565,7 @@ pub(super) fn dispatch(
             if message.opcode == protocol::SHELL_REQ_CLIPBOARD_PASTE {
                 let entry_id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
                 let text = {
-                    let mut clipboard = context.clipboard.lock().unwrap();
+                    let mut clipboard = context.clipboard.locked();
                     let found = clipboard.history.iter().position(|e| e.id == entry_id);
                     if let Some(pos) = found {
                         let entry = clipboard.history.remove(pos);
@@ -2594,8 +2579,8 @@ pub(super) fn dispatch(
                     }
                 };
                 if text.is_some() {
-                    let surfaces = context.shared.lock().unwrap();
-                    let mut input = context.input.lock().unwrap();
+                    let surfaces = context.shared.locked();
+                    let mut input = context.input.locked();
                     input.active_panel = None;
                     input.pointer_focus = None;
                     set_keyboard_grab(&mut input, None);
@@ -2655,7 +2640,7 @@ pub(super) fn dispatch(
             if message.opcode == protocol::SHELL_REQ_CLIPBOARD_PIN {
                 let entry_id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
                 let pinned = reader.uint()? != 0;
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 if let Some(entry) = clipboard.history.iter_mut().find(|e| e.id == entry_id) {
                     entry.pinned = pinned;
                     clipboard.history_generation = clipboard.history_generation.wrapping_add(1);
@@ -2664,7 +2649,7 @@ pub(super) fn dispatch(
             }
             if message.opcode == protocol::SHELL_REQ_CLIPBOARD_DELETE {
                 let entry_id = u64::from(reader.uint()?) | (u64::from(reader.uint()?) << 32);
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 let before = clipboard.history.len();
                 clipboard.history.retain(|e| e.id != entry_id);
                 if clipboard.history.len() != before {
@@ -2673,7 +2658,7 @@ pub(super) fn dispatch(
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_CLIPBOARD_CLEAR {
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 let before = clipboard.history.len();
                 clipboard.history.retain(|e| e.pinned);
                 if clipboard.history.len() != before {
@@ -2687,8 +2672,8 @@ pub(super) fn dispatch(
                 };
                 let output = unpack_size(context.output_size.load(Ordering::Acquire));
                 let now = Instant::now();
-                let mut surfaces = context.shared.lock().unwrap();
-                let mut input = context.input.lock().unwrap();
+                let mut surfaces = context.shared.locked();
+                let mut input = context.input.locked();
                 sync_surfaces_into_wm(&mut input, &surfaces);
                 let reserved = (input.reserved_top, input.reserved_bottom);
                 if input.wm.set_layout_mode(mode, output, reserved, now) {
@@ -2698,20 +2683,20 @@ pub(super) fn dispatch(
             }
             if message.opcode == protocol::SHELL_REQ_SET_PORTAL_INHIBIT {
                 let inhibited = reader.uint()? != 0;
-                context.input.lock().unwrap().portal_inhibited = inhibited;
+                context.input.locked().portal_inhibited = inhibited;
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_SET_LOCK_INFO {
                 let media = reader.string()?.chars().take(256).collect();
                 let lines = reader.string()?.chars().take(1024).collect();
-                context.input.lock().unwrap().lock_info = Some((media, lines));
+                context.input.locked().lock_info = Some((media, lines));
                 return Ok(());
             }
             if message.opcode == protocol::SHELL_REQ_REGISTER_SHORTCUT {
                 let shortcut_id = reader.uint()?;
                 let mods = reader.uint()?;
                 let key = reader.uint()?;
-                let mut input = context.input.lock().unwrap();
+                let mut input = context.input.locked();
                 input
                     .portal_shortcuts
                     .retain(|&(id, _, _)| id != shortcut_id);
@@ -2722,7 +2707,7 @@ pub(super) fn dispatch(
             }
             if message.opcode == protocol::SHELL_REQ_UNREGISTER_SHORTCUT {
                 let shortcut_id = reader.uint()?;
-                let mut input = context.input.lock().unwrap();
+                let mut input = context.input.locked();
                 input
                     .portal_shortcuts
                     .retain(|&(id, _, _)| id != shortcut_id);
@@ -2733,14 +2718,14 @@ pub(super) fn dispatch(
             let surface = reader.uint()?;
             let output = unpack_size(context.output_size.load(Ordering::Acquire));
             let now = Instant::now();
-            let mut surfaces = context.shared.lock().unwrap();
+            let mut surfaces = context.shared.locked();
             let Some(index) = surfaces
                 .iter()
                 .position(|window| window.client_id == client && window.surface_id == surface)
             else {
                 return Err(protocol_error("shell action targets an unknown window"));
             };
-            let mut input = context.input.lock().unwrap();
+            let mut input = context.input.locked();
             sync_surfaces_into_wm(&mut input, &surfaces);
             let reserved = (input.reserved_top, input.reserved_bottom);
             let id = (client, surface);
@@ -2914,7 +2899,7 @@ pub(super) fn dispatch(
                     .fds
                     .pop()
                     .ok_or_else(|| protocol_error("capture is missing its fd"))?;
-                let mut input = context.input.lock().unwrap();
+                let mut input = context.input.locked();
                 if input.capture_requests.len() < 4 {
                     input.capture_requests.push_back(CaptureRequest {
                         client: context.client_id,
@@ -2930,8 +2915,8 @@ pub(super) fn dispatch(
             }
             capture_wire::REQ_LIST_WINDOWS => {
                 let windows: Vec<(i32, i32, u32, u32, String)> = {
-                    let surfaces = context.shared.lock().unwrap();
-                    let workspace = context.input.lock().unwrap().active_workspace;
+                    let surfaces = context.shared.locked();
+                    let workspace = context.input.locked().active_workspace;
                     surfaces
                         .iter()
                         .filter(|s| {
@@ -3164,7 +3149,7 @@ fn dispatch_extension(
                 return Err(protocol_error("invalid cursor shape"));
             }
             let mapped = cursor_shape_from_protocol(shape);
-            let mut hub = context.input.lock().unwrap();
+            let mut hub = context.input.locked();
             if hub
                 .pointer_focus
                 .is_some_and(|(focus_client, _)| focus_client == context.client_id)
@@ -3200,8 +3185,8 @@ fn dispatch_extension(
             }
             let output = unpack_size(context.output_size.load(Ordering::Acquire));
             let now = Instant::now();
-            let mut surfaces = context.shared.lock().unwrap();
-            let mut hub = context.input.lock().unwrap();
+            let mut surfaces = context.shared.locked();
+            let mut hub = context.input.locked();
             if hub.activation_tokens.remove(&token) {
                 let target = (context.client_id, surface);
                 if hub.wm.window(target).is_some() {
@@ -3283,7 +3268,7 @@ fn dispatch_extension(
                 *committed = true;
             }
             let token = {
-                let mut hub = context.input.lock().unwrap();
+                let mut hub = context.input.locked();
                 hub.next_activation_token = hub.next_activation_token.wrapping_add(1).max(1);
                 let token = format!(
                     "crystal-act-{}-{}",
@@ -3325,12 +3310,12 @@ fn dispatch_extension(
             objects.insert(new_id, Object::PrimarySelectionDevice);
             connection.register_interface(new_id, "zwp_primary_selection_device_v1");
             let focused = {
-                let hub = context.input.lock().unwrap();
+                let hub = context.input.locked();
                 hub.keyboard_grab
                     .or(hub.keyboard_focus)
                     .is_some_and(|(client, _)| client == context.client_id)
             };
-            let mut clipboard = context.clipboard.lock().unwrap();
+            let mut clipboard = context.clipboard.locked();
             clipboard.primary_devices.insert(context.client_id);
             if focused && clipboard.primary_selection.is_some() {
                 let selection = clipboard.primary_selection.clone();
@@ -3359,7 +3344,7 @@ fn dispatch_extension(
         (Some(Object::PrimarySelectionSource { .. }), 1) => {
             objects.remove(&id);
             connection.unregister_interface(id);
-            let mut clipboard = context.clipboard.lock().unwrap();
+            let mut clipboard = context.clipboard.locked();
             clipboard.clear_primary_selection(context.client_id, Some(id));
         }
         (Some(Object::PrimarySelectionDevice), 0) => {
@@ -3390,7 +3375,18 @@ fn dispatch_extension(
                     })
                 }
             };
-            let mut clipboard = context.clipboard.lock().unwrap();
+            // Lock order is input, then clipboard (pointer motion holds
+            // input while it routes drags). Input stays held until the
+            // clipboard is: focus cannot move between reading it and
+            // publishing, so a newly focused client never reads the old
+            // selection while the offer goes to the one that left.
+            let hub = context.input.locked();
+            let focused_client = hub
+                .keyboard_grab
+                .or(hub.keyboard_focus)
+                .map(|(client, _)| client);
+            let mut clipboard = context.clipboard.locked();
+            drop(hub);
             if let Some(previous) = clipboard.primary_selection.as_ref()
                 && selection.as_ref().is_none_or(|next| {
                     next.client != previous.client || next.source != previous.source
@@ -3406,12 +3402,6 @@ fn dispatch_extension(
                     });
             }
             clipboard.primary_selection = selection.clone();
-            let focused_client = {
-                let hub = context.input.lock().unwrap();
-                hub.keyboard_grab
-                    .or(hub.keyboard_focus)
-                    .map(|(client, _)| client)
-            };
             if let Some(peer) = focused_client
                 && clipboard.primary_devices.contains(&peer)
             {
@@ -3431,8 +3421,7 @@ fn dispatch_extension(
             {
                 context
                     .clipboard
-                    .lock()
-                    .unwrap()
+                    .locked()
                     .primary_devices
                     .remove(&context.client_id);
             }
@@ -3450,7 +3439,7 @@ fn dispatch_extension(
             }) = objects.get(&id)
                 && mime_types.iter().any(|existing| existing == &mime_type)
             {
-                let mut clipboard = context.clipboard.lock().unwrap();
+                let mut clipboard = context.clipboard.locked();
                 clipboard
                     .queues
                     .entry(*source_client)
@@ -3573,19 +3562,18 @@ fn dispatch_extension(
             }
             objects.insert(new_id, Object::IdleInhibitor { _surface: surface });
             connection.register_interface(new_id, "zwp_idle_inhibitor_v1");
-            context.input.lock().unwrap().idle_inhibitors.push((
-                context.client_id,
-                new_id,
-                surface,
-            ));
+            context
+                .input
+                .locked()
+                .idle_inhibitors
+                .push((context.client_id, new_id, surface));
         }
         (Some(Object::IdleInhibitor { .. }), 0) => {
             objects.remove(&id);
             connection.unregister_interface(id);
             context
                 .input
-                .lock()
-                .unwrap()
+                .locked()
                 .idle_inhibitors
                 .retain(|&(c, obj, _)| !(c == context.client_id && obj == id));
         }
@@ -3648,7 +3636,7 @@ fn dispatch_extension(
             if already {
                 return Err(protocol_error("surface already has a pointer constraint"));
             }
-            let mut hub = context.input.lock().unwrap();
+            let mut hub = context.input.locked();
             let active = hub.pointer_focus == Some((context.client_id, surface));
             if is_lock {
                 if active {
@@ -3687,7 +3675,7 @@ fn dispatch_extension(
             let surface = *surface;
             objects.remove(&id);
             connection.unregister_interface(id);
-            let mut hub = context.input.lock().unwrap();
+            let mut hub = context.input.locked();
             if hub.pointer_lock == Some((context.client_id, surface)) {
                 hub.pointer_lock = None;
             }
@@ -3738,8 +3726,7 @@ fn dispatch_extension(
             connection.register_interface(new_id, "zwp_keyboard_shortcuts_inhibitor_v1");
             context
                 .input
-                .lock()
-                .unwrap()
+                .locked()
                 .shortcut_inhibitors
                 .insert((context.client_id, surface));
             connection.send(new_id, 0, Arguments::new())?;
@@ -3750,8 +3737,7 @@ fn dispatch_extension(
             connection.unregister_interface(id);
             context
                 .input
-                .lock()
-                .unwrap()
+                .locked()
                 .shortcut_inhibitors
                 .remove(&(context.client_id, surface));
         }
@@ -3793,8 +3779,7 @@ fn dispatch_extension(
             let device = context
                 .gpu
                 .dmabuf
-                .lock()
-                .unwrap()
+                .locked()
                 .as_ref()
                 .and_then(|s| s.syncobj.clone())
                 .ok_or_else(|| protocol_error("DRM syncobj is not enabled"))?;
@@ -3932,7 +3917,7 @@ fn dispatch_dmabuf(
                 return Err(protocol_error("dma-buf params already used"));
             }
             let planes = std::mem::take(planes);
-            let support = context.gpu.dmabuf.lock().unwrap().clone();
+            let support = context.gpu.dmabuf.locked().clone();
             let made = support
                 .ok_or("dma-buf import is not enabled")
                 .and_then(|support| client_dmabuf(&support, planes, width, height, format, flags));
@@ -4009,7 +3994,7 @@ fn client_dmabuf(
 
 /// The surface is a fullscreen window.
 fn shown_fullscreen(context: &ClientContext<'_>, surface: u32) -> bool {
-    context.shared.lock().unwrap().iter().any(|snapshot| {
+    context.shared.locked().iter().any(|snapshot| {
         (snapshot.client_id, snapshot.surface_id) == (context.client_id, surface)
             && snapshot.kind == SurfaceKind::Application
             && snapshot.fullscreen
@@ -4037,15 +4022,7 @@ pub(super) fn send_pending_dmabuf_feedback(
         }
     }
     let scans_out = |support: &Arc<DmabufSupport>| !support.scanout.is_empty();
-    if changed.is_empty()
-        || !context
-            .gpu
-            .dmabuf
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(scans_out)
-    {
+    if changed.is_empty() || !context.gpu.dmabuf.locked().as_ref().is_some_and(scans_out) {
         return Ok(());
     }
     for (id, scanout) in changed {
@@ -4063,7 +4040,7 @@ fn send_dmabuf_feedback(
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
     const FLAG_SCANOUT: u32 = 1;
-    let support = context.gpu.dmabuf.lock().unwrap().clone();
+    let support = context.gpu.dmabuf.locked().clone();
     let Some(support) = support else {
         return Err(protocol_error("dma-buf import is not enabled"));
     };
@@ -4097,8 +4074,8 @@ fn send_dmabuf_feedback(
 pub(super) fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
     let output = unpack_size(context.output_size.load(Ordering::Acquire));
     let now = Instant::now();
-    let mut surfaces = context.shared.lock().unwrap();
-    let mut hub = context.input.lock().unwrap();
+    let mut surfaces = context.shared.locked();
+    let mut hub = context.input.locked();
     surfaces.retain(|snapshot| {
         snapshot.client_id != context.client_id || snapshot.surface_id != surface
     });
@@ -4119,7 +4096,7 @@ pub(super) fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
     });
     retire_dmabuf(context, surface, None);
     // An unmapped toplevel is detached from a toplevel drag.
-    let mut clipboard = context.clipboard.lock().unwrap();
+    let mut clipboard = context.clipboard.locked();
     if let Some(drag) = clipboard.drag.as_mut()
         && drag.origin_client == context.client_id
         && drag
@@ -4165,8 +4142,8 @@ fn sync_transient(objects: &HashMap<u32, Object>, context: &ClientContext<'_>, t
     };
     let (parent, modal) = transient_of(objects, toplevel);
     let id = (context.client_id, surface);
-    let mut surfaces = context.shared.lock().unwrap();
-    let mut hub = context.input.lock().unwrap();
+    let mut surfaces = context.shared.locked();
+    let mut hub = context.input.locked();
     let parent = parent.map(|parent| (context.client_id, parent));
     if !hub.wm.set_transient(id, parent, modal) {
         return;
@@ -4189,8 +4166,7 @@ fn sync_transient(objects: &HashMap<u32, Object>, context: &ClientContext<'_>, t
 fn surface_mapped(context: &ClientContext<'_>, surface: u32) -> bool {
     context
         .shared
-        .lock()
-        .unwrap()
+        .locked()
         .iter()
         .any(|snapshot| snapshot.client_id == context.client_id && snapshot.surface_id == surface)
 }
@@ -4200,8 +4176,7 @@ fn surface_mapped(context: &ClientContext<'_>, surface: u32) -> bool {
 fn drag_in_progress(context: &ClientContext<'_>, source: u32) -> bool {
     context
         .clipboard
-        .lock()
-        .unwrap()
+        .locked()
         .drag
         .as_ref()
         .is_some_and(|drag| {
@@ -4295,7 +4270,7 @@ pub(super) fn apply_toplevel_icon(
         None => context.toplevel_icons.remove(&surface),
     };
     if let Some(snapshot) =
-        context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+        context.shared.locked().iter_mut().find(|snapshot| {
             snapshot.client_id == context.client_id && snapshot.surface_id == surface
         })
     {
@@ -4308,8 +4283,8 @@ pub(super) fn apply_toplevel_icon(
 /// `edges` uses the protocol's bits (top 1, bottom 2, left 4, right 8).
 fn begin_client_drag(context: &ClientContext<'_>, surface: u32, resize: bool, edges: u32) {
     let id = (context.client_id, surface);
-    let surfaces = context.shared.lock().unwrap();
-    let mut hub = context.input.lock().unwrap();
+    let surfaces = context.shared.locked();
+    let mut hub = context.input.locked();
     let Some(window) = surfaces
         .iter()
         .find(|s| s.client_id == id.0 && s.surface_id == id.1)

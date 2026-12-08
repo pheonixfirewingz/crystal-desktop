@@ -3,6 +3,7 @@
 //! connection with `zwp_input_method_v2`.
 
 use super::*;
+use crate::sync::Locked;
 
 const APP: u64 = 7;
 const SURFACE: u32 = 10;
@@ -55,7 +56,7 @@ impl Session {
     /// shortcuts are handled.
     fn key(&self, key: u32, pressed: bool) {
         {
-            let mut hub = self.shared.input.lock().unwrap();
+            let mut hub = self.shared.input.locked();
             if !input_method::grab_key(&mut hub, key, pressed)
                 && let Some((client, _)) = hub.keyboard_focus
             {
@@ -66,7 +67,7 @@ impl Session {
     }
 
     fn focus(&self, focus: Option<(u64, u32)>) {
-        set_keyboard_focus(&mut self.shared.input.lock().unwrap(), focus);
+        set_keyboard_focus(&mut self.shared.input.locked(), focus);
         self.shared.bell.ring_clients();
     }
 }
@@ -145,8 +146,7 @@ fn app(session: &Session) -> Connection {
     session
         .shared
         .surfaces
-        .lock()
-        .unwrap()
+        .locked()
         .push(snapshot(APP, SURFACE, 100, 50));
     session.focus(Some((APP, SURFACE)));
     app.send(6, 1, Arguments::new().new_id(TEXT_INPUT).object(5))
@@ -378,27 +378,19 @@ fn popups_follow_the_cursor_and_hide_when_inactive() {
     )
     .unwrap();
     roundtrip(&mut ime, 94);
-    let ime_client = session
-        .shared
-        .input
-        .lock()
-        .unwrap()
-        .ime
-        .method_client()
-        .unwrap();
+    let ime_client = session.shared.input.locked().ime.method_client().unwrap();
     {
         let mut popup = snapshot(ime_client, POPUP_SURFACE, 0, 0);
         popup.kind = SurfaceKind::Popup;
         popup.width = 200;
         popup.height = 60;
-        session.shared.surfaces.lock().unwrap().push(popup);
+        session.shared.surfaces.locked().push(popup);
     }
     let popup = |session: &Session| {
         session
             .shared
             .surfaces
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .find(|s| (s.client_id, s.surface_id) == (ime_client, POPUP_SURFACE))
             .map(|s| (s.x, s.y, s.minimized))
@@ -420,16 +412,9 @@ fn popups_follow_the_cursor_and_hide_when_inactive() {
 fn a_free_picker_sits_mid_screen_takes_keys_and_copies_its_pick() {
     let session = Session::new();
     let mut ime = method(&session);
-    let ime_client = session
-        .shared
-        .input
-        .lock()
-        .unwrap()
-        .ime
-        .method_client()
-        .unwrap();
+    let ime_client = session.shared.input.locked().ime.method_client().unwrap();
     // `Super+.` with no text field active.
-    session.shared.input.lock().unwrap().ime.request_picker();
+    session.shared.input.locked().ime.request_picker();
     ime.send(8, 0, Arguments::new().new_id(POPUP_SURFACE))
         .unwrap();
     ime.send(
@@ -443,11 +428,11 @@ fn a_free_picker_sits_mid_screen_takes_keys_and_copies_its_pick() {
         let mut popup = snapshot(ime_client, POPUP_SURFACE, 0, 0);
         popup.kind = SurfaceKind::Popup;
         popup.minimized = true;
-        session.shared.surfaces.lock().unwrap().push(popup);
+        session.shared.surfaces.locked().push(popup);
     }
     {
-        let mut surfaces = session.shared.surfaces.lock().unwrap();
-        let mut hub = session.shared.input.lock().unwrap();
+        let mut surfaces = session.shared.surfaces.locked();
+        let mut hub = session.shared.input.locked();
         input_method::place_popups(&mut hub.ime, &mut surfaces, (800, 600), true);
         let popup = surfaces.last().unwrap();
         assert_eq!((popup.x, popup.y, popup.minimized), (200, 100, false));
@@ -461,8 +446,7 @@ fn a_free_picker_sits_mid_screen_takes_keys_and_copies_its_pick() {
     let copied = session
         .shared
         .clipboard
-        .lock()
-        .unwrap()
+        .locked()
         .selection
         .as_ref()
         .and_then(|selection| selection.compositor_text.clone());
@@ -470,6 +454,6 @@ fn a_free_picker_sits_mid_screen_takes_keys_and_copies_its_pick() {
     // Closing the picker ends it: keys go back to apps.
     ime.send(POPUP, 0, Arguments::new()).unwrap();
     roundtrip(&mut ime, 97);
-    let mut hub = session.shared.input.lock().unwrap();
+    let mut hub = session.shared.input.locked();
     assert!(!input_method::grab_key(&mut hub, 31, true));
 }

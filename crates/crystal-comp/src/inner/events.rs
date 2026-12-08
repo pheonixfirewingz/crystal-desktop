@@ -6,6 +6,7 @@ use super::{
     configure_window, input_method, next_serial, protocol, send_primary_selection_offer,
     send_selection_offer, sync_surfaces_into_wm, to_buffer_space, to_fixed, truncate_utf8,
 };
+use crate::sync::Locked;
 use crate::wm;
 use crystal_sys::fd::AsFd;
 use crystal_wayland::{Arguments, Connection};
@@ -54,7 +55,7 @@ pub(super) fn send_capture_results(
         return Ok(());
     };
     let results: Vec<_> = {
-        let mut input = context.input.lock().unwrap();
+        let mut input = context.input.locked();
         let (mine, rest): (VecDeque<_>, VecDeque<_>) = input
             .capture_results
             .drain(..)
@@ -87,8 +88,8 @@ pub(super) fn send_shell_state(
     if !has_shell {
         return Ok(());
     }
-    let raw_surfaces = context.shared.lock().unwrap();
-    let mut input = context.input.lock().unwrap();
+    let raw_surfaces = context.shared.locked();
+    let mut input = context.input.locked();
     sync_surfaces_into_wm(&mut input, &raw_surfaces);
     let windows = raw_surfaces
         .iter()
@@ -158,13 +159,13 @@ pub(super) fn send_shell_state(
     drop(input);
     drop(raw_surfaces);
     let clipboard_snapshot = if context.client_id == SHELL_CLIENT {
-        let clipboard = context.clipboard.lock().unwrap();
+        let clipboard = context.clipboard.locked();
         Some((clipboard.history_generation, clipboard.history.clone()))
     } else {
         None
     };
     let wallpaper_luma_snapshot = if context.client_id == DESKTOP_CLIENT {
-        let theme = context.theme.lock().unwrap();
+        let theme = context.theme.locked();
         Some((
             theme.wallpaper_luma_generation,
             theme.wallpaper_luma.clone(),
@@ -345,7 +346,7 @@ pub(super) fn send_theme_state(
     context: &ClientContext<'_>,
 ) -> io::Result<()> {
     let (global, owned_surfaces, compact) = {
-        let theme = context.theme.lock().unwrap();
+        let theme = context.theme.locked();
         let owned = theme
             .surfaces
             .iter()
@@ -478,7 +479,7 @@ pub(super) fn send_pending_output(
     objects: &mut HashMap<u32, Object>,
     context: &mut ClientContext<'_>,
 ) -> io::Result<()> {
-    let (color_generation, color) = *context.gpu.color.lock().unwrap();
+    let (color_generation, color) = *context.gpu.color.locked();
     if color_generation != context.last_color_generation {
         context.last_color_generation = color_generation;
         color_management::send_output_changed(connection, objects, &color)?;
@@ -566,7 +567,7 @@ pub(super) fn send_pending_keymap(
     objects: &mut HashMap<u32, Object>,
     keymap: &Mutex<Option<Keymap>>,
 ) -> io::Result<()> {
-    let Some(keymap) = keymap.lock().unwrap().as_ref().map(|keymap| {
+    let Some(keymap) = keymap.locked().as_ref().map(|keymap| {
         (
             keymap.format,
             keymap.file.try_clone(),
@@ -628,8 +629,7 @@ pub(super) fn send_pending_input(
     keyboards.sort_unstable();
     let events = context
         .input
-        .lock()
-        .unwrap()
+        .locked()
         .queues
         .remove(&context.client_id)
         .unwrap_or_default();
@@ -689,8 +689,7 @@ pub(super) fn send_pending_input(
                 }
                 if !activated.is_empty() {
                     if lock_surface {
-                        context.input.lock().unwrap().pointer_lock =
-                            Some((context.client_id, surface));
+                        context.input.locked().pointer_lock = Some((context.client_id, surface));
                     }
                     for obj_id in activated {
                         connection.send(obj_id, 0, Arguments::new())?;
@@ -728,7 +727,7 @@ pub(super) fn send_pending_input(
                     }
                 }
                 if !deactivated.is_empty() {
-                    let mut hub = context.input.lock().unwrap();
+                    let mut hub = context.input.locked();
                     if hub.pointer_lock == Some((context.client_id, surface)) {
                         hub.pointer_lock = None;
                     }
@@ -821,7 +820,7 @@ pub(super) fn send_pending_input(
                 // immediately before wl_keyboard.enter so focused clients (GTK,
                 // Qt, Firefox, Chrome, Crystal apps) always see the clipboard.
                 let (current_selection, current_primary) = {
-                    let clipboard = context.clipboard.lock().unwrap();
+                    let clipboard = context.clipboard.locked();
                     (
                         clipboard.selection.clone(),
                         clipboard.primary_selection.clone(),
@@ -926,7 +925,7 @@ pub(super) fn send_pending_input(
                     // tiled edges when tiled (so GTK/Firefox drop CSD shadows
                     // and size strictly to the tile).
                     let (resizing, tiled) = {
-                        let input = context.input.lock().unwrap();
+                        let input = context.input.locked();
                         (
                             input.resizing.is_some_and(|resize| {
                                 (resize.client, resize.surface) == (context.client_id, surface)

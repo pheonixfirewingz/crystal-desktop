@@ -14,6 +14,7 @@ pub mod overview;
 pub mod paint;
 pub mod phone;
 pub mod session;
+mod sync;
 pub mod view;
 pub mod wm;
 /// X11 apps through `xwayland-satellite`. Linux only: X11 is Linux's

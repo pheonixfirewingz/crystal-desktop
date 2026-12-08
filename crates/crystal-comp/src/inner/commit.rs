@@ -9,6 +9,7 @@ use super::{
     shown_input_region, union_damage, unmap_surface,
 };
 use crate::desktop::DamageHistory;
+use crate::sync::Locked;
 use crate::wm::{self, LayoutMode, WindowManager};
 use crystal_renderer::{DecorationLayout, GlassRegion, Rect, Theme, WindowState};
 use crystal_wayland::{Arguments, Connection};
@@ -97,7 +98,7 @@ pub(super) fn configure_window(
     let width = (packed >> 32) as i32;
     let height = packed as u32 as i32;
     let (is_phone, area) = {
-        let input = context.input.lock().unwrap();
+        let input = context.input.locked();
         (
             input.wm.is_phone(),
             wm::work_area(
@@ -151,8 +152,8 @@ pub(super) fn configure_window(
     };
     *configure_serial = Some(serial);
     connection.send(xdg_surface, 0, Arguments::new().uint(serial))?;
-    let mut surfaces = context.shared.lock().unwrap();
-    let mut input = context.input.lock().unwrap();
+    let mut surfaces = context.shared.locked();
+    let mut input = context.input.locked();
     let key = (context.client_id, surface);
     if let Some(w) = input.wm.window_mut(key) {
         if !is_phone {
@@ -286,8 +287,7 @@ pub(super) fn popup_bounds(
     let surface = xdg_role_surface(objects, parent?)?;
     let (x, y) = context
         .shared
-        .lock()
-        .unwrap()
+        .locked()
         .iter()
         .find(|candidate| {
             candidate.client_id == context.client_id && candidate.surface_id == surface
@@ -518,7 +518,7 @@ pub(super) fn commit_surface(
             Some(color) => context.surface_colors.insert(surface_id, color),
             None => context.surface_colors.remove(&surface_id),
         };
-        if let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+        if let Some(snapshot) = context.shared.locked().iter_mut().find(|snapshot| {
             snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
         }) {
             snapshot.color = color;
@@ -530,14 +530,14 @@ pub(super) fn commit_surface(
         } else {
             context.surface_alpha.insert(surface_id, alpha);
         }
-        if let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+        if let Some(snapshot) = context.shared.locked().iter_mut().find(|snapshot| {
             snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
         }) {
             snapshot.alpha_multiplier = alpha;
         }
     }
     if let Some(hints) = context.hints.commit(surface_id)
-        && let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+        && let Some(snapshot) = context.shared.locked().iter_mut().find(|snapshot| {
             snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
         })
     {
@@ -549,7 +549,7 @@ pub(super) fn commit_surface(
             None => context.input_regions.remove(&surface_id),
         };
         let shown = shown_input_region(context, surface_id);
-        if let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|snapshot| {
+        if let Some(snapshot) = context.shared.locked().iter_mut().find(|snapshot| {
             snapshot.client_id == context.client_id && snapshot.surface_id == surface_id
         }) {
             snapshot.input_region = shown;
@@ -600,7 +600,7 @@ pub(super) fn commit_surface(
     {
         let transient = transient_of(objects, toplevel).0.is_some();
         let (width, height, tiled) = {
-            let input = context.input.lock().unwrap();
+            let input = context.input.locked();
             if transient && !input.wm.is_phone() {
                 // Dialogs float at the size they choose.
                 (0, 0, false)
@@ -656,7 +656,7 @@ pub(super) fn commit_surface(
         Some(None) => unmap_surface(context, surface_id),
         None => {
             if dirty_glass
-                && let Some(snapshot) = context.shared.lock().unwrap().iter_mut().find(|surface| {
+                && let Some(snapshot) = context.shared.locked().iter_mut().find(|surface| {
                     surface.client_id == context.client_id && surface.surface_id == surface_id
                 })
             {
@@ -668,8 +668,8 @@ pub(super) fn commit_surface(
         // A new size can move the popup (flip above the cursor); its own
         // connection sends the new rectangle after this request.
         let output = unpack_size(context.output_size.load(Ordering::Acquire));
-        let mut surfaces = context.shared.lock().unwrap();
-        let mut hub = context.input.lock().unwrap();
+        let mut surfaces = context.shared.locked();
+        let mut hub = context.input.locked();
         input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
     }
     let target = context.presentation.load(Ordering::Acquire) + 1;
@@ -677,7 +677,7 @@ pub(super) fn commit_surface(
     // callbacks: the compositor ticks a frame for them.
     if !callbacks.is_empty() {
         const MAX_FRAME_SURFACES: usize = 256;
-        let mut wanted = context.bell.frame_surfaces.lock().unwrap();
+        let mut wanted = context.bell.frame_surfaces.locked();
         if wanted.len() < MAX_FRAME_SURFACES {
             wanted.insert((context.client_id, surface_id));
         }
@@ -859,8 +859,7 @@ pub(super) fn commit_buffer(
     // read from the client; everything else is copied from the last commit.
     let previous = context
         .shared
-        .lock()
-        .unwrap()
+        .locked()
         .iter()
         .find(|s| s.client_id == context.client_id && s.surface_id == surface_id)
         .filter(|s| same_origin && s.buffer_size == (buf_w, buf_h))
@@ -1017,18 +1016,16 @@ pub(super) fn commit_buffer(
             _ => None,
         })
         .unwrap_or_default();
-    let workspace = context.input.lock().unwrap().active_workspace;
+    let workspace = context.input.locked().active_workspace;
     let placement = context
         .shared
-        .lock()
-        .unwrap()
+        .locked()
         .iter()
         .find(|surface| surface.client_id == context.client_id && surface.surface_id == surface_id)
         .map(|surface| (surface.x, surface.y, surface.workspace, surface.minimized));
     let index = context
         .shared
-        .lock()
-        .unwrap()
+        .locked()
         .iter()
         .filter(|surface| {
             surface.kind == SurfaceKind::Application
@@ -1053,8 +1050,7 @@ pub(super) fn commit_buffer(
             .unwrap_or((0, 0));
         context
             .shared
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .find(|candidate| {
                 candidate.client_id == context.client_id && candidate.surface_id == *parent
@@ -1070,8 +1066,7 @@ pub(super) fn commit_buffer(
             .and_then(|parent_surface| {
                 context
                     .shared
-                    .lock()
-                    .unwrap()
+                    .locked()
                     .iter()
                     .find(|candidate| {
                         candidate.client_id == context.client_id
@@ -1099,14 +1094,14 @@ pub(super) fn commit_buffer(
         }
         SurfaceKind::Overlay => {
             if matches!(role, Some(SurfaceRole::DragIcon)) {
-                let input = context.input.lock().unwrap();
+                let input = context.input.locked();
                 (input.pointer_x as i32, input.pointer_y as i32)
             } else {
                 (0, 0)
             }
         }
         SurfaceKind::Application => {
-            let input = context.input.lock().unwrap();
+            let input = context.input.locked();
             let area = wm::work_area(output, (input.reserved_top, input.reserved_bottom));
             centered_position(area, (width, height), index)
         }
@@ -1124,8 +1119,8 @@ pub(super) fn commit_buffer(
         }
         _ => default_position,
     };
-    let mut surfaces = context.shared.lock().unwrap();
-    let mut input = context.input.lock().unwrap();
+    let mut surfaces = context.shared.locked();
+    let mut input = context.input.locked();
     let id = (context.client_id, surface_id);
     if is_xdg_toplevel {
         settle_resize(&mut input, id, (width, height), acked, &mut position);
@@ -1145,7 +1140,7 @@ pub(super) fn commit_buffer(
                 // A toplevel being dragged opens under the pointer; a
                 // dialog opens centred over its parent.
                 let dragged = {
-                    let clipboard = context.clipboard.lock().unwrap();
+                    let clipboard = context.clipboard.locked();
                     clipboard
                         .drag
                         .as_ref()
@@ -1467,7 +1462,7 @@ pub(super) fn commit_buffer(
     }
     // A fresh window id per mapping (lock order: surfaces, input, a11y).
     let a11y_wake = inserted.then(|| {
-        let mut hub = context.a11y.hub.lock().unwrap();
+        let mut hub = context.a11y.hub.locked();
         hub.window_mapped(context.client_id, surface_id, kind);
         hub.take_wake()
     });

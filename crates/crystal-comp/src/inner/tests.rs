@@ -1,3 +1,4 @@
+use crate::sync::Locked;
 /// Globals every client sees (the shell and dma-buf add one each).
 const PUBLIC_GLOBALS: usize = 34;
 use super::clipboard::{CLIP_FILES, CLIP_IMAGE, descends_from, files_entry, image_entry};
@@ -243,12 +244,12 @@ fn shm_client_commits_owned_surface_copy() {
         .unwrap();
     client.send(4, 6, Arguments::new()).unwrap();
     for _ in 0..50 {
-        if !shared.lock().unwrap().is_empty() {
+        if !shared.locked().is_empty() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let surfaces = shared.lock().unwrap();
+    let surfaces = shared.locked();
     assert_eq!(surfaces.len(), 1);
     assert_eq!(
         &*surfaces[0].pixels,
@@ -315,23 +316,23 @@ fn shm_client_commits_owned_surface_copy() {
         .unwrap();
     client.send(9, 6, Arguments::new()).unwrap();
     for _ in 0..50 {
-        if shared.lock().unwrap().len() == 2 {
+        if shared.locked().len() == 2 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let surfaces = shared.lock().unwrap();
+    let surfaces = shared.locked();
     assert_eq!(surfaces.len(), 2);
     assert_eq!(surfaces[1].title, "Test Window");
     drop(surfaces);
     client.send(11, 13, Arguments::new()).unwrap();
     for _ in 0..50 {
-        if shared.lock().unwrap()[1].minimized {
+        if shared.locked()[1].minimized {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(shared.lock().unwrap()[1].minimized);
+    assert!(shared.locked()[1].minimized);
     assert_eq!(client.receive().unwrap().sender_id, 7);
     client
         .send(
@@ -368,7 +369,7 @@ fn shm_client_commits_owned_surface_copy() {
         assert_eq!(client.receive().unwrap().sender_id, 15);
     }
     {
-        let mut hub = test_input.lock().unwrap();
+        let mut hub = test_input.locked();
         queue_input(
             &mut hub,
             7,
@@ -501,12 +502,12 @@ fn shm_client_commits_owned_surface_copy() {
         .unwrap();
     client.send(25, 6, Arguments::new()).unwrap();
     for _ in 0..50 {
-        if shared.lock().unwrap().len() == 3 {
+        if shared.locked().len() == 3 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let popup_surfaces = shared.lock().unwrap();
+    let popup_surfaces = shared.locked();
     assert_eq!(popup_surfaces[2].kind, SurfaceKind::Popup);
     assert_eq!(
         (popup_surfaces[2].x, popup_surfaces[2].y),
@@ -603,8 +604,8 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         button: 0x110,
         pressed: false,
     });
-    assert!(server.surfaces.lock().unwrap()[0].minimized);
-    server.surfaces.lock().unwrap()[0].minimized = false;
+    assert!(server.surfaces.locked()[0].minimized);
+    server.surfaces.locked()[0].minimized = false;
     server.forward_input(InputEvent::PointerMotion { x: 330.0, y: 120.0 });
     server.forward_input(InputEvent::PointerButton {
         button: 0x110,
@@ -617,8 +618,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
     assert!(
         server
             .input
-            .lock()
-            .unwrap()
+            .locked()
             .queues
             .get(&1)
             .is_some_and(|events| events.iter().any(|event| matches!(
@@ -630,8 +630,8 @@ fn floating_move_and_workspace_switch_are_deterministic() {
                 }
             )))
     );
-    server.surfaces.lock().unwrap()[0].maximized = false;
-    if let Some(w) = server.input.lock().unwrap().wm.window_mut((1, 2)) {
+    server.surfaces.locked()[0].maximized = false;
+    if let Some(w) = server.input.locked().wm.window_mut((1, 2)) {
         w.maximized = false;
         if let Some(restored) = w.restore_frame.take() {
             w.float_frame = restored;
@@ -651,8 +651,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
     assert!(
         server
             .input
-            .lock()
-            .unwrap()
+            .locked()
             .queues
             .get(&1)
             .is_some_and(|events| events.iter().any(|event| matches!(
@@ -672,17 +671,11 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         key: 46,
         pressed: true,
     });
-    assert!(
-        server
-            .input
-            .lock()
-            .unwrap()
-            .queues
-            .get(&1)
-            .is_some_and(|events| events
-                .iter()
-                .any(|event| matches!(event, RoutedInput::Close { surface: 2 })))
-    );
+    assert!(server.input.locked().queues.get(&1).is_some_and(|events| {
+        events
+            .iter()
+            .any(|event| matches!(event, RoutedInput::Close { surface: 2 }))
+    }));
     server.set_animations_enabled(false);
     server.forward_input(InputEvent::Key {
         key: 3,
@@ -695,7 +688,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         pressed: true,
     });
     assert_eq!(
-        server.input.lock().unwrap().active_panel,
+        server.input.locked().active_panel,
         Some(protocol::PANEL_START_SEARCH)
     );
     assert_eq!(
@@ -707,7 +700,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
         key: 19,
         pressed: true,
     });
-    assert_eq!(server.input.lock().unwrap().active_panel, None);
+    assert_eq!(server.input.locked().active_panel, None);
     assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
     server.forward_input(InputEvent::Key {
         key: 16,
@@ -733,8 +726,8 @@ fn floating_move_and_workspace_switch_are_deterministic() {
     });
     assert!(server.take_browser_request());
     assert!(!server.take_browser_request());
-    assert_eq!(server.input.lock().unwrap().active_panel, None);
-    server.surfaces.lock().unwrap().push(SurfaceSnapshot {
+    assert_eq!(server.input.locked().active_panel, None);
+    server.surfaces.locked().push(SurfaceSnapshot {
         client_id: u64::MAX,
         surface_id: 99,
         width: 800,
@@ -778,8 +771,7 @@ fn floating_move_and_workspace_switch_are_deterministic() {
     assert!(
         server
             .input
-            .lock()
-            .unwrap()
+            .locked()
             .queues
             .get(&u64::MAX)
             .is_some_and(|events| events.iter().any(|event| matches!(
@@ -856,8 +848,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
     let configures = || {
         server
             .input
-            .lock()
-            .unwrap()
+            .locked()
             .queues
             .get(&1)
             .map(|events| {
@@ -877,7 +868,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
     assert_eq!(server.cursor_shape(), CursorShape::Arrow);
     server.forward_input(InputEvent::PointerMotion { x: 94.0, y: 200.0 });
     assert_eq!(server.cursor_shape(), CursorShape::ResizeHorizontal);
-    server.input.lock().unwrap().queues.clear();
+    server.input.locked().queues.clear();
     server.forward_input(InputEvent::PointerButton {
         button: 0x110,
         pressed: true,
@@ -893,14 +884,14 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
     // and the latest size goes out.
     let mut position = (100, 100);
     {
-        let mut hub = server.input.lock().unwrap();
+        let mut hub = server.input.locked();
         settle_resize(&mut hub, (1, 2), (330, 200), true, &mut position);
     }
     assert_eq!(position, (70, 100));
     assert_eq!(configures(), [(330, 200), (350, 200)]);
     // A commit that does not answer the latest configure sends nothing.
     {
-        let mut hub = server.input.lock().unwrap();
+        let mut hub = server.input.locked();
         settle_resize(&mut hub, (1, 2), (330, 200), false, &mut position);
     }
     assert_eq!(configures().len(), 2);
@@ -913,7 +904,7 @@ fn border_resize_paces_configures_and_keeps_the_far_edge() {
     assert_eq!(configures(), [(330, 200), (350, 200), (350, 200)]);
     let mut position = (70, 100);
     {
-        let mut hub = server.input.lock().unwrap();
+        let mut hub = server.input.locked();
         settle_resize(&mut hub, (1, 2), (350, 200), true, &mut position);
         assert!(hub.resize_anchor.is_none());
     }
@@ -1164,7 +1155,7 @@ fn malformed_client_isolated_from_following_valid_client() {
             .unwrap()
             .is_err_and(|error| peer_shutdown(&error))
     );
-    assert!(surfaces.lock().unwrap().is_empty());
+    assert!(surfaces.locked().is_empty());
 }
 
 #[test]
@@ -1378,7 +1369,7 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
         )
         .unwrap();
     for _ in 0..50 {
-        if server.clipboard.lock().unwrap().drag.is_some() {
+        if server.clipboard.locked().drag.is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1473,12 +1464,12 @@ fn drag_and_drop_negotiates_and_finishes_across_clients() {
     let finished = source.receive().unwrap();
     assert_eq!((finished.sender_id, finished.opcode), (8, 4));
     for _ in 0..50 {
-        if server.clipboard.lock().unwrap().drag.is_none() {
+        if server.clipboard.locked().drag.is_none() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(server.clipboard.lock().unwrap().drag.is_none());
+    assert!(server.clipboard.locked().drag.is_none());
 
     drop(source);
     drop(target);
@@ -1819,33 +1810,33 @@ fn private_shell_global_streams_state_and_routes_actions() {
         .unwrap();
     client.send(7, 6, Arguments::new()).unwrap();
     for _ in 0..50 {
-        if shared.lock().unwrap().len() == 2 {
+        if shared.locked().len() == 2 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert_eq!(shared.lock().unwrap()[1].kind, SurfaceKind::Panel);
+    assert_eq!(shared.locked()[1].kind, SurfaceKind::Panel);
     client
         .send(7, 1, Arguments::new().object(0).int(0).int(0))
         .unwrap();
     client.send(7, 6, Arguments::new()).unwrap();
     for _ in 0..50 {
-        if shared.lock().unwrap().len() == 1 {
+        if shared.locked().len() == 1 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert_eq!(shared.lock().unwrap().len(), 1);
+    assert_eq!(shared.locked().len(), 1);
     client
         .send(3, 1, Arguments::new().uint(9).uint(0).uint(12))
         .unwrap();
     for _ in 0..50 {
-        if shared.lock().unwrap()[0].minimized {
+        if shared.locked()[0].minimized {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(shared.lock().unwrap()[0].minimized);
+    assert!(shared.locked()[0].minimized);
     drop(client);
     let _ = thread.join();
 }
@@ -1992,8 +1983,7 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
     }
     let snapshot = |surface: u32| {
         shared
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .find(|s| s.surface_id == surface)
             .map(|s| (s.x, s.y, s.width, s.height, s.icon.clone()))
@@ -2074,7 +2064,7 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
     let dialog = snapshot(30).unwrap();
     assert_eq!((dialog.0, dialog.1), (parent.0 + 10, parent.1 + 10));
     {
-        let mut hub = input.lock().unwrap();
+        let mut hub = input.locked();
         let window = hub.wm.window((7, 30)).unwrap();
         assert_eq!((window.parent, window.modal), (Some((7, 20)), true));
         assert!(window.floating);
@@ -2086,14 +2076,7 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
     }
     // Unsetting modal returns the focus rule to normal.
     client.send(34, 2, Arguments::new()).unwrap();
-    wait_for(|| {
-        input
-            .lock()
-            .unwrap()
-            .wm
-            .window((7, 30))
-            .is_some_and(|w| !w.modal)
-    });
+    wait_for(|| input.locked().wm.window((7, 30)).is_some_and(|w| !w.modal));
 
     // A second xdg_dialog_v1 for the same toplevel is fatal.
     client
@@ -2170,7 +2153,7 @@ fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
         gpu: GpuShared::default(),
         a11y: Arc::default(),
     };
-    server.input.lock().unwrap().wm.set_layout_mode(
+    server.input.locked().wm.set_layout_mode(
         LayoutMode::Floating,
         (800, 600),
         (0, 0),
@@ -2249,8 +2232,7 @@ fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
     wait_for(|| {
         server
             .clipboard
-            .lock()
-            .unwrap()
+            .locked()
             .drag
             .as_ref()
             .is_some_and(|drag| drag.toplevel.is_some())
@@ -2261,8 +2243,7 @@ fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
     let position = |client: u64| {
         server
             .surfaces
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .find(|s| s.client_id == client)
             .map(|s| (s.x, s.y))
@@ -2309,7 +2290,7 @@ fn memfd() -> io::Result<File> {
 #[test]
 fn media_keys_go_to_the_shell_and_never_to_the_focused_window() {
     let server = test_server(Vec::new());
-    server.input.lock().unwrap().keyboard_focus = Some((7, 1));
+    server.input.locked().keyboard_focus = Some((7, 1));
     for (key, pressed) in [
         (115, true),
         (115, true),
@@ -2319,7 +2300,7 @@ fn media_keys_go_to_the_shell_and_never_to_the_focused_window() {
     ] {
         server.forward_input(InputEvent::Key { key, pressed });
     }
-    let hub = server.input.lock().unwrap();
+    let hub = server.input.locked();
     assert_eq!(hub.media_keys, [115, 115, 224]);
     let keys: Vec<u32> = hub.queues[&7]
         .iter()
@@ -2337,12 +2318,11 @@ fn media_keys_go_to_the_shell_and_never_to_the_focused_window() {
 #[test]
 fn screen_reader_keys_reach_only_a_listening_reader() {
     let server = test_server(Vec::new());
-    server.input.lock().unwrap().keyboard_focus = Some((7, 1));
+    server.input.locked().keyboard_focus = Some((7, 1));
     let app_keys = |server: &InnerServer| -> Vec<(u32, bool)> {
         server
             .input
-            .lock()
-            .unwrap()
+            .locked()
             .queues
             .get(&7)
             .map(|queue| {
@@ -2371,9 +2351,9 @@ fn screen_reader_keys_reach_only_a_listening_reader() {
     // No reader: Super+Alt+Right is an ordinary key for the app.
     chord(&server, 106);
     assert!(app_keys(&server).contains(&(106, true)));
-    server.input.lock().unwrap().queues.clear();
+    server.input.locked().queues.clear();
     let reader = {
-        let mut hub = server.a11y.lock().unwrap();
+        let mut hub = server.a11y.locked();
         hub.set_policy(
             a11y::A11yPolicy {
                 screen_reader: true,
@@ -2395,8 +2375,7 @@ fn screen_reader_keys_reach_only_a_listening_reader() {
     chord(&server, 35);
     let commands: Vec<u32> = server
         .a11y
-        .lock()
-        .unwrap()
+        .locked()
         .take_consumer_events(reader)
         .into_iter()
         .filter_map(|event| match event {
@@ -2426,18 +2405,11 @@ fn screen_reader_keys_reach_only_a_listening_reader() {
     });
     // Locked: the reader hears nothing and the keys pass on as before
     // (the lock screen takes them).
-    server.input.lock().unwrap().queues.clear();
+    server.input.locked().queues.clear();
     server.set_a11y_gate(true, true);
-    server.a11y.lock().unwrap().take_consumer_events(reader);
+    server.a11y.locked().take_consumer_events(reader);
     chord(&server, 106);
-    assert!(
-        server
-            .a11y
-            .lock()
-            .unwrap()
-            .take_consumer_events(reader)
-            .is_empty()
-    );
+    assert!(server.a11y.locked().take_consumer_events(reader).is_empty());
     assert!(app_keys(&server).contains(&(106, true)));
 }
 
@@ -2468,7 +2440,7 @@ fn frames_and_pointer_motion_wake_only_the_clients_involved() {
     for x in [100.0, 120.0] {
         server.forward_input(InputEvent::PointerMotion { x, y: 580.0 });
         assert!(shell.drain());
-        server.input.lock().unwrap().queues.clear();
+        server.input.locked().queues.clear();
     }
     assert!(!app.drain());
     // Other input still reaches everyone.
@@ -2901,18 +2873,18 @@ fn shell_panels_are_modal_grab_the_keyboard_and_close_on_outside_clicks() {
     };
     tap(&server);
     assert_eq!(
-        server.input.lock().unwrap().active_panel,
+        server.input.locked().active_panel,
         Some(protocol::PANEL_START)
     );
     assert_eq!(server.take_panel_request(), Some(protocol::PANEL_START));
     // The shell confirms Start and takes the keyboard for its search.
-    set_keyboard_grab(&mut server.input.lock().unwrap(), Some((SHELL_CLIENT, 3)));
+    set_keyboard_grab(&mut server.input.locked(), Some((SHELL_CLIENT, 3)));
     server.forward_input(InputEvent::Key {
         key: 20,
         pressed: true,
     });
     assert!(
-        server.input.lock().unwrap().queues[&SHELL_CLIENT]
+        server.input.locked().queues[&SHELL_CLIENT]
             .iter()
             .any(|event| matches!(event, RoutedInput::Key { key: 20, .. }))
     );
@@ -2921,9 +2893,9 @@ fn shell_panels_are_modal_grab_the_keyboard_and_close_on_outside_clicks() {
         button: 0x110,
         pressed: true,
     });
-    assert!(server.input.lock().unwrap().active_panel.is_some());
+    assert!(server.input.locked().active_panel.is_some());
     assert!(
-        server.input.lock().unwrap().queues[&SHELL_CLIENT]
+        server.input.locked().queues[&SHELL_CLIENT]
             .iter()
             .any(|event| matches!(event, RoutedInput::PointerButton { pressed: true, .. }))
     );
@@ -2932,8 +2904,8 @@ fn shell_panels_are_modal_grab_the_keyboard_and_close_on_outside_clicks() {
         button: 0x110,
         pressed: true,
     });
-    assert_eq!(server.input.lock().unwrap().active_panel, None);
-    assert_eq!(server.input.lock().unwrap().keyboard_grab, None);
+    assert_eq!(server.input.locked().active_panel, None);
+    assert_eq!(server.input.locked().keyboard_grab, None);
     assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
     // Super used as a modifier is not a tap.
     server.forward_input(InputEvent::Key {
@@ -2948,14 +2920,14 @@ fn shell_panels_are_modal_grab_the_keyboard_and_close_on_outside_clicks() {
         key: 125,
         pressed: false,
     });
-    assert_eq!(server.input.lock().unwrap().active_panel, None);
+    assert_eq!(server.input.locked().active_panel, None);
     tap(&server);
     assert_eq!(
-        server.input.lock().unwrap().active_panel,
+        server.input.locked().active_panel,
         Some(protocol::PANEL_START)
     );
     tap(&server);
-    assert_eq!(server.input.lock().unwrap().active_panel, None);
+    assert_eq!(server.input.locked().active_panel, None);
 }
 
 #[test]
@@ -3059,7 +3031,7 @@ fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let failed = client.receive().unwrap();
     assert_eq!((failed.sender_id, failed.opcode), (10, 1));
     {
-        let surfaces = server.surfaces.lock().unwrap();
+        let surfaces = server.surfaces.locked();
         let surface = &surfaces[0];
         assert!(surface.pixels.is_empty());
         assert_eq!(surface.buffer_size, (4, 4));
@@ -3169,7 +3141,7 @@ fn window_geometry_crops_client_drawn_shadows() {
     // The buffer release arrives once the commit was handled.
     while client.receive().unwrap().sender_id != 10 {}
     {
-        let surfaces = server.surfaces.lock().unwrap();
+        let surfaces = server.surfaces.locked();
         assert_eq!(surfaces[0].buffer_size, (2, 2));
         assert_eq!(
             &*surfaces[0].pixels,
@@ -3254,7 +3226,7 @@ fn fullscreen_windows_are_told_what_the_display_scans_out() {
     let mut window = shell_surface(6, SurfaceKind::Application, rect, Vec::new());
     window.client_id = 31;
     window.fullscreen = true;
-    server.surfaces.lock().unwrap().push(window);
+    server.surfaces.locked().push(window);
     client.send(1, 0, Arguments::new().new_id(7)).unwrap();
     let mut tranches = Vec::new();
     // The callback may come first.
@@ -3327,9 +3299,9 @@ fn presentation_hints_are_double_buffered_and_unique() {
     };
     let mut window = shell_surface(6, SurfaceKind::Application, rect, Vec::new());
     window.client_id = 34;
-    server.surfaces.lock().unwrap().push(window);
+    server.surfaces.locked().push(window);
     let hints = || {
-        let hints = server.surfaces.lock().unwrap()[0].hints;
+        let hints = server.surfaces.locked()[0].hints;
         (hints.content, hints.tearing)
     };
     use crate::desktop::ContentType;
@@ -3450,7 +3422,7 @@ fn alpha_modifier_tag_and_bell_follow_their_protocols() {
         .unwrap();
     client.send(6, 6, Arguments::new()).unwrap();
     roundtrip(&mut client);
-    let alpha = || server.surfaces.lock().unwrap()[0].alpha_multiplier;
+    let alpha = || server.surfaces.locked()[0].alpha_multiplier;
     assert_eq!(alpha(), u32::MAX);
 
     // The multiplier is double-buffered: it shows from the next commit.
@@ -3487,7 +3459,7 @@ fn alpha_modifier_tag_and_bell_follow_their_protocols() {
     client.send(13, 1, Arguments::new().object(0)).unwrap();
     client.send(13, 1, Arguments::new().object(6)).unwrap();
     roundtrip(&mut client);
-    assert_eq!(server.input.lock().unwrap().system_bell, Some((34, 6)));
+    assert_eq!(server.input.locked().system_bell, Some((34, 6)));
     // Only with the visual bell on do they also flash the screen, once.
     assert!(!server.take_bell_flash());
     server.set_visual_bell(true);
@@ -3590,14 +3562,14 @@ fn destroyed_roles_unmap_and_cursor_surfaces_stay_hidden() {
         .unwrap();
     client.send(6, 6, Arguments::new()).unwrap();
     round_trip(&mut client);
-    assert_eq!(server.surfaces.lock().unwrap().len(), 1);
+    assert_eq!(server.surfaces.locked().len(), 1);
     // Destroying the role objects unmaps the window, and the wl_surface
     // may be committed afterwards.
     client.send(8, 0, Arguments::new()).unwrap();
     client.send(7, 0, Arguments::new()).unwrap();
     client.send(6, 6, Arguments::new()).unwrap();
     round_trip(&mut client);
-    assert!(server.surfaces.lock().unwrap().is_empty());
+    assert!(server.surfaces.locked().is_empty());
     // A pointer image is handed back, never shown.
     client.send(20, 0, Arguments::new().new_id(21)).unwrap();
     client.send(3, 0, Arguments::new().new_id(22)).unwrap();
@@ -3615,7 +3587,7 @@ fn destroyed_roles_unmap_and_cursor_surfaces_stay_hidden() {
             .iter()
             .any(|event| event.sender_id == 23 && event.opcode == 0)
     );
-    assert!(server.surfaces.lock().unwrap().is_empty());
+    assert!(server.surfaces.locked().is_empty());
     drop(client);
     let _ = thread.join();
 }
@@ -3712,7 +3684,7 @@ fn decoration_mode_follows_the_client() {
     }
     // Crystal states its preference, then confirms what each client chose.
     assert_eq!(decoration_replies, [2, 1, 2, 2]);
-    let surfaces = server.surfaces.lock().unwrap();
+    let surfaces = server.surfaces.locked();
     let decorated = |id: u32| {
         surfaces
             .iter()
@@ -3944,7 +3916,7 @@ fn crystal_theme_sends_on_bind_and_on_change_only() {
     // Change global theme to Dim with custom accent and compact layout -> layout + tokens events.
     let dim = ThemeWire::from_tokens(&Tokens::derive(0.12, None, Some(0x7b_5cff), false));
     {
-        let mut guard = theme.lock().unwrap();
+        let mut guard = theme.locked();
         guard.global = dim;
         guard.compact = true;
         guard.surfaces.insert((19, 4), dim);
@@ -4089,7 +4061,7 @@ fn crystal_glass_sets_and_validates_regions() {
     }
     assert_eq!(client.receive().unwrap().sender_id, 9);
     assert_eq!(client.receive().unwrap().sender_id, 1);
-    assert_eq!(&*surfaces.lock().unwrap()[0].glass_regions, &regions[..]);
+    assert_eq!(&*surfaces.locked()[0].glass_regions, &regions[..]);
 
     // Updating glass regions without attaching a new buffer commits immediately.
     let onyx = vec![GlassRegion {
@@ -4114,7 +4086,7 @@ fn crystal_glass_sets_and_validates_regions() {
     client.send(1, 0, Arguments::new().new_id(10)).unwrap();
     assert_eq!(client.receive().unwrap().sender_id, 10);
     assert_eq!(client.receive().unwrap().sender_id, 1);
-    assert_eq!(&*surfaces.lock().unwrap()[0].glass_regions, &onyx[..]);
+    assert_eq!(&*surfaces.locked()[0].glass_regions, &onyx[..]);
 
     // Malformed region array triggers a protocol error and tears down cleanly.
     client
@@ -4560,8 +4532,8 @@ fn phone_layout_gestures_switcher_and_desktop_restore() {
     server.set_output_size(1280, 720);
     server.set_animations_enabled(false);
     {
-        let shared = server.surfaces.lock().unwrap();
-        let mut hub = server.input.lock().unwrap();
+        let shared = server.surfaces.locked();
+        let mut hub = server.input.locked();
         sync_surfaces_into_wm(&mut hub, &shared);
         hub.wm
             .set_workspace(2, (1280, 720), (0, 64), Instant::now());
@@ -5228,7 +5200,7 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
     assert_eq!(Reader::new(&del_touch.body).uint().unwrap(), 12);
 
     // Give surface 4 pointer focus so cursor_shape and pointer lock apply.
-    server.input.lock().unwrap().pointer_focus = Some((42, 4));
+    server.input.locked().pointer_focus = Some((42, 4));
     bind(&mut client, "wp_cursor_shape_manager_v1", 2, 13);
     client
         .send(13, 1, Arguments::new().new_id(14).object(11))
@@ -5671,7 +5643,7 @@ fn fractional_scale_and_hidpi_buffers_preserve_physical_resolution_and_update_li
         }
     }
     {
-        let snaps = surfaces.lock().unwrap();
+        let snaps = surfaces.locked();
         assert_eq!(snaps.len(), 1);
         assert_eq!((snaps[0].width, snaps[0].height), (20, 12));
         assert_eq!(snaps[0].buffer_size, (25, 15));
@@ -5726,7 +5698,7 @@ fn color_client(gpu_renderer: bool) -> ColorClient {
     let bell = Arc::new(Bell::default());
     let gpu = GpuShared::default();
     if gpu_renderer {
-        *gpu.dmabuf.lock().unwrap() = Some(Arc::new(DmabufSupport {
+        *gpu.dmabuf.locked() = Some(Arc::new(DmabufSupport {
             main_device: 0,
             formats: vec![(crystal_sys::gpu::Format::Argb8888.fourcc(), 0)],
             scanout: Vec::new(),
@@ -5895,7 +5867,7 @@ fn color_management_describes_the_output_and_hdr_surfaces() {
     let events = color_sync(&mut client, 103);
     assert!(events.iter().any(|m| m.sender_id == 12 && m.opcode == 1));
     assert_eq!(
-        surfaces.lock().unwrap()[0].color,
+        surfaces.locked()[0].color,
         Some(crate::desktop::SurfaceColor {
             transfer: crate::desktop::Transfer::Pq,
             primaries: crate::desktop::ColorPrimaries::Bt2020,
@@ -5908,7 +5880,7 @@ fn color_management_describes_the_output_and_hdr_surfaces() {
         .send(3, 3, Arguments::new().new_id(16).object(7))
         .unwrap();
     color_sync(&mut client, 108);
-    *gpu.color.lock().unwrap() = (
+    *gpu.color.locked() = (
         1,
         OutputDescription {
             hdr: true,
@@ -5943,7 +5915,7 @@ fn color_management_describes_the_output_and_hdr_surfaces() {
     client.send(13, 2, Arguments::new()).unwrap();
     client.send(7, 6, Arguments::new()).unwrap();
     color_sync(&mut client, 106);
-    assert_eq!(surfaces.lock().unwrap()[0].color, None);
+    assert_eq!(surfaces.locked()[0].color, None);
 
     // Client-made descriptions carry no information.
     client.send(12, 1, Arguments::new().new_id(19)).unwrap();
@@ -5963,6 +5935,153 @@ fn software_rendering_offers_only_srgb_color_management() {
     client.send(4, 1, Arguments::new().uint(11)).unwrap();
     // PQ is an invalid_tf without the GPU renderer.
     color_disconnected(&mut client, 5);
+    drop(client);
+    let _ = thread.join();
+}
+
+/// Pointer motion holds `input` and then takes `clipboard`; a primary
+/// selection set while the pointer moves must not take them the other way
+/// round (selecting text by dragging froze the desktop).
+#[test]
+fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let mut connection = Connection::from_stream(server_stream).unwrap();
+    let mut objects = HashMap::from([
+        (1, Object::Display),
+        (
+            5,
+            Object::PrimarySelectionSource {
+                mime_types: vec!["text/plain".into()],
+                used: false,
+            },
+        ),
+        (6, Object::PrimarySelectionDevice),
+    ]);
+    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let presentation = AtomicU64::new(0);
+    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let input = Mutex::new(InputHub::default());
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    let bell = Arc::new(Bell::default());
+    let theme = Mutex::new(ThemeHub::default());
+    let gpu = GpuShared::default();
+    let mut context = ClientContext {
+        client_id: 10,
+        shared: &surfaces,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_output_size: (800u64 << 32) | 600,
+        last_physical_output_size: (800u64 << 32) | 600,
+        last_output_scale_120: 120,
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        presented_at: &AtomicU64::new(0),
+        feedback_requests: HashMap::new(),
+        feedback_queue: Vec::new(),
+        toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
+        last_color_generation: 0,
+        output_size: &output_size,
+        physical_output_size: &output_size,
+        output_scale_120: &AtomicU32::new(120),
+        input: &input,
+        clipboard: &clipboard,
+        bell: &bell,
+        theme: &theme,
+        next_server_id: 0xff00_0000,
+        trusted_shell: false,
+        capture_client: false,
+        shell_positions: HashMap::new(),
+        gpu: &gpu,
+        a11y: A11yConn::new(Arc::default()),
+        security_context: None,
+        shared_state: None,
+        wake_peers: false,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        pointer_surface: None,
+        pending_input_regions: HashMap::new(),
+        input_regions: HashMap::new(),
+        server_decorated: HashSet::new(),
+    };
+    let set_selection = Message {
+        sender_id: 6,
+        opcode: 0,
+        body: [5u32, 1]
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect(),
+        fds: Default::default(),
+    };
+    // Stands in for pointer motion: input held, then clipboard wanted.
+    let held = input.locked();
+    let clipboard_free = std::thread::scope(|scope| {
+        let handler = scope.spawn(|| {
+            dispatch(&mut connection, &mut objects, set_selection, &mut context).unwrap();
+        });
+        let mut free = true;
+        for _ in 0..100 {
+            if clipboard.try_lock().is_err() {
+                free = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        drop(held);
+        handler.join().unwrap();
+        free
+    });
+    assert!(
+        clipboard_free,
+        "set_selection held the clipboard while waiting for input"
+    );
+    assert!(clipboard.locked().primary_selection.is_some());
+}
+
+/// A client thread that panics while holding shared locks takes down only
+/// itself: the compositor and every later client keep working.
+#[test]
+fn poisoned_locks_from_a_panicked_client_do_not_stop_the_compositor() {
+    let server = test_server(Vec::new());
+    std::thread::scope(|scope| {
+        let _ = scope
+            .spawn(|| {
+                let _surfaces = server.surfaces.lock().unwrap();
+                let _input = server.input.lock().unwrap();
+                let _clipboard = server.clipboard.lock().unwrap();
+                panic!("client thread panics holding locks");
+            })
+            .join();
+    });
+    assert!(server.input.is_poisoned() && server.clipboard.is_poisoned());
+
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let shared = server.client_shared();
+    let thread = std::thread::spawn(move || serve_client(server_stream, 45, false, shared));
+    let mut client = Connection::from_stream(client_stream).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+    client.send(1, 0, Arguments::new().new_id(3)).unwrap();
+    expect_event(&mut client, 3, 0);
+
+    server.forward_input(InputEvent::PointerMotion { x: 10.0, y: 10.0 });
+    server.forward_input(InputEvent::Key {
+        key: 30,
+        pressed: true,
+    });
+    assert!(server.surfaces().is_empty());
+
     drop(client);
     let _ = thread.join();
 }
