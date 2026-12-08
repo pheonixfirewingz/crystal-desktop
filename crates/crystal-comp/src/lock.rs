@@ -88,8 +88,17 @@ const MAX_INFO_CHARS: usize = 90;
 #[derive(Default)]
 struct Shared {
     password: Option<(u64, Result<bool, String>)>,
-    fingerprint: Option<(u64, bool, Duration)>,
+    fingerprint: Option<(u64, (bool, Duration))>,
     hint: Option<(u64, String)>,
+}
+
+/// Stores a worker's result unless the slot already holds one from a newer
+/// lock generation: a worker outliving its lock must not replace the
+/// current attempt's answer, or that attempt would wait forever.
+fn publish<T>(slot: &mut Option<(u64, T)>, generation: u64, value: T) {
+    if slot.as_ref().is_none_or(|(held, _)| *held <= generation) {
+        *slot = Some((generation, value));
+    }
 }
 
 pub struct LockScreen {
@@ -259,7 +268,11 @@ impl LockScreen {
                     })
                 }))
                 .unwrap_or(false);
-                shared.locked().fingerprint = Some((generation, ok, start.elapsed()));
+                publish(
+                    &mut shared.locked().fingerprint,
+                    generation,
+                    (ok, start.elapsed()),
+                );
                 waker.wake();
             });
         self.fingerprint_running = started.is_ok();
@@ -387,7 +400,7 @@ impl LockScreen {
             changed |= self.hint.as_deref() != Some(text.as_str());
             self.hint = Some(text);
         }
-        if let Some((_, ok, took)) = fingerprint.filter(|(g, _, _)| current(g)) {
+        if let Some((_, (ok, took))) = fingerprint.filter(|(g, _)| current(g)) {
             self.fingerprint_running = false;
             self.fingerprint_usable |= took >= FINGERPRINT_UNAVAILABLE;
             if ok && self.active {
@@ -503,7 +516,7 @@ impl LockScreen {
             }))
             .unwrap_or_else(|_| Err("Authentication failed unexpectedly".into()));
             zeroize(&mut pw_bytes);
-            shared.locked().password = Some((generation, outcome));
+            publish(&mut shared.locked().password, generation, outcome);
             waker.wake();
         });
     }
@@ -523,7 +536,7 @@ fn report_hint(shared: &Mutex<Shared>, waker: &Waker, generation: u64, text: &st
     if text.is_empty() {
         return;
     }
-    shared.locked().hint = Some((generation, text));
+    publish(&mut shared.locked().hint, generation, text);
     waker.wake();
 }
 
@@ -569,6 +582,22 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker from an earlier lock (still in PAM when fingerprint
+    /// unlocked) must not replace the current attempt's result.
+    #[test]
+    fn a_stale_worker_never_replaces_a_newer_result() {
+        let mut slot: Option<(u64, Result<bool, String>)> = None;
+        publish(&mut slot, 2, Ok(false));
+        publish(
+            &mut slot,
+            1,
+            Err("late failure from the previous lock".into()),
+        );
+        assert_eq!(slot, Some((2, Ok(false))));
+        publish(&mut slot, 3, Ok(true));
+        assert_eq!(slot, Some((3, Ok(true))));
+    }
 
     #[test]
     fn typing_backspace_and_escape_update_dot_count() {

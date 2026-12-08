@@ -3376,14 +3376,17 @@ fn dispatch_extension(
                 }
             };
             // Lock order is input, then clipboard (pointer motion holds
-            // input while it routes drags): read the focus first.
-            let focused_client = {
-                let hub = context.input.locked();
-                hub.keyboard_grab
-                    .or(hub.keyboard_focus)
-                    .map(|(client, _)| client)
-            };
+            // input while it routes drags). Input stays held until the
+            // clipboard is: focus cannot move between reading it and
+            // publishing, so a newly focused client never reads the old
+            // selection while the offer goes to the one that left.
+            let hub = context.input.locked();
+            let focused_client = hub
+                .keyboard_grab
+                .or(hub.keyboard_focus)
+                .map(|(client, _)| client);
             let mut clipboard = context.clipboard.locked();
+            drop(hub);
             if let Some(previous) = clipboard.primary_selection.as_ref()
                 && selection.as_ref().is_none_or(|next| {
                     next.client != previous.client || next.source != previous.source
