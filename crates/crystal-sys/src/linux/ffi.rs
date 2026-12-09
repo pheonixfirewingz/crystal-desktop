@@ -121,6 +121,7 @@ const SYS_GETGID: usize = 104;
 const SYS_SETSID: usize = 112;
 const SYS_SETRESUID: usize = 117;
 const SYS_SETRESGID: usize = 119;
+const SYS_GETGROUPS: usize = 115;
 const SYS_SETGROUPS: usize = 116;
 const SYS_CHDIR: usize = 80;
 const SYS_STATFS: usize = 137;
@@ -661,6 +662,17 @@ pub unsafe fn setgroups(groups: &[u32]) -> io::Result<()> {
     // SAFETY: forwarded to `SYS_setgroups` with the slice's length and pointer.
     cvt_syscall(unsafe { syscall2(SYS_SETGROUPS, groups.len(), groups.as_ptr() as usize) })
         .map(|_| ())
+}
+
+/// Raw `getgroups`: the calling thread's supplementary groups.
+pub fn getgroups() -> io::Result<Vec<u32>> {
+    // SAFETY: a zero size only asks for the count.
+    let count = cvt_syscall(unsafe { syscall2(SYS_GETGROUPS, 0, 0) })?;
+    let mut groups = vec![0u32; count];
+    // SAFETY: `groups` holds `count` entries.
+    let got = cvt_syscall(unsafe { syscall2(SYS_GETGROUPS, count, groups.as_mut_ptr() as usize) })?;
+    groups.truncate(got);
+    Ok(groups)
 }
 
 pub unsafe fn setresgid(gid: u32) -> io::Result<()> {

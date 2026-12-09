@@ -108,6 +108,27 @@ pub mod fs {
         crate::platform::fs::chown(path, uid, gid)
     }
 
+    /// Reads a file of at most `max` bytes as `user` (uid, gid, and
+    /// supplementary groups): a root process reading a path a user controls
+    /// gets no more than that user could read (no symbolic links to root's
+    /// files). A child process does the read under a deadline, so a FIFO or
+    /// a stalled NFS or FUSE server cannot block the caller for long.
+    ///
+    /// A child that does not exit even when killed (a FUSE read the server
+    /// never answers) is left in `stuck`; poll its `fds` and `reap` it.
+    /// While too many are stuck, new reads are refused (`ResourceBusy`).
+    pub fn read_as_user(
+        path: &std::path::Path,
+        user: &crate::session::User,
+        max: u64,
+        stuck: &mut StuckReads,
+    ) -> std::io::Result<Vec<u8>> {
+        crate::platform::fs::read_as_user(path, user, max, stuck)
+    }
+
+    /// Reads that `read_as_user` had to leave running; see there.
+    pub use crate::platform::fs::StuckReads;
+
     /// Checks that `path` is a root-owned install: an absolute path whose
     /// last component is not a symbolic link, that resolves to a regular
     /// file owned by root (uid 0) and not writable by group or others, and
@@ -2265,6 +2286,11 @@ mod parity {
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
             let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
+            let _: fn(&Path, &crate::session::User, u64, &mut b::fs::StuckReads) -> io::Result<Vec<u8>> =
+                b::fs::read_as_user;
+            let _: fn() -> b::fs::StuckReads = b::fs::StuckReads::new;
+            let _: for<'a> fn(&'a b::fs::StuckReads) -> Vec<BorrowedFd<'a>> = b::fs::StuckReads::fds;
+            let _: fn(&mut b::fs::StuckReads) = b::fs::StuckReads::reap;
             let _: fn(&Path, &Path) -> io::Result<()> = b::fs::symlink;
             let _: fn(crate::fd::BorrowedFd<'_>) -> io::Result<std::path::PathBuf> = b::fs::fd_path;
             let _: fn(&Path) -> io::Result<crate::fs::FsSpace> = b::fs::statvfs;
