@@ -547,6 +547,7 @@ impl UpdateCx {
         ));
         self.set_bold_text(config.preference("bold_text", "off") == "on");
         self.set_reduce_transparency(config.blur == 0 || config.quick.power_saver);
+        event::set_double_click_duration(crystal_config::double_click(config));
     }
 
     pub fn set_text_scale(&mut self, scale: f32) {
@@ -2561,6 +2562,10 @@ fn process_surface_actions<Msg>(
                 actions,
                 label,
             } => {
+                if let Some(st) = surfaces.get_mut(&surface) {
+                    st.input.cancel_press(&mut st.tree);
+                    mark_one(st, Redraw::Paint);
+                }
                 if !paths.is_empty() {
                     let uri_list = dnd::encode_uri_list(&paths).into_bytes();
                     let plain = dnd::encode_plain_paths(&paths).into_bytes();

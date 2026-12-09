@@ -64,9 +64,9 @@ use self::buffer::{
 };
 use self::clipboard::{
     ClipboardEvent, ClipboardHub, DragDescriptor, DraggedToplevel, MAX_CLIPBOARD_WIRE_BYTES,
-    SelectionDescriptor, cancel_drag, is_terminal_app_id, may_set_selection, route_drag_motion,
-    send_pending_clipboard, send_primary_selection_offer, send_selection_offer,
-    spawn_clipboard_capture,
+    SelectionDescriptor, cancel_drag, ctrl_held, dnd_action, is_terminal_app_id, may_set_selection,
+    route_drag_motion, send_pending_clipboard, send_primary_selection_offer, send_selection_offer,
+    set_drag_copy, spawn_clipboard_capture,
 };
 use self::events::{
     integer_output_scale, send_capture_results, send_output, send_pending_input,
@@ -2277,10 +2277,15 @@ impl InnerServer {
                             );
                         }
                         let exclude = dragged.map(|(client, dragged)| (client, dragged.surface));
+                        // Nor is the drag icon under the pointer.
+                        let icon = clipboard.drag.as_ref().and_then(|drag| {
+                            drag.icon_surface.map(|icon| (drag.origin_client, icon))
+                        });
                         let hit =
                             stacked_candidates(&surfaces, &hub.wm, hub.active_workspace, false)
                                 .filter(|surface| {
-                                    Some((surface.client_id, surface.surface_id)) != exclude
+                                    let id = Some((surface.client_id, surface.surface_id));
+                                    id != exclude && id != icon
                                 })
                                 .find(|surface| takes_hit(surface, &hub.wm, x, y))
                                 .map(|surface| {
@@ -3432,6 +3437,7 @@ impl InnerServer {
             } => {
                 hub.shift_down = (depressed & 1) != 0;
                 hub.depressed_modifiers = depressed;
+                set_drag_copy(&mut self.clipboard.locked(), ctrl_held(depressed));
                 hub.latched_modifiers = latched;
                 hub.locked_modifiers = locked;
                 hub.current_group = group;
@@ -3613,6 +3619,9 @@ enum Object {
         drag: bool,
         accepted: Option<String>,
         source_actions: u32,
+        /// The target's `set_actions`: what it accepts and prefers.
+        target_actions: u32,
+        preferred_action: u32,
         chosen_action: u32,
         dropped: bool,
         finished: bool,

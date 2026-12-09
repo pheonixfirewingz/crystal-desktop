@@ -1,7 +1,7 @@
 //! Plain-text editing and viewport rendering shared by TextArea and TextField.
 
 use super::{CustomDiff, CustomWidget, Scrollbar};
-use crate::event::{Breakpoint, DOUBLE_CLICK_DURATION, DOUBLE_CLICK_SLOP_PX, Key, KeyEvent};
+use crate::event::{Breakpoint, DOUBLE_CLICK_SLOP_PX, Key, KeyEvent, double_click_duration};
 use crate::geom::{Constraints, Point, Rect, Scale, Size};
 use crate::icon::IconCache;
 use crate::layout::{Align, Stack};
@@ -953,7 +953,7 @@ impl TextArea {
                 let is_double = if matches!(event, EditorPointer::Press(_)) && !extend {
                     let now = Instant::now();
                     let matched = state.last_press.is_some_and(|(at, prev)| {
-                        now.duration_since(at) <= DOUBLE_CLICK_DURATION
+                        now.duration_since(at) <= double_click_duration()
                             && (p.x - prev.x).hypot(p.y - prev.y) <= DOUBLE_CLICK_SLOP_PX
                     });
                     state.last_press = if matched { None } else { Some((now, p)) };
