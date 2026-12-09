@@ -13,6 +13,8 @@ pub enum Action {
     CloseWindows(String),
     /// Pins the taskbar key, or unpins it.
     TaskbarPin(String),
+    /// Moves a pinned taskbar key to a slot among the shown pins.
+    TaskbarMove(String, usize),
     Layout(Layout),
     Window {
         id: (u64, u32),
@@ -98,6 +100,29 @@ pub fn taskbar_app(shell: &Shell, key: &str) -> MenuSpec<Action> {
             "Pin to taskbar"
         };
         entries.push(item(IconName::Star, label, Action::TaskbarPin(key.into())).into());
+    }
+    let pins = crate::taskbar::shown_pins(shell);
+    if let Some(slot) = pins.iter().position(|pin| pin == key) {
+        if slot > 0 {
+            entries.push(
+                item(
+                    IconName::ChevronLeft,
+                    "Move left",
+                    Action::TaskbarMove(key.into(), slot - 1),
+                )
+                .into(),
+            );
+        }
+        if slot + 1 < pins.len() {
+            entries.push(
+                item(
+                    IconName::ChevronRight,
+                    "Move right",
+                    Action::TaskbarMove(key.into(), slot + 1),
+                )
+                .into(),
+            );
+        }
     }
     if windows > 0 {
         let label = if windows == 1 {

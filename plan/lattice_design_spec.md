@@ -35,6 +35,9 @@ Lattice uses a "Modern Floating Layout" that avoids heavy chrome in favor of flo
 ### Desktop Mode
 - **Architecture**: A special borderless, transparent instance of Lattice runs full-screen pinned to the bottom of the window stack (just above the wallpaper layer) to render the desktop icons and handle drag-and-drop / lasso selection.
 - **Placement Logic**: Icon placement supports a hybrid mode. By default, icons can be placed freely, but a "Snap to Grid" toggle is available in Refract (Settings) and via the desktop context menu to force strict grid alignment.
+  - **Free (Snap to Grid off)**: a dragged icon stays where it is dropped. Icons never moved fill the grid in order.
+  - **Ordered grid (Snap to Grid on)**: icons fill the grid column by column, Trash first. Dropping an icon on a cell moves it to that place in the order and the icons after it shift along. The icon menu adds "Move earlier" and "Move later". Moving an icon switches Sort by to **Custom**; choosing Name or Date modified leaves it, and Custom returns to the saved order. Files the custom order does not list yet follow it, as sorted.
+  - Placements, the custom order, and whether it is on are saved in `$XDG_STATE_HOME/crystal/desktop-layout` (default `~/.local/state`), at most 1024 of each, by file name. They are written only when an icon moves or the sort changes; files that are gone are dropped on save.
 
 ---
 
@@ -115,7 +118,7 @@ here · Properties.
 ### Desktop mode
 The desktop shows Trash and the contents of `~/Desktop`. Desktop items have
 the full file menu. The desktop menu adds icon size (Large, Medium, Small),
-Show desktop icons, and Sort by.
+Show desktop icons, and Sort by (Name, Date modified, Custom).
 
 ---
 

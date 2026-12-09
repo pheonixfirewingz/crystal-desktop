@@ -120,6 +120,9 @@ fn test_shell(name: &str) -> Shell {
         uevents_rearm_at: None,
         last_power_uevent: None,
         pulse: None,
+        taskbar_drag: None,
+        swallow_taskbar_click: false,
+        taskbar_slides: HashMap::new(),
         dragging_brightness: None,
         dragging_volume: None,
         start_popover: Popover::new(START),
@@ -282,7 +285,12 @@ fn taskbar_pins_follow_the_config_and_match_program_windows() {
     };
     assert_eq!(
         labels(menu::taskbar_app(&shell, &program)),
-        ["New window", "Unpin from taskbar", "Close window"]
+        [
+            "New window",
+            "Unpin from taskbar",
+            "Move left",
+            "Close window"
+        ]
     );
     assert_eq!(
         labels(menu::taskbar_app(&shell, "crystal.onyx")),
@@ -583,9 +591,15 @@ fn taskbar_shows_occupied_workspaces_and_routes_every_button() {
         [Msg::StartButton]
     ));
     let onyx = centre_start + 42.0 + 22.0;
+    // A pin also reports the press, so a drag can reorder it.
     assert!(matches!(
         &click(&mut bar, onyx, y, PointerButton::Left)[..],
-        [Msg::TaskbarApp(key)] if key == "crystal.onyx"
+        [
+            Msg::TaskbarPress(press),
+            Msg::TaskbarPointerDown(_),
+            Msg::TaskbarDragEnd(_),
+            Msg::TaskbarApp(key),
+        ] if press == "crystal.onyx" && key == "crystal.onyx"
     ));
     assert!(matches!(
         &click(&mut bar, onyx, y, PointerButton::Middle)[..],
@@ -595,6 +609,83 @@ fn taskbar_shows_occupied_workspaces_and_routes_every_button() {
         &click(&mut bar, onyx, y, PointerButton::Right)[..],
         [Msg::TaskbarMenu(key)] if key == "crystal.onyx"
     ));
+}
+
+#[test]
+fn dragging_a_pin_reorders_the_taskbar() {
+    let mut shell = test_shell("taskbar-reorder");
+    let pins = taskbar::shown_pins(&shell);
+    assert!(pins.len() >= 3, "{pins:?}");
+    let mut cx = UpdateCx::detached(TASKBAR);
+    shell.update(Msg::TaskbarPress(pins[0].clone()), &mut cx);
+    shell.update(Msg::TaskbarPointerDown(Point::new(20.0, 20.0)), &mut cx);
+    // A small wobble is still a click.
+    assert!(matches!(
+        shell.update(Msg::TaskbarDragMove(Point::new(26.0, 20.0)), &mut cx),
+        Redraw::None
+    ));
+    // Two cells right: the app shows in the third slot while dragged.
+    assert!(matches!(
+        shell.update(Msg::TaskbarDragMove(Point::new(20.0 + 92.0, 20.0)), &mut cx),
+        Redraw::View
+    ));
+    assert_eq!(taskbar::items(&shell)[2].key, pins[0]);
+    // The dragged app follows the pointer; the two it passed slide left.
+    let items = taskbar::items(&shell);
+    let drawn = taskbar::drawn_positions(&shell, &items, Instant::now());
+    assert_eq!(drawn[2], taskbar::slot_x(0) + 92.0);
+    if shell.motion_policy().enabled() {
+        assert!(shell.taskbar_slides.contains_key(&pins[1]));
+        assert!(shell.taskbar_slides.contains_key(&pins[2]));
+        assert!(!shell.taskbar_slides.contains_key(&pins[0]));
+    }
+    shell.update(Msg::TaskbarDragEnd(Point::new(20.0 + 92.0, 20.0)), &mut cx);
+    assert_eq!(
+        taskbar::shown_pins(&shell),
+        [pins[1].clone(), pins[2].clone(), pins[0].clone()]
+    );
+    // The release's click does not launch or focus the app.
+    assert!(matches!(
+        shell.update(Msg::TaskbarApp(pins[0].clone()), &mut cx),
+        Redraw::None
+    ));
+    assert!(!shell.swallow_taskbar_click);
+
+    // The menu moves a pin one slot at a time, and only within the pins.
+    let labels = |shell: &Shell, key: &str| {
+        menu::taskbar_app(shell, key)
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crystal_ui::widgets::MenuItem::Action(action) => Some(action.label.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = labels(&shell, &pins[1]);
+    assert!(first.iter().any(|label| label == "Move right"));
+    assert!(!first.iter().any(|label| label == "Move left"));
+    let last = labels(&shell, &pins[0]);
+    assert!(last.iter().any(|label| label == "Move left"));
+    assert!(!last.iter().any(|label| label == "Move right"));
+    shell.move_taskbar_pin(&pins[0], 0);
+    assert_eq!(taskbar::shown_pins(&shell)[0], pins[0]);
+
+    // Hidden pins (app gone) keep their places.
+    let all = vec![
+        pins[0].clone(),
+        "/nonexistent/gone.AppImage".to_owned(),
+        pins[1].clone(),
+    ];
+    assert_eq!(
+        taskbar::move_pin(&shell, &all, &pins[0], 1),
+        Some(vec![
+            "/nonexistent/gone.AppImage".to_owned(),
+            pins[1].clone(),
+            pins[0].clone(),
+        ])
+    );
+    assert_eq!(taskbar::move_pin(&shell, &all, &pins[0], 0), None);
 }
 
 #[test]

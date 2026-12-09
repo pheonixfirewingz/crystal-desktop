@@ -114,6 +114,8 @@ pub struct Interaction<Msg> {
     /// from where it started: called with the travel `(dx, dy)` in logical
     /// pixels, and sent instead of the click.
     pub swipe: Option<fn(f32, f32) -> Msg>,
+    /// Sent on a primary-button press, before `pointer_down`.
+    pub press: Option<Msg>,
     /// Primary-button press with node-local logical coordinates.
     pub pointer_down: Option<fn(Point) -> Msg>,
     /// Primary-button drag motion with node-local logical coordinates.
@@ -144,6 +146,7 @@ impl<Msg> Default for Interaction<Msg> {
             drag_end: None,
             hover: None,
             swipe: None,
+            press: None,
             pointer_down: None,
             pointer_drag: None,
             pointer_up: None,
@@ -172,6 +175,7 @@ impl<Msg: Clone> Interaction<Msg> {
             drag_end: self.drag_end.clone().or(base.drag_end),
             hover: self.hover.clone().or(base.hover),
             swipe: self.swipe.or(base.swipe),
+            press: self.press.clone().or(base.press),
             pointer_down: self.pointer_down.or(base.pointer_down),
             pointer_drag: self.pointer_drag.or(base.pointer_drag),
             pointer_up: self.pointer_up.or(base.pointer_up),

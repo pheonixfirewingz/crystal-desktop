@@ -139,6 +139,27 @@ impl Lattice {
                         action(Action::PinTaskbar(path.clone())),
                     ));
                 }
+                // Icons in the desktop grid (not placed freely) keep an order.
+                if let Some(desk) = self.desktop.as_ref()
+                    && desk.in_grid(&path, self.config.current().desktop_snap_to_grid)
+                    && let Some((index, count)) = self.desktop_slot(&path)
+                {
+                    use super::desktop::Action as D;
+                    if index > 0 {
+                        rows.push(row(
+                            "Move earlier",
+                            I::ChevronLeft,
+                            Msg::Desktop(D::Step(path.clone(), -1)),
+                        ));
+                    }
+                    if index + 1 < count {
+                        rows.push(row(
+                            "Move later",
+                            I::ChevronRight,
+                            Msg::Desktop(D::Step(path.clone(), 1)),
+                        ));
+                    }
+                }
                 rows.push(properties);
                 let mut spec = MenuSpec::new(rows).with_header(basename(&path), icon);
                 spec.strip = vec![
@@ -378,14 +399,20 @@ impl Lattice {
                         "Name",
                         I::ArrowDownAZ,
                         Msg::Sort(SortBy::Name),
-                        self.sort_by == SortBy::Name,
+                        !desktop.custom && self.sort_by == SortBy::Name,
                     ),
                     checked(
                         "Date modified",
                         I::Clock,
                         Msg::Sort(SortBy::Modified),
-                        self.sort_by == SortBy::Modified,
+                        !desktop.custom && self.sort_by == SortBy::Modified,
                     ),
+                    {
+                        let mut custom = MenuAction::new("Custom", Some(I::Grip), desk(D::Custom));
+                        custom.checked = desktop.custom;
+                        custom.disabled = !desktop.has_order();
+                        custom.into()
+                    },
                 ],
             ),
             submenu(
