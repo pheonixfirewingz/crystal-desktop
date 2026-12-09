@@ -280,6 +280,9 @@ and where it matters, how the setting saves energy.
 
 ### Mouse & Touchpad
 - **Pointer speed**, **Natural scrolling**.
+- **Double-click speed** (`double_click`: the longest gap between the two
+  clicks, 1000 down to 200 ms, 600 ms by default; the value is shown below
+  the slider). Every Crystal app applies it at once.
 - **Tap to click**, **Two-finger click for menus**, **Three-finger swipe
   between workspaces**.
 
@@ -485,7 +488,9 @@ dialogs: Places (Home, the XDG user directories, Computer), a breadcrumb with a
 parent button, folders then PNG files, and on the desktop a preview of the
 selected image with its size. It starts in the current custom wallpaper's
 folder, else Pictures, else Home. A click opens a folder or selects a file;
-a double-click, Enter, or Set Wallpaper applies it. Keys: arrows, Page Up/Down,
+a double-click, Enter, or Set Wallpaper applies it. The accept button is enabled while a file is
+selected; the shell's FileChooser portal enables it for a save once the name
+is not empty (a browser download names the file) and always for a folder. Keys: arrows, Page Up/Down,
 Home/End, type-ahead, Backspace or Alt+Up for the parent, Ctrl+H for hidden
 files, Escape to cancel. A PNG that does not decode cannot be chosen. Folders
 are read once on entry and not watched, so an open chooser makes no wakeups;

@@ -353,6 +353,13 @@ impl<Msg> Node<Msg> {
         self
     }
 
+    /// `msg` on a primary-button press, before any click or drag. With
+    /// [`Self::on_pointer_drag`] this says which item a drag started on.
+    pub fn on_press(mut self, msg: Msg) -> Self {
+        self.interaction_mut().press = Some(msg);
+        self
+    }
+
     /// Primary-button press delivering node-local logical coordinates.
     pub fn on_pointer_down(mut self, f: fn(Point) -> Msg) -> Self {
         self.interaction_mut().pointer_down = Some(f);
@@ -1747,6 +1754,13 @@ impl<Msg> Tree<Msg> {
             0.0
         };
         Some(drag(fraction))
+    }
+
+    pub fn press_msg(&self, id: WidgetId) -> Option<Msg>
+    where
+        Msg: Clone,
+    {
+        self.interaction_of(id)?.press
     }
 
     pub fn pointer_down_msg(&self, id: WidgetId, point: Point) -> Option<Msg>

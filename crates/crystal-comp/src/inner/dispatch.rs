@@ -19,12 +19,12 @@ use super::{
     PositionerState, RoutedInput, SECRET_CLIPBOARD_LIFETIME, SecurityContext, SelectionDescriptor,
     SurfaceKind, SurfaceRole, SurfaceSnapshot, TITLEBAR_ICON_PIXELS, TOPLEVEL_ICON_PIXELS,
     WindowIcon, announce_globals, begin_resize, cancel_drag, capture_wire, close_view,
-    color_management, commit_surface, configure_window, content_rect, discard_feedback,
-    dispatch_a11y_consumer, dispatch_a11y_provider, ensure_new_id, follow_anchors, frame_of,
-    input_method, integer_output_scale, is_terminal_app_id, may_set_selection, next_serial,
-    object_interface, open_overview, open_switcher, peer_view, popup_bounds, popup_geometry,
-    presentation_hints, protocol, protocol_error, queue_input, read_buffer_rows, read_new_id,
-    retire_dmabuf, run_security_context_listener, send_output, set_keyboard_focus,
+    color_management, commit_surface, configure_window, content_rect, ctrl_held, discard_feedback,
+    dispatch_a11y_consumer, dispatch_a11y_provider, dnd_action, ensure_new_id, follow_anchors,
+    frame_of, input_method, integer_output_scale, is_terminal_app_id, may_set_selection,
+    next_serial, object_interface, open_overview, open_switcher, peer_view, popup_bounds,
+    popup_geometry, presentation_hints, protocol, protocol_error, queue_input, read_buffer_rows,
+    read_new_id, retire_dmabuf, run_security_context_listener, send_output, set_keyboard_focus,
     set_keyboard_grab, spawn_clipboard_capture, sync_surfaces_into_wm,
     sync_wm_to_surfaces_and_configure, truncate_utf8, union_damage, unpack_size,
     update_pointer_focus, with_a11y, xdg_role_surface,
@@ -2047,6 +2047,18 @@ pub(super) fn dispatch(
                         return Err(protocol_error("drag icon already has a role"));
                     }
                     *role = Some(SurfaceRole::DragIcon);
+                    // An icon committed before the drag started was mapped
+                    // without a role. It is an overlay at the pointer now,
+                    // never a window or a drop target.
+                    let mut surfaces = context.shared.locked();
+                    if let Some(snapshot) = surfaces.iter_mut().find(|snapshot| {
+                        snapshot.client_id == context.client_id && snapshot.surface_id == icon
+                    }) {
+                        let input = context.input.locked();
+                        snapshot.kind = SurfaceKind::Overlay;
+                        snapshot.x = input.pointer_x as i32;
+                        snapshot.y = input.pointer_y as i32;
+                    }
                 }
                 let descriptor = if source == 0 {
                     None
@@ -2100,6 +2112,7 @@ pub(super) fn dispatch(
                     target: None,
                     dropped: false,
                     toplevel: attached_toplevel,
+                    copy: ctrl_held(context.input.locked().depressed_modifiers),
                 });
                 context.last_pointer_button_serial = None;
             }
@@ -2261,6 +2274,8 @@ pub(super) fn dispatch(
             drag,
             accepted,
             source_actions,
+            target_actions,
+            preferred_action,
             chosen_action,
             dropped,
             finished,
@@ -2374,12 +2389,15 @@ pub(super) fn dispatch(
                 {
                     return Err(protocol_error("invalid data offer actions"));
                 }
-                let intersection = actions & *source_actions;
-                let action = if preferred & intersection != 0 {
-                    preferred
-                } else {
-                    intersection.isolate_lowest_one()
-                };
+                *target_actions = actions;
+                *preferred_action = preferred;
+                let copy = context
+                    .clipboard
+                    .locked()
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.copy);
+                let action = dnd_action(*source_actions, actions, preferred, copy);
                 if action != *chosen_action {
                     *chosen_action = action;
                     connection.send(message.sender_id, 2, Arguments::new().uint(action))?;
