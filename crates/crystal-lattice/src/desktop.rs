@@ -13,7 +13,13 @@ use crystal_ui::{
     tree::Node,
     widgets::{AppLogoView, Icon, Label, MenuAnchor, MenuState, folder_icon_with_halo},
 };
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 const ROLE_DESKTOP: u32 = 1;
 const SET_LAYOUT_MODE: u16 = 13;
@@ -27,6 +33,10 @@ const PHONE_APP: u32 = 1;
 const MAX_PLACEMENTS: usize = 1024;
 const TASKBAR_CLEARANCE: f32 = 56.0;
 const DRAG_THRESHOLD: f32 = 6.0;
+/// First line of the saved desktop layout.
+const LAYOUT_HEADER: &str = "crystal-desktop-layout 1";
+/// Left edge of the icon grid.
+const GRID_LEFT: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum IconSize {
@@ -124,7 +134,14 @@ pub(super) struct Desktop {
     pub(super) layout: u32,
     phone: u32,
     output: (u32, u32),
+    /// Free placements (Snap to grid off), saved across restarts.
     positions: HashMap<PathBuf, Point>,
+    /// The custom icon order, used while `custom` is set.
+    order: Vec<PathBuf>,
+    /// Whether icons follow `order` instead of Sort by.
+    pub(super) custom: bool,
+    /// Where `positions`, `order`, and `custom` are saved (`None` in tests).
+    layout_file: Option<PathBuf>,
     selection: Vec<PathBuf>,
     gesture: Option<Gesture>,
     wayland_drag: Option<IconDrag>,
@@ -151,6 +168,9 @@ impl Desktop {
             phone: 0,
             output: (1, 1),
             positions: HashMap::new(),
+            order: Vec::new(),
+            custom: false,
+            layout_file: (!deterministic).then(layout_path).flatten(),
             selection: Vec::new(),
             gesture: None,
             wayland_drag: None,
@@ -162,7 +182,7 @@ impl Desktop {
     }
 
     #[cfg(test)]
-    fn for_test(output: (u32, u32)) -> Self {
+    pub(super) fn for_test(output: (u32, u32)) -> Self {
         Self {
             size: IconSize::Medium,
             shown: true,
@@ -170,6 +190,9 @@ impl Desktop {
             phone: 0,
             output,
             positions: HashMap::new(),
+            order: Vec::new(),
+            custom: false,
+            layout_file: None,
             selection: Vec::new(),
             gesture: None,
             wayland_drag: None,
@@ -184,6 +207,238 @@ impl Desktop {
         self.wayland_drag = None;
         self.gesture = None;
     }
+
+    /// Reads the saved order and placements of the icons in `dir`.
+    pub(super) fn load_layout(&mut self, dir: &Path) {
+        let Some(text) = self
+            .layout_file
+            .as_ref()
+            .and_then(|file| fs::read_to_string(file).ok())
+        else {
+            return;
+        };
+        let saved = SavedLayout::parse(&text);
+        self.custom = saved.custom;
+        self.order = saved
+            .order
+            .iter()
+            .take(MAX_PLACEMENTS)
+            .map(|name| dir.join(name))
+            .collect();
+        self.positions = saved
+            .positions
+            .iter()
+            .take(MAX_PLACEMENTS)
+            .map(|(name, at)| (dir.join(name), *at))
+            .collect();
+    }
+
+    /// Saves the order and placements, dropping files that are gone.
+    fn save_layout(&self) {
+        let Some(file) = &self.layout_file else {
+            return;
+        };
+        let name = |path: &PathBuf| {
+            fs::symlink_metadata(path).ok()?;
+            let name = path.file_name()?.to_str()?;
+            (!name.contains('\n')).then(|| name.to_owned())
+        };
+        let mut positions: Vec<(String, Point)> = self
+            .positions
+            .iter()
+            .filter_map(|(path, at)| Some((name(path)?, *at)))
+            .collect();
+        positions.sort_by(|a, b| a.0.cmp(&b.0));
+        let saved = SavedLayout {
+            custom: self.custom,
+            order: self.order.iter().filter_map(name).collect(),
+            positions,
+        };
+        let result = (|| {
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let temporary = file.with_extension("tmp");
+            fs::write(&temporary, saved.format())?;
+            fs::rename(&temporary, file)
+        })();
+        if let Err(error) = result {
+            eprintln!("crystal-lattice: cannot save the desktop layout: {error}");
+        }
+    }
+
+    /// Turns the custom order on or off, keeping the saved order.
+    pub(super) fn set_custom(&mut self, custom: bool) {
+        let custom = custom && !self.order.is_empty();
+        if self.custom != custom {
+            self.custom = custom;
+            self.save_layout();
+        }
+    }
+
+    /// Whether there is a custom order to return to.
+    pub(super) fn has_order(&self) -> bool {
+        !self.order.is_empty()
+    }
+
+    /// Top edge and rows of the icon grid.
+    fn grid(&self) -> (f32, usize) {
+        let size = self.size.cell();
+        let top = if self.phone == 0 { 8.0 } else { 44.0 };
+        let rows = ((self.output.1 as f32 - top - 64.0) / size)
+            .floor()
+            .max(1.0) as usize;
+        (top, rows)
+    }
+
+    /// The grid slot under `point`, counting Trash as slot 0.
+    fn slot_at(&self, point: Point) -> usize {
+        let size = self.size.cell();
+        let (top, rows) = self.grid();
+        let column = ((point.x - GRID_LEFT) / size).floor().max(0.0) as usize;
+        let row = ((point.y - top) / size)
+            .floor()
+            .clamp(0.0, (rows - 1) as f32) as usize;
+        column * rows + row
+    }
+
+    /// Whether the grid shows an icon at `slot` (Trash is slot 0) other
+    /// than `moving`: an icon in the order that was not placed freely.
+    fn grid_icon_at(&self, files: &[super::Entry], slot: usize, moving: &[PathBuf]) -> bool {
+        let Some(index) = slot.checked_sub(1) else {
+            return true;
+        };
+        ordered(self, files).get(index).is_some_and(|entry| {
+            !moving.contains(&entry.path) && !self.positions.contains_key(&entry.path)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn placed(&self, path: &Path) -> bool {
+        self.positions.contains_key(path)
+    }
+
+    /// Whether `path` sits in the grid (not placed freely).
+    pub(super) fn in_grid(&self, path: &Path, snap: bool) -> bool {
+        snap || !self.positions.contains_key(path)
+    }
+
+    /// Moves `paths` so the first lands at `index` among the files (Trash
+    /// not counted), and switches to the custom order. Whether it changed.
+    fn move_to(&mut self, files: &[super::Entry], paths: &[PathBuf], index: usize) -> bool {
+        let mut order: Vec<PathBuf> = ordered(self, files)
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let moving: Vec<PathBuf> = order
+            .iter()
+            .filter(|path| paths.contains(path))
+            .cloned()
+            .collect();
+        if moving.is_empty() {
+            return false;
+        }
+        order.retain(|path| !paths.contains(path));
+        let at = index.min(order.len());
+        order.splice(at..at, moving);
+        order.truncate(MAX_PLACEMENTS);
+        if self.custom && order == self.order {
+            return false;
+        }
+        self.order = order;
+        self.custom = true;
+        true
+    }
+}
+
+/// `$XDG_STATE_HOME/crystal/desktop-layout` (default `~/.local/state`).
+fn layout_path() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    Some(state.join("crystal/desktop-layout"))
+}
+
+/// The saved desktop layout: a header line, then `custom 0|1`, one
+/// `order\t<name>` line per icon in order, and one `at\t<x>\t<y>\t<name>`
+/// line per placed icon. Names are file names in the desktop folder.
+#[derive(Debug, Default, PartialEq)]
+struct SavedLayout {
+    custom: bool,
+    order: Vec<String>,
+    positions: Vec<(String, Point)>,
+}
+
+impl SavedLayout {
+    fn parse(text: &str) -> Self {
+        let mut saved = Self::default();
+        let mut lines = text.lines();
+        if lines.next() != Some(LAYOUT_HEADER) {
+            return saved;
+        }
+        for line in lines {
+            let mut fields = line.splitn(4, '\t');
+            match fields.next() {
+                Some("custom 1") => saved.custom = true,
+                Some("order") => {
+                    if let Some(name) = line.strip_prefix("order\t")
+                        && valid_name(name)
+                    {
+                        saved.order.push(name.to_owned());
+                    }
+                }
+                Some("at") => {
+                    let x = fields.next().and_then(|v| v.parse::<f32>().ok());
+                    let y = fields.next().and_then(|v| v.parse::<f32>().ok());
+                    if let (Some(x), Some(y), Some(name)) = (x, y, fields.next())
+                        && x.is_finite()
+                        && y.is_finite()
+                        && valid_name(name)
+                    {
+                        saved.positions.push((name.to_owned(), Point::new(x, y)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        saved
+    }
+
+    fn format(&self) -> String {
+        let mut text = format!(
+            "{LAYOUT_HEADER}\ncustom {}\n",
+            if self.custom { 1 } else { 0 }
+        );
+        for name in &self.order {
+            text.push_str(&format!("order\t{name}\n"));
+        }
+        for (name, at) in &self.positions {
+            text.push_str(&format!("at\t{}\t{}\t{name}\n", at.x, at.y));
+        }
+        text
+    }
+}
+
+/// A plain file name: never a path out of the desktop folder.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+/// The desktop's files in display order: the custom order when it is on
+/// (files it does not list follow, as sorted), else as sorted.
+fn ordered<'a>(desk: &Desktop, files: &'a [super::Entry]) -> Vec<&'a super::Entry> {
+    let mut list: Vec<&super::Entry> = files.iter().collect();
+    if desk.custom && !desk.order.is_empty() {
+        let rank: HashMap<&PathBuf, usize> = desk
+            .order
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (path, index))
+            .collect();
+        list.sort_by_key(|entry| rank.get(&entry.path).copied().unwrap_or(usize::MAX));
+    }
+    list
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +451,10 @@ pub(super) enum Action {
     Start(Point),
     Drag(Point),
     End(Point),
+    /// Moves an icon one slot earlier (`-1`) or later (`1`) in the order.
+    Step(PathBuf, i32),
+    /// Uses the saved custom order instead of Sort by.
+    Custom,
 }
 
 pub(super) fn run(app: Lattice) -> io::Result<()> {
@@ -317,7 +576,8 @@ impl Lattice {
             }
             Action::Start(point) => {
                 let point = cx.pointer().unwrap_or(point);
-                let item = items(desk, &self.entries, &self.trash)
+                let snap = self.config.current().desktop_snap_to_grid;
+                let item = items(desk, &self.entries, &self.trash, snap)
                     .into_iter()
                     .find(|item| inside(point, item.at, item.size))
                     .and_then(|item| (!item.shortcut).then_some(item.path));
@@ -336,6 +596,22 @@ impl Lattice {
             }
             Action::Drag(point) => self.move_gesture(cx.pointer().unwrap_or(point), false, cx),
             Action::End(point) => self.move_gesture(cx.pointer().unwrap_or(point), true, cx),
+            Action::Step(path, step) => {
+                desk.positions.remove(&path);
+                let Some(index) = ordered(desk, &self.entries)
+                    .iter()
+                    .position(|entry| entry.path == path)
+                else {
+                    return Ok(());
+                };
+                let Some(index) = index.checked_add_signed(step as isize) else {
+                    return Ok(());
+                };
+                if desk.move_to(&self.entries, &[path], index) {
+                    desk.save_layout();
+                }
+            }
+            Action::Custom => desk.set_custom(true),
         }
         Ok(())
     }
@@ -356,8 +632,42 @@ impl Lattice {
         let desktop_dir = self.path().to_path_buf();
         let is_copy = action == dnd::action::COPY;
         let mut needs_reload = false;
+        let mut layout_changed = false;
+        let mut arrived = Vec::new();
+        // A drop on the grid (always with Snap to grid, else on a cell that
+        // shows a grid icon) moves the dragged icons to that slot and the
+        // rest shift. A drop on empty space places them freely.
+        let mut regrid = false;
+        let mut arrive_in_grid = snap_grid;
+        if let Some(desk) = self.desktop.as_mut() {
+            let moved: Vec<PathBuf> = paths
+                .iter()
+                .filter(|src| !is_copy && src.parent() == Some(desktop_dir.as_path()))
+                .cloned()
+                .collect();
+            let center = match &wayland_drag {
+                Some(drag) if moved.contains(&drag.path) => Point::new(
+                    drag.item_at.x + (point.x - drag.origin.x) + cell_size * 0.5,
+                    drag.item_at.y + (point.y - drag.origin.y) + cell_size * 0.5,
+                ),
+                _ => point,
+            };
+            let slot = desk.slot_at(center);
+            if !moved.is_empty() && (snap_grid || desk.grid_icon_at(&self.entries, slot, &moved))
+            {
+                regrid = true;
+                for path in &moved {
+                    layout_changed |= desk.positions.remove(path).is_some();
+                }
+                layout_changed |= desk.move_to(&self.entries, &moved, slot.saturating_sub(1));
+            }
+            arrive_in_grid |= desk.grid_icon_at(&self.entries, desk.slot_at(point), &[]);
+        }
         for (idx, src) in paths.iter().enumerate() {
             if !is_copy && src.parent() == Some(desktop_dir.as_path()) {
+                if regrid {
+                    continue;
+                }
                 let raw = if let Some(ref drag) = wayland_drag
                     && &drag.path == src
                 {
@@ -376,6 +686,7 @@ impl Lattice {
                 {
                     desk.positions
                         .insert(src.clone(), place_at(raw, cell_size, output, snap_grid));
+                    layout_changed = true;
                 }
                 continue;
             }
@@ -396,16 +707,29 @@ impl Lattice {
                 point.x - cell_size * 0.5,
                 point.y - cell_size * 0.5 + idx as f32 * cell_size,
             );
-            if let Some(desk) = self.desktop.as_mut()
+            if arrive_in_grid {
+                arrived.push(dest);
+            } else if let Some(desk) = self.desktop.as_mut()
                 && desk.positions.len() < MAX_PLACEMENTS
             {
                 desk.positions
                     .insert(dest, place_at(raw, cell_size, output, snap_grid));
+                layout_changed = true;
             }
             needs_reload = true;
         }
         if needs_reload {
             self.reload()?;
+        }
+        // New icons land in the ordered grid where they were dropped.
+        if let Some(desk) = self.desktop.as_mut()
+            && !arrived.is_empty()
+        {
+            let slot = desk.slot_at(point).saturating_sub(1);
+            layout_changed |= desk.move_to(&self.entries, &arrived, slot);
+        }
+        if layout_changed && let Some(desk) = &self.desktop {
+            desk.save_layout();
         }
         Ok(())
     }
@@ -414,7 +738,8 @@ impl Lattice {
         let Some(desk) = self.desktop.as_mut() else {
             return;
         };
-        let items = items(desk, &self.entries, &self.trash);
+        let snap = self.config.current().desktop_snap_to_grid;
+        let items = items(desk, &self.entries, &self.trash, snap);
         let Some(gesture) = desk.gesture.as_mut() else {
             return;
         };
@@ -467,17 +792,28 @@ impl Lattice {
         }
         if done {
             if moved
-                && let Some(path) = gesture.item.as_ref()
-                && (desk.positions.len() < MAX_PLACEMENTS || desk.positions.contains_key(path))
-                && let Some(found) = items.iter().find(|item| &item.path == path)
+                && let Some(path) = gesture.item.clone()
+                && let Some(found) = items.iter().find(|item| item.path == path)
             {
-                let placed = place_at(
-                    Point::new(found.at.x + dx, found.at.y + dy),
-                    found.size,
-                    desk.output,
-                    self.config.current().desktop_snap_to_grid,
-                );
-                desk.positions.insert(path.clone(), placed);
+                let at = Point::new(found.at.x + dx, found.at.y + dy);
+                let center = Point::new(at.x + found.size * 0.5, at.y + found.size * 0.5);
+                let slot = desk.slot_at(center);
+                let moving = [path.clone()];
+                let changed = if snap || desk.grid_icon_at(&self.entries, slot, &moving) {
+                    let freed = desk.positions.remove(&path).is_some();
+                    desk.move_to(&self.entries, &moving, slot.saturating_sub(1)) || freed
+                } else if desk.positions.len() < MAX_PLACEMENTS
+                    || desk.positions.contains_key(&path)
+                {
+                    let placed = place_at(at, found.size, desk.output, false);
+                    desk.positions.insert(path, placed);
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    desk.save_layout();
+                }
             }
             desk.gesture = None;
         }
@@ -546,7 +882,8 @@ impl Lattice {
         }
         let mut layers = vec![background];
         if desk.shown {
-            for item in items(desk, &self.entries, &self.trash) {
+            let snap = self.config.current().desktop_snap_to_grid;
+            for item in items(desk, &self.entries, &self.trash, snap) {
                 let path = item.path;
                 let name = item.name;
                 let glyph = item.glyph;
@@ -671,6 +1008,14 @@ impl Lattice {
             .fill_height()
     }
 
+    /// Where `path` sits among the desktop's files, and how many there are.
+    pub(super) fn desktop_slot(&self, path: &Path) -> Option<(usize, usize)> {
+        let desk = self.desktop.as_ref()?;
+        let files = ordered(desk, &self.entries);
+        let index = files.iter().position(|entry| entry.path == path)?;
+        Some((index, files.len()))
+    }
+
     pub(super) fn desktop_program_logo(&self, path: &std::path::Path) -> Option<AppLogo> {
         self.desktop
             .as_ref()?
@@ -719,15 +1064,19 @@ fn display_name(name: &str, is_program: bool) -> String {
     name.to_owned()
 }
 
-fn items(desk: &Desktop, files: &[super::Entry], trash: &std::path::Path) -> Vec<DesktopItem> {
+/// The icons, Trash first. With `snap` they fill the grid in order;
+/// without it, placed icons stay where they were dropped.
+fn items(
+    desk: &Desktop,
+    files: &[super::Entry],
+    trash: &std::path::Path,
+    snap: bool,
+) -> Vec<DesktopItem> {
     let size = desk.size.cell();
-    let top = if desk.phone == 0 { 8.0 } else { 44.0 };
-    let rows = ((desk.output.1 as f32 - top - 64.0) / size)
-        .floor()
-        .max(1.0) as usize;
+    let (top, rows) = desk.grid();
     let cols = ((desk.output.0 as f32 - 16.0) / size).floor().max(1.0) as usize;
     std::iter::once((trash.to_path_buf(), "Trash".into(), I::TrashCan, None, true))
-        .chain(files.iter().take(rows * cols).map(|e| {
+        .chain(ordered(desk, files).into_iter().take(rows * cols).map(|e| {
             let program = (!e.directory).then(|| desk.programs.get(&e.path)).flatten();
             let is_program = program.is_some_and(|info| info.is_program);
             let name = display_name(&e.name, is_program);
@@ -742,12 +1091,17 @@ fn items(desk: &Desktop, files: &[super::Entry], trash: &std::path::Path) -> Vec
         .take(rows * cols)
         .enumerate()
         .map(|(i, (path, name, glyph, logo, shortcut))| {
-            let point = desk.positions.get(&path).copied().unwrap_or_else(|| {
+            let flow = || {
                 Point::new(
-                    8.0 + (i / rows) as f32 * size,
+                    GRID_LEFT + (i / rows) as f32 * size,
                     top + (i % rows) as f32 * size,
                 )
-            });
+            };
+            let point = if snap {
+                flow()
+            } else {
+                desk.positions.get(&path).copied().unwrap_or_else(flow)
+            };
             DesktopItem {
                 path,
                 name,
@@ -784,7 +1138,7 @@ mod tests {
     fn desktop_shows_only_trash_and_desktop_directory_entries() {
         let desk = Desktop::for_test((1280, 720));
         let trash = PathBuf::from("/home/user/.local/share/Trash/files");
-        let empty = items(&desk, &[], &trash);
+        let empty = items(&desk, &[], &trash, false);
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].path, trash);
         assert_eq!(empty[0].name, "Trash");
@@ -806,7 +1160,7 @@ mod tests {
                 modified: UNIX_EPOCH,
             },
         ];
-        let listed = items(&desk, &entries, &trash);
+        let listed = items(&desk, &entries, &trash, false);
         let names: Vec<_> = listed.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, ["Trash", "Screenshots", "todo.txt"]);
         assert!(listed[0].shortcut);
@@ -859,7 +1213,7 @@ mod tests {
                 modified: UNIX_EPOCH,
             },
         ];
-        let listed = items(&desk, &entries, &trash);
+        let listed = items(&desk, &entries, &trash, false);
         assert_eq!(listed[1].name, "Obsidian.v1");
         assert_eq!(listed[1].logo, Some(logo));
         assert_eq!(listed[2].name, "notes.txt");
@@ -889,6 +1243,106 @@ mod tests {
         assert_eq!(
             grid.side_for_rect(Point::new(960.0, 8.0), 96.0, output),
             Some(Side::Bright)
+        );
+    }
+
+    fn entry(dir: &Path, name: &str) -> super::super::Entry {
+        super::super::Entry {
+            name: name.into(),
+            path: dir.join(name),
+            directory: false,
+            size: 1,
+            modified: UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn snapped_icons_reorder_and_free_ones_keep_their_place() {
+        let dir =
+            std::env::temp_dir().join(format!("lattice-desktop-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|name| {
+                fs::write(dir.join(name), "").unwrap();
+                entry(&dir, name)
+            })
+            .collect();
+        let trash = PathBuf::from("/trash");
+        let mut desk = Desktop::for_test((1280, 720));
+        desk.layout_file = Some(dir.join("state/desktop-layout"));
+        let names = |desk: &Desktop, snap: bool| -> Vec<String> {
+            items(desk, &files, &trash, snap)
+                .into_iter()
+                .skip(1)
+                .map(|item| item.name)
+                .collect()
+        };
+        assert_eq!(names(&desk, true), ["a", "b", "c", "d"]);
+
+        // Dropping "a" on the third file's cell puts it there; the rest shift.
+        let size = desk.size.cell();
+        let third = items(&desk, &files, &trash, true)[3].at;
+        let slot = desk.slot_at(Point::new(third.x + size * 0.5, third.y + size * 0.5));
+        assert_eq!(slot, 3);
+        assert!(desk.move_to(&files, &[dir.join("a")], slot - 1));
+        assert!(desk.custom);
+        assert_eq!(names(&desk, true), ["b", "c", "a", "d"]);
+        // Snapped icons ignore free placements.
+        desk.positions
+            .insert(dir.join("d"), Point::new(600.0, 300.0));
+        assert_eq!(items(&desk, &files, &trash, true)[4].at.x, GRID_LEFT);
+        assert_eq!(
+            items(&desk, &files, &trash, false)[4].at,
+            Point::new(600.0, 300.0)
+        );
+        // Moving to where it already is changes nothing.
+        assert!(!desk.move_to(&files, &[dir.join("a")], 2));
+        // Files the order does not list follow it, as sorted.
+        let mut more = files.clone();
+        more.insert(0, entry(&dir, "0-new"));
+        assert_eq!(
+            ordered(&desk, &more)
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c", "a", "d", "0-new"]
+        );
+
+        // Both survive a restart.
+        desk.save_layout();
+        let mut restarted = Desktop::for_test((1280, 720));
+        restarted.layout_file = desk.layout_file.clone();
+        restarted.load_layout(&dir);
+        assert!(restarted.custom);
+        assert_eq!(restarted.order, desk.order);
+        assert_eq!(restarted.positions, desk.positions);
+        // Sort by turns the custom order off but keeps it.
+        restarted.set_custom(false);
+        assert_eq!(names(&restarted, true), ["a", "b", "c", "d"]);
+        restarted.set_custom(true);
+        assert_eq!(names(&restarted, true), ["b", "c", "a", "d"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_layout_rejects_paths_and_bad_numbers() {
+        let text = format!(
+            "{LAYOUT_HEADER}\ncustom 1\norder\tnotes\ttab.txt\norder\t../escape\n\
+             order\t..\nat\t10\t20\tphoto.png\nat\tNaN\t1\tbad\nat\t1\t2\tsub/dir\n"
+        );
+        let saved = SavedLayout::parse(&text);
+        assert!(saved.custom);
+        assert_eq!(saved.order, ["notes\ttab.txt"]);
+        assert_eq!(
+            saved.positions,
+            [("photo.png".to_owned(), Point::new(10.0, 20.0))]
+        );
+        assert_eq!(SavedLayout::parse(&saved.format()), saved);
+        assert_eq!(
+            SavedLayout::parse("other\ncustom 1\n"),
+            SavedLayout::default()
         );
     }
 

@@ -456,7 +456,13 @@ choices don't block it.
     its windows. In floating mode, clicking an app with one focused window
     minimizes it.
   - Middle-click opens a new window. Right-click opens a menu with "New
-    window", "Pin to taskbar" or "Unpin from taskbar", and "Close window".
+    window", "Pin to taskbar" or "Unpin from taskbar", "Move left" and
+    "Move right" (pins only, where there is room), and "Close window".
+  - Reorder: drag a pinned app along the taskbar (past 8px it is a drag,
+    not a click). It shows in its new slot while dragged and is saved to
+    `taskbar_pins` on release; hidden pins keep their places. Running apps
+    that are not pinned cannot be dragged. On phones the long-press menu
+    moves pins instead.
 - **Reading indicator** (right group, first): while the screen reader or
   the agent reads windows, a non-interactive cell shows the
   universal-access figure (screen reader) and an eye (agent), 14px in

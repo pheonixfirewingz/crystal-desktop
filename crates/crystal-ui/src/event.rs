@@ -721,6 +721,7 @@ impl InputState {
                     self.set_focused(tree, Some(target), false);
                 }
                 if button == PointerButton::Left {
+                    messages.extend(tree.press_msg(target));
                     messages.extend(tree.pointer_down_msg(target, pos));
                 }
                 if button == PointerButton::Left && tree.is_draggable(target) {
