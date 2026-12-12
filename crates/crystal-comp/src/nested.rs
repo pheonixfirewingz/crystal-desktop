@@ -66,6 +66,9 @@ pub struct NestedBackend {
     log_host_pings: bool,
     damage_history: VecDeque<(u64, Vec<Rect>)>,
     last_buffer_age: u32,
+    /// The host pointer's last position, to report motion as
+    /// [`InputEvent::PointerDelta`] too.
+    host_pointer: (f64, f64),
 }
 
 impl Drop for NestedBackend {
@@ -270,6 +273,7 @@ impl NestedBackend {
             log_host_pings: false,
             damage_history: VecDeque::new(),
             last_buffer_age: 0,
+            host_pointer: (0.0, 0.0),
         };
         while !backend.configured {
             let message = backend.connection.receive()?;
@@ -481,14 +485,22 @@ impl NestedBackend {
                         0,
                         Arguments::new().uint(serial).object(0).int(0).int(0),
                     )?;
+                    self.host_pointer = (x, y);
                     self.events.push_back(InputEvent::PointerMotion { x, y });
                 }
                 2 => {
                     let _time = reader.uint()?;
-                    self.events.push_back(InputEvent::PointerMotion {
-                        x: fixed(reader.int()?),
-                        y: fixed(reader.int()?),
+                    let x = fixed(reader.int()?);
+                    let y = fixed(reader.int()?);
+                    let (dx, dy) = (x - self.host_pointer.0, y - self.host_pointer.1);
+                    self.host_pointer = (x, y);
+                    self.events.push_back(InputEvent::PointerDelta {
+                        dx,
+                        dy,
+                        unaccel_dx: dx,
+                        unaccel_dy: dy,
                     });
+                    self.events.push_back(InputEvent::PointerMotion { x, y });
                 }
                 3 => {
                     let _serial = reader.uint()?;

@@ -1196,6 +1196,26 @@ pub(super) fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f6
         hub.pointer_focus = focus;
     }
 }
+/// Whether `client` may hold the pointer locked or confined: it has the
+/// keyboard and no shell panel, switcher, or overview is open.
+pub(super) fn pointer_lock_allowed(hub: &InputHub, client: u64) -> bool {
+    hub.keyboard_focus.is_some_and(|(focus, _)| focus == client)
+        && hub.active_panel.is_none()
+        && hub.switcher.is_none()
+        && hub.alt_tab.is_none()
+        && hub.overview.is_none()
+}
+
+/// Ends a pointer lock its client may no longer hold, telling the client.
+pub(super) fn release_stale_pointer_lock(hub: &mut InputHub) {
+    if let Some((client, surface)) = hub.pointer_lock
+        && !pointer_lock_allowed(hub, client)
+    {
+        hub.pointer_lock = None;
+        queue_input(hub, client, RoutedInput::PointerUnconstrain { surface });
+    }
+}
+
 pub(super) fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) {
     // A window with a modal dialog open hands the keyboard to the dialog.
     let focus = focus.map(|id| hub.wm.modal_target(id));

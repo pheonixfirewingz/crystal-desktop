@@ -3664,6 +3664,16 @@ pub enum InputEvent {
         x: f64,
         y: f64,
     },
+    /// How far the pointing device moved, before the pointer was clamped to
+    /// the output: `(dx, dy)` with pointer speed applied, `unaccel` without.
+    /// Sent with each move, and alone while the pointer is locked
+    /// ([`Backend::set_pointer_locked`]). Feeds `zwp_relative_pointer_v1`.
+    PointerDelta {
+        dx: f64,
+        dy: f64,
+        unaccel_dx: f64,
+        unaccel_dy: f64,
+    },
     PointerButton {
         button: u32,
         pressed: bool,
@@ -3888,6 +3898,10 @@ pub trait Backend {
     }
     /// Moves the cursor plane so its hotspot lies at `(x, y)`.
     fn move_cursor(&mut self, _x: i32, _y: i32) {}
+    /// A client locked the pointer (`zwp_locked_pointer_v1`): the pointer
+    /// stays where it is and device motion arrives only as
+    /// [`InputEvent::PointerDelta`]. Backends fed by a host ignore it.
+    fn set_pointer_locked(&mut self, _locked: bool) {}
     /// The device (`dev_t`) and (fourcc, modifier) pairs of client dma-bufs
     /// the painter can draw, while it can. `None`: clients use SHM.
     fn client_buffer_formats(&self) -> Option<(u64, &[(u32, u64)])> {
