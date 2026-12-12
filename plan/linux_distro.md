@@ -240,4 +240,7 @@ session.
   ACTION`; Polkit matches `org.crystal.admin.policy`, the shell's agent
   asks for an administrator, and the helper checks every argument.
 - The daemon sleeps in `poll`. Its only timer is the restart back-off for a
-  login screen that keeps crashing.
+  login screen that keeps crashing or does not start.
+- Installing an update does not restart the daemon: it starts its workers
+  and the login screen from the path it was started from, so logging out
+  shows the new login screen.

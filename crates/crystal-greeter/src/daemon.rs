@@ -89,6 +89,10 @@ struct Client {
 
 pub struct Daemon {
     config: Config,
+    /// This program's path, read once at startup: after an update replaces
+    /// the file, Linux reports the running one as `… (deleted)`, which
+    /// cannot be started.
+    exe: PathBuf,
     state: State,
     listener: UnixListener,
     greeter_uid: u32,
@@ -129,6 +133,7 @@ impl Daemon {
         listener.set_nonblocking(true)?;
         Ok(Self {
             config,
+            exe: std::env::current_exe()?,
             state: State::load(),
             listener,
             greeter_uid: greeter.uid,
@@ -152,22 +157,15 @@ impl Daemon {
 
     fn crystal_home(&self) -> PathBuf {
         self.config.crystal_home.clone().unwrap_or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("/usr/lib/crystal"))
+            self.exe
+                .parent()
+                .map_or_else(|| PathBuf::from("/usr/lib/crystal"), Path::to_path_buf)
         })
-    }
-
-    fn worker_exe(&self) -> PathBuf {
-        std::env::current_exe()
-            .ok()
-            .unwrap_or_else(|| self.crystal_home().join("crystal-greeter"))
     }
 
     fn spawn_worker(&self) -> io::Result<(Child, OwnedFd, UnixStream)> {
         let (parent, child_end) = UnixStream::pair()?;
-        let mut command = std::process::Command::new(self.worker_exe());
+        let mut command = std::process::Command::new(&self.exe);
         command.arg("--worker");
         let child = crystal_sys::process::spawn_with_fd(
             &mut command,
@@ -353,6 +351,7 @@ impl Daemon {
         match reply {
             Ok(Some(fields)) if fields.first().map(String::as_str) == Some("started") => {
                 log(format_args!("login screen on VT {vt}"));
+                self.restart_at = None;
                 self.greeter = Some(Greeter {
                     vt,
                     child,
@@ -381,6 +380,22 @@ impl Daemon {
                 Err(error)
             }
         }
+    }
+
+    /// Starts the login screen, trying again later if it does not start:
+    /// nothing else would bring back a seat with no session on it.
+    fn open_greeter(&mut self, vt: u16, back_to: Option<u16>) {
+        if let Err(error) = self.start_greeter(vt, back_to) {
+            log(format_args!("cannot open the login screen: {error}"));
+            self.schedule_greeter(vt, back_to);
+        }
+    }
+
+    /// Starts the login screen after the next restart back-off.
+    fn schedule_greeter(&mut self, vt: u16, back_to: Option<u16>) {
+        let delay = RESTART_DELAYS[self.restarts.min(RESTART_DELAYS.len() - 1)];
+        self.restarts += 1;
+        self.restart_at = Some((Instant::now() + Duration::from_secs(delay), vt, back_to));
     }
 
     fn stop_greeter(&mut self) {
@@ -903,7 +918,7 @@ impl Daemon {
                     "cannot start {}'s session: {error}",
                     login.user
                 ));
-                let _ = self.start_greeter(vt, None);
+                self.open_greeter(vt, None);
             }
         }
     }
@@ -973,9 +988,7 @@ impl Daemon {
             self.remove_staged_wallpaper();
             self.remove_staged_avatars();
             log("the login screen exited");
-            let delay = RESTART_DELAYS[self.restarts.min(RESTART_DELAYS.len() - 1)];
-            self.restarts += 1;
-            self.restart_at = Some((Instant::now() + Duration::from_secs(delay), vt, back_to));
+            self.schedule_greeter(vt, back_to);
         }
         // In-flight login worker exited unexpectedly.
         if let Some(login) = &mut self.login
@@ -1006,11 +1019,7 @@ impl Daemon {
                 Some(greeter) => {
                     let _ = session::activate_vt(greeter.vt);
                 }
-                None => {
-                    if let Err(error) = self.start_greeter(vt, None) {
-                        log(format_args!("cannot open the login screen: {error}"));
-                    }
-                }
+                None => self.open_greeter(vt, None),
             }
         }
         self.power
@@ -1067,11 +1076,8 @@ impl Daemon {
                 && Instant::now() >= at
             {
                 self.restart_at = None;
-                if self.greeter.is_none()
-                    && let Err(error) = self.start_greeter(vt, back_to)
-                {
-                    log(format_args!("cannot open the login screen: {error}"));
-                    self.restart_at = Some((Instant::now() + Duration::from_secs(30), vt, back_to));
+                if self.greeter.is_none() {
+                    self.open_greeter(vt, back_to);
                 }
             }
             if ready.contains(&0) {
