@@ -911,14 +911,33 @@ pub(super) fn send_pending_input(
                 if let Some((xdg, top)) = target {
                     // Activated, plus resizing while a resize drag lasts and
                     // tiled edges when tiled (so GTK/Firefox drop CSD shadows
-                    // and size strictly to the tile).
-                    let (resizing, tiled) = {
+                    // and size strictly to the tile). Each configure replaces
+                    // the whole state: leaving out fullscreen or maximized
+                    // tells the client it ended (Chromium then shrinks a
+                    // fullscreen video back into its page).
+                    let id = (context.client_id, surface);
+                    let (resizing, tiled, maximized, fullscreen, size) = {
                         let input = context.input.locked();
+                        let tiled = input.wm.is_window_tiled(id);
+                        let (maximized, fullscreen) =
+                            input.wm.window(id).map_or((false, false), |w| {
+                                let maximized = w.maximized && !tiled && !input.wm.is_phone();
+                                (maximized, w.fullscreen)
+                            });
+                        // A size queued before the state changed is stale.
+                        let size = input
+                            .wm
+                            .target_content_rect(id)
+                            .filter(|_| maximized || fullscreen)
+                            .map_or((width, height), |target| (target.width, target.height));
                         (
-                            input.resizing.is_some_and(|resize| {
-                                (resize.client, resize.surface) == (context.client_id, surface)
-                            }),
-                            input.wm.is_window_tiled((context.client_id, surface)),
+                            input
+                                .resizing
+                                .is_some_and(|resize| (resize.client, resize.surface) == id),
+                            tiled,
+                            maximized,
+                            fullscreen,
+                            size,
                         )
                     };
                     let toplevel_version = match objects.get(&top) {
@@ -926,6 +945,12 @@ pub(super) fn send_pending_input(
                         _ => 1,
                     };
                     let mut states = 4u32.to_ne_bytes().to_vec();
+                    if maximized {
+                        states.extend(1u32.to_ne_bytes());
+                    }
+                    if fullscreen {
+                        states.extend(2u32.to_ne_bytes());
+                    }
                     if resizing {
                         states.extend(3u32.to_ne_bytes());
                     }
@@ -938,8 +963,8 @@ pub(super) fn send_pending_input(
                         top,
                         0,
                         Arguments::new()
-                            .int(width as i32)
-                            .int(height as i32)
+                            .int(size.0 as i32)
+                            .int(size.1 as i32)
                             .array(&states),
                     )?;
                     let serial = next_serial(context);

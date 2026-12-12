@@ -3475,6 +3475,143 @@ fn alpha_modifier_tag_and_bell_follow_their_protocols() {
     assert!(thread.join().unwrap().is_err());
 }
 
+/// Every configure carries the whole window state. A resize sent before the
+/// client has drawn at its new size (here from `set_min_size`) must repeat
+/// the fullscreen or maximized state, or Chromium leaves video fullscreen.
+#[test]
+fn resize_configures_keep_the_fullscreen_and_maximized_states() {
+    const MAXIMIZED: u32 = 1;
+    const FULLSCREEN: u32 = 2;
+    for mode in [LayoutMode::Floating, LayoutMode::Tiling] {
+        let server = test_server(Vec::new());
+        server.set_layout_mode(mode);
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let shared = server.client_shared();
+        let thread = std::thread::spawn(move || serve_client(server_stream, 34, false, shared));
+        let mut client = Connection::from_stream(client_stream).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+        let mut globals = HashMap::new();
+        for _ in 0..PUBLIC_GLOBALS {
+            let message = client.receive().unwrap();
+            let mut reader = Reader::new(&message.body);
+            let name = reader.uint().unwrap();
+            globals.insert(reader.string().unwrap().to_owned(), name);
+        }
+        for (interface, id, version) in [
+            ("wl_compositor", 3, 4),
+            ("wl_shm", 4, 1),
+            ("xdg_wm_base", 5, 6),
+        ] {
+            client
+                .send(
+                    2,
+                    0,
+                    Arguments::new()
+                        .uint(globals[interface])
+                        .string(interface)
+                        .uint(version)
+                        .new_id(id),
+                )
+                .unwrap();
+        }
+        // Collects the toplevel's configures up to a sync: size and states.
+        let mut next_callback = 100;
+        let mut configures = |client: &mut Connection| {
+            next_callback += 1;
+            client
+                .send(1, 0, Arguments::new().new_id(next_callback))
+                .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let message = client.receive().unwrap();
+                if message.sender_id == next_callback {
+                    return seen;
+                }
+                if message.sender_id == 7 {
+                    let serial = Reader::new(&message.body).uint().unwrap();
+                    client.send(7, 4, Arguments::new().uint(serial)).unwrap();
+                }
+                if (message.sender_id, message.opcode) == (8, 0) {
+                    let mut reader = Reader::new(&message.body);
+                    let size = (reader.int().unwrap(), reader.int().unwrap());
+                    let states: Vec<u32> = reader
+                        .array()
+                        .unwrap()
+                        .chunks_exact(4)
+                        .map(|state| u32::from_ne_bytes(state.try_into().unwrap()))
+                        .collect();
+                    seen.push((size, states));
+                }
+            }
+        };
+        client.send(3, 0, Arguments::new().new_id(6)).unwrap();
+        client
+            .send(5, 2, Arguments::new().new_id(7).object(6))
+            .unwrap();
+        client.send(7, 1, Arguments::new().new_id(8)).unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        configures(&mut client);
+        let mut file = memfd().unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        client
+            .send_fd(4, 0, Arguments::new().new_id(9).int(16), file.as_fd())
+            .unwrap();
+        client
+            .send(
+                9,
+                0,
+                Arguments::new()
+                    .new_id(10)
+                    .int(0)
+                    .int(2)
+                    .int(2)
+                    .int(8)
+                    .uint(1),
+            )
+            .unwrap();
+        client
+            .send(6, 1, Arguments::new().object(10).int(0).int(0))
+            .unwrap();
+        client.send(6, 6, Arguments::new()).unwrap();
+        configures(&mut client);
+
+        // set_fullscreen, then a new minimum size before the next frame.
+        client.send(8, 11, Arguments::new().object(0)).unwrap();
+        client.send(8, 8, Arguments::new().int(50).int(50)).unwrap();
+        let mut seen = configures(&mut client);
+        seen.extend(configures(&mut client));
+        assert!(seen.len() >= 2, "{mode:?}: no resize followed: {seen:?}");
+        for (size, states) in &seen {
+            assert_eq!(*size, (800, 600), "{mode:?}");
+            assert!(states.contains(&FULLSCREEN), "{mode:?}: {states:?}");
+        }
+        // Leaving fullscreen drops the state.
+        client.send(8, 12, Arguments::new()).unwrap();
+        client.send(8, 8, Arguments::new().int(60).int(60)).unwrap();
+        let mut seen = configures(&mut client);
+        seen.extend(configures(&mut client));
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|(_, states)| !states.contains(&FULLSCREEN)));
+
+        if mode == LayoutMode::Floating {
+            client.send(8, 9, Arguments::new()).unwrap();
+            client.send(8, 8, Arguments::new().int(70).int(70)).unwrap();
+            let mut seen = configures(&mut client);
+            seen.extend(configures(&mut client));
+            assert!(seen.len() >= 2, "no resize followed: {seen:?}");
+            for (size, states) in &seen {
+                assert_eq!(*size, seen[0].0);
+                assert!(states.contains(&MAXIMIZED), "{states:?}");
+            }
+        }
+        drop(client);
+        let _ = thread.join().unwrap();
+    }
+}
+
 #[test]
 fn destroyed_roles_unmap_and_cursor_surfaces_stay_hidden() {
     let server = test_server(Vec::new());
