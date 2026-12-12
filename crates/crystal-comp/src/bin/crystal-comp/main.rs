@@ -918,6 +918,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
         }
         let mut running = true;
+        // A game holding the pointer locked keeps it still; the lock screen
+        // always gets a moving pointer.
+        backend.set_pointer_locked(!lock_screen.is_active() && inner.pointer_locked());
         while let Some(event) = backend.poll_event()? {
             surfaces_changed = true;
             if options.deterministic {
@@ -974,9 +977,29 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                         y: y * inv,
                     });
                 }
+                InputEvent::PointerDelta {
+                    dx,
+                    dy,
+                    unaccel_dx,
+                    unaccel_dy,
+                } if active_scale_120 != 120 => {
+                    let inv = 120.0 / f64::from(active_scale_120);
+                    inner.forward_input(InputEvent::PointerDelta {
+                        dx: dx * inv,
+                        dy: dy * inv,
+                        unaccel_dx: unaccel_dx * inv,
+                        unaccel_dy: unaccel_dy * inv,
+                    });
+                }
                 event => inner.forward_input(event),
             }
-            running &= desktop.handle_input(event);
+            let locked = inner.pointer_locked();
+            backend.set_pointer_locked(locked);
+            // A locked pointer stays where it is on screen too (a nested
+            // host keeps sending positions).
+            if !(locked && matches!(event, InputEvent::PointerMotion { .. })) {
+                running &= desktop.handle_input(event);
+            }
             desktop.set_cursor_shape(inner.cursor_shape());
         }
         if !running {

@@ -284,6 +284,9 @@ pub struct DrmBackend {
     motor: motor::Motor,
     pressed_keys: BTreeSet<u16>,
     pointer: (f64, f64),
+    /// A client locked the pointer: motion moves nothing and is reported
+    /// only as [`InputEvent::PointerDelta`].
+    pointer_locked: bool,
     last_typing: Option<Instant>,
     /// The last media-key repeat passed on, to pace the kernel's 30 Hz.
     last_media_repeat: Option<Instant>,
@@ -492,6 +495,7 @@ impl DrmBackend {
                 f64::from(output.width) / 2.0,
                 f64::from(output.height) / 2.0,
             ),
+            pointer_locked: false,
             card,
             output,
             saved_crtc,
@@ -1039,6 +1043,15 @@ impl DrmBackend {
 
     fn move_pointer(&mut self, (dx, dy): (f64, f64), now: Instant) {
         let speed = self.input_settings.pointer_speed;
+        self.events.push_back(InputEvent::PointerDelta {
+            dx: dx * speed,
+            dy: dy * speed,
+            unaccel_dx: dx,
+            unaccel_dy: dy,
+        });
+        if self.pointer_locked {
+            return;
+        }
         let max_x = f64::from(self.output.width.saturating_sub(1));
         let max_y = f64::from(self.output.height.saturating_sub(1));
         self.pointer = (
@@ -1780,6 +1793,10 @@ impl Backend for DrmBackend {
             let (x, y) = self.cursor_position;
             let _ = self.card.move_cursor(&self.output, x, y);
         }
+    }
+
+    fn set_pointer_locked(&mut self, locked: bool) {
+        self.pointer_locked = locked;
     }
 
     fn buffer_age(&self) -> u32 {

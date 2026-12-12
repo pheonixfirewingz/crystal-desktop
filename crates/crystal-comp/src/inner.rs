@@ -49,11 +49,12 @@ use self::dispatch::{
 use self::input::{
     anchor_subsurface, apply_home_gesture, begin_resize, close_panel, close_view, content_rect,
     end_resize, follow_anchors, hit_menu, hit_surface, hit_window, hub_pointer_x, hub_pointer_y,
-    open_alt_tab, open_overview, open_switcher, phone_go_home, queue_input, refresh_resize_hover,
-    refresh_views, resize_hit, route_alt_tab_input, route_overview_input, route_switcher_input,
-    send_resize_configure, set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys,
-    stacked_candidates, sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit,
-    toggle_floating_maximize, toggle_start, update_pointer_focus,
+    open_alt_tab, open_overview, open_switcher, phone_go_home, pointer_lock_allowed, queue_input,
+    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
+    route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
+    set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
+    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
+    toggle_start, update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
@@ -376,6 +377,13 @@ enum RoutedInput {
     RelativePointerMotion {
         dx: f64,
         dy: f64,
+        unaccel_dx: f64,
+        unaccel_dy: f64,
+    },
+    /// The compositor ended the pointer constraints on `surface` (focus
+    /// moved away, a shell panel or switcher opened).
+    PointerUnconstrain {
+        surface: u32,
     },
     KeyboardEnter {
         surface: u32,
@@ -412,6 +420,13 @@ enum RoutedInput {
 /// a configure; the client draws at that size and commits. One configure
 /// is in flight at a time, so a fast drag sends the latest size once the
 /// client caught up instead of a configure per pointer event.
+/// `zwp_pointer_constraints_v1.lifetime.oneshot`.
+const ONESHOT: u32 = 1;
+/// `zwp_pointer_constraints_v1.lifetime.persistent`.
+const PERSISTENT: u32 = 2;
+/// A one-shot constraint that was active once and is now defunct.
+const ONESHOT_SPENT: u32 = 0;
+
 #[derive(Clone, Copy)]
 struct ResizeDrag {
     client: u64,
@@ -1483,6 +1498,9 @@ impl InnerServer {
     /// and during a resize, otherwise the arrow.
     pub fn cursor_shape(&self) -> CursorShape {
         let hub = self.input.locked();
+        if hub.pointer_lock.is_some() {
+            return CursorShape::Hidden;
+        }
         if let Some(edges) = hub.resizing.map(|resize| resize.edges).or(hub.resize_hover) {
             return edges.cursor();
         }
@@ -1492,6 +1510,13 @@ impl InnerServer {
             return shape;
         }
         CursorShape::Arrow
+    }
+    /// Whether a client holds the pointer locked (`zwp_locked_pointer_v1`):
+    /// the backend then keeps the pointer still and reports only deltas.
+    pub fn pointer_locked(&self) -> bool {
+        let hub = self.input.locked();
+        hub.pointer_lock
+            .is_some_and(|(client, _)| pointer_lock_allowed(&hub, client))
     }
     /// Whether any client currently holds an active `zwp_idle_inhibitor_v1` or
     /// XDG portal `Inhibit` session.
@@ -2193,6 +2218,30 @@ impl InnerServer {
         sync_surfaces_into_wm(&mut hub, &surfaces);
         input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
+        release_stale_pointer_lock(&mut hub);
+        if let InputEvent::PointerDelta {
+            dx,
+            dy,
+            unaccel_dx,
+            unaccel_dy,
+        } = event
+        {
+            // Relative motion goes to the client under the pointer, or the
+            // one holding it locked.
+            if let Some((client, _)) = hub.pointer_lock.or(hub.pointer_focus) {
+                queue_input(
+                    &mut hub,
+                    client,
+                    RoutedInput::RelativePointerMotion {
+                        dx,
+                        dy,
+                        unaccel_dx,
+                        unaccel_dy,
+                    },
+                );
+            }
+            return;
+        }
         if hub.switcher.is_some() {
             route_switcher_input(&mut hub, &mut surfaces, event, now);
             return;
@@ -2207,16 +2256,9 @@ impl InnerServer {
         }
         match event {
             InputEvent::PointerMotion { x, y } => {
-                let dx = x - hub.pointer_x;
-                let dy = y - hub.pointer_y;
-                if let Some((lock_client, _)) = hub.pointer_lock {
-                    if dx != 0.0 || dy != 0.0 {
-                        queue_input(
-                            &mut hub,
-                            lock_client,
-                            RoutedInput::RelativePointerMotion { dx, dy },
-                        );
-                    }
+                if hub.pointer_lock.is_some() {
+                    // The pointer stays put; the motion reached the client
+                    // as `InputEvent::PointerDelta`.
                     return;
                 }
                 hub.pointer_x = x;
@@ -2518,13 +2560,6 @@ impl InnerServer {
                             y: local_y,
                         },
                     );
-                    if dx != 0.0 || dy != 0.0 {
-                        queue_input(
-                            &mut hub,
-                            client,
-                            RoutedInput::RelativePointerMotion { dx, dy },
-                        );
-                    }
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
@@ -3738,6 +3773,7 @@ enum Object {
     RelativePointerManager,
     RelativePointer,
     PointerConstraints,
+    /// `lifetime` is [`ONESHOT`], [`PERSISTENT`], or [`ONESHOT_SPENT`].
     LockedPointer {
         surface: u32,
         lifetime: u32,

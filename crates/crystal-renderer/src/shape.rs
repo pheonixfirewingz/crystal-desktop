@@ -519,6 +519,9 @@ pub mod icon {
         ResizeDiagonalDown,
         /// Top-right or bottom-left corner.
         ResizeDiagonalUp,
+        /// No pointer image: the focused client hid it
+        /// (`wl_pointer.set_cursor` with no surface) or locked the pointer.
+        Hidden,
     }
 
     /// Half the side of the square a resize arrow fits in, at scale 1.
@@ -529,6 +532,7 @@ pub mod icon {
     pub fn pointer(canvas: &mut Canvas<'_>, x: i32, y: i32, scale: f32, shape: CursorShape) {
         let angle = match shape {
             CursorShape::Arrow => return cursor(canvas, x, y, scale),
+            CursorShape::Hidden => return,
             CursorShape::ResizeHorizontal => 0.0f32,
             CursorShape::ResizeVertical => std::f32::consts::FRAC_PI_2,
             CursorShape::ResizeDiagonalDown => std::f32::consts::FRAC_PI_4,
@@ -570,8 +574,17 @@ pub mod icon {
 
     /// Damage rectangle covering `shape` drawn at `(x, y)` with `scale`.
     pub fn pointer_bounds(x: i32, y: i32, scale: f32, shape: CursorShape) -> Rect {
-        if shape == CursorShape::Arrow {
-            return cursor_bounds(x, y, scale);
+        match shape {
+            CursorShape::Arrow => return cursor_bounds(x, y, scale),
+            CursorShape::Hidden => {
+                return Rect {
+                    x,
+                    y,
+                    width: 0,
+                    height: 0,
+                };
+            }
+            _ => {}
         }
         let reach = (RESIZE_REACH * scale).ceil() as i32 + 2;
         Rect {
@@ -586,6 +599,8 @@ pub mod icon {
     pub fn pointer_hotspot(scale: f32, shape: CursorShape) -> (i32, i32) {
         if shape == CursorShape::Arrow {
             (2, 2)
+        } else if shape == CursorShape::Hidden {
+            (0, 0)
         } else {
             let reach = (RESIZE_REACH * scale).ceil() as i32 + 2;
             (reach, reach)

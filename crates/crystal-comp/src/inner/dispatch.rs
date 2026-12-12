@@ -1217,6 +1217,19 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let _serial = reader.uint()?;
                 let surface = reader.uint()?;
+                {
+                    // Crystal draws its own pointer, so a cursor surface
+                    // shows the arrow; no surface hides the pointer (games,
+                    // video players).
+                    let mut hub = context.input.locked();
+                    if hub
+                        .pointer_focus
+                        .is_some_and(|(focus, _)| focus == context.client_id)
+                    {
+                        hub.client_cursor_shape =
+                            (surface == 0).then_some((context.client_id, CursorShape::Hidden));
+                    }
+                }
                 if surface != 0 {
                     match objects.get_mut(&surface) {
                         Some(Object::Surface { role, .. })
@@ -3622,7 +3635,7 @@ fn dispatch_extension(
             if region != 0 && !matches!(objects.get(&region), Some(Object::Region { .. })) {
                 return Err(protocol_error("pointer constraint region is invalid"));
             }
-            if lifetime != 1 && lifetime != 2 {
+            if lifetime != super::ONESHOT && lifetime != super::PERSISTENT {
                 return Err(protocol_error("invalid pointer constraint lifetime"));
             }
             let already = objects.values().any(|obj| {
@@ -3637,7 +3650,8 @@ fn dispatch_extension(
                 return Err(protocol_error("surface already has a pointer constraint"));
             }
             let mut hub = context.input.locked();
-            let active = hub.pointer_focus == Some((context.client_id, surface));
+            let active = hub.pointer_focus == Some((context.client_id, surface))
+                && super::pointer_lock_allowed(&hub, context.client_id);
             if is_lock {
                 if active {
                     hub.pointer_lock = Some((context.client_id, surface));

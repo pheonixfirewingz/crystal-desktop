@@ -6,6 +6,7 @@ use super::{
     configure_window, input_method, next_serial, protocol, send_primary_selection_offer,
     send_selection_offer, sync_surfaces_into_wm, to_buffer_space, to_fixed, truncate_utf8,
 };
+use super::{ONESHOT, ONESHOT_SPENT, pointer_lock_allowed};
 use crate::sync::Locked;
 use crate::wm;
 use crystal_sys::fd::AsFd;
@@ -641,6 +642,7 @@ pub(super) fn send_pending_input(
                 | RoutedInput::PointerMotion { .. }
                 | RoutedInput::PointerButton { .. }
                 | RoutedInput::PointerAxis { .. }
+                | RoutedInput::RelativePointerMotion { .. }
         );
         match event {
             RoutedInput::PointerEnter { surface, x, y } => {
@@ -663,34 +665,35 @@ pub(super) fn send_pending_input(
                         )?;
                     }
                 }
-                let mut activated = Vec::new();
-                let mut lock_surface = false;
-                for (&obj_id, obj) in objects.iter_mut() {
-                    match obj {
-                        Object::LockedPointer {
-                            surface: s,
-                            lifetime,
-                            active,
-                        } if *s == surface && !*active && *lifetime == 2 => {
-                            *active = true;
-                            lock_surface = true;
-                            activated.push(obj_id);
+                // A waiting constraint (persistent, or one-shot never
+                // yet active) takes effect once the pointer is over its
+                // surface and the client has the keyboard.
+                let mut hub = context.input.locked();
+                if pointer_lock_allowed(&hub, context.client_id) {
+                    let mut activated = Vec::new();
+                    for (&obj_id, obj) in objects.iter_mut() {
+                        match obj {
+                            Object::LockedPointer {
+                                surface: s,
+                                lifetime,
+                                active,
+                            } if *s == surface && !*active && *lifetime != ONESHOT_SPENT => {
+                                *active = true;
+                                hub.pointer_lock = Some((context.client_id, surface));
+                                activated.push(obj_id);
+                            }
+                            Object::ConfinedPointer {
+                                surface: s,
+                                lifetime,
+                                active,
+                            } if *s == surface && !*active && *lifetime != ONESHOT_SPENT => {
+                                *active = true;
+                                activated.push(obj_id);
+                            }
+                            _ => {}
                         }
-                        Object::ConfinedPointer {
-                            surface: s,
-                            lifetime,
-                            active,
-                        } if *s == surface && !*active && *lifetime == 2 => {
-                            *active = true;
-                            activated.push(obj_id);
-                        }
-                        _ => {}
                     }
-                }
-                if !activated.is_empty() {
-                    if lock_surface {
-                        context.input.locked().pointer_lock = Some((context.client_id, surface));
-                    }
+                    drop(hub);
                     for obj_id in activated {
                         connection.send(obj_id, 0, Arguments::new())?;
                     }
@@ -711,31 +714,11 @@ pub(super) fn send_pending_input(
                 } else {
                     pointer_event = false;
                 }
-                let mut deactivated = Vec::new();
-                for (&obj_id, obj) in objects.iter_mut() {
-                    match obj {
-                        Object::LockedPointer {
-                            surface: s, active, ..
-                        }
-                        | Object::ConfinedPointer {
-                            surface: s, active, ..
-                        } if *s == surface && *active => {
-                            *active = false;
-                            deactivated.push(obj_id);
-                        }
-                        _ => {}
-                    }
-                }
-                if !deactivated.is_empty() {
-                    let mut hub = context.input.locked();
-                    if hub.pointer_lock == Some((context.client_id, surface)) {
-                        hub.pointer_lock = None;
-                    }
-                    drop(hub);
-                    for obj_id in deactivated {
-                        connection.send(obj_id, 1, Arguments::new())?;
-                    }
-                }
+                deactivate_constraints(connection, objects, context, surface)?;
+            }
+            RoutedInput::PointerUnconstrain { surface } => {
+                pointer_event = false;
+                deactivate_constraints(connection, objects, context, surface)?;
             }
             RoutedInput::PointerMotion { x, y } => {
                 let (x, y) = to_buffer_space(context, context.pointer_surface, x, y);
@@ -789,27 +772,32 @@ pub(super) fn send_pending_input(
                     )?;
                 }
             }
-            RoutedInput::RelativePointerMotion { dx, dy } => {
+            RoutedInput::RelativePointerMotion {
+                dx,
+                dy,
+                unaccel_dx,
+                unaccel_dy,
+            } => {
                 let rel_pointers: Vec<u32> = objects
                     .iter()
                     .filter_map(|(id, obj)| matches!(obj, Object::RelativePointer).then_some(*id))
                     .collect();
-                if !rel_pointers.is_empty() {
-                    let dx_fixed = to_fixed(dx);
-                    let dy_fixed = to_fixed(dy);
-                    for id in rel_pointers {
-                        connection.send(
-                            id,
-                            0,
-                            Arguments::new()
-                                .uint(0)
-                                .uint(0)
-                                .int(dx_fixed)
-                                .int(dy_fixed)
-                                .int(dx_fixed)
-                                .int(dy_fixed),
-                        )?;
-                    }
+                if rel_pointers.is_empty() {
+                    // Nothing to tell, so no wl_pointer.frame either.
+                    continue;
+                }
+                for id in rel_pointers {
+                    connection.send(
+                        id,
+                        0,
+                        Arguments::new()
+                            .uint(0)
+                            .uint(0)
+                            .int(to_fixed(dx))
+                            .int(to_fixed(dy))
+                            .int(to_fixed(unaccel_dx))
+                            .int(to_fixed(unaccel_dy)),
+                    )?;
                 }
             }
             RoutedInput::KeyboardEnter { surface } => {
@@ -1006,6 +994,47 @@ pub(super) fn send_pending_input(
                 connection.send(id, 5, Arguments::new())?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Ends the active pointer constraints on `surface`: a one-shot one is
+/// spent, a persistent one waits for the pointer to come back.
+fn deactivate_constraints(
+    connection: &mut Connection,
+    objects: &mut HashMap<u32, Object>,
+    context: &ClientContext<'_>,
+    surface: u32,
+) -> io::Result<()> {
+    let mut deactivated = Vec::new();
+    for (&obj_id, obj) in objects.iter_mut() {
+        match obj {
+            Object::LockedPointer {
+                surface: s,
+                lifetime,
+                active,
+            }
+            | Object::ConfinedPointer {
+                surface: s,
+                lifetime,
+                active,
+            } if *s == surface && *active => {
+                *active = false;
+                if *lifetime == ONESHOT {
+                    *lifetime = ONESHOT_SPENT;
+                }
+                deactivated.push(obj_id);
+            }
+            _ => {}
+        }
+    }
+    let mut hub = context.input.locked();
+    if hub.pointer_lock == Some((context.client_id, surface)) {
+        hub.pointer_lock = None;
+    }
+    drop(hub);
+    for obj_id in deactivated {
+        connection.send(obj_id, 1, Arguments::new())?;
     }
     Ok(())
 }

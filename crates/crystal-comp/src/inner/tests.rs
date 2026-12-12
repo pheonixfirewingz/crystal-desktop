@@ -5284,9 +5284,68 @@ fn core_v6_v9_and_modern_desktop_protocols_work_end_to_end() {
         .unwrap();
     let locked_ev = client.receive().unwrap();
     assert_eq!((locked_ev.sender_id, locked_ev.opcode), (27, 0));
-    server.forward_input(InputEvent::PointerMotion { x: 10.0, y: -5.0 });
+    assert!(server.pointer_locked());
+    // A locked pointer is hidden and stays put: positions go nowhere, the
+    // device's deltas arrive as relative motion, in a pointer frame.
+    assert_eq!(server.cursor_shape(), CursorShape::Hidden);
+    let (x, y) = {
+        let hub = server.input.locked();
+        (hub.pointer_x, hub.pointer_y)
+    };
+    server.forward_input(InputEvent::PointerMotion { x: 300.0, y: 300.0 });
+    let hub = server.input.locked();
+    assert_eq!((hub.pointer_x, hub.pointer_y), (x, y));
+    drop(hub);
+    server.forward_input(InputEvent::PointerDelta {
+        dx: 10.0,
+        dy: -5.0,
+        unaccel_dx: 4.0,
+        unaccel_dy: -2.0,
+    });
     let rel_ev = client.receive().unwrap();
     assert_eq!((rel_ev.sender_id, rel_ev.opcode), (25, 0));
+    let mut rel = Reader::new(&rel_ev.body);
+    let _ = (rel.uint().unwrap(), rel.uint().unwrap());
+    let deltas = [(); 4].map(|()| rel.int().unwrap());
+    assert_eq!(deltas, [10.0, -5.0, 4.0, -2.0].map(to_fixed));
+    let frame_ev = client.receive().unwrap();
+    assert_eq!((frame_ev.sender_id, frame_ev.opcode), (11, 5));
+    // The lock ends when the keyboard moves to another client.
+    let focus = server.input.locked().keyboard_focus;
+    server.input.locked().keyboard_focus = Some((7, 1));
+    assert!(!server.pointer_locked());
+    server.forward_input(InputEvent::PointerDelta {
+        dx: 1.0,
+        dy: 1.0,
+        unaccel_dx: 1.0,
+        unaccel_dy: 1.0,
+    });
+    let unlocked_ev = client.receive().unwrap();
+    assert_eq!((unlocked_ev.sender_id, unlocked_ev.opcode), (27, 1));
+    let _rel = client.receive().unwrap();
+    let _frame = client.receive().unwrap();
+    assert_ne!(server.cursor_shape(), CursorShape::Hidden);
+    server.input.locked().keyboard_focus = focus;
+    // A null cursor surface hides the pointer; a surface shows it again.
+    client
+        .send(11, 0, Arguments::new().uint(0).object(0).int(0).int(0))
+        .unwrap();
+    client.send(1, 0, Arguments::new().new_id(201)).unwrap();
+    let _ = (client.receive().unwrap(), client.receive().unwrap());
+    assert_eq!(server.cursor_shape(), CursorShape::Hidden);
+    client.send(3, 0, Arguments::new().new_id(202)).unwrap(); // wl_surface
+    client
+        .send(11, 0, Arguments::new().uint(0).object(202).int(0).int(0))
+        .unwrap();
+    client.send(1, 0, Arguments::new().new_id(203)).unwrap();
+    loop {
+        let event = client.receive().unwrap();
+        if event.sender_id == 203 {
+            break;
+        }
+    }
+    let _ = client.receive().unwrap(); // delete_id(203)
+    assert_eq!(server.cursor_shape(), CursorShape::Arrow);
 
     // 10. zwp_keyboard_shortcuts_inhibit_manager_v1 sends active().
     bind(
