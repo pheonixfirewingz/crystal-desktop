@@ -302,7 +302,10 @@ pub fn people(passwd: &str, login_defs: &str) -> Vec<Person> {
                     } else {
                         name.to_owned()
                     },
-                    avatar: crystal_config::avatar_path(user, home_path),
+                    // Stat only: the root daemon must not open users' files here.
+                    avatar: crystal_config::avatar_candidates(user, home_path)
+                        .into_iter()
+                        .next(),
                 }
             })
         })
