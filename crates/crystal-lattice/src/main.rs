@@ -1071,6 +1071,9 @@ impl Lattice {
             }
             Msg::Sort(sort_by) => {
                 self.sort_by = sort_by;
+                if let Some(desk) = self.desktop.as_mut() {
+                    desk.set_custom(false);
+                }
                 self.reload()?;
             }
             Msg::ShowHidden => {
@@ -1839,6 +1842,10 @@ fn main() -> io::Result<()> {
         thumbs: (!desktop).then(thumbs::Thumbs::default),
     };
     if desktop {
+        let dir = app.path().to_path_buf();
+        if let Some(desk) = app.desktop.as_mut() {
+            desk.load_layout(&dir);
+        }
         if let Err(error) = app.enter_tab()
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -1918,6 +1925,116 @@ mod tests {
         };
         app.enter_tab().unwrap();
         app
+    }
+
+    #[test]
+    fn dropping_on_a_desktop_folder_moves_into_it() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-desk-into-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        let home = app.home.clone();
+        fs::write(home.join("a"), b"").unwrap();
+        fs::create_dir(home.join("box")).unwrap();
+        app.reload().unwrap();
+        app.desktop = Some(desktop::Desktop::for_test((1280, 720)));
+        // Medium cells are 96px, Trash first, so grid icon `i` is centred
+        // at (56, 104 + 96 * i + 48).
+        let centre = |app: &Lattice, name: &str| {
+            let index = app.desktop_slot(&home.join(name)).unwrap().0;
+            Point::new(56.0, 152.0 + 96.0 * index as f32)
+        };
+        // The folder dropped on itself stays put.
+        let at = centre(&app, "box");
+        app.desktop_drop(at, dnd::action::MOVE, &[home.join("box")])
+            .unwrap();
+        assert!(home.join("box").is_dir());
+        let at = centre(&app, "box");
+        app.desktop_drop(at, dnd::action::MOVE, &[home.join("a")])
+            .unwrap();
+        assert!(!home.join("a").exists());
+        assert!(home.join("box/a").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropping_a_desktop_icon_on_another_reorders_the_grid() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-desk-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut app = test_lattice(&root);
+        let home = app.home.clone();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(home.join(name), b"").unwrap();
+        }
+        app.reload().unwrap();
+        // 1280×720 at Medium (96px cells): Trash, a, b, c, d down column one.
+        app.desktop = Some(desktop::Desktop::for_test((1280, 720)));
+        assert!(!app.config.current().desktop_snap_to_grid);
+        let slot = |app: &Lattice, name: &str| app.desktop_slot(&home.join(name)).unwrap().0;
+
+        // Free mode: dropping "a" on c's cell puts it there; b and c shift up.
+        app.desktop_drop(
+            Point::new(56.0, 296.0 + 48.0),
+            dnd::action::MOVE,
+            &[home.join("a")],
+        )
+        .unwrap();
+        assert_eq!(
+            ["b", "c", "a", "d"].map(|name| slot(&app, name)),
+            [0, 1, 2, 3]
+        );
+        assert!(app.desktop.as_ref().unwrap().custom);
+
+        // Dropping on empty space places the icon freely, out of the grid.
+        app.desktop_drop(
+            Point::new(600.0, 300.0),
+            dnd::action::MOVE,
+            &[home.join("d")],
+        )
+        .unwrap();
+        let desk = app.desktop.as_ref().unwrap();
+        assert!(desk.placed(&home.join("d")));
+        assert!(!desk.placed(&home.join("a")));
+
+        // Grid icons offer Move earlier / later; free ones do not.
+        let labels = |app: &Lattice, name: &str| -> Vec<String> {
+            app.menu_spec(Target::Item(home.join(name)))
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    crystal_ui::widgets::MenuItem::Action(action) => Some(action.label.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            labels(&app, "a")
+                .iter()
+                .any(|label| label == "Move earlier")
+        );
+        assert!(
+            !labels(&app, "d")
+                .iter()
+                .any(|label| label.starts_with("Move "))
+        );
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.update(
+            Msg::Desktop(desktop::Action::Step(home.join("a"), -1)),
+            &mut cx,
+        );
+        assert_eq!(slot(&app, "a"), 1);
+
+        // A file dragged back onto a grid icon rejoins the grid.
+        app.desktop_drop(
+            Point::new(56.0, 104.0 + 48.0),
+            dnd::action::MOVE,
+            &[home.join("d")],
+        )
+        .unwrap();
+        assert!(!app.desktop.as_ref().unwrap().placed(&home.join("d")));
+        assert_eq!(slot(&app, "d"), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

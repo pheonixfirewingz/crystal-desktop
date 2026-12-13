@@ -222,11 +222,33 @@ impl PortalDialog {
             FileFilter::ALL,
             Some(&req.start_dir),
         ));
-        Self::FileChooser {
+        let mut dialog = Self::FileChooser {
             handle: req.handle,
             chooser,
             kind: req.kind,
             save_name,
+        };
+        dialog.sync_ready();
+        dialog
+    }
+
+    /// Enables the chooser's accept button for saving once there is a name,
+    /// and always for folder pickers: neither needs a selected file.
+    fn sync_ready(&mut self) {
+        if let Self::FileChooser {
+            chooser,
+            kind,
+            save_name,
+            ..
+        } = self
+        {
+            chooser.set_ready(match kind {
+                FileChooserKind::Save { .. } => Some(!save_name.trim().is_empty()),
+                FileChooserKind::SaveFiles { .. } | FileChooserKind::Open { directory: true } => {
+                    Some(true)
+                }
+                FileChooserKind::Open { directory: false } => None,
+            });
         }
     }
 
@@ -247,6 +269,12 @@ impl PortalDialog {
     }
 
     pub fn type_text(&mut self, text: &str) -> bool {
+        let changed = self.type_text_inner(text);
+        self.sync_ready();
+        changed
+    }
+
+    fn type_text_inner(&mut self, text: &str) -> bool {
         let Self::FileChooser {
             kind: FileChooserKind::Save { .. },
             save_name,
@@ -266,6 +294,12 @@ impl PortalDialog {
     }
 
     pub fn key(&mut self, event: &KeyEvent) -> DialogOutcome {
+        let outcome = self.key_inner(event);
+        self.sync_ready();
+        outcome
+    }
+
+    fn key_inner(&mut self, event: &KeyEvent) -> DialogOutcome {
         match self {
             Self::Print(dialog) => {
                 let outcome = dialog.key(event);
@@ -332,6 +366,12 @@ impl PortalDialog {
     }
 
     pub fn update(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
+        let outcome = self.update_inner(msg);
+        self.sync_ready();
+        outcome
+    }
+
+    fn update_inner(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
         match (self, msg) {
             (
                 Self::FileChooser {
@@ -2449,5 +2489,38 @@ mod tests {
                 current_name: "report.pdf".into()
             }
         );
+    }
+
+    #[test]
+    fn save_is_ready_with_a_name_and_no_selected_file() {
+        let ready = |dialog: &PortalDialog| match dialog {
+            PortalDialog::FileChooser { chooser, .. } => chooser.accept_ready(),
+            _ => unreachable!(),
+        };
+        let request = |kind| FileChooserRequest {
+            handle: "/request/1".into(),
+            title: "Save File".into(),
+            accept_label: "Save".into(),
+            start_dir: std::env::temp_dir(),
+            kind,
+        };
+        // A browser download names the file; nothing in the list is picked.
+        let mut save = PortalDialog::from_file_request(request(FileChooserKind::Save {
+            current_name: "a.pdf".into(),
+        }));
+        assert!(ready(&save));
+        let backspace = KeyEvent::new(14, true, Default::default());
+        for _ in 0.."a.pdf".len() {
+            save.key(&backspace);
+        }
+        assert!(!ready(&save));
+        assert!(save.type_text("b"));
+        assert!(ready(&save));
+        let folder =
+            PortalDialog::from_file_request(request(FileChooserKind::Open { directory: true }));
+        assert!(ready(&folder));
+        let open =
+            PortalDialog::from_file_request(request(FileChooserKind::Open { directory: false }));
+        assert!(!ready(&open));
     }
 }

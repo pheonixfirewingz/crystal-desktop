@@ -456,7 +456,15 @@ choices don't block it.
     its windows. In floating mode, clicking an app with one focused window
     minimizes it.
   - Middle-click opens a new window. Right-click opens a menu with "New
-    window", "Pin to taskbar" or "Unpin from taskbar", and "Close window".
+    window", "Pin to taskbar" or "Unpin from taskbar", "Move left" and
+    "Move right" (pins only, where there is room), and "Close window".
+  - Reorder: drag a pinned app along the taskbar (past 8px it is a drag,
+    not a click). The app follows the pointer within the pins, and the apps
+    it passes slide aside; on release it settles into its slot and is saved
+    to `taskbar_pins`. Hidden pins keep their places. "Move left" and "Move
+    right" slide the same way. Running apps
+    that are not pinned cannot be dragged. On phones the long-press menu
+    moves pins instead.
 - **Reading indicator** (right group, first): while the screen reader or
   the agent reads windows, a non-interactive cell shows the
   universal-access figure (screen reader) and an eye (agent), 14px in
@@ -1193,6 +1201,7 @@ The wallpaper sets the whole look, so the set covers both sides.
 | Level OSD in / out | fade with an 8px rise | 280 / 220ms |
 | Window open / close | fade from 96% scale | 160ms |
 | Tiling relayout | rectangles glide to their new place | 200ms |
+| Taskbar reorder | apps slide to their new slots | 200ms |
 | Workspace switch | horizontal slide | 240ms |
 | Phone dock hide / show | slide | 220ms |
 | Action sheet | rise and fade in the scrim | 260ms (scrim 220ms) |
@@ -1353,6 +1362,10 @@ acknowledgement, frame callbacks released only after Crystal presents):
 - `wl_data_device_manager`: clipboard and drag-and-drop. Transfer
   descriptors go straight to the source over `SCM_RIGHTS`, so Crystal never
   reads clipboard data. Drags need the compositor-issued grab serial.
+  The drop target is the surface under the pointer, never the drag icon
+  (an icon committed before the drag is an overlay from its start).
+  While Ctrl is held the compositor settles a drag on copy wherever both
+  sides allow one, since the target has no keyboard focus to see it.
 - `wp_presentation`: when each update reached the screen, on
   `CLOCK_MONOTONIC`, sampled at submission (no vsync or hardware-clock
   flags).

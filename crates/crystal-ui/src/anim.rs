@@ -16,6 +16,8 @@ pub const WINDOW_DURATION: Duration = Duration::from_millis(160);
 pub const TILING_DURATION: Duration = Duration::from_millis(200);
 pub const WORKSPACE_DURATION: Duration = Duration::from_millis(240);
 pub const DOCK_DURATION: Duration = Duration::from_millis(220);
+/// Taskbar apps sliding to their new places while one is reordered.
+pub const REORDER_DURATION: Duration = Duration::from_millis(200);
 pub const SWITCHER_CLOSE_DURATION: Duration = Duration::from_millis(200);
 pub const SCROLLBAR_HOLD_DURATION: Duration = Duration::from_millis(900);
 pub const SCROLLBAR_FADE_DURATION: Duration = Duration::from_millis(160);

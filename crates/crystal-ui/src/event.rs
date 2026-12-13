@@ -4,6 +4,7 @@
 use crate::geom::{Point, Radii, Rect, Scale};
 use crate::tree::{Tree, WidgetId};
 use crystal_renderer::{Canvas, Tokens};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Logical widths strictly below this threshold select [`Breakpoint::Compact`]
@@ -20,8 +21,24 @@ pub const LONG_PRESS_SLOP_PX: f32 = 8.0;
 /// handler reports a swipe instead of a click.
 pub const SWIPE_SLOP_PX: f32 = 4.0;
 
-/// Maximum interval between two primary clicks to increment click count.
-pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(400);
+/// Default longest interval between two primary clicks of a double click
+/// (the `double_click` preference, Refract › Mouse & Touchpad).
+pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(600);
+
+/// The double-click time in milliseconds: one user preference for the whole
+/// process, set by [`set_double_click_duration`].
+static DOUBLE_CLICK_MS: AtomicU64 = AtomicU64::new(DOUBLE_CLICK_DURATION.as_millis() as u64);
+
+/// Longest interval between two primary clicks of a double click.
+pub fn double_click_duration() -> Duration {
+    Duration::from_millis(DOUBLE_CLICK_MS.load(Ordering::Relaxed))
+}
+
+/// Sets the double-click time for every surface of this process.
+pub fn set_double_click_duration(duration: Duration) {
+    let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    DOUBLE_CLICK_MS.store(ms, Ordering::Relaxed);
+}
 
 /// Maximum pointer movement in logical pixels between double-click taps.
 pub const DOUBLE_CLICK_SLOP_PX: f32 = 6.0;
@@ -587,6 +604,16 @@ impl InputState {
         self.pointer_motion(tree, pos)
     }
 
+    /// Drops the primary press without a click or release message: a drag
+    /// and drop took the pointer, and its release goes to the drop target.
+    pub fn cancel_press<Msg>(&mut self, tree: &mut Tree<Msg>) {
+        if let Some((pressed, _, _)) = self.pressed.take() {
+            tree.set_pressed(pressed, false);
+        }
+        self.long_press = None;
+        self.dragging = None;
+    }
+
     /// The pointer left the surface; returns the hover region's leave
     /// message, if any.
     pub fn pointer_leave<Msg: Clone>(&mut self, tree: &mut Tree<Msg>) -> Vec<Msg> {
@@ -721,6 +748,7 @@ impl InputState {
                     self.set_focused(tree, Some(target), false);
                 }
                 if button == PointerButton::Left {
+                    messages.extend(tree.press_msg(target));
                     messages.extend(tree.pointer_down_msg(target, pos));
                 }
                 if button == PointerButton::Left && tree.is_draggable(target) {
@@ -793,7 +821,7 @@ impl InputState {
                         Some(prev)
                             if prev.target == target
                                 && now.saturating_duration_since(prev.time)
-                                    <= DOUBLE_CLICK_DURATION
+                                    <= double_click_duration()
                                 && pos.distance_to(prev.at) <= DOUBLE_CLICK_SLOP_PX =>
                         {
                             prev.count.saturating_add(1)
@@ -1291,7 +1319,7 @@ mod tests {
         );
         assert_eq!(first, vec![Msg::ClickA]);
 
-        // Second tap inside 400ms emits DoubleA + ClickA.
+        // Second tap inside the double-click time emits DoubleA + ClickA.
         let t1 = t0 + Duration::from_millis(150);
         input.pointer_button(&mut tree, PointerButton::Left, true, t1);
         let second = input.pointer_button(
@@ -1302,7 +1330,7 @@ mod tests {
         );
         assert_eq!(second, vec![Msg::DoubleA, Msg::ClickA]);
 
-        // Third tap well past 400ms resets count to 1.
+        // Third tap well past the double-click time resets count to 1.
         let t2 = t1 + Duration::from_millis(700);
         input.pointer_button(&mut tree, PointerButton::Left, true, t2);
         let third = input.pointer_button(

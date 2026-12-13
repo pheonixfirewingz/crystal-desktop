@@ -65,6 +65,50 @@ pub(super) struct DragDescriptor {
     /// The origin client's toplevel that follows the pointer
     /// (`xdg_toplevel_drag_v1.attach`).
     pub(super) toplevel: Option<DraggedToplevel>,
+    /// Ctrl is held: a drop copies wherever both sides allow a copy. The
+    /// target's own modifiers cannot tell, as it lacks keyboard focus.
+    pub(super) copy: bool,
+}
+
+/// `wl_data_device_manager.dnd_action` copy and move.
+const DND_COPY: u32 = 1;
+
+/// Whether the modifier mask holds Control (the standard XKB mapping).
+pub(super) const fn ctrl_held(depressed_modifiers: u32) -> bool {
+    depressed_modifiers & 4 != 0
+}
+
+/// The action a drag settles on: a copy while `copy` (Ctrl) is held and
+/// both sides allow one; else the target's preferred action when the
+/// source offers it; else the lowest action both offer (0 for none).
+pub(super) fn dnd_action(source: u32, target: u32, preferred: u32, copy: bool) -> u32 {
+    let both = source & target;
+    if copy && both & DND_COPY != 0 {
+        DND_COPY
+    } else if preferred & both != 0 {
+        preferred
+    } else {
+        both.isolate_lowest_one()
+    }
+}
+
+/// Ctrl went down or up during a drag: the drop target's offer settles its
+/// action again.
+pub(super) fn set_drag_copy(clipboard: &mut ClipboardHub, copy: bool) {
+    let Some(drag) = clipboard.drag.as_mut().filter(|drag| !drag.dropped) else {
+        return;
+    };
+    if drag.copy == copy {
+        return;
+    }
+    drag.copy = copy;
+    if let Some((client, _)) = drag.target {
+        clipboard
+            .queues
+            .entry(client)
+            .or_default()
+            .push_back(ClipboardEvent::DragActions);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +154,9 @@ pub(super) enum ClipboardEvent {
         y: f64,
     },
     DragDrop,
+    /// The drag's copy state changed: the target's drag offer settles its
+    /// action again.
+    DragActions,
     Target {
         source: u32,
         mime_type: Option<String>,
@@ -702,6 +749,8 @@ pub(super) fn send_selection_offer(
             drag: false,
             accepted: None,
             source_actions: 0,
+            target_actions: 0,
+            preferred_action: 0,
             chosen_action: 0,
             dropped: false,
             finished: false,
@@ -829,6 +878,8 @@ pub(super) fn send_pending_clipboard(
                             drag: true,
                             accepted: None,
                             source_actions: source.actions,
+                            target_actions: 0,
+                            preferred_action: 0,
                             chosen_action: 0,
                             dropped: false,
                             finished: false,
@@ -870,6 +921,50 @@ pub(super) fn send_pending_clipboard(
                     matches!(object, Object::DataDevice { .. }).then_some(*id)
                 }) {
                     connection.send(device, 2, Arguments::new())?;
+                }
+            }
+            ClipboardEvent::DragActions => {
+                let copy = context
+                    .clipboard
+                    .locked()
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.copy);
+                for (&offer, object) in objects.iter_mut() {
+                    if let Object::DataOffer {
+                        version,
+                        source_client,
+                        source,
+                        drag,
+                        source_actions,
+                        target_actions,
+                        preferred_action,
+                        chosen_action,
+                        finished,
+                        ..
+                    } = object
+                        && *drag
+                        && !*finished
+                        && *version >= 3
+                        && *target_actions != 0
+                    {
+                        let action =
+                            dnd_action(*source_actions, *target_actions, *preferred_action, copy);
+                        if action != *chosen_action {
+                            *chosen_action = action;
+                            connection.send(offer, 2, Arguments::new().uint(action))?;
+                            context
+                                .clipboard
+                                .locked()
+                                .queues
+                                .entry(*source_client)
+                                .or_default()
+                                .push_back(ClipboardEvent::Action {
+                                    source: *source,
+                                    action,
+                                });
+                        }
+                    }
                 }
             }
             ClipboardEvent::DragMotion { x, y } => {

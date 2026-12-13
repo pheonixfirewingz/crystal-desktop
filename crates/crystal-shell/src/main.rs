@@ -417,6 +417,14 @@ pub enum Msg {
     TaskbarApp(String),
     TaskbarNew(String),
     TaskbarMenu(String),
+    /// Primary press on a pinned taskbar app (may start a reorder drag).
+    TaskbarPress(String),
+    /// Press point inside the pressed pinned app.
+    TaskbarPointerDown(Point),
+    /// Drag motion inside the dragged pinned app.
+    TaskbarDragMove(Point),
+    /// Release of a pinned-app press.
+    TaskbarDragEnd(Point),
     TrayActivate(String),
     TraySecondary(String),
     TrayMenu(String),
@@ -709,6 +717,12 @@ pub struct Shell {
     /// When the last power-supply uevent arrived (chatty-driver detection).
     last_power_uevent: Option<Instant>,
     pulse: Option<crystal_ui::pulse::Subscription>,
+    /// A press on a pinned taskbar app that may become a reorder drag.
+    pub taskbar_drag: Option<taskbar::Drag>,
+    /// A reorder drag just ended: the click the release sends is not a launch.
+    swallow_taskbar_click: bool,
+    /// Taskbar apps sliding to new slots (centre-group x), by key.
+    pub taskbar_slides: HashMap<String, crystal_ui::anim::Tween>,
     /// Slider values while dragged (shown instead of the hardware value).
     pub dragging_brightness: Option<u8>,
     pub dragging_volume: Option<u8>,
@@ -1430,8 +1444,60 @@ impl Shell {
         let banner = self.animate_banner(now, cx);
         let osd = self.animate_osd(now, cx);
         let dock = self.animate_dock(now, cx);
-        self.next_frame = (popovers || banner || osd || dock)
+        let slides = self.animate_taskbar_slides(now, cx);
+        self.next_frame = (popovers || banner || osd || dock || slides)
             .then(|| now + self.motion_policy().frame_interval());
+    }
+
+    /// Redraws the taskbar while apps slide. Returns whether one still moves.
+    fn animate_taskbar_slides(&mut self, now: Instant, cx: &mut UpdateCx) -> bool {
+        if self.taskbar_slides.is_empty() {
+            return false;
+        }
+        self.taskbar_slides.retain(|_, slide| slide.is_active(now));
+        cx.invalidate_surface(TASKBAR, Redraw::View);
+        !self.taskbar_slides.is_empty()
+    }
+
+    /// Where each taskbar app is drawn now, by key.
+    fn taskbar_drawn(&self, now: Instant) -> HashMap<String, f32> {
+        let items = taskbar::items(self);
+        let positions = taskbar::drawn_positions(self, &items, now);
+        items
+            .into_iter()
+            .map(|item| item.key)
+            .zip(positions)
+            .collect()
+    }
+
+    /// Slides taskbar apps from where they were drawn (`before`) to their
+    /// slots now, except `skip` (the app under the pointer).
+    fn slide_taskbar(&mut self, before: &HashMap<String, f32>, now: Instant, skip: Option<&str>) {
+        let policy = self.motion_policy();
+        for (slot, item) in taskbar::items(self).into_iter().enumerate() {
+            let to = taskbar::slot_x(slot);
+            let Some(&from) = before.get(&item.key) else {
+                continue;
+            };
+            if Some(item.key.as_str()) == skip || (from - to).abs() < 0.5 {
+                continue;
+            }
+            let slide = crystal_ui::anim::Tween::start(
+                from,
+                to,
+                now,
+                crystal_ui::anim::REORDER_DURATION,
+                policy,
+            );
+            if slide.is_active(now) {
+                self.taskbar_slides.insert(item.key, slide);
+            } else {
+                self.taskbar_slides.remove(&item.key);
+            }
+        }
+        if !self.taskbar_slides.is_empty() {
+            self.next_frame = Some(self.next_frame.map_or(now, |frame| frame.min(now)));
+        }
     }
 
     /// Slides the phone dock in and out between the home screen and apps.
@@ -2772,6 +2838,12 @@ impl Shell {
             menu::Action::NewWindow(key) => self.launch_id(&key, &[]),
             menu::Action::CloseWindows(key) => self.close_app_windows(&key, cx),
             menu::Action::TaskbarPin(key) => self.toggle_taskbar_pin(&key, cx),
+            menu::Action::TaskbarMove(key, slot) => {
+                let now = Instant::now();
+                let before = self.taskbar_drawn(now);
+                self.move_taskbar_pin(&key, slot);
+                self.slide_taskbar(&before, now, None);
+            }
             menu::Action::Layout(mode) => self.set_layout(mode, cx),
             menu::Action::Window { id, request, value } => {
                 let mut args = window_args(id.0, id.1);
@@ -3284,6 +3356,19 @@ impl Shell {
             .iter()
             .filter(|window| taskbar::window_key_for(self, window) == key)
             .collect()
+    }
+
+    /// Moves the pinned `key` to `slot` among the taskbar's shown pins.
+    fn move_taskbar_pin(&mut self, key: &str, slot: usize) {
+        self.reload_before_save();
+        let mut config = self.config.current().clone();
+        let Some(pins) = taskbar::move_pin(self, &config.taskbar_pins, key, slot) else {
+            return;
+        };
+        config.taskbar_pins = pins;
+        if let Err(error) = self.config.save(config) {
+            eprintln!("crystal-shell: cannot save taskbar pins: {error}");
+        }
     }
 
     /// Pins `key` to the taskbar, or unpins it.
@@ -4090,7 +4175,61 @@ impl App for Shell {
                 let open = self.panel() == Some(Panel::Start);
                 self.set_panel((!open).then_some(Panel::Start), cx);
             }
-            Msg::TaskbarApp(key) => self.taskbar_click(&key, cx),
+            Msg::TaskbarApp(key) => {
+                if std::mem::take(&mut self.swallow_taskbar_click) {
+                    return Redraw::None;
+                }
+                self.taskbar_click(&key, cx);
+            }
+            Msg::TaskbarPress(key) => {
+                self.swallow_taskbar_click = false;
+                self.taskbar_drag = taskbar::Drag::start(self, key);
+                return Redraw::None;
+            }
+            // Drags follow the surface pointer: the pressed app moves under it.
+            Msg::TaskbarPointerDown(point) => {
+                let x = cx.pointer().unwrap_or(point).x;
+                if let Some(drag) = &mut self.taskbar_drag {
+                    drag.press(x);
+                }
+                return Redraw::None;
+            }
+            Msg::TaskbarDragMove(point) => {
+                let x = cx.pointer().unwrap_or(point).x;
+                let now = Instant::now();
+                let before = self.taskbar_drawn(now);
+                let Some(drag) = &mut self.taskbar_drag else {
+                    return Redraw::None;
+                };
+                if drag.motion(x) {
+                    let key = drag.key().to_owned();
+                    self.slide_taskbar(&before, now, Some(&key));
+                }
+                return if self.taskbar_drag.as_ref().is_some_and(taskbar::Drag::moved) {
+                    Redraw::View
+                } else {
+                    Redraw::None
+                };
+            }
+            Msg::TaskbarDragEnd(point) => {
+                let x = cx.pointer().unwrap_or(point).x;
+                let now = Instant::now();
+                let Some(drag) = &mut self.taskbar_drag else {
+                    return Redraw::None;
+                };
+                drag.motion(x);
+                // Where it was let go, so it settles into its slot.
+                let before = self.taskbar_drawn(now);
+                let Some(drag) = self.taskbar_drag.take() else {
+                    return Redraw::None;
+                };
+                if !drag.moved() {
+                    return Redraw::None;
+                }
+                self.swallow_taskbar_click = true;
+                self.move_taskbar_pin(drag.key(), drag.slot());
+                self.slide_taskbar(&before, now, None);
+            }
             Msg::TaskbarNew(key) => {
                 self.close_menu(cx);
                 self.launch_id(&key, &[]);
@@ -5203,6 +5342,9 @@ fn main() -> Result<()> {
         pulse: (!deterministic)
             .then(|| crystal_ui::pulse::Subscription::connect().ok())
             .flatten(),
+        taskbar_drag: None,
+        swallow_taskbar_click: false,
+        taskbar_slides: HashMap::new(),
         dragging_brightness: None,
         dragging_volume: None,
         start_popover: Popover::new(START),

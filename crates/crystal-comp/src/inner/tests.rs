@@ -1493,6 +1493,7 @@ fn drag_leave_resets_target_mime_and_action_feedback() {
             origin_surface: 7,
             icon_surface: None,
             toplevel: None,
+            copy: false,
             target: None,
             dropped: false,
         }),
@@ -2085,47 +2086,49 @@ fn presentation_dialog_and_toplevel_icon_protocols() {
     assert!(thread.join().unwrap().is_err());
 }
 
-#[test]
-fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
-    fn window(client_id: u64, x: i32) -> SurfaceSnapshot {
-        SurfaceSnapshot {
-            client_id,
-            surface_id: 7,
-            width: 100,
-            height: 100,
-            buffer_size: (100, 100),
-            pixels: vec![0; 10_000].into(),
-            title: String::new(),
-            app_id: String::new(),
-            maximized: false,
-            fullscreen: false,
-            tiled: false,
-            floating: false,
-            focused: false,
-            decoration_hover: None,
-            flat: false,
-            scaled: false,
-            x,
-            y: 0,
-            workspace: 0,
-            minimized: false,
-            kind: SurfaceKind::Application,
-            argb: false,
-            glass_regions: Vec::new().into(),
-            history: DamageHistory::default(),
-            dmabuf: None,
-            source_offset: (0, 0),
-            pixel_bounds: None,
-            client_decorated: true,
-            icon: None,
-            input_region: None,
-            color: None,
-            alpha_multiplier: u32::MAX,
-            hints: Default::default(),
-            anchor: None,
-        }
+/// A mapped surface for the drag tests.
+fn drag_window(client_id: u64, surface_id: u32, x: i32) -> SurfaceSnapshot {
+    SurfaceSnapshot {
+        client_id,
+        surface_id,
+        width: 100,
+        height: 100,
+        buffer_size: (100, 100),
+        pixels: vec![0; 10_000].into(),
+        title: String::new(),
+        app_id: String::new(),
+        maximized: false,
+        fullscreen: false,
+        tiled: false,
+        floating: false,
+        focused: false,
+        decoration_hover: None,
+        flat: false,
+        scaled: false,
+        x,
+        y: 0,
+        workspace: 0,
+        minimized: false,
+        kind: SurfaceKind::Application,
+        argb: false,
+        glass_regions: Vec::new().into(),
+        history: DamageHistory::default(),
+        dmabuf: None,
+        source_offset: (0, 0),
+        pixel_bounds: None,
+        client_decorated: true,
+        icon: None,
+        input_region: None,
+        color: None,
+        alpha_multiplier: u32::MAX,
+        hints: Default::default(),
+        anchor: None,
     }
-    let surfaces = Arc::new(Mutex::new(vec![window(82, 200), window(81, 0)]));
+}
+
+/// A server whose pointer rests at (10, 10) over client 81's surface 7.
+fn drag_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
+    let surfaces = Arc::new(Mutex::new(surfaces));
     let server = InnerServer {
         bell: Arc::new(Bell::default()),
         stop_waker: Arc::new(Waker::new().unwrap()),
@@ -2159,45 +2162,56 @@ fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
         (0, 0),
         Instant::now(),
     );
-    let connect = |client_id: u64| {
-        let (server_stream, client_stream) = UnixStream::pair().unwrap();
-        let shared = server.client_shared();
-        let thread =
-            std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
-        let mut client = Connection::from_stream(client_stream).unwrap();
+    server
+}
+
+/// Connects a client with a seat, data device 5, and surface 7 bound.
+fn connect_drag_client(
+    server: &InnerServer,
+    client_id: u64,
+) -> (Connection, std::thread::JoinHandle<io::Result<()>>) {
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let shared = server.client_shared();
+    let thread = std::thread::spawn(move || serve_client(server_stream, client_id, false, shared));
+    let mut client = Connection::from_stream(client_stream).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    client.send(1, 1, Arguments::new().new_id(2)).unwrap();
+    for _ in 0..PUBLIC_GLOBALS {
+        client.receive().unwrap();
+    }
+    for (name, interface, version, id) in [
+        (GLOBAL_SEAT, "wl_seat", 7, 3),
+        (GLOBAL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3, 4),
+        (GLOBAL_COMPOSITOR, "wl_compositor", 4, 6),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 6, 10),
+        (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1", 1, 13),
+    ] {
         client
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .send(
+                2,
+                0,
+                Arguments::new()
+                    .uint(name)
+                    .string(interface)
+                    .uint(version)
+                    .new_id(id),
+            )
             .unwrap();
-        client.send(1, 1, Arguments::new().new_id(2)).unwrap();
-        for _ in 0..PUBLIC_GLOBALS {
-            client.receive().unwrap();
-        }
-        for (name, interface, version, id) in [
-            (GLOBAL_SEAT, "wl_seat", 7, 3),
-            (GLOBAL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3, 4),
-            (GLOBAL_COMPOSITOR, "wl_compositor", 4, 6),
-            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 6, 10),
-            (GLOBAL_TOPLEVEL_DRAG, "xdg_toplevel_drag_manager_v1", 1, 13),
-        ] {
-            client
-                .send(
-                    2,
-                    0,
-                    Arguments::new()
-                        .uint(name)
-                        .string(interface)
-                        .uint(version)
-                        .new_id(id),
-                )
-                .unwrap();
-        }
-        client.send(3, 0, Arguments::new().new_id(9)).unwrap();
-        client
-            .send(4, 1, Arguments::new().new_id(5).object(3))
-            .unwrap();
-        client.send(6, 0, Arguments::new().new_id(7)).unwrap();
-        (client, thread)
-    };
+    }
+    client.send(3, 0, Arguments::new().new_id(9)).unwrap();
+    client
+        .send(4, 1, Arguments::new().new_id(5).object(3))
+        .unwrap();
+    client.send(6, 0, Arguments::new().new_id(7)).unwrap();
+    (client, thread)
+}
+
+#[test]
+fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
+    let server = drag_server(vec![drag_window(82, 7, 200), drag_window(81, 7, 0)]);
+    let connect = |client_id: u64| connect_drag_client(&server, client_id);
     let (mut source, source_thread) = connect(81);
     let (mut target, target_thread) = connect(82);
     // The source's surface 7 is an xdg_toplevel; attach it to a drag.
@@ -2280,6 +2294,113 @@ fn toplevel_drag_moves_the_window_and_skips_it_as_a_target() {
         .unwrap();
     assert!(source_thread.join().unwrap().is_err());
     drop(target);
+    target_thread.join().unwrap().ok();
+}
+
+#[test]
+fn ctrl_during_a_drag_makes_the_drop_a_copy() {
+    let server = drag_server(vec![drag_window(82, 7, 200), drag_window(81, 7, 0)]);
+    let (mut source, source_thread) = connect_drag_client(&server, 81);
+    let (mut target, target_thread) = connect_drag_client(&server, 82);
+    source.send(4, 0, Arguments::new().new_id(8)).unwrap();
+    source
+        .send(8, 0, Arguments::new().string("text/uri-list"))
+        .unwrap();
+    source.send(8, 2, Arguments::new().uint(3)).unwrap();
+    server.forward_input(InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    });
+    let grab = expect_event(&mut source, 9, 3);
+    let serial = Reader::new(&grab.body).uint().unwrap();
+    source
+        .send(
+            5,
+            0,
+            Arguments::new().object(8).object(7).object(0).uint(serial),
+        )
+        .unwrap();
+    wait_for(|| server.clipboard.locked().drag.is_some());
+    server.forward_input(InputEvent::PointerMotion { x: 220.0, y: 30.0 });
+    let enter = expect_event(&mut target, 5, 1);
+    let mut reader = Reader::new(&enter.body);
+    for _ in 0..4 {
+        reader.uint().unwrap();
+    }
+    let offer = reader.uint().unwrap();
+    // The target accepts copy and move and prefers move: a move.
+    target
+        .send(offer, 4, Arguments::new().uint(3).uint(2))
+        .unwrap();
+    let action = |target: &mut Connection| {
+        Reader::new(&expect_event(target, offer, 2).body)
+            .uint()
+            .unwrap()
+    };
+    assert_eq!(action(&mut target), 2);
+    // Ctrl makes it a copy, though the target has no keyboard focus.
+    let modifiers = |depressed| InputEvent::Modifiers {
+        depressed,
+        latched: 0,
+        locked: 0,
+        group: 0,
+    };
+    server.forward_input(modifiers(4));
+    assert_eq!(action(&mut target), 1);
+    server.forward_input(modifiers(0));
+    assert_eq!(action(&mut target), 2);
+    drop(source);
+    drop(target);
+    source_thread.join().unwrap().ok();
+    target_thread.join().unwrap().ok();
+}
+
+#[test]
+fn drag_icon_committed_before_the_drag_is_never_the_drop_target() {
+    // Client 81's surface 15 was committed without a role before it became
+    // the drag icon (as crystal-ui does), so it was mapped as a window and
+    // sits under the pointer.
+    let mut icon = drag_window(81, 15, 200);
+    icon.y = 20;
+    let server = drag_server(vec![drag_window(82, 7, 200), drag_window(81, 7, 0), icon]);
+    let (mut source, source_thread) = connect_drag_client(&server, 81);
+    let (mut target, target_thread) = connect_drag_client(&server, 82);
+    source.send(6, 0, Arguments::new().new_id(15)).unwrap();
+    source.send(4, 0, Arguments::new().new_id(8)).unwrap();
+    source
+        .send(8, 0, Arguments::new().string("text/uri-list"))
+        .unwrap();
+    source.send(8, 2, Arguments::new().uint(3)).unwrap();
+    server.forward_input(InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    });
+    let grab = expect_event(&mut source, 9, 3);
+    let serial = Reader::new(&grab.body).uint().unwrap();
+    source
+        .send(
+            5,
+            0,
+            Arguments::new().object(8).object(7).object(15).uint(serial),
+        )
+        .unwrap();
+    wait_for(|| server.clipboard.locked().drag.is_some());
+    let icon = server
+        .surfaces
+        .locked()
+        .iter()
+        .find(|s| (s.client_id, s.surface_id) == (81, 15))
+        .map(|s| s.kind);
+    assert_eq!(icon, Some(SurfaceKind::Overlay));
+    // The window under the icon is the target.
+    server.forward_input(InputEvent::PointerMotion { x: 220.0, y: 30.0 });
+    let enter = expect_event(&mut target, 5, 1);
+    let mut reader = Reader::new(&enter.body);
+    let _serial = reader.uint().unwrap();
+    assert_eq!(reader.uint().unwrap(), 7);
+    drop(source);
+    drop(target);
+    source_thread.join().unwrap().ok();
     target_thread.join().unwrap().ok();
 }
 

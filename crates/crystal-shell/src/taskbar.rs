@@ -9,7 +9,7 @@ use crate::{
 use crystal_renderer::Theme;
 use crystal_ui::geom::{Insets, Point, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
-use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row};
+use crystal_ui::layout::{Align, Column, Justify, PanelBox, Row, Stack};
 use crystal_ui::text::{FontWeight, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
@@ -24,6 +24,10 @@ const CELL: f32 = 44.0;
 const BUTTON: f32 = 40.0;
 const GAP: f32 = 2.0;
 const PADDING: f32 = 6.0;
+/// One app cell and the gap after it.
+const STEP: f32 = CELL + GAP;
+/// Travel before a press on a pin becomes a reorder drag instead of a click.
+const DRAG_SLOP: f32 = 8.0;
 
 /// One app in the centre group: the pins from `config.json`
 /// (`taskbar_pins`) first, then running apps that are not pinned.
@@ -33,6 +37,140 @@ pub struct Item {
     pub key: String,
     /// The app's logo, or its glyph when it has none.
     pub icon: AppIcon,
+}
+
+/// A press on a pinned app, and the reorder drag it may become. While the
+/// drag runs, [`items`] shows the app at `slot`; the release saves it there.
+#[derive(Debug)]
+pub struct Drag {
+    key: String,
+    /// The app's slot among the shown pins when pressed.
+    from: usize,
+    /// The slot it shows at now.
+    slot: usize,
+    /// Shown pins: the last slot is `pins - 1`.
+    pins: usize,
+    /// The press, in surface coordinates.
+    origin: Option<f32>,
+    /// How far the pointer has travelled from the press.
+    travel: f32,
+    moved: bool,
+}
+
+impl Drag {
+    /// A press on `key`, or `None` when it is not a shown pin.
+    pub fn start(shell: &Shell, key: String) -> Option<Self> {
+        let pins = shown_pins(shell);
+        let from = pins.iter().position(|pin| *pin == key)?;
+        Some(Self {
+            key,
+            from,
+            slot: from,
+            pins: pins.len(),
+            origin: None,
+            travel: 0.0,
+            moved: false,
+        })
+    }
+
+    /// The press, at surface x `x`.
+    pub fn press(&mut self, x: f32) {
+        self.origin = Some(x);
+    }
+
+    /// A motion to surface x `x`. Whether its slot changed.
+    pub fn motion(&mut self, x: f32) -> bool {
+        let Some(origin) = self.origin else {
+            return false;
+        };
+        let travel = x - origin;
+        if !self.moved && travel.abs() <= DRAG_SLOP {
+            return false;
+        }
+        self.moved = true;
+        self.travel = travel;
+        let slot = (self.from as f32 + travel / STEP)
+            .round()
+            .clamp(0.0, self.pins.saturating_sub(1) as f32) as usize;
+        let changed = slot != self.slot;
+        self.slot = slot;
+        changed
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Whether the press travelled far enough to be a drag, not a click.
+    pub fn moved(&self) -> bool {
+        self.moved
+    }
+
+    /// Where the dragged app is drawn: under the pointer, within the pins.
+    fn drawn_x(&self) -> f32 {
+        (slot_x(self.from) + self.travel).clamp(slot_x(0), slot_x(self.pins.saturating_sub(1)))
+    }
+}
+
+/// Left edge of app `slot` in the centre group (after Start).
+pub fn slot_x(slot: usize) -> f32 {
+    BUTTON + GAP + slot as f32 * STEP
+}
+
+/// Where each of `items` is drawn now: the dragged app under the pointer,
+/// sliding apps on their way, the rest in their slots.
+pub fn drawn_positions(shell: &Shell, items: &[Item], now: std::time::Instant) -> Vec<f32> {
+    let drag = shell.taskbar_drag.as_ref().filter(|drag| drag.moved);
+    items
+        .iter()
+        .enumerate()
+        .map(|(slot, item)| match drag {
+            Some(drag) if drag.key == item.key => drag.drawn_x(),
+            _ => shell
+                .taskbar_slides
+                .get(&item.key)
+                .map_or(slot_x(slot), |slide| slide.value(now)),
+        })
+        .collect()
+}
+
+/// The pins the taskbar shows, in order (pins whose app is gone are hidden).
+pub fn shown_pins(shell: &Shell) -> Vec<String> {
+    shell
+        .config
+        .current()
+        .taskbar_pins
+        .iter()
+        .filter(|pin| launchable(shell, pin))
+        .cloned()
+        .collect()
+}
+
+/// `pins` with `key` moved to `slot` among the shown pins; hidden pins keep
+/// their places. `None` when `key` is not shown or would not move.
+pub fn move_pin(shell: &Shell, pins: &[String], key: &str, slot: usize) -> Option<Vec<String>> {
+    let shown: Vec<&String> = pins.iter().filter(|pin| launchable(shell, pin)).collect();
+    let from = shown.iter().position(|pin| *pin == key)?;
+    let slot = slot.min(shown.len() - 1);
+    if from == slot {
+        return None;
+    }
+    let mut order = shown;
+    let moved = order.remove(from);
+    order.insert(slot, moved);
+    let mut result: Vec<String> = pins.iter().filter(|pin| *pin != key).cloned().collect();
+    let at = match order.get(slot + 1) {
+        // Before the shown pin that now follows it.
+        Some(next) => result.iter().position(|pin| pin == *next)?,
+        // Last: just after the shown pin that now precedes it.
+        None => result.iter().position(|pin| pin == order[slot - 1])? + 1,
+    };
+    result.insert(at, key.to_owned());
+    Some(result)
 }
 
 /// The icon for taskbar `key`: its logo when one was loaded, else its glyph.
@@ -250,6 +388,12 @@ pub fn items(shell: &Shell) -> Vec<Item> {
             }
         })
         .collect();
+    if let Some(drag) = shell.taskbar_drag.as_ref().filter(|drag| drag.moved)
+        && let Some(from) = items.iter().position(|item| item.key == drag.key)
+    {
+        let item = items.remove(from);
+        items.insert(drag.slot.min(items.len()), item);
+    }
     for window in &shell.windows {
         let key = window_key_for(shell, window);
         if !items.iter().any(|item| item.key == key) {
@@ -581,15 +725,15 @@ pub fn view(shell: &Shell) -> Node<Msg> {
                 && (compact || window.workspace == shell.workspace)
         })
         .map(|window| window_key_for(shell, window));
-    let mut centre = vec![
-        taskbar_button(
-            Node::logo(Logo::new(22.0)),
-            0.0,
-            shell.panel() == Some(Panel::Start),
-        )
-        .width_px(BUTTON)
-        .on_click(Msg::StartButton),
-    ];
+    let start = taskbar_button(
+        Node::logo(Logo::new(22.0)),
+        0.0,
+        shell.panel() == Some(Panel::Start),
+    )
+    .width_px(BUTTON)
+    .on_click(Msg::StartButton);
+    let mut centre = Vec::with_capacity(items.len() + 1);
+    let pinned = &shell.config.current().taskbar_pins;
     for item in &items {
         let running = !shell.taskbar_windows(&item.key).is_empty();
         let focused = focused_key.as_deref() == Some(item.key.as_str());
@@ -599,11 +743,21 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             .on_secondary(Msg::TaskbarMenu(item.key.clone()));
         if compact {
             button = button.on_long_press(Msg::TaskbarMenu(item.key.clone()));
+        } else if pinned.contains(&item.key) {
+            // Dragging a pin along the taskbar reorders it. The key keeps the
+            // dragged node alive while it moves between slots.
+            button = button
+                .key(format!("taskbar-app:{}", item.key))
+                .on_press(Msg::TaskbarPress(item.key.clone()))
+                .on_pointer_down(Msg::TaskbarPointerDown)
+                .on_pointer_drag(Msg::TaskbarDragMove)
+                .on_pointer_up(Msg::TaskbarDragEnd);
         }
         centre.push(button);
     }
 
     if compact {
+        centre.insert(0, start);
         let dock_row = Node::row(
             Row::new(centre)
                 .with_gap(GAP)
@@ -683,7 +837,28 @@ pub fn view(shell: &Shell) -> Node<Msg> {
     )
     .width_px(side);
 
-    let centre = Node::row(Row::new(centre).with_gap(GAP).with_align(Align::Center));
+    // The apps are placed by hand so they can slide while one is reordered.
+    // The dragged app goes last, on top of the ones it passes.
+    let positions = drawn_positions(shell, &items, std::time::Instant::now());
+    let dragged = shell
+        .taskbar_drag
+        .as_ref()
+        .filter(|drag| drag.moved)
+        .and_then(|drag| items.iter().position(|item| item.key == drag.key));
+    let mut placed: Vec<Node<Msg>> = vec![start.stack_position(Point::new(0.0, 0.0))];
+    let mut on_top = None;
+    for (index, (node, x)) in centre.into_iter().zip(positions).enumerate() {
+        let node = node.stack_position(Point::new(x, 0.0));
+        if Some(index) == dragged {
+            on_top = Some(node);
+        } else {
+            placed.push(node);
+        }
+    }
+    placed.extend(on_top);
+    let centre = Node::stack(Stack::new(placed).with_align(Align::Start, Align::Start))
+        .width_px(centre_width(items.len()))
+        .height_px(BUTTON);
 
     // Right: tray apps, usage, block sleep, status, and clock.
     let mut right_items = Vec::new();

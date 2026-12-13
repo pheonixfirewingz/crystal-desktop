@@ -119,6 +119,9 @@ pub struct FileChooser {
     offset: f32,
     /// The list's visible height from the last view, for keyboard reveal.
     visible: Cell<f32>,
+    /// Whether the accept button is enabled, when the owner decides it
+    /// (a save dialog's typed name, a folder picker); else a picked file.
+    ready: Option<bool>,
 }
 
 impl std::fmt::Debug for FileChooser {
@@ -166,6 +169,7 @@ impl FileChooser {
             preview: None,
             error: None,
             offset: 0.0,
+            ready: None,
             visible: Cell::new(0.0),
         };
         let start = start.and_then(|path| crystal_sys::fs::canonicalize(path).ok());
@@ -196,6 +200,20 @@ impl FileChooser {
     }
 
     /// The selected file, if any (never a folder).
+    /// Lets the owner enable the accept button without a selected file
+    /// (`Some`), as a save dialog does once it has a name, or restores the
+    /// default (`None`: enabled while a file is selected).
+    pub fn set_ready(&mut self, ready: Option<bool>) {
+        self.ready = ready;
+    }
+
+    /// Whether the accept button is enabled.
+    pub fn accept_ready(&self) -> bool {
+        self.ready.unwrap_or_else(|| {
+            self.selection().is_some() && (!self.filter.is_image() || self.preview.is_some())
+        })
+    }
+
     pub fn selection(&self) -> Option<PathBuf> {
         let entry = &self.entries[self.selected?];
         (!entry.directory).then(|| self.dir.join(&entry.name))
@@ -635,8 +653,7 @@ impl FileChooser {
         } else {
             Label::new(self.filter.name).secondary()
         };
-        let ready =
-            self.selection().is_some() && (!self.filter.is_image() || self.preview.is_some());
+        let ready = self.accept_ready();
         Node::row(
             Row::new(vec![
                 Node::label(status.ellipsis(true).with_style(TextStyle::caption())).grow(1.0),
