@@ -843,8 +843,8 @@ mod tests {
                 .unwrap();
         // Make Beryl depend on resvg.
         let tampered = lock.replacen(
-            "name = \"crystal-beryl\"\nversion = \"0.7.0-alpha\"\ndependencies = [\n",
-            "name = \"crystal-beryl\"\nversion = \"0.7.0-alpha\"\ndependencies = [\n \"resvg\",\n",
+            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n",
+            "name = \"crystal-beryl\"\nversion = \"0.8.0-alpha\"\ndependencies = [\n \"resvg\",\n",
             1,
         );
         assert_ne!(tampered, lock);
