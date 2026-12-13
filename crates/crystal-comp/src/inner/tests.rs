@@ -2930,6 +2930,74 @@ fn shell_panels_are_modal_grab_the_keyboard_and_close_on_outside_clicks() {
     assert_eq!(server.input.locked().active_panel, None);
 }
 
+/// Closing Start with Super hands the keyboard back before the modifiers
+/// change, so the shell never hears Super go up. The next time it gets the
+/// keyboard it must be told, or its search ignores every letter.
+#[test]
+fn reopened_start_does_not_think_super_is_still_held() {
+    const SUPER: u32 = 1 << 6;
+    let server = test_server(Vec::new());
+    server.input.locked().keyboard_focus = Some((7, 1));
+    // As the seat reports it: the key, then the modifiers.
+    let tap = || {
+        for (pressed, depressed) in [(true, SUPER), (false, 0)] {
+            server.forward_input(InputEvent::Key { key: 125, pressed });
+            server.forward_input(InputEvent::Modifiers {
+                depressed,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            });
+        }
+    };
+    // What the shell believes after reading all it was sent.
+    let shell_modifiers = || {
+        server.input.locked().queues[&SHELL_CLIENT]
+            .iter()
+            .filter_map(|event| match event {
+                RoutedInput::Modifiers { depressed, .. } => Some(*depressed),
+                _ => None,
+            })
+            .next_back()
+    };
+    tap();
+    set_keyboard_grab(&mut server.input.locked(), Some((SHELL_CLIENT, 3)));
+    tap();
+    assert_eq!(server.input.locked().keyboard_grab, None);
+    // The focused window closes.
+    set_keyboard_focus(&mut server.input.locked(), None);
+    tap();
+    set_keyboard_grab(&mut server.input.locked(), Some((SHELL_CLIENT, 4)));
+    assert_eq!(shell_modifiers(), Some(0));
+}
+
+/// A window focused while a modifier is held learns of it right after
+/// `enter`, whichever way the focus moves.
+#[test]
+fn keyboard_enter_is_followed_by_the_current_modifiers() {
+    let mut hub = InputHub {
+        depressed_modifiers: 1 << 2,
+        locked_modifiers: 1 << 4,
+        ..InputHub::default()
+    };
+    set_keyboard_focus(&mut hub, Some((7, 1)));
+    set_keyboard_grab(&mut hub, Some((SHELL_CLIENT, 3)));
+    for (client, surface) in [(7, 1), (SHELL_CLIENT, 3)] {
+        let events: Vec<_> = hub.queues[&client].iter().take(2).collect();
+        assert!(matches!(
+            events[..],
+            [
+                RoutedInput::KeyboardEnter { surface: entered },
+                RoutedInput::Modifiers {
+                    depressed: 4,
+                    locked: 16,
+                    ..
+                }
+            ] if *entered == surface
+        ));
+    }
+}
+
 #[test]
 fn linux_dmabuf_feedback_buffers_and_deferred_release() {
     let server = test_server(Vec::new());
