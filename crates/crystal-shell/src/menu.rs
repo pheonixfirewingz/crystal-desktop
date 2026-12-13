@@ -165,7 +165,7 @@ pub fn desktop(shell: &Shell) -> MenuSpec<Action> {
             "Open terminal",
             Action::Launch("crystal.onyx"),
         )
-        .with_shortcut("Super+Q")
+        .with_shortcut("Super+T")
         .into(),
         item(
             IconName::Folder,

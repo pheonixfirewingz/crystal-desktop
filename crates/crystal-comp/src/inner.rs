@@ -3144,7 +3144,7 @@ impl InnerServer {
                             ShortcutAction::StartSearch => {
                                 toggle_start(&mut hub, protocol::PANEL_START_SEARCH);
                             }
-                            ShortcutAction::OpenTerminal | ShortcutAction::OpenTerminalAlt => {
+                            ShortcutAction::OpenTerminal => {
                                 close_panel(&mut hub);
                                 hub.terminal_requested = true;
                             }

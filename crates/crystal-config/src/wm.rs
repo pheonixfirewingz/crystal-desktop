@@ -282,7 +282,6 @@ impl fmt::Display for KeyCombo {
 pub enum ShortcutAction {
     StartSearch,
     OpenTerminal,
-    OpenTerminalAlt,
     OpenFiles,
     OpenBrowser,
     CloseWindow,
@@ -317,10 +316,9 @@ pub enum ShortcutAction {
     SnapBottomRight,
 }
 
-pub const SHORTCUT_ACTIONS: [ShortcutAction; 35] = [
+pub const SHORTCUT_ACTIONS: [ShortcutAction; 34] = [
     ShortcutAction::StartSearch,
     ShortcutAction::OpenTerminal,
-    ShortcutAction::OpenTerminalAlt,
     ShortcutAction::OpenFiles,
     ShortcutAction::OpenBrowser,
     ShortcutAction::CloseWindow,
@@ -360,7 +358,6 @@ impl ShortcutAction {
         match self {
             Self::StartSearch => "start_search",
             Self::OpenTerminal => "open_terminal",
-            Self::OpenTerminalAlt => "open_terminal_alt",
             Self::OpenFiles => "open_files",
             Self::OpenBrowser => "open_browser",
             Self::CloseWindow => "close_window",
@@ -400,7 +397,6 @@ impl ShortcutAction {
         match self {
             Self::StartSearch => "Start with search",
             Self::OpenTerminal => "Open terminal",
-            Self::OpenTerminalAlt => "Open terminal (alt)",
             Self::OpenFiles => "Open files",
             Self::OpenBrowser => "Open web browser",
             Self::CloseWindow => "Close window",
@@ -451,9 +447,7 @@ impl ShortcutAction {
             | Self::EmojiPicker
             | Self::ZoomIn
             | Self::ZoomOut => "Desktop & Shell",
-            Self::OpenTerminal | Self::OpenTerminalAlt | Self::OpenFiles | Self::OpenBrowser => {
-                "Applications"
-            }
+            Self::OpenTerminal | Self::OpenFiles | Self::OpenBrowser => "Applications",
             Self::CloseWindow
             | Self::FlipSplit
             | Self::ToggleFullscreen
@@ -478,8 +472,7 @@ impl ShortcutAction {
     pub const fn default_combo(self) -> KeyCombo {
         match self {
             Self::StartSearch => KeyCombo::new(MOD_SUPER, 19), // R
-            Self::OpenTerminal => KeyCombo::new(MOD_SUPER, 16), // Q
-            Self::OpenTerminalAlt => KeyCombo::new(MOD_SUPER, 20), // T
+            Self::OpenTerminal => KeyCombo::new(MOD_SUPER, 20), // T
             Self::OpenFiles => KeyCombo::new(MOD_SUPER, 18),   // E
             Self::OpenBrowser => KeyCombo::new(MOD_SUPER, 48), // B
             Self::CloseWindow => KeyCombo::new(MOD_SUPER, 46), // C
@@ -868,8 +861,8 @@ mod tests {
         assert_eq!(KeyCombo::parse("F11").unwrap().to_string(), "F11");
 
         let mut map = BTreeMap::new();
-        // Bind CloseWindow to Super+Q, which conflicts with OpenTerminal.
-        let conflict_combo = KeyCombo::parse("Super+Q").unwrap();
+        // Bind CloseWindow to Super+T, which conflicts with OpenTerminal.
+        let conflict_combo = KeyCombo::parse("Super+T").unwrap();
         let conflicts = shortcut_conflicts(&map, ShortcutAction::CloseWindow, conflict_combo);
         assert_eq!(conflicts, vec![ShortcutAction::OpenTerminal]);
 

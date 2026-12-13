@@ -702,11 +702,11 @@ fn floating_move_and_workspace_switch_are_deterministic() {
     });
     assert_eq!(server.input.locked().active_panel, None);
     assert_eq!(server.take_panel_request(), Some(protocol::PANEL_CLOSE));
+    // Super+Q is free; Super+T opens the terminal.
     server.forward_input(InputEvent::Key {
         key: 16,
         pressed: true,
     });
-    assert!(server.take_terminal_request());
     assert!(!server.take_terminal_request());
     server.forward_input(InputEvent::Key {
         key: 20,
