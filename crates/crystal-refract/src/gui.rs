@@ -190,7 +190,6 @@ pub enum Page {
     DateTime,
     Language,
     Defaults,
-    Startup,
     Updates,
     About,
 }
@@ -218,7 +217,6 @@ impl Page {
             "datetime" => Self::DateTime,
             "language" => Self::Language,
             "defaults" => Self::Defaults,
-            "startup" => Self::Startup,
             "updates" => Self::Updates,
             "about" => Self::About,
             _ => return None,
@@ -247,7 +245,6 @@ impl Page {
             Self::DateTime => "Date & Time",
             Self::Language => "Language & Region",
             Self::Defaults => "Default Apps",
-            Self::Startup => "Startup Apps",
             Self::Updates => "Software Update",
             Self::About => "About",
         }
@@ -256,10 +253,10 @@ impl Page {
     pub const fn icon(self) -> (IconName, ColorToken) {
         use ColorToken::{IconData, Text, Text2};
         use IconName::{
-            ArrowsRotate, BatteryThreeQuarters, Bell, Bluetooth, Bolt, CircleHalfStroke,
-            CircleInfo, Clock, ComputerMouse, Display, Globe, HardDrive, Image, Keyboard, Language,
-            Print, ShieldHalved, TableCellsLarge, TableColumns, UniversalAccess, UserGroup,
-            VolumeHigh, Wifi,
+            ArrowsRotate, BatteryThreeQuarters, Bell, Bluetooth, CircleHalfStroke, CircleInfo,
+            Clock, ComputerMouse, Display, Globe, HardDrive, Image, Keyboard, Language, Print,
+            ShieldHalved, TableCellsLarge, TableColumns, UniversalAccess, UserGroup, VolumeHigh,
+            Wifi,
         };
         match self {
             Self::Wifi => (Wifi, IconData(0x2f8ae6)),
@@ -282,7 +279,6 @@ impl Page {
             Self::DateTime => (Clock, Text2),
             Self::Language => (Language, IconData(0x2f8ae6)),
             Self::Defaults => (TableCellsLarge, Text2),
-            Self::Startup => (Bolt, IconData(0xf0a01c)),
             Self::Updates => (ArrowsRotate, Text2),
             Self::About => (CircleInfo, Text2),
         }
@@ -316,7 +312,6 @@ impl Page {
             Self::DateTime => "clock time zone 24-hour week",
             Self::Language => "formats spelling",
             Self::Defaults => "terminal files editor browser",
-            Self::Startup => "autostart login startup background session",
             Self::Updates => "upgrade version restart",
             Self::About => "version memory budget license",
         }
@@ -340,7 +335,6 @@ pub const PAGES: &[&[Page]] = &[
         Page::DateTime,
         Page::Language,
         Page::Defaults,
-        Page::Startup,
         Page::Updates,
         Page::About,
     ],
@@ -355,8 +349,6 @@ pub enum Msg {
     Set(&'static str, String),
     Select(&'static str),
     Allow(String, bool),
-    ToggleStartup(String, bool),
-    RefreshStartup,
     AppPage(usize),
     Slide(&'static str, u8),
     CommitSlider,
@@ -574,7 +566,6 @@ pub struct Refract {
     query: String,
     searching: bool,
     pub app_page: usize,
-    pub startup_apps: Vec<crystal_ui::autostart::AutostartEntry>,
     pub updates_page: usize,
     pub installed_page: usize,
     pub installed_filter: Option<PackageSource>,
@@ -661,11 +652,6 @@ impl Refract {
             selected_rule_span: None,
             slider: None,
             app_page: 0,
-            startup_apps: if page == Page::Startup {
-                crystal_ui::autostart::discover()
-            } else {
-                Vec::new()
-            },
             updates_page: 0,
             installed_page: 0,
             installed_filter: None,
@@ -2655,21 +2641,8 @@ impl App for Refract {
         let mut needs_sync = false;
         match msg {
             Msg::Go(page) => {
-                if page == Page::Startup {
-                    self.startup_apps = crystal_ui::autostart::discover();
-                }
                 self.go(page);
                 needs_sync = true;
-            }
-            Msg::ToggleStartup(id, enabled) => {
-                if let Err(error) = crystal_ui::autostart::set_enabled(&id, enabled) {
-                    self.status = Some(format!("Could not update startup app: {error}"));
-                } else {
-                    self.startup_apps = crystal_ui::autostart::discover();
-                }
-            }
-            Msg::RefreshStartup => {
-                self.startup_apps = crystal_ui::autostart::discover();
             }
             Msg::History(step) => {
                 let next = self
@@ -3451,7 +3424,7 @@ mod tests {
         let store = ConfigStore::open(path.join("config.json")).unwrap();
         let watch = ConfigWatcher::new(store.path()).unwrap();
         let mut app = Refract::new(store, watch, Page::Appearance, false, None);
-        assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 23);
+        assert_eq!(PAGES.iter().map(|group| group.len()).sum::<usize>(), 22);
         for (width, height) in [(880, 620), (390, 740)] {
             app.compact = width < 640;
             let Ok(font) = crystal_renderer::SoftwareFont::open_default() else {

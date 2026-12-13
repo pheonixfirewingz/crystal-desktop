@@ -209,41 +209,6 @@ impl Refract {
             )
     }
 
-    pub(crate) fn startup_page(&self) -> Vec<Item> {
-        let mut rows = Vec::new();
-        for entry in &self.startup_apps {
-            let source = match entry.source {
-                crystal_ui::autostart::AutostartSource::User => "User",
-                crystal_ui::autostart::AutostartSource::System => "System",
-            };
-            let detail = if entry.comment.is_empty() {
-                format!("{source} · {}", entry.exec)
-            } else {
-                format!("{source} · {}", entry.comment)
-            };
-            let key = format!("startup:{}", entry.id);
-            rows.push(detail_row(
-                device_glyph(IconName::Bolt, entry.enabled),
-                &entry.name,
-                &detail,
-                vec![self.switch(
-                    &key,
-                    entry.enabled,
-                    Msg::ToggleStartup(entry.id.clone(), !entry.enabled),
-                )],
-                None,
-            ));
-        }
-        if rows.is_empty() {
-            rows.push(shown("Startup apps", "No XDG autostart entries found"));
-        }
-        rows.push(action("Autostart list", "Refresh", Msg::RefreshStartup));
-        vec![section(
-            rows,
-            "Applications in ~/.config/autostart and /etc/xdg/autostart run automatically when you sign in to Crystal.",
-        )]
-    }
-
     pub(crate) fn privacy_page(&self) -> Vec<Item> {
         use crate::privacy::Resource;
         let c = self.store.current();

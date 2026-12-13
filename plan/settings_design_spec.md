@@ -44,6 +44,10 @@ The sidebar sits on the full window glass with no fill of its own. A 1px
 
 The sidebar scrolls when it is taller than the window.
 
+Startup apps are not a category here. They are turned on and off on the
+Startup apps page of Quartz (`crystal-quartz`), which lists the compositor and
+shell as required, with no switch.
+
 Each category is a 30px row with a 15px Font Awesome glyph in the
 category's colour, with no tile behind it (see Icons in `ui_design_spec.md`),
 and its name.

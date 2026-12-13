@@ -568,7 +568,19 @@ pub fn power_stats() -> io::Result<PowerStat> {
 struct StaticHostInfo {
     cpu_model: String,
     cpu_cores: u32,
+    cpu_max_freq_mhz: Option<u32>,
     kernel_version: String,
+}
+
+/// The highest `cpuinfo_max_freq` among the cpufreq policies in `dir`. Hybrid
+/// processors have a different limit for each core type.
+fn max_cpu_freq_mhz(dir: &Path) -> Option<u32> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|policy| read_u64_file(&policy.path().join("cpuinfo_max_freq")))
+        .max()
+        .map(|khz| (khz / 1000) as u32)
 }
 
 fn static_host_info() -> &'static StaticHostInfo {
@@ -591,6 +603,7 @@ fn static_host_info() -> &'static StaticHostInfo {
                 cpu_model
             },
             cpu_cores,
+            cpu_max_freq_mhz: max_cpu_freq_mhz(Path::new("/sys/devices/system/cpu/cpufreq")),
             kernel_version,
         }
     })
@@ -621,6 +634,7 @@ pub fn system_summary() -> io::Result<SystemSummary> {
         cpu_model: host.cpu_model.clone(),
         cpu_cores: host.cpu_cores,
         cpu_freq_mhz,
+        cpu_max_freq_mhz: host.cpu_max_freq_mhz,
         uptime_secs,
         load_avg,
         context_switches: counters.context_switches,
@@ -631,7 +645,21 @@ pub fn system_summary() -> io::Result<SystemSummary> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_cmdline, is_appimage_fuse_helper};
+    use super::{format_cmdline, is_appimage_fuse_helper, max_cpu_freq_mhz};
+
+    #[test]
+    fn max_cpu_freq_is_the_fastest_policy() {
+        let dir = std::env::temp_dir().join(format!("crystal-cpufreq-{}", std::process::id()));
+        assert_eq!(max_cpu_freq_mhz(&dir), None);
+        for (policy, khz) in [("policy0", "4700000\n"), ("policy4", "3500000\n")] {
+            std::fs::create_dir_all(dir.join(policy)).unwrap();
+            std::fs::write(dir.join(policy).join("cpuinfo_max_freq"), khz).unwrap();
+        }
+        // A policy without the file is skipped.
+        std::fs::create_dir_all(dir.join("policy8")).unwrap();
+        assert_eq!(max_cpu_freq_mhz(&dir), Some(4700));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cmdline_is_joined_and_cut_on_a_char_boundary() {

@@ -290,7 +290,6 @@ impl Hardware {
             | Page::Accessibility
             | Page::Keyboard
             | Page::Mouse
-            | Page::Startup
             | Page::About => {}
         }
     }

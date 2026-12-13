@@ -7,6 +7,7 @@ use crystal_sys::system::{
     SystemSummary,
 };
 use crystal_ui::apps::AppEntry;
+use crystal_ui::autostart::{self, AutostartEntry, AutostartSource};
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -89,6 +90,32 @@ impl SampleHistory {
     }
 }
 
+/// The section of the Processes page a process is listed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessKind {
+    App,
+    Background,
+    /// A part of the desktop itself, not an app that ships with it.
+    Crystal,
+}
+
+impl ProcessKind {
+    /// Every section in display order.
+    pub const ALL: [Self; 3] = [Self::App, Self::Background, Self::Crystal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::App => "Apps",
+            Self::Background => "Background processes",
+            Self::Crystal => "Crystal processes",
+        }
+    }
+
+    const fn app_if(app: bool) -> Self {
+        if app { Self::App } else { Self::Background }
+    }
+}
+
 /// Computed per-process row with instantaneous CPU% and disk I/O rate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessRow {
@@ -106,7 +133,7 @@ pub struct ProcessRow {
     pub gpu_kib: u64,
     pub disk_bps: u64,
     pub threads: u32,
-    pub is_app: bool,
+    pub kind: ProcessKind,
 }
 
 /// Processes grouped by application / process-tree root (Windows Task Manager Processes view).
@@ -114,7 +141,7 @@ pub struct ProcessRow {
 pub struct ProcessGroup {
     pub name: String,
     pub app_key: String,
-    pub is_app: bool,
+    pub kind: ProcessKind,
     pub primary_pid: u32,
     pub state: ProcessState,
     pub cpu_percent: f32,
@@ -180,12 +207,22 @@ pub struct AppHistoryRow {
     pub disk_write_bytes: u64,
 }
 
+/// Whether a startup entry runs at sign-in, and whether that may change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupStatus {
+    /// Part of the session itself. It has no switch: without it the next
+    /// sign-in has no desktop.
+    Required,
+    /// An XDG autostart file the user may turn on and off.
+    Autostart { id: String, enabled: bool },
+}
+
 /// Discovered XDG autostart or session startup application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupEntry {
     pub name: String,
     pub command: String,
-    pub enabled: bool,
+    pub status: StartupStatus,
     pub impact: &'static str,
     pub source: &'static str,
 }
@@ -563,7 +600,7 @@ impl TelemetryState {
                 0.0
             };
             let disk_bps = ((delta_r.saturating_add(delta_w)) as f64 / elapsed_secs) as u64;
-            let (display_name, app_key, is_app) = classify_process(p, apps, self.my_uid);
+            let (display_name, app_key, kind) = classify_process(p, apps, self.my_uid);
 
             // Accumulate bounded App History
             if let Some(hist) = self.app_history.get_mut(&display_name) {
@@ -599,7 +636,7 @@ impl TelemetryState {
                 gpu_kib: p.gpu_kib,
                 disk_bps,
                 threads: p.threads,
-                is_app,
+                kind,
             });
         }
 
@@ -800,6 +837,11 @@ impl TelemetryState {
         self.app_history.clear();
     }
 
+    /// Re-reads the autostart files on demand (never polled on a timer).
+    pub fn refresh_startup_apps(&mut self) {
+        self.startup_apps = discover_startup_apps();
+    }
+
     /// Loads systemd services on demand (never polled on a timer).
     pub fn refresh_services(&mut self) {
         let mut entries = Vec::new();
@@ -855,12 +897,39 @@ fn is_appimage_mount(lower_cmd: &str) -> bool {
             .is_some_and(|arg0| arg0.ends_with(".appimage"))
 }
 
-fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String, String, bool) {
-    if matches!(p.name.as_str(), "crystal-comp" | "crystal-shell") {
-        return ("Crystal Desktop".into(), "crystal".into(), true);
+/// The name of the desktop component `p` is, if it is one. Crystal's apps
+/// (Lattice windows, Onyx, Refract, ...) are not components. The kernel cuts
+/// process names to 15 bytes.
+fn crystal_component(p: &ProcessInfo) -> Option<&'static str> {
+    Some(match p.name.as_str() {
+        "crystal-comp" => "Crystal Compositor",
+        "crystal-shell" => "Crystal Shell",
+        "crystal-session" => "Crystal Session",
+        "crystal-greeter" => "Crystal Greeter",
+        "crystal-admin" => "Crystal Admin Helper",
+        "crystal-capture" => "Crystal Capture",
+        "crystal-reader" => "Crystal Screen Reader",
+        "crystal-ime" => "Crystal Input Method",
+        // The desktop icons; a Lattice without the flag is a file window.
+        "crystal-lattice" if p.cmdline.split_whitespace().any(|arg| arg == "--desktop") => {
+            "Crystal Desktop Icons"
+        }
+        // Started by the compositor for X11 apps.
+        "xwayland-satell" => "Xwayland",
+        _ => return None,
+    })
+}
+
+fn classify_process(
+    p: &ProcessInfo,
+    apps: &[AppEntry],
+    my_uid: u32,
+) -> (String, String, ProcessKind) {
+    if let Some(name) = crystal_component(p) {
+        return (name.into(), "crystal".into(), ProcessKind::Crystal);
     }
     if p.name == "crystal-quartz" {
-        return ("Quartz".into(), "crystal.quartz".into(), true);
+        return ("Quartz".into(), "crystal.quartz".into(), ProcessKind::App);
     }
     let lower_name = p.name.to_lowercase();
     let lower_cmd = p.cmdline.to_lowercase();
@@ -870,7 +939,11 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
         || lower_cmd.contains("t3-code")
         || lower_cmd.contains("/t3code")
     {
-        return ("T3 Code".into(), "t3code".into(), !appimage_mount);
+        return (
+            "T3 Code".into(),
+            "t3code".into(),
+            ProcessKind::app_if(!appimage_mount),
+        );
     }
     let matched = apps.iter().find(|app| {
         app.command.first().is_some_and(|cmd| {
@@ -879,7 +952,11 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
         })
     });
     if let Some(app) = matched {
-        return (app.name.clone(), app.id.clone(), !appimage_mount);
+        return (
+            app.name.clone(),
+            app.id.clone(),
+            ProcessKind::app_if(!appimage_mount),
+        );
     }
     let is_user_gui = p.uid == my_uid
         && !appimage_mount
@@ -891,8 +968,12 @@ fn classify_process(p: &ProcessInfo, apps: &[AppEntry], my_uid: u32) -> (String,
             || lower_cmd.contains("code")
             || lower_cmd.contains("alacritty")
             || lower_cmd.contains("kitty")
-            || lower_cmd.contains("crystal-"));
-    (p.name.clone(), p.name.clone(), is_user_gui)
+            || lower_name.starts_with("crystal-"));
+    (
+        p.name.clone(),
+        p.name.clone(),
+        ProcessKind::app_if(is_user_gui),
+    )
 }
 
 /// Session/init boundaries that launch user applications and should NOT absorb
@@ -906,6 +987,8 @@ fn is_session_boundary(p: &ProcessRow) -> bool {
                 | "crystal-comp"
                 | "crystal-shell"
                 | "crystal-lattice"
+                | "crystal-greeter"
+                | "crystal-session"
                 | "dbus-daemon"
                 | "dbus-broker"
                 | "sshd"
@@ -985,10 +1068,14 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
     let by_pid: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
 
     // For each row, walk `ppid` up to find its highest non-boundary ancestor.
-    // Don't absorb standalone Crystal apps (like Quartz/Onyx/Lattice) under another app.
+    // Don't absorb desktop components or standalone Crystal apps (like
+    // Quartz/Onyx/Lattice) under another app.
     let resolve_root = |start_idx: usize| -> usize {
         let start = &rows[start_idx];
-        if start.app_key.starts_with("crystal.") || is_session_boundary(start) {
+        if start.kind == ProcessKind::Crystal
+            || start.app_key.starts_with("crystal.")
+            || is_session_boundary(start)
+        {
             return start_idx;
         }
         let mut cur = start_idx;
@@ -1021,7 +1108,7 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
                 .or_insert_with(|| ProcessGroup {
                     name: root.display_name.clone(),
                     app_key: root.app_key.clone(),
-                    is_app: root.is_app,
+                    kind: root.kind,
                     primary_pid: root.pid,
                     state: root.state,
                     cpu_percent: 0.0,
@@ -1033,7 +1120,9 @@ pub fn group_processes(rows: &[ProcessRow]) -> Vec<ProcessGroup> {
                     members: Vec::new(),
                 })
         };
-        entry.is_app |= row.is_app;
+        if entry.kind == ProcessKind::Background && row.kind == ProcessKind::App {
+            entry.kind = ProcessKind::App;
+        }
         if row.pid == root.pid {
             entry.primary_pid = root.pid;
         }
@@ -1200,90 +1289,35 @@ fn parse_systemctl_line(line: &str, scope: &'static str) -> Option<ServiceEntry>
     })
 }
 
+fn session_component(name: &str, command: &str) -> StartupEntry {
+    StartupEntry {
+        name: name.into(),
+        command: command.into(),
+        status: StartupStatus::Required,
+        impact: "Low",
+        source: "Session",
+    }
+}
+
 fn discover_startup_apps() -> Vec<StartupEntry> {
     let mut entries = vec![
-        StartupEntry {
-            name: "Crystal Compositor".into(),
-            command: "crystal-comp".into(),
-            enabled: true,
-            impact: "Low",
-            source: "Session",
-        },
-        StartupEntry {
-            name: "Crystal Shell".into(),
-            command: "crystal-shell".into(),
-            enabled: true,
-            impact: "Low",
-            source: "Session",
-        },
+        session_component("Crystal Compositor", "crystal-comp"),
+        session_component("Crystal Shell", "crystal-shell"),
     ];
-    let mut dirs = Vec::new();
-    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME") {
-        dirs.push((std::path::PathBuf::from(cfg).join("autostart"), "User"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push((
-            std::path::PathBuf::from(home).join(".config/autostart"),
-            "User",
-        ));
-    }
-    dirs.push((std::path::PathBuf::from("/etc/xdg/autostart"), "System"));
-
-    let mut seen = std::collections::HashSet::new();
-    for (dir, source) in dirs {
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for item in read_dir.flatten().take(128) {
-            let path = item.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(fname) = path.file_name().and_then(|f| f.to_str()) else {
-                continue;
-            };
-            if !seen.insert(fname.to_owned()) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if let Some(entry) = parse_autostart_desktop(&text, source) {
-                entries.push(entry);
-            }
-        }
-    }
+    entries.extend(autostart::discover().into_iter().filter_map(startup_entry));
     entries.sort_by_key(|a| a.name.to_lowercase());
     entries
 }
 
-fn parse_autostart_desktop(contents: &str, source: &'static str) -> Option<StartupEntry> {
-    let mut in_entry = false;
-    let mut name = None;
-    let mut exec = None;
-    let mut enabled = true;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        match k {
-            "Name" if name.is_none() => name = Some(v.to_owned()),
-            "Exec" => exec = Some(v.to_owned()),
-            "Hidden" if v.eq_ignore_ascii_case("true") => enabled = false,
-            "X-GNOME-Autostart-enabled" if v.eq_ignore_ascii_case("false") => enabled = false,
-            _ => {}
-        }
+/// The row for an autostart file, or `None` if it cannot run in this session
+/// whatever its switch says (another desktop's, or not installed).
+fn startup_entry(entry: AutostartEntry) -> Option<StartupEntry> {
+    let switched_off = entry.hidden_or_disabled && entry.matches_desktop;
+    if !entry.enabled && !switched_off {
+        return None;
     }
-    let command = exec?;
-    let name = name?;
-    let impact = if !enabled {
+    let command = entry.exec;
+    let impact = if !entry.enabled {
         "None"
     } else if command.contains("electron") || command.contains("java") || command.contains("python")
     {
@@ -1295,11 +1329,17 @@ fn parse_autostart_desktop(contents: &str, source: &'static str) -> Option<Start
         "Medium"
     };
     Some(StartupEntry {
-        name,
+        name: entry.name,
         command,
-        enabled,
+        status: StartupStatus::Autostart {
+            id: entry.id,
+            enabled: entry.enabled,
+        },
         impact,
-        source,
+        source: match entry.source {
+            AutostartSource::User => "User",
+            AutostartSource::System => "System",
+        },
     })
 }
 
@@ -1423,7 +1463,7 @@ mod tests {
             gpu_kib: 0,
             disk_bps: 0,
             threads: 1,
-            is_app: false,
+            kind: ProcessKind::Background,
         };
         // udevd and two forked workers, each counting the shared parent
         // pages again; and a two-process group spanning two cgroups.
@@ -1495,7 +1535,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 1024,
                 threads: 12,
-                is_app: true,
+                kind: ProcessKind::App,
             },
             ProcessRow {
                 pid: 11,
@@ -1511,7 +1551,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 2048,
                 threads: 8,
-                is_app: true,
+                kind: ProcessKind::App,
             },
             ProcessRow {
                 pid: 20,
@@ -1527,7 +1567,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 0,
                 threads: 2,
-                is_app: true,
+                kind: ProcessKind::App,
             },
         ];
         let mut groups = group_processes(&rows);
@@ -1557,7 +1597,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 0,
                 threads: 1,
-                is_app: true,
+                kind: ProcessKind::App,
             },
             ProcessRow {
                 pid: 200,
@@ -1573,7 +1613,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 0,
                 threads: 10,
-                is_app: true,
+                kind: ProcessKind::App,
             },
             ProcessRow {
                 pid: 201,
@@ -1589,7 +1629,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 0,
                 threads: 6,
-                is_app: true,
+                kind: ProcessKind::App,
             },
             ProcessRow {
                 pid: 202,
@@ -1605,7 +1645,7 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 0,
                 threads: 8,
-                is_app: false,
+                kind: ProcessKind::Background,
             },
             ProcessRow {
                 pid: 203,
@@ -1621,12 +1661,12 @@ mod tests {
                 gpu_kib: 0,
                 disk_bps: 0,
                 threads: 2,
-                is_app: false,
+                kind: ProcessKind::Background,
             },
         ];
         let groups = group_processes(&rows);
         let t3 = groups.iter().find(|g| g.name == "T3 Code").unwrap();
-        assert!(t3.is_app);
+        assert_eq!(t3.kind, ProcessKind::App);
         assert_eq!(t3.count, 4);
         assert_eq!(t3.memory_kib, 355_000);
         assert_eq!(
@@ -1651,10 +1691,10 @@ mod tests {
             cgroup: String::new(),
             gpu_kib: 0,
         };
-        let (name, key, is_app) = classify_process(&fuse_info, &[], 1000);
+        let (name, key, kind) = classify_process(&fuse_info, &[], 1000);
         assert_eq!(
-            (name.as_str(), key.as_str(), is_app),
-            ("T3 Code", "t3code", false)
+            (name.as_str(), key.as_str(), kind),
+            ("T3 Code", "t3code", ProcessKind::Background)
         );
         let fuse_row = ProcessRow {
             pid: 90,
@@ -1670,14 +1710,93 @@ mod tests {
             gpu_kib: 0,
             disk_bps: 0,
             threads: 1,
-            is_app,
+            kind,
         };
         assert_eq!(
             subprocess_label(&fuse_row, "T3 Code"),
             "AppImage Mount (PID 90)"
         );
         let orphan_groups = group_processes(&[fuse_row]);
-        assert!(!orphan_groups[0].is_app);
+        assert_eq!(orphan_groups[0].kind, ProcessKind::Background);
+    }
+
+    #[test]
+    fn desktop_components_get_their_own_section() {
+        let row = |pid: u32, ppid: u32, name: &str, cmdline: &str| {
+            let info = ProcessInfo {
+                pid,
+                ppid,
+                uid: 1000,
+                name: name.into(),
+                cmdline: cmdline.into(),
+                state: ProcessState::Sleeping,
+                cpu_ticks: 0,
+                memory_kib: 1_000,
+                threads: 1,
+                read_bytes: 0,
+                write_bytes: 0,
+                cgroup: String::new(),
+                gpu_kib: 0,
+            };
+            let (display_name, app_key, kind) = classify_process(&info, &[], 1000);
+            ProcessRow {
+                pid,
+                ppid,
+                uid: 1000,
+                name: info.name,
+                display_name,
+                app_key,
+                cmdline: info.cmdline,
+                state: info.state,
+                cpu_percent: 0.0,
+                memory_kib: info.memory_kib,
+                gpu_kib: 0,
+                disk_bps: 0,
+                threads: 1,
+                kind,
+            }
+        };
+        let groups = group_processes(&[
+            row(10, 1, "crystal-greeter", "crystal-greeter"),
+            row(
+                11,
+                10,
+                "crystal-session",
+                "/bin/sh /usr/bin/crystal-session",
+            ),
+            row(12, 11, "crystal-comp", "crystal-comp --backend drm"),
+            row(13, 12, "crystal-shell", "crystal-shell"),
+            row(14, 12, "crystal-lattice", "crystal-lattice --desktop"),
+            row(15, 12, "xwayland-satell", "xwayland-satellite :0"),
+            row(16, 15, "Xwayland", "Xwayland :0"),
+            // Apps, background work, and another desktop's session.
+            row(20, 13, "crystal-lattice", "crystal-lattice /home"),
+            row(21, 13, "crystal-onyx", "crystal-onyx"),
+            row(22, 13, "sleep", "sleep 9 /src/crystal-desktop"),
+            row(23, 10, "sway", "sway"),
+        ]);
+        let mut crystal: Vec<(&str, usize)> = groups
+            .iter()
+            .filter(|g| g.kind == ProcessKind::Crystal)
+            .map(|g| (g.name.as_str(), g.count))
+            .collect();
+        crystal.sort_unstable();
+        assert_eq!(
+            crystal,
+            [
+                ("Crystal Compositor", 1),
+                ("Crystal Desktop Icons", 1),
+                ("Crystal Greeter", 1),
+                ("Crystal Session", 1),
+                ("Crystal Shell", 1),
+                ("Xwayland", 2),
+            ]
+        );
+        let kind = |name: &str| groups.iter().find(|g| g.name == name).unwrap().kind;
+        assert_eq!(kind("crystal-lattice"), ProcessKind::App);
+        assert_eq!(kind("crystal-onyx"), ProcessKind::App);
+        assert_eq!(kind("sleep"), ProcessKind::Background);
+        assert_eq!(kind("sway"), ProcessKind::Background);
     }
 
     #[test]
@@ -1689,6 +1808,43 @@ mod tests {
         assert_eq!(format_cpu_ticks(366_100), "1:01:01");
         assert_eq!(format_net_rate(1_250_000), "10.0 Mbps");
         assert_eq!(format_disk_rate(2 * 1024 * 1024), "2.0 MB/s");
+    }
+
+    fn startup_row(contents: &str) -> Option<StartupEntry> {
+        startup_entry(autostart::parse_desktop("demo", contents, AutostartSource::User).unwrap())
+    }
+
+    #[test]
+    fn only_session_components_are_required_at_startup() {
+        let entries = discover_startup_apps();
+        for command in ["crystal-comp", "crystal-shell"] {
+            assert!(entries.iter().any(|e| {
+                e.command == command && e.source == "Session" && e.status == StartupStatus::Required
+            }));
+        }
+        // An autostart file cannot claim to be required by its name.
+        let posing =
+            startup_row("[Desktop Entry]\nName=Crystal Shell\nExec=crystal-shell\nHidden=true\n")
+                .unwrap();
+        assert_eq!(
+            posing.status,
+            StartupStatus::Autostart {
+                id: "demo".into(),
+                enabled: false
+            }
+        );
+    }
+
+    #[test]
+    fn startup_leaves_out_entries_that_cannot_run_here() {
+        for line in [
+            "OnlyShowIn=GNOME;",
+            "OnlyShowIn=GNOME;\nHidden=true",
+            "TryExec=/nonexistent/crystal-demo",
+        ] {
+            let text = format!("[Desktop Entry]\nName=Demo\nExec=demo\n{line}\n");
+            assert_eq!(startup_row(&text), None, "{line}");
+        }
     }
 
     #[test]
@@ -1703,13 +1859,18 @@ mod tests {
         assert_eq!(svc.sub, "running");
         assert_eq!(svc.description, "Network Manager");
 
-        let autostart = parse_autostart_desktop(
+        let row = startup_row(
             "[Desktop Entry]\nName=Sync Agent\nExec=/usr/bin/sync-agent\nHidden=false\n",
-            "User",
         )
         .unwrap();
-        assert_eq!(autostart.name, "Sync Agent");
-        assert!(autostart.enabled);
-        assert_eq!(autostart.impact, "Low");
+        assert_eq!(row.name, "Sync Agent");
+        assert_eq!(
+            row.status,
+            StartupStatus::Autostart {
+                id: "demo".into(),
+                enabled: true
+            }
+        );
+        assert_eq!(row.impact, "Low");
     }
 }

@@ -121,6 +121,8 @@ pub(crate) enum Msg {
     CycleSpeed,
     RefreshNow,
     ClearAppHistory,
+    /// Turn the autostart file with this ID on or off.
+    SetStartup(String, bool),
     OpenRunDialog,
     CloseRunDialog,
     SubmitRunDialog,
@@ -285,6 +287,9 @@ impl App for Quartz {
             Msg::SelectPage(page) => {
                 let prev_scope = self.sample_scope();
                 self.page = page;
+                if page == Page::Startup {
+                    self.telemetry.refresh_startup_apps();
+                }
                 if page == Page::Services && !self.telemetry.services_loaded {
                     self.telemetry.refresh_services();
                 } else if self.sample_scope() != prev_scope && self.speed != UpdateSpeed::Paused {
@@ -381,6 +386,8 @@ impl App for Quartz {
                 self.telemetry.sample(&self.apps, now, self.sample_scope());
                 if self.page == Page::Services {
                     self.telemetry.refresh_services();
+                } else if self.page == Page::Startup {
+                    self.telemetry.refresh_startup_apps();
                 }
                 self.schedule_next_sample(now);
                 Redraw::View
@@ -388,6 +395,16 @@ impl App for Quartz {
             Msg::ClearAppHistory => {
                 self.telemetry.clear_app_history();
                 self.set_status("Cleared session app history.", now);
+                Redraw::View
+            }
+            Msg::SetStartup(id, enabled) => {
+                match crystal_ui::autostart::set_enabled(&id, enabled) {
+                    Ok(()) => self.set_status("Takes effect at the next sign-in.", now),
+                    Err(err) => {
+                        self.set_status(format!("Could not change the startup app: {err}"), now);
+                    }
+                }
+                self.telemetry.refresh_startup_apps();
                 Redraw::View
             }
             Msg::OpenRunDialog => {
