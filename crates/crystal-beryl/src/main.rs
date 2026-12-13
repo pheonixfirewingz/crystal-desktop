@@ -10,14 +10,16 @@ use crystal_ui::widgets::{
     EditResult, EditorPointer, FileChooser, FileChooserEvent, FileChooserMsg, FileFilter, TextArea,
     TextField, TextStats,
 };
-use crystal_ui::{App, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options};
-use library::{
-    BerylState, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionTab, default_note_path,
-    delete_note, filename, format_date, home_dir, load_scratch, load_session, notes_dir,
-    now_unix_secs, open_note, remove_scratch, rename_note, save_note, save_scratch, save_session,
-    scan_notes, session_dir_path, state_file_path,
+use crystal_ui::{
+    App, Breakpoint, Redraw, RunOptions, Source, SourceSet, UpdateCx, ViewCx, run_with_options,
 };
-use std::cell::Cell;
+use library::{
+    BerylState, MAX_DISCARDED, MAX_TABS, NOTE_LIMIT, NoteEntry, SessionData, SessionLock,
+    SessionTab, default_note_path, delete_note, filename, format_date, highest_scratch_backup,
+    home_dir, load_scratch, load_session, lock_session, notes_dir, now_unix_secs, open_note,
+    remove_scratch, rename_note, reserve_scratch, save_scratch, save_session, scan_notes,
+    session_dir_path, state_file_path, write_atomic,
+};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -27,9 +29,107 @@ const APP_ID: &str = "crystal.beryl";
 const AUTOSAVE: Duration = Duration::from_secs(1);
 /// Longer autosave debounce in Power saver to reduce SSD writes and fsyncs.
 const POWER_SAVER_AUTOSAVE: Duration = Duration::from_secs(5);
+/// How long to wait before retrying a session backup that failed to write.
+const SESSION_RETRY: Duration = Duration::from_secs(30);
+/// Slots tried before a new scratch tab takes one it could not reserve.
+const MAX_SCRATCH_PROBES: usize = 64;
+
+/// What saving every tab before the window closes achieved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveAll {
+    Saved,
+    /// A file could not be written; the window must stay open.
+    FileFailed,
+    /// Scratch drafts or the session index could not be written.
+    DraftsFailed,
+}
+
+/// The scratch id after `id`, wrapping past the counter limit.
+fn next_scratch(id: u64) -> u64 {
+    id.checked_add(1).unwrap_or(1)
+}
+
+fn scratch_in_use(tabs: &[Tab], id: u64) -> bool {
+    tabs.iter().any(|tab| tab.scratch_id == Some(id))
+}
+
+/// Reserves a free scratch slot by creating its empty backup exclusively,
+/// so it never belongs to a leftover draft. `None` when every probed slot
+/// was taken or could not be created.
+fn reserve_slot(next: &mut u64, session_dir: &Path, tabs: &[Tab]) -> Option<u64> {
+    let mut candidate = *next;
+    for _ in 0..MAX_SCRATCH_PROBES {
+        let id = candidate;
+        candidate = next_scratch(id);
+        if !scratch_in_use(tabs, id) && matches!(reserve_scratch(session_dir, id), Ok(true)) {
+            *next = candidate;
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// A scratch tab for a fresh slot. When no slot can be reserved the tab
+/// holds a placeholder id and starts dirty: no backup is written, no index
+/// lists it, and nothing is removed for it until a later session write
+/// reserves a real slot.
+fn new_scratch(
+    next: &mut u64,
+    session_dir: &Path,
+    persist: bool,
+    tabs: &[Tab],
+    tab_id: u64,
+    title: String,
+    line_numbers: bool,
+) -> Tab {
+    let reserved = if persist {
+        reserve_slot(next, session_dir, tabs)
+    } else {
+        None
+    };
+    let id = reserved.unwrap_or_else(|| {
+        // At most MAX_TABS ids are in use, so this ends.
+        let mut id = *next;
+        while scratch_in_use(tabs, id) {
+            id = next_scratch(id);
+        }
+        if !persist {
+            *next = next_scratch(id);
+        }
+        id
+    });
+    let mut tab = Tab::scratch(tab_id, id, title, String::new(), line_numbers);
+    if persist && reserved.is_none() {
+        tab.reserved = false;
+        tab.dirty = true;
+    }
+    tab
+}
+
+// Linux evdev key codes (input-event-codes.h) not yet named in crystal_ui::event::Key.
+const KEY_W: u32 = 17;
+const KEY_T: u32 = 20;
+const KEY_O: u32 = 24;
+const KEY_S: u32 = 31;
+const KEY_D: u32 = 32;
+const KEY_F: u32 = 33;
+const KEY_G: u32 = 34;
+const KEY_H: u32 = 35;
+const KEY_L: u32 = 38;
+const KEY_B: u32 = 48;
+const KEY_N: u32 = 49;
+const KEY_F2: u32 = 60;
+const KEY_F3: u32 = 61;
+
+struct Paths {
+    notes_dir: PathBuf,
+    default_note: PathBuf,
+    state: PathBuf,
+    session: PathBuf,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusTarget {
+pub(crate) enum FocusTarget {
     Editor,
     SidebarFilter,
     FindQuery,
@@ -38,7 +138,7 @@ pub enum FocusTarget {
 }
 
 #[derive(Clone)]
-pub enum Message {
+pub(crate) enum Message {
     Noop,
     EditorPointer(EditorPointer),
     FilterPointer(EditorPointer),
@@ -70,7 +170,6 @@ pub enum Message {
     ReplaceAll,
     CloseFind,
     StartRename,
-    StartSaveAs,
     StartGoToLine,
     StartDelete,
     ShowInfo,
@@ -87,13 +186,13 @@ impl From<FileChooserMsg> for Message {
     }
 }
 
-pub struct FindState {
-    pub query: TextField,
-    pub replace: TextField,
-    pub show_replace: bool,
-    pub case_sensitive: bool,
-    pub matches: Vec<Range<usize>>,
-    pub active: Option<usize>,
+pub(crate) struct FindState {
+    pub(crate) query: TextField,
+    pub(crate) replace: TextField,
+    pub(crate) show_replace: bool,
+    pub(crate) case_sensitive: bool,
+    pub(crate) matches: Vec<Range<usize>>,
+    pub(crate) active: Option<usize>,
 }
 
 impl FindState {
@@ -109,7 +208,7 @@ impl FindState {
     }
 }
 
-pub enum Overlay {
+pub(crate) enum Overlay {
     Open(Box<FileChooser>),
     Rename(TextField),
     SaveAs(TextField),
@@ -118,16 +217,19 @@ pub enum Overlay {
     Info,
 }
 
-pub struct Tab {
-    pub id: u64,
-    pub title: String,
-    pub path: Option<PathBuf>,
-    pub destination: Option<PathBuf>,
-    pub scratch_id: Option<u64>,
-    pub editor: TextArea,
-    pub cached_stats: (u64, TextStats),
-    pub dirty: bool,
-    pub save_at: Option<Instant>,
+pub(crate) struct Tab {
+    pub(crate) id: u64,
+    pub(crate) title: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) destination: Option<PathBuf>,
+    scratch_id: Option<u64>,
+    /// Whether this process holds `scratch_id`'s backup slot. An unreserved
+    /// id is a placeholder that is never written, listed, or removed.
+    reserved: bool,
+    pub(crate) editor: TextArea,
+    pub(crate) cached_stats: (u64, TextStats),
+    pub(crate) dirty: bool,
+    save_at: Option<Instant>,
 }
 
 impl Tab {
@@ -142,6 +244,7 @@ impl Tab {
             path: Some(path),
             destination: Some(destination),
             scratch_id: None,
+            reserved: false,
             editor,
             cached_stats,
             dirty: false,
@@ -159,6 +262,7 @@ impl Tab {
             path: None,
             destination: None,
             scratch_id: Some(scratch_id),
+            reserved: true,
             editor,
             cached_stats,
             dirty: false,
@@ -185,67 +289,89 @@ impl Tab {
     }
 }
 
-pub struct Beryl {
-    pub tabs: Vec<Tab>,
-    pub active_tab: usize,
-    pub hovered_tab: Option<usize>,
-    pub next_tab_id: u64,
-    pub next_scratch_id: u64,
-    pub persist_session: bool,
-    pub line_numbers: bool,
-    pub notes_dir: PathBuf,
-    pub default_note: PathBuf,
-    pub state_path: PathBuf,
-    pub session_dir: PathBuf,
-    pub state: BerylState,
-    pub notes: Vec<NoteEntry>,
-    pub sidebar_open: bool,
-    pub compact: Cell<bool>,
-    pub sidebar_scroll: f32,
-    pub filter: TextField,
-    pub find: Option<FindState>,
-    pub overlay: Option<Overlay>,
-    pub focus: FocusTarget,
-    pub error: Option<String>,
-    pub focused: bool,
-    pub drag_over: bool,
-    pub no_animations: bool,
-    pub config: Option<(ConfigStore, ConfigWatcher)>,
+pub(crate) struct Beryl {
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) active_tab: usize,
+    pub(crate) hovered_tab: Option<usize>,
+    next_tab_id: u64,
+    next_scratch_id: u64,
+    persist_session: bool,
+    /// Held for the process's lifetime so one Beryl owns the session.
+    _session_lock: Option<fs::File>,
+    /// When a failed session write is retried.
+    session_retry_at: Option<Instant>,
+    /// Scratch ids of closed or saved tabs; their backups are removed once
+    /// a session index that no longer lists them is written.
+    discarded_scratch: Vec<u64>,
+    /// The error shown for the last failed session write, cleared from the
+    /// screen once a later write succeeds.
+    session_error: Option<String>,
+    /// The warning shown when closing would lose unsaved drafts, with each
+    /// tab's text revision at that moment. A second close quits only while
+    /// exactly this warning is on screen and no tab's text has changed.
+    close_warning: Option<(String, Vec<(u64, u64)>)>,
+    pub(crate) line_numbers: bool,
+    notes_dir: PathBuf,
+    default_note: PathBuf,
+    state_path: PathBuf,
+    session_dir: PathBuf,
+    pub(crate) state: BerylState,
+    pub(crate) notes: Vec<NoteEntry>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_scroll: f32,
+    pub(crate) filter: TextField,
+    pub(crate) find: Option<FindState>,
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) focus: FocusTarget,
+    pub(crate) error: Option<String>,
+    focused: bool,
+    pub(crate) drag_over: bool,
+    no_animations: bool,
+    config: Option<(ConfigStore, ConfigWatcher)>,
 }
 
 impl Beryl {
     fn new(explicit_path: Option<PathBuf>) -> io::Result<Self> {
-        let notes_dir = notes_dir();
-        let default_note = default_note_path();
-        let state_path = state_file_path();
-        let session_dir = session_dir_path();
-        let persist_session = explicit_path.is_none();
-        Self::with_paths(
-            explicit_path,
-            notes_dir,
-            default_note,
-            state_path,
-            session_dir,
-            persist_session,
-            true,
-        )
+        let paths = Paths {
+            notes_dir: notes_dir(),
+            default_note: default_note_path(),
+            state: state_file_path(),
+            session: session_dir_path(),
+        };
+        Ok(Self::with_paths(explicit_path, paths)?.with_config())
     }
 
-    fn with_paths(
-        explicit_path: Option<PathBuf>,
-        notes_dir: PathBuf,
-        default_note: PathBuf,
-        state_path: PathBuf,
-        session_dir: PathBuf,
-        persist_session: bool,
-        watch_config: bool,
-    ) -> io::Result<Self> {
+    fn with_paths(explicit_path: Option<PathBuf>, paths: Paths) -> io::Result<Self> {
+        let Paths {
+            notes_dir,
+            default_note,
+            state: state_path,
+            session: session_dir,
+        } = paths;
+        let mut session_lock = None;
+        let mut startup_error = None;
+        let persist_session = explicit_path.is_none()
+            && match lock_session(&session_dir) {
+                SessionLock::Owned(file) => {
+                    session_lock = Some(file);
+                    true
+                }
+                SessionLock::Held => {
+                    startup_error = Some(
+                        "Another Beryl window keeps the saved session; drafts here are not kept."
+                            .to_owned(),
+                    );
+                    false
+                }
+                SessionLock::Unavailable => true,
+            };
         let mut state = BerylState::load(&state_path);
         let line_numbers = true;
         let mut next_tab_id = 1u64;
         let mut next_scratch_id = 1u64;
         let mut tabs = Vec::new();
         let mut active_tab = 0usize;
+        let mut discarded_scratch = Vec::new();
 
         if let Some(path) = explicit_path {
             let tab = Tab::from_file(next_tab_id, path, line_numbers)?;
@@ -255,8 +381,16 @@ impl Beryl {
             }
             tabs.push(tab);
         } else {
-            if let Some(session) = load_session(&session_dir) {
-                next_scratch_id = session.next_scratch_id.max(1);
+            if persist_session && let Some(id) = highest_scratch_backup(&session_dir) {
+                // Start past every backup on disk so new tabs rarely probe.
+                next_scratch_id = next_scratch(id);
+            }
+            if let Some(session) = persist_session
+                .then(|| load_session(&session_dir))
+                .flatten()
+            {
+                next_scratch_id = next_scratch_id.max(session.next_scratch_id);
+                discarded_scratch = session.discarded;
                 for st in session.tabs {
                     if tabs.len() >= MAX_TABS {
                         break;
@@ -274,7 +408,7 @@ impl Beryl {
                             let text = load_scratch(&session_dir, id).unwrap_or_default();
                             tabs.push(Tab::scratch(next_tab_id, id, title, text, line_numbers));
                             next_tab_id += 1;
-                            next_scratch_id = next_scratch_id.max(id + 1);
+                            next_scratch_id = next_scratch_id.max(id.saturating_add(1));
                         }
                     }
                 }
@@ -289,30 +423,28 @@ impl Beryl {
                 next_tab_id += 1;
                 tabs.push(tab);
             }
+            // The loaded index lists none of these, so their backups can
+            // go now; any that will not stay queued for the next write.
+            discarded_scratch.retain(|&id| {
+                !tabs.iter().any(|tab| tab.scratch_id == Some(id))
+                    && remove_scratch(&session_dir, id).is_err()
+            });
             if tabs.is_empty() {
-                let scratch_id = next_scratch_id;
-                next_scratch_id += 1;
-                tabs.push(Tab::scratch(
+                let tab = new_scratch(
+                    &mut next_scratch_id,
+                    &session_dir,
+                    persist_session,
+                    &tabs,
                     next_tab_id,
-                    scratch_id,
                     "new 1".into(),
-                    String::new(),
                     line_numbers,
-                ));
+                );
+                tabs.push(tab);
                 next_tab_id += 1;
             }
         }
 
         let notes = scan_tabs_notes(&tabs[active_tab], &notes_dir, &default_note, &state);
-        let config = if watch_config {
-            crystal_config::config_path().ok().and_then(|path| {
-                let (store, _) = ConfigStore::open_resilient(path).ok()?;
-                let watcher = ConfigWatcher::new(store.path()).ok()?;
-                Some((store, watcher))
-            })
-        } else {
-            None
-        };
 
         Ok(Self {
             tabs,
@@ -321,6 +453,11 @@ impl Beryl {
             next_tab_id,
             next_scratch_id,
             persist_session,
+            _session_lock: session_lock,
+            session_retry_at: None,
+            discarded_scratch,
+            session_error: None,
+            close_warning: None,
             line_numbers,
             notes_dir,
             default_note,
@@ -329,21 +466,29 @@ impl Beryl {
             state,
             notes,
             sidebar_open: false,
-            compact: Cell::new(false),
             sidebar_scroll: 0.0,
             filter: TextField::new(String::new()),
             find: None,
             overlay: None,
             focus: FocusTarget::Editor,
-            error: None,
+            error: startup_error,
             focused: false,
             drag_over: false,
             no_animations: std::env::var_os("CRYSTAL_DISABLE_ANIMATIONS").is_some(),
-            config,
+            config: None,
         })
     }
 
-    pub fn current_tab(&self) -> &Tab {
+    fn with_config(mut self) -> Self {
+        self.config = crystal_config::config_path().ok().and_then(|path| {
+            let (store, _) = ConfigStore::open_resilient(path).ok()?;
+            let watcher = ConfigWatcher::new(store.path()).ok()?;
+            Some((store, watcher))
+        });
+        self
+    }
+
+    pub(crate) fn current_tab(&self) -> &Tab {
         &self.tabs[self.active_tab]
     }
 
@@ -430,20 +575,50 @@ impl Beryl {
         let _ = self.state.save(&self.state_path);
     }
 
-    fn persist_session_snapshot(&self) {
+    /// Writes changed scratch drafts, then the session index that lists
+    /// them. A draft counts as saved only once the index is written too;
+    /// until then it stays dirty and is retried after [`SESSION_RETRY`].
+    /// Backups of discarded tabs are removed only after an index without
+    /// them is on disk.
+    fn persist_session_snapshot(&mut self) -> io::Result<()> {
         if !self.persist_session {
-            return;
+            return Ok(());
+        }
+        // Give placeholder tabs a real slot before anything names them.
+        for idx in 0..self.tabs.len() {
+            let tab = &self.tabs[idx];
+            if tab.destination.is_none()
+                && tab.scratch_id.is_some()
+                && !tab.reserved
+                && let Some(id) =
+                    reserve_slot(&mut self.next_scratch_id, &self.session_dir, &self.tabs)
+            {
+                let tab = &mut self.tabs[idx];
+                tab.scratch_id = Some(id);
+                tab.reserved = true;
+            }
         }
         let mut session_tabs = Vec::with_capacity(self.tabs.len());
-        for tab in &self.tabs {
+        let mut written = Vec::new();
+        let mut failure = None;
+        for (idx, tab) in self.tabs.iter().enumerate() {
             if let Some(dest) = &tab.destination {
                 session_tabs.push(SessionTab::File(dest.clone()));
             } else if let Some(id) = tab.scratch_id {
-                let empty = tab.editor.with_text(str::is_empty);
-                if !empty {
-                    let _ = tab
+                if !tab.reserved {
+                    failure.get_or_insert_with(|| io::Error::other("no free draft slot"));
+                    continue;
+                }
+                if tab.dirty {
+                    match tab
                         .editor
-                        .with_text(|text| save_scratch(&self.session_dir, id, text));
+                        .with_text(|text| save_scratch(&self.session_dir, id, text))
+                    {
+                        Ok(()) => written.push(idx),
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
                 }
                 session_tabs.push(SessionTab::Scratch {
                     id,
@@ -455,8 +630,71 @@ impl Beryl {
             tabs: session_tabs,
             active: self.active_tab,
             next_scratch_id: self.next_scratch_id,
+            discarded: self.discarded_scratch.clone(),
         };
-        let _ = save_session(&self.session_dir, &data);
+        match save_session(&self.session_dir, &data) {
+            Ok(()) => {
+                for idx in written {
+                    self.tabs[idx].dirty = false;
+                    self.tabs[idx].save_at = None;
+                }
+                let session_dir = &self.session_dir;
+                self.discarded_scratch
+                    .retain(|&id| remove_scratch(session_dir, id).is_err());
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+        let Some(error) = failure else {
+            if let Some(shown) = self.session_error.take()
+                && self.error.as_ref() == Some(&shown)
+            {
+                self.error = None;
+            }
+            self.close_warning = None;
+            self.session_retry_at = None;
+            return Ok(());
+        };
+        // Retry the whole snapshot, even when every draft is clean and only
+        // the index failed.
+        self.session_retry_at = Some(Instant::now() + SESSION_RETRY);
+        Err(error)
+    }
+
+    /// [`Self::persist_session_snapshot`], showing a failure.
+    fn persist_session(&mut self) {
+        if let Err(error) = self.persist_session_snapshot() {
+            self.show_session_error(&error);
+        }
+    }
+
+    /// Each tab's id and text revision, to tell whether any text changed.
+    fn text_revisions(&self) -> Vec<(u64, u64)> {
+        self.tabs
+            .iter()
+            .map(|tab| (tab.id, tab.editor.revision()))
+            .collect()
+    }
+
+    fn show_session_error(&mut self, error: &io::Error) {
+        let message = format!("Could not save unsaved drafts: {error}");
+        self.error = Some(message.clone());
+        self.session_error = Some(message);
+    }
+
+    /// Forgets a scratch tab's backup once the session no longer lists it.
+    fn discard_scratch(&mut self, id: u64) {
+        if !self.persist_session {
+            return;
+        }
+        if self.discarded_scratch.len() >= MAX_DISCARDED {
+            // Writes have failed for this many closes: drop the oldest
+            // discarded draft now rather than keep it on disk forever.
+            let oldest = self.discarded_scratch.remove(0);
+            let _ = remove_scratch(&self.session_dir, oldest);
+        }
+        self.discarded_scratch.push(id);
     }
 
     fn next_scratch_title(&self) -> String {
@@ -481,10 +719,16 @@ impl Beryl {
         self.active_field().set_focus(false);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let scratch_id = self.next_scratch_id;
-        self.next_scratch_id += 1;
         let title = self.next_scratch_title();
-        let tab = Tab::scratch(id, scratch_id, title, String::new(), self.line_numbers);
+        let tab = new_scratch(
+            &mut self.next_scratch_id,
+            &self.session_dir,
+            self.persist_session,
+            &self.tabs,
+            id,
+            title,
+            self.line_numbers,
+        );
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.error = None;
@@ -494,7 +738,7 @@ impl Beryl {
         if self.find.is_some() {
             self.recompute_find(false);
         }
-        self.persist_session_snapshot();
+        self.persist_session();
         cx.set_title(self.window_title());
         Redraw::View
     }
@@ -512,7 +756,7 @@ impl Beryl {
         if self.find.is_some() {
             self.recompute_find(false);
         }
-        self.persist_session_snapshot();
+        self.persist_session();
         cx.set_title(self.window_title());
         Redraw::View
     }
@@ -540,8 +784,9 @@ impl Beryl {
                     self.persist_state();
                 }
                 if replace_empty_scratch {
-                    if let Some(old_id) = self.tabs[0].scratch_id {
-                        remove_scratch(&self.session_dir, old_id);
+                    if let Some(old_id) = self.tabs[0].scratch_id.filter(|_| self.tabs[0].reserved)
+                    {
+                        self.discard_scratch(old_id);
                     }
                     self.tabs[0] = tab;
                     self.active_tab = 0;
@@ -557,7 +802,7 @@ impl Beryl {
                     self.recompute_find(false);
                 }
                 self.refresh_notes();
-                self.persist_session_snapshot();
+                self.persist_session();
                 cx.set_title(self.window_title());
                 Redraw::View
             }
@@ -572,26 +817,30 @@ impl Beryl {
         if index >= self.tabs.len() {
             return Redraw::None;
         }
-        if save_before_close && !self.save_tab(index, false) {
+        if save_before_close
+            && self.tabs[index].destination.is_some()
+            && !self.save_tab(index, false)
+        {
             return Redraw::View;
         }
         self.active_field().set_focus(false);
         let removed = self.tabs.remove(index);
-        if let Some(scratch_id) = removed.scratch_id {
-            remove_scratch(&self.session_dir, scratch_id);
+        if let Some(scratch_id) = removed.scratch_id.filter(|_| removed.reserved) {
+            self.discard_scratch(scratch_id);
         }
         if self.tabs.is_empty() {
             let id = self.next_tab_id;
             self.next_tab_id += 1;
-            let scratch_id = self.next_scratch_id;
-            self.next_scratch_id += 1;
-            self.tabs.push(Tab::scratch(
+            let tab = new_scratch(
+                &mut self.next_scratch_id,
+                &self.session_dir,
+                self.persist_session,
+                &self.tabs,
                 id,
-                scratch_id,
                 "new 1".into(),
-                String::new(),
                 self.line_numbers,
-            ));
+            );
+            self.tabs.push(tab);
             self.active_tab = 0;
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
@@ -607,7 +856,7 @@ impl Beryl {
             self.recompute_find(false);
         }
         self.refresh_notes();
-        self.persist_session_snapshot();
+        self.persist_session();
         cx.set_title(self.window_title());
         Redraw::View
     }
@@ -655,7 +904,7 @@ impl Beryl {
         }
     }
 
-    fn save_tab(&mut self, index: usize, explicit: bool) -> bool {
+    fn save_tab_contents(&mut self, index: usize, explicit: bool) -> bool {
         let Some(tab) = self.tabs.get_mut(index) else {
             return true;
         };
@@ -664,7 +913,7 @@ impl Beryl {
             let name = tab.display_name();
             let mut did_save = false;
             if tab.dirty || explicit {
-                let status = tab.editor.with_text(|text| save_note(&dest, text));
+                let status = tab.editor.with_text(|text| write_atomic(&dest, text));
                 if let Err(error) = status {
                     self.error = Some(format!("Could not save {name}: {error}"));
                     return false;
@@ -683,28 +932,50 @@ impl Beryl {
             }
             return true;
         }
-        // Scratch tab: snapshot to session backup silently.
-        if let Some(scratch_id) = tab.scratch_id
-            && self.persist_session
-        {
-            let _ = tab
-                .editor
-                .with_text(|text| save_scratch(&self.session_dir, scratch_id, text));
-            tab.dirty = false;
-            self.persist_session_snapshot();
-        }
+        // Scratch drafts are saved with the session index by `save_tab`.
         true
     }
 
-    fn save_all_tabs(&mut self) -> bool {
-        let mut ok = true;
+    /// Saves a tab: a file to its destination, a scratch draft together
+    /// with the session index. Returns whether it was saved.
+    fn save_tab(&mut self, index: usize, explicit: bool) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return true;
+        };
+        if tab.destination.is_some() || tab.scratch_id.is_none() {
+            return self.save_tab_contents(index, explicit);
+        }
+        self.tabs[index].save_at = None;
+        let saved = self.persist_session_snapshot();
+        if let Err(error) = &saved {
+            self.show_session_error(error);
+        }
+        saved.is_ok()
+    }
+
+    /// Saves every file tab, then the scratch drafts and session index.
+    fn save_all_tabs(&mut self) -> SaveAll {
+        let mut first_error = None;
         for idx in 0..self.tabs.len() {
-            if !self.save_tab(idx, false) {
-                ok = false;
+            if self.tabs[idx].destination.is_some()
+                && !self.save_tab_contents(idx, false)
+                && first_error.is_none()
+            {
+                first_error = self.error.clone();
             }
         }
-        self.persist_session_snapshot();
-        ok
+        let drafts = self.persist_session_snapshot();
+        if let Some(error) = first_error {
+            self.error = Some(error);
+            return SaveAll::FileFailed;
+        }
+        match drafts {
+            Ok(()) => SaveAll::Saved,
+            Err(error) => {
+                self.show_session_error(&error);
+                SaveAll::DraftsFailed
+            }
+        }
     }
 
     fn open_save_as_prompt(&mut self, cx: &mut UpdateCx) -> Redraw {
@@ -877,7 +1148,7 @@ impl Beryl {
                         tab.destination = Some(new_path);
                         self.error = None;
                         self.refresh_notes();
-                        self.persist_session_snapshot();
+                        self.persist_session();
                         cx.set_title(self.window_title());
                         self.set_focus_target(FocusTarget::Editor, cx);
                         Redraw::View
@@ -911,13 +1182,14 @@ impl Beryl {
                 let status = self
                     .current_tab()
                     .editor
-                    .with_text(|text| save_note(&target, text));
+                    .with_text(|text| write_atomic(&target, text));
                 match status {
                     Ok(()) => {
                         let resolved = fs::canonicalize(&target).unwrap_or(target.clone());
-                        let old_scratch = self.current_tab_mut().scratch_id.take();
+                        let tab = self.current_tab_mut();
+                        let old_scratch = tab.scratch_id.take().filter(|_| tab.reserved);
                         if let Some(old_id) = old_scratch {
-                            remove_scratch(&self.session_dir, old_id);
+                            self.discard_scratch(old_id);
                         }
                         let tab = self.current_tab_mut();
                         tab.title = filename(&target);
@@ -929,7 +1201,7 @@ impl Beryl {
                         self.state.record_recent(&resolved);
                         self.persist_state();
                         self.refresh_notes();
-                        self.persist_session_snapshot();
+                        self.persist_session();
                         cx.set_title(self.window_title());
                         self.set_focus_target(FocusTarget::Editor, cx);
                         Redraw::View
@@ -1130,13 +1402,13 @@ impl App for Beryl {
                 }
             }
             Message::NewTab => {
-                if self.compact.get() {
+                if cx.breakpoint().is_some_and(Breakpoint::is_compact) {
                     self.sidebar_open = false;
                 }
                 self.new_scratch_tab(cx)
             }
             Message::OpenNoteInTab(path) => {
-                if self.compact.get() {
+                if cx.breakpoint().is_some_and(Breakpoint::is_compact) {
                     self.sidebar_open = false;
                 }
                 self.open_file_in_tab(path, cx)
@@ -1262,7 +1534,6 @@ impl App for Beryl {
                 self.set_focus_target(FocusTarget::PromptField, cx);
                 Redraw::View
             }
-            Message::StartSaveAs => self.open_save_as_prompt(cx),
             Message::StartGoToLine => {
                 let (line, _) = self.current_tab().editor.cursor_line_col();
                 let field = TextField::new(line.to_string());
@@ -1369,29 +1640,29 @@ impl App for Beryl {
                     return Some(Redraw::None);
                 }
                 _ => match key.code {
-                    49 | 20 => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
-                    24 => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
-                    17 => {
+                    KEY_N | KEY_T => return Some(self.new_scratch_tab(cx)), // Ctrl+N / Ctrl+T
+                    KEY_O => return Some(self.update(Message::OpenChooser, cx)), // Ctrl+O
+                    KEY_W => {
                         if self.find.is_some() {
                             return Some(self.close_find(cx));
                         }
                         let active = self.active_tab;
                         return Some(self.close_tab(active, true, cx));
                     } // Ctrl+W
-                    31 if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
-                    31 => return Some(self.update(Message::SaveExplicit, cx)), // Ctrl+S
-                    33 => return Some(self.open_find(false, cx)),              // Ctrl+F
-                    35 => return Some(self.open_find(true, cx)),               // Ctrl+H
-                    34 => return Some(self.update(Message::StartGoToLine, cx)), // Ctrl+G
-                    48 => return Some(self.update(Message::ToggleSidebar, cx)), // Ctrl+B
-                    38 => return Some(self.update(Message::ToggleCheckbox, cx)), // Ctrl+L
-                    32 if key.modifiers.shift => {
+                    KEY_S if key.modifiers.shift => return Some(self.open_save_as_prompt(cx)), // Ctrl+Shift+S
+                    KEY_S => return Some(self.update(Message::SaveExplicit, cx)), // Ctrl+S
+                    KEY_F => return Some(self.open_find(false, cx)),              // Ctrl+F
+                    KEY_H => return Some(self.open_find(true, cx)),               // Ctrl+H
+                    KEY_G => return Some(self.update(Message::StartGoToLine, cx)), // Ctrl+G
+                    KEY_B => return Some(self.update(Message::ToggleSidebar, cx)), // Ctrl+B
+                    KEY_L => return Some(self.update(Message::ToggleCheckbox, cx)), // Ctrl+L
+                    KEY_D if key.modifiers.shift => {
                         self.set_focus_target(FocusTarget::Editor, cx);
                         let stamp = format_date(now_unix_secs());
                         let res = self.current_tab().editor.insert_text(&stamp);
                         return Some(self.edited(res));
                     } // Ctrl+Shift+D
-                    32 => {
+                    KEY_D => {
                         self.set_focus_target(FocusTarget::Editor, cx);
                         let res = self.current_tab().editor.duplicate_line_or_selection();
                         return Some(self.edited(res));
@@ -1401,8 +1672,8 @@ impl App for Beryl {
             }
         } else {
             match key.key {
-                Key::Raw(60) => return Some(self.update(Message::StartRename, cx)), // F2
-                Key::Raw(61) if self.find.is_some() => {
+                Key::Raw(KEY_F2) => return Some(self.update(Message::StartRename, cx)), // F2
+                Key::Raw(KEY_F3) if self.find.is_some() => {
                     return Some(self.step_find(!key.modifiers.shift));
                 } // F3 / Shift+F3
                 Key::Escape => {
@@ -1473,7 +1744,11 @@ impl App for Beryl {
     fn next_deadline(&self) -> Option<Instant> {
         let blink = self.active_field().deadline();
         let save_at = self.tabs.iter().filter_map(|t| t.save_at).min();
-        blink.into_iter().chain(save_at).min()
+        blink
+            .into_iter()
+            .chain(save_at)
+            .chain(self.session_retry_at)
+            .min()
     }
 
     fn on_deadline(&mut self, now: Instant, _: &mut UpdateCx) -> Redraw {
@@ -1487,14 +1762,40 @@ impl App for Beryl {
                 redraw = Redraw::View;
             }
         }
+        if self
+            .session_retry_at
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.persist_session();
+            redraw = Redraw::View;
+        }
         redraw
     }
 
     fn on_surface_close(&mut self, _: SurfaceId, cx: &mut UpdateCx) {
-        if self.save_all_tabs() {
-            cx.quit();
-        } else {
-            cx.invalidate_surface(SurfaceId::PRIMARY, Redraw::View);
+        // The warning still on screen, with no text changed since, is the
+        // user's consent to lose exactly the drafts it was about.
+        let revisions = self.text_revisions();
+        let warned = self
+            .close_warning
+            .as_ref()
+            .is_some_and(|(message, at)| self.error.as_ref() == Some(message) && *at == revisions);
+        match self.save_all_tabs() {
+            SaveAll::Saved => cx.quit(),
+            SaveAll::DraftsFailed if warned => cx.quit(),
+            SaveAll::DraftsFailed => {
+                let tracked = self.session_error.is_some() && self.session_error == self.error;
+                if let Some(error) = &mut self.error {
+                    error.push_str(". Close again to quit without them.");
+                    if tracked {
+                        // A later successful write clears the warning too.
+                        self.session_error = Some(error.clone());
+                    }
+                }
+                self.close_warning = self.error.clone().map(|message| (message, revisions));
+                cx.invalidate_surface(SurfaceId::PRIMARY, Redraw::View);
+            }
+            SaveAll::FileFailed => cx.invalidate_surface(SurfaceId::PRIMARY, Redraw::View),
         }
     }
 }
@@ -1519,15 +1820,14 @@ mod tests {
     use super::*;
 
     fn test_app(dir: &Path, explicit_path: Option<PathBuf>) -> Beryl {
-        let persist_session = explicit_path.is_none();
         Beryl::with_paths(
             explicit_path,
-            dir.join("Notes"),
-            dir.join("notes.txt"),
-            dir.join("beryl.json"),
-            dir.join("beryl-session"),
-            persist_session,
-            false,
+            Paths {
+                notes_dir: dir.join("Notes"),
+                default_note: dir.join("notes.txt"),
+                state: dir.join("beryl.json"),
+                session: dir.join("beryl-session"),
+            },
         )
         .unwrap()
     }
@@ -1560,7 +1860,7 @@ mod tests {
             app.edited(edit);
 
             // Snapshot session on close.
-            assert!(app.save_all_tabs());
+            assert_eq!(app.save_all_tabs(), SaveAll::Saved);
         }
 
         // Relaunch: both unsaved scratch tabs and active tab index are restored!
@@ -1595,6 +1895,184 @@ mod tests {
             assert!(app.current_tab().editor.with_text(str::is_empty));
         }
 
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_scratch_tabs_never_reuse_or_delete_an_existing_backup() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-ids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let session = directory.join("beryl-session");
+        fs::create_dir_all(&session).unwrap();
+        // A draft left by a session whose index is gone.
+        fs::write(library::scratch_backup_path(&session, 1), "old draft").unwrap();
+
+        let mut app = test_app(&directory, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        assert_ne!(app.current_tab().scratch_id, Some(1));
+        assert!(app.current_tab().editor.with_text(str::is_empty));
+        // A second process leaves the session to the first.
+        let other = test_app(&directory, None);
+        assert!(!other.persist_session);
+        assert!(other.error.is_some());
+        drop(other);
+        app.update(Message::NewTab, &mut cx);
+        assert!(app.tabs.iter().all(|tab| tab.scratch_id != Some(1)));
+        assert_eq!(
+            fs::read_to_string(library::scratch_backup_path(&session, 1)).unwrap(),
+            "old draft"
+        );
+
+        // A closed draft's backup goes once the index no longer lists it.
+        let edit = app.current_tab().editor.paste("closing");
+        app.edited(edit);
+        assert_eq!(app.save_all_tabs(), SaveAll::Saved);
+        let closed = app.current_tab().scratch_id.unwrap();
+        let backup = library::scratch_backup_path(&session, closed);
+        assert!(backup.exists());
+        let active = app.active_tab;
+        app.update(Message::CloseTab(active), &mut cx);
+        assert!(!backup.exists());
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn leftover_backups_never_receive_a_new_tab() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-orphans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let session = directory.join("beryl-session");
+        fs::create_dir_all(&session).unwrap();
+        // More orphans than the allocator probes, and no index.
+        for id in 1..=(MAX_SCRATCH_PROBES as u64 + 1) {
+            fs::write(library::scratch_backup_path(&session, id), "orphan").unwrap();
+        }
+        let mut app = test_app(&directory, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.update(Message::NewTab, &mut cx);
+        assert!(app.tabs.iter().all(|tab| tab.reserved));
+        assert_eq!(app.save_all_tabs(), SaveAll::Saved);
+        for id in 1..=(MAX_SCRATCH_PROBES as u64 + 1) {
+            assert!(app.tabs.iter().all(|tab| tab.scratch_id != Some(id)));
+            let text = fs::read_to_string(library::scratch_backup_path(&session, id)).unwrap();
+            assert_eq!(text, "orphan");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn discarded_backups_are_removed_on_the_next_launch() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-discard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let session = directory.join("beryl-session");
+        fs::create_dir_all(&session).unwrap();
+        // Beryl stopped after publishing an index without slot 7, before
+        // removing its backup.
+        fs::write(library::scratch_backup_path(&session, 7), "closed").unwrap();
+        fs::write(library::scratch_backup_path(&session, 8), "kept").unwrap();
+        let data = SessionData {
+            tabs: vec![SessionTab::Scratch {
+                id: 8,
+                title: "new 1".into(),
+            }],
+            active: 0,
+            next_scratch_id: 9,
+            discarded: vec![7, 8],
+        };
+        save_session(&session, &data).unwrap();
+
+        let app = test_app(&directory, None);
+        assert!(!library::scratch_backup_path(&session, 7).exists());
+        assert!(app.current_tab().editor.with_text(|text| text == "kept"));
+        assert!(app.discarded_scratch.is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scratch_ids_wrap_instead_of_spinning_at_the_counter_limit() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-wrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let session = directory.join("beryl-session");
+        fs::create_dir_all(&session).unwrap();
+        let data = SessionData {
+            tabs: vec![SessionTab::Scratch {
+                id: u64::MAX,
+                title: "new 1".into(),
+            }],
+            active: 0,
+            next_scratch_id: u64::MAX,
+            discarded: Vec::new(),
+        };
+        save_session(&session, &data).unwrap();
+
+        let mut app = test_app(&directory, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        app.update(Message::NewTab, &mut cx);
+        assert_eq!(app.current_tab().scratch_id, Some(1));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_failed_session_write_keeps_drafts_dirty_and_asks_before_closing() {
+        let directory =
+            std::env::temp_dir().join(format!("crystal-beryl-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let mut app = test_app(&directory, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+        let edit = app.current_tab().editor.paste("draft");
+        app.edited(edit);
+        // The session directory cannot be created.
+        let session = directory.join("beryl-session");
+        let _ = fs::remove_dir_all(&session);
+        fs::write(&session, b"not a directory").unwrap();
+
+        assert_eq!(app.save_all_tabs(), SaveAll::DraftsFailed);
+        assert!(app.current_tab().dirty);
+        assert!(app.session_retry_at.is_some(), "a retry is pending");
+        assert!(app.error.is_some());
+
+        let quits = |app: &mut Beryl| {
+            let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+            app.on_surface_close(SurfaceId::PRIMARY, &mut cx);
+            format!("{cx:?}").contains("quit: true")
+        };
+        assert!(!quits(&mut app), "the first close only warns");
+        assert!(app.close_warning.is_some());
+
+        // Text typed after the warning is not covered by it.
+        let edit = app.current_tab().editor.paste("more");
+        app.edited(edit);
+        assert!(!quits(&mut app), "new text warns again");
+        // Dismissing the warning withdraws it.
+        app.error = None;
+        assert!(!quits(&mut app), "a dismissed warning warns again");
+        assert!(quits(&mut app), "closing again over the warning quits");
+        app.update(Message::NewTab, &mut cx);
+
+        // Once writing works again the drafts are saved and the error clears.
+        fs::remove_file(&session).unwrap();
+        assert_eq!(app.save_all_tabs(), SaveAll::Saved);
+        assert!(app.tabs.iter().all(|tab| !tab.dirty));
+        assert!(app.close_warning.is_none());
+        assert!(app.session_retry_at.is_none());
+        assert!(app.error.is_none());
+
+        // An index-only failure, with every draft clean, is retried too.
+        fs::rename(&session, directory.join("moved")).unwrap();
+        fs::write(&session, b"not a directory").unwrap();
+        app.persist_session();
+        let retry = app.session_retry_at.expect("index retry scheduled");
+        assert_eq!(app.next_deadline(), Some(retry));
+        fs::remove_file(&session).unwrap();
+        fs::rename(directory.join("moved"), &session).unwrap();
+        app.on_deadline(retry, &mut cx);
+        assert!(app.session_retry_at.is_none());
+        assert!(app.error.is_none());
         fs::remove_dir_all(directory).unwrap();
     }
 

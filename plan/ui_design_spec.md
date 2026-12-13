@@ -291,7 +291,18 @@ toggles the files sidebar, Ctrl+L toggles a Markdown checklist item (`- [ ]` /
 `- [x]`), Ctrl+Shift+D inserts today's date, and F2 renames the active file.
 Edits autosave silently a second after the last editing keystroke (5 seconds in
 power saver). Closing the window flushes dirty files and snapshots unsaved
-scratch tabs. The web demo simulates files in memory and uses a browser prompt
+scratch tabs. One Beryl process owns the session, through an exclusive lock
+on `beryl-session/lock`. A second window opened without a file keeps its
+drafts only in memory and says so. A scratch buffer counts as saved only once
+the session index listing it is written. If that write fails, Beryl shows the
+error and retries every 30 seconds. It quits only on a second close while that
+warning is still shown and no tab's text has changed. Each new scratch tab
+reserves its backup file exclusively. A tab that cannot reserve one is never
+written or listed until a later write reserves it. A closed tab's backup is
+removed once an index without it is written, or on the next launch. The one
+exception is overflow: past 256 pending removals while writes keep failing,
+the oldest backup is removed at once, even though the last written index may
+still list it. The web demo simulates files in memory and uses a browser prompt
 for opening a named note.
 
 Notes are limited to 1 MiB. Undo and redo share up to 100 edit deltas and
