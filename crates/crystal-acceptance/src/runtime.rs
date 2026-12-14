@@ -175,11 +175,16 @@ pub fn idle_and_memory(root: &Path) -> Result<()> {
                 start.checked_sub(PING_SLACK).unwrap_or(start),
                 Instant::now() + PING_SLACK,
             );
-            if wakeup_failures(&before, &after, host, false)?.is_empty() {
+            let failures = wakeup_failures(&before, &after, host, false)?;
+            if failures.is_empty() {
                 break;
             }
             if Instant::now() >= settle_deadline {
-                return Err("the session never went quiet after startup".into());
+                return Err(format!(
+                    "the session never went quiet after startup:\n{}",
+                    failures.join("\n")
+                )
+                .into());
             }
         }
         let start = Instant::now();

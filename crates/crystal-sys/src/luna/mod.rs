@@ -438,6 +438,10 @@ pub mod uevent {
             luna_gap!("a device event stream (power supply and backlight changes)")
         }
 
+        pub fn open_subsystem(_subsystem: &str) -> io::Result<Self> {
+            luna_gap!("a subsystem-filtered device event stream")
+        }
+
         pub fn read(&mut self) -> io::Result<Option<Uevent>> {
             luna_gap!("draining device events without blocking")
         }
