@@ -829,7 +829,7 @@ transfers. The Windows-style keys for shell panels come in addition.
 |---|---|---|
 | Super (tap) | Start | Windows |
 | Super+R | Start with search | Hyprland (`menu`) |
-| Super+Q / Super+T | Open terminal (default: Onyx) | Hyprland / Crystal |
+| Super+T | Open terminal (default: Onyx) | Crystal |
 | Super+E | Open Lattice (files) | Hyprland |
 | Super+B | Open default web browser | Crystal |
 | Super+C | Close window | Hyprland (`killactive`) |

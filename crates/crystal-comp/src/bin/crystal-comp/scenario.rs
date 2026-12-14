@@ -185,6 +185,8 @@ impl Scenario<'_> {
 pub(crate) struct InputScript {
     steps: std::collections::VecDeque<ScriptStep>,
     next_at: Option<Instant>,
+    /// Modifiers held by the script's own keys (XKB bits).
+    modifiers: u32,
     pub(crate) exit: bool,
 }
 
@@ -230,6 +232,7 @@ impl InputScript {
         Ok(Self {
             steps,
             next_at: Some(Instant::now()),
+            modifiers: 0,
             exit: false,
         })
     }
@@ -263,7 +266,30 @@ impl InputScript {
                 ScriptStep::Button(button, pressed) => {
                     send(InputEvent::PointerButton { button, pressed });
                 }
-                ScriptStep::Key(key, pressed) => send(InputEvent::Key { key, pressed }),
+                ScriptStep::Key(key, pressed) => {
+                    send(InputEvent::Key { key, pressed });
+                    // A seat reports the modifiers after the key.
+                    let bit = match key {
+                        42 | 54 => 1,        // Shift
+                        29 | 97 => 1 << 2,   // Ctrl
+                        56 => 1 << 3,        // Alt
+                        125 | 126 => 1 << 6, // Super
+                        _ => 0,
+                    };
+                    if bit != 0 {
+                        if pressed {
+                            self.modifiers |= bit;
+                        } else {
+                            self.modifiers &= !bit;
+                        }
+                        send(InputEvent::Modifiers {
+                            depressed: self.modifiers,
+                            latched: 0,
+                            locked: 0,
+                            group: 0,
+                        });
+                    }
+                }
                 ScriptStep::Capture(path) => {
                     let (width, height) = backend.size();
                     write_ppm(&path, backend.framebuffer(), width, height)?;

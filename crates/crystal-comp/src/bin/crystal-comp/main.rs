@@ -884,7 +884,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             command.envs(config.current().toolkit_environment());
             match crystal_sys::process::spawn(&mut command) {
                 Ok(child) => launched.push(with_exit_notifier(child)),
-                Err(error) => eprintln!("failed to launch terminal for Super+Q/T: {error}"),
+                Err(error) => eprintln!("failed to launch terminal for Super+T: {error}"),
             }
         }
         if inner.take_capture_launch() {

@@ -1,4 +1,4 @@
-# Crystal Desktop 0.7.0-alpha
+# Crystal Desktop 0.8.0-alpha
 
 Crystal is a portable, self-contained Wayland desktop environment built so
 hobbyist and custom operating systems can ship a modern, user-friendly GUI

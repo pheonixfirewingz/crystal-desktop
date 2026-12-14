@@ -1626,6 +1626,8 @@ pub mod system {
         pub cpu_model: String,
         pub cpu_cores: u32,
         pub cpu_freq_mhz: Option<u32>,
+        /// Highest clock any core can reach (turbo included), if reported.
+        pub cpu_max_freq_mhz: Option<u32>,
         pub uptime_secs: u64,
         pub load_avg: [f32; 3],
         pub context_switches: u64,

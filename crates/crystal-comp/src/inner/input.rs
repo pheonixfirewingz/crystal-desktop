@@ -1178,10 +1178,25 @@ pub(super) fn set_keyboard_grab(hub: &mut InputHub, grab: Option<(u64, u32)>) {
         queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
     }
     hub.keyboard_grab = grab;
-    if let Some((client, surface)) = grab.or(hub.keyboard_focus) {
-        queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
+    if let Some(target) = grab.or(hub.keyboard_focus) {
+        enter_keyboard(hub, target);
     }
     input_method::sync_focus(hub);
+}
+
+/// Gives the keyboard to a surface: `enter`, then the current modifiers, as
+/// `wl_keyboard` requires. A client hears modifiers only while it has the
+/// keyboard, so the ones it last saw may be long released (Super, when it
+/// closed Start).
+fn enter_keyboard(hub: &mut InputHub, (client, surface): (u64, u32)) {
+    queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
+    let modifiers = RoutedInput::Modifiers {
+        depressed: hub.depressed_modifiers,
+        latched: hub.latched_modifiers,
+        locked: hub.locked_modifiers,
+        group: hub.current_group,
+    };
+    queue_input(hub, client, modifiers);
 }
 
 pub(super) fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f64, f64)>) {
@@ -1236,7 +1251,6 @@ pub(super) fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) 
         queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
     }
     if let Some((client, surface)) = focus {
-        queue_input(hub, client, RoutedInput::KeyboardEnter { surface });
         if hub.per_window_layout && hub.num_layouts > 1 {
             let target = hub
                 .window_layouts
@@ -1247,21 +1261,9 @@ pub(super) fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) 
             if target != hub.current_group {
                 hub.current_group = target;
                 hub.pending_group_change = Some(target);
-                let depressed = hub.depressed_modifiers;
-                let latched = hub.latched_modifiers;
-                let locked = hub.locked_modifiers;
-                queue_input(
-                    hub,
-                    client,
-                    RoutedInput::Modifiers {
-                        depressed,
-                        latched,
-                        locked,
-                        group: target,
-                    },
-                );
             }
         }
+        enter_keyboard(hub, (client, surface));
     }
     hub.keyboard_focus = focus;
     input_method::sync_focus(hub);

@@ -7,20 +7,21 @@
 
 use crate::telemetry::{
     AppHistoryRow, DiskTelemetry, GpuTelemetry, HISTORY_LEN, NetTelemetry, PowerImpact,
-    PowerTelemetry, ProcessGroup, ProcessRow, SortColumn, format_bytes, format_cpu_ticks,
-    format_disk_rate, format_kib, format_kib_pair, format_net_rate, format_uptime, format_watts,
-    format_wh, subprocess_label,
+    PowerTelemetry, ProcessGroup, ProcessKind, ProcessRow, SortColumn, StartupStatus, format_bytes,
+    format_cpu_ticks, format_disk_rate, format_kib, format_kib_pair, format_net_rate,
+    format_uptime, format_watts, format_wh, subprocess_label,
 };
 use crate::{Msg, Page, PerfTarget, Quartz, TEAL_ICON, VIOLET_ICON};
 use crystal_sys::process::ProcessSignal;
 use crystal_sys::system::ProcessState;
+use crystal_ui::a11y::{Role, Semantics};
 use crystal_ui::geom::{Insets, Point, Radii};
 use crystal_ui::icon::{IconName, app_glyph};
 use crystal_ui::layout::{Align, Column, Grid, Justify, PanelBox, PressStyle, Row, Scroll};
 use crystal_ui::text::{FontWeight, TextAlign, TextStyle};
 use crystal_ui::theme::{ColorToken, WidgetGlass};
 use crystal_ui::tree::Node;
-use crystal_ui::widgets::settings::{category, group, usage_bar};
+use crystal_ui::widgets::settings::{category, group, switch, usage_bar};
 use crystal_ui::widgets::{
     Button, Chip, Divider, EditorPointer, Icon, IconButton, Label, LineGraph, Logo, TextField,
 };
@@ -476,9 +477,6 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
         .collect();
     crate::telemetry::sort_group_refs(&mut groups, app.sort_column, app.sort_ascending);
 
-    let (apps_list, bg_list): (Vec<&ProcessGroup>, Vec<&ProcessGroup>) =
-        groups.into_iter().partition(|g| g.is_app);
-
     let mut rows: Vec<Node<Msg>> = Vec::new();
     let push_group = |rows: &mut Vec<Node<Msg>>, g: &ProcessGroup| {
         let expanded = g.count > 1 && app.expanded_groups.contains(&g.name);
@@ -497,11 +495,17 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             }
         }
     };
-    if !apps_list.is_empty() {
-        let apps_header = if !app.expanded_groups.is_empty() {
+    for kind in ProcessKind::ALL {
+        let count = groups.iter().filter(|g| g.kind == kind).count();
+        if count == 0 {
+            continue;
+        }
+        let banner = section_banner(&format!("{} ({count})", kind.label()));
+        // The first section carries the button for the whole list.
+        rows.push(if rows.is_empty() && !app.expanded_groups.is_empty() {
             Node::row(
                 Row::new(vec![
-                    section_banner(&format!("Apps ({})", apps_list.len())).grow(1.0),
+                    banner.grow(1.0),
                     Node::button(
                         Button::new("Collapse all")
                             .ghost()
@@ -512,19 +516,9 @@ fn processes_view(app: &Quartz, content_width: f32) -> Node<Msg> {
             )
             .fill_width()
         } else {
-            section_banner(&format!("Apps ({})", apps_list.len()))
-        };
-        rows.push(apps_header);
-        for g in apps_list.into_iter().take(120) {
-            push_group(&mut rows, g);
-        }
-    }
-    if !bg_list.is_empty() {
-        rows.push(section_banner(&format!(
-            "Background processes ({})",
-            bg_list.len()
-        )));
-        for g in bg_list.into_iter().take(150) {
+            banner
+        });
+        for g in groups.iter().filter(|g| g.kind == kind).take(150) {
             push_group(&mut rows, g);
         }
     }
@@ -1363,10 +1357,13 @@ fn perf_cpu_detail(app: &Quartz, content_width: f32) -> Node<Msg> {
         .fill_width()
     };
 
-    let speed_str = t.summary.cpu_freq_mhz.map_or_else(
-        || "–".into(),
-        |mhz| format!("{:.2} GHz", f64::from(mhz) / 1000.0),
-    );
+    let ghz = |mhz: u32| f64::from(mhz) / 1000.0;
+    let speed_str = match (t.summary.cpu_freq_mhz, t.summary.cpu_max_freq_mhz) {
+        (Some(cur), Some(max)) => format!("{:.2} / {:.2} GHz", ghz(cur), ghz(max)),
+        (Some(cur), None) => format!("{:.2} GHz", ghz(cur)),
+        (None, Some(max)) => format!("Max {:.2} GHz", ghz(max)),
+        (None, None) => "–".into(),
+    };
     let stats = stat_grid(vec![
         ("Utilization", format!("{:.1}%", t.cpu_percent)),
         ("Speed", speed_str),
@@ -2089,11 +2086,6 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                     || contains_query(&e.command, &query)
             })
             .map(|entry| {
-                let status_color = if entry.enabled {
-                    ColorToken::Ok
-                } else {
-                    ColorToken::Text2
-                };
                 let impact_color = match entry.impact {
                     "High" => ColorToken::Error,
                     "Medium" => ColorToken::Warn,
@@ -2129,11 +2121,20 @@ fn startup_view(app: &Quartz, content_width: f32) -> Node<Msg> {
                     );
                 }
                 cells.push(
-                    Node::label(
-                        Label::new(if entry.enabled { "Enabled" } else { "Disabled" })
-                            .with_color(status_color)
-                            .with_style(TextStyle::caption().with_size(12.0)),
-                    )
+                    Node::row(Row::new(vec![match &entry.status {
+                        StartupStatus::Required => Node::label(
+                            Label::new("Required")
+                                .secondary()
+                                .with_style(TextStyle::caption().with_size(12.0)),
+                        ),
+                        StartupStatus::Autostart { id, enabled } => {
+                            switch(*enabled, Msg::SetStartup(id.clone(), !enabled)).semantics(
+                                Semantics::role(Role::Toggle)
+                                    .with_label(&entry.name)
+                                    .with_checked(*enabled),
+                            )
+                        }
+                    }]))
                     .width_px(72.0),
                 );
                 cells.push(

@@ -739,7 +739,6 @@ impl Refract {
             Page::Printers => self.printers_page(),
             Page::Users => self.users_page(),
             Page::Privacy => self.privacy_page(),
-            Page::Startup => self.startup_page(),
             Page::DateTime => self.datetime_page(c),
             Page::Language => vec![group(vec![
                 choice(
