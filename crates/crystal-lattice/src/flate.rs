@@ -16,6 +16,10 @@ const HASH_BITS: u32 = 15;
 const MAX_CHAIN: usize = 48;
 /// Input gathered before each fixed-Huffman block is written.
 const BLOCK_INPUT: usize = 64 * 1024;
+/// Rebase hash-chain positions before 32-bit positions can wrap (exact multiple of `WINDOW`).
+const REBASE_THRESHOLD: usize = 1 << 30;
+/// Maximum length of a gzip header `FNAME` or `FCOMMENT` C-string (including NUL).
+const MAX_GZIP_HEADER_STRING: usize = 64 * 1024;
 
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -485,6 +489,17 @@ impl<W: Write> Deflater<W> {
             let drop = self.buffer.len() - WINDOW;
             self.buffer.drain(..drop);
             self.base += drop;
+            if self.base >= REBASE_THRESHOLD {
+                // Shift by a multiple of WINDOW so `pos % WINDOW` stays invariant.
+                let shift = self.base & !(WINDOW - 1);
+                let shift32 = shift as u32;
+                self.base -= shift;
+                for entry in self.head.iter_mut().chain(self.prev.iter_mut()) {
+                    if *entry != u32::MAX {
+                        *entry = entry.checked_sub(shift32).unwrap_or(u32::MAX);
+                    }
+                }
+            }
         }
         self.start = self.buffer.len();
         Ok(())
@@ -581,8 +596,7 @@ pub fn gunzip<R: BufRead, W: Write>(mut input: R, output: &mut W, limit: u64) ->
         }
         for flag in [8, 16] {
             if flags & flag != 0 {
-                let mut skipped = Vec::new();
-                input.read_until(0, &mut skipped)?;
+                skip_cstr(&mut input, MAX_GZIP_HEADER_STRING)?;
             }
         }
         if flags & 2 != 0 {
@@ -600,6 +614,33 @@ pub fn gunzip<R: BufRead, W: Write>(mut input: R, output: &mut W, limit: u64) ->
             return Err(corrupt());
         }
         total += size;
+    }
+}
+
+/// Skips a NUL-terminated string in a gzip header without unbounded buffering.
+fn skip_cstr<R: BufRead>(input: &mut R, max: usize) -> io::Result<()> {
+    let mut seen = 0usize;
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "The gzip header ends early",
+            ));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == 0) {
+            if seen.saturating_add(pos + 1) > max {
+                return Err(corrupt());
+            }
+            input.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        seen = seen.saturating_add(len);
+        if seen > max {
+            return Err(corrupt());
+        }
+        input.consume(len);
     }
 }
 
@@ -716,5 +757,33 @@ mod tests {
         let mut crc = Crc::default();
         crc.update(b"123456789");
         assert_eq!(crc.value(), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn gunzip_caps_header_strings_and_requires_nul() {
+        // Missing NUL (EOF) in FNAME.
+        let mut missing_nul = vec![0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3];
+        missing_nul.extend_from_slice(b"no-terminator");
+        assert!(gunzip(&missing_nul[..], &mut Vec::new(), u64::MAX).is_err());
+
+        // Oversized FCOMMENT (> 64 KiB) before NUL.
+        let mut oversized = vec![0x1f, 0x8b, 8, 16, 0, 0, 0, 0, 0, 3];
+        oversized.resize(oversized.len() + MAX_GZIP_HEADER_STRING + 1, b'a');
+        oversized.push(0);
+        assert!(gunzip(&oversized[..], &mut Vec::new(), u64::MAX).is_err());
+    }
+
+    #[test]
+    fn deflater_rebases_positions_across_threshold() {
+        let mut deflater = Deflater::new(Vec::new());
+        // Simulate having already compressed nearly REBASE_THRESHOLD bytes.
+        deflater.base = REBASE_THRESHOLD - WINDOW;
+        let data = b"Crystal desktop compression test repeated text! ".repeat(3000);
+        deflater.write_all(&data).unwrap();
+        let compressed = deflater.finish().unwrap();
+        assert!(compressed.len() < data.len() / 2);
+        let mut out = Vec::new();
+        inflate(&compressed[..], &mut out, u64::MAX).unwrap();
+        assert_eq!(out, data);
     }
 }

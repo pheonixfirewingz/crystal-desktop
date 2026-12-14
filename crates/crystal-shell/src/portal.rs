@@ -68,6 +68,16 @@ const MAX_PENDING_PRINTS: usize = 4;
 const MAX_PRINT_TOKENS: usize = 16;
 /// Secret requests waiting on the keyring at once; more are refused.
 const MAX_PENDING_SECRETS: usize = 8;
+/// FileChooser requests open at once; more are refused.
+const MAX_PENDING_FILE_CHOOSERS: usize = 8;
+/// Access confirmation dialogs open at once; more are refused.
+const MAX_PENDING_ACCESS: usize = 16;
+/// Active portal inhibitors tracked at once; more are refused.
+const MAX_INHIBITORS: usize = 64;
+/// Active GlobalShortcuts sessions tracked at once; more are refused.
+const MAX_SHORTCUT_SESSIONS: usize = 32;
+/// Most shortcuts bound in a single GlobalShortcuts session.
+const MAX_SHORTCUTS_PER_SESSION: usize = 64;
 const IFACE_REQUEST: &str = "org.freedesktop.impl.portal.Request";
 const IFACE_SESSION: &str = "org.freedesktop.impl.portal.Session";
 
@@ -114,7 +124,7 @@ pub struct AccessRequest {
 }
 
 /// Events delivered from the portal D-Bus thread to `crystal-shell`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum PortalEvent {
     OpenFileChooser(FileChooserRequest),
     CloseDialog {
@@ -148,6 +158,9 @@ pub enum PortalEvent {
     UnregisterShortcut {
         id: u32,
     },
+    /// Hands a spawned opener process (`xdg-open`, `crystal-lattice`) to the
+    /// shell's child reaper instead of spawning a reaper thread per launch.
+    ReapChild(std::process::Child),
 }
 
 /// Commands sent from `crystal-shell` back to the portal D-Bus thread.
@@ -761,7 +774,22 @@ impl Portal {
 }
 
 struct ShortcutSession {
+    sender: String,
     shortcuts: Vec<(String, String, u32)>, // (shortcut_id, description, comp_id)
+}
+
+struct InhibitorEntry {
+    flags: u32,
+    sender: String,
+}
+
+fn name_owner_match_rule(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('\'') {
+        return None;
+    }
+    Some(format!(
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
+    ))
 }
 
 struct PendingAccess {
@@ -787,10 +815,12 @@ struct PendingPrint {
 struct PortalState {
     pending_file_choosers: HashMap<String, Message>,
     pending_access: HashMap<String, PendingAccess>,
-    inhibitors: HashMap<String, u32>, // handle -> flags
+    inhibitors: HashMap<String, InhibitorEntry>, // handle -> (flags, sender)
     inhibit_active: bool,
     shortcut_sessions: HashMap<String, ShortcutSession>, // session_handle -> session
     shortcut_lookup: HashMap<u32, (String, String)>,     // comp_id -> (session_handle, shortcut_id)
+    /// Refcounts for targeted `NameOwnerChanged` matches on inhibitor/session senders.
+    watched_senders: HashMap<String, usize>,
     next_shortcut_id: u32,
     next_launcher_token: u32,
     pending_secrets: HashMap<String, Message>, // handle -> RetrieveSecret call
@@ -814,6 +844,7 @@ impl PortalState {
             inhibit_active: false,
             shortcut_sessions: HashMap::new(),
             shortcut_lookup: HashMap::new(),
+            watched_senders: HashMap::new(),
             next_shortcut_id: 1,
             next_launcher_token: 1,
             pending_secrets: HashMap::new(),
@@ -831,10 +862,79 @@ impl PortalState {
         let active = self
             .inhibitors
             .values()
-            .any(|&flags| (flags & (INHIBIT_IDLE | INHIBIT_SUSPEND)) != 0);
+            .any(|entry| (entry.flags & (INHIBIT_IDLE | INHIBIT_SUSPEND)) != 0);
         if active != self.inhibit_active {
             self.inhibit_active = active;
             let _ = event_tx.send(PortalEvent::InhibitChanged(active));
+            shell_waker.wake();
+        }
+    }
+
+    fn watch_sender(&mut self, bus: &mut Bus, sender: &str) {
+        let Some(rule) = name_owner_match_rule(sender) else {
+            return;
+        };
+        let count = self.watched_senders.entry(sender.to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            let _ = bus.add_match(&rule);
+        }
+    }
+
+    fn unwatch_sender(&mut self, bus: &mut Bus, sender: &str) {
+        let Some(count) = self.watched_senders.get_mut(sender) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.watched_senders.remove(sender);
+            if let Some(rule) = name_owner_match_rule(sender) {
+                let _ = bus.remove_match(&rule);
+            }
+        }
+    }
+
+    fn cleanup_dead_sender(
+        &mut self,
+        bus: &mut Bus,
+        sender: &str,
+        event_tx: &Sender<PortalEvent>,
+        shell_waker: &Waker,
+    ) {
+        let dead_inhibitors: Vec<String> = self
+            .inhibitors
+            .iter()
+            .filter(|(_, entry)| entry.sender == sender)
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        if !dead_inhibitors.is_empty() {
+            for handle in &dead_inhibitors {
+                if let Some(entry) = self.inhibitors.remove(handle) {
+                    self.unwatch_sender(bus, &entry.sender);
+                }
+            }
+            if let Ok(mut list) = self.logout_inhibitors.lock() {
+                list.retain(|inhibitor| !dead_inhibitors.contains(&inhibitor.handle));
+            }
+            self.sync_inhibit(event_tx, shell_waker);
+        }
+
+        let dead_sessions: Vec<String> = self
+            .shortcut_sessions
+            .iter()
+            .filter(|(_, session)| session.sender == sender)
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        if !dead_sessions.is_empty() {
+            for handle in dead_sessions {
+                if let Some(session) = self.shortcut_sessions.remove(&handle) {
+                    self.unwatch_sender(bus, &session.sender);
+                    for (_, _, comp_id) in session.shortcuts {
+                        self.shortcut_lookup.remove(&comp_id);
+                        let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: comp_id });
+                    }
+                }
+            }
             shell_waker.wake();
         }
     }
@@ -928,6 +1028,20 @@ fn run_portal_loop(
                         &event_tx,
                         &shell_waker,
                     );
+                } else if message.is_signal("org.freedesktop.DBus", "NameOwnerChanged") {
+                    let name = message
+                        .args
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let new_owner = message
+                        .args
+                        .get(2)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !name.is_empty() && new_owner.is_empty() {
+                        state.cleanup_dead_sender(&mut bus, name, &event_tx, &shell_waker);
+                    }
                 }
             }
         }
@@ -1149,7 +1263,8 @@ fn handle_call(
             });
             shell_waker.wake();
         }
-        if state.inhibitors.remove(&handle).is_some() {
+        if let Some(entry) = state.inhibitors.remove(&handle) {
+            state.unwatch_sender(bus, &entry.sender);
             if let Ok(mut list) = state.logout_inhibitors.lock() {
                 list.retain(|inhibitor| inhibitor.handle != handle);
             }
@@ -1179,6 +1294,7 @@ fn handle_call(
     if call.interface == IFACE_SESSION && call.member == "Close" {
         let session_handle = call.path.clone();
         if let Some(session) = state.shortcut_sessions.remove(&session_handle) {
+            state.unwatch_sender(bus, &session.sender);
             for (_, _, comp_id) in session.shortcuts {
                 state.shortcut_lookup.remove(&comp_id);
                 let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: comp_id });
@@ -1298,6 +1414,11 @@ fn handle_call(
                 })
                 .to_owned();
             let options = call.args.get(4);
+            if state.pending_file_choosers.len() >= MAX_PENDING_FILE_CHOOSERS
+                || state.pending_file_choosers.contains_key(&handle)
+            {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            }
             let req = build_file_chooser_request(&call.member, handle.clone(), title, options);
             state.pending_file_choosers.insert(handle, call.clone());
             let _ = event_tx.send(PortalEvent::OpenFileChooser(req));
@@ -1308,7 +1429,7 @@ fn handle_call(
         // ---- OpenURI ----
         (IFACE_OPEN_URI, "OpenURI") => {
             let uri = call.args.get(3).and_then(Value::as_str).unwrap_or("");
-            let code = if open_uri_target(uri, false) {
+            let code = if open_uri_target(uri, false, event_tx, shell_waker) {
                 RESPONSE_OK
             } else {
                 RESPONSE_OTHER
@@ -1328,7 +1449,7 @@ fn handle_call(
             let ok = fds
                 .get(fd_idx)
                 .and_then(|fd| crystal_sys::fs::fd_path(fd.as_fd()).ok())
-                .is_some_and(|path| open_path_target(&path, open_dir));
+                .is_some_and(|path| open_path_target(&path, open_dir, event_tx, shell_waker));
             let code = if ok { RESPONSE_OK } else { RESPONSE_OTHER };
             bus.reply(call, &[Value::U32(code), Value::properties([])])
         }
@@ -1419,6 +1540,21 @@ fn handle_call(
                 .to_owned();
             let flags = call.args.get(3).and_then(Value::as_u32).unwrap_or(0);
             if !handle.is_empty() {
+                if state.inhibitors.len() >= MAX_INHIBITORS
+                    && !state.inhibitors.contains_key(&handle)
+                {
+                    return bus.reply_error(
+                        call,
+                        "org.freedesktop.portal.Error.Failed",
+                        "Too many active inhibitors",
+                    );
+                }
+                if let Some(prev) = state.inhibitors.remove(&handle) {
+                    state.unwatch_sender(bus, &prev.sender);
+                    if let Ok(mut list) = state.logout_inhibitors.lock() {
+                        list.retain(|inhibitor| inhibitor.handle != handle);
+                    }
+                }
                 if flags & INHIBIT_LOGOUT != 0
                     && let Ok(mut list) = state.logout_inhibitors.lock()
                     && list.len() < MAX_LOGOUT_INHIBITORS
@@ -1437,7 +1573,14 @@ fn handle_call(
                             .collect(),
                     });
                 }
-                state.inhibitors.insert(handle, flags);
+                state.watch_sender(bus, &call.sender);
+                state.inhibitors.insert(
+                    handle,
+                    InhibitorEntry {
+                        flags,
+                        sender: call.sender.clone(),
+                    },
+                );
                 state.sync_inhibit(event_tx, shell_waker);
             }
             bus.reply(call, &[])
@@ -1455,12 +1598,19 @@ fn handle_call(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            state
-                .shortcut_sessions
-                .entry(session_handle)
-                .or_insert_with(|| ShortcutSession {
-                    shortcuts: Vec::new(),
-                });
+            if !state.shortcut_sessions.contains_key(&session_handle) {
+                if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
+                    return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+                }
+                state.watch_sender(bus, &call.sender);
+                state.shortcut_sessions.insert(
+                    session_handle,
+                    ShortcutSession {
+                        sender: call.sender.clone(),
+                        shortcuts: Vec::new(),
+                    },
+                );
+            }
             bus.reply(call, &[Value::U32(RESPONSE_OK), Value::properties([])])
         }
         (IFACE_GLOBAL_SHORTCUTS, "BindShortcuts") => {
@@ -1471,20 +1621,31 @@ fn handle_call(
                 .unwrap_or_default()
                 .to_owned();
             let shortcuts_arg = call.args.get(2);
+            if !state.shortcut_sessions.contains_key(&session_handle) {
+                if state.shortcut_sessions.len() >= MAX_SHORTCUT_SESSIONS {
+                    return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+                }
+                state.watch_sender(bus, &call.sender);
+                state.shortcut_sessions.insert(
+                    session_handle.clone(),
+                    ShortcutSession {
+                        sender: call.sender.clone(),
+                        shortcuts: Vec::new(),
+                    },
+                );
+            }
             let mut bound_entries = Vec::new();
             let session = state
                 .shortcut_sessions
-                .entry(session_handle.clone())
-                .or_insert_with(|| ShortcutSession {
-                    shortcuts: Vec::new(),
-                });
+                .get_mut(&session_handle)
+                .expect("shortcut session was just inserted");
             // Unregister previous bindings for this session before re-binding.
             for (_, _, old_id) in session.shortcuts.drain(..) {
                 state.shortcut_lookup.remove(&old_id);
                 let _ = event_tx.send(PortalEvent::UnregisterShortcut { id: old_id });
             }
             if let Some(list) = shortcuts_arg {
-                for item in list.items() {
+                for item in list.items().iter().take(MAX_SHORTCUTS_PER_SESSION) {
                     let Value::Struct(fields) = item else {
                         continue;
                     };
@@ -1607,6 +1768,7 @@ fn handle_call(
                 .unwrap_or("Deny")
                 .to_owned();
             queue_access(
+                bus,
                 state,
                 call,
                 AccessRequest {
@@ -1809,7 +1971,7 @@ fn handle_call(
         (IFACE_EMAIL, "ComposeEmail") => {
             let options = call.args.get(3);
             let mailto = build_mailto_uri(options);
-            let code = if spawn_detached("xdg-open", &[&mailto]) {
+            let code = if spawn_detached("xdg-open", &[&mailto], event_tx, shell_waker) {
                 RESPONSE_OK
             } else {
                 RESPONSE_OTHER
@@ -1841,6 +2003,7 @@ fn handle_call(
             let token = format!("crystal-launcher-{}", state.next_launcher_token);
             state.next_launcher_token = state.next_launcher_token.wrapping_add(1).max(1);
             queue_access(
+                bus,
                 state,
                 call,
                 AccessRequest {
@@ -1916,6 +2079,7 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
 }
 
 fn queue_access(
+    bus: &mut Bus,
     state: &mut PortalState,
     call: &Message,
     req: AccessRequest,
@@ -1923,6 +2087,12 @@ fn queue_access(
     event_tx: &Sender<PortalEvent>,
     shell_waker: &Waker,
 ) {
+    if state.pending_access.len() >= MAX_PENDING_ACCESS
+        || state.pending_access.contains_key(&req.handle)
+    {
+        let _ = bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+        return;
+    }
     state.pending_access.insert(
         req.handle.clone(),
         PendingAccess {
@@ -2185,19 +2355,12 @@ pub fn build_file_chooser_request(
 }
 
 fn decode_c_path(value: &Value) -> Option<PathBuf> {
-    let bytes: Vec<u8> = value
-        .items()
-        .iter()
-        .filter_map(|b| match b {
-            Value::Byte(v) => Some(*v),
-            _ => None,
-        })
-        .take_while(|&b| b != 0)
-        .collect();
-    if bytes.is_empty() {
+    let raw = value.as_bytes()?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if end == 0 {
         return None;
     }
-    Some(crystal_sys::fs::path_from_bytes(bytes))
+    Some(crystal_sys::fs::path_from_bytes(raw[..end].to_vec()))
 }
 
 /// Encodes a filesystem path as a `file://` URI with RFC 3986 percent-encoding.
@@ -2240,17 +2403,27 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(crystal_sys::fs::path_from_bytes(out))
 }
 
-fn open_uri_target(uri: &str, force_dir: bool) -> bool {
+fn open_uri_target(
+    uri: &str,
+    force_dir: bool,
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) -> bool {
     if uri.is_empty() {
         return false;
     }
     if let Some(path) = file_uri_to_path(uri) {
-        return open_path_target(&path, force_dir);
+        return open_path_target(&path, force_dir, event_tx, shell_waker);
     }
-    spawn_detached("xdg-open", &[uri])
+    spawn_detached("xdg-open", &[uri], event_tx, shell_waker)
 }
 
-fn open_path_target(path: &Path, open_dir: bool) -> bool {
+fn open_path_target(
+    path: &Path,
+    open_dir: bool,
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) -> bool {
     if open_dir || path.is_dir() {
         let dir = if path.is_dir() {
             path
@@ -2258,10 +2431,20 @@ fn open_path_target(path: &Path, open_dir: bool) -> bool {
             path.parent().unwrap_or(path)
         };
         if let Some(lattice) = sibling_binary("crystal-lattice") {
-            return spawn_detached(&lattice.to_string_lossy(), &[&dir.to_string_lossy()]);
+            return spawn_detached(
+                &lattice.to_string_lossy(),
+                &[&dir.to_string_lossy()],
+                event_tx,
+                shell_waker,
+            );
         }
     }
-    spawn_detached("xdg-open", &[&path.to_string_lossy()])
+    spawn_detached(
+        "xdg-open",
+        &[&path.to_string_lossy()],
+        event_tx,
+        shell_waker,
+    )
 }
 
 fn sibling_binary(name: &str) -> Option<PathBuf> {
@@ -2270,21 +2453,21 @@ fn sibling_binary(name: &str) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-fn spawn_detached(program: &str, args: &[&str]) -> bool {
+fn spawn_detached(
+    program: &str,
+    args: &[&str],
+    event_tx: &Sender<PortalEvent>,
+    shell_waker: &Waker,
+) -> bool {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     match crystal_sys::process::spawn(&mut cmd) {
-        Ok(mut child) => {
-            // Reap the short-lived opener on a background thread so we never
-            // leave zombies behind.
-            let _ = std::thread::Builder::new()
-                .name("portal-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+        Ok(child) => {
+            let _ = event_tx.send(PortalEvent::ReapChild(child));
+            shell_waker.wake();
             true
         }
         Err(_) => false,

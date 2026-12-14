@@ -1213,11 +1213,21 @@ pub fn set_card_profile(card_id: u32, profile_name: &str) -> io::Result<()> {
 pub struct PwSubscription {
     conn: PwConn,
     detail: MixerDetail,
-    device_proxies: Vec<u32>,
-    node_proxies: Vec<u32>,
+    device_proxies: std::collections::HashSet<u32>,
+    node_proxies: std::collections::HashSet<u32>,
     metadata_proxy: Option<u32>,
+    /// Maps watched global id to bound proxy id so removals clean up stale proxies.
+    global_to_proxy: HashMap<u32, u32>,
     /// Global ids of the audio objects whose removal is a mixer change.
     watched: std::collections::HashSet<u32>,
+}
+
+fn merge_change(current: Option<Change>, next: Option<Change>) -> Option<Change> {
+    match (current, next) {
+        (Some(Change::Card), _) | (_, Some(Change::Card)) => Some(Change::Card),
+        (Some(Change::Mixer), _) | (_, Some(Change::Mixer)) => Some(Change::Mixer),
+        (None, None) => None,
+    }
 }
 
 /// Whether a registry global is an audio object the mixer shows.
@@ -1252,99 +1262,152 @@ impl PwSubscription {
     pub fn connect(detail: MixerDetail) -> io::Result<Self> {
         let mut conn = PwConn::connect()?;
         let globals = collect_globals(&mut conn)?;
-        let mut device_proxies = Vec::new();
-        let mut node_proxies = Vec::new();
-        let mut metadata_proxy = None;
-        let mut watched = std::collections::HashSet::new();
+        let mut sub = Self {
+            conn,
+            detail,
+            device_proxies: std::collections::HashSet::new(),
+            node_proxies: std::collections::HashSet::new(),
+            metadata_proxy: None,
+            global_to_proxy: HashMap::new(),
+            watched: std::collections::HashSet::new(),
+        };
         for g in globals.iter().filter(|g| watches(g, detail)) {
-            watched.insert(g.id);
-            match g.iface.as_str() {
-                "PipeWire:Interface:Metadata" => {
-                    metadata_proxy = Some(conn.bind_global(
-                        g.id,
-                        "PipeWire:Interface:Metadata",
-                        PW_VERSION_METADATA,
-                    )?);
-                }
-                "PipeWire:Interface:Node" => {
-                    let proxy =
-                        conn.bind_global(g.id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
-                    conn.subscribe_params(proxy, NODE_METHOD_SUBSCRIBE_PARAMS, &[SPA_PARAM_PROPS])?;
-                    node_proxies.push(proxy);
-                }
-                _ => {
-                    let proxy =
-                        conn.bind_global(g.id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
-                    conn.subscribe_params(
-                        proxy,
-                        DEVICE_METHOD_SUBSCRIBE_PARAMS,
-                        &[SPA_PARAM_PROFILE, SPA_PARAM_ROUTE],
-                    )?;
-                    device_proxies.push(proxy);
-                }
+            if sub.watched.insert(g.id) {
+                sub.bind_watched(g)?;
             }
         }
         // Drain initial state burst so the socket is quiet until a real change occurs.
-        conn.sync_until(2, |_| {})?;
-        conn.stream.set_nonblocking(true)?;
-        Ok(Self {
-            conn,
-            detail,
-            device_proxies,
-            node_proxies,
-            metadata_proxy,
-            watched,
-        })
+        sub.conn.sync_until(2, |_| {})?;
+        sub.conn.stream.set_nonblocking(true)?;
+        Ok(sub)
+    }
+
+    fn bind_watched(&mut self, g: &GlobalEntry) -> io::Result<()> {
+        match g.iface.as_str() {
+            "PipeWire:Interface:Metadata" => {
+                let proxy = self.conn.bind_global(
+                    g.id,
+                    "PipeWire:Interface:Metadata",
+                    PW_VERSION_METADATA,
+                )?;
+                self.metadata_proxy = Some(proxy);
+                self.global_to_proxy.insert(g.id, proxy);
+            }
+            "PipeWire:Interface:Node" => {
+                let proxy =
+                    self.conn
+                        .bind_global(g.id, "PipeWire:Interface:Node", PW_VERSION_NODE)?;
+                self.conn.subscribe_params(
+                    proxy,
+                    NODE_METHOD_SUBSCRIBE_PARAMS,
+                    &[SPA_PARAM_PROPS],
+                )?;
+                self.node_proxies.insert(proxy);
+                self.global_to_proxy.insert(g.id, proxy);
+            }
+            "PipeWire:Interface:Device" => {
+                let proxy =
+                    self.conn
+                        .bind_global(g.id, "PipeWire:Interface:Device", PW_VERSION_DEVICE)?;
+                self.conn.subscribe_params(
+                    proxy,
+                    DEVICE_METHOD_SUBSCRIBE_PARAMS,
+                    &[SPA_PARAM_PROFILE, SPA_PARAM_ROUTE],
+                )?;
+                self.device_proxies.insert(proxy);
+                self.global_to_proxy.insert(g.id, proxy);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn next_change(&mut self) -> io::Result<Option<Change>> {
-        match self.conn.read_msg() {
-            Ok(msg) => {
-                if msg.id == CORE_ID && msg.opcode == CORE_EVENT_PING {
-                    if let Some((pod, _)) = read_pod(&msg.body) {
-                        let fields = pod.struct_fields();
-                        if let (Some(pid), Some(pseq)) = (
-                            fields.first().and_then(|p| p.as_int()),
-                            fields.get(1).and_then(|p| p.as_int()),
-                        ) {
-                            let _ = self.conn.send_pong(pid, pseq);
+        let mut change = None;
+        loop {
+            let msg = match self.conn.read_msg() {
+                Ok(msg) => msg,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(change),
+                Err(e) => return Err(e),
+            };
+            if msg.id == CORE_ID && msg.opcode == CORE_EVENT_PING {
+                if let Some((pod, _)) = read_pod(&msg.body) {
+                    let fields = pod.struct_fields();
+                    if let (Some(pid), Some(pseq)) = (
+                        fields.first().and_then(|p| p.as_int()),
+                        fields.get(1).and_then(|p| p.as_int()),
+                    ) {
+                        let _ = self.conn.send_pong(pid, pseq);
+                    }
+                }
+                continue;
+            }
+            if self.device_proxies.contains(&msg.id) {
+                if msg.opcode == DEVICE_EVENT_PARAM {
+                    change = merge_change(change, Some(Change::Card));
+                }
+                continue;
+            }
+            if msg.id == REGISTRY_ID {
+                // Every PipeWire connection (including Crystal's own
+                // short-lived control connections) adds and removes a
+                // Client global, and streams add Ports and Links. Only
+                // audio devices, nodes, and the default metadata matter;
+                // reacting to anything else made a re-read feedback loop.
+                match msg.opcode {
+                    REGISTRY_EVENT_GLOBAL => {
+                        if let Some(g) = parse_global(&msg.body)
+                            && watches(&g, self.detail)
+                        {
+                            if self.watched.len() < MAX_GLOBALS && self.watched.insert(g.id) {
+                                let _ = self.bind_watched(&g);
+                            }
+                            let kind = if g.iface == "PipeWire:Interface:Device" {
+                                Change::Card
+                            } else {
+                                Change::Mixer
+                            };
+                            change = merge_change(change, Some(kind));
                         }
                     }
-                    return Ok(None);
-                }
-                if self.device_proxies.contains(&msg.id) {
-                    return Ok((msg.opcode == DEVICE_EVENT_PARAM).then_some(Change::Card));
-                }
-                if msg.id == REGISTRY_ID {
-                    // Every PipeWire connection (including Crystal's own
-                    // short-lived control connections) adds and removes a
-                    // Client global, and streams add Ports and Links. Only
-                    // audio devices, nodes, and the default metadata matter;
-                    // reacting to anything else made a re-read feedback loop.
-                    return Ok(match msg.opcode {
-                        REGISTRY_EVENT_GLOBAL => parse_global(&msg.body)
-                            .filter(|g| watches(g, self.detail))
-                            .map(|g| {
-                                self.watched.insert(g.id);
-                                Change::Mixer
-                            }),
-                        REGISTRY_EVENT_GLOBAL_REMOVE => read_pod(&msg.body)
+                    REGISTRY_EVENT_GLOBAL_REMOVE => {
+                        if let Some(id) = read_pod(&msg.body)
                             .and_then(|(pod, _)| pod.struct_fields().first()?.as_int())
-                            .filter(|id| self.watched.remove(&(*id as u32)))
-                            .map(|_| Change::Mixer),
-                        _ => None,
-                    });
+                        {
+                            let global_id = id as u32;
+                            if self.watched.remove(&global_id) {
+                                let was_device =
+                                    if let Some(proxy) = self.global_to_proxy.remove(&global_id) {
+                                        self.node_proxies.remove(&proxy);
+                                        if self.metadata_proxy == Some(proxy) {
+                                            self.metadata_proxy = None;
+                                        }
+                                        self.device_proxies.remove(&proxy)
+                                    } else {
+                                        false
+                                    };
+                                let kind = if was_device {
+                                    Change::Card
+                                } else {
+                                    Change::Mixer
+                                };
+                                change = merge_change(change, Some(kind));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                if self.node_proxies.contains(&msg.id) {
-                    return Ok((msg.opcode == NODE_EVENT_PARAM).then_some(Change::Mixer));
-                }
-                if Some(msg.id) == self.metadata_proxy {
-                    return Ok((msg.opcode == METADATA_EVENT_PROPERTY).then_some(Change::Mixer));
-                }
-                Ok(None)
+                continue;
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
+            if self.node_proxies.contains(&msg.id) {
+                if msg.opcode == NODE_EVENT_PARAM {
+                    change = merge_change(change, Some(Change::Mixer));
+                }
+                continue;
+            }
+            if Some(msg.id) == self.metadata_proxy && msg.opcode == METADATA_EVENT_PROPERTY {
+                change = merge_change(change, Some(Change::Mixer));
+            }
         }
     }
 }
@@ -1406,5 +1469,94 @@ mod tests {
             }
         }
         assert_eq!(changes, 0, "control connections woke the subscription");
+    }
+
+    #[test]
+    fn burst_drains_and_hotplug_binds_and_cleans_up() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("unix socket pair");
+        client_stream.set_nonblocking(true).expect("nonblocking");
+        server_stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("server read timeout");
+
+        let mut sub = PwSubscription {
+            conn: PwConn {
+                stream: client_stream,
+                seq: 0,
+                next_proxy: 3,
+                inbuf: Vec::new(),
+            },
+            detail: MixerDetail::Summary,
+            device_proxies: std::collections::HashSet::new(),
+            node_proxies: std::collections::HashSet::new(),
+            metadata_proxy: None,
+            global_to_proxy: HashMap::new(),
+            watched: std::collections::HashSet::new(),
+        };
+
+        let write_frame = |stream: &mut UnixStream, id: u32, opcode: u8, pod: &[u8]| {
+            let word1 = ((opcode as u32) << 24) | (pod.len() as u32);
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&id.to_ne_bytes());
+            hdr[4..8].copy_from_slice(&word1.to_ne_bytes());
+            stream.write_all(&hdr).unwrap();
+            stream.write_all(pod).unwrap();
+        };
+
+        // Send a burst: a PING followed by a hot-plugged Audio/Sink global.
+        let mut ping = PodWriter::new();
+        ping.struct_pod(|w| {
+            w.int(0);
+            w.int(42);
+        });
+        write_frame(&mut server_stream, CORE_ID, CORE_EVENT_PING, &ping.finish());
+
+        let mut global = PodWriter::new();
+        global.struct_pod(|w| {
+            w.int(99); // global id
+            w.int(0); // perms
+            w.string("PipeWire:Interface:Node");
+            w.int(PW_VERSION_NODE as i32);
+            w.struct_pod(|w| {
+                w.int(1);
+                w.string("media.class");
+                w.string("Audio/Sink");
+            });
+        });
+        write_frame(
+            &mut server_stream,
+            REGISTRY_ID,
+            REGISTRY_EVENT_GLOBAL,
+            &global.finish(),
+        );
+
+        // One next_change() call must drain the entire burst (not stop on PING).
+        assert_eq!(sub.next_change().unwrap(), Some(Change::Mixer));
+        assert!(sub.watched.contains(&99));
+        let proxy = *sub
+            .global_to_proxy
+            .get(&99)
+            .expect("hot-plugged sink bound to proxy");
+        assert!(sub.node_proxies.contains(&proxy));
+
+        // Param update on the hot-plugged proxy must report Change::Mixer.
+        let mut param = PodWriter::new();
+        param.struct_pod(|w| w.int(0));
+        write_frame(&mut server_stream, proxy, NODE_EVENT_PARAM, &param.finish());
+        assert_eq!(sub.next_change().unwrap(), Some(Change::Mixer));
+
+        // Removing the global must clean up watched, global_to_proxy, and node_proxies.
+        let mut remove = PodWriter::new();
+        remove.struct_pod(|w| w.int(99));
+        write_frame(
+            &mut server_stream,
+            REGISTRY_ID,
+            REGISTRY_EVENT_GLOBAL_REMOVE,
+            &remove.finish(),
+        );
+        assert_eq!(sub.next_change().unwrap(), Some(Change::Mixer));
+        assert!(!sub.watched.contains(&99));
+        assert!(!sub.global_to_proxy.contains_key(&99));
+        assert!(!sub.node_proxies.contains(&proxy));
     }
 }

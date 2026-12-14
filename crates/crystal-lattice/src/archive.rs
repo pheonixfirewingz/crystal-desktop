@@ -1025,6 +1025,13 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+fn out_of_space() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "The archive expands to more than the free disk space",
+    )
+}
+
 /// Writes a file under the extraction limit, keeping the total.
 struct Limited<W> {
     inner: W,
@@ -1034,10 +1041,7 @@ struct Limited<W> {
 impl<W: Write> Write for Limited<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.len() as u64 > self.remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "The archive expands to more than the free disk space",
-            ));
+            return Err(out_of_space());
         }
         let n = self.inner.write(data)?;
         self.remaining -= n as u64;
@@ -1244,6 +1248,9 @@ fn extract_tar_gz(
     // streams without holding the whole archive.
     let (writer, reader) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
     let path = archive.to_path_buf();
+    // Allow tar headers/padding on top of the file-data limit, but stay bounded
+    // against gzip bombs.
+    let gunzip_limit = limit.saturating_add(MAX_ENTRIES as u64 * 1024);
     let inflater = std::thread::Builder::new()
         .name("lattice-gunzip".into())
         .spawn(move || -> io::Result<u64> {
@@ -1252,7 +1259,7 @@ fn extract_tar_gz(
                 sender: writer,
                 buffer: Vec::with_capacity(64 * 1024),
             };
-            let size = flate::gunzip(BufReader::new(input), &mut sink, u64::MAX)?;
+            let size = flate::gunzip(BufReader::new(input), &mut sink, gunzip_limit)?;
             sink.flush()?;
             Ok(size)
         })?;
@@ -1459,7 +1466,11 @@ fn extract_tar_from<R: Read>(
                 continue;
             }
             b'g' => {
-                skip_exact(input, padded)?;
+                if padded > remaining {
+                    return Err(out_of_space());
+                }
+                remaining -= padded;
+                skip_exact(input, padded, shared)?;
                 continue;
             }
             _ => {}
@@ -1495,7 +1506,7 @@ fn extract_tar_from<R: Read>(
                     ));
                 }
                 remaining = writer.remaining;
-                skip_exact(input, padded - size)?;
+                skip_exact(input, padded - size, shared)?;
                 if parse_octal(&header[100..108]).unwrap_or(0) & 0o111 != 0 {
                     let _ = crystal_sys::fs::set_executable(&target);
                 }
@@ -1504,7 +1515,11 @@ fn extract_tar_from<R: Read>(
             }
             _ => skipped += 1,
         }
-        skip_exact(input, padded)?;
+        if padded > remaining {
+            return Err(out_of_space());
+        }
+        remaining -= padded;
+        skip_exact(input, padded, shared)?;
     }
     Ok(skipped)
 }
@@ -1513,13 +1528,20 @@ fn ends_early() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "The tar file ends early")
 }
 
-/// Discards exactly `len` bytes, failing if the archive ends first.
-fn skip_exact<R: Read>(input: &mut R, len: u64) -> io::Result<()> {
-    if io::copy(&mut input.take(len), &mut io::sink())? == len {
-        Ok(())
-    } else {
-        Err(ends_early())
+/// Discards exactly `len` bytes in chunks so cancellation is observed promptly,
+/// failing if the archive ends first.
+fn skip_exact<R: Read>(input: &mut R, mut len: u64, shared: &Shared) -> io::Result<()> {
+    let mut buf = [0u8; 32 * 1024];
+    while len > 0 {
+        check_cancelled(shared)?;
+        let want = (len as usize).min(buf.len());
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(ends_early());
+        }
+        len -= n as u64;
     }
+    Ok(())
 }
 
 #[cfg(test)]

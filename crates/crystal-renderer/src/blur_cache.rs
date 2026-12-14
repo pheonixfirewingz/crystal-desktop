@@ -61,33 +61,62 @@ impl BlurCache {
     #[must_use]
     pub fn live_area(region: Rect, radius: u32, changed: Rect) -> Option<Rect> {
         let (_, reach) = glass::live_grid(radius);
-        let grown = Rect {
-            x: changed.x - reach as i32,
-            y: changed.y - reach as i32,
-            width: changed.width + 2 * reach,
-            height: changed.height + 2 * reach,
-        };
-        Self::align_live(region, radius, grown)
+        let reach = i64::from(reach);
+        let gx0 = i64::from(changed.x) - reach;
+        let gy0 = i64::from(changed.y) - reach;
+        let gx1 = i64::from(changed.x) + i64::from(changed.width) + reach;
+        let gy1 = i64::from(changed.y) + i64::from(changed.height) + reach;
+        Self::align_live_bounds(region, radius, gx0, gy0, gx1, gy1)
     }
 
     /// `rect` within live glass `region`, grown outward to whole blocks of
     /// its reduced-scale grid.
     #[must_use]
     pub fn align_live(region: Rect, radius: u32, rect: Rect) -> Option<Rect> {
+        let x0 = i64::from(rect.x);
+        let y0 = i64::from(rect.y);
+        Self::align_live_bounds(
+            region,
+            radius,
+            x0,
+            y0,
+            x0 + i64::from(rect.width),
+            y0 + i64::from(rect.height),
+        )
+    }
+
+    fn align_live_bounds(
+        region: Rect,
+        radius: u32,
+        gx0: i64,
+        gy0: i64,
+        gx1: i64,
+        gy1: i64,
+    ) -> Option<Rect> {
         let (factor, _) = glass::live_grid(radius);
-        let inside = rect.intersect(region)?;
-        let factor = factor as i32;
-        let (x0, y0) = (inside.x - region.x, inside.y - region.y);
-        let (x1, y1) = (x0 + inside.width as i32, y0 + inside.height as i32);
-        let down = |value: i32| value.div_euclid(factor) * factor;
-        let up = |value: i32, limit: u32| {
-            ((value + factor - 1).div_euclid(factor) * factor).min(limit as i32)
+        let rx0 = i64::from(region.x);
+        let ry0 = i64::from(region.y);
+        let rx1 = rx0 + i64::from(region.width);
+        let ry1 = ry0 + i64::from(region.height);
+        let ix0 = rx0.max(gx0);
+        let iy0 = ry0.max(gy0);
+        let ix1 = rx1.min(gx1);
+        let iy1 = ry1.min(gy1);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return None;
+        }
+        let factor = i64::from(factor);
+        let down = |value: i64| value.div_euclid(factor) * factor;
+        let up = |value: i64, limit: u32| {
+            ((value + factor - 1).div_euclid(factor) * factor).min(i64::from(limit))
         };
-        let (x0, y0) = (down(x0), down(y0));
-        let (x1, y1) = (up(x1, region.width), up(y1, region.height));
+        let (x0, y0) = (down(ix0 - rx0), down(iy0 - ry0));
+        let (x1, y1) = (up(ix1 - rx0, region.width), up(iy1 - ry0, region.height));
+        let x = i32::try_from(rx0 + x0).ok()?;
+        let y = i32::try_from(ry0 + y0).ok()?;
         Some(Rect {
-            x: region.x + x0,
-            y: region.y + y0,
+            x,
+            y,
             width: (x1 - x0) as u32,
             height: (y1 - y0) as u32,
         })
@@ -131,5 +160,43 @@ impl BlurCache {
             }
         }
         self.frame_start = self.tick;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_area_survives_extreme_client_damage_rects() {
+        let region = Rect {
+            x: 100,
+            y: 200,
+            width: 400,
+            height: 300,
+        };
+        let full_damage = Rect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(BlurCache::live_area(region, 28, full_damage), Some(region));
+
+        let min_damage = Rect {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(BlurCache::live_area(region, 28, min_damage), None);
+
+        let max_damage = Rect {
+            x: i32::MAX,
+            y: i32::MAX,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(BlurCache::live_area(region, 28, max_damage), None);
     }
 }

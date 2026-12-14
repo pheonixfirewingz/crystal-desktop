@@ -79,6 +79,15 @@ impl Pty {
             command.pre_exec(move || {
                 super::process::reset_signal_mask();
                 super::process::reset_cpu_affinity();
+                let dfl = ffi::KernelSigaction {
+                    sa_handler: ffi::SIG_DFL,
+                    sa_flags: 0,
+                    sa_restorer: 0,
+                    sa_mask: 0,
+                };
+                for sig in [ffi::SIGHUP, ffi::SIGINT, ffi::SIGQUIT, ffi::SIGPIPE] {
+                    let _ = ffi::rt_sigaction(sig, &dfl, std::ptr::null_mut());
+                }
                 ffi::setsid()?;
                 let slave = ffi::openat(ffi::AT_FDCWD, slave_path.as_ptr(), ffi::O_RDWR, 0)?;
                 ffi::ioctl_int(slave, ffi::TIOCSCTTY, 0)?;
@@ -93,8 +102,8 @@ impl Pty {
             });
         }
 
-        let child = command.spawn()?;
         super::pipe::set_nonblocking(raw_master)?;
+        let child = command.spawn()?;
         Ok(Self {
             master,
             child: child.id() as i32,
@@ -167,7 +176,12 @@ impl Drop for Pty {
         // SAFETY: `child` is the process created and owned by this session.
         let reaped = unsafe {
             let _ = ffi::kill(child, ffi::SIGHUP);
-            ffi::wait4(child, &mut status, ffi::WNOHANG)
+            loop {
+                match ffi::wait4(child, &mut status, ffi::WNOHANG) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            }
         };
         // A shell rarely dies in the instant after the hangup. Reap it when
         // it does, on a thread blocked in `wait4` (no wakeups), so closing a
@@ -177,8 +191,13 @@ impl Drop for Pty {
                 .name("pty-reaper".into())
                 .spawn(move || {
                     let mut status = 0;
-                    // SAFETY: as above; only this thread waits for `child` now.
-                    let _ = unsafe { ffi::wait4(child, &mut status, 0) };
+                    loop {
+                        // SAFETY: as above; only this thread waits for `child` now.
+                        match unsafe { ffi::wait4(child, &mut status, 0) } {
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            _ => break,
+                        }
+                    }
                 });
         }
     }

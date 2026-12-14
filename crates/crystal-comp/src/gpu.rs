@@ -40,7 +40,7 @@ use crystal_sys::fd::{AsFd, OwnedFd};
 use crystal_sys::gpu::{Blend, Device, Dmabuf, Format, Frame, Image, Pipeline};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const QUAD: &[u8] = include_bytes!("../shaders/quad.vert.spv");
 const SOLID: &[u8] = include_bytes!("../shaders/solid.frag.spv");
@@ -57,6 +57,9 @@ const SDR_WHITE_NITS: f32 = 203.0;
 /// Patches kept at most, by count and bytes; the least recently used go.
 const MAX_PATCHES: usize = 192;
 const MAX_PATCH_BYTES: usize = 16 << 20;
+/// Scaled pixel textures kept at most, by count and bytes.
+const MAX_PIXEL_TEXTURES: usize = 64;
+const MAX_PIXEL_TEXTURE_BYTES: usize = 64 << 20;
 /// Frames an unused cached texture survives.
 const CACHE_FRAMES: u64 = 240;
 /// Glass saturation from the spec (the cache is saturated on the CPU).
@@ -260,6 +263,16 @@ struct CachedTexture {
     content: u64,
 }
 
+struct PixelTexture {
+    image: Image,
+    last_used: u64,
+    bytes: usize,
+    content: u64,
+    /// Keeps the backing `Arc` allocation address unique while cached and lets
+    /// eviction drop entries whose source pixels are gone.
+    source: Weak<[u32]>,
+}
+
 /// A render target and whether it has ever been drawn.
 struct Target {
     image: Image,
@@ -321,7 +334,7 @@ pub struct GpuPainter {
     surfaces: HashMap<(u64, u32), SurfaceTexture>,
     imports: HashMap<usize, Import>,
     client_frames: HashMap<(u64, u32), ClientFrame>,
-    pixel_textures: HashMap<(usize, usize), CachedTexture>,
+    pixel_textures: HashMap<(usize, usize), PixelTexture>,
     patches: HashMap<u64, CachedTexture>,
     /// The wallpaper glass texture, its cache's rebuild count, and content.
     glass: Option<(Image, u64, u64)>,
@@ -819,8 +832,24 @@ impl GpuPainter {
         self.imports.retain(|_, import| {
             Arc::strong_count(&import.buffer) > 1 && serial - import.last_used < CACHE_FRAMES
         });
-        self.pixel_textures
-            .retain(|_, cached| serial - cached.last_used < CACHE_FRAMES);
+        self.pixel_textures.retain(|_, cached| {
+            cached.source.strong_count() > 0 && serial - cached.last_used < CACHE_FRAMES
+        });
+        let mut pixel_bytes: usize = self.pixel_textures.values().map(|tex| tex.bytes).sum();
+        while self.pixel_textures.len() > MAX_PIXEL_TEXTURES
+            || pixel_bytes > MAX_PIXEL_TEXTURE_BYTES
+        {
+            let Some((&oldest, _)) = self
+                .pixel_textures
+                .iter()
+                .min_by_key(|(_, tex)| tex.last_used)
+            else {
+                break;
+            };
+            if let Some(tex) = self.pixel_textures.remove(&oldest) {
+                pixel_bytes = pixel_bytes.saturating_sub(tex.bytes);
+            }
+        }
         self.blur
             .retain(|pair| serial - pair.last_used < CACHE_FRAMES);
         if self.blur.is_empty() {
@@ -1298,7 +1327,13 @@ impl GpuPainter {
             return;
         }
         let key = (pixels.as_ptr() as usize, pixels.len());
-        if !self.pixel_textures.contains_key(&key) {
+        let hit = self.pixel_textures.get(&key).is_some_and(|cached| {
+            cached.source.strong_count() > 0
+                && std::ptr::eq(cached.source.as_ptr(), Arc::as_ptr(pixels))
+                && (cached.image.width(), cached.image.height()) == size
+        });
+        if !hit {
+            self.pixel_textures.remove(&key);
             let uploaded = self
                 .device
                 .create_image(size.0, size.1, Format::Argb8888)
@@ -1312,11 +1347,12 @@ impl GpuPainter {
                     let content = self.fresh_content();
                     self.pixel_textures.insert(
                         key,
-                        CachedTexture {
+                        PixelTexture {
                             image,
                             last_used: self.serial,
                             bytes: size.0 as usize * size.1 as usize * 4,
                             content,
+                            source: Arc::downgrade(pixels),
                         },
                     );
                 }
@@ -1339,7 +1375,7 @@ impl GpuPainter {
         self.draw(Pipe::Texture, &[&cached.image], &push, cached.content);
         self.pixel_textures.insert(
             key,
-            CachedTexture {
+            PixelTexture {
                 last_used: self.serial,
                 ..cached
             },

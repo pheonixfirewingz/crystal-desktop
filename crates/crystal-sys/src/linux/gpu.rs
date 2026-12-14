@@ -105,6 +105,8 @@ struct Slot {
     waits: Vec<vk::Semaphore>,
     /// The serial of the frame last submitted from this slot.
     serial: u64,
+    /// Whether `fence` is associated with a submitted frame not yet waited on.
+    in_flight: bool,
 }
 
 /// Vulkan objects whose destruction waits for a frame.
@@ -174,7 +176,11 @@ impl Inner {
         slots
             .iter()
             // SAFETY: the fences belong to this device.
-            .filter(|slot| unsafe { (self.fns.vkGetFenceStatus)(self.device, slot.fence) } != vk::SUCCESS)
+            .filter(|slot| {
+                slot.in_flight
+                    && unsafe { (self.fns.vkGetFenceStatus)(self.device, slot.fence) }
+                        != vk::SUCCESS
+            })
             .map(|slot| slot.serial.saturating_sub(1))
             .min()
             .unwrap_or_else(|| self.serial.get().saturating_sub(1))
@@ -771,6 +777,7 @@ impl Device {
                     staging: None,
                     waits: Vec::new(),
                     serial: 0,
+                    in_flight: false,
                 });
             }
         }
@@ -1344,24 +1351,30 @@ impl Device {
     /// for the frame that last used this slot of the ring.
     pub fn begin_frame(&self) -> io::Result<Frame> {
         let inner = &self.inner;
+        if inner.recording.get() {
+            return Err(error("a frame is already being recorded"));
+        }
         let index = inner.next_slot.get();
-        inner.next_slot.set((index + 1) % SLOTS);
-        let (commands, setup, fence) = {
+        let (commands, setup, fence, in_flight) = {
             let slots = inner.slots.borrow();
             (
                 slots[index].commands,
                 slots[index].setup,
                 slots[index].fence,
+                slots[index].in_flight,
             )
         };
         // SAFETY: the fence and command buffer belong to this device; once
         // the fence has signalled the command buffer may be reset.
         unsafe {
-            let waited = (inner.fns.vkWaitForFences)(inner.device, 1, &fence, 1, 2_000_000_000);
-            if waited == vk::TIMEOUT {
-                return Err(error("a frame did not finish within 2 s"));
+            if in_flight {
+                let waited = (inner.fns.vkWaitForFences)(inner.device, 1, &fence, 1, 2_000_000_000);
+                if waited == vk::TIMEOUT {
+                    return Err(error("a frame did not finish within 2 s"));
+                }
+                check(waited, "vkWaitForFences")?;
+                inner.slots.borrow_mut()[index].in_flight = false;
             }
-            check(waited, "vkWaitForFences")?;
             check(
                 (inner.fns.vkResetCommandBuffer)(commands, 0),
                 "vkResetCommandBuffer",
@@ -1381,6 +1394,7 @@ impl Device {
                 "vkBeginCommandBuffer",
             )?;
         }
+        inner.next_slot.set((index + 1) % SLOTS);
         inner.collect_garbage();
         inner.recording.set(true);
         Ok(Frame {
@@ -1403,12 +1417,51 @@ impl Device {
     /// Reads an image back to the CPU, blocking until the GPU is done.
     /// For tests and diagnostics; frames never read back.
     pub fn read_pixels(&self, image: &Image) -> io::Result<Vec<u32>> {
+        struct ReadbackGuard<'a> {
+            inner: &'a Inner,
+            staging: Option<Staging>,
+            submitted: bool,
+        }
+        impl Drop for ReadbackGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(staging) = self.staging.take() {
+                    let item = Garbage::Buffer {
+                        buffer: staging.buffer,
+                        memory: staging.memory,
+                    };
+                    if self.submitted {
+                        self.inner.defer(item);
+                    } else {
+                        // SAFETY: the buffer was never submitted to the GPU (or its
+                        // fence has already signalled).
+                        unsafe { self.inner.destroy(&item) };
+                    }
+                }
+            }
+        }
+
         if image.format().bytes_per_pixel() != 4 {
             return Err(error("read_pixels reads 32-bit images only"));
         }
         let (width, height) = (image.width(), image.height());
-        let bytes = width as usize * height as usize * 4;
-        let buffer = self.inner.create_buffer(bytes, vk::BUFFER_TRANSFER_DST)?;
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "vulkan: readback size overflow",
+                )
+            })?;
+        let mut guard = ReadbackGuard {
+            inner: &self.inner,
+            staging: Some(self.inner.create_buffer(bytes, vk::BUFFER_TRANSFER_DST)?),
+            submitted: false,
+        };
+        let (vk_buffer, mapped) = {
+            let staging = guard.staging.as_ref().expect("created above");
+            (staging.buffer, staging.mapped)
+        };
         let mut frame = self.begin_frame()?;
         frame.end_rendering();
         frame.transition(&image.state, vk::LAYOUT_TRANSFER_SRC);
@@ -1430,12 +1483,14 @@ impl Device {
                 frame.commands,
                 image.state.image,
                 vk::LAYOUT_TRANSFER_SRC,
-                buffer.buffer,
+                vk_buffer,
                 1,
                 &region,
             );
         }
-        let fence = self.inner.slots.borrow()[frame.slot].fence;
+        let slot = frame.slot;
+        let fence = self.inner.slots.borrow()[slot].fence;
+        guard.submitted = true;
         drop(frame.submit()?);
         // SAFETY: wait for that frame, then read the coherent mapping.
         let pixels = unsafe {
@@ -1443,13 +1498,10 @@ impl Device {
                 (self.inner.fns.vkWaitForFences)(self.inner.device, 1, &fence, 1, 5_000_000_000),
                 "vkWaitForFences",
             )?;
-            let words = std::slice::from_raw_parts(buffer.mapped.cast::<u32>(), bytes / 4).to_vec();
-            self.inner.destroy(&Garbage::Buffer {
-                buffer: buffer.buffer,
-                memory: buffer.memory,
-            });
-            words
+            self.inner.slots.borrow_mut()[slot].in_flight = false;
+            std::slice::from_raw_parts(mapped.cast::<u32>(), bytes / 4).to_vec()
         };
+        guard.submitted = false;
         Ok(pixels)
     }
 }
@@ -1971,19 +2023,25 @@ impl Frame {
         if image.format().bytes_per_pixel() != 4 {
             return Err(error("uploads go to 32-bit images only"));
         }
-        if x + width > image.width()
-            || y + height > image.height()
-            || (height as usize - 1) * stride + width as usize > pixels.len()
+        let needed_pixels = (height as usize - 1)
+            .checked_mul(stride)
+            .and_then(|rows| rows.checked_add(width as usize));
+        if x.checked_add(width).is_none_or(|end| end > image.width())
+            || y.checked_add(height).is_none_or(|end| end > image.height())
+            || needed_pixels.is_none_or(|needed| needed > pixels.len())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "vulkan: upload outside the image",
             ));
         }
-        let bytes = width as usize * height as usize * 4;
-        let offset = self.staging_used.next_multiple_of(16);
-        self.ensure_staging(offset + bytes)?;
-        self.staging_used = offset + bytes;
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "vulkan: upload size overflow")
+            })?;
+        let offset = self.ensure_staging(bytes)?;
         let (buffer, mapped) = {
             let slots = self.inner().slots.borrow();
             let staging = slots[self.slot].staging.as_ref().expect("ensured above");
@@ -2182,18 +2240,31 @@ impl Frame {
         Ok(true)
     }
 
-    fn ensure_staging(&mut self, bytes: usize) -> io::Result<()> {
+    fn ensure_staging(&mut self, bytes: usize) -> io::Result<usize> {
+        let offset = self
+            .staging_used
+            .checked_next_multiple_of(16)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "vulkan: staging overflow")
+            })?;
+        let end = offset.checked_add(bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "vulkan: staging overflow")
+        })?;
         let inner = Rc::clone(&self.device.inner);
         let mut slots = inner.slots.borrow_mut();
         let slot = &mut slots[self.slot];
         if slot
             .staging
             .as_ref()
-            .is_some_and(|staging| staging.size >= bytes)
+            .is_some_and(|staging| staging.size >= end)
         {
-            return Ok(());
+            self.staging_used = end;
+            return Ok(offset);
         }
-        let size = bytes.next_power_of_two().max(1 << 20);
+        let size = bytes
+            .checked_next_power_of_two()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vulkan: staging overflow"))?
+            .max(1 << 20);
         let fresh = inner.create_buffer(size, vk::BUFFER_TRANSFER_SRC)?;
         if let Some(old) = slot.staging.replace(fresh) {
             if self.staging_used > 0 {
@@ -2212,12 +2283,10 @@ impl Frame {
                 };
             }
         }
-        if self.staging_used > 0 {
-            // The new buffer starts empty; copies already recorded keep
-            // reading the deferred old one.
-            self.staging_used = 0;
-        }
-        Ok(())
+        // The new buffer starts at offset 0; copies already recorded keep
+        // reading the deferred old one.
+        self.staging_used = bytes;
+        Ok(0)
     }
 
     /// Ends the open rendering pass, returning it so it can be resumed.
@@ -2465,9 +2534,8 @@ impl Frame {
         let setup = self.close_setup()?;
         self.submitted = true;
         let (fence, done, waits) = {
-            let mut slots = inner.slots.borrow_mut();
-            let slot = &mut slots[self.slot];
-            slot.serial = inner.serial.get();
+            let slots = inner.slots.borrow();
+            let slot = &slots[self.slot];
             (slot.fence, slot.done, slot.waits[..self.waits].to_vec())
         };
         // Client buffers are only read by fragment shaders.
@@ -2478,7 +2546,6 @@ impl Frame {
         } else {
             &command_buffers[1..]
         };
-        inner.serial.set(inner.serial.get() + 1);
         inner.recording.set(false);
         // SAFETY: the command buffer is complete; the fence was reset only
         // here, right before the submit that signals it.
@@ -2502,10 +2569,36 @@ impl Frame {
                 signalSemaphoreCount: 1,
                 pSignalSemaphores: &done,
             };
-            check(
-                (inner.fns.vkQueueSubmit)(inner.queue, 1, &submit, fence),
-                "vkQueueSubmit",
-            )?;
+            let submitted = (inner.fns.vkQueueSubmit)(inner.queue, 1, &submit, fence);
+            if submitted != vk::SUCCESS {
+                // `fence` was reset above and will never be signalled; replace
+                // it with a signalled fence so this slot does not wedge.
+                let fence_info = vk::FenceCreateInfo {
+                    sType: vk::ST_FENCE_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: vk::FENCE_SIGNALED,
+                };
+                let mut replacement = 0;
+                if (inner.fns.vkCreateFence)(
+                    inner.device,
+                    &fence_info,
+                    ptr::null(),
+                    &mut replacement,
+                ) == vk::SUCCESS
+                {
+                    (inner.fns.vkDestroyFence)(inner.device, fence, ptr::null());
+                    inner.slots.borrow_mut()[self.slot].fence = replacement;
+                }
+                check(submitted, "vkQueueSubmit")?;
+            }
+            {
+                let serial = inner.serial.get();
+                let mut slots = inner.slots.borrow_mut();
+                let slot = &mut slots[self.slot];
+                slot.serial = serial;
+                slot.in_flight = true;
+                inner.serial.set(serial + 1);
+            }
             let get_fd = vk::SemaphoreGetFdInfoKHR {
                 sType: vk::ST_SEMAPHORE_GET_FD_INFO_KHR,
                 pNext: ptr::null(),
@@ -2673,12 +2766,17 @@ fn color_layers() -> vk::ImageSubresourceLayers {
 }
 
 fn rect2d(target: &ImageState, (x, y, width, height): (i32, i32, u32, u32)) -> vk::Rect2D {
-    let x0 = x.clamp(0, target.width as i32);
-    let y0 = y.clamp(0, target.height as i32);
-    let x1 = (x + width as i32).clamp(0, target.width as i32);
-    let y1 = (y + height as i32).clamp(0, target.height as i32);
+    let max_x = i64::from(target.width.min(i32::MAX as u32));
+    let max_y = i64::from(target.height.min(i32::MAX as u32));
+    let x0 = i64::from(x).clamp(0, max_x);
+    let y0 = i64::from(y).clamp(0, max_y);
+    let x1 = (i64::from(x) + i64::from(width)).clamp(0, max_x);
+    let y1 = (i64::from(y) + i64::from(height)).clamp(0, max_y);
     vk::Rect2D {
-        offset: vk::Offset2D { x: x0, y: y0 },
+        offset: vk::Offset2D {
+            x: x0 as i32,
+            y: y0 as i32,
+        },
         extent: vk::Extent2D {
             width: (x1 - x0) as u32,
             height: (y1 - y0) as u32,
@@ -2687,12 +2785,17 @@ fn rect2d(target: &ImageState, (x, y, width, height): (i32, i32, u32, u32)) -> v
 }
 
 fn intersect2d(a: vk::Rect2D, b: vk::Rect2D) -> Option<vk::Rect2D> {
-    let x0 = a.offset.x.max(b.offset.x);
-    let y0 = a.offset.y.max(b.offset.y);
-    let x1 = (a.offset.x + a.extent.width as i32).min(b.offset.x + b.extent.width as i32);
-    let y1 = (a.offset.y + a.extent.height as i32).min(b.offset.y + b.extent.height as i32);
+    let x0 = i64::from(a.offset.x).max(i64::from(b.offset.x));
+    let y0 = i64::from(a.offset.y).max(i64::from(b.offset.y));
+    let x1 = (i64::from(a.offset.x) + i64::from(a.extent.width))
+        .min(i64::from(b.offset.x) + i64::from(b.extent.width));
+    let y1 = (i64::from(a.offset.y) + i64::from(a.extent.height))
+        .min(i64::from(b.offset.y) + i64::from(b.extent.height));
     (x1 > x0 && y1 > y0).then(|| vk::Rect2D {
-        offset: vk::Offset2D { x: x0, y: y0 },
+        offset: vk::Offset2D {
+            x: x0 as i32,
+            y: y0 as i32,
+        },
         extent: vk::Extent2D {
             width: (x1 - x0) as u32,
             height: (y1 - y0) as u32,
@@ -2838,6 +2941,88 @@ mod tests {
         let texture = device.import_dmabuf(&dmabuf.borrow()).unwrap();
         assert_eq!((texture.width(), texture.height()), (64, 32));
         drop(image);
+    }
+
+    #[test]
+    fn begin_frame_rejects_reentry_and_upload_handles_overflow_and_realloc() {
+        // `rect2d` and `intersect2d` must not overflow on extreme coordinates.
+        let dummy = ImageState {
+            image: 0,
+            view: 0,
+            width: 100,
+            height: 100,
+            layout: Cell::new(0),
+            ownership: Ownership::Owned,
+            acquired: Cell::new(0),
+            initialized: Cell::new(false),
+            used: Cell::new(0),
+            staged: Cell::new(0),
+        };
+        let r = rect2d(&dummy, (10, 20, u32::MAX, u32::MAX));
+        assert_eq!(
+            (r.offset.x, r.offset.y, r.extent.width, r.extent.height),
+            (10, 20, 90, 80)
+        );
+        let clipped = intersect2d(
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: i32::MAX - 5,
+                    y: 0,
+                },
+                extent: vk::Extent2D {
+                    width: u32::MAX,
+                    height: 10,
+                },
+            },
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: i32::MAX - 2,
+                    y: 0,
+                },
+                extent: vk::Extent2D {
+                    width: 100,
+                    height: 10,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (clipped.offset.x, clipped.extent.width),
+            (i32::MAX - 2, 100)
+        );
+
+        let Some(device) = device() else {
+            return;
+        };
+        let mut frame = device.begin_frame().unwrap();
+        assert!(device.begin_frame().is_err());
+
+        let image = device.create_image(512, 384, Format::Argb8888).unwrap();
+        // Overflowing coordinates/stride are rejected without panicking.
+        assert!(frame.upload(&image, u32::MAX, 0, 1, 1, &[0], 1).is_err());
+        assert!(
+            frame
+                .upload(&image, 0, 0, 2, 2, &[0; 4], usize::MAX)
+                .is_err()
+        );
+
+        // Two 768 KiB uploads in one frame: the second triggers staging
+        // reallocation and should allocate 1 MiB (not 2 MiB) starting at 0.
+        let first = vec![0xff11_2233u32; 512 * 384];
+        let second = vec![0xff44_5566u32; 512 * 384];
+        let image2 = device.create_image(512, 384, Format::Argb8888).unwrap();
+        frame.upload(&image, 0, 0, 512, 384, &first, 512).unwrap();
+        frame.upload(&image2, 0, 0, 512, 384, &second, 512).unwrap();
+        assert_eq!(
+            device.inner.slots.borrow()[frame.slot]
+                .staging
+                .as_ref()
+                .map(|s| s.size),
+            Some(1 << 20)
+        );
+        drop(frame.submit().unwrap());
+        assert_eq!(device.read_pixels(&image).unwrap(), first);
+        assert_eq!(device.read_pixels(&image2).unwrap(), second);
     }
 }
 

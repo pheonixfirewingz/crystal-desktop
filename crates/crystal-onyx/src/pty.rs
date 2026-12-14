@@ -3,6 +3,7 @@
 use crate::terminal::Terminal;
 use crystal_sys::fd::AsFd;
 use crystal_ui::event::Modifiers;
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -59,12 +60,15 @@ impl Pty {
 
 /// Most PTY output read per wakeup (see `Session::pump`).
 const PUMP_BUDGET: usize = 256 * 1024;
+/// Bound on queued outbound bytes waiting for a non-blocking PTY to drain.
+const MAX_PENDING_WRITE: usize = 1024 * 1024;
 
 /// One terminal tab's PTY and VT state.
 pub struct Session {
     pub id: u32,
     pub pty: Option<Pty>,
     pub terminal: Terminal,
+    pending_write: VecDeque<u8>,
 }
 
 impl Session {
@@ -88,11 +92,70 @@ impl Session {
                 cwd,
             )?),
             terminal: Terminal::new(columns, rows),
+            pending_write: VecDeque::new(),
         })
     }
 
     pub fn master_fd(&self) -> Option<crystal_sys::fd::BorrowedFd<'_>> {
         self.pty.as_ref().map(|p| p.master().as_fd())
+    }
+
+    /// Whether outbound PTY bytes are still waiting to be written.
+    pub fn has_pending_write(&self) -> bool {
+        !self.pending_write.is_empty()
+    }
+
+    /// Writes `data` to the non-blocking PTY, queueing any remainder up to
+    /// [`MAX_PENDING_WRITE`] so large pastes are not truncated on `WouldBlock`.
+    pub fn write_bytes(&mut self, mut data: &[u8]) {
+        if self.pty.is_none() || data.is_empty() {
+            return;
+        }
+        if self.pending_write.is_empty()
+            && let Some(pty) = self.pty.as_ref()
+        {
+            while !data.is_empty() {
+                match pty.master().write(data) {
+                    Ok(0) => return,
+                    Ok(n) => data = &data[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => return,
+                }
+            }
+        }
+        if !data.is_empty() {
+            let room = MAX_PENDING_WRITE.saturating_sub(self.pending_write.len());
+            let take = data.len().min(room);
+            self.pending_write.extend(&data[..take]);
+            self.flush_writes();
+        }
+    }
+
+    /// Drains as many queued outbound bytes into the PTY as will fit without blocking.
+    pub fn flush_writes(&mut self) {
+        let Some(pty) = self.pty.as_ref() else {
+            self.pending_write.clear();
+            return;
+        };
+        while !self.pending_write.is_empty() {
+            let (head, _) = self.pending_write.as_slices();
+            match pty.master().write(head) {
+                Ok(0) => {
+                    self.pending_write.clear();
+                    break;
+                }
+                Ok(n) => {
+                    self.pending_write.drain(..n);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.pending_write.clear();
+                    break;
+                }
+            }
+        }
     }
 
     /// Feeds up to [`PUMP_BUDGET`] bytes of PTY output into `self.terminal`.
@@ -127,13 +190,13 @@ impl Session {
             }
         }
         let replies = self.terminal.take_responses();
-        if !replies.is_empty()
-            && let Some(pty) = self.pty.as_ref()
-        {
-            let _ = pty.master().write_all(&replies);
+        if !replies.is_empty() {
+            self.write_bytes(&replies);
         }
+        self.flush_writes();
         if exited {
             self.pty = None;
+            self.pending_write.clear();
         }
         received
     }

@@ -7,6 +7,7 @@
 //! the last one is sent instead. Nothing runs once the stream stops.
 
 use crate::grab::Grabber;
+use crystal_sys::fd::AsFd;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,6 +18,10 @@ use std::time::{Duration, Instant};
 
 /// Frames per second shared and recorded.
 pub const RATE: u32 = 15;
+/// Bounded wait for the pump thread to close stdin before killing a stalled pipeline.
+const PUMP_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait for GStreamer to finalize a recording after stdin closes.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// GStreamer, from root-owned system directories only.
 pub fn gst() -> Option<PathBuf> {
@@ -145,6 +150,7 @@ pub struct Stream {
     /// Rung by the pump when it stops (asked to, or the screen or the
     /// encoder went away).
     pub ended: Arc<crystal_sys::poll::Waker>,
+    reaped: bool,
 }
 
 impl Stream {
@@ -213,18 +219,59 @@ impl Stream {
             pump: Some(pump),
             stop,
             ended,
+            reaped: false,
         })
     }
 
-    /// Stops the pump and waits for GStreamer to finish (a recording is
-    /// closed properly), reaping it. Returns whether GStreamer succeeded.
+    /// Stops the pump and waits boundedly for GStreamer to finish (a recording
+    /// is closed properly), falling back to killing it if the pipeline stalls.
+    /// Returns whether GStreamer exited cleanly.
     pub fn stop(mut self) -> io::Result<bool> {
         self.stop.store(true, Ordering::Relaxed);
+        // Wait boundedly for the pump to finish its current write and drop stdin.
+        let pump_deadline = Instant::now() + PUMP_STOP_TIMEOUT;
+        let mut pump_done = false;
+        while !pump_done {
+            let remaining = pump_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let mut fds = [crystal_sys::poll::PollFd::readable(self.ended.as_fd())];
+            match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
+                Ok(_) if fds[0].is_ready() => pump_done = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if !pump_done {
+            self.kill_and_reap();
+            return Ok(false);
+        }
         if let Some(pump) = self.pump.take() {
             // A panicked pump has dropped stdin all the same.
             let _ = pump.join();
         }
-        Ok(self.child.wait()?.success())
+        let Ok(exit) = crystal_sys::process::exit_notifier(&self.child) else {
+            self.kill_and_reap();
+            return Ok(false);
+        };
+        let finish_deadline = Instant::now() + FINISH_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
+                return Ok(status.success());
+            }
+            let remaining = finish_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.kill_and_reap();
+                return Ok(false);
+            }
+            let mut fds = [crystal_sys::poll::PollFd::readable(exit.as_fd())];
+            if crystal_sys::poll::wait(&mut fds, Some(remaining)).is_err() {
+                self.kill_and_reap();
+                return Ok(false);
+            }
+        }
     }
 
     /// Stops the pump, kills GStreamer immediately, and reaps it. Used for
@@ -241,13 +288,16 @@ impl Stream {
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
-        let _ = self.child.wait();
+        if !self.reaped {
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if self.pump.is_some() {
+        if !self.reaped || self.pump.is_some() {
             self.kill_and_reap();
         }
     }

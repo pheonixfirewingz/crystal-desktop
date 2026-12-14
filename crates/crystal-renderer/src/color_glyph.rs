@@ -20,6 +20,10 @@ pub struct ColorGlyphBitmap {
     pub top: i32,
     /// Premultiplied `0xAARRGGBB` pixels, `width * height` entries.
     pub pixels: Arc<[u32]>,
+    /// True when painting referenced (or matched) the caller's foreground color
+    /// (OpenType COLR palette index `0xFFFF`), so the glyph cache must key it
+    /// by foreground color.
+    pub uses_foreground: bool,
 }
 
 const MAX_COLOR_GLYPH_DIM: u32 = 512;
@@ -105,6 +109,7 @@ fn rasterize_bitmap_strike(
         left,
         top,
         pixels,
+        uses_foreground: false,
     })
 }
 
@@ -335,6 +340,8 @@ fn rasterize_colr(
         height,
         filler,
         mask_scratch,
+        fg_color,
+        uses_foreground: false,
         current_path: Path::new(),
         transforms: vec![base_xf],
         clips: Vec::new(),
@@ -345,6 +352,7 @@ fn rasterize_colr(
     };
 
     face.paint_color_glyph(glyph, 0, fg_color, &mut painter)?;
+    let uses_foreground = painter.uses_foreground;
     let root = painter.layers.into_iter().next()?;
     Some(ColorGlyphBitmap {
         width,
@@ -352,6 +360,7 @@ fn rasterize_colr(
         left,
         top,
         pixels: Arc::from(root.pixels),
+        uses_foreground,
     })
 }
 
@@ -366,6 +375,8 @@ struct ColrPainter<'a, 'b> {
     height: u32,
     filler: &'b mut PathFiller,
     mask_scratch: &'b mut AlphaMask,
+    fg_color: RgbaColor,
+    uses_foreground: bool,
     current_path: Path,
     transforms: Vec<Affine>,
     clips: Vec<Vec<u8>>,
@@ -373,6 +384,14 @@ struct ColrPainter<'a, 'b> {
 }
 
 impl<'a> ColrPainter<'a, '_> {
+    fn note_color(&mut self, color: RgbaColor) {
+        if color.red == self.fg_color.red
+            && color.green == self.fg_color.green
+            && color.blue == self.fg_color.blue
+        {
+            self.uses_foreground = true;
+        }
+    }
     fn current_xf(&self) -> Affine {
         self.transforms
             .last()
@@ -435,6 +454,7 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                     let src = premultiply_rgba(color, cov);
                     *dst = crate::over(src, *dst);
                 }
+                self.note_color(color);
             }
             Paint::LinearGradient(grad) => {
                 let stops = collect_stops(grad.stops(0));
@@ -442,6 +462,9 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                     return;
                 }
                 paint_linear_gradient(&mut target.pixels, &mask, w, h, inv_xf, &grad, &stops);
+                for stop in &stops {
+                    self.note_color(stop.color);
+                }
             }
             Paint::RadialGradient(grad) => {
                 let stops = collect_stops(grad.stops(0));
@@ -449,6 +472,9 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                     return;
                 }
                 paint_radial_gradient(&mut target.pixels, &mask, w, h, inv_xf, &grad, &stops);
+                for stop in &stops {
+                    self.note_color(stop.color);
+                }
             }
             Paint::SweepGradient(grad) => {
                 let stops = collect_stops(grad.stops(0));
@@ -456,6 +482,9 @@ impl<'a> Painter<'a> for ColrPainter<'a, '_> {
                     return;
                 }
                 paint_sweep_gradient(&mut target.pixels, &mask, w, h, inv_xf, &grad, &stops);
+                for stop in &stops {
+                    self.note_color(stop.color);
+                }
             }
         }
     }

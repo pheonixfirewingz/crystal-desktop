@@ -120,6 +120,8 @@ fn run_greeter(
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect::<Vec<_>>(),
     );
+    env.retain(|(k, _)| k != "XDG_CONFIG_HOME");
+    env.push(("XDG_CONFIG_HOME".into(), config::GREETER_CONFIG_HOME.into()));
     if let Ok(lang) = std::fs::read_to_string("/etc/locale.conf")
         && let Some((_, value)) = config::values(&lang).find(|(k, _)| *k == "LANG")
     {

@@ -270,7 +270,10 @@ enum ParseState {
     Escape,
     /// Charset designation; `true` when it targets G0.
     Charset(bool),
-    Csi(Vec<u8>),
+    Csi {
+        buf: [u8; 64],
+        len: u8,
+    },
     Osc(Vec<u8>),
     OscEsc(Vec<u8>),
     /// DCS, APC, PM, SOS, or an oversized OSC: swallowed up to ST or BEL.
@@ -704,7 +707,10 @@ impl Terminal {
                 },
                 ParseState::Escape => {
                     self.state = match byte {
-                        b'[' => ParseState::Csi(Vec::new()),
+                        b'[' => ParseState::Csi {
+                            buf: [0; 64],
+                            len: 0,
+                        },
                         b']' => ParseState::Osc(Vec::new()),
                         b'(' => ParseState::Charset(true),
                         b')' | b'*' | b'+' => ParseState::Charset(false),
@@ -753,17 +759,21 @@ impl Terminal {
                     }
                     self.state = ParseState::Ground;
                 }
-                ParseState::Csi(sequence) if (0x40..=0x7e).contains(&byte) => {
-                    let parameters = std::mem::take(sequence);
+                ParseState::Csi { buf, len } if (0x40..=0x7e).contains(&byte) => {
+                    let parameters = *buf;
+                    let param_len = usize::from(*len);
                     self.state = ParseState::Ground;
-                    self.csi(&parameters, byte);
+                    self.csi(&parameters[..param_len], byte);
                 }
-                ParseState::Csi(_) if byte == 0x1b => self.state = ParseState::Escape,
-                ParseState::Csi(_) if byte == 0x18 || byte == 0x1a => {
+                ParseState::Csi { .. } if byte == 0x1b => self.state = ParseState::Escape,
+                ParseState::Csi { .. } if byte == 0x18 || byte == 0x1a => {
                     self.state = ParseState::Ground;
                 }
-                ParseState::Csi(sequence) if sequence.len() < 64 => sequence.push(byte),
-                ParseState::Csi(_) => self.state = ParseState::Ground,
+                ParseState::Csi { buf, len } if usize::from(*len) < buf.len() => {
+                    buf[usize::from(*len)] = byte;
+                    *len += 1;
+                }
+                ParseState::Csi { .. } => self.state = ParseState::Ground,
                 ParseState::Ignore { escape } => {
                     if byte == 0x07 || (*escape && byte == b'\\') {
                         self.state = ParseState::Ground;
@@ -1135,18 +1145,21 @@ impl Terminal {
         // Sub-parameters (`4:3`) count as their leading value outside SGR.
         // Values saturate at 65535 (as in xterm), so cursor arithmetic on
         // them cannot overflow.
-        let parameters = if text.is_empty() {
-            Vec::new()
-        } else {
-            text.split(';')
-                .map(|value| {
-                    let lead = value.split(':').next().unwrap_or("");
-                    parse_parameter(lead)
-                })
-                .collect::<Vec<_>>()
-        };
+        let mut param_buf = [0usize; 64];
+        let mut param_len = 0usize;
+        if !text.is_empty() {
+            for value in text.split(';') {
+                if param_len == param_buf.len() {
+                    break;
+                }
+                let lead = value.split(':').next().unwrap_or("");
+                param_buf[param_len] = parse_parameter(lead);
+                param_len += 1;
+            }
+        }
+        let parameters = &param_buf[..param_len];
         if !intermediates.is_empty() || matches!(prefix, Some(b'<' | b'=' | b'>')) {
-            self.csi_extended(prefix, intermediates, &parameters, final_byte);
+            self.csi_extended(prefix, intermediates, parameters, final_byte);
             return;
         }
         let parameter = |index: usize, default: usize| {
@@ -1332,7 +1345,7 @@ impl Terminal {
                 }
             }
             b'h' if private => {
-                for &p in &parameters {
+                for &p in parameters {
                     match p {
                         1 => self.application_cursor_keys = true,
                         7 => self.autowrap = true,
@@ -1371,7 +1384,7 @@ impl Terminal {
                 }
             }
             b'l' if private => {
-                for &p in &parameters {
+                for &p in parameters {
                     match p {
                         1 => self.application_cursor_keys = false,
                         7 => self.autowrap = false,
@@ -1408,21 +1421,58 @@ impl Terminal {
     }
 
     /// SGR, accepting both `38;5;n` and colon sub-parameter (`38:2::r:g:b`,
-    /// `4:3`) forms.
+    /// `4:3`) forms, parsed entirely on the stack.
     fn sgr(&mut self, text: &str) {
-        let groups: Vec<Vec<usize>> = if text.is_empty() {
-            vec![vec![0]]
+        #[derive(Clone, Copy)]
+        struct SgrGroup {
+            values: [u16; 6],
+            len: u8,
+        }
+        impl SgrGroup {
+            const EMPTY: Self = Self {
+                values: [0; 6],
+                len: 0,
+            };
+            fn get(&self, index: usize) -> Option<usize> {
+                (index < usize::from(self.len)).then(|| usize::from(self.values[index]))
+            }
+            fn len(&self) -> usize {
+                usize::from(self.len)
+            }
+        }
+
+        let mut group_buf = [SgrGroup::EMPTY; 32];
+        let mut group_len = 0usize;
+        if text.is_empty() {
+            group_buf[0] = SgrGroup {
+                values: [0; 6],
+                len: 1,
+            };
+            group_len = 1;
         } else {
-            text.split(';')
-                .map(|group| group.split(':').map(parse_parameter).collect())
-                .collect()
-        };
-        let lead = |index: usize| groups.get(index).map(|group| group[0]);
+            for part in text.split(';') {
+                if group_len == group_buf.len() {
+                    break;
+                }
+                let mut g = SgrGroup::EMPTY;
+                for sub in part.split(':') {
+                    if usize::from(g.len) == g.values.len() {
+                        break;
+                    }
+                    g.values[usize::from(g.len)] = parse_parameter(sub) as u16;
+                    g.len += 1;
+                }
+                group_buf[group_len] = g;
+                group_len += 1;
+            }
+        }
+        let groups = &group_buf[..group_len];
+        let lead = |index: usize| groups.get(index).map(|group| usize::from(group.values[0]));
         let channel = |value: usize| value.min(255) as u8;
         let mut i = 0usize;
         while i < groups.len() {
             let group = &groups[i];
-            let value = group[0];
+            let value = usize::from(group.values[0]);
             match value {
                 0 => {
                     // Per OSC 8, SGR reset clears text attributes/colors without closing an active hyperlink.
@@ -1435,7 +1485,7 @@ impl Terminal {
                 1 => self.style.attrs |= ATTR_BOLD,
                 2 => self.style.attrs |= ATTR_DIM,
                 3 => self.style.attrs |= ATTR_ITALIC,
-                4 if group.get(1) == Some(&0) => self.style.attrs &= !ATTR_UNDERLINE,
+                4 if group.get(1) == Some(0) => self.style.attrs &= !ATTR_UNDERLINE,
                 4 | 21 => self.style.attrs |= ATTR_UNDERLINE,
                 7 => self.style.attrs |= ATTR_INVERSE,
                 8 => self.style.attrs |= ATTR_HIDDEN,
@@ -1456,23 +1506,27 @@ impl Terminal {
                 // not read as attributes, then dropped.
                 38 | 48 | 58 => {
                     let mapped = if group.len() > 1 {
-                        match group[1] {
-                            5 => group.get(2).map(|&n| TermColor::indexed(channel(n))),
+                        match usize::from(group.values[1]) {
+                            5 => group.get(2).map(|n| TermColor::indexed(channel(n))),
                             2 => {
                                 // `38:2:r:g:b` or `38:2:colourspace:r:g:b`.
                                 let rgb = if group.len() >= 6 {
-                                    &group[3..6]
+                                    Some((
+                                        usize::from(group.values[3]),
+                                        usize::from(group.values[4]),
+                                        usize::from(group.values[5]),
+                                    ))
                                 } else if group.len() == 5 {
-                                    &group[2..5]
+                                    Some((
+                                        usize::from(group.values[2]),
+                                        usize::from(group.values[3]),
+                                        usize::from(group.values[4]),
+                                    ))
                                 } else {
-                                    &[][..]
+                                    None
                                 };
-                                (rgb.len() == 3).then(|| {
-                                    TermColor::rgb(
-                                        channel(rgb[0]),
-                                        channel(rgb[1]),
-                                        channel(rgb[2]),
-                                    )
+                                rgb.map(|(r, g, b)| {
+                                    TermColor::rgb(channel(r), channel(g), channel(b))
                                 })
                             }
                             _ => None,
@@ -1546,7 +1600,55 @@ impl Terminal {
 
     /// Reflows soft-wrapped lines across scrollback and primary screen when
     /// the column width changes, preserving logical cursor position.
+    /// Keeps unwrapped or pure-ASCII scrollback lines compact instead of
+    /// unpacking every row into `Vec<Cell>`.
     fn reflow_resize(&mut self, new_cols: usize, new_rows: usize) {
+        enum LogicalLine {
+            /// Unwrapped scrollback line that already fits in `new_cols`.
+            Direct(Arc<ScrollLine>),
+            Ascii(Vec<u8>),
+            Styled(Vec<Cell>),
+        }
+
+        enum PhysicalRow {
+            Scroll(Arc<ScrollLine>),
+            Ascii(Box<[u8]>),
+            Styled(Vec<Cell>),
+        }
+
+        fn ascii_to_cells(bytes: &[u8], pad_to: usize) -> Vec<Cell> {
+            let mut cells = Vec::with_capacity(pad_to.max(bytes.len()));
+            cells.extend(bytes.iter().map(|&b| Cell {
+                character: b as char,
+                ..Cell::default()
+            }));
+            cells.resize(pad_to, Cell::default());
+            cells
+        }
+
+        fn promote_styled(current: &mut Option<LogicalLine>) -> &mut Vec<Cell> {
+            match current {
+                Some(LogicalLine::Styled(_)) => {}
+                Some(LogicalLine::Ascii(bytes)) => {
+                    let cells: Vec<Cell> = bytes
+                        .iter()
+                        .map(|&b| Cell {
+                            character: b as char,
+                            ..Cell::default()
+                        })
+                        .collect();
+                    *current = Some(LogicalLine::Styled(cells));
+                }
+                Some(LogicalLine::Direct(_)) | None => {
+                    *current = Some(LogicalLine::Styled(Vec::new()));
+                }
+            }
+            match current {
+                Some(LogicalLine::Styled(cells)) => cells,
+                _ => unreachable!(),
+            }
+        }
+
         let sb_len = self.scrollback.len();
         let used_screen_rows = self
             .lines
@@ -1559,101 +1661,166 @@ impl Terminal {
         let cursor_phys_col = self.cursor.0.min(self.columns);
 
         // 1. Reconstruct logical lines by joining consecutive `wrapped` physical rows.
-        let mut logical_lines: Vec<Vec<Cell>> = Vec::new();
-        let mut current: Vec<Cell> = Vec::new();
+        let mut logical_lines: Vec<LogicalLine> = Vec::with_capacity(sb_len + used_screen_rows);
+        let mut current: Option<LogicalLine> = None;
         let mut cursor_logical: (usize, usize) = (0, 0);
         let mut cursor_recorded = false;
 
         let old_scrollback = std::mem::take(&mut self.scrollback);
         let old_lines = std::mem::take(&mut self.lines);
 
-        for (phys_idx, (cells, wrapped)) in old_scrollback
-            .into_iter()
-            .map(|e| (e.line.to_cells_vec(), e.wrapped))
-            .chain(
-                old_lines
-                    .into_iter()
-                    .take(used_screen_rows)
-                    .map(|r| ((*r.cells).clone(), r.wrapped)),
-            )
-            .enumerate()
-        {
+        for entry in old_scrollback {
+            if current.is_none() && !entry.wrapped && entry.line.len_trimmed() <= new_cols {
+                logical_lines.push(LogicalLine::Direct(entry.line));
+                continue;
+            }
+            match &*entry.line {
+                ScrollLine::Ascii(bytes) => match &mut current {
+                    None => current = Some(LogicalLine::Ascii(bytes.to_vec())),
+                    Some(LogicalLine::Ascii(buf)) => buf.extend_from_slice(bytes),
+                    Some(LogicalLine::Styled(cells)) => {
+                        cells.extend(bytes.iter().map(|&b| Cell {
+                            character: b as char,
+                            ..Cell::default()
+                        }));
+                    }
+                    Some(LogicalLine::Direct(_)) => unreachable!(),
+                },
+                ScrollLine::Styled(cells) => {
+                    promote_styled(&mut current).extend_from_slice(cells);
+                }
+            }
+            if !entry.wrapped
+                && let Some(line) = current.take()
+            {
+                logical_lines.push(line);
+            }
+        }
+
+        for (screen_idx, row) in old_lines.into_iter().take(used_screen_rows).enumerate() {
+            let phys_idx = sb_len + screen_idx;
             if phys_idx == cursor_phys_row {
-                cursor_logical = (logical_lines.len(), current.len() + cursor_phys_col);
+                let cur_len = match &current {
+                    Some(LogicalLine::Ascii(buf)) => buf.len(),
+                    Some(LogicalLine::Styled(cells)) => cells.len(),
+                    Some(LogicalLine::Direct(_)) | None => 0,
+                };
+                cursor_logical = (logical_lines.len(), cur_len + cursor_phys_col);
                 cursor_recorded = true;
             }
-            if wrapped {
-                current.extend(cells);
+            let cells = &*row.cells;
+            if row.wrapped {
+                promote_styled(&mut current).extend_from_slice(cells);
             } else {
                 let trim_len = cells
                     .iter()
                     .rposition(|&c| c != Cell::default())
                     .map_or(0, |i| i + 1);
-                current.extend_from_slice(&cells[..trim_len]);
-                logical_lines.push(std::mem::take(&mut current));
+                promote_styled(&mut current).extend_from_slice(&cells[..trim_len]);
+                if let Some(line) = current.take() {
+                    logical_lines.push(line);
+                }
             }
         }
-        if !current.is_empty() {
-            logical_lines.push(current);
+        if let Some(line) = current.take() {
+            logical_lines.push(line);
         }
         if !cursor_recorded {
             cursor_logical = (logical_lines.len().saturating_sub(1), 0);
         }
 
         // 2. Re-wrap every logical line to `new_cols`.
-        let mut physical: Vec<(Vec<Cell>, bool)> = Vec::new();
+        let mut physical: Vec<(PhysicalRow, bool)> = Vec::with_capacity(logical_lines.len());
         let mut new_cursor: (usize, usize) = (0, 0);
 
-        for (line_idx, cells) in logical_lines.into_iter().enumerate() {
+        for (line_idx, line) in logical_lines.into_iter().enumerate() {
             let is_cursor_line = line_idx == cursor_logical.0;
             let target_col = cursor_logical.1;
-            let mut cursor_placed = false;
 
-            if cells.is_empty() {
-                let row_idx = physical.len();
-                if is_cursor_line {
-                    new_cursor = (target_col.min(new_cols - 1), row_idx);
+            match line {
+                LogicalLine::Direct(scroll) => {
+                    physical.push((PhysicalRow::Scroll(scroll), false));
                 }
-                physical.push((vec![Cell::default(); new_cols], false));
-                continue;
-            }
-
-            let mut row_cells = Vec::with_capacity(new_cols);
-            let mut i = 0usize;
-            while i < cells.len() {
-                if cells[i].character == WIDE_SPACER {
-                    i += 1;
-                    continue;
-                }
-                let is_wide = i + 1 < cells.len() && cells[i + 1].character == WIDE_SPACER;
-                let w = if is_wide && new_cols >= 2 { 2 } else { 1 };
-
-                if row_cells.len() + w > new_cols && !row_cells.is_empty() {
-                    row_cells.resize(new_cols, Cell::default());
-                    physical.push((row_cells, true));
-                    row_cells = Vec::with_capacity(new_cols);
-                }
-                if is_cursor_line && !cursor_placed && target_col <= i {
-                    new_cursor = (row_cells.len(), physical.len());
-                    cursor_placed = true;
-                }
-                row_cells.push(cells[i]);
-                if is_wide {
-                    if w == 2 {
-                        row_cells.push(cells[i + 1]);
+                LogicalLine::Ascii(bytes) => {
+                    if bytes.is_empty() {
+                        let row_idx = physical.len();
+                        if is_cursor_line {
+                            new_cursor = (target_col.min(new_cols - 1), row_idx);
+                        }
+                        physical.push((PhysicalRow::Ascii(Box::default()), false));
+                        continue;
                     }
-                    i += 2;
-                } else {
-                    i += 1;
+                    let start_row = physical.len();
+                    let num_chunks = bytes.len().div_ceil(new_cols);
+                    for (chunk_idx, chunk) in bytes.chunks(new_cols).enumerate() {
+                        let wrapped = chunk_idx + 1 < num_chunks;
+                        physical.push((
+                            PhysicalRow::Ascii(chunk.to_vec().into_boxed_slice()),
+                            wrapped,
+                        ));
+                    }
+                    if is_cursor_line {
+                        if target_col < bytes.len() {
+                            new_cursor = (target_col % new_cols, start_row + target_col / new_cols);
+                        } else {
+                            let last_len = ((bytes.len() - 1) % new_cols) + 1;
+                            let extra = target_col - bytes.len();
+                            new_cursor = (
+                                (last_len + extra).min(new_cols - 1),
+                                start_row + num_chunks - 1,
+                            );
+                        }
+                    }
+                }
+                LogicalLine::Styled(cells) => {
+                    let mut cursor_placed = false;
+                    if cells.is_empty() {
+                        let row_idx = physical.len();
+                        if is_cursor_line {
+                            new_cursor = (target_col.min(new_cols - 1), row_idx);
+                        }
+                        physical.push((PhysicalRow::Ascii(Box::default()), false));
+                        continue;
+                    }
+
+                    let mut row_cells = Vec::with_capacity(new_cols);
+                    let mut i = 0usize;
+                    while i < cells.len() {
+                        if cells[i].character == WIDE_SPACER {
+                            i += 1;
+                            continue;
+                        }
+                        let is_wide = i + 1 < cells.len() && cells[i + 1].character == WIDE_SPACER;
+                        let w = if is_wide && new_cols >= 2 { 2 } else { 1 };
+
+                        if row_cells.len() + w > new_cols && !row_cells.is_empty() {
+                            row_cells.resize(new_cols, Cell::default());
+                            physical.push((PhysicalRow::Styled(row_cells), true));
+                            row_cells = Vec::with_capacity(new_cols);
+                        }
+                        if is_cursor_line && !cursor_placed && target_col <= i {
+                            new_cursor = (row_cells.len(), physical.len());
+                            cursor_placed = true;
+                        }
+                        row_cells.push(cells[i]);
+                        if is_wide {
+                            if w == 2 {
+                                row_cells.push(cells[i + 1]);
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if is_cursor_line && !cursor_placed {
+                        let extra = target_col.saturating_sub(cells.len());
+                        let col = (row_cells.len() + extra).min(new_cols - 1);
+                        new_cursor = (col, physical.len());
+                    }
+                    row_cells.resize(new_cols, Cell::default());
+                    physical.push((PhysicalRow::Styled(row_cells), false));
                 }
             }
-            if is_cursor_line && !cursor_placed {
-                let extra = target_col.saturating_sub(cells.len());
-                let col = (row_cells.len() + extra).min(new_cols - 1);
-                new_cursor = (col, physical.len());
-            }
-            row_cells.resize(new_cols, Cell::default());
-            physical.push((row_cells, false));
         }
 
         // 3. Split physical rows into scrollback + visible screen.
@@ -1674,12 +1841,23 @@ impl Terminal {
         let mut new_sb = VecDeque::with_capacity(sb_slice_end - sb_slice_start);
         let mut id = self.total_scrolled;
         for _ in sb_slice_start..sb_slice_end {
-            if let Some((cells, wrapped)) = iter.next() {
-                new_sb.push_back(ScrollEntry {
-                    id,
-                    line: Arc::new(ScrollLine::from_cells(&cells)),
-                    wrapped,
-                });
+            if let Some((row, wrapped)) = iter.next() {
+                let line = match row {
+                    PhysicalRow::Scroll(scroll) => scroll,
+                    PhysicalRow::Ascii(bytes) => {
+                        let trim = bytes
+                            .iter()
+                            .rposition(|&b| b != b' ')
+                            .map_or(0, |idx| idx + 1);
+                        if trim == bytes.len() {
+                            Arc::new(ScrollLine::Ascii(bytes))
+                        } else {
+                            Arc::new(ScrollLine::Ascii(bytes[..trim].to_vec().into_boxed_slice()))
+                        }
+                    }
+                    PhysicalRow::Styled(cells) => Arc::new(ScrollLine::from_cells(&cells)),
+                };
+                new_sb.push_back(ScrollEntry { id, line, wrapped });
                 id += 1;
             }
         }
@@ -1688,7 +1866,16 @@ impl Terminal {
 
         let mut new_lines = Vec::with_capacity(new_rows);
         for _ in screen_start..screen_end {
-            if let Some((cells, wrapped)) = iter.next() {
+            if let Some((row, wrapped)) = iter.next() {
+                let cells = match row {
+                    PhysicalRow::Scroll(scroll) => {
+                        let mut c = scroll.to_cells_vec();
+                        c.resize(new_cols, Cell::default());
+                        c
+                    }
+                    PhysicalRow::Ascii(bytes) => ascii_to_cells(&bytes, new_cols),
+                    PhysicalRow::Styled(cells) => cells,
+                };
                 let v = self.alloc_version();
                 new_lines.push(ScreenRow {
                     cells: Arc::new(cells),

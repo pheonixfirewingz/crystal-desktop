@@ -288,8 +288,11 @@ fn mtime(meta: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Runs a thumbnailer, killing it after [`THUMBNAILER_TIMEOUT`].
-fn run_thumbnailer(args: &[String], cancel: &AtomicBool) -> bool {
+/// Runs a thumbnailer, killing it on cancellation or after [`THUMBNAILER_TIMEOUT`].
+fn run_thumbnailer(args: &[String], cancel: &AtomicBool, cancel_waker: Option<&Waker>) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
     let Some((program, rest)) = args.split_first() else {
         return false;
     };
@@ -309,14 +312,36 @@ fn run_thumbnailer(args: &[String], cancel: &AtomicBool) -> bool {
     };
     let deadline = Instant::now() + THUMBNAILER_TIMEOUT;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut fds = [crystal_sys::poll::PollFd::readable(exit.as_fd())];
-        let ready = crystal_sys::poll::wait(&mut fds, Some(remaining)).unwrap_or(0) > 0;
-        if ready || remaining.is_zero() || cancel.load(Ordering::Relaxed) {
-            if !ready {
-                let _ = child.kill();
-            }
-            return child.wait().is_ok_and(|status| status.success()) && ready;
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        let exited = if let Some(waker) = cancel_waker {
+            let mut fds = [
+                crystal_sys::poll::PollFd::readable(exit.as_fd()),
+                crystal_sys::poll::PollFd::readable(waker.as_fd()),
+            ];
+            let _ = crystal_sys::poll::wait(&mut fds, Some(remaining));
+            fds[0].is_ready()
+        } else {
+            let mut fds = [crystal_sys::poll::PollFd::readable(exit.as_fd())];
+            let _ = crystal_sys::poll::wait(&mut fds, Some(remaining));
+            fds[0].is_ready()
+        };
+        if exited {
+            return child.wait().is_ok_and(|status| status.success());
+        }
+        if cancel.load(Ordering::Relaxed) || deadline <= Instant::now() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
         }
     }
 }
@@ -333,6 +358,7 @@ fn thumbnail(
     thumbnailers: &[Thumbnailer],
     globs: &mut Option<HashMap<String, String>>,
     cancel: &AtomicBool,
+    cancel_waker: Option<&Waker>,
 ) -> Option<Arc<Thumbnail>> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -405,7 +431,7 @@ fn thumbnail(
             })
             .and_then(|thumbnailer| {
                 let args = expand_exec(&thumbnailer.exec, path, &staging, NORMAL);
-                run_thumbnailer(&args, cancel).then_some(())
+                run_thumbnailer(&args, cancel, cancel_waker).then_some(())
             })
             .and_then(|()| {
                 // Thumbnailers do not write the text chunks; add them.
@@ -443,6 +469,7 @@ pub struct Thumbs {
     waker: Option<Arc<Waker>>,
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
+    cancel_waker: Option<Arc<Waker>>,
 }
 
 impl Default for Thumbs {
@@ -457,6 +484,7 @@ impl Default for Thumbs {
                 finished: false,
             })),
             cancel: Arc::new(AtomicBool::new(false)),
+            cancel_waker: None,
         }
     }
 }
@@ -464,6 +492,9 @@ impl Default for Thumbs {
 impl Drop for Thumbs {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(waker) = &self.cancel_waker {
+            waker.wake();
+        }
     }
 }
 
@@ -537,13 +568,15 @@ impl Thumbs {
         let Ok(waker) = Waker::new().map(Arc::new) else {
             return;
         };
+        let cancel_waker = Waker::new().ok().map(Arc::new);
         if let Ok(mut shared) = self.shared.lock() {
             shared.finished = false;
         }
-        let (shared, cancel, waker_bg) = (
+        let (shared, cancel, waker_bg, cancel_waker_bg) = (
             Arc::clone(&self.shared),
             Arc::clone(&self.cancel),
             Arc::clone(&waker),
+            cancel_waker.clone(),
         );
         let spawned = std::thread::Builder::new()
             .name("lattice-thumbs".into())
@@ -554,7 +587,14 @@ impl Thumbs {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let thumb = thumbnail(&path, &cache, &thumbnailers, &mut globs, &cancel);
+                    let thumb = thumbnail(
+                        &path,
+                        &cache,
+                        &thumbnailers,
+                        &mut globs,
+                        &cancel,
+                        cancel_waker_bg.as_deref(),
+                    );
                     if let Ok(mut shared) = shared.lock() {
                         shared.done.push((path, thumb));
                     }
@@ -567,6 +607,7 @@ impl Thumbs {
             });
         if spawned.is_ok() {
             self.waker = Some(waker);
+            self.cancel_waker = cancel_waker;
         }
     }
 
@@ -705,14 +746,14 @@ mod tests {
         .unwrap();
         let cache = root.join("cache");
         let cancel = AtomicBool::new(false);
-        let thumb = thumbnail(&source, &cache, &[], &mut None, &cancel).unwrap();
+        let thumb = thumbnail(&source, &cache, &[], &mut None, &cancel, None).unwrap();
         assert_eq!((thumb.source_width, thumb.source_height), (128, 64));
         let name = format!("{}.png", hex(&md5(file_uri(&source).as_bytes())));
         assert!(cache.join("normal").join(&name).is_file());
         // A file nothing can thumbnail is remembered as failed.
         let text = root.join("notes.pdf");
         std::fs::write(&text, b"not a pdf").unwrap();
-        assert!(thumbnail(&text, &cache, &[], &mut Some(HashMap::new()), &cancel).is_none());
+        assert!(thumbnail(&text, &cache, &[], &mut Some(HashMap::new()), &cancel, None).is_none());
         assert!(
             cache
                 .join("fail/crystal")
@@ -722,5 +763,26 @@ mod tests {
                 .is_some()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancels_running_thumbnailer_immediately() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(Waker::new().unwrap());
+        let (c_bg, w_bg) = (Arc::clone(&cancel), Arc::clone(&waker));
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            c_bg.store(true, Ordering::Relaxed);
+            w_bg.wake();
+        });
+        let started = Instant::now();
+        let ok = run_thumbnailer(
+            &["sleep".into(), "10".into()],
+            &cancel,
+            Some(waker.as_ref()),
+        );
+        trigger.join().unwrap();
+        assert!(!ok);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

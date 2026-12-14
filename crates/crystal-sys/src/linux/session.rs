@@ -149,8 +149,8 @@ unsafe extern "C" fn conversation(
     if num_msg <= 0 || num_msg > 32 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
         return PAM_CONV_ERR;
     }
-    // SAFETY: `appdata_ptr` is the boxed `Slot` owned by the live `Pam`.
-    let slot = unsafe { &mut *appdata_ptr.cast::<Slot>() };
+    // SAFETY: `appdata_ptr` is the raw `Slot` owned by the live `Pam`.
+    let slot = unsafe { &*appdata_ptr.cast::<Slot>() };
     let count = num_msg as usize;
     // SAFETY: libpam frees the array with `free()`.
     let responses =
@@ -243,7 +243,7 @@ pub struct Pam {
     api: Api,
     handle: *mut c_void,
     _conv: Box<PamConv>,
-    slot: Box<Slot>,
+    slot: *mut Slot,
     status: c_int,
     session_open: bool,
     credentials: bool,
@@ -255,20 +255,24 @@ unsafe impl Send for Pam {}
 
 impl Pam {
     pub fn start(service: &str, user: &str) -> io::Result<Self> {
-        let api = load()?;
         let service = CString::new(service).map_err(|_| io::ErrorKind::InvalidInput)?;
         let user = CString::new(user).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut slot = Box::new(Slot { callback: None });
+        let api = load()?;
+        let slot = Box::into_raw(Box::new(Slot { callback: None }));
         let conv = Box::new(PamConv {
             conv: conversation,
-            appdata_ptr: ptr::from_mut(&mut *slot).cast(),
+            appdata_ptr: slot.cast(),
         });
         let mut handle = ptr::null_mut();
         // SAFETY: all pointers are valid; `conv` and `slot` live in `Self`.
         let status = unsafe { (api.start)(service.as_ptr(), user.as_ptr(), &*conv, &mut handle) };
         if status != PAM_SUCCESS || handle.is_null() {
-            // SAFETY: `api.lib` came from `dlopen`.
-            unsafe { ffi::dlclose(api.lib) };
+            // SAFETY: `slot` came from `Box::into_raw` and `api.lib` from `dlopen`;
+            // `pam_start` did not produce a live handle.
+            unsafe {
+                drop(Box::from_raw(slot));
+                ffi::dlclose(api.lib);
+            }
             return Err(io::Error::other(format!("pam_start failed ({status})")));
         }
         Ok(Self {
@@ -300,10 +304,13 @@ impl Pam {
         let erased: *mut Callback<'static> = unsafe {
             std::mem::transmute::<&mut Callback<'_>, &'static mut Callback<'static>>(callback)
         };
-        self.slot.callback = Some(erased);
+        // SAFETY: `self.slot` is exclusively owned by `self` and accessed through
+        // raw pointers so `appdata_ptr` inside libpam is never invalidated.
+        unsafe { (*self.slot).callback = Some(erased) };
         // SAFETY: `handle` is live.
         let status = unsafe { f(self.handle, flags) };
-        self.slot.callback = None;
+        // SAFETY: `self.slot` is live until `Drop`.
+        unsafe { (*self.slot).callback = None };
         self.status = status;
         status
     }
@@ -410,9 +417,10 @@ impl Drop for Pam {
             let setcred = self.api.setcred;
             self.call(setcred, PAM_DELETE_CRED, &mut quiet);
         }
-        // SAFETY: `handle` is ended once; then the library is closed.
+        // SAFETY: `handle` is ended once; then `slot` is freed and the library is closed.
         unsafe {
             (self.api.end)(self.handle, self.status);
+            drop(Box::from_raw(self.slot));
             ffi::dlclose(self.api.lib);
         }
     }

@@ -1,5 +1,6 @@
 //! Surface and buffer commits, window configure, popup positioning, and subsurfaces.
 
+use super::buffer::MAX_DAMAGE_EXTENT;
 use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
 use super::{
     ClientContext, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
@@ -749,11 +750,16 @@ pub(super) fn commit_buffer(
     let (logical_w, logical_h) = match (vp_dest, vp_source) {
         (Some((dw, dh)), _) => {
             let (w, h) = (dw as u32, dh as u32);
-            if dmabuf.is_none()
-                && (w as usize)
-                    .checked_mul(h as usize)
-                    .and_then(|pixels| pixels.checked_mul(4))
-                    .is_none_or(|bytes| bytes > MAX_BUFFER_BYTES)
+            if dmabuf.is_some() {
+                if dw > MAX_DAMAGE_EXTENT || dh > MAX_DAMAGE_EXTENT {
+                    return Err(protocol_error(
+                        "viewport destination exceeds maximum extent",
+                    ));
+                }
+            } else if (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .is_none_or(|bytes| bytes > MAX_BUFFER_BYTES)
             {
                 return Err(protocol_error("viewport destination exceeds buffer limit"));
             }
@@ -795,9 +801,9 @@ pub(super) fn commit_buffer(
         let lw = u64::from(logical_w.max(1));
         let lh = u64::from(logical_h.max(1));
         let bx0 = ((u64::from(crop.x.max(0) as u32) * u64::from(raw_width) + lw / 2) / lw)
-            .min(u64::from(raw_width)) as u32;
+            .min(u64::from(raw_width.saturating_sub(1))) as u32;
         let by0 = ((u64::from(crop.y.max(0) as u32) * u64::from(raw_height) + lh / 2) / lh)
-            .min(u64::from(raw_height)) as u32;
+            .min(u64::from(raw_height.saturating_sub(1))) as u32;
         let bx1 = ((u64::from((crop.x + crop.width as i32).max(0) as u32) * u64::from(raw_width)
             + lw / 2)
             / lw)
@@ -806,12 +812,9 @@ pub(super) fn commit_buffer(
             + lh / 2)
             / lh)
             .min(u64::from(raw_height)) as u32;
-        (
-            bx0,
-            by0,
-            bx1.saturating_sub(bx0).max(1),
-            by1.saturating_sub(by0).max(1),
-        )
+        let buf_w = bx1.saturating_sub(bx0).max(1).min(raw_width - bx0);
+        let buf_h = by1.saturating_sub(by0).max(1).min(raw_height - by0);
+        (bx0, by0, buf_w, buf_h)
     };
     let scaled_surface_damage = surface_damage.map(|rect| {
         if raw_width == logical_w && raw_height == logical_h {
@@ -870,6 +873,7 @@ pub(super) fn commit_buffer(
     let trim = vp_source.is_none()
         && argb
         && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
+    let spare = context.spare_pixels.remove(&surface_id);
     let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
         match (shm, single_pixel, previous) {
             (None, Some((pixel, _)), _) => (
@@ -904,7 +908,11 @@ pub(super) fn commit_buffer(
                 let previous = previous
                     .filter(|(_, _, bounds)| bounds.is_none())
                     .map(|(pixels, history, _)| (pixels, history));
-                let (pixels, history) = read_whole(shm, read_shape, full, damaged, previous)?;
+                let (pixels, history, next_spare) =
+                    read_whole(shm, read_shape, full, damaged, previous, spare)?;
+                if let Some(next_spare) = next_spare {
+                    context.spare_pixels.insert(surface_id, next_spare);
+                }
                 (pixels, history, None)
             }
             (Some(_), Some(_), _) => unreachable!("a buffer is never both SHM and single-pixel"),
@@ -1388,6 +1396,10 @@ pub(super) fn commit_buffer(
             floating = input.wm.window(id).is_some_and(|w| w.floating);
         }
     }
+    let surface_workspace = input.wm.window(id).map_or_else(
+        || placement.map_or(workspace, |value| value.2),
+        |w| w.workspace,
+    );
     let snapshot = SurfaceSnapshot {
         client_id: context.client_id,
         surface_id,
@@ -1407,7 +1419,7 @@ pub(super) fn commit_buffer(
         scaled: false,
         x: position.0,
         y: position.1,
-        workspace: placement.map_or(workspace, |value| value.2),
+        workspace: surface_workspace,
         minimized: placement.is_some_and(|value| value.3),
         kind,
         argb,
@@ -1455,7 +1467,7 @@ pub(super) fn commit_buffer(
     anchor_subsurface(objects, context.client_id, &mut surfaces, surface_id);
     // Other windows this commit re-tiled carry their subsurfaces along.
     follow_anchors(&mut surfaces);
-    if inserted && kind == SurfaceKind::Application {
+    if inserted && kind == SurfaceKind::Application && surface_workspace == input.active_workspace {
         input.switcher = None;
         input.wm.set_focused(Some(id));
         set_keyboard_focus(&mut input, Some(id));

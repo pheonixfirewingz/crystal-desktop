@@ -8,6 +8,8 @@ pub const CONFIG: &str = "/etc/crystal/greeter.conf";
 pub const STATE: &str = "/var/lib/crystal-greeter/state";
 pub const SOCKET_DIR: &str = "/run/crystal-greeter";
 pub const SOCKET: &str = "/run/crystal-greeter/socket";
+/// Root-owned `XDG_CONFIG_HOME` staged for the greeter's `crystal-comp`.
+pub const GREETER_CONFIG_HOME: &str = "/run/crystal-greeter/config";
 
 /// `greeter.conf`: `key = value` lines, `#` comments.
 #[derive(Clone, Debug, PartialEq, Eq)]

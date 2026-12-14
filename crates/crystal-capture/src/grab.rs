@@ -33,6 +33,14 @@ impl Frame {
     /// The part of the frame inside `(x, y, width, height)`, clamped to
     /// the frame and at least one pixel.
     pub fn crop(&self, x: i32, y: i32, width: u32, height: u32) -> Frame {
+        let expected = (self.width as usize).saturating_mul(self.height as usize);
+        if self.width == 0 || self.height == 0 || self.pixels.len() < expected {
+            return Frame {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
         // `max(0)` makes the casts lossless; the origin stays on the frame.
         let x0 = (x.max(0) as u32).min(self.width.saturating_sub(1));
         let y0 = (y.max(0) as u32).min(self.height.saturating_sub(1));
@@ -314,5 +322,17 @@ mod tests {
             vec![3],
             "origin past the end"
         );
+        let empty = Frame {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        assert_eq!(empty.crop(0, 0, 10, 10), empty);
+        let zero_h = Frame {
+            width: 4,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        assert_eq!(zero_h.crop(0, 0, 2, 2), empty);
     }
 }

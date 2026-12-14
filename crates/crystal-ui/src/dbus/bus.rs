@@ -13,6 +13,8 @@ const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// Most messages handed out by one [`Bus::receive`]; the rest wait for the
 /// next readiness.
 const MAX_BATCH: usize = 256;
+/// Drop idle receive buffer capacity above this threshold once fully parsed.
+const MAX_IDLE_RECEIVED_CAP: usize = 64 * 1024;
 const NO_REPLY_EXPECTED: u8 = 0x1;
 const ALLOW_INTERACTIVE_AUTHORIZATION: u8 = 0x4;
 pub const DBUS: &str = "org.freedesktop.DBus";
@@ -65,7 +67,7 @@ pub struct Bus {
     received: Vec<u8>,
     received_fds: VecDeque<OwnedFd>,
     serial: u32,
-    queued: VecDeque<Message>,
+    queued: VecDeque<(Message, Vec<OwnedFd>)>,
 }
 
 impl std::fmt::Debug for Bus {
@@ -272,6 +274,17 @@ impl Bus {
         )
     }
 
+    /// Unsubscribes from signals matching `rule`.
+    pub fn remove_match(&mut self, rule: &str) -> io::Result<()> {
+        self.call_no_reply(
+            DBUS,
+            "/org/freedesktop/DBus",
+            DBUS,
+            "RemoveMatch",
+            &[Value::str(rule)],
+        )
+    }
+
     /// Requests a well-known bus name (`org.freedesktop.DBus.RequestName`).
     pub fn request_name(&mut self, name: &str, flags: u32) -> io::Result<u32> {
         self.call(
@@ -323,7 +336,7 @@ impl Bus {
     /// Call it when the descriptor is readable. An error means the bus
     /// went away.
     pub fn receive(&mut self) -> io::Result<Vec<Message>> {
-        let mut messages: Vec<Message> = self.queued.drain(..).collect();
+        let mut messages: Vec<Message> = self.queued.drain(..).map(|(msg, _)| msg).collect();
         let mut chunk = [0u8; 16 * 1024];
         for _ in 0..64 {
             if messages.len() >= MAX_BATCH || !self.readable(Duration::ZERO)? {
@@ -360,7 +373,14 @@ impl Bus {
             offset += length;
         }
         self.received.drain(..offset);
+        self.shrink_received();
         Ok(())
+    }
+
+    fn shrink_received(&mut self) {
+        if self.received.is_empty() && self.received.capacity() > MAX_IDLE_RECEIVED_CAP {
+            self.received = Vec::new();
+        }
     }
 
     /// Sends a call and blocks until its reply, for short-lived
@@ -385,13 +405,16 @@ impl Bus {
                     format!("{member} timed out"),
                 ));
             }
+            let mut reply = None;
             for message in self.receive()? {
-                if message.reply_serial == Some(serial) {
-                    return reply_result(message);
+                if reply.is_none() && message.reply_serial == Some(serial) {
+                    reply = Some(message);
+                } else if self.queued.len() < MAX_BATCH {
+                    self.queued.push_back((message, Vec::new()));
                 }
-                if self.queued.len() < MAX_BATCH {
-                    self.queued.push_back(message);
-                }
+            }
+            if let Some(message) = reply {
+                return reply_result(message);
             }
         }
     }
@@ -418,24 +441,23 @@ impl Bus {
                     format!("{member} timed out"),
                 ));
             }
+            let mut reply = None;
             for (message, fds) in self.receive_with_fds()? {
-                if message.reply_serial == Some(serial) {
-                    return reply_result(message).map(|reply| (reply, fds));
+                if reply.is_none() && message.reply_serial == Some(serial) {
+                    reply = Some((message, fds));
+                } else if self.queued.len() < MAX_BATCH {
+                    self.queued.push_back((message, fds));
                 }
-                if self.queued.len() < MAX_BATCH {
-                    self.queued.push_back(message);
-                }
+            }
+            if let Some((message, fds)) = reply {
+                return reply_result(message).map(|reply| (reply, fds));
             }
         }
     }
 
     /// Receives pending D-Bus messages together with any attached Unix file descriptors.
     pub fn receive_with_fds(&mut self) -> io::Result<Vec<(Message, Vec<OwnedFd>)>> {
-        let mut messages: Vec<(Message, Vec<OwnedFd>)> = self
-            .queued
-            .drain(..)
-            .map(|message| (message, Vec::new()))
-            .collect();
+        let mut messages: Vec<(Message, Vec<OwnedFd>)> = self.queued.drain(..).collect();
         let mut chunk = [0u8; 16 * 1024];
         let mut fds = Vec::new();
         for _ in 0..64 {
@@ -475,6 +497,7 @@ impl Bus {
                 offset += length;
             }
             self.received.drain(..offset);
+            self.shrink_received();
         }
         Ok(messages)
     }
@@ -660,5 +683,52 @@ mod tests {
         let error = reply_result(message).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "Not allowed");
+    }
+
+    #[test]
+    fn call_wait_preserves_trailing_messages_and_shrinks_large_buffer() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("unix socket pair");
+        let mut bus = Bus::for_test(client_stream);
+
+        // Pre-populate a reply (serial 1) followed immediately by a signal in one write.
+        let reply = encode_message(Kind::Return, 0, 10, vec![(5, Value::U32(1))], &[]);
+        let signal = encode_message(
+            Kind::Signal,
+            0,
+            11,
+            vec![
+                (1, Value::path("/org/test")),
+                (2, Value::str("org.test.Iface")),
+                (3, Value::str("Ping")),
+            ],
+            &[],
+        );
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&reply);
+        combined.extend_from_slice(&signal);
+        server_stream.write_all(&combined).unwrap();
+
+        let got = bus
+            .call_wait(
+                "org.test",
+                "/org/test",
+                "org.test.Iface",
+                "Echo",
+                &[],
+                Duration::from_secs(1),
+            )
+            .expect("call_wait reply");
+        assert_eq!(got.reply_serial, Some(1));
+
+        // The trailing signal must still be queued for the next receive().
+        let trailing = bus.receive().expect("queued trailing messages");
+        assert_eq!(trailing.len(), 1);
+        assert!(trailing[0].is_signal("org.test.Iface", "Ping"));
+
+        // Oversized idle receive buffer should shrink back down.
+        bus.received.reserve(MAX_IDLE_RECEIVED_CAP + 4096);
+        assert!(bus.received.capacity() > MAX_IDLE_RECEIVED_CAP);
+        bus.shrink_received();
+        assert_eq!(bus.received.capacity(), 0);
     }
 }

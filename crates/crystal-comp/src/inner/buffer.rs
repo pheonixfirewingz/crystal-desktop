@@ -50,16 +50,22 @@ pub(super) fn read_buffer_rows(
     Ok(())
 }
 
-/// Pixels and damage history of a committed buffer kept whole: `full` is
-/// the cropped buffer. Without `shm` (a dma-buf) only the damage is kept.
+/// A committed SHM pixel buffer paired with its damage history.
+pub(super) type PixelFrame = (Arc<[u32]>, DamageHistory);
+
+/// Pixels, damage history, and optional recycled spare buffer of a committed
+/// buffer kept whole: `full` is the cropped buffer. Without `shm` (a dma-buf)
+/// only the damage is kept.
 pub(super) fn read_whole(
     shm: Option<&Buffer>,
     read_shape: (usize, (usize, usize)),
     full: Rect,
     damaged: Option<Rect>,
-    previous: Option<(Arc<[u32]>, DamageHistory)>,
-) -> io::Result<(Arc<[u32]>, DamageHistory)> {
+    previous: Option<PixelFrame>,
+    mut spare: Option<PixelFrame>,
+) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
     let (width, height) = (full.width, full.height);
+    let len = width as usize * height as usize;
     Ok(match (shm, previous, damaged) {
         // The GPU renderer reads a dma-buf itself; only the damage is kept.
         (None, previous, damaged) => {
@@ -68,13 +74,31 @@ pub(super) fn read_whole(
                 (Some((_, history)), None) => history,
                 (None, _) => DamageHistory::default().after(full),
             };
-            (Arc::from([]), history)
+            (Arc::from([]), history, None)
         }
         (Some(buffer), Some((old, history)), Some(rect)) => {
-            debug_assert!(buffer.size >= width as usize * height as usize * 4);
-            let mut pixels: Arc<[u32]> = Arc::from(&old[..]);
-            drop(old);
-            let target = Arc::get_mut(&mut pixels).expect("freshly copied pixels are unique");
+            debug_assert!(buffer.size >= len * 4);
+            let mut pixels = if let Some((mut reused, spare_history)) =
+                spare.take().filter(|(b, _)| b.len() == len)
+                && let Some(target) = Arc::get_mut(&mut reused)
+            {
+                if rect != full {
+                    match history.since(&spare_history) {
+                        Some(missed) => {
+                            if let Some(sync_rect) = missed.intersect(full) {
+                                copy_rect(&old, full, target, full, sync_rect);
+                            }
+                        }
+                        None => target.copy_from_slice(&old),
+                    }
+                }
+                reused
+            } else if rect == full {
+                vec![0u32; len].into()
+            } else {
+                Arc::from(&old[..])
+            };
+            let target = Arc::get_mut(&mut pixels).expect("destination pixels are unique");
             read_buffer_rows(
                 buffer,
                 target,
@@ -82,12 +106,20 @@ pub(super) fn read_whole(
                 rect.y as usize..(rect.y as usize + rect.height as usize),
                 rect.x as usize..(rect.x as usize + rect.width as usize),
             )?;
-            (pixels, history.after(rect))
+            let next_history = history.after(rect);
+            (pixels, next_history, Some((old, history)))
         }
         // A commit without damage changes nothing visible.
-        (Some(_), Some((old, history)), None) => (old, history),
+        (Some(_), Some((old, history)), None) => (old, history, spare),
         (Some(buffer), None, _) => {
-            let mut pixels: Arc<[u32]> = vec![0u32; width as usize * height as usize].into();
+            let mut pixels = if let Some((mut reused, _)) =
+                spare.take().filter(|(b, _)| b.len() == len)
+                && Arc::get_mut(&mut reused).is_some()
+            {
+                reused
+            } else {
+                vec![0u32; len].into()
+            };
             let target = Arc::get_mut(&mut pixels).expect("new pixels are unique");
             read_buffer_rows(
                 buffer,
@@ -96,7 +128,7 @@ pub(super) fn read_whole(
                 0..height as usize,
                 0..width as usize,
             )?;
-            (pixels, DamageHistory::default().after(full))
+            (pixels, DamageHistory::default().after(full), None)
         }
     })
 }

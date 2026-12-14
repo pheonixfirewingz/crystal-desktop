@@ -1241,6 +1241,7 @@ pub mod signal {
                     }
                     Ok(_) => return Ok(None),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error),
                 }
             }
@@ -1309,11 +1310,15 @@ pub mod watch {
         /// Drains pending events and reports whether any arrived.
         pub fn changed(&mut self) -> io::Result<bool> {
             let mut buffer = [0u8; 4096];
-            match self.file.read(&mut buffer) {
-                Ok(0) => Ok(false),
-                Ok(_) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-                Err(error) => Err(error),
+            let mut any = false;
+            loop {
+                match self.file.read(&mut buffer) {
+                    Ok(0) => return Ok(any),
+                    Ok(_) => any = true,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(any),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
@@ -1688,6 +1693,13 @@ mod tests {
         assert!(!watcher.changed().unwrap());
         std::fs::write(directory.join("config.json"), b"{}").unwrap();
         assert!(watcher.changed().unwrap());
+        // A burst exceeding 4 KiB of inotify events must drain completely in one call.
+        for i in 0..150 {
+            let file = directory.join(format!("burst-event-file-name-{i:04}.txt"));
+            std::fs::write(&file, b"x").unwrap();
+        }
+        assert!(watcher.changed().unwrap());
+        assert!(!watcher.changed().unwrap());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
