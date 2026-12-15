@@ -7,7 +7,7 @@
 //! also refreshes the per-app process list every 2 seconds.
 
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
-use crystal_sys::system::{CpuTimes, Memory, ProcessUsage};
+use crystal_sys::system::{CpuTimes, Memory, ProcessInfo, ProcessUsage};
 use crystal_ui::apps::AppEntry;
 use crystal_ui::geom::Insets;
 use crystal_ui::icon::{IconName, app_glyph};
@@ -38,6 +38,11 @@ pub struct Usage {
     /// `None` until two samples exist.
     pub cpu_percent: Option<u8>,
     pub memory: Option<Memory>,
+    /// Integrated GPU buffers living in RAM, subtracted from RAM just as
+    /// Quartz does so both show the same memory usage.
+    gpu_in_ram_kib: u64,
+    /// Cached once: whether all detected GPUs are integrated (no dedicated VRAM).
+    integrated_gpu: Option<bool>,
     pub apps: Vec<AppUsage>,
     last_cpu: Option<CpuTimes>,
     last_proc_cpu: Option<CpuTimes>,
@@ -49,18 +54,29 @@ impl Usage {
     /// Samples system and per-process use. Returns whether anything shown
     /// changed.
     pub fn sample(&mut self, apps: &[AppEntry], deterministic: bool) -> bool {
-        let before = (self.cpu_percent, self.memory, self.apps.clone());
+        let before = (
+            self.cpu_percent,
+            self.memory,
+            self.gpu_in_ram_kib,
+            self.apps.clone(),
+        );
         if deterministic {
             self.fixture();
         } else {
             self.measure(apps);
         }
-        before != (self.cpu_percent, self.memory, self.apps.clone())
+        before
+            != (
+                self.cpu_percent,
+                self.memory,
+                self.gpu_in_ram_kib,
+                self.apps.clone(),
+            )
     }
 
     /// Lightweight sample for the taskbar tray text (CPU and memory only,
-    /// without scanning `/proc` processes). Returns whether the formatted
-    /// tray text changed.
+    /// without scanning `/proc` processes when there is no integrated GPU).
+    /// Returns whether the formatted tray text changed.
     pub fn sample_tray(&mut self, deterministic: bool) -> bool {
         let before = (self.cpu_text(), self.memory_text());
         if deterministic {
@@ -69,25 +85,60 @@ impl Usage {
             let cpu = crystal_sys::system::cpu_times().ok();
             self.cpu_percent = cpu
                 .zip(self.last_cpu)
-                .and_then(|(now, then)| now.percent_since(then));
+                .and_then(|(now, then)| rounded_cpu_percent(now, then));
             self.memory = crystal_sys::system::memory().ok();
+            self.gpu_in_ram_kib = if self.is_integrated_gpu() {
+                crystal_sys::system::gpu_memory_kib().unwrap_or(0)
+            } else {
+                0
+            };
             self.last_cpu = cpu;
         }
         before != (self.cpu_text(), self.memory_text())
+    }
+
+    fn is_integrated_gpu(&mut self) -> bool {
+        *self.integrated_gpu.get_or_insert_with(|| {
+            crystal_sys::system::gpu_stats().ok().is_some_and(|gpus| {
+                !gpus.is_empty() && gpus.iter().all(|gpu| gpu.vram_total_bytes.is_none())
+            })
+        })
+    }
+
+    fn used_memory_kib(&self, memory: Memory) -> u64 {
+        memory.used_kib().saturating_sub(self.gpu_in_ram_kib)
     }
 
     fn measure(&mut self, apps: &[AppEntry]) {
         let cpu = crystal_sys::system::cpu_times().ok();
         self.cpu_percent = cpu
             .zip(self.last_cpu)
-            .and_then(|(now, then)| now.percent_since(then));
+            .and_then(|(now, then)| rounded_cpu_percent(now, then));
         self.memory = crystal_sys::system::memory().ok();
-        let processes = crystal_sys::system::processes().unwrap_or_default();
         let total_ticks = cpu
             .zip(self.last_proc_cpu)
             .map_or(0, |(now, then)| now.total.saturating_sub(then.total));
-        self.apps = group(&processes, &self.last_ticks, total_ticks, apps);
-        self.last_ticks = processes.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
+        let my_uid = crystal_sys::process::user_id();
+        let integrated = self.is_integrated_gpu();
+        if let Ok(detailed) = crystal_sys::system::detailed_processes() {
+            self.gpu_in_ram_kib = if integrated {
+                detailed.iter().map(|p| p.gpu_kib).sum()
+            } else {
+                0
+            };
+            let own: Vec<&ProcessInfo> = detailed.iter().filter(|p| p.uid == my_uid).collect();
+            self.apps = group_detailed(&own, &self.last_ticks, total_ticks, apps);
+            self.last_ticks = own.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
+        } else {
+            let processes = crystal_sys::system::processes().unwrap_or_default();
+            self.gpu_in_ram_kib = if integrated {
+                crystal_sys::system::gpu_memory_kib().unwrap_or(0)
+            } else {
+                0
+            };
+            self.apps = group(&processes, &self.last_ticks, total_ticks, apps);
+            self.last_ticks = processes.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
+        }
         self.last_cpu = cpu;
         self.last_proc_cpu = cpu;
     }
@@ -99,6 +150,7 @@ impl Usage {
             total_kib: 16 * 1024 * 1024,
             available_kib: 10_800_000,
         });
+        self.gpu_in_ram_kib = 0;
         let app = |name: &str, key: &str, cpu_percent, memory_mib: u64| AppUsage {
             name: name.into(),
             key: key.into(),
@@ -121,9 +173,118 @@ impl Usage {
 
     /// `5.2 GB` used.
     pub fn memory_text(&self) -> String {
-        self.memory
-            .map_or_else(|| "–".into(), |memory| gigabytes(memory.used_kib()))
+        self.memory.map_or_else(
+            || "–".into(),
+            |memory| gigabytes(self.used_memory_kib(memory)),
+        )
     }
+}
+
+/// Rounds CPU utilization to the nearest integer (matching Quartz's `{:.0}%`).
+fn rounded_cpu_percent(now: CpuTimes, earlier: CpuTimes) -> Option<u8> {
+    now.percent_f32_since(earlier)
+        .map(|pct| pct.round().clamp(0.0, 100.0) as u8)
+}
+
+struct AppAccum<'a> {
+    key: String,
+    ticks: u64,
+    memory_kib: u64,
+    members: Vec<(u32, &'a str)>,
+}
+
+/// Sums detailed user processes into apps, applying cgroup private memory
+/// totals when all processes in a multi-process group share a non-slice cgroup
+/// (matching Quartz's `apply_cgroup_totals`).
+fn group_detailed(
+    processes: &[&ProcessInfo],
+    last_ticks: &HashMap<u32, u64>,
+    total_ticks: u64,
+    apps: &[AppEntry],
+) -> Vec<AppUsage> {
+    let mut by_name: HashMap<String, AppAccum<'_>> = HashMap::new();
+    for process in processes {
+        let (name, key) = app_name(&process.name, apps);
+        let ticks = last_ticks
+            .get(&process.pid)
+            .map_or(0, |then| process.cpu_ticks.saturating_sub(*then));
+        let entry = by_name.entry(name).or_insert_with(|| AppAccum {
+            key,
+            ticks: 0,
+            memory_kib: 0,
+            members: Vec::new(),
+        });
+        entry.ticks += ticks;
+        entry.memory_kib += process.memory_kib;
+        entry.members.push((process.pid, process.cgroup.as_str()));
+    }
+    let mut list: Vec<AppUsage> = by_name
+        .into_iter()
+        .map(|(name, mut acc)| {
+            if acc.members.len() > 1
+                && let Some(cgroup) = shared_cgroup(&acc.members)
+                && let Ok(usage) = crystal_sys::system::cgroup_usage(cgroup)
+            {
+                let mut pids: Vec<u32> = acc.members.iter().map(|(pid, _)| *pid).collect();
+                let mut listed = usage.pids;
+                pids.sort_unstable();
+                listed.sort_unstable();
+                if pids == listed {
+                    acc.memory_kib = usage.private_kib;
+                }
+            }
+            AppUsage {
+                name,
+                key: acc.key,
+                cpu_percent: rounded_share(acc.ticks, total_ticks),
+                memory_kib: acc.memory_kib,
+            }
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.memory_kib
+            .cmp(&a.memory_kib)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    list.truncate(TOP_APPS);
+    list
+}
+
+fn shared_cgroup<'a>(members: &[(u32, &'a str)]) -> Option<&'a str> {
+    let mut common: Option<&'a str> = None;
+    for &(_, cgroup) in members {
+        common = Some(match common {
+            None => cgroup,
+            Some(prev) => common_cgroup(prev, cgroup),
+        });
+    }
+    common.filter(|cg| !cg.is_empty() && *cg != "/" && !cg.ends_with(".slice"))
+}
+
+fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut end = 0;
+    for ((index, x), y) in a.char_indices().zip(b.chars()) {
+        if x != y {
+            return &a[..end];
+        }
+        if x == '/' {
+            end = index;
+        }
+    }
+    if a.len() == b.len() || b.as_bytes().get(a.len()) == Some(&b'/') {
+        a
+    } else if a.as_bytes().get(b.len()) == Some(&b'/') {
+        &a[..b.len()]
+    } else {
+        &a[..end]
+    }
+}
+
+fn rounded_share(ticks: u64, total_ticks: u64) -> u8 {
+    if total_ticks == 0 {
+        return 0;
+    }
+    ((ticks.saturating_mul(100) + total_ticks / 2) / total_ticks).min(100) as u8
 }
 
 /// Sums processes into apps, ranked by memory. CPU is each app's share of
@@ -149,9 +310,7 @@ fn group(
         .map(|(name, (key, ticks, memory_kib))| AppUsage {
             name,
             key,
-            cpu_percent: (ticks * 100)
-                .checked_div(total_ticks)
-                .map_or(0, |p| p.min(100) as u8),
+            cpu_percent: rounded_share(ticks, total_ticks),
             memory_kib,
         })
         .collect();
@@ -281,10 +440,11 @@ pub fn view(shell: &Shell) -> Node<Msg> {
         "Measuring…".to_owned()
     };
     let memory = usage.memory.unwrap_or_default();
+    let used_kib = usage.used_memory_kib(memory);
     let memory_fraction = if memory.total_kib == 0 {
         0.0
     } else {
-        memory.used_kib() as f32 / memory.total_kib as f32
+        used_kib as f32 / memory.total_kib as f32
     };
     let mut children = vec![
         meter(
@@ -301,7 +461,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             memory_fraction,
             format!(
                 "{} of {} in use",
-                gigabytes(memory.used_kib()),
+                gigabytes(used_kib),
                 gigabytes(memory.total_kib)
             ),
         ),
@@ -364,5 +524,32 @@ mod tests {
         assert_eq!(gigabytes(5_452_595), "5.2 GB");
         assert_eq!(gigabytes(16 * 1_048_576), "16 GB");
         assert_eq!(size_text(12_000), "12 MB");
+    }
+
+    #[test]
+    fn cpu_rounds_and_memory_subtracts_integrated_gpu_buffers() {
+        let t0 = CpuTimes {
+            busy: 100,
+            total: 1000,
+        };
+        let t1 = CpuTimes {
+            busy: 116,
+            total: 2000,
+        };
+        // 1.6% rounds to 2%, matching Quartz's `{:.0}%` (not truncated to 1%).
+        assert_eq!(rounded_cpu_percent(t1, t0), Some(2));
+        assert_eq!(rounded_share(16, 1000), 2);
+
+        let mut usage = Usage {
+            memory: Some(Memory {
+                total_kib: 16 * 1_048_576,
+                available_kib: 10 * 1_048_576,
+            }),
+            gpu_in_ram_kib: 1_048_576,
+            ..Usage::default()
+        };
+        assert_eq!(usage.memory_text(), "5.0 GB");
+        usage.gpu_in_ram_kib = 0;
+        assert_eq!(usage.memory_text(), "6.0 GB");
     }
 }

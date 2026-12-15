@@ -6,14 +6,13 @@
 //! combining mark positioning (`mark`/`mkmk`), Emoji ZWJ ligatures (`ccmp`/
 //! `rlig`/`liga`), tabular figures (`tnum`), and GPOS/legacy kerning.
 
-use std::collections::BTreeMap;
 use ttf_parser::gdef::GlyphClass;
 use ttf_parser::gpos::{PairAdjustment, PositioningSubtable, SingleAdjustment, ValueRecord};
 use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
 use ttf_parser::opentype_layout::{
     ChainedContextLookup, ContextLookup, LayoutTable, Lookup, LookupFlags, SequenceLookupRecord,
 };
-use ttf_parser::{Face, GlyphId, Tag};
+use ttf_parser::{Face, GlyphId, LazyArray16, Tag};
 
 /// Coarse Unicode script classification used to select OpenType script tags
 /// and script-specific pre-shaping rules.
@@ -456,8 +455,9 @@ fn collect_lookups(
     features: &[([u8; 4], u32)],
     fallback_tnum: bool,
 ) -> Vec<(u16, u32)> {
-    // Map lookup_index -> combined mask so lookups execute in OpenType table order.
-    let mut lookup_masks: BTreeMap<u16, u32> = BTreeMap::new();
+    // Collect `(lookup_index, mask)` then sort and merge masks so lookups
+    // execute in OpenType table order without BTreeMap node allocations.
+    let mut lookup_masks: Vec<(u16, u32)> = Vec::new();
 
     let mut chosen_lang = None;
     for tag_bytes in script.opentype_tags() {
@@ -475,7 +475,7 @@ fn collect_lookups(
             && let Some(feat) = table.features.get(req_idx)
         {
             for lookup_idx in feat.lookup_indices {
-                *lookup_masks.entry(lookup_idx).or_insert(0) |= MASK_GLOBAL;
+                lookup_masks.push((lookup_idx, MASK_GLOBAL));
             }
         }
         for feat_idx in lang.feature_indices {
@@ -485,7 +485,7 @@ fn collect_lookups(
             for &(tag_bytes, mask) in features {
                 if feat.tag == Tag::from_bytes(&tag_bytes) {
                     for lookup_idx in feat.lookup_indices {
-                        *lookup_masks.entry(lookup_idx).or_insert(0) |= mask;
+                        lookup_masks.push((lookup_idx, mask));
                     }
                 }
             }
@@ -498,13 +498,25 @@ fn collect_lookups(
         for feat in table.features {
             if feat.tag == tnum {
                 for lookup_idx in feat.lookup_indices {
-                    *lookup_masks.entry(lookup_idx).or_insert(0) |= MASK_GLOBAL;
+                    lookup_masks.push((lookup_idx, MASK_GLOBAL));
                 }
             }
         }
     }
 
-    lookup_masks.into_iter().collect()
+    lookup_masks.sort_unstable_by_key(|&(idx, _)| idx);
+    let mut write = 0;
+    for read in 0..lookup_masks.len() {
+        let (idx, mask) = lookup_masks[read];
+        if write > 0 && lookup_masks[write - 1].0 == idx {
+            lookup_masks[write - 1].1 |= mask;
+        } else {
+            lookup_masks[write] = (idx, mask);
+            write += 1;
+        }
+    }
+    lookup_masks.truncate(write);
+    lookup_masks
 }
 
 // ---------------------------------------------------------------------------
@@ -660,7 +672,7 @@ fn apply_gsub_lookup(
                 max_glyphs,
                 depth,
             );
-            i += advance.max(1);
+            i += advance.unwrap_or(1);
         }
     }
 }
@@ -679,7 +691,7 @@ fn apply_gsub_at(
     next_lig_id: &mut u16,
     max_glyphs: usize,
     depth: u8,
-) -> usize {
+) -> Option<usize> {
     let flags = lookup.flags;
     let filter_set = lookup.mark_filtering_set;
     for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
@@ -697,7 +709,7 @@ fn apply_gsub_at(
                 };
                 if let Some(new_gid) = sub {
                     buf[pos].glyph_id = new_gid;
-                    return 1;
+                    return Some(1);
                 }
             }
             SubstitutionSubtable::Multiple(multi) => {
@@ -708,10 +720,10 @@ fn apply_gsub_at(
                     let count = seq.substitutes.len() as usize;
                     if count == 0 {
                         buf.remove(pos);
-                        return 0;
+                        return Some(0);
                     }
                     if buf.len() + count - 1 > max_glyphs {
-                        return 1;
+                        return Some(1);
                     }
                     let template = buf[pos];
                     let mut expanded = Vec::with_capacity(count);
@@ -721,7 +733,7 @@ fn apply_gsub_at(
                         expanded.push(item);
                     }
                     buf.splice(pos..=pos, expanded);
-                    return count;
+                    return Some(count);
                 }
             }
             SubstitutionSubtable::Alternate(alt) => {
@@ -731,7 +743,7 @@ fn apply_gsub_at(
                     && let Some(first) = set.alternates.get(0)
                 {
                     buf[pos].glyph_id = first;
-                    return 1;
+                    return Some(1);
                 }
             }
             SubstitutionSubtable::Ligature(lig_table) => {
@@ -778,45 +790,47 @@ fn apply_gsub_at(
                             for &mp in matched_positions.iter().rev() {
                                 buf.remove(mp);
                             }
-                            return 1;
+                            return Some(1);
                         }
                     }
                 }
             }
             SubstitutionSubtable::Context(ctx) => {
-                if let Some((matched, records)) =
+                if let Some((mut matched, records)) =
                     match_context(face, buf, pos, &ctx, flags, filter_set)
                 {
+                    let len = matched.len().max(1);
                     apply_gsub_nested(
                         face,
                         gsub,
-                        &matched,
-                        &records,
+                        matched.as_mut_slice(),
+                        records,
                         req_mask,
                         buf,
                         next_lig_id,
                         max_glyphs,
                         depth + 1,
                     );
-                    return matched.len().max(1);
+                    return Some(len);
                 }
             }
             SubstitutionSubtable::ChainContext(chain) => {
-                if let Some((matched, records)) =
+                if let Some((mut matched, records)) =
                     match_chained_context(face, buf, pos, &chain, flags, filter_set)
                 {
+                    let len = matched.len().max(1);
                     apply_gsub_nested(
                         face,
                         gsub,
-                        &matched,
-                        &records,
+                        matched.as_mut_slice(),
+                        records,
                         req_mask,
                         buf,
                         next_lig_id,
                         max_glyphs,
                         depth + 1,
                     );
-                    return matched.len().max(1);
+                    return Some(len);
                 }
             }
             SubstitutionSubtable::ReverseChainSingle(rev) => {
@@ -841,12 +855,12 @@ fn apply_gsub_at(
                     && let Some(sub) = rev.substitutes.get(cov_idx)
                 {
                     buf[pos].glyph_id = sub;
-                    return 1;
+                    return Some(1);
                 }
             }
         }
     }
-    0
+    None
 }
 
 #[expect(
@@ -856,15 +870,14 @@ fn apply_gsub_at(
 fn apply_gsub_nested(
     face: &Face<'_>,
     gsub: &LayoutTable<'_>,
-    matched: &[usize],
-    records: &[SequenceLookupRecord],
+    positions: &mut [usize],
+    records: LazyArray16<'_, SequenceLookupRecord>,
     req_mask: u32,
     buf: &mut Vec<GlyphInfo>,
     next_lig_id: &mut u16,
     max_glyphs: usize,
     depth: u8,
 ) {
-    let mut positions = matched.to_vec();
     for rec in records {
         let seq_idx = usize::from(rec.sequence_index);
         if seq_idx >= positions.len() {
@@ -1079,7 +1092,7 @@ fn apply_gpos_at(
                     let mut pair = false;
                     for rec in records {
                         let seq_idx = usize::from(rec.sequence_index);
-                        if let Some(&target_pos) = matched.get(seq_idx)
+                        if let Some(&target_pos) = matched.as_slice().get(seq_idx)
                             && let Some(nested) = gpos.lookups.get(rec.lookup_list_index)
                         {
                             let (_, p) =
@@ -1097,7 +1110,7 @@ fn apply_gpos_at(
                     let mut pair = false;
                     for rec in records {
                         let seq_idx = usize::from(rec.sequence_index);
-                        if let Some(&target_pos) = matched.get(seq_idx)
+                        if let Some(&target_pos) = matched.as_slice().get(seq_idx)
                             && let Some(nested) = gpos.lookups.get(rec.lookup_list_index)
                         {
                             let (_, p) =
@@ -1151,20 +1164,80 @@ fn find_prev_ligature(face: &Face<'_>, buf: &[GlyphInfo], pos: usize) -> Option<
 // Context & ChainedContext Matching (shared by GSUB and GPOS)
 // ---------------------------------------------------------------------------
 
-fn match_context(
+/// Small-buffer sequence of matched glyph positions for contextual lookups:
+/// stores up to 16 positions inline so non-matching candidate rules perform
+/// zero heap allocations, spilling to a `Vec` only for longer rules.
+enum MatchedPositions {
+    Inline { buf: [usize; 16], len: usize },
+    Heap(Vec<usize>),
+}
+
+impl MatchedPositions {
+    fn empty() -> Self {
+        Self::Inline {
+            buf: [0; 16],
+            len: 0,
+        }
+    }
+
+    fn with_first(first: usize) -> Self {
+        let mut buf = [0; 16];
+        buf[0] = first;
+        Self::Inline { buf, len: 1 }
+    }
+
+    fn push(&mut self, pos: usize) {
+        match self {
+            Self::Inline { buf, len } if *len < buf.len() => {
+                buf[*len] = pos;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(*len + 1);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(pos);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(pos),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+fn match_context<'a>(
     face: &Face<'_>,
     buf: &[GlyphInfo],
     pos: usize,
-    ctx: &ContextLookup<'_>,
+    ctx: &ContextLookup<'a>,
     flags: LookupFlags,
     filter_set: Option<u16>,
-) -> Option<(Vec<usize>, Vec<SequenceLookupRecord>)> {
+) -> Option<(MatchedPositions, LazyArray16<'a, SequenceLookupRecord>)> {
     match ctx {
         ContextLookup::Format1 { coverage, sets } => {
             let idx = coverage.get(buf[pos].glyph_id)?;
             let set = sets.get(idx)?;
             for rule in set {
-                let mut matched = vec![pos];
+                let mut matched = MatchedPositions::with_first(pos);
                 let mut cursor = pos + 1;
                 let mut ok = true;
                 for expected in rule.input {
@@ -1179,7 +1252,7 @@ fn match_context(
                     }
                 }
                 if ok {
-                    return Some((matched, rule.lookups.into_iter().collect()));
+                    return Some((matched, rule.lookups));
                 }
             }
             None
@@ -1193,7 +1266,7 @@ fn match_context(
             let first_class = classes.get(buf[pos].glyph_id);
             let set = sets.get(first_class)?;
             for rule in set {
-                let mut matched = vec![pos];
+                let mut matched = MatchedPositions::with_first(pos);
                 let mut cursor = pos + 1;
                 let mut ok = true;
                 for expected_class in rule.input {
@@ -1208,7 +1281,7 @@ fn match_context(
                     }
                 }
                 if ok {
-                    return Some((matched, rule.lookups.into_iter().collect()));
+                    return Some((matched, rule.lookups));
                 }
             }
             None
@@ -1218,7 +1291,7 @@ fn match_context(
             coverages,
             lookups,
         } => {
-            let mut matched = Vec::with_capacity(coverages.len() as usize);
+            let mut matched = MatchedPositions::empty();
             let mut cursor = pos;
             for (k, cov) in coverages.into_iter().enumerate() {
                 let target = if k == 0 {
@@ -1235,26 +1308,26 @@ fn match_context(
                     return None;
                 }
             }
-            Some((matched, lookups.into_iter().collect()))
+            Some((matched, *lookups))
         }
     }
 }
 
-fn match_chained_context(
+fn match_chained_context<'a>(
     face: &Face<'_>,
     buf: &[GlyphInfo],
     pos: usize,
-    chain: &ChainedContextLookup<'_>,
+    chain: &ChainedContextLookup<'a>,
     flags: LookupFlags,
     filter_set: Option<u16>,
-) -> Option<(Vec<usize>, Vec<SequenceLookupRecord>)> {
+) -> Option<(MatchedPositions, LazyArray16<'a, SequenceLookupRecord>)> {
     match chain {
         ChainedContextLookup::Format1 { coverage, sets } => {
             let idx = coverage.get(buf[pos].glyph_id)?;
             let set = sets.get(idx)?;
             for rule in set {
                 // Input
-                let mut matched = vec![pos];
+                let mut matched = MatchedPositions::with_first(pos);
                 let mut cursor = pos + 1;
                 let mut ok = true;
                 for expected in rule.input {
@@ -1299,7 +1372,7 @@ fn match_chained_context(
                     }
                 }
                 if ok {
-                    return Some((matched, rule.lookups.into_iter().collect()));
+                    return Some((matched, rule.lookups));
                 }
             }
             None
@@ -1315,7 +1388,7 @@ fn match_chained_context(
             let first_class = input_classes.get(buf[pos].glyph_id);
             let set = sets.get(first_class)?;
             for rule in set {
-                let mut matched = vec![pos];
+                let mut matched = MatchedPositions::with_first(pos);
                 let mut cursor = pos + 1;
                 let mut ok = true;
                 for expected_cls in rule.input {
@@ -1358,7 +1431,7 @@ fn match_chained_context(
                     }
                 }
                 if ok {
-                    return Some((matched, rule.lookups.into_iter().collect()));
+                    return Some((matched, rule.lookups));
                 }
             }
             None
@@ -1370,7 +1443,7 @@ fn match_chained_context(
             lookahead_coverages,
             lookups,
         } => {
-            let mut matched = Vec::with_capacity(input_coverages.len() as usize);
+            let mut matched = MatchedPositions::empty();
             let mut cursor = pos;
             for (k, cov) in input_coverages.into_iter().enumerate() {
                 let target = if k == 0 {
@@ -1400,7 +1473,7 @@ fn match_chained_context(
             ) {
                 return None;
             }
-            Some((matched, lookups.into_iter().collect()))
+            Some((matched, *lookups))
         }
     }
 }

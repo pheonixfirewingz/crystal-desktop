@@ -435,7 +435,6 @@ impl Canvas<'_> {
             cache.blurred(self.pixels, self.width, target, radius, GLASS_TAG)
         };
         let mask = PreparedMask::new(rect, mask);
-        let scale = saturation_scale(DEFAULT_SATURATION);
         let BlurCache {
             entries,
             columns,
@@ -461,20 +460,14 @@ impl Canvas<'_> {
             let (upper, lower) = lines.pair(small.image(), x_mode, row);
             let line =
                 &mut self.pixels[y as usize * stride + area.x as usize..][..area.width as usize];
-            let blurred = |index: usize| {
-                saturate_pixel(
-                    crate::lerp_pixel(upper[index], lower[index], row.weight),
-                    scale,
-                )
-            };
             mask.compose_row(
                 line,
                 area.x,
                 y,
                 (full_start, full_end),
-                blurred,
+                |index| crate::lerp_pixel(upper[index], lower[index], row.weight),
                 |pixels, start| {
-                    lerp_saturate_row(pixels, &upper[start..], &lower[start..], row.weight, scale);
+                    crate::lerp_row(pixels, &upper[start..], &lower[start..], row.weight);
                 },
             );
         }
@@ -741,7 +734,7 @@ fn tap(position: i32, factor: u32, length: u32) -> Tap {
     }
 }
 
-/// A region's frosted blur, kept at its reduced scale before saturation.
+/// A region's frosted blur, kept at its reduced scale (already saturated for glass).
 pub(crate) struct SmallBlur {
     /// Signature of the full-size pixels last blurred whole; `None` once a
     /// partial update has changed the blur since.
@@ -898,6 +891,9 @@ impl BlurCache {
             height as usize,
             box_radius,
         );
+        if tag == GLASS_TAG {
+            saturate(&mut small, DEFAULT_SATURATION);
+        }
         self.entries.insert(
             key,
             SmallBlur {
@@ -992,7 +988,9 @@ impl BlurCache {
         for y in wy0..wy1 {
             let from = (y - sy0) as usize * window_width + (wx0 - sx0) as usize;
             let to = (y * sw + wx0) as usize;
-            entry.pixels[to..to + span].copy_from_slice(&window[from..from + span]);
+            let dst = &mut entry.pixels[to..to + span];
+            dst.copy_from_slice(&window[from..from + span]);
+            saturate(dst, DEFAULT_SATURATION);
         }
         entry.signature = None;
         entry.last_used = tick;
@@ -1219,27 +1217,17 @@ fn saturate_pixel_default(pixel: u32) -> u32 {
     (u32::from(a) << 24) | (adjust(r) << 16) | (adjust(g) << 8) | adjust(b)
 }
 
-/// Vertical bilinear interpolation followed by saturation, using the
-/// shift-only [`crate::lerp_row`] fast path then 16-bit saturation.
-#[inline]
-fn lerp_saturate_row(dst: &mut [u32], upper: &[u32], lower: &[u32], weight: u32, scale: i32) {
-    crate::lerp_row(dst, upper, lower, weight);
-    if scale == DEFAULT_SATURATION_SCALE {
-        for pixel in dst {
-            *pixel = saturate_pixel_default(*pixel);
-        }
-    } else {
-        for pixel in dst {
-            *pixel = saturate_pixel(*pixel, scale);
-        }
-    }
-}
-
 /// Scales chroma around luma; `factor` 1.0 is identity.
 fn saturate(pixels: &mut [u32], factor: f32) {
     let scale = saturation_scale(factor);
-    for pixel in pixels {
-        *pixel = saturate_pixel(*pixel, scale);
+    if scale == DEFAULT_SATURATION_SCALE {
+        for pixel in pixels {
+            *pixel = saturate_pixel_default(*pixel);
+        }
+    } else {
+        for pixel in pixels {
+            *pixel = saturate_pixel(*pixel, scale);
+        }
     }
 }
 

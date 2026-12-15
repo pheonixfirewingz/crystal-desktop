@@ -12,6 +12,7 @@ use crystal_wayland::{Arguments, Connection};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -583,6 +584,19 @@ pub(super) fn image_entry(bytes: Vec<u8>) -> Option<(Arc<str>, ClipboardData)> {
     ))
 }
 
+/// Maximum number of concurrent clipboard capture threads.
+const MAX_CLIPBOARD_CAPTURE_THREADS: usize = 2;
+
+static CLIPBOARD_CAPTURE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct CaptureThreadGuard;
+
+impl Drop for CaptureThreadGuard {
+    fn drop(&mut self) {
+        CLIPBOARD_CAPTURE_THREADS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(super) fn spawn_clipboard_capture(
     mut reader: File,
     (client_id, source): (u64, u32),
@@ -590,84 +604,97 @@ pub(super) fn spawn_clipboard_capture(
     clipboard: Arc<Mutex<ClipboardHub>>,
     bell: Arc<Bell>,
 ) {
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let limit = if mime_type == "image/png" {
-            MAX_CLIPBOARD_IMAGE_BYTES
-        } else {
-            MAX_CLIPBOARD_ENTRY_BYTES
-        };
-        let mut bytes = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if bytes.len() + n > limit {
-                        return;
+    if CLIPBOARD_CAPTURE_THREADS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_CLIPBOARD_CAPTURE_THREADS).then_some(count + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let guard = CaptureThreadGuard;
+    let _ = std::thread::Builder::new()
+        .name("clipboard-capture".into())
+        .spawn(move || {
+            let _guard = guard;
+            use std::io::Read;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let limit = if mime_type == "image/png" {
+                MAX_CLIPBOARD_IMAGE_BYTES
+            } else {
+                MAX_CLIPBOARD_ENTRY_BYTES
+            };
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if bytes.len() + n > limit {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buf[..n]);
                     }
-                    bytes.extend_from_slice(&buf[..n]);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return;
-                    };
-                    let mut fds = [PollFd::readable(reader.as_fd())];
-                    match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            return;
+                        };
+                        let mut fds = [PollFd::readable(reader.as_fd())];
+                        match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
                     }
+                    Err(_) => return,
                 }
-                Err(_) => return,
             }
-        }
-        if mime_type == "image/png" {
-            let Some((label, data)) = image_entry(bytes) else {
+            if mime_type == "image/png" {
+                let Some((label, data)) = image_entry(bytes) else {
+                    return;
+                };
+                let recorded = clipboard
+                    .locked()
+                    .record(label, CLIP_IMAGE, Some(data))
+                    .is_some();
+                if recorded {
+                    bell.ring_clients();
+                }
+                return;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
                 return;
             };
-            let recorded = clipboard
-                .locked()
-                .record(label, CLIP_IMAGE, Some(data))
-                .is_some();
+            if text.is_empty() {
+                return;
+            }
+            if mime_type == "text/uri-list"
+                && let Some((label, data)) = files_entry(&text)
+            {
+                let recorded = clipboard
+                    .locked()
+                    .record(label, CLIP_FILES, Some(data))
+                    .is_some();
+                if recorded {
+                    bell.ring_clients();
+                }
+                return;
+            }
+            let mut hub = clipboard.locked();
+            let arc: Arc<str> = Arc::from(text.as_str());
+            let still_current = hub
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.client == client_id && s.source == source);
+            if still_current {
+                hub.last_captured = Some((client_id, source, Arc::clone(&arc)));
+            }
+            let recorded = hub.record_text(text).is_some();
+            drop(hub);
             if recorded {
                 bell.ring_clients();
             }
-            return;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
-        if mime_type == "text/uri-list"
-            && let Some((label, data)) = files_entry(&text)
-        {
-            let recorded = clipboard
-                .locked()
-                .record(label, CLIP_FILES, Some(data))
-                .is_some();
-            if recorded {
-                bell.ring_clients();
-            }
-            return;
-        }
-        let mut hub = clipboard.locked();
-        let arc: Arc<str> = Arc::from(text.as_str());
-        let still_current = hub
-            .selection
-            .as_ref()
-            .is_some_and(|s| s.client == client_id && s.source == source);
-        if still_current {
-            hub.last_captured = Some((client_id, source, Arc::clone(&arc)));
-        }
-        let recorded = hub.record_text(text).is_some();
-        drop(hub);
-        if recorded {
-            bell.ring_clients();
-        }
-    });
+        });
 }
 
 pub(super) fn send_selection_offer(
@@ -691,6 +718,7 @@ pub(super) fn send_selection_offer(
     }
     let offer = context.next_server_id;
     context.next_server_id = context.next_server_id.wrapping_add(1).max(0xff00_0000);
+    connection.register_interface(offer, "wl_data_offer");
     connection.register_fd_event(offer, 1, 1);
     objects.insert(
         offer,
@@ -818,6 +846,7 @@ pub(super) fn send_pending_clipboard(
                     let offer = context.next_server_id;
                     context.next_server_id =
                         context.next_server_id.wrapping_add(1).max(0xff00_0000);
+                    connection.register_interface(offer, "wl_data_offer");
                     connection.register_fd_event(offer, 1, 1);
                     objects.insert(
                         offer,
@@ -914,32 +943,38 @@ pub(super) fn send_pending_clipboard(
                         }
                     }
                     if let Some((source_client, source)) = rejected_v3 {
-                        let mut clipboard = context.clipboard.locked();
-                        clipboard
-                            .queues
-                            .entry(source_client)
-                            .or_default()
-                            .push_back(ClipboardEvent::Cancelled { source });
-                        clipboard.drag = None;
-                        connection.send(device, 2, Arguments::new())?;
-                        continue;
-                    }
-                    if let Some((source_client, source, accepted)) = legacy_result {
-                        let mut clipboard = context.clipboard.locked();
-                        if !accepted {
+                        {
+                            let mut clipboard = context.clipboard.locked();
                             clipboard
                                 .queues
                                 .entry(source_client)
                                 .or_default()
                                 .push_back(ClipboardEvent::Cancelled { source });
-                        } else {
-                            clipboard
-                                .queues
-                                .entry(source_client)
-                                .or_default()
-                                .push_back(ClipboardEvent::Finished { source });
+                            clipboard.drag = None;
                         }
-                        clipboard.drag = None;
+                        context.bell.ring(source_client);
+                        connection.send(device, 2, Arguments::new())?;
+                        continue;
+                    }
+                    if let Some((source_client, source, accepted)) = legacy_result {
+                        {
+                            let mut clipboard = context.clipboard.locked();
+                            if !accepted {
+                                clipboard
+                                    .queues
+                                    .entry(source_client)
+                                    .or_default()
+                                    .push_back(ClipboardEvent::Cancelled { source });
+                            } else {
+                                clipboard
+                                    .queues
+                                    .entry(source_client)
+                                    .or_default()
+                                    .push_back(ClipboardEvent::Finished { source });
+                            }
+                            clipboard.drag = None;
+                        }
+                        context.bell.ring(source_client);
                     }
                     connection.send(device, 4, Arguments::new())?;
                 }

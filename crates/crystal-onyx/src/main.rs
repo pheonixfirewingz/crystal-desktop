@@ -27,7 +27,6 @@ use crystal_ui::{
 };
 use grid::{GRID_PADDING, TERM_FONT_SIZE, TERM_LINE_HEIGHT_MULT, TerminalGrid, hit_test_cell};
 use pty::{Session, key_bytes_for_mode};
-use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal::SearchMatch;
@@ -35,6 +34,9 @@ use terminal::SearchMatch;
 /// Longest an application may hold a synchronized update (`?2026h`)
 /// before the screen is drawn anyway.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+/// Retry interval for draining queued outbound PTY writes when the master fd
+/// previously returned `WouldBlock`.
+const WRITE_RETRY_INTERVAL: Duration = Duration::from_millis(4);
 
 const CONTEXT_MENU_SURFACE: SurfaceId = SurfaceId(2);
 const SOURCE_CONFIG: u32 = 0;
@@ -172,6 +174,8 @@ struct OnyxApp {
     last_mouse_cell: Option<(usize, usize)>,
     /// Redraw deadline while the active tab holds a synchronized update.
     sync_deadline: Option<Instant>,
+    /// Retry deadline while any tab has queued outbound PTY bytes.
+    write_deadline: Option<Instant>,
     searching: bool,
     search: String,
     search_matches: Vec<SearchMatch>,
@@ -230,6 +234,7 @@ impl OnyxApp {
             mouse_button_down: false,
             last_mouse_cell: None,
             sync_deadline: None,
+            write_deadline: None,
             searching: false,
             search: String::new(),
             search_matches: Vec::new(),
@@ -241,6 +246,20 @@ impl OnyxApp {
             config_watcher,
             openers: Vec::new(),
         })
+    }
+
+    fn update_write_deadline(&mut self) {
+        if self.sessions.iter().any(Session::has_pending_write) {
+            self.write_deadline
+                .get_or_insert_with(|| Instant::now() + WRITE_RETRY_INTERVAL);
+        } else {
+            self.write_deadline = None;
+        }
+    }
+
+    fn write_active(&mut self, bytes: &[u8]) {
+        self.sessions[self.active].write_bytes(bytes);
+        self.update_write_deadline();
     }
 
     fn sync_config(&self, cx: &mut UpdateCx) {
@@ -553,9 +572,7 @@ impl OnyxApp {
         };
         if !shift && let Some(bytes) = session.terminal.encode_mouse(button, col, row, true) {
             self.last_mouse_cell = Some((col, row));
-            if let Some(pty) = session.pty.as_ref() {
-                let _ = pty.master().write_all(&bytes);
-            }
+            self.write_active(&bytes);
             Redraw::None
         } else if !shift && session.terminal.on_alt_screen() {
             let bytes = if session.terminal.application_cursor_keys {
@@ -563,9 +580,7 @@ impl OnyxApp {
             } else {
                 normal_key
             };
-            if let Some(pty) = session.pty.as_ref() {
-                let _ = pty.master().write_all(bytes);
-            }
+            self.write_active(bytes);
             Redraw::None
         } else {
             let scrolled = match direction {
@@ -792,9 +807,7 @@ impl App for OnyxApp {
         let terminal = &mut self.sessions[self.active].terminal;
         let scrolled = terminal.scroll_to_bottom();
         let bytes = paste_bytes(&text, terminal.bracketed_paste);
-        if let Some(pty) = self.sessions[self.active].pty.as_ref() {
-            let _ = pty.master().write_all(&bytes);
-        }
+        self.write_active(&bytes);
         if scrolled {
             self.scroll_activity = self.scroll_activity.wrapping_add(1);
             Redraw::View
@@ -856,6 +869,7 @@ impl App for OnyxApp {
         }
         let synchronized = session.terminal.synchronized;
         let tab_bar_visible = self.sessions.len() > 1;
+        self.update_write_deadline();
         if idx == self.active && received && synchronized {
             // Mid-update: draw once the application ends it or the timeout passes.
             self.sync_deadline
@@ -875,10 +889,23 @@ impl App for OnyxApp {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.sync_deadline
+        match (self.sync_deadline, self.write_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn on_deadline(&mut self, now: Instant, _cx: &mut UpdateCx) -> Redraw {
+        if self.write_deadline.is_some_and(|d| d <= now) {
+            for session in &mut self.sessions {
+                session.flush_writes();
+            }
+            if self.sessions.iter().any(Session::has_pending_write) {
+                self.write_deadline = Some(now + WRITE_RETRY_INTERVAL);
+            } else {
+                self.write_deadline = None;
+            }
+        }
         match self.sync_deadline {
             Some(deadline) if deadline <= now => {
                 self.sync_deadline = None;
@@ -889,12 +916,9 @@ impl App for OnyxApp {
     }
 
     fn on_keyboard_focus(&mut self, focused: bool, _cx: &mut UpdateCx) -> Redraw {
-        let session = &self.sessions[self.active];
-        if session.terminal.focus_events
-            && let Some(pty) = session.pty.as_ref()
-        {
+        if self.sessions[self.active].terminal.focus_events {
             let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = pty.master().write_all(report);
+            self.write_active(report);
         }
         Redraw::None
     }
@@ -1012,9 +1036,7 @@ impl App for OnyxApp {
         if let Some(bytes) = key_bytes_for_mode(key.code, key.modifiers, key.mapped, app_cursor) {
             self.close_menu(cx);
             let scrolled = self.sessions[self.active].terminal.scroll_to_bottom();
-            if let Some(pty) = self.sessions[self.active].pty.as_ref() {
-                let _ = pty.master().write_all(&bytes);
-            }
+            self.write_active(&bytes);
             if scrolled {
                 self.scroll_activity = self.scroll_activity.wrapping_add(1);
                 return Some(Redraw::View);
@@ -1175,9 +1197,7 @@ impl App for OnyxApp {
         if !paths.is_empty() {
             let mut quoted = crystal_ui::dnd::shell_quote_paths(&paths);
             quoted.push(' ');
-            if let Some(pty) = self.sessions[self.active].pty.as_ref() {
-                let _ = pty.master().write_all(quoted.as_bytes());
-            }
+            self.write_active(quoted.as_bytes());
         }
         Redraw::View
     }
@@ -1246,9 +1266,7 @@ impl App for OnyxApp {
                     if !mods.shift
                         && let Some(bytes) = term.encode_mouse(0, col, row, true)
                     {
-                        if let Some(pty) = session.pty.as_ref() {
-                            let _ = pty.master().write_all(&bytes);
-                        }
+                        self.write_active(&bytes);
                         self.selecting = false;
                         self.mouse_button_down = true;
                         self.last_mouse_cell = Some((col, row));
@@ -1277,9 +1295,7 @@ impl App for OnyxApp {
                         && let Some(bytes) = term.encode_mouse(32, cell.0, cell.1, true)
                     {
                         self.last_mouse_cell = Some(cell);
-                        if let Some(pty) = session.pty.as_ref() {
-                            let _ = pty.master().write_all(&bytes);
-                        }
+                        self.write_active(&bytes);
                     }
                     return Redraw::None;
                 }
@@ -1312,9 +1328,7 @@ impl App for OnyxApp {
                         hit_test_cell(local, self.cell_size, term.columns, term.rows)
                         && let Some(bytes) = term.encode_mouse(0, col, row, false)
                     {
-                        if let Some(pty) = session.pty.as_ref() {
-                            let _ = pty.master().write_all(&bytes);
-                        }
+                        self.write_active(&bytes);
                         return Redraw::None;
                     }
                 }
@@ -1339,9 +1353,7 @@ impl App for OnyxApp {
                     && let Some(mut bytes) = term.encode_mouse(1, col, row, true)
                 {
                     bytes.extend(term.encode_mouse(1, col, row, false).unwrap_or_default());
-                    if let Some(pty) = session.pty.as_ref() {
-                        let _ = pty.master().write_all(&bytes);
-                    }
+                    self.write_active(&bytes);
                     self.last_mouse_cell = Some((col, row));
                     return Redraw::None;
                 }
@@ -1361,9 +1373,7 @@ impl App for OnyxApp {
                     && let Some(mut bytes) = term.encode_mouse(2, col, row, true)
                 {
                     bytes.extend(term.encode_mouse(2, col, row, false).unwrap_or_default());
-                    if let Some(pty) = session.pty.as_ref() {
-                        let _ = pty.master().write_all(&bytes);
-                    }
+                    self.write_active(&bytes);
                     self.last_mouse_cell = Some((col, row));
                     return Redraw::None;
                 }

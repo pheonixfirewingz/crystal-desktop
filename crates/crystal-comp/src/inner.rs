@@ -2166,7 +2166,7 @@ impl InnerServer {
     /// Wakes every client when [`Self::motion_view`] moved from `before`
     /// (or `always`), otherwise only clients with queued events.
     fn ring_affected(&self, before: u64, always: bool) {
-        if always || self.motion_view() != before || self.a11y.locked().has_consumers() {
+        if always || self.motion_view() != before {
             self.bell.ring_clients();
             return;
         }
@@ -4196,6 +4196,9 @@ struct ClientContext<'a> {
     /// window geometry origin), so input coordinates can be returned to
     /// buffer space.
     surface_offsets: HashMap<u32, (i32, i32)>,
+    /// Recycled previous SHM pixel buffer per surface for zero-allocation
+    /// partial-damage updates when uniquely owned.
+    spare_pixels: HashMap<u32, (Arc<[u32]>, DamageHistory)>,
     /// The surface under the pointer, for motion coordinates.
     pointer_surface: Option<u32>,
     /// `set_input_region` requests applied by the next commit, in buffer
@@ -4288,6 +4291,7 @@ fn serve_client_with_security(
     stream.set_nonblocking(true)?;
     let mut connection = Connection::from_stream(stream)?;
     connection.mark_inner(client_id);
+    connection.register_interface(1, "wl_display");
     let mut objects = HashMap::from([(1, Object::Display)]);
     let mut context = ClientContext {
         client_id,
@@ -4328,6 +4332,7 @@ fn serve_client_with_security(
         initial_configures: HashMap::new(),
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
+        spare_pixels: HashMap::new(),
         pointer_surface: None,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -4358,9 +4363,6 @@ fn serve_client_with_security(
             // A consumer that was switched off is disconnected at once.
             if context.a11y.kind.is_some() && a11y_hub.locked().consumer_closed(client_id) {
                 break Ok(());
-            }
-            for (&id, object) in &objects {
-                connection.register_interface(id, object_interface(object));
             }
             // Errors break out of the loop so the disconnect cleanup below runs.
             if let Err(error) = send_pending_state(
@@ -4407,7 +4409,7 @@ fn serve_client_with_security(
                 // compositor; this thread re-runs its own send step next. A
                 // batch that only drew new content concerns the compositor
                 // alone, so an animating app does not wake every other client.
-                if std::mem::take(&mut context.wake_peers) || a11y_hub.locked().has_consumers() {
+                if std::mem::take(&mut context.wake_peers) {
                     bell.ring_others(client_id);
                 } else {
                     bell.ring_compositor();

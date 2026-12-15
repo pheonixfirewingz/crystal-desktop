@@ -2177,6 +2177,40 @@ pub mod uevent {
         (!event.action.is_empty()).then_some(event)
     }
 
+    /// Parses one `libudev`-framed netlink uevent datagram (group 2):
+    /// 40-byte header (`"libudev\0"`, big-endian magic `0xfeedcafe`, host-endian
+    /// `header_size`, `properties_off`, `properties_len`) followed by
+    /// NUL-separated `KEY=VALUE` properties.
+    pub fn parse_udev(datagram: &[u8]) -> Option<Uevent> {
+        if datagram.len() < 40 || &datagram[..8] != b"libudev\0" {
+            return None;
+        }
+        let magic = u32::from_be_bytes(datagram[8..12].try_into().ok()?);
+        if magic != 0xfeed_cafe {
+            return None;
+        }
+        let prop_off = u32::from_ne_bytes(datagram[16..20].try_into().ok()?) as usize;
+        let prop_len = u32::from_ne_bytes(datagram[20..24].try_into().ok()?) as usize;
+        let prop_end = prop_off.checked_add(prop_len)?;
+        if prop_off < 40 || prop_end > datagram.len() {
+            return None;
+        }
+        let mut event = Uevent::default();
+        for field in datagram[prop_off..prop_end].split(|byte| *byte == 0) {
+            let Ok(field) = std::str::from_utf8(field) else {
+                continue;
+            };
+            if let Some(action) = field.strip_prefix("ACTION=") {
+                action.clone_into(&mut event.action);
+            } else if let Some(subsystem) = field.strip_prefix("SUBSYSTEM=") {
+                subsystem.clone_into(&mut event.subsystem);
+            } else if let Some(devpath) = field.strip_prefix("DEVPATH=") {
+                devpath.clone_into(&mut event.devpath);
+            }
+        }
+        (!event.action.is_empty()).then_some(event)
+    }
+
     #[cfg(test)]
     mod tests {
         #[test]
@@ -2189,6 +2223,24 @@ pub mod uevent {
             assert_eq!(event.subsystem, "power_supply");
             assert!(event.devpath.ends_with("BAT0"));
             assert!(super::parse(b"libudev\0\xfe\xed").is_none());
+        }
+
+        #[test]
+        fn parses_udev_framed_datagrams() {
+            let props = b"ACTION=add\0DEVPATH=/devices/pci0000:00/usb1\0SUBSYSTEM=usb\0";
+            let mut pkt = Vec::with_capacity(40 + props.len());
+            pkt.extend_from_slice(b"libudev\0");
+            pkt.extend_from_slice(&0xfeed_cafe_u32.to_be_bytes());
+            pkt.extend_from_slice(&40u32.to_ne_bytes());
+            pkt.extend_from_slice(&40u32.to_ne_bytes());
+            pkt.extend_from_slice(&(props.len() as u32).to_ne_bytes());
+            pkt.extend_from_slice(&[0u8; 16]);
+            pkt.extend_from_slice(props);
+            let event = super::parse_udev(&pkt).unwrap();
+            assert_eq!(event.action, "add");
+            assert_eq!(event.subsystem, "usb");
+            assert_eq!(event.devpath, "/devices/pci0000:00/usb1");
+            assert!(super::parse_udev(b"change@/devices/usb1\0").is_none());
         }
     }
 }
@@ -2397,6 +2449,8 @@ mod parity {
             let _: fn() -> io::Result<Child> = b::speech::start_dispatcher;
             let _: fn(i32, Option<&str>) -> io::Result<Child> = b::speech::start_synthesizer;
             let _: fn() -> io::Result<b::uevent::UeventSocket> = b::uevent::UeventSocket::open;
+            let _: fn(&str) -> io::Result<b::uevent::UeventSocket> =
+                b::uevent::UeventSocket::open_subsystem;
             let _: fn(&mut b::uevent::UeventSocket) -> io::Result<Option<crate::uevent::Uevent>> =
                 b::uevent::UeventSocket::read;
             let _: fn(BorrowedFd<'_>, usize, u64) -> io::Result<b::shm::Mapping> =

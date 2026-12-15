@@ -58,6 +58,10 @@ pub const TIOCSWINSZ: usize = 0x5414;
 pub const TIOCGPTN: usize = 0x8004_5430;
 pub const TIOCSPTLCK: usize = 0x4004_5431;
 pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGPIPE: i32 = 13;
+pub const SIG_DFL: usize = 0;
 pub const WNOHANG: i32 = 1;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
 pub const IN_MOVED_TO: u32 = 0x80;
@@ -101,6 +105,7 @@ const SYS_CLOSE: usize = 3;
 const SYS_POLL: usize = 7;
 const SYS_MMAP: usize = 9;
 const SYS_MUNMAP: usize = 11;
+const SYS_RT_SIGACTION: usize = 13;
 const SYS_RT_SIGPROCMASK: usize = 14;
 const SYS_IOCTL: usize = 16;
 const SYS_MADVISE: usize = 28;
@@ -187,6 +192,15 @@ pub struct SockaddrNl {
     pub pad: u16,
     pub pid: u32,
     pub groups: u32,
+}
+
+/// Kernel `struct sigaction` on Linux x86_64 (`asm/signal.h`).
+#[repr(C)]
+pub struct KernelSigaction {
+    pub sa_handler: usize,
+    pub sa_flags: usize,
+    pub sa_restorer: usize,
+    pub sa_mask: u64,
 }
 
 /// Kernel `struct pollfd`.
@@ -512,6 +526,24 @@ pub unsafe fn madvise(address: *mut u8, length: usize, advice: i32) -> io::Resul
     // SAFETY: forwarded to `SYS_madvise`.
     cvt_syscall(unsafe { syscall3(SYS_MADVISE, address as usize, length, advice as usize) })
         .map(|_| ())
+}
+
+pub unsafe fn rt_sigaction(
+    signum: i32,
+    act: *const KernelSigaction,
+    oldact: *mut KernelSigaction,
+) -> io::Result<()> {
+    // SAFETY: forwarded to `SYS_rt_sigaction` with the 8-byte kernel sigset.
+    cvt_syscall(unsafe {
+        syscall4(
+            SYS_RT_SIGACTION,
+            signum as usize,
+            act as usize,
+            oldact as usize,
+            KERNEL_SIGSET_SIZE,
+        )
+    })
+    .map(|_| ())
 }
 
 pub unsafe fn rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> io::Result<()> {

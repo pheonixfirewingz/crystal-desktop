@@ -144,6 +144,7 @@ impl InputDevice {
                 }
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
             let (records, _) = buffer[..count].as_chunks::<EVENT_SIZE>();

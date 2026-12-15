@@ -45,6 +45,10 @@ const MAX_AVATAR_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest `~/.config/crystal/config.json` the daemon reads.
 const MAX_USER_CONFIG_BYTES: u64 = 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Grace period for a cancelled login worker before `SIGKILL`.
+const CANCEL_KILL_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound on waiting for the greeter worker (exceeds worker's 5s `STOP_TIMEOUT`).
+const GREETER_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 
 fn tty(vt: u16) -> PathBuf {
     PathBuf::from(format!("/dev/tty{vt}"))
@@ -89,6 +93,14 @@ struct Client {
     uid: u32,
 }
 
+/// A cancelled worker being reaped asynchronously without blocking the daemon.
+struct Dying {
+    child: Child,
+    exit: OwnedFd,
+    kill_at: Instant,
+    killed: bool,
+}
+
 pub struct Daemon {
     config: Config,
     /// This program's path, read once at startup: after an update replaces
@@ -110,6 +122,7 @@ pub struct Daemon {
     restarts: usize,
     restart_at: Option<(Instant, u16, Option<u16>)>,
     power: Vec<Child>,
+    dying: Vec<Dying>,
     staged_wallpaper: Option<PathBuf>,
     wallpaper_gen: u64,
     staged_avatars: Vec<(String, Option<PathBuf>)>,
@@ -151,6 +164,7 @@ impl Daemon {
             restarts: 0,
             restart_at: None,
             power: Vec::new(),
+            dying: Vec::new(),
             staged_wallpaper: None,
             wallpaper_gen: 0,
             staged_avatars: Vec::new(),
@@ -438,7 +452,10 @@ impl Daemon {
         if let Some(mut greeter) = self.greeter.take() {
             let _ = wire::send(&mut greeter.worker, &["stop"]);
             drop(greeter.worker);
-            let _ = greeter.child.wait();
+            if !wait_bounded(&mut greeter.child, &greeter.exit, GREETER_STOP_TIMEOUT) {
+                let _ = greeter.child.kill();
+                let _ = wait_bounded(&mut greeter.child, &greeter.exit, Duration::from_secs(1));
+            }
             let _ = session::release_tty(&tty(greeter.vt));
         }
         self.remove_staged_wallpaper();
@@ -535,7 +552,14 @@ impl Daemon {
         if let Some(mut login) = self.login.take() {
             let _ = wire::send(&mut login.stream, &["cancel"]);
             drop(login.stream);
-            let _ = login.child.wait();
+            if matches!(login.child.try_wait(), Ok(None)) {
+                self.dying.push(Dying {
+                    child: login.child,
+                    exit: login.exit,
+                    kill_at: Instant::now() + CANCEL_KILL_DELAY,
+                    killed: false,
+                });
+            }
         }
     }
 
@@ -1017,6 +1041,7 @@ impl Daemon {
         if let Some(vt) = greeter_vt {
             let back_to = self.greeter.as_ref().and_then(|g| g.back_to);
             self.cancel_login();
+            self.cancel_fingerprint();
             if let Some(greeter) = self.greeter.take() {
                 let _ = session::release_tty(&tty(greeter.vt));
             }
@@ -1059,6 +1084,18 @@ impl Daemon {
         }
         self.power
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        let now = Instant::now();
+        self.dying.retain_mut(|dying| {
+            if !matches!(dying.child.try_wait(), Ok(None)) {
+                return false;
+            }
+            if !dying.killed && now >= dying.kill_at {
+                let _ = dying.child.kill();
+                dying.killed = true;
+                return matches!(dying.child.try_wait(), Ok(None));
+            }
+            true
+        });
     }
 
     pub fn run(mut self) -> io::Result<()> {
@@ -1066,9 +1103,20 @@ impl Daemon {
             self.start_greeter(self.config.vt, None)?;
         }
         loop {
-            let timeout = self
+            let now = Instant::now();
+            let restart_wait = self
                 .restart_at
-                .map(|(at, _, _)| at.saturating_duration_since(Instant::now()));
+                .map(|(at, _, _)| at.saturating_duration_since(now));
+            let dying_wait = self
+                .dying
+                .iter()
+                .filter(|d| !d.killed)
+                .map(|d| d.kill_at.saturating_duration_since(now))
+                .min();
+            let timeout = match (restart_wait, dying_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let mut fds = vec![PollFd::readable(self.listener.as_fd())];
             let mut kinds = vec![0usize];
             if let Some(greeter) = &self.greeter {
@@ -1095,13 +1143,23 @@ impl Daemon {
                 fds.push(PollFd::readable(running.exit.as_fd()));
                 kinds.push(1);
             }
+            for dying in &self.dying {
+                if fds.len() < crystal_sys::poll::MAX_FDS {
+                    fds.push(PollFd::readable(dying.exit.as_fd()));
+                    kinds.push(1);
+                }
+            }
             for exit in self.reads.stuck.fds() {
-                fds.push(PollFd::readable(exit));
-                kinds.push(1);
+                if fds.len() < crystal_sys::poll::MAX_FDS {
+                    fds.push(PollFd::readable(exit));
+                    kinds.push(1);
+                }
             }
             for client in &self.controls {
-                fds.push(PollFd::readable(client.stream.as_fd()));
-                kinds.push(4);
+                if fds.len() < crystal_sys::poll::MAX_FDS {
+                    fds.push(PollFd::readable(client.stream.as_fd()));
+                    kinds.push(4);
+                }
             }
             crystal_sys::poll::wait(&mut fds, timeout)?;
             let ready: Vec<usize> = fds
@@ -1166,7 +1224,12 @@ impl Daemon {
                     self.control_message(uid, &message);
                 }
             }
-            if ready.contains(&1) {
+            if ready.contains(&1)
+                || self
+                    .dying
+                    .iter()
+                    .any(|d| !d.killed && Instant::now() >= d.kill_at)
+            {
                 self.reap();
             }
         }
@@ -1319,17 +1382,36 @@ fn greeter_config_for_user(
     cfg
 }
 
-/// Atomically writes `config` to `greeter`'s `~/.config/crystal/config.json`,
-/// setting ownership before rename so `crystal-comp`'s watcher never sees a
-/// root-only file.
+/// Waits for `child` to exit up to `timeout`, returning whether it was reaped.
+fn wait_bounded(child: &mut Child, exit: &OwnedFd, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let mut fds = [PollFd::readable(exit.as_fd())];
+        if crystal_sys::poll::wait(&mut fds, Some(remaining)).is_err() {
+            return !matches!(child.try_wait(), Ok(None));
+        }
+    }
+}
+
+/// Atomically stages `config` under root-owned `/run/crystal-greeter/config/crystal/config.json`
+/// (matched by `XDG_CONFIG_HOME` in the greeter worker), setting `greeter` ownership and mode
+/// `0600` before rename so `crystal-comp` can read it without the daemon ever writing into
+/// `greeter`'s home directory.
 fn write_greeter_config(greeter: &User, config: &crystal_config::Config) {
-    let dot_config = greeter.home.join(".config");
-    let dir = dot_config.join("crystal");
+    let config_home = Path::new(config::GREETER_CONFIG_HOME);
+    let dir = config_home.join("crystal");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    for folder in [&dot_config, &dir] {
-        let _ = crystal_sys::fs::chown(folder, greeter.uid, greeter.gid);
+    for folder in [config_home, &dir] {
+        let _ = crystal_sys::fs::set_mode(folder, 0o755);
     }
     let Ok(bytes) = config.to_pretty_json() else {
         return;
@@ -1340,9 +1422,10 @@ fn write_greeter_config(greeter: &User, config: &crystal_config::Config) {
         let _ = std::fs::remove_file(&temp);
         return;
     }
-    let _ = crystal_sys::fs::chown(&temp, greeter.uid, greeter.gid);
-    let _ = crystal_sys::fs::set_mode(&temp, 0o644);
-    if std::fs::rename(&temp, &path).is_err() {
+    if crystal_sys::fs::chown(&temp, greeter.uid, greeter.gid).is_err()
+        || crystal_sys::fs::set_mode(&temp, 0o600).is_err()
+        || std::fs::rename(&temp, &path).is_err()
+    {
         let _ = std::fs::remove_file(&temp);
     }
 }

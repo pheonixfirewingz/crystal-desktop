@@ -1241,6 +1241,7 @@ pub mod signal {
                     }
                     Ok(_) => return Ok(None),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error),
                 }
             }
@@ -1309,11 +1310,15 @@ pub mod watch {
         /// Drains pending events and reports whether any arrived.
         pub fn changed(&mut self) -> io::Result<bool> {
             let mut buffer = [0u8; 4096];
-            match self.file.read(&mut buffer) {
-                Ok(0) => Ok(false),
-                Ok(_) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-                Err(error) => Err(error),
+            let mut any = false;
+            loop {
+                match self.file.read(&mut buffer) {
+                    Ok(0) => return Ok(any),
+                    Ok(_) => any = true,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(any),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
@@ -1326,16 +1331,118 @@ pub mod uevent {
     use std::io::{self, Read};
     use std::os::fd::FromRawFd;
 
-    /// Nonblocking `NETLINK_KOBJECT_UEVENT` socket subscribed to the kernel's
-    /// uevent broadcast group.
+    /// Nonblocking `NETLINK_KOBJECT_UEVENT` socket subscribed to either the
+    /// kernel's raw uevent broadcast group (group 1) or udev's filtered group
+    /// (group 2, with an in-kernel BPF filter for one subsystem).
     pub struct UeventSocket {
         file: File,
+        subsystem: Option<String>,
     }
 
     impl std::os::fd::AsFd for UeventSocket {
         fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
             self.file.as_fd()
         }
+    }
+
+    /// MurmurHash2 (seed 0) matching systemd/libudev's `util_string_hash32`
+    /// stored in `udev_monitor_netlink_header.filter_subsystem_hash`.
+    fn udev_string_hash32(bytes: &[u8]) -> u32 {
+        const M: u32 = 0x5bd1_e995;
+        let mut h = bytes.len() as u32;
+        let mut chunks = bytes.chunks_exact(4);
+        for chunk in chunks.by_ref() {
+            let mut k = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            k = k.wrapping_mul(M);
+            k ^= k >> 24;
+            k = k.wrapping_mul(M);
+            h = h.wrapping_mul(M);
+            h ^= k;
+        }
+        let rem = chunks.remainder();
+        if rem.len() == 3 {
+            h ^= u32::from(rem[2]) << 16;
+        }
+        if rem.len() >= 2 {
+            h ^= u32::from(rem[1]) << 8;
+        }
+        if !rem.is_empty() {
+            h ^= u32::from(rem[0]);
+            h = h.wrapping_mul(M);
+        }
+        h ^= h >> 13;
+        h = h.wrapping_mul(M);
+        h ^= h >> 15;
+        h
+    }
+
+    /// Classic BPF filter accepting only `libudev` netlink datagrams whose
+    /// `filter_subsystem_hash` (offset 24, big-endian) matches `subsystem`.
+    fn udev_subsystem_filter(subsystem: &str) -> [ffi::SockFilter; 8] {
+        const LD_W_ABS: u16 = 0x20;
+        const LD_W_LEN: u16 = 0x80;
+        const JMP_JEQ_K: u16 = 0x15;
+        const JMP_JGE_K: u16 = 0x35;
+        const RET_K: u16 = 0x06;
+        let hash = udev_string_hash32(subsystem.as_bytes());
+        [
+            // [0] A = len
+            ffi::SockFilter {
+                code: LD_W_LEN,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            // [1] if len >= 40 continue ([2]), else drop ([7])
+            ffi::SockFilter {
+                code: JMP_JGE_K,
+                jt: 0,
+                jf: 5,
+                k: 40,
+            },
+            // [2] A = magic (big-endian u32 at offset 8)
+            ffi::SockFilter {
+                code: LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 8,
+            },
+            // [3] if magic == 0xfeedcafe continue ([4]), else drop ([7])
+            ffi::SockFilter {
+                code: JMP_JEQ_K,
+                jt: 0,
+                jf: 3,
+                k: 0xfeed_cafe,
+            },
+            // [4] A = filter_subsystem_hash (big-endian u32 at offset 24)
+            ffi::SockFilter {
+                code: LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 24,
+            },
+            // [5] if hash == target accept ([6]), else drop ([7])
+            ffi::SockFilter {
+                code: JMP_JEQ_K,
+                jt: 0,
+                jf: 1,
+                k: hash,
+            },
+            // [6] accept full packet
+            ffi::SockFilter {
+                code: RET_K,
+                jt: 0,
+                jf: 0,
+                k: u32::MAX,
+            },
+            // [7] drop
+            ffi::SockFilter {
+                code: RET_K,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+        ]
     }
 
     impl UeventSocket {
@@ -1358,7 +1465,55 @@ pub mod uevent {
             };
             // SAFETY: address is a live sockaddr_nl of the length passed.
             unsafe { ffi::bind(fd, &address, std::mem::size_of::<ffi::SockaddrNl>() as u32) }?;
-            Ok(Self { file })
+            Ok(Self {
+                file,
+                subsystem: None,
+            })
+        }
+
+        /// Opens a nonblocking udev uevent socket filtered in the kernel to
+        /// `subsystem` (e.g. `"usb"`), so chatty unrelated subsystems such as
+        /// `power_supply` never wake the caller.
+        pub fn open_subsystem(subsystem: &str) -> io::Result<Self> {
+            // SAFETY: socket has no pointer arguments and returns a new fd.
+            let fd = unsafe {
+                ffi::socket(
+                    ffi::AF_NETLINK,
+                    ffi::SOCK_DGRAM | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
+                    ffi::NETLINK_KOBJECT_UEVENT,
+                )
+            }?;
+            // SAFETY: fd is uniquely owned after a successful socket call.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let program = udev_subsystem_filter(subsystem);
+            let filter = ffi::SockFprog {
+                len: program.len() as u16,
+                filter: program.as_ptr(),
+            };
+            // Attach the BPF filter before binding so no unfiltered packets
+            // enter the receive queue.
+            // SAFETY: `filter` points at `program`, which outlives the call.
+            unsafe {
+                ffi::setsockopt(
+                    fd,
+                    ffi::SOL_SOCKET,
+                    ffi::SO_ATTACH_FILTER,
+                    (&raw const filter).cast(),
+                    std::mem::size_of_val(&filter) as u32,
+                )
+            }?;
+            let address = ffi::SockaddrNl {
+                family: ffi::AF_NETLINK as u16,
+                pad: 0,
+                pid: 0,
+                groups: 2,
+            };
+            // SAFETY: address is a live sockaddr_nl of the length passed.
+            unsafe { ffi::bind(fd, &address, std::mem::size_of::<ffi::SockaddrNl>() as u32) }?;
+            Ok(Self {
+                file,
+                subsystem: Some(subsystem.to_owned()),
+            })
         }
 
         /// Reads one pending uevent; `None` once the socket is drained.
@@ -1369,7 +1524,13 @@ pub mod uevent {
                 match self.file.read(&mut buffer) {
                     Ok(0) => return Ok(None),
                     Ok(length) => {
-                        if let Some(event) = crate::uevent::parse(&buffer[..length]) {
+                        let parsed = if let Some(want) = &self.subsystem {
+                            crate::uevent::parse_udev(&buffer[..length])
+                                .filter(|event| event.subsystem == *want)
+                        } else {
+                            crate::uevent::parse(&buffer[..length])
+                        };
+                        if let Some(event) = parsed {
                             return Ok(Some(event));
                         }
                     }
@@ -1688,6 +1849,13 @@ mod tests {
         assert!(!watcher.changed().unwrap());
         std::fs::write(directory.join("config.json"), b"{}").unwrap();
         assert!(watcher.changed().unwrap());
+        // A burst exceeding 4 KiB of inotify events must drain completely in one call.
+        for i in 0..150 {
+            let file = directory.join(format!("burst-event-file-name-{i:04}.txt"));
+            std::fs::write(&file, b"x").unwrap();
+        }
+        assert!(watcher.changed().unwrap());
+        assert!(!watcher.changed().unwrap());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -1696,6 +1864,8 @@ mod tests {
         let mut socket = uevent::UeventSocket::open().unwrap();
         // Nothing is pending in a quiet test run; the read must not block.
         while socket.read().unwrap().is_some() {}
+        let mut usb = uevent::UeventSocket::open_subsystem("usb").unwrap();
+        while usb.read().unwrap().is_some() {}
     }
 
     #[test]

@@ -291,7 +291,9 @@ const SOURCE_MEDIA: u32 = 16;
 const SOURCE_TODAY: u32 = 17;
 const SOURCE_CHILD: u32 = 100;
 /// Children whose exit wakes the shell; more are reaped on the minute.
-const MAX_WATCHED_CHILDREN: usize = 16;
+/// Kept at 12 so the shell's fixed sources (17) plus watched children stay
+/// within `MAX_FDS - 3 = 29`.
+const MAX_WATCHED_CHILDREN: usize = 12;
 
 /// Window layout mode (`crystal_shell_v1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2713,6 +2715,9 @@ impl Shell {
                         vec![WireArg::Uint(id)],
                     );
                 }
+                portal::PortalEvent::ReapChild(child) => {
+                    self.track(Ok(child), "portal");
+                }
             }
         }
     }
@@ -3186,8 +3191,23 @@ impl Shell {
         if fresh == self.apps {
             return;
         }
+        let old_icons: HashMap<&str, Option<&str>> = self
+            .apps
+            .iter()
+            .map(|app| (app.id.as_str(), app.icon.as_deref()))
+            .collect();
+        let new_icons: HashMap<&str, Option<&str>> = fresh
+            .iter()
+            .map(|app| (app.id.as_str(), app.icon.as_deref()))
+            .collect();
+        self.logos.retain(|key, logo| {
+            match (old_icons.get(key.as_str()), new_icons.get(key.as_str())) {
+                (Some(old), Some(new)) => old == new,
+                (None, None) => logo.is_some(),
+                _ => false,
+            }
+        });
         self.apps = fresh;
-        self.logos.clear();
         self.load_pin_logos();
         let window_keys: Vec<(String, String)> = self
             .windows
@@ -4861,19 +4881,20 @@ impl App for Shell {
             }
             SOURCE_PULSE => {
                 let event = self.pulse.as_mut().map(|pulse| pulse.drain());
-                match event {
-                    Some(Ok(true)) if self.dragging_volume.is_none() => {
-                        if self.status.refresh_sink() {
-                            return Redraw::View;
-                        }
-                    }
+                let changed = match event {
+                    Some(Ok(true)) if self.dragging_volume.is_none() => self.status.refresh_sink(),
                     Some(Err(_)) => {
                         // The server went away; retry on the next minute.
                         self.pulse = None;
-                        self.status.sink = None;
-                        return Redraw::View;
+                        self.status.sink.take().is_some()
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if changed {
+                    self.invalidate_chrome(cx);
+                    if self.panel() == Some(Panel::Quick) {
+                        cx.invalidate_surface(QUICK, Redraw::View);
+                    }
                 }
                 Redraw::None
             }

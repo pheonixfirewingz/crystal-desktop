@@ -214,12 +214,12 @@ impl Drop for Keymap {
 impl Keymap {
     pub fn from_names(names: &RuleNames<'_>) -> io::Result<Self> {
         let api = api()?;
-        let ctx = new_context(api)?;
         let rules = opt_cstr(names.rules)?;
         let model = opt_cstr(names.model)?;
         let layout = opt_cstr(names.layout)?;
         let variant = opt_cstr(names.variant)?;
         let options = opt_cstr(names.options)?;
+        let ctx = new_context(api)?;
         let raw_names = XkbRuleNamesC {
             rules: rules.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             model: model.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -360,10 +360,12 @@ impl State {
     /// Applies one evdev key transition; returns `true` when modifiers,
     /// layout group, or LEDs changed.
     pub fn update_key(&mut self, evdev_key: u32, pressed: bool) -> bool {
+        let Some(keycode) = evdev_key.checked_add(EVDEV_OFFSET) else {
+            return false;
+        };
         let dir = if pressed { XKB_KEY_DOWN } else { XKB_KEY_UP };
         // SAFETY: `self.raw` is a live `xkb_state`.
-        let changed =
-            unsafe { (self.api.state_update_key)(self.raw, evdev_key + EVDEV_OFFSET, dir) };
+        let changed = unsafe { (self.api.state_update_key)(self.raw, keycode, dir) };
         changed != 0
     }
 
@@ -445,17 +447,21 @@ impl State {
     }
 
     pub fn key_sym(&self, evdev_key: u32) -> u32 {
+        let Some(keycode) = evdev_key.checked_add(EVDEV_OFFSET) else {
+            return 0;
+        };
         // SAFETY: `self.raw` is a live `xkb_state`.
-        unsafe { (self.api.state_key_get_one_sym)(self.raw, evdev_key + EVDEV_OFFSET) }
+        unsafe { (self.api.state_key_get_one_sym)(self.raw, keycode) }
     }
 
     pub fn key_utf8(&self, evdev_key: u32) -> Option<String> {
+        let keycode = evdev_key.checked_add(EVDEV_OFFSET)?;
         let mut buf = [0u8; 64];
         // SAFETY: `self.raw` is a live `xkb_state` and `buf` is writable for `buf.len()` bytes.
         let len = unsafe {
             (self.api.state_key_get_utf8)(
                 self.raw,
-                evdev_key + EVDEV_OFFSET,
+                keycode,
                 buf.as_mut_ptr().cast::<c_char>(),
                 buf.len(),
             )
@@ -620,5 +626,25 @@ mod tests {
         state.set_locked_layout(1);
         assert_eq!(state.modifiers().group, 1);
         assert_eq!(state.key_utf8(21).as_deref(), Some("z"));
+    }
+
+    #[test]
+    fn rejects_invalid_rule_names_and_overflowing_keycodes() {
+        assert!(
+            Keymap::from_names(&RuleNames {
+                layout: Some("us\0de"),
+                ..RuleNames::default()
+            })
+            .is_err()
+        );
+        let keymap = Keymap::from_names(&RuleNames {
+            layout: Some("us"),
+            ..RuleNames::default()
+        })
+        .expect("compile us");
+        let mut state = keymap.new_state().expect("state");
+        assert!(!state.update_key(u32::MAX, true));
+        assert_eq!(state.key_sym(u32::MAX), 0);
+        assert_eq!(state.key_utf8(u32::MAX), None);
     }
 }

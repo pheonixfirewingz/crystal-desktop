@@ -121,6 +121,17 @@ pub struct Tray {
     bus: Option<Bus>,
     items: Vec<TrayItem>,
     pending: HashMap<u32, Pending>,
+    /// Refcounts for targeted `NameOwnerChanged` matches (`arg0='<name>'`).
+    watched_names: HashMap<String, usize>,
+}
+
+fn name_owner_match_rule(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('\'') {
+        return None;
+    }
+    Some(format!(
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
+    ))
 }
 
 impl Tray {
@@ -129,6 +140,7 @@ impl Tray {
             bus: None,
             items: Vec::new(),
             pending: HashMap::new(),
+            watched_names: HashMap::new(),
         };
         tray.connect();
         tray
@@ -141,6 +153,7 @@ impl Tray {
             bus: None,
             items: Vec::new(),
             pending: HashMap::new(),
+            watched_names: HashMap::new(),
         }
     }
 
@@ -152,14 +165,12 @@ impl Tray {
     fn connect(&mut self) {
         self.items.clear();
         self.pending.clear();
+        self.watched_names.clear();
         self.bus = Bus::open(BusKind::Session)
             .and_then(|mut bus| {
                 bus.request_name(WATCHER_BUS, 0)?;
                 let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
                 let _ = bus.request_name(&host, 0);
-                bus.add_match(
-                    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-                )?;
                 bus.add_match(&format!("type='signal',interface='{ITEM_IFACE}'"))?;
                 bus.add_match(&format!(
                     "type='signal',interface='{PROPERTIES_IFACE}',member='PropertiesChanged',arg0='{ITEM_IFACE}'"
@@ -174,6 +185,48 @@ impl Tray {
             })
             .map_err(|error| eprintln!("crystal-shell: tray bus unavailable: {error}"))
             .ok();
+    }
+
+    fn watch_name(&mut self, name: &str) {
+        let Some(rule) = name_owner_match_rule(name) else {
+            return;
+        };
+        let count = self.watched_names.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 1
+            && let Some(bus) = &mut self.bus
+        {
+            let _ = bus.add_match(&rule);
+        }
+    }
+
+    fn unwatch_name(&mut self, name: &str) {
+        let Some(count) = self.watched_names.get_mut(name) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.watched_names.remove(name);
+            if let Some(rule) = name_owner_match_rule(name)
+                && let Some(bus) = &mut self.bus
+            {
+                let _ = bus.remove_match(&rule);
+            }
+        }
+    }
+
+    fn watch_item_names(&mut self, bus_name: &str, owner: &str) {
+        self.watch_name(bus_name);
+        if owner != bus_name {
+            self.watch_name(owner);
+        }
+    }
+
+    fn unwatch_item_names(&mut self, bus_name: &str, owner: &str) {
+        self.unwatch_name(bus_name);
+        if owner != bus_name {
+            self.unwatch_name(owner);
+        }
     }
 
     /// Reconnects after the session bus went away (called once a minute).
@@ -207,6 +260,7 @@ impl Tray {
                     update.changed = !self.items.is_empty();
                     self.items.clear();
                     self.pending.clear();
+                    self.watched_names.clear();
                     return update;
                 }
             }
@@ -377,6 +431,7 @@ impl Tray {
                         menu_path: None,
                         logo: None,
                     });
+                    self.watch_item_names(&bus_name, &message.sender);
                     update.changed = true;
                 }
                 if let Some(bus) = &mut self.bus {
@@ -479,14 +534,15 @@ impl Tray {
                 self.items.retain(|item| {
                     let gone = item.bus_name == name || item.owner == name;
                     if gone {
-                        removed.push(item.key.clone());
+                        removed.push((item.key.clone(), item.bus_name.clone(), item.owner.clone()));
                     }
                     !gone
                 });
                 if !removed.is_empty() {
                     update.changed = true;
-                    if let Some(bus) = &mut self.bus {
-                        for key in removed {
+                    for (key, bus_name, owner) in removed {
+                        self.unwatch_item_names(&bus_name, &owner);
+                        if let Some(bus) = &mut self.bus {
                             let _ = bus.signal(
                                 WATCHER_PATH,
                                 WATCHER_IFACE,
@@ -602,6 +658,14 @@ fn resolve_registration(service: &str, sender: &str) -> (String, String) {
     }
 }
 
+fn logos_equal(a: Option<&AppLogo>, b: Option<&AppLogo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.width == b.width && a.height == b.height && a.pixels == b.pixels,
+        _ => false,
+    }
+}
+
 /// Updates `item` from a `Properties.GetAll` `a{sv}` reply; returns whether
 /// anything visible changed.
 fn apply_item_properties(item: &mut TrayItem, props: &Value) -> bool {
@@ -609,8 +673,8 @@ fn apply_item_properties(item: &mut TrayItem, props: &Value) -> bool {
     let prev_title = item.title.clone();
     let prev_id = item.id.clone();
     let prev_icon_name = item.icon_name.clone();
+    let prev_icon_theme_path = item.icon_theme_path.clone();
     let prev_attention_icon = item.attention_icon_name.clone();
-    let prev_had_logo = item.logo.is_some();
 
     if let Some(id) = props.get("Id").and_then(Value::as_str) {
         item.id = id.to_owned();
@@ -637,31 +701,55 @@ fn apply_item_properties(item: &mut TrayItem, props: &Value) -> bool {
         item.menu_path = (!menu.is_empty() && menu != "/").then(|| menu.to_owned());
     }
 
-    let theme_path = (!item.icon_theme_path.is_empty()).then_some(item.icon_theme_path.as_str());
-    let mut logo = None;
-    if item.status == ItemStatus::NeedsAttention {
-        if !item.attention_icon_name.is_empty() {
-            logo = appicon::load_with_theme_path(&item.attention_icon_name, theme_path);
+    let icon_props_changed = item.status != prev_status
+        || item.id != prev_id
+        || item.icon_name != prev_icon_name
+        || item.icon_theme_path != prev_icon_theme_path
+        || item.attention_icon_name != prev_attention_icon;
+    let has_pixmap = props
+        .get("IconPixmap")
+        .is_some_and(|v| !v.items().is_empty());
+    let has_attention_pixmap = props
+        .get("AttentionIconPixmap")
+        .is_some_and(|v| !v.items().is_empty());
+    let should_reload_logo = icon_props_changed
+        || item.logo.is_none()
+        || (item.icon_name.is_empty() && has_pixmap)
+        || (item.status == ItemStatus::NeedsAttention
+            && item.attention_icon_name.is_empty()
+            && has_attention_pixmap);
+
+    let mut logo_changed = false;
+    if should_reload_logo {
+        let theme_path =
+            (!item.icon_theme_path.is_empty()).then_some(item.icon_theme_path.as_str());
+        let mut logo = None;
+        if item.status == ItemStatus::NeedsAttention {
+            if !item.attention_icon_name.is_empty() {
+                logo = appicon::load_with_theme_path(&item.attention_icon_name, theme_path);
+            }
+            if logo.is_none()
+                && let Some(pixmaps) = props.get("AttentionIconPixmap")
+            {
+                logo = decode_pixmap_list(pixmaps);
+            }
+        }
+        if logo.is_none() && !item.icon_name.is_empty() {
+            logo = appicon::load_with_theme_path(&item.icon_name, theme_path);
         }
         if logo.is_none()
-            && let Some(pixmaps) = props.get("AttentionIconPixmap")
+            && let Some(pixmaps) = props.get("IconPixmap")
         {
             logo = decode_pixmap_list(pixmaps);
         }
+        if logo.is_none() && !item.id.is_empty() {
+            logo = appicon::load_with_theme_path(&item.id, theme_path);
+        }
+        if !logos_equal(item.logo.as_ref(), logo.as_ref()) {
+            item.logo = logo;
+            logo_changed = true;
+        }
     }
-    if logo.is_none() && !item.icon_name.is_empty() {
-        logo = appicon::load_with_theme_path(&item.icon_name, theme_path);
-    }
-    if logo.is_none()
-        && let Some(pixmaps) = props.get("IconPixmap")
-    {
-        logo = decode_pixmap_list(pixmaps);
-    }
-    if logo.is_none() && !item.id.is_empty() {
-        logo = appicon::load_with_theme_path(&item.id, theme_path);
-    }
-    let logo_changed = logo.is_some() != prev_had_logo || logo.is_some();
-    item.logo = logo;
 
     item.status != prev_status
         || item.title != prev_title
@@ -673,7 +761,7 @@ fn apply_item_properties(item: &mut TrayItem, props: &Value) -> bool {
 
 /// Decodes the best icon from an `a(iiay)` StatusNotifierItem pixmap list.
 fn decode_pixmap_list(value: &Value) -> Option<AppLogo> {
-    let mut best: Option<(u32, u32, &[Value])> = None;
+    let mut best: Option<(u32, u32, &Value)> = None;
     let mut best_score = u32::MAX;
     for entry in value.items() {
         let [w, h, data] = entry.fields() else {
@@ -694,12 +782,15 @@ fn decode_pixmap_list(value: &Value) -> Option<AppLogo> {
         };
         if score < best_score {
             best_score = score;
-            best = Some((w, h, data.items()));
+            best = Some((w, h, data));
         }
     }
-    let (w, h, items) = best?;
-    let bytes: Option<Vec<u8>> = items.iter().map(Value::as_u8).collect();
-    appicon::from_argb_be(w, h, &bytes?)
+    let (w, h, data) = best?;
+    if let Some(bytes) = data.as_byte_slice() {
+        return appicon::from_argb_be(w, h, bytes);
+    }
+    let bytes = data.as_bytes()?;
+    appicon::from_argb_be(w, h, &bytes)
 }
 
 /// Converts a `com.canonical.dbusmenu` `GetLayout` root `(ia{sv}av)` into a
@@ -933,5 +1024,43 @@ mod tests {
         let logo = decode_pixmap_list(&list).expect("decoded pixmap");
         assert_eq!((logo.width, logo.height), (1, 1));
         assert_eq!(logo.pixels.as_ref(), &[0xffff_0000]);
+    }
+
+    #[test]
+    fn unchanged_tray_properties_do_not_report_changed() {
+        let mut item = TrayItem {
+            key: ":1.42/Item".into(),
+            bus_name: ":1.42".into(),
+            owner: ":1.42".into(),
+            path: "/Item".into(),
+            id: String::new(),
+            title: String::new(),
+            status: ItemStatus::Active,
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            attention_icon_name: String::new(),
+            item_is_menu: false,
+            menu_path: None,
+            logo: None,
+        };
+        let pixmap = Value::Array {
+            item: "(iiay)".into(),
+            items: vec![Value::Struct(vec![
+                Value::I32(1),
+                Value::I32(1),
+                Value::bytes(&[0xff, 0x00, 0xff, 0x00]),
+            ])],
+        };
+        let props = Value::properties([
+            ("Id", Value::str("app")),
+            ("Title", Value::str("App")),
+            ("Status", Value::str("Active")),
+            ("IconPixmap", pixmap),
+        ]);
+        assert!(apply_item_properties(&mut item, &props));
+        let first_logo = item.logo.clone().expect("logo loaded");
+        // Re-applying identical properties must not report a change or replace the Arc.
+        assert!(!apply_item_properties(&mut item, &props));
+        assert_eq!(item.logo.as_ref(), Some(&first_logo));
     }
 }

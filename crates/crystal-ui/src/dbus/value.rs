@@ -25,6 +25,8 @@ pub enum Value {
     /// over D-Bus, so the index is all that is kept.
     Fd(u32),
     Variant(Box<Value>),
+    /// Compact representation of `ay` (avoids per-byte `Value` amplification).
+    Bytes(Vec<u8>),
     Array {
         item: String,
         items: Vec<Value>,
@@ -52,10 +54,7 @@ impl Value {
 
     /// `ay`.
     pub fn bytes(bytes: &[u8]) -> Self {
-        Self::Array {
-            item: "y".into(),
-            items: bytes.iter().map(|&byte| Self::Byte(byte)).collect(),
-        }
+        Self::Bytes(bytes.to_vec())
     }
 
     /// `a{sv}` from name and value pairs; each value is wrapped in a variant.
@@ -104,6 +103,7 @@ impl Value {
             Self::Signature(_) => out.push('g'),
             Self::Fd(_) => out.push('h'),
             Self::Variant(_) => out.push('v'),
+            Self::Bytes(_) => out.push_str("ay"),
             Self::Array { item, .. } => {
                 out.push('a');
                 out.push_str(item);
@@ -185,10 +185,19 @@ impl Value {
         }
     }
 
-    /// An `ay` as bytes.
+    /// An `ay` as owned bytes.
     pub fn as_bytes(&self) -> Option<Vec<u8>> {
         match self.unvariant() {
+            Self::Bytes(bytes) => Some(bytes.clone()),
             Self::Array { item, items } if item == "y" => items.iter().map(Value::as_u8).collect(),
+            _ => None,
+        }
+    }
+
+    /// An `ay` borrowed as a byte slice when stored compactly.
+    pub fn as_byte_slice(&self) -> Option<&[u8]> {
+        match self.unvariant() {
+            Self::Bytes(bytes) => Some(bytes),
             _ => None,
         }
     }
@@ -347,6 +356,11 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
         Value::Variant(inner) => {
             put_signature(out, &inner.signature());
             encode(inner, out);
+        }
+        Value::Bytes(bytes) => {
+            let start = array_start(out, 1);
+            out.extend_from_slice(bytes);
+            finish_array(out, start);
         }
         Value::Array { item, items } => {
             let alignment = parse_signature(item)
@@ -513,6 +527,12 @@ impl Reader<'_> {
                     return Err(invalid("D-Bus variant holds more than one type"));
                 };
                 Value::variant(self.value(inner, depth + 1)?)
+            }
+            Type::Array(item) if matches!(item.as_ref(), Type::Basic(b'y')) => {
+                let end = self.array_end(1)?;
+                let bytes = self.bytes[self.offset..end].to_vec();
+                self.offset = end;
+                Value::Bytes(bytes)
             }
             Type::Array(item) => {
                 let end = self.array_end(item.alignment())?;

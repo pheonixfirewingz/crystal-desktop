@@ -1047,7 +1047,7 @@ impl Volumes {
         let mut this = Self {
             bus: None,
             pending: None,
-            uevents: UeventSocket::open().ok(),
+            uevents: UeventSocket::open_subsystem("usb").ok(),
             job: None,
             drives: Vec::new(),
             phones: Vec::new(),

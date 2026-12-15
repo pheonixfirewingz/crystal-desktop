@@ -461,7 +461,7 @@ impl<Msg> PanelBox<Msg> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum ContainerKind {
     Row(RowProps),
     Column(ColumnProps),
@@ -599,6 +599,11 @@ pub fn natural_size<Msg: Clone>(
     measure_node(tree, root, constraints, &cx)
 }
 
+fn child_at<Msg>(tree: &Tree<Msg>, parent: usize, index: usize) -> Option<usize> {
+    tree.node(parent)
+        .and_then(|node| node.children.get(index).copied())
+}
+
 fn measure_node<Msg: Clone>(
     tree: &mut Tree<Msg>,
     idx: usize,
@@ -608,7 +613,7 @@ fn measure_node<Msg: Clone>(
     let text_scale_bits = cx.theme.text_scale().to_bits();
     let bold_text = cx.theme.bold_text();
 
-    let (layout_style, kind_clone, children) = {
+    let (layout_style, container_kind, child_count) = {
         let Some(node) = tree.node(idx) else {
             return Size::ZERO;
         };
@@ -626,73 +631,100 @@ fn measure_node<Msg: Clone>(
             tree.measure_reuses += 1;
             return cached.size;
         }
-        (node.layout, node.kind.clone(), node.children.clone())
+        let container_kind = match &node.kind {
+            NodeKind::Container(kind) => Some(*kind),
+            NodeKind::Leaf(_) => None,
+        };
+        (node.layout, container_kind, node.children.len())
     };
     tree.measure_computes += 1;
     let constraints = layout_style.refine_constraints(outer_constraints);
     let node_pad = layout_style.padding;
 
-    let size = match kind_clone {
-        NodeKind::Leaf(leaf) => {
+    let size = match container_kind {
+        None => {
+            let Some(node) = tree.node_mut(idx) else {
+                return Size::ZERO;
+            };
+            let NodeKind::Leaf(leaf) = &node.kind else {
+                return Size::ZERO;
+            };
             let inner = constraints.deflate(node_pad);
-            let mut cached_text = tree.node_mut(idx).and_then(|n| n.cached_text.take());
             let measured = leaf.measure(
                 inner,
                 cx.scale,
                 cx.breakpoint,
                 cx.text,
                 cx.theme,
-                &mut cached_text,
+                &mut node.cached_text,
             );
-            if let Some(node) = tree.node_mut(idx) {
-                node.cached_text = cached_text;
-            }
-            constraints.constrain(Size::new(
+            let size = constraints.constrain(Size::new(
                 measured.width + node_pad.horizontal(),
                 measured.height + node_pad.vertical(),
-            ))
+            ));
+            node.cached_measure = Some(CachedMeasure {
+                constraints,
+                scale: cx.scale,
+                breakpoint: cx.breakpoint,
+                text_scale_bits,
+                bold_text,
+                size,
+            });
+            return size;
         }
-        NodeKind::Container(ContainerKind::Row(props)) => {
+        Some(ContainerKind::Row(props)) => {
             let pad = combine_insets(node_pad, props.padding);
             let inner = constraints.deflate(pad);
-            let measured = measure_flex(tree, &children, Axis::Horizontal, props.gap, inner, cx);
+            let measured = measure_flex(
+                tree,
+                idx,
+                child_count,
+                Axis::Horizontal,
+                props.gap,
+                inner,
+                cx,
+            );
             constraints.constrain(Size::new(
                 measured.width + pad.horizontal(),
                 measured.height + pad.vertical(),
             ))
         }
-        NodeKind::Container(ContainerKind::Column(props)) => {
+        Some(ContainerKind::Column(props)) => {
             let pad = combine_insets(node_pad, props.padding);
             let inner = constraints.deflate(pad);
-            let measured = measure_flex(tree, &children, Axis::Vertical, props.gap, inner, cx);
+            let measured =
+                measure_flex(tree, idx, child_count, Axis::Vertical, props.gap, inner, cx);
             constraints.constrain(Size::new(
                 measured.width + pad.horizontal(),
                 measured.height + pad.vertical(),
             ))
         }
-        NodeKind::Container(ContainerKind::Grid(props)) => {
+        Some(ContainerKind::Grid(props)) => {
             let pad = combine_insets(node_pad, props.padding);
             let inner = constraints.deflate(pad);
-            let measured = measure_grid(tree, &children, props, inner, cx);
+            let measured = measure_grid(tree, idx, child_count, props, inner, cx);
             constraints.constrain(Size::new(
                 measured.width + pad.horizontal(),
                 measured.height + pad.vertical(),
             ))
         }
-        NodeKind::Container(ContainerKind::Stack(props)) => {
+        Some(ContainerKind::Stack(props)) => {
             let pad = combine_insets(node_pad, props.padding);
             let inner = constraints.deflate(pad);
             let child_c = Constraints::loose(inner.max);
             let mut max_w = 0.0f32;
             let mut max_h = 0.0f32;
-            for &child in &children {
+            for i in 0..child_count {
+                let Some(child) = child_at(tree, idx, i) else {
+                    break;
+                };
                 let s = measure_node(tree, child, child_c, cx);
                 max_w = max_w.max(s.width);
                 max_h = max_h.max(s.height);
             }
             constraints.constrain(Size::new(max_w + pad.horizontal(), max_h + pad.vertical()))
         }
-        NodeKind::Container(ContainerKind::Scroll(props)) => {
+        Some(ContainerKind::Scroll(props)) => {
             let pad = combine_insets(node_pad, props.padding);
             let inner = constraints.deflate(pad);
             let child_c = match props.axis {
@@ -706,7 +738,7 @@ fn measure_node<Msg: Clone>(
                 ),
             };
             let mut content_size = Size::ZERO;
-            if let Some(&child) = children.first() {
+            if let Some(child) = child_at(tree, idx, 0) {
                 content_size = measure_node(tree, child, child_c, cx);
             }
             let desired = Size::new(
@@ -715,11 +747,11 @@ fn measure_node<Msg: Clone>(
             );
             constraints.constrain(desired)
         }
-        NodeKind::Container(ContainerKind::Box(props)) => {
+        Some(ContainerKind::Box(props)) => {
             let pad = combine_insets(node_pad, props.padding);
             let inner = constraints.deflate(pad);
             let mut child_size = Size::ZERO;
-            if let Some(&child) = children.first() {
+            if let Some(child) = child_at(tree, idx, 0) {
                 child_size = measure_node(tree, child, inner, cx);
             }
             constraints.constrain(Size::new(
@@ -744,7 +776,8 @@ fn measure_node<Msg: Clone>(
 
 fn measure_flex<Msg: Clone>(
     tree: &mut Tree<Msg>,
-    children: &[usize],
+    parent: usize,
+    child_count: usize,
     axis: Axis,
     gap: f32,
     inner: Constraints,
@@ -753,22 +786,25 @@ fn measure_flex<Msg: Clone>(
     let mut main_sum = 0.0f32;
     let mut cross_max = 0.0f32;
     let child_max = inner.max;
-    let total_gap = if children.len() > 1 {
-        gap * (children.len() - 1) as f32
+    let total_gap = if child_count > 1 {
+        gap * (child_count - 1) as f32
     } else {
         0.0
     };
     let mut flex_total = 0.0f32;
-    let mut child_sizes = vec![Size::ZERO; children.len()];
+    let mut child_sizes = vec![Size::ZERO; child_count];
 
-    for (i, &child) in children.iter().enumerate() {
+    for (i, slot) in child_sizes.iter_mut().enumerate() {
+        let Some(child) = child_at(tree, parent, i) else {
+            break;
+        };
         let grow = tree.node(child).map_or(0.0, |n| n.layout.grow);
         if grow > 0.0 {
             flex_total += grow;
         } else {
             let c = Constraints::loose(child_max);
             let s = measure_node(tree, child, c, cx);
-            child_sizes[i] = s;
+            *slot = s;
             match axis {
                 Axis::Horizontal => {
                     main_sum += s.width;
@@ -792,7 +828,10 @@ fn measure_flex<Msg: Clone>(
         } else {
             0.0
         };
-        for (i, &child) in children.iter().enumerate() {
+        for (i, slot) in child_sizes.iter_mut().enumerate() {
+            let Some(child) = child_at(tree, parent, i) else {
+                break;
+            };
             let grow = tree.node(child).map_or(0.0, |n| n.layout.grow);
             if grow <= 0.0 {
                 continue;
@@ -815,7 +854,7 @@ fn measure_flex<Msg: Clone>(
                 }
             };
             let s = measure_node(tree, child, c, cx);
-            child_sizes[i] = s;
+            *slot = s;
             match axis {
                 Axis::Horizontal => {
                     main_sum += s.width;
@@ -851,12 +890,13 @@ fn resolve_grid_columns(columns: GridColumns, avail_width: f32, col_gap: f32) ->
 
 fn measure_grid<Msg: Clone>(
     tree: &mut Tree<Msg>,
-    children: &[usize],
+    parent: usize,
+    child_count: usize,
     props: GridProps,
     inner: Constraints,
     cx: &LayoutCx<'_>,
 ) -> Size {
-    if children.is_empty() {
+    if child_count == 0 {
         return Size::ZERO;
     }
     let cols = resolve_grid_columns(props.columns, inner.max.width, props.col_gap);
@@ -872,14 +912,17 @@ fn measure_grid<Msg: Clone>(
     let mut total_h = 0.0f32;
     let mut used_cols = 0usize;
     let mut max_col_w = 0.0f32;
-    let rows = children.len().div_ceil(cols);
+    let rows = child_count.div_ceil(cols);
     for r in 0..rows {
         let mut row_h = 0.0f32;
         for c in 0..cols {
             let idx = r * cols + c;
-            if idx >= children.len() {
+            if idx >= child_count {
                 break;
             }
+            let Some(child) = child_at(tree, parent, idx) else {
+                break;
+            };
             used_cols = used_cols.max(c + 1);
             let child_c = if col_width.is_finite() {
                 Constraints::new(
@@ -889,7 +932,7 @@ fn measure_grid<Msg: Clone>(
             } else {
                 Constraints::loose(inner.max)
             };
-            let s = measure_node(tree, children[idx], child_c, cx);
+            let s = measure_node(tree, child, child_c, cx);
             max_col_w = max_col_w.max(s.width);
             row_h = row_h.max(s.height);
         }
@@ -907,7 +950,7 @@ fn measure_grid<Msg: Clone>(
 }
 
 fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &LayoutCx<'_>) {
-    let (needs_arrange, prev_bounds, kind_clone, children, layout_pad) = {
+    let (prev_bounds, container_kind, child_count, layout_pad) = {
         let Some(node) = tree.node(idx) else {
             return;
         };
@@ -918,17 +961,17 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         if !dirty && !rect_changed {
             return;
         }
+        let container_kind = match &node.kind {
+            NodeKind::Container(kind) => Some(*kind),
+            NodeKind::Leaf(_) => None,
+        };
         (
-            true,
             node.paint_bounds(),
-            node.kind.clone(),
-            node.children.clone(),
+            container_kind,
+            node.children.len(),
             node.layout.padding,
         )
     };
-    if !needs_arrange {
-        return;
-    }
 
     let rect_changed = {
         let node = tree.node_mut(idx).expect("arranged node exists");
@@ -950,13 +993,14 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
         }
     }
 
-    match kind_clone {
-        NodeKind::Leaf(_) => {}
-        NodeKind::Container(ContainerKind::Row(props)) => {
+    match container_kind {
+        None => {}
+        Some(ContainerKind::Row(props)) => {
             let content = rect.inset(combine_insets(layout_pad, props.padding));
             arrange_flex(
                 tree,
-                &children,
+                idx,
+                child_count,
                 content,
                 Axis::Horizontal,
                 props.gap,
@@ -965,11 +1009,12 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 cx,
             );
         }
-        NodeKind::Container(ContainerKind::Column(props)) => {
+        Some(ContainerKind::Column(props)) => {
             let content = rect.inset(combine_insets(layout_pad, props.padding));
             arrange_flex(
                 tree,
-                &children,
+                idx,
+                child_count,
                 content,
                 Axis::Vertical,
                 props.gap,
@@ -978,13 +1023,16 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 cx,
             );
         }
-        NodeKind::Container(ContainerKind::Grid(props)) => {
+        Some(ContainerKind::Grid(props)) => {
             let content = rect.inset(combine_insets(layout_pad, props.padding));
-            arrange_grid(tree, &children, content, props, cx);
+            arrange_grid(tree, idx, child_count, content, props, cx);
         }
-        NodeKind::Container(ContainerKind::Stack(props)) => {
+        Some(ContainerKind::Stack(props)) => {
             let content = rect.inset(combine_insets(layout_pad, props.padding));
-            for &child in &children {
+            for i in 0..child_count {
+                let Some(child) = child_at(tree, idx, i) else {
+                    break;
+                };
                 let child_size = measure_node(tree, child, Constraints::loose(content.size()), cx);
                 let child_style = tree.node(child).map(|node| node.layout).unwrap_or_default();
                 let bounds = if let Some(pos) = child_style.stack_position {
@@ -1004,10 +1052,10 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 arrange_node(tree, child, bounds, cx);
             }
         }
-        NodeKind::Container(ContainerKind::Scroll(props)) => {
+        Some(ContainerKind::Scroll(props)) => {
             let pad = combine_insets(layout_pad, props.padding);
             let viewport = rect.inset(pad);
-            if let Some(&child) = children.first() {
+            if let Some(child) = child_at(tree, idx, 0) {
                 let child_c = match props.axis {
                     Axis::Vertical => Constraints::new(
                         Size::new(viewport.width, 0.0),
@@ -1058,9 +1106,9 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
                 arrange_node(tree, child, child_rect, cx);
             }
         }
-        NodeKind::Container(ContainerKind::Box(props)) => {
+        Some(ContainerKind::Box(props)) => {
             let content = rect.inset(combine_insets(layout_pad, props.padding));
-            if let Some(&child) = children.first() {
+            if let Some(child) = child_at(tree, idx, 0) {
                 measure_node(tree, child, Constraints::tight(content.size()), cx);
                 arrange_node(tree, child, content, cx);
             }
@@ -1074,7 +1122,8 @@ fn arrange_node<Msg: Clone>(tree: &mut Tree<Msg>, idx: usize, rect: Rect, cx: &L
 )]
 fn arrange_flex<Msg: Clone>(
     tree: &mut Tree<Msg>,
-    children: &[usize],
+    parent: usize,
+    child_count: usize,
     content: Rect,
     axis: Axis,
     gap: f32,
@@ -1082,7 +1131,7 @@ fn arrange_flex<Msg: Clone>(
     justify: Justify,
     cx: &LayoutCx<'_>,
 ) {
-    if children.is_empty() {
+    if child_count == 0 {
         return;
     }
     let avail_main = match axis {
@@ -1093,14 +1142,17 @@ fn arrange_flex<Msg: Clone>(
         Axis::Horizontal => content.height,
         Axis::Vertical => content.width,
     };
-    let total_gap = gap * (children.len() - 1) as f32;
+    let total_gap = gap * (child_count - 1) as f32;
 
     let mut fixed_main = 0.0f32;
     let mut flex_total = 0.0f32;
-    let mut sizes = vec![Size::ZERO; children.len()];
-    let mut grows = vec![0.0f32; children.len()];
+    let mut sizes = vec![Size::ZERO; child_count];
+    let mut grows = vec![0.0f32; child_count];
 
-    for (i, &child) in children.iter().enumerate() {
+    for i in 0..child_count {
+        let Some(child) = child_at(tree, parent, i) else {
+            break;
+        };
         let grow = tree.node(child).map_or(0.0, |n| n.layout.grow);
         grows[i] = grow;
         if grow > 0.0 {
@@ -1123,10 +1175,13 @@ fn arrange_flex<Msg: Clone>(
 
     if flex_total > 0.0 {
         let remaining = (avail_main - fixed_main - total_gap).max(0.0);
-        for (i, &child) in children.iter().enumerate() {
+        for i in 0..child_count {
             if grows[i] <= 0.0 {
                 continue;
             }
+            let Some(child) = child_at(tree, parent, i) else {
+                break;
+            };
             let share = remaining * (grows[i] / flex_total);
             let child_align = tree
                 .node(child)
@@ -1169,13 +1224,13 @@ fn arrange_flex<Msg: Clone>(
         .sum::<f32>()
         + total_gap;
     let free = (avail_main - used_main).max(0.0);
-    let n = children.len() as f32;
+    let n = child_count as f32;
     let (mut cursor_main, extra_gap) = match justify {
         Justify::Start => (0.0, gap),
         Justify::Center => (free * 0.5, gap),
         Justify::End => (free, gap),
         Justify::SpaceBetween => {
-            if children.len() > 1 {
+            if child_count > 1 {
                 (0.0, gap + free / (n - 1.0))
             } else {
                 (0.0, gap)
@@ -1191,8 +1246,10 @@ fn arrange_flex<Msg: Clone>(
         }
     };
 
-    for (i, &child) in children.iter().enumerate() {
-        let s = sizes[i];
+    for (i, &s) in sizes.iter().enumerate() {
+        let Some(child) = child_at(tree, parent, i) else {
+            break;
+        };
         let child_align = tree
             .node(child)
             .and_then(|n| n.layout.align_self)
@@ -1218,18 +1275,19 @@ fn arrange_flex<Msg: Clone>(
 
 fn arrange_grid<Msg: Clone>(
     tree: &mut Tree<Msg>,
-    children: &[usize],
+    parent: usize,
+    child_count: usize,
     content: Rect,
     props: GridProps,
     cx: &LayoutCx<'_>,
 ) {
-    if children.is_empty() {
+    if child_count == 0 {
         return;
     }
     let cols = resolve_grid_columns(props.columns, content.width, props.col_gap);
     let col_width =
         ((content.width - props.col_gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(0.0);
-    let rows = children.len().div_ceil(cols);
+    let rows = child_count.div_ceil(cols);
     let mut y = content.y;
 
     for r in 0..rows {
@@ -1237,12 +1295,15 @@ fn arrange_grid<Msg: Clone>(
         let mut cell_sizes = Vec::with_capacity(cols);
         for c in 0..cols {
             let idx = r * cols + c;
-            if idx >= children.len() {
+            if idx >= child_count {
                 break;
             }
+            let Some(child) = child_at(tree, parent, idx) else {
+                break;
+            };
             let s = measure_node(
                 tree,
-                children[idx],
+                child,
                 Constraints::new(
                     Size::new(col_width, 0.0),
                     Size::new(col_width, content.height),
@@ -1250,7 +1311,7 @@ fn arrange_grid<Msg: Clone>(
                 cx,
             );
             row_height = row_height.max(s.height);
-            cell_sizes.push((children[idx], c, s));
+            cell_sizes.push((child, c, s));
         }
 
         for (child, c, s) in cell_sizes {
@@ -1328,16 +1389,24 @@ fn paint_node<Msg: Clone>(
     breakpoint: Breakpoint,
     now: Instant,
 ) {
-    let Some(node) = tree.node(idx) else {
-        return;
+    let (rect, padding, bounds, surface, theme_side, container_kind, child_count) = {
+        let Some(node) = tree.node(idx) else {
+            return;
+        };
+        let container_kind = match &node.kind {
+            NodeKind::Container(kind) => Some(*kind),
+            NodeKind::Leaf(_) => None,
+        };
+        (
+            node.cached_rect,
+            node.layout.padding,
+            node.paint_bounds(),
+            node.surface,
+            node.theme_side,
+            container_kind,
+            node.children.len(),
+        )
     };
-    let (rect, padding, bounds, surface, theme_side) = (
-        node.cached_rect,
-        node.layout.padding,
-        node.paint_bounds(),
-        node.surface,
-        node.theme_side,
-    );
     if rect.is_empty() || bounds.is_empty() {
         return;
     }
@@ -1354,15 +1423,11 @@ fn paint_node<Msg: Clone>(
     } else {
         theme
     };
-    // Cloned only for nodes the damage reaches: most of a tree lies outside
-    // a small repaint, and a leaf may hold a whole document's text.
-    let (kind_clone, state, children) =
-        (node.kind.clone(), node.state.clone(), node.children.clone());
 
     canvas.set_clip(clip_px);
     let rect_px = scale.to_physical_rect(rect);
-    let surface_radii = match &kind_clone {
-        NodeKind::Container(ContainerKind::Box(props)) => props.radii,
+    let surface_radii = match container_kind {
+        Some(ContainerKind::Box(props)) => props.radii,
         _ => Radii::ZERO,
     };
     surface.paint_surface(
@@ -1372,27 +1437,27 @@ fn paint_node<Msg: Clone>(
         theme.tokens(),
     );
 
-    match kind_clone {
-        NodeKind::Leaf(leaf) => {
-            let mut cached_text = tree.node_mut(idx).and_then(|n| n.cached_text.take());
-            // A leaf's padding is space around it, not part of what it paints.
-            leaf.paint(
-                canvas,
-                rect.inset(padding),
-                scale,
-                breakpoint,
-                &state,
-                theme,
-                text,
-                icons,
-                &mut cached_text,
-                now,
-            );
-            if let Some(node) = tree.node_mut(idx) {
-                node.cached_text = cached_text;
+    match container_kind {
+        None => {
+            if let Some(node) = tree.node_mut(idx)
+                && let NodeKind::Leaf(leaf) = &node.kind
+            {
+                // A leaf's padding is space around it, not part of what it paints.
+                leaf.paint(
+                    canvas,
+                    rect.inset(padding),
+                    scale,
+                    breakpoint,
+                    &node.state,
+                    theme,
+                    text,
+                    icons,
+                    &mut node.cached_text,
+                    now,
+                );
             }
         }
-        NodeKind::Container(ContainerKind::Box(props)) => {
+        Some(ContainerKind::Box(props)) => {
             let radii_px = props.radii.to_physical(scale);
             if let Some(bg) = props.background {
                 canvas.rounded_fill_corners(rect_px, radii_px, theme.color(bg));
@@ -1400,7 +1465,9 @@ fn paint_node<Msg: Clone>(
             if let Some(border) = props.border {
                 canvas.inner_stroke(rect_px, radii_px, InnerStroke::Full, theme.color(border));
             }
-            if let Some(style) = props.press {
+            if let Some(style) = props.press
+                && let Some(node) = tree.node(idx)
+            {
                 paint_press(
                     canvas,
                     rect_px,
@@ -1408,7 +1475,7 @@ fn paint_node<Msg: Clone>(
                     scale,
                     style,
                     props.selected,
-                    &state,
+                    &node.state,
                     theme,
                 );
             }
@@ -1422,32 +1489,50 @@ fn paint_node<Msg: Clone>(
                 Some(clip_px)
             };
             if let Some(child_clip) = child_clip {
-                for child in children {
+                for i in 0..child_count {
+                    let Some(child) = child_at(tree, idx, i) else {
+                        break;
+                    };
                     paint_node(
                         tree, child, canvas, child_clip, theme, text, icons, scale, breakpoint, now,
                     );
                 }
             }
-            if props.press.is_some() && state.focus_visible {
+            if props.press.is_some() && tree.node(idx).is_some_and(|n| n.state.focus_visible) {
                 canvas.set_clip(clip_px);
                 crate::event::draw_focus_ring(canvas, rect, props.radii, scale, theme.tokens());
             }
         }
-        NodeKind::Container(ContainerKind::Scroll(props)) => {
+        Some(ContainerKind::Scroll(props)) => {
             let Some(child_clip) = rect_px.intersect(clip_px) else {
                 return;
             };
-            for child in children {
+            for i in 0..child_count {
+                let Some(child) = child_at(tree, idx, i) else {
+                    break;
+                };
                 paint_node(
                     tree, child, canvas, child_clip, theme, text, icons, scale, breakpoint, now,
                 );
             }
-            paint_scrollbar(
-                canvas, child_clip, rect, props.axis, &state, theme, scale, now,
-            );
+            if let Some(node) = tree.node(idx) {
+                paint_scrollbar(
+                    canvas,
+                    child_clip,
+                    rect,
+                    props.axis,
+                    &node.state,
+                    theme,
+                    scale,
+                    now,
+                );
+            }
         }
-        NodeKind::Container(_) => {
-            for child in children {
+        Some(_) => {
+            for i in 0..child_count {
+                let Some(child) = child_at(tree, idx, i) else {
+                    break;
+                };
                 paint_node(
                     tree, child, canvas, clip_px, theme, text, icons, scale, breakpoint, now,
                 );

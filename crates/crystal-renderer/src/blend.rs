@@ -256,6 +256,26 @@ pub fn over(src: u32, dst: u32) -> u32 {
     red_blue | (alpha_green << 8)
 }
 
+/// Saturates each 16-bit lane (in `0..=510`) to `0..=255`.
+#[inline(always)]
+const fn saturate_lanes(v: u32) -> u32 {
+    let overflow = v & 0x0100_0100;
+    (v | (overflow - (overflow >> 8))) & LANES
+}
+
+/// Premultiplied source-over with per-channel saturation to 255, so
+/// untrusted non-premultiplied client pixels (`RGB > A`) cannot carry
+/// across packed 16-bit lanes.
+#[inline]
+pub(crate) fn over_saturating(src: u32, dst: u32) -> u32 {
+    let inv = 255 - (src >> 24);
+    let red_blue = saturate_lanes((src & LANES) + div255_lanes((dst & LANES) * inv + HALF_LANES));
+    let alpha_green = saturate_lanes(
+        ((src >> 8) & LANES) + div255_lanes(((dst >> 8) & LANES) * inv + HALF_LANES),
+    );
+    red_blue | (alpha_green << 8)
+}
+
 /// Pixels per span class in [`over_span`] and [`window_span`].
 const SPAN_CHUNK: usize = 8;
 
@@ -310,10 +330,10 @@ pub(crate) fn window_span(destination: &mut [u32], source: &[u32]) {
             continue;
         }
         for (pixel, &source) in destination.iter_mut().zip(source) {
-            // Zero out RGB when alpha is 0 so `over(0, dst) == dst`
+            // Zero out RGB when alpha is 0 so `over_saturating(0, dst) == dst`
             // without a branch, letting the chunk auto-vectorize.
             let masked = if source >> 24 == 0 { 0 } else { source };
-            *pixel = over(masked, *pixel);
+            *pixel = over_saturating(masked, *pixel);
         }
     }
     for (pixel, &source) in destination_chunks
@@ -322,7 +342,7 @@ pub(crate) fn window_span(destination: &mut [u32], source: &[u32]) {
         .zip(source_chunks.remainder())
     {
         if source >> 24 != 0 {
-            *pixel = over(source, *pixel);
+            *pixel = over_saturating(source, *pixel);
         }
     }
 }
@@ -440,6 +460,28 @@ mod tests {
         assert!(
             (185..=190).contains(&black_on_white),
             "black-on-white midpoint={black_on_white}"
+        );
+    }
+
+    #[test]
+    fn window_span_saturates_untrusted_non_premultiplied_pixels() {
+        // Test both the 8-pixel chunked path and the remainder path.
+        let mut dst = vec![0xffff_ffff; SPAN_CHUNK + 2];
+        let mut src = vec![0x80ff_ffff; SPAN_CHUNK + 2];
+        src[0] = 0x00ff_ffff; // zero alpha must leave dst untouched
+        window_span(&mut dst, &src);
+        assert!(
+            dst.iter().all(|&p| p == 0xffff_ffff),
+            "non-premultiplied source must saturate cleanly without lane carry: {dst:08x?}"
+        );
+
+        // Single non-premultiplied channel overflowing into its neighbor lane.
+        let mut dst_blue = [0xffff_ffff; SPAN_CHUNK + 1];
+        let src_blue = [0x8000_00ff; SPAN_CHUNK + 1];
+        window_span(&mut dst_blue, &src_blue);
+        assert!(
+            dst_blue.iter().all(|&p| p == 0xff7f_7fff),
+            "blue overflow must not bleed into green: {dst_blue:08x?}"
         );
     }
 }

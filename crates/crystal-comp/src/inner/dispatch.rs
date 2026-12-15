@@ -444,6 +444,7 @@ pub(super) fn dispatch(
             }
             1 => {
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "wl_region");
                 objects.insert(
                     id,
                     Object::Region {
@@ -466,6 +467,7 @@ pub(super) fn dispatch(
                     .fds
                     .pop()
                     .ok_or_else(|| protocol_error("SHM pool missing fd"))?;
+                connection.register_interface(id, "wl_shm_pool");
                 objects.insert(
                     id,
                     Object::Pool {
@@ -508,6 +510,7 @@ pub(super) fn dispatch(
                 if bytes > pool_size || bytes > MAX_BUFFER_BYTES {
                     return Err(protocol_error("SHM buffer outside pool"));
                 }
+                connection.register_interface(id, "wl_buffer");
                 objects.insert(
                     id,
                     Object::Buffer(Buffer {
@@ -664,6 +667,7 @@ pub(super) fn dispatch(
                 }
                 frame_callbacks.push(id);
                 ensure_new_id(objects, id)?;
+                connection.register_interface(id, "wl_callback");
                 objects.insert(id, Object::Callback);
             }
             4 | 5 => {
@@ -736,6 +740,7 @@ pub(super) fn dispatch(
             }
             1 => {
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "xdg_positioner");
                 objects.insert(id, Object::XdgPositioner(PositionerState::default()));
             }
             2 => {
@@ -751,6 +756,7 @@ pub(super) fn dispatch(
                     return Err(protocol_error("surface already has a role"));
                 }
                 *role = Some(SurfaceRole::Xdg(id));
+                connection.register_interface(id, "xdg_surface");
                 objects.insert(
                     id,
                     Object::XdgSurface {
@@ -810,6 +816,7 @@ pub(super) fn dispatch(
                 *configure_serial = Some(configured);
                 *acked = false;
                 ensure_new_id(objects, id)?;
+                connection.register_interface(id, "xdg_toplevel");
                 objects.insert(
                     id,
                     Object::XdgToplevel {
@@ -847,6 +854,7 @@ pub(super) fn dispatch(
                 context.serial = context.serial.wrapping_add(1).max(1);
                 *configure_serial = Some(configured);
                 *acked = false;
+                connection.register_interface(id, "xdg_popup");
                 objects.insert(
                     id,
                     Object::XdgPopup {
@@ -1184,10 +1192,12 @@ pub(super) fn dispatch(
         Object::Seat { version } => match (message.opcode, *version) {
             (0, version) => {
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "wl_pointer");
                 objects.insert(id, Object::Pointer { version });
             }
             (1, version) => {
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "wl_keyboard");
                 objects.insert(
                     id,
                     Object::Keyboard {
@@ -1198,6 +1208,7 @@ pub(super) fn dispatch(
             }
             (2, version) => {
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "wl_touch");
                 objects.insert(id, Object::Touch { _version: version });
             }
             (3, _) => {
@@ -1286,6 +1297,7 @@ pub(super) fn dispatch(
                     return Err(protocol_error("surface already has a role"));
                 }
                 *role = Some(SurfaceRole::Subsurface(id));
+                connection.register_interface(id, "wl_subsurface");
                 objects.insert(
                     id,
                     Object::Subsurface {
@@ -1350,6 +1362,7 @@ pub(super) fn dispatch(
                 }) {
                     return Err(protocol_error("toplevel already has a decoration object"));
                 }
+                connection.register_interface(id, "zxdg_toplevel_decoration_v1");
                 objects.insert(id, Object::ToplevelDecoration { toplevel });
                 // Crystal prefers its own frame until the client asks otherwise.
                 context.server_decorated.insert(toplevel);
@@ -1399,6 +1412,7 @@ pub(super) fn dispatch(
                         "presentation feedback target is not a surface",
                     ));
                 }
+                connection.register_interface(id, "wp_presentation_feedback");
                 objects.insert(id, Object::PresentationFeedback);
                 context
                     .feedback_requests
@@ -1439,6 +1453,7 @@ pub(super) fn dispatch(
                     ));
                 }
                 context.alpha_modifiers.insert(surface, id);
+                connection.register_interface(id, "wp_alpha_modifier_surface_v1");
                 objects.insert(
                     id,
                     Object::AlphaModifierSurface {
@@ -1555,6 +1570,7 @@ pub(super) fn dispatch(
                         (id, false)
                     }
                 };
+                connection.register_interface(new_id, "xx_session_v1");
                 objects.insert(
                     new_id,
                     Object::Session {
@@ -1603,6 +1619,7 @@ pub(super) fn dispatch(
                         ));
                     }
                 };
+                connection.register_interface(new_id, "xx_toplevel_session_v1");
                 objects.insert(
                     new_id,
                     Object::ToplevelSession {
@@ -1666,6 +1683,7 @@ pub(super) fn dispatch(
                         ));
                     }
                 }
+                connection.register_interface(id, "xdg_dialog_v1");
                 objects.insert(
                     id,
                     Object::Dialog {
@@ -1707,6 +1725,7 @@ pub(super) fn dispatch(
             }
             1 => {
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "xdg_toplevel_icon_v1");
                 objects.insert(
                     id,
                     Object::ToplevelIcon {
@@ -1823,6 +1842,7 @@ pub(super) fn dispatch(
                 ) {
                     return Err(protocol_error("data source already has a toplevel drag"));
                 }
+                connection.register_interface(id, "xdg_toplevel_drag_v1");
                 objects.insert(
                     id,
                     Object::ToplevelDrag {
@@ -1898,6 +1918,7 @@ pub(super) fn dispatch(
                 }) {
                     return Err(protocol_error("surface already has a viewport"));
                 }
+                connection.register_interface(id, "wp_viewport");
                 objects.insert(
                     id,
                     Object::Viewport {
@@ -1945,6 +1966,7 @@ pub(super) fn dispatch(
             0 => {
                 let manager_version = *version;
                 let id = read_new_id(&message.body, objects)?;
+                connection.register_interface(id, "wl_data_source");
                 objects.insert(
                     id,
                     Object::DataSource {
@@ -1964,6 +1986,7 @@ pub(super) fn dispatch(
                 if !matches!(objects.get(&seat), Some(Object::Seat { .. })) {
                     return Err(protocol_error("data device seat is invalid"));
                 }
+                connection.register_interface(id, "wl_data_device");
                 objects.insert(
                     id,
                     Object::DataDevice {
@@ -2318,17 +2341,21 @@ pub(super) fn dispatch(
                     .pop()
                     .ok_or_else(|| protocol_error("data offer receive is missing fd"))?;
                 if let Some(bytes) = compositor_bytes.clone() {
-                    std::thread::spawn(move || {
-                        use std::io::Write;
-                        let mut destination = File::from(fd);
-                        let _ = destination.write_all(&bytes);
-                    });
+                    let _ = std::thread::Builder::new()
+                        .name("clipboard-send".into())
+                        .spawn(move || {
+                            use std::io::Write;
+                            let mut destination = File::from(fd);
+                            let _ = destination.write_all(&bytes);
+                        });
                 } else if let Some(text) = compositor_text.clone() {
-                    std::thread::spawn(move || {
-                        use std::io::Write;
-                        let mut destination = File::from(fd);
-                        let _ = destination.write_all(text.as_bytes());
-                    });
+                    let _ = std::thread::Builder::new()
+                        .name("clipboard-send".into())
+                        .spawn(move || {
+                            use std::io::Write;
+                            let mut destination = File::from(fd);
+                            let _ = destination.write_all(text.as_bytes());
+                        });
                 } else if *source_client != 0 {
                     context
                         .clipboard
@@ -4086,6 +4113,7 @@ fn send_dmabuf_feedback(
 /// Takes `surface` off the screen (null attach, or its role object was
 /// destroyed): its window leaves the layout and its dma-buf is retired.
 pub(super) fn unmap_surface(context: &mut ClientContext<'_>, surface: u32) {
+    context.spare_pixels.remove(&surface);
     let output = unpack_size(context.output_size.load(Ordering::Acquire));
     let now = Instant::now();
     let mut surfaces = context.shared.locked();

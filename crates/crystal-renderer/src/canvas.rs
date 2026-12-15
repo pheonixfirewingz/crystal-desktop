@@ -1,6 +1,6 @@
 //! The software canvas: clipped, damage-tracked drawing into a pixel buffer.
 
-use crate::blend::{bilinear_sample, gamma_lut, interpolate_argb, window_span};
+use crate::blend::{bilinear_mix, bilinear_sample, gamma_lut, interpolate_argb, window_span};
 use crate::coverage::{
     CornerMask, RoundedAxes, erfc_approx, rounded_coverage, rounded_distance,
     rounded_distance_corners,
@@ -224,13 +224,34 @@ impl<'a> Canvas<'a> {
         let Some(target) = rect.intersect(self.clip) else {
             return;
         };
-        let vertical = matches!(axis, Axis::Vertical);
-        let span = if vertical { rect.height } else { rect.width }.max(1);
-        for y in target.y..target.y + target.height as i32 {
-            for x in target.x..target.x + target.width as i32 {
-                let position = if vertical { y - rect.y } else { x - rect.x }.max(0) as u32;
-                let color = interpolate_argb(start, end, position.min(span - 1), span - 1);
-                self.pixels[y as usize * self.width as usize + x as usize] = color;
+        let stride = self.width as usize;
+        let x0 = target.x as usize;
+        let w = target.width as usize;
+        match axis {
+            Axis::Vertical => {
+                let maximum = rect.height.saturating_sub(1);
+                for y in target.y..target.y + target.height as i32 {
+                    let position = (y - rect.y).max(0) as u32;
+                    let color = interpolate_argb(start, end, position.min(maximum), maximum);
+                    let row = y as usize * stride;
+                    self.pixels[row + x0..row + x0 + w].fill(color);
+                }
+            }
+            Axis::Horizontal => {
+                let maximum = rect.width.saturating_sub(1);
+                let first_row = target.y as usize * stride;
+                for (dx, slot) in self.pixels[first_row + x0..first_row + x0 + w]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let position = (target.x + dx as i32 - rect.x).max(0) as u32;
+                    *slot = interpolate_argb(start, end, position.min(maximum), maximum);
+                }
+                for y in target.y + 1..target.y + target.height as i32 {
+                    let dst_start = y as usize * stride + x0;
+                    self.pixels
+                        .copy_within(first_row + x0..first_row + x0 + w, dst_start);
+                }
             }
         }
         self.push_damage(target);
@@ -299,19 +320,22 @@ impl<'a> Canvas<'a> {
     }
     pub fn shadow(&mut self, rect: Rect, radius: u32, blur: u32, offset: (i32, i32), color: u32) {
         let blur = blur.clamp(1, 64);
-        let shape = Rect {
-            x: rect.x + offset.0,
-            y: rect.y + offset.1,
-            ..rect
-        };
-        let expanded = Rect {
-            x: shape.x - blur as i32,
-            y: shape.y - blur as i32,
-            width: shape.width.saturating_add(blur * 2),
-            height: shape.height.saturating_add(blur * 2),
-        };
-        let Some(target) = expanded.intersect(self.clip) else {
+        let shape_x = i64::from(rect.x) + i64::from(offset.0);
+        let shape_y = i64::from(rect.y) + i64::from(offset.1);
+        let blur_i64 = i64::from(blur);
+        let Some(target) = intersect_i64(
+            shape_x - blur_i64,
+            shape_y - blur_i64,
+            shape_x + i64::from(rect.width) + blur_i64,
+            shape_y + i64::from(rect.height) + blur_i64,
+            self.clip,
+        ) else {
             return;
+        };
+        let shape = Rect {
+            x: shape_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            y: shape_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ..rect
         };
         let stride = self.width as usize;
         let (target_left, target_right) = (target.x, target.x + target.width as i32);
@@ -416,16 +440,29 @@ impl<'a> Canvas<'a> {
         if (color >> 24) == 0 || rect.width == 0 || rect.height == 0 {
             return;
         }
-        let w_s = rect.width as i64 + i64::from(spread) * 2;
-        let h_s = rect.height as i64 + i64::from(spread) * 2;
+        let w_s = i64::from(rect.width) + i64::from(spread) * 2;
+        let h_s = i64::from(rect.height) + i64::from(spread) * 2;
         if w_s <= 0 || h_s <= 0 {
             return;
         }
+        let shape_x = i64::from(rect.x) + i64::from(offset.0) - i64::from(spread);
+        let shape_y = i64::from(rect.y) + i64::from(offset.1) - i64::from(spread);
+        let blur = blur.clamp(1, 64);
+        let blur_i64 = i64::from(blur);
+        let Some(target) = intersect_i64(
+            shape_x - blur_i64,
+            shape_y - blur_i64,
+            shape_x + w_s + blur_i64,
+            shape_y + h_s + blur_i64,
+            self.clip,
+        ) else {
+            return;
+        };
         let shape = Rect {
-            x: rect.x + offset.0 - spread,
-            y: rect.y + offset.1 - spread,
-            width: w_s as u32,
-            height: h_s as u32,
+            x: shape_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            y: shape_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            width: w_s.min(i64::from(u32::MAX)) as u32,
+            height: h_s.min(i64::from(u32::MAX)) as u32,
         };
         let rect_radii = radii.clamp_to(rect.width as f32, rect.height as f32);
         let shape_radii = if spread < 0 {
@@ -458,17 +495,6 @@ impl<'a> Canvas<'a> {
             rect_radii
         }
         .clamp_to(shape.width as f32, shape.height as f32);
-
-        let blur = blur.clamp(1, 64);
-        let expanded = Rect {
-            x: shape.x - blur as i32,
-            y: shape.y - blur as i32,
-            width: shape.width.saturating_add(blur * 2),
-            height: shape.height.saturating_add(blur * 2),
-        };
-        let Some(target) = expanded.intersect(self.clip) else {
-            return;
-        };
 
         let sigma = blur as f32 * 0.5;
         let inv_sigma_sqrt2 = 1.0 / (sigma * std::f32::consts::SQRT_2);
@@ -503,8 +529,14 @@ impl<'a> Canvas<'a> {
         let outer = CornerMask::new(shape, shape_radii);
         let [rect_tl, rect_tr, rect_br, rect_bl] = inside.corners;
         let [shape_tl, shape_tr, shape_br, shape_bl] = outer.corners;
-        let bottom = |r: Rect| r.y + r.height as i32;
-        let right = |r: Rect| r.x + r.width as i32;
+        let bottom = |r: Rect| {
+            (i64::from(r.y) + i64::from(r.height)).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32
+        };
+        let right = |r: Rect| {
+            (i64::from(r.x) + i64::from(r.width)).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32
+        };
         let row_band = (rect.y + rect_tl.max(rect_tr)).max(shape.y + shape_tl.max(shape_tr))
             ..(bottom(rect) - rect_br.max(rect_bl)).min(bottom(shape) - shape_br.max(shape_bl));
         let column_band = (rect.x + rect_tl.max(rect_bl)).max(shape.x + shape_tl.max(shape_bl))
@@ -1211,41 +1243,116 @@ impl<'a> Canvas<'a> {
         } else {
             0.0
         };
+        let exact = step_x == 1.0 && step_y == 1.0;
+        let max_x = (source_width - 1) as i32;
+        let max_y = (source_height - 1) as i32;
+        let opaque_interior = !argb && opacity == 255;
+        let stride = self.width as usize;
+        let target_left = target.x;
+        let target_right = target.x + target.width as i32;
         for row in target.y..target.y + target.height as i32 {
             let local_y = (row - y) as f32 * step_y;
+            let fixed_y = ((local_y * 256.0) as i32).clamp(0, max_y << 8);
+            let y0 = (fixed_y >> 8) as u32;
+            let y1 = (y0 + 1).min(max_y as u32);
+            let fy = (fixed_y & 255) as u32;
+            let src_row0 = &source[(y0 * source_width) as usize..][..source_width as usize];
+            let src_row1 = &source[(y1 * source_width) as usize..][..source_width as usize];
+            let exact_row = if exact {
+                &source[local_y as usize * source_width as usize..][..source_width as usize]
+            } else {
+                src_row0
+            };
+            let sample_at = |column: i32| -> u32 {
+                let local_x = (column - x) as f32 * step_x;
+                if exact {
+                    exact_row[local_x as usize]
+                } else {
+                    let fixed_x = ((local_x * 256.0) as i32).clamp(0, max_x << 8);
+                    let x0 = (fixed_x >> 8) as usize;
+                    let x1 = (x0 + 1).min(max_x as usize);
+                    let fx = (fixed_x & 255) as u32;
+                    bilinear_mix(
+                        [src_row0[x0], src_row0[x1], src_row1[x0], src_row1[x1]],
+                        fx,
+                        fy,
+                    )
+                }
+            };
             let vertical_corner = if bottom_only {
                 row >= bottom - radius
             } else {
                 row < y + radius || row >= bottom - radius
             };
-            for column in target.x..target.x + target.width as i32 {
-                let local_x = (column - x) as f32 * step_x;
-                let mut pixel = if step_x == 1.0 && step_y == 1.0 {
-                    source[local_y as usize * source_width as usize + local_x as usize]
-                } else {
-                    bilinear_sample(source, source_width, source_height, local_x, local_y)
-                };
-                if !argb {
-                    pixel |= 0xff00_0000;
-                } else if let Some(bg) = backdrop {
-                    pixel = over(pixel, bg);
-                }
-                if opacity < 255 {
-                    pixel = scale_argb(pixel, opacity);
-                }
-                if vertical_corner && (column < x + radius || column >= right - radius) {
+            let (inner_start, inner_end) = if vertical_corner && radius > 0 {
+                let s = (x + radius).clamp(target_left, target_right);
+                let e = (right - radius).clamp(s, target_right);
+                (s, e)
+            } else {
+                (target_left, target_right)
+            };
+            let dst_row = &mut self.pixels[row as usize * stride..];
+            let draw_corner = |dst_row: &mut [u32], range: std::ops::Range<i32>| {
+                for column in range {
                     let coverage = rounded_coverage(shape, radius as u32, column, row);
                     if coverage == 0 {
                         continue;
                     }
+                    let mut pixel = sample_at(column);
+                    if !argb {
+                        pixel |= 0xff00_0000;
+                    } else if let Some(bg) = backdrop {
+                        pixel = over(pixel, bg);
+                    }
+                    if opacity < 255 {
+                        pixel = scale_argb(pixel, opacity);
+                    }
                     pixel = scale_argb(pixel, coverage);
+                    let idx = column as usize;
+                    dst_row[idx] = over(pixel, dst_row[idx]);
                 }
-                let index = row as usize * self.width as usize + column as usize;
-                self.pixels[index] = over(pixel, self.pixels[index]);
+            };
+            draw_corner(dst_row, target_left..inner_start);
+            if opaque_interior {
+                for column in inner_start..inner_end {
+                    dst_row[column as usize] = sample_at(column) | 0xff00_0000;
+                }
+            } else {
+                for column in inner_start..inner_end {
+                    let mut pixel = sample_at(column);
+                    if !argb {
+                        pixel |= 0xff00_0000;
+                    } else if let Some(bg) = backdrop {
+                        pixel = over(pixel, bg);
+                    }
+                    if opacity < 255 {
+                        pixel = scale_argb(pixel, opacity);
+                    }
+                    let idx = column as usize;
+                    dst_row[idx] = over(pixel, dst_row[idx]);
+                }
             }
+            draw_corner(dst_row, inner_end..target_right);
         }
         self.push_damage(target);
     }
+}
+
+fn intersect_i64(x0: i64, y0: i64, x1: i64, y1: i64, clip: Rect) -> Option<Rect> {
+    let cx0 = i64::from(clip.x);
+    let cy0 = i64::from(clip.y);
+    let cx1 = cx0 + i64::from(clip.width);
+    let cy1 = cy0 + i64::from(clip.height);
+    let ix0 = x0.max(cx0);
+    let iy0 = y0.max(cy0);
+    let ix1 = x1.min(cx1);
+    let iy1 = y1.min(cy1);
+    (ix1 > ix0 && iy1 > iy0).then(|| Rect {
+        x: ix0 as i32,
+        y: iy0 as i32,
+        width: (ix1 - ix0) as u32,
+        height: (iy1 - iy0) as u32,
+    })
 }
 
 #[cfg(test)]

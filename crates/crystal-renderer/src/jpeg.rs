@@ -260,6 +260,7 @@ struct Decoder<'a> {
     jfif: bool,
     orientation: u8,
     eob_run: u32,
+    planes: [Vec<u8>; 4],
     output: Vec<u32>,
     scans: usize,
 }
@@ -279,6 +280,7 @@ impl<'a> Decoder<'a> {
             jfif: false,
             orientation: 1,
             eob_run: 0,
+            planes: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             output: Vec::new(),
             scans: 0,
         }
@@ -504,6 +506,9 @@ impl<'a> Decoder<'a> {
                 .map(|x| (x * component.h / h_max) as u32)
                 .collect();
         }
+        for (plane, component) in self.planes.iter_mut().zip(&components) {
+            plane.resize(component.padded_w * 8 * component.v * 8, 0);
+        }
         self.output = vec![0xff00_0000; width * height];
         self.frame = Some(Frame {
             width,
@@ -669,7 +674,14 @@ impl<'a> Decoder<'a> {
                 }
             }
             if frame.streaming {
-                emit_row(frame, transform, &self.quant, &mut self.output, unit_y);
+                emit_row(
+                    frame,
+                    transform,
+                    &self.quant,
+                    &mut self.planes,
+                    &mut self.output,
+                    unit_y,
+                );
                 for component in &mut frame.components {
                     component.coefs.fill(0);
                 }
@@ -845,7 +857,14 @@ impl<'a> Decoder<'a> {
             return;
         };
         let transform = self.color_transform(frame);
-        emit_row(frame, transform, &self.quant, &mut self.output, row);
+        emit_row(
+            frame,
+            transform,
+            &self.quant,
+            &mut self.planes,
+            &mut self.output,
+            row,
+        );
     }
 }
 
@@ -854,6 +873,7 @@ fn emit_row(
     frame: &Frame,
     transform: ColorTransform,
     quant: &[[u16; 64]; 4],
+    planes: &mut [Vec<u8>; 4],
     output: &mut [u32],
     row: usize,
 ) {
@@ -863,44 +883,39 @@ fn emit_row(
         return;
     }
     let rows = mcu_height.min(frame.height - top);
-    // One plane per component covering this MCU row.
-    let planes: Vec<(Vec<u8>, usize)> = frame
-        .components
-        .iter()
-        .map(|component| {
-            let stride = component.padded_w * 8;
-            let mut plane = vec![0u8; stride * component.v * 8];
-            let q = &quant[component.quant];
-            for by in 0..component.v {
-                let stored = if frame.streaming {
-                    by
-                } else {
-                    row * component.v + by
+    // One plane per component covering this MCU row, reusing `planes` across rows.
+    for (component, plane) in frame.components.iter().zip(planes.iter_mut()) {
+        let stride = component.padded_w * 8;
+        let needed = stride * component.v * 8;
+        if plane.len() < needed {
+            plane.resize(needed, 0);
+        }
+        let q = &quant[component.quant];
+        for by in 0..component.v {
+            let stored = if frame.streaming {
+                by
+            } else {
+                row * component.v + by
+            };
+            for bx in 0..component.padded_w {
+                let offset = (stored * component.padded_w + bx) * 64;
+                let Some(block) = component.coefs.get(offset..offset + 64) else {
+                    continue;
                 };
-                for bx in 0..component.padded_w {
-                    let offset = (stored * component.padded_w + bx) * 64;
-                    let Some(block) = component.coefs.get(offset..offset + 64) else {
-                        continue;
-                    };
-                    idct_block(block, q, &mut plane[by * 8 * stride + bx * 8..], stride);
-                }
+                idct_block(block, q, &mut plane[by * 8 * stride + bx * 8..], stride);
             }
-            (plane, stride)
-        })
-        .collect();
+        }
+    }
     let width = frame.width;
     for y in 0..rows {
         // Each component's samples for this output row, and which of them
         // each output column takes (nearest upsampling).
-        let lines: Vec<&[u8]> = frame
-            .components
-            .iter()
-            .zip(&planes)
-            .map(|(component, (plane, stride))| {
-                let sy = y * component.v / frame.v_max;
-                &plane[sy * stride..(sy + 1) * stride]
-            })
-            .collect();
+        let mut lines: [&[u8]; 4] = [&[]; 4];
+        for (c, component) in frame.components.iter().enumerate() {
+            let stride = component.padded_w * 8;
+            let sy = y * component.v / frame.v_max;
+            lines[c] = &planes[c][sy * stride..(sy + 1) * stride];
+        }
         let at = |c: usize, x: usize| i32::from(lines[c][frame.components[c].x_map[x] as usize]);
         let out = &mut output[(top + y) * width..(top + y + 1) * width];
         match transform {
@@ -994,7 +1009,12 @@ fn idct_block(block: &[i16], q: &[u16; 64], out: &mut [u8], stride: usize) {
 }
 
 const fn fix(x: f64) -> i32 {
-    (x * 4096.0 + 0.5) as i32
+    let scaled = x * 4096.0;
+    if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    }
 }
 
 fn idct_1d(s: [i32; 8], bias: i32, shift: u32) -> [i32; 8] {

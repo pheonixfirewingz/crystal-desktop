@@ -83,9 +83,11 @@ impl CachedGlyph {
     }
 }
 
-/// Cache key: `(font_slot, glyph_id, pixel_size)` where `0 = Ui`, `1 = Mono`,
-/// `2 = MonoItalic`, and `3 + i = fallbacks[i]`.
-type GlyphKey = (u16, u16, u16);
+/// Cache key: `(font_slot, glyph_id, pixel_size, foreground)` where `0 = Ui`,
+/// `1 = Mono`, `2 = MonoItalic`, `3 + i = fallbacks[i]`, and `foreground` is
+/// `None` for foreground-independent glyphs or `Some(argb)` for COLR glyphs
+/// that reference the caller's foreground color (`0xFFFF`).
+type GlyphKey = (u16, u16, u16, Option<u32>);
 
 struct LruNode {
     key: GlyphKey,
@@ -629,14 +631,16 @@ impl SoftwareFont {
         }
     }
 
-    fn bytes_for_index(&self, face: FontFace, font_index: u16) -> Option<&[u8]> {
-        if font_index == 0 {
-            Some(self.face_bytes(face))
-        } else {
-            self.fallbacks
-                .get(usize::from(font_index - 1))
-                .and_then(FallbackSlot::bytes)
-        }
+    fn fallback_face<'a, 'b>(
+        fallbacks: &'a [FallbackSlot],
+        cache: &'b mut [Option<Option<Face<'a>>>],
+        idx: usize,
+    ) -> Option<&'b Face<'a>> {
+        let slot = fallbacks.get(idx)?;
+        let entry = cache.get_mut(idx)?;
+        entry
+            .get_or_insert_with(|| slot.bytes().and_then(|b| Face::parse(b, 0).ok()))
+            .as_ref()
     }
 
     fn cache_slot(face: FontFace, font_index: u16) -> u16 {
@@ -652,10 +656,13 @@ impl SoftwareFont {
     }
 
     /// Resolves `(font_index, GlyphId)` for `ch`, applying variation selector
-    /// `vs` and color-emoji preference when appropriate.
-    fn resolve_char(
-        &self,
+    /// `vs` and color-emoji preference when appropriate. Lazily parses and
+    /// caches fallback [`Face`]s in `fallback_faces` for the duration of the
+    /// layout call.
+    fn resolve_char<'a>(
+        &'a self,
         primary: &Face<'_>,
+        fallback_faces: &mut [Option<Option<Face<'a>>>],
         ch: char,
         vs: Option<char>,
         prefer_color: bool,
@@ -674,9 +681,9 @@ impl SoftwareFont {
         // ligatures (e.g., family/profession ZWJ sequences) can combine.
         if let Some(sticky) = sticky_font
             && sticky > 0
-            && let Some(bytes) = self.bytes_for_index(FontFace::Ui, sticky)
-            && let Ok(fb) = Face::parse(bytes, 0)
-            && let Some(gid) = lookup_in(&fb)
+            && let Some(fb) =
+                Self::fallback_face(&self.fallbacks, fallback_faces, usize::from(sticky - 1))
+            && let Some(gid) = lookup_in(fb)
         {
             return Some((sticky, gid));
         }
@@ -688,13 +695,12 @@ impl SoftwareFont {
             {
                 return Some((0, gid));
             }
-            for (idx, slot) in self.fallbacks.iter().enumerate() {
-                if !slot.is_color_font() {
+            for idx in 0..self.fallbacks.len() {
+                if !self.fallbacks[idx].is_color_font() {
                     continue;
                 }
-                if let Some(bytes) = slot.bytes()
-                    && let Ok(fb) = Face::parse(bytes, 0)
-                    && let Some(gid) = lookup_in(&fb)
+                if let Some(fb) = Self::fallback_face(&self.fallbacks, fallback_faces, idx)
+                    && let Some(gid) = lookup_in(fb)
                 {
                     return Some(((idx + 1) as u16, gid));
                 }
@@ -707,10 +713,9 @@ impl SoftwareFont {
         }
 
         // Try fallback fonts in priority order.
-        for (idx, slot) in self.fallbacks.iter().enumerate() {
-            if let Some(bytes) = slot.bytes()
-                && let Ok(fb) = Face::parse(bytes, 0)
-                && let Some(gid) = lookup_in(&fb)
+        for idx in 0..self.fallbacks.len() {
+            if let Some(fb) = Self::fallback_face(&self.fallbacks, fallback_faces, idx)
+                && let Some(gid) = lookup_in(fb)
             {
                 return Some(((idx + 1) as u16, gid));
             }
@@ -811,6 +816,7 @@ impl SoftwareFont {
         let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
 
         let bidi_info = bidi::reorder_line(text, direction);
+        let mut fallback_faces: Vec<Option<Option<Face<'_>>>> = vec![None; self.fallbacks.len()];
         let mut x = 0i32;
         let mut glyphs = Vec::with_capacity(text.len());
 
@@ -867,7 +873,7 @@ impl SoftwareFont {
                 };
 
                 let Some((font_index, glyph_id)) =
-                    self.resolve_char(&primary, ch, vs, prefer_color, sticky)
+                    self.resolve_char(&primary, &mut fallback_faces, ch, vs, prefer_color, sticky)
                 else {
                     continue;
                 };
@@ -883,17 +889,28 @@ impl SoftwareFont {
                         && ch_script != item_script);
 
                 if flush && let Some(fi) = item_font {
-                    self.shape_and_emit(
-                        face,
-                        fi,
-                        pixel_size,
-                        item_script,
-                        is_rtl,
-                        tabular,
-                        &item_inputs,
-                        &mut x,
-                        &mut glyphs,
-                    );
+                    let parsed = if fi == 0 {
+                        Some(&primary)
+                    } else {
+                        Self::fallback_face(
+                            &self.fallbacks,
+                            &mut fallback_faces,
+                            usize::from(fi - 1),
+                        )
+                    };
+                    if let Some(parsed) = parsed {
+                        Self::shape_and_emit(
+                            parsed,
+                            fi,
+                            pixel_size,
+                            item_script,
+                            is_rtl,
+                            tabular,
+                            &item_inputs,
+                            &mut x,
+                            &mut glyphs,
+                        );
+                    }
                     item_inputs.clear();
                     item_script = Script::Common;
                 }
@@ -912,17 +929,24 @@ impl SoftwareFont {
             if !item_inputs.is_empty()
                 && let Some(fi) = item_font
             {
-                self.shape_and_emit(
-                    face,
-                    fi,
-                    pixel_size,
-                    item_script,
-                    is_rtl,
-                    tabular,
-                    &item_inputs,
-                    &mut x,
-                    &mut glyphs,
-                );
+                let parsed = if fi == 0 {
+                    Some(&primary)
+                } else {
+                    Self::fallback_face(&self.fallbacks, &mut fallback_faces, usize::from(fi - 1))
+                };
+                if let Some(parsed) = parsed {
+                    Self::shape_and_emit(
+                        parsed,
+                        fi,
+                        pixel_size,
+                        item_script,
+                        is_rtl,
+                        tabular,
+                        &item_inputs,
+                        &mut x,
+                        &mut glyphs,
+                    );
+                }
             }
         }
 
@@ -944,8 +968,7 @@ impl SoftwareFont {
         reason = "text layout/draw hot path: flat parameters avoid a per-call options struct"
     )]
     fn shape_and_emit(
-        &self,
-        face: FontFace,
+        parsed: &Face<'_>,
         font_index: u16,
         pixel_size: u16,
         script: Script,
@@ -955,14 +978,8 @@ impl SoftwareFont {
         pen_x: &mut i32,
         out: &mut Vec<PositionedGlyph>,
     ) {
-        let Some(bytes) = self.bytes_for_index(face, font_index) else {
-            return;
-        };
-        let Ok(parsed) = Face::parse(bytes, 0) else {
-            return;
-        };
         let scale = f32::from(pixel_size) / f32::from(parsed.units_per_em().max(1));
-        let shaped = shaper::shape_run(&parsed, inputs, script, is_rtl, tabular);
+        let shaped = shaper::shape_run(parsed, inputs, script, is_rtl, tabular);
         for g in shaped {
             let mut advance = (g.x_advance as f32 * scale).round() as i32;
             // Bitmap-only emoji fonts (CBDT/sbix) may omit hmtx advances for some glyphs.
@@ -1042,13 +1059,19 @@ impl SoftwareFont {
         let line_gap = (f32::from(parsed.line_gap()) * scale).round() as i32;
         let line_height = (ascender - descender + line_gap).max(i32::from(pixel_size));
 
+        let mut fallback_faces: Vec<Option<Option<Face<'_>>>> = vec![None; self.fallbacks.len()];
         let mut glyphs = Vec::with_capacity(cells.len());
         let mut max_right = 0i32;
         for &(col, character) in cells {
             let prefer_color = is_emoji_presentation(character);
-            let Some((font_index, glyph)) =
-                self.resolve_char(&parsed, character, None, prefer_color, None)
-            else {
+            let Some((font_index, glyph)) = self.resolve_char(
+                &parsed,
+                &mut fallback_faces,
+                character,
+                None,
+                prefer_color,
+                None,
+            ) else {
                 continue;
             };
             let x = col * cell_width;
@@ -1250,11 +1273,20 @@ impl SoftwareFont {
         pixel_size: u16,
         foreground: u32,
     ) -> CachedGlyph {
-        let key = (Self::cache_slot(face, font_index), glyph.0, pixel_size);
-        if let Some(cached) = self.cache.get(&key) {
+        let slot = Self::cache_slot(face, font_index);
+        let shared_key = (slot, glyph.0, pixel_size, None);
+        if let Some(cached) = self.cache.get(&shared_key) {
+            return cached;
+        }
+        let fg_key = (slot, glyph.0, pixel_size, Some(foreground));
+        if let Some(cached) = self.cache.get(&fg_key) {
             return cached;
         }
         let rendered = self.rasterize_glyph(face, font_index, glyph, pixel_size, foreground);
+        let key = match &rendered {
+            CachedGlyph::Color(bmp) if bmp.uses_foreground => fg_key,
+            _ => shared_key,
+        };
         self.cache.insert(key, rendered.clone());
         rendered
     }
@@ -1893,9 +1925,9 @@ mod tests {
                 alpha: Arc::from([byte; 9]),
             })
         };
-        let k1 = (0, 1, 16);
-        let k2 = (1, 2, 16);
-        let k3 = (0, 3, 16);
+        let k1 = (0, 1, 16, None);
+        let k2 = (1, 2, 16, None);
+        let k3 = (0, 3, 16, None);
 
         cache.insert(k1, mk(1));
         cache.insert(k2, mk(2));
@@ -1917,7 +1949,7 @@ mod tests {
             top: 20,
             alpha: Arc::from([255; 400]),
         });
-        cache.insert((0, 4, 40), huge);
+        cache.insert((0, 4, 40, None), huge);
         assert_eq!(cache.len(), 2);
         assert!(cache.bytes() <= cache.budget());
     }
@@ -2233,6 +2265,10 @@ mod tests {
     }
 
     fn build_synthetic_colr_ttf() -> Vec<u8> {
+        build_synthetic_colr_ttf_with_layer1_palette(1)
+    }
+
+    fn build_synthetic_colr_ttf_with_layer1_palette(layer1_palette: u16) -> Vec<u8> {
         fn u16_be(out: &mut Vec<u8>, v: u16) {
             out.extend_from_slice(&v.to_be_bytes());
         }
@@ -2367,9 +2403,9 @@ mod tests {
         // LayerRecord[0]: glyphID=2, paletteIndex=0
         u16_be(&mut colr, 2);
         u16_be(&mut colr, 0);
-        // LayerRecord[1]: glyphID=3, paletteIndex=1
+        // LayerRecord[1]: glyphID=3, paletteIndex=layer1_palette
         u16_be(&mut colr, 3);
-        u16_be(&mut colr, 1);
+        u16_be(&mut colr, layer1_palette);
 
         let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
             (b"COLR", colr),
@@ -2438,6 +2474,46 @@ mod tests {
             .any(|&p| (p & 0xff) > 200 && ((p >> 16) & 0xff) < 40 && ((p >> 8) & 0xff) < 40);
         assert!(has_red, "expected red COLR layer pixels");
         assert!(has_blue, "expected blue COLR layer pixels");
+    }
+
+    #[test]
+    fn colr_foreground_color_glyph_respects_foreground_changes() {
+        let Some(ui_path) = default_font_path() else {
+            return;
+        };
+        let colr_bytes = FontBytes::from(Arc::<[u8]>::from(
+            build_synthetic_colr_ttf_with_layer1_palette(0xFFFF),
+        ));
+        let mut font = SoftwareFont::open(&ui_path)
+            .unwrap()
+            .with_fallback(colr_bytes)
+            .unwrap();
+
+        let run = font.layout("⭐", FontFace::Ui, 32);
+        assert_eq!(run.glyphs.len(), 1);
+        assert_eq!(run.glyphs[0].font_index, 1);
+
+        // Draw first with bright green foreground.
+        let mut green_pixels = vec![0xff00_0000u32; 64 * 64];
+        let mut green_canvas = Canvas::new(&mut green_pixels, 64, 64);
+        font.draw_run(&mut green_canvas, 4, 4, &run, 0xff00_ff00);
+        assert!(
+            green_pixels
+                .iter()
+                .any(|&p| ((p >> 8) & 0xff) > 200 && ((p >> 16) & 0xff) < 40 && (p & 0xff) < 40),
+            "expected green foreground COLR layer"
+        );
+
+        // Draw again with bright cyan foreground: cache must not return the stale green bitmap.
+        let mut cyan_pixels = vec![0xff00_0000u32; 64 * 64];
+        let mut cyan_canvas = Canvas::new(&mut cyan_pixels, 64, 64);
+        font.draw_run(&mut cyan_canvas, 4, 4, &run, 0xff00_ffff);
+        assert!(
+            cyan_pixels
+                .iter()
+                .any(|&p| ((p >> 8) & 0xff) > 200 && (p & 0xff) > 200 && ((p >> 16) & 0xff) < 40),
+            "expected cyan foreground COLR layer after foreground color change"
+        );
     }
 
     #[test]

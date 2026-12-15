@@ -29,6 +29,10 @@ pub const MAX_MESSAGE_LEN: usize = u16::MAX as usize;
 /// them. A peer that attaches descriptors to requests that take none would
 /// otherwise pin them here until the process runs out.
 pub const MAX_QUEUED_FDS: usize = 256;
+/// Undecoded bytes a peer may have buffered ahead of frame decoding. A peer
+/// that sends a frame expecting a descriptor without sending the descriptor
+/// would otherwise grow the receive buffer without bound.
+pub const MAX_BUFFERED_BYTES: usize = 256 * 1024;
 static TRACE_OUTER: AtomicBool = AtomicBool::new(false);
 static TRACE_INNER: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +79,8 @@ pub enum WireError {
     /// More than [`MAX_QUEUED_FDS`] descriptors queued, or a message
     /// expecting more than the decoder allows per message.
     TooManyFds,
+    /// More than [`MAX_BUFFERED_BYTES`] undecoded bytes queued.
+    BufferFull,
 }
 
 impl fmt::Display for WireError {
@@ -85,6 +91,7 @@ impl fmt::Display for WireError {
                 write!(f, "Wayland message size {size} is not a multiple of 4")
             }
             Self::TooManyFds => f.write_str("too many Wayland file descriptors"),
+            Self::BufferFull => f.write_str("Wayland receive buffer is full"),
         }
     }
 }
@@ -133,15 +140,16 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// [`WireError::TooManyFds`] when more than [`MAX_QUEUED_FDS`]
-    /// descriptors would be queued. They are all closed, and the
-    /// connection is unusable afterwards.
+    /// [`WireError::BufferFull`] when more than [`MAX_BUFFERED_BYTES`]
+    /// undecoded bytes would be buffered, or [`WireError::TooManyFds`]
+    /// when more than [`MAX_QUEUED_FDS`] descriptors would be queued.
+    /// They are all closed, and the connection is unusable afterwards.
     pub fn push(
         &mut self,
         bytes: &[u8],
         fds: impl IntoIterator<Item = OwnedFd>,
     ) -> Result<(), WireError> {
-        self.spare(bytes.len())[..bytes.len()].copy_from_slice(bytes);
+        self.spare(bytes.len())?[..bytes.len()].copy_from_slice(bytes);
         self.end += bytes.len();
         self.queue_fds(fds)
     }
@@ -158,7 +166,14 @@ impl Decoder {
 
     /// Room for at least `len` bytes after the undecoded ones. The
     /// undecoded bytes move to the front only when that avoids growing.
-    fn spare(&mut self, len: usize) -> &mut [u8] {
+    fn spare(&mut self, len: usize) -> Result<&mut [u8], WireError> {
+        let pending = self.end - self.start;
+        if pending
+            .checked_add(len)
+            .is_none_or(|total| total > MAX_BUFFERED_BYTES)
+        {
+            return Err(WireError::BufferFull);
+        }
         if self.buffer.len() - self.end < len {
             if self.start > 0 {
                 self.buffer.copy_within(self.start..self.end, 0);
@@ -169,7 +184,7 @@ impl Decoder {
                 self.buffer.resize(self.end + len, 0);
             }
         }
-        &mut self.buffer[self.end..]
+        Ok(&mut self.buffer[self.end..])
     }
 
     fn pending(&self) -> &[u8] {
@@ -650,8 +665,18 @@ impl Connection {
 
     /// Reads once from the socket straight into the decoder's buffer.
     fn fill(&mut self) -> io::Result<()> {
+        let remaining = MAX_BUFFERED_BYTES.saturating_sub(self.decoder.pending().len());
+        if remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WireError::BufferFull,
+            ));
+        }
         let mut fds = Vec::new();
-        let spare = self.decoder.spare(RECEIVE_CHUNK);
+        let spare = self
+            .decoder
+            .spare(RECEIVE_CHUNK.min(remaining))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let received = crystal_sys::net::recv_with_fds(&self.stream, spare, &mut fds)?;
         if received.bytes == 0 {
             return Err(io::Error::new(
@@ -773,7 +798,7 @@ mod tests {
         assert_eq!(decoder.next(0).unwrap().unwrap().sender_id, 1);
         assert_eq!(decoder.start, first.len());
         // More than the spare room left: the partial frame moves first.
-        decoder.spare(decoder.buffer.len());
+        decoder.spare(decoder.buffer.len()).unwrap();
         assert_eq!((decoder.start, decoder.end), (0, 6));
         decoder.push(&second[6..], []).unwrap();
         let message = decoder.next(0).unwrap().unwrap();
@@ -912,5 +937,38 @@ mod tests {
         assert_eq!(receiver.try_receive().unwrap().unwrap().sender_id, 6);
         assert!(!receiver.has_buffered_message());
         assert!(receiver.try_receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn undecoded_bytes_are_bounded() {
+        let mut decoder = Decoder::new(1);
+        let chunk = vec![0u8; MAX_BUFFERED_BYTES];
+        decoder.push(&chunk, []).unwrap();
+        assert_eq!(decoder.push(&[1], []), Err(WireError::BufferFull));
+
+        // Connection::receive fails with InvalidData/BufferFull if a peer
+        // stalls decoding by withholding an expected FD and floods bytes.
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut sender = Connection::from_stream(left).unwrap();
+        let mut receiver = Connection::from_stream(right).unwrap();
+        receiver.register_fd_event(3, 1, 1);
+        let payload = vec![0u8; 4096];
+        let writer = std::thread::spawn(move || {
+            // First frame expects an FD that we withhold.
+            let _ = sender.send(3, 1, Arguments::new().array(&payload));
+            for _ in 0..(MAX_BUFFERED_BYTES / payload.len() + 2) {
+                if sender.send(4, 0, Arguments::new().array(&payload)).is_err() {
+                    break;
+                }
+            }
+        });
+        let err = receiver.receive().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.get_ref().and_then(|e| e.downcast_ref::<WireError>()),
+            Some(&WireError::BufferFull)
+        );
+        drop(receiver);
+        writer.join().unwrap();
     }
 }

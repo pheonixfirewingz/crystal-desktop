@@ -841,9 +841,10 @@ impl DesktopState {
         self.blur_cache.partial_updates()
     }
     /// Whether the surface `(client, surface)` is on screen: one of the
-    /// shown layers, with no switcher covering them.
+    /// shown layers, with no switcher or lock screen covering them.
     pub fn shows_surface(&self, (client, surface): (u64, u32)) -> bool {
         self.switcher.is_none()
+            && self.lock_screen.is_none()
             && self
                 .layers
                 .iter()
@@ -880,8 +881,8 @@ impl DesktopState {
             let new = layers.get(index);
             if !matches!((old, new), (Some(old), Some(new)) if same_layer(old, new)) {
                 layers_changed = true;
-                if self.switcher.is_some() {
-                    // The switcher covers every layer; nothing shows through.
+                if self.switcher.is_some() || self.lock_screen.is_some() {
+                    // The switcher or lock screen covers every layer; nothing shows through.
                     continue;
                 }
                 // Only the pixels changed: repaint just what the client damaged.
@@ -917,7 +918,7 @@ impl DesktopState {
                 .iter()
                 .find(|l| l.kind == LayerKind::Wallpaper)
                 .and_then(|wp| wallpaper_luma_grid(&wp.pixels, wp.width, wp.height));
-            if self.switcher.is_some() {
+            if self.switcher.is_some() || self.lock_screen.is_some() {
                 self.invalidate_full();
             }
         }
@@ -1700,8 +1701,9 @@ impl DesktopState {
             return whole;
         }
         // Live blur reads the pixels under its whole region, so pieces must
-        // not split one; the switcher replaces the layers entirely.
+        // not split one; the switcher and lock screen replace the layers entirely.
         if self.switcher.is_some()
+            || self.lock_screen.is_some()
             || live_blur
                 .iter()
                 .any(|region| region.intersect(rect).is_some())
@@ -1803,7 +1805,11 @@ impl DesktopState {
     /// layer lies underneath), because live ¼-scale blur reads neighboring
     /// framebuffer pixels and must recompose whole when touched by damage.
     fn collect_live_blur_regions(&self) -> Vec<Rect> {
-        if !self.blur_enabled || self.blur_radius == 0 || self.switcher.is_some() {
+        if !self.blur_enabled
+            || self.blur_radius == 0
+            || self.switcher.is_some()
+            || self.lock_screen.is_some()
+        {
             return Vec::new();
         }
         let cache_valid = self.glass_cache.is_valid();
@@ -1977,6 +1983,7 @@ impl DesktopState {
         // An opaque wallpaper replaces every pixel it covers, so clearing
         // under it first would only be overwritten.
         let wallpaper_covers = self.switcher.is_none()
+            && self.lock_screen.is_none()
             && self.layers.first().is_some_and(|layer| {
                 layer.kind == LayerKind::Wallpaper
                     && layer.opaque_content()

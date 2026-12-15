@@ -613,7 +613,7 @@ pub struct Subscription {
 }
 
 enum SubscriptionInner {
-    PipeWire(crate::pipewire::PwSubscription),
+    PipeWire(Box<crate::pipewire::PwSubscription>),
     Pulse(Client),
     Alsa(crystal_sys::alsa::ControlMonitor),
 }
@@ -648,7 +648,7 @@ impl Subscription {
                 crate::pipewire::PwSubscription::connect(crate::pipewire::MixerDetail::Summary)
         {
             return Ok(Self {
-                inner: SubscriptionInner::PipeWire(pw),
+                inner: SubscriptionInner::PipeWire(Box::new(pw)),
             });
         }
         Self::with_mask(
@@ -664,7 +664,7 @@ impl Subscription {
                 crate::pipewire::PwSubscription::connect(crate::pipewire::MixerDetail::Full)
         {
             return Ok(Self {
-                inner: SubscriptionInner::PipeWire(pw),
+                inner: SubscriptionInner::PipeWire(Box::new(pw)),
             });
         }
         Self::with_mask(
