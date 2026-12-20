@@ -61,16 +61,91 @@ pub(crate) fn move_path(source: &Path, destination: &Path) -> io::Result<()> {
         ));
     }
     match fs::rename_noreplace(source, destination) {
-        Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(18) => {
-            copy_item(source, destination)?;
-            // Preserve the complete destination if deleting the source fails:
-            // duplicate data is safer than destroying both copies.
-            remove_path(source)?;
+            move_by_copying(source, destination, destination_parent)
+        }
+        result => result,
+    }
+}
+
+/// Moves to another filesystem. The source goes only once the copy is on
+/// its disk.
+fn move_by_copying(source: &Path, destination: &Path, parent: &Path) -> io::Result<()> {
+    copy_tree(source, destination, 0, Keep::Everything)?;
+    let directory = fs::File::open(parent);
+    let synced = if fs::symlink_metadata(destination)?.is_dir() {
+        // One flush, not one for every file: this runs on the UI thread.
+        directory
+            .or_else(|_| fs::File::open(destination))
+            .and_then(|directory| fs::sync_filesystem(&directory))
+    } else {
+        // `copy_tree` synced the file itself.
+        if_supported(directory.and_then(|directory| directory.sync_all()))
+    };
+    if let Err(error) = synced {
+        discard(destination);
+        return Err(error);
+    }
+    // Preserve the complete destination if deleting the source fails:
+    // duplicate data is safer than destroying both copies.
+    remove_path(source)
+}
+
+/// What a copy takes over from its source besides names and contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Permissions (a copy): a private folder must not become readable.
+    Permissions,
+    /// Permissions and timestamps (a move). A single file is also synced;
+    /// the mover syncs a folder at once.
+    Everything,
+}
+
+impl Keep {
+    /// Last, when nothing more is written under `file`: adding entries
+    /// changes a folder's time, and its permissions may forbid it.
+    fn apply(self, metadata: &fs::Metadata, file: &fs::File) -> io::Result<()> {
+        if self == Self::Everything {
+            let mut times = std::fs::FileTimes::new().set_modified(metadata.modified()?);
+            if let Ok(accessed) = metadata.accessed() {
+                times = times.set_accessed(accessed);
+            }
+            if_supported(file.set_times(times))?;
+        }
+        if_supported(file.set_permissions(metadata.permissions()))
+    }
+}
+
+/// A filesystem without permissions or times (some FUSE and network ones)
+/// refuses to set them. The copy then stays private to its owner.
+fn if_supported(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
             Ok(())
         }
-        Err(error) => Err(error),
+        result => result,
     }
+}
+
+/// Removes an unfinished copy, read-only folders in it included.
+fn discard(path: &Path) {
+    fn open_up(path: &Path) {
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            let _ = fs::set_mode(path, 0o700);
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                open_up(&entry.path());
+            }
+        }
+    }
+    open_up(path);
+    let _ = remove_path(path);
 }
 
 pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
@@ -102,19 +177,20 @@ pub(crate) fn unique_destination(directory: &Path, name: &std::ffi::OsStr) -> Pa
     unreachable!()
 }
 
-fn copy_dir_entries(source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
+fn copy_dir_entries(source: &Path, destination: &Path, depth: usize, keep: Keep) -> io::Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
-        copy_path(
+        copy_tree(
             &entry.path(),
             &destination.join(entry.file_name()),
             depth + 1,
+            keep,
         )?;
     }
     Ok(())
 }
 
-pub(crate) fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
+fn copy_tree(source: &Path, destination: &Path, depth: usize, keep: Keep) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -127,34 +203,35 @@ pub(crate) fn copy_path(source: &Path, destination: &Path, depth: usize) -> io::
         // must not pull in (or loop over) files the user did not pick.
         return fs::symlink(&fs::read_link(source)?, destination);
     }
+    // Both start private and get the source's permissions last, so a
+    // private one is never open to others in between.
     if metadata.is_dir() {
-        fs::create_dir(destination)?;
-        let result = copy_dir_entries(source, destination, depth);
+        fs::create_private_dir(destination)?;
+        let result = copy_dir_entries(source, destination, depth, keep)
+            .and_then(|()| fs::File::open(destination))
+            .and_then(|directory| keep.apply(&metadata, &directory));
         if result.is_err() {
-            let _ = fs::remove_dir_all(destination);
+            discard(destination);
         }
-        result?;
+        result
     } else if metadata.is_file() {
-        use std::io::Write;
         let mut source = fs::File::open(source)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
-        if let Err(error) = io::copy(&mut source, &mut output)
-            .and_then(|_| output.set_permissions(metadata.permissions()))
-            .and_then(|_| output.flush())
-        {
-            let _ = fs::remove_file(destination);
-            return Err(error);
+        let mut output = fs::create_private_file(destination)?;
+        let mut result =
+            io::copy(&mut source, &mut output).and_then(|_| keep.apply(&metadata, &output));
+        if depth == 0 && keep == Keep::Everything {
+            result = result.and_then(|()| output.sync_all());
         }
+        if result.is_err() {
+            let _ = fs::remove_file(destination);
+        }
+        result
     } else {
-        return Err(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "only regular files and directories can be copied",
-        ));
+        ))
     }
-    Ok(())
 }
 
 pub(crate) fn read_entries(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
@@ -393,7 +470,7 @@ pub fn copy_item(source: &Path, destination: &Path) -> io::Result<()> {
             "Cannot copy a directory inside itself",
         ));
     }
-    copy_path(source, destination, 0)
+    copy_tree(source, destination, 0, Keep::Permissions)
 }
 #[cfg(test)]
 mod tests {
@@ -463,9 +540,9 @@ mod tests {
         fs::create_dir_all(&destination).unwrap();
         fs::write(source.join("nested/file.txt"), b"copied").unwrap();
         let first = unique_destination(&destination, source.file_name().unwrap());
-        copy_path(&source, &first, 0).unwrap();
+        copy_item(&source, &first).unwrap();
         let second = unique_destination(&destination, source.file_name().unwrap());
-        copy_path(&source, &second, 0).unwrap();
+        copy_item(&source, &second).unwrap();
         assert_eq!(fs::read(first.join("nested/file.txt")).unwrap(), b"copied");
         assert_ne!(first, second);
         assert_eq!(second.file_name().unwrap(), "source (2)");
@@ -501,6 +578,84 @@ mod tests {
         let link = root.join("to-src");
         fs::symlink(&source.join("src"), &link).unwrap();
         copy_item(&link, &source.join("src/to-src")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `(mode bits, mtime in seconds)`.
+    fn attributes(path: &Path) -> (String, u64) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        let mode = format!("{:?}", metadata.permissions());
+        let modified = metadata.modified().unwrap();
+        (mode, modified.duration_since(UNIX_EPOCH).unwrap().as_secs())
+    }
+
+    #[test]
+    fn moving_to_another_disk_keeps_modes_and_times() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-xdev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("private");
+        fs::create_dir_all(source.join("sealed/deep")).unwrap();
+        fs::write(source.join("sealed/note"), b"note").unwrap();
+        fs::write(source.join("run.sh"), b"#!/bin/sh").unwrap();
+        fs::symlink(Path::new("run.sh"), &source.join("link")).unwrap();
+        // Innermost first, as setting a time needs no write access but
+        // adding files does.
+        let paths = ["sealed/deep", "sealed/note", "sealed", "run.sh", "."];
+        for (index, (name, mode)) in paths
+            .iter()
+            .zip([0o750, 0o400, 0o700, 0o755, 0o700])
+            .enumerate()
+        {
+            let path = source.join(name);
+            let when = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 * (index as u64 + 1));
+            fs::File::open(&path).unwrap().set_modified(when).unwrap();
+            fs::set_mode(&path, mode).unwrap();
+        }
+        let before = paths.map(|name| attributes(&source.join(name)));
+        assert_eq!(before[4].1, 5_000_000);
+
+        // A plain copy keeps the permissions and gets its own times.
+        let copy = root.join("copy");
+        copy_item(&source, &copy).unwrap();
+        for (name, (mode, modified)) in paths.iter().zip(&before) {
+            let copied = attributes(&copy.join(name));
+            assert_eq!(&copied.0, mode, "{name}");
+            assert_ne!(&copied.1, modified, "{name}");
+        }
+
+        let moved = root.join("moved");
+        move_by_copying(&source, &moved, &root).unwrap();
+        assert!(fs::symlink_metadata(&source).is_err());
+        assert_eq!(paths.map(|name| attributes(&moved.join(name))), before);
+        assert_eq!(fs::read(moved.join("sealed/note")).unwrap(), b"note");
+        assert_eq!(
+            fs::read_link(moved.join("link")).unwrap(),
+            Path::new("run.sh")
+        );
+        let file = root.join("file");
+        let was = attributes(&moved.join("run.sh"));
+        move_by_copying(&moved.join("run.sh"), &file, &root).unwrap();
+        assert_eq!(attributes(&file), was);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_move_to_another_disk_keeps_the_source_and_no_copy() {
+        let root =
+            std::env::temp_dir().join(format!("crystal-lattice-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = root.join("source");
+        fs::create_dir_all(source.join("a-read-only")).unwrap();
+        fs::write(source.join("a-read-only/file"), b"kept").unwrap();
+        fs::set_mode(&source.join("a-read-only"), 0o500).unwrap();
+        // Sockets cannot be copied.
+        let _socket = crystal_sys::net::UnixListener::bind(source.join("socket")).unwrap();
+        let moved = root.join("moved");
+        assert!(move_by_copying(&source, &moved, &root).is_err());
+        assert!(fs::symlink_metadata(&moved).is_err());
+        assert_eq!(fs::read(source.join("a-read-only/file")).unwrap(), b"kept");
+        fs::set_mode(&source.join("a-read-only"), 0o700).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 

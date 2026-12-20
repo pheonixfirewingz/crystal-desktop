@@ -43,7 +43,10 @@ pub mod fd {
 
 /// Filesystem extensions beyond portable `std::fs`.
 pub mod fs {
-    /// Atomically renames a path only if the destination does not exist.
+    /// Renames a path only if the destination does not exist. On filesystems
+    /// that cannot do that atomically (many FUSE ones), a regular file is
+    /// hard-linked to the new name and unlinked from the old one, and
+    /// anything else is renamed after checking that the destination is free.
     pub fn rename_noreplace(
         source: &std::path::Path,
         target: &std::path::Path,
@@ -101,6 +104,24 @@ pub mod fs {
     /// Sets a file's permission bits (`0o666` and the like).
     pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
         crate::platform::fs::set_mode(path, mode)
+    }
+
+    /// Creates a directory only its owner may enter (mode `0o700`).
+    pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+        crate::platform::fs::create_private_dir(path)
+    }
+
+    /// Creates a file for writing that only its owner may open (mode
+    /// `0o600`). Fails if `path` exists.
+    pub fn create_private_file(path: &std::path::Path) -> std::io::Result<File> {
+        crate::platform::fs::create_private_file(path)
+    }
+
+    /// Writes everything pending on the filesystem that holds `file` to its
+    /// disk, and reports errors. For a tree of new files this is one disk
+    /// flush where [`File::sync_all`] needs one per file.
+    pub fn sync_filesystem(file: &File) -> std::io::Result<()> {
+        crate::platform::fs::sync_filesystem(file)
     }
 
     /// Changes a file's owner and group (root only, in practice).
@@ -513,11 +534,12 @@ pub mod poll {
     /// Most descriptors one [`wait`] call accepts.
     pub const MAX_FDS: usize = 32;
 
-    /// One descriptor watched for readability, and optionally writability
+    /// One descriptor watched for readability, writability, or both
     /// (hang-up and error count as ready, so the owner observes the failure
     /// on its next read or write).
     pub struct PollFd<'a> {
         pub(crate) fd: BorrowedFd<'a>,
+        pub(crate) readable: bool,
         pub(crate) writable: bool,
         pub(crate) ready: bool,
     }
@@ -526,6 +548,7 @@ pub mod poll {
         pub fn readable(fd: BorrowedFd<'a>) -> Self {
             Self {
                 fd,
+                readable: true,
                 writable: false,
                 ready: false,
             }
@@ -537,6 +560,16 @@ pub mod poll {
             Self {
                 writable: true,
                 ..Self::readable(fd)
+            }
+        }
+
+        /// Ready only when a write would not block, for a descriptor whose
+        /// owner never reads it: unread input must not keep it ready. As
+        /// above, only for while output is queued.
+        pub fn writable(fd: BorrowedFd<'a>) -> Self {
+            Self {
+                readable: false,
+                ..Self::readable_or_writable(fd)
             }
         }
 
@@ -563,6 +596,11 @@ pub mod pipe {
     pub fn nonblocking_read_pipe() -> io::Result<(File, File)> {
         crate::platform::pipe::nonblocking_read_pipe()
     }
+
+    /// A pipe or socket another process handed over, written without ever
+    /// blocking, whatever that process does to its own copy of the
+    /// descriptor. [`PeerWriter::new`] gives any other descriptor back.
+    pub use crate::platform::pipe::PeerWriter;
 }
 
 /// Process identity and descriptor inheritance.
@@ -2357,6 +2395,9 @@ mod parity {
             let _: fn(&std::fs::Metadata) -> bool = b::fs::is_root_owned_and_protected;
             let _: fn(&Path) -> io::Result<()> = b::fs::set_executable;
             let _: fn(&Path, u32) -> io::Result<()> = b::fs::set_mode;
+            let _: fn(&Path) -> io::Result<()> = b::fs::create_private_dir;
+            let _: fn(&Path) -> io::Result<File> = b::fs::create_private_file;
+            let _: fn(&File) -> io::Result<()> = b::fs::sync_filesystem;
             let _: fn(&Path, u32, u32) -> io::Result<()> = b::fs::chown;
             let _: fn(&Path, &crate::session::User, u64, &mut b::fs::StuckReads) -> io::Result<Vec<u8>> =
                 b::fs::read_as_user;
@@ -2387,6 +2428,9 @@ mod parity {
             let _: fn(&File) -> io::Result<()> = b::shm::seal;
             let _: fn(&File) -> io::Result<bool> = b::shm::is_sealed;
             let _: fn() -> io::Result<(File, File)> = b::pipe::nonblocking_read_pipe;
+            let _: fn(OwnedFd) -> Result<b::pipe::PeerWriter, OwnedFd> = b::pipe::PeerWriter::new;
+            let _: fn(&b::pipe::PeerWriter, &[u8]) -> io::Result<usize> =
+                b::pipe::PeerWriter::write;
             let _: fn(&mut [u8]) -> io::Result<()> = b::random::fill;
             let _: fn(&mut Command) -> io::Result<Child> = b::process::spawn;
             let _: fn(&mut Command, BorrowedFd<'_>, RawFd) -> io::Result<Child> =

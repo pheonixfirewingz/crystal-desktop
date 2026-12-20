@@ -261,6 +261,9 @@ struct SavedCursor {
 #[derive(Clone, Debug)]
 struct SavedScreen {
     lines: Vec<ScreenRow>,
+    /// The size `lines` and the scrollback were wrapped at: they are
+    /// reflowed only when the primary screen comes back.
+    size: (usize, usize),
     cursor: (usize, usize),
     style: Cell,
 }
@@ -887,6 +890,15 @@ impl Terminal {
         if self.cursor.0 + width > self.columns {
             if self.autowrap {
                 let row = self.cursor.1;
+                if self.cursor.0 < self.columns {
+                    // A wide character did not fit in the last column. The
+                    // cell it leaves is not text: reflow and copy skip it.
+                    let last = self.columns - 1;
+                    self.touch_row(row)[last] = Cell {
+                        character: WIDE_SPACER,
+                        ..Cell::default()
+                    };
+                }
                 self.lines[row].wrapped = true;
                 self.cursor.0 = 0;
                 self.newline();
@@ -903,7 +915,10 @@ impl Terminal {
             cells.copy_within(col..cols - width, col + width);
         }
         // Never leave half of a double-width character behind.
-        if col > 0 && cells[col].character == WIDE_SPACER {
+        if col > 0
+            && cells[col].character == WIDE_SPACER
+            && char_width(cells[col - 1].character) == 2
+        {
             cells[col - 1].character = ' ';
         }
         let end = col + width;
@@ -1240,10 +1255,8 @@ impl Terminal {
                             self.clear_row(r);
                         }
                     }
+                    // xterm's "erase saved lines": the screen stays.
                     3 => {
-                        for r in 0..self.rows {
-                            self.clear_row(r);
-                        }
                         self.scrollback.clear();
                         self.scroll_from_bottom = 0;
                     }
@@ -1382,6 +1395,7 @@ impl Terminal {
                             );
                             self.alt_saved = Some(SavedScreen {
                                 lines: saved_lines,
+                                size: (self.columns, self.rows),
                                 cursor: self.cursor,
                                 style: self.style,
                             });
@@ -1408,17 +1422,14 @@ impl Terminal {
                         2026 => self.synchronized = false,
                         1049 | 1047 | 47 => {
                             if let Some(saved) = self.alt_saved.take() {
-                                self.lines = resize_rows(
-                                    saved.lines,
-                                    self.columns,
-                                    self.rows,
-                                    &mut self.next_version,
-                                );
-                                self.cursor = (
-                                    saved.cursor.0.min(self.columns - 1),
-                                    saved.cursor.1.min(self.rows - 1),
-                                );
+                                // A resize meanwhile applies to the saved
+                                // screen now, as if it had been visible.
+                                let (columns, rows) = (self.columns, self.rows);
+                                (self.columns, self.rows) = saved.size;
+                                self.lines = saved.lines;
+                                self.cursor = saved.cursor;
                                 self.style = saved.style;
+                                self.resize(columns, rows);
                             }
                         }
                         _ => {}
@@ -1675,6 +1686,9 @@ impl Terminal {
         let mut cursor_logical: (usize, usize) = (0, 0);
         let mut cursor_recorded = false;
 
+        // Scrollback rows are stored without their trailing spaces, which
+        // are text when the line goes on in the next row.
+        let wrap_width = self.columns;
         let old_scrollback = std::mem::take(&mut self.scrollback);
         let old_lines = std::mem::take(&mut self.lines);
 
@@ -1683,6 +1697,11 @@ impl Terminal {
                 logical_lines.push(LogicalLine::Direct(entry.line));
                 continue;
             }
+            let padding = if entry.wrapped {
+                wrap_width.saturating_sub(entry.line.len_trimmed())
+            } else {
+                0
+            };
             match &*entry.line {
                 ScrollLine::Ascii(bytes) => match &mut current {
                     None => current = Some(LogicalLine::Ascii(bytes.to_vec())),
@@ -1698,6 +1717,13 @@ impl Terminal {
                 ScrollLine::Styled(cells) => {
                     promote_styled(&mut current).extend_from_slice(cells);
                 }
+            }
+            match &mut current {
+                Some(LogicalLine::Ascii(buf)) => buf.resize(buf.len() + padding, b' '),
+                Some(LogicalLine::Styled(cells)) => {
+                    cells.resize(cells.len() + padding, Cell::default());
+                }
+                Some(LogicalLine::Direct(_)) | None => {}
             }
             if !entry.wrapped
                 && let Some(line) = current.take()
@@ -1799,11 +1825,18 @@ impl Terminal {
                             i += 1;
                             continue;
                         }
-                        let is_wide = i + 1 < cells.len() && cells[i + 1].character == WIDE_SPACER;
+                        let is_wide = i + 1 < cells.len()
+                            && cells[i + 1].character == WIDE_SPACER
+                            && char_width(cells[i].character) == 2;
                         let w = if is_wide && new_cols >= 2 { 2 } else { 1 };
 
                         if row_cells.len() + w > new_cols && !row_cells.is_empty() {
-                            row_cells.resize(new_cols, Cell::default());
+                            // Short only when a wide character did not fit.
+                            let spacer = Cell {
+                                character: WIDE_SPACER,
+                                ..Cell::default()
+                            };
+                            row_cells.resize(new_cols, spacer);
                             physical.push((PhysicalRow::Styled(row_cells), true));
                             row_cells = Vec::with_capacity(new_cols);
                         }
@@ -2649,6 +2682,90 @@ mod tests {
         assert_eq!(row_text(&terminal, 1), "end");
         assert!(!terminal.lines[0].wrapped);
         assert_eq!(terminal.cursor, (3, 1));
+    }
+
+    #[test]
+    fn leaving_the_alternate_screen_reflows_the_saved_one() {
+        let screen = |terminal: &Terminal| -> Vec<String> {
+            (0..terminal.rows).map(|r| row_text(terminal, r)).collect()
+        };
+        let output = b"one\r\ntwo\r\nthree four\r\nfive\r\n$ vi";
+        // The same resizes on and off the alternate screen end the same.
+        for sizes in [&[(12, 2)][..], &[(5, 3)], &[(5, 3), (20, 4)], &[(12, 9)]] {
+            let mut visible = Terminal::new(12, 5);
+            let mut hidden = Terminal::new(12, 5);
+            visible.feed(output);
+            hidden.feed(output);
+            hidden.feed(b"\x1b[?1049hfull screen");
+            for &(columns, rows) in sizes {
+                hidden.resize(columns, rows);
+            }
+            let &(columns, rows) = sizes.last().unwrap();
+            visible.resize(columns, rows);
+            hidden.feed(b"\x1b[?1049l");
+            assert_eq!(screen(&hidden), screen(&visible), "{sizes:?}");
+            assert_eq!(hidden.cursor, visible.cursor, "{sizes:?}");
+            assert_eq!(hidden.scrollback_len(), visible.scrollback_len());
+            assert!(row_text(&hidden, hidden.cursor.1).ends_with("vi"));
+        }
+        let mut terminal = Terminal::new(12, 5);
+        terminal.feed(output);
+        terminal.feed(b"\x1b[?1049h");
+        terminal.resize(12, 2);
+        terminal.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&terminal), ["five", "$ vi"]);
+        assert_eq!(terminal.scrollback_len(), 3);
+        assert_eq!(terminal.find_matches("one").len(), 1);
+    }
+
+    #[test]
+    fn spaces_at_the_wrap_column_survive_scrollback() {
+        let mut terminal = Terminal::new(4, 2);
+        terminal.feed(b"foo bar baz\r\n\x1b[31mred\x1b[m ink\r\nx\r\ny");
+        assert_eq!(terminal.scrollback_len(), 5);
+        // Stored compactly, copied with the space.
+        assert_eq!(terminal.scrollback[0].line.len_trimmed(), 3);
+        let all = |terminal: &Terminal| {
+            let last = terminal.total_scrolled + terminal.rows as u64 - 1;
+            let end = terminal.columns - 1;
+            terminal.selected_text(Some(((terminal.oldest_abs_line(), 0), (last, end))))
+        };
+        let text = "foo bar baz\nred ink\nx\ny";
+        assert_eq!(all(&terminal).as_deref(), Some(text));
+        for columns in [20, 3, 7, 4, 30] {
+            terminal.resize(columns, 2);
+            assert_eq!(all(&terminal).as_deref(), Some(text), "{columns} columns");
+        }
+        assert_eq!(terminal.find_matches("bar baz").len(), 1);
+        assert_eq!(terminal.find_matches("red ink").len(), 1);
+    }
+
+    #[test]
+    fn the_cell_a_wide_character_leaves_at_the_edge_is_not_text() {
+        let text = "漢字漢字漢字 b漢";
+        for columns in [3, 4, 5, 7] {
+            let mut terminal = Terminal::new(columns, 2);
+            terminal.feed(text.as_bytes());
+            terminal.feed(b"\r\n\r\n\r\n");
+            terminal.resize(5, 2);
+            terminal.resize(30, 2);
+            assert_eq!(
+                terminal.selected_text(Some(((terminal.oldest_abs_line(), 0), (u64::MAX, 0)))),
+                Some(text.to_owned()),
+                "{columns} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn erase_saved_lines_keeps_the_screen() {
+        let mut terminal = Terminal::new(8, 2);
+        terminal.feed(b"gone\r\nkept\r\n$ ");
+        terminal.feed(b"\x1b[3J");
+        assert_eq!(terminal.scrollback_len(), 0);
+        assert_eq!(row_text(&terminal, 0), "kept");
+        assert_eq!(row_text(&terminal, 1), "$");
+        assert_eq!(terminal.cursor, (2, 1));
     }
 
     #[test]

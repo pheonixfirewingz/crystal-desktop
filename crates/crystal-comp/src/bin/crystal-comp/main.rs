@@ -858,6 +858,7 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if inner.take_lock_request() && !options.deterministic {
             lock_screen.lock();
             lock_keys = LockKeys::default();
+            inner.set_session_locked(true);
             inner.set_a11y_gate(true, backend.output_active());
             inner.set_a11y_lock_screen(lock_screen.a11y_tree());
             desktop.set_lock_screen(lock_screen.view());
@@ -871,6 +872,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
         }
         if lock_screen.poll_auth() {
+            if !lock_screen.is_active() {
+                inner.set_session_locked(false);
+            }
             desktop.set_lock_screen(lock_screen.view());
             surfaces_changed = true;
         }
@@ -928,6 +932,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 continue;
             }
             if lock_screen.is_active() {
+                inner.track_locked_input(match event {
+                    InputEvent::PointerMotion { x, y } => InputEvent::PointerMotion {
+                        x: x * 120.0 / f64::from(active_scale_120),
+                        y: y * 120.0 / f64::from(active_scale_120),
+                    },
+                    event => event,
+                });
                 match event {
                     InputEvent::Close => running = false,
                     // Volume, brightness, and playback keys still work.

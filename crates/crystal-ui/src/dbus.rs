@@ -36,6 +36,13 @@ const MAX_HINT: usize = 128;
 const MAX_SENDERS: usize = 256;
 /// Replies waiting for the service thread; more are dropped.
 const MAX_OUTBOX: usize = 64;
+/// Largest message body kept. A bigger one is read past and refused.
+const MAX_BODY: usize = 16 * 1024 * 1024;
+/// Largest header kept, as [`MAX_BODY`].
+const MAX_FIELDS: usize = 64 * 1024;
+/// The specification's limit on a whole message. The bus passes on no
+/// larger one, so past it the stream cannot be trusted.
+const MAX_WIRE_MESSAGE: u64 = 128 * 1024 * 1024;
 /// Largest `image-path` file read (PNG only).
 const MAX_IMAGE_FILE: u64 = 8 * 1024 * 1024;
 
@@ -94,6 +101,9 @@ pub enum NotificationReply {
 /// on its waker beside the bus.
 pub struct NotificationOutbox {
     queue: Mutex<VecDeque<NotificationReply>>,
+    /// The id of the next new notification. Kept here so a restarted
+    /// service does not reuse the ids of notifications still shown.
+    next_id: Mutex<u32>,
     waker: crystal_sys::poll::Waker,
 }
 
@@ -107,6 +117,7 @@ impl NotificationOutbox {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             queue: Mutex::new(VecDeque::new()),
+            next_id: Mutex::new(1),
             waker: crystal_sys::poll::Waker::new()?,
         })
     }
@@ -121,6 +132,16 @@ impl NotificationOutbox {
         }
         drop(queue);
         self.waker.wake();
+    }
+
+    fn allocate_id(&self) -> u32 {
+        let mut next = self
+            .next_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let id = *next;
+        *next = next.wrapping_add(1).max(1);
+        id
     }
 
     /// Takes the queued replies (the service thread does this).
@@ -146,6 +167,9 @@ struct WireMessage {
     serial: u32,
     fields: HashMap<u8, FieldValue>,
     body: Vec<u8>,
+    /// The message was over a limit: `body` is empty, and so are `fields`
+    /// if the header was the part that was too large.
+    oversized: bool,
 }
 
 impl WireMessage {
@@ -337,7 +361,27 @@ fn serve_notifications(
         ));
     }
 
-    let mut next_id = 1u32;
+    serve_calls(
+        stream,
+        &mut reader,
+        &mut serial,
+        sender,
+        waker,
+        filter,
+        outbox,
+    )
+}
+
+/// Answers calls and sends the shell's replies until the bus goes away.
+fn serve_calls(
+    stream: &UnixStream,
+    reader: &mut BufReader<&UnixStream>,
+    serial: &mut u32,
+    sender: &Sender<NotificationEvent>,
+    waker: &crystal_sys::poll::Waker,
+    filter: &NotificationFilter,
+    outbox: &NotificationOutbox,
+) -> io::Result<()> {
     let mut unwoken = false;
     let mut senders = Senders::default();
     loop {
@@ -353,14 +397,30 @@ fn serve_notifications(
             crystal_sys::poll::wait(&mut fds, None)?;
             if fds[1].is_ready() {
                 for reply in outbox.take() {
-                    send_reply(stream, &mut serial, &mut senders, reply)?;
+                    send_reply(stream, serial, &mut senders, reply)?;
                 }
             }
             if !fds[0].is_ready() {
                 continue;
             }
         }
-        let message = read_message(&mut reader)?;
+        let message = read_message(reader)?;
+        if message.oversized {
+            // Without its header there is nobody to answer.
+            if message.kind == METHOD_CALL
+                && let Some(destination) = message.text(FIELD_SENDER)
+            {
+                send_error(
+                    stream,
+                    serial,
+                    &message,
+                    destination,
+                    "org.freedesktop.DBus.Error.LimitsExceeded",
+                    "The message is too large",
+                )?;
+            }
+            continue;
+        }
         if message.kind != METHOD_CALL
             || message.text(FIELD_PATH) != Some("/org/freedesktop/Notifications")
         {
@@ -368,11 +428,11 @@ fn serve_notifications(
         }
         unwoken |= handle_notification_call(
             stream,
-            &mut serial,
+            serial,
             &message,
             sender,
             filter,
-            &mut next_id,
+            outbox,
             &mut senders,
         )?;
     }
@@ -387,7 +447,7 @@ fn handle_notification_call(
     message: &WireMessage,
     sender: &Sender<NotificationEvent>,
     filter: &NotificationFilter,
-    next_id: &mut u32,
+    outbox: &NotificationOutbox,
     senders: &mut Senders,
 ) -> io::Result<bool> {
     let destination = message.text(FIELD_SENDER).unwrap_or("");
@@ -408,9 +468,7 @@ fn handle_notification_call(
                 return Ok(false);
             };
             notification.id = if notification.id == 0 {
-                let id = *next_id;
-                *next_id = next_id.wrapping_add(1).max(1);
-                id
+                outbox.allocate_id()
             } else {
                 notification.id
             };
@@ -684,6 +742,12 @@ fn call_and_wait(
                     reply.text(FIELD_ERROR_NAME).unwrap_or("D-Bus method error"),
                 ));
             }
+            if reply.oversized {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "large D-Bus reply",
+                ));
+            }
             return Ok(reply);
         }
     }
@@ -885,22 +949,45 @@ fn read_message(stream: &mut impl Read) -> io::Result<WireMessage> {
     let body_len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
     let serial = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
     let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
-    if body_len > 16 * 1024 * 1024 || fields_len > 64 * 1024 {
+    let padded_fields = (fields_len + 7) & !7;
+    let length = (padded_fields as u64).saturating_add(body_len as u64);
+    if length > MAX_WIRE_MESSAGE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "large D-Bus message",
         ));
     }
-    let padded_fields = (fields_len + 7) & !7;
-    let mut remainder = vec![0; padded_fields + body_len];
-    stream.read_exact(&mut remainder)?;
-    let fields = decode_fields(&remainder[..fields_len])?;
-    Ok(WireMessage {
+    let mut message = WireMessage {
         kind: fixed[1],
         serial,
-        fields,
-        body: remainder[padded_fields..].to_vec(),
-    })
+        fields: HashMap::new(),
+        body: Vec::new(),
+        oversized: true,
+    };
+    if fields_len > MAX_FIELDS {
+        skip(stream, length)?;
+        return Ok(message);
+    }
+    let mut fields = vec![0; padded_fields];
+    stream.read_exact(&mut fields)?;
+    message.fields = decode_fields(&fields[..fields_len])?;
+    if body_len > MAX_BODY {
+        skip(stream, body_len as u64)?;
+        return Ok(message);
+    }
+    message.body = vec![0; body_len];
+    stream.read_exact(&mut message.body)?;
+    message.oversized = false;
+    Ok(message)
+}
+
+/// Reads past `length` bytes without keeping them.
+fn skip(stream: &mut impl Read, length: u64) -> io::Result<()> {
+    if io::copy(&mut stream.take(length), &mut io::sink())? == length {
+        Ok(())
+    } else {
+        Err(short())
+    }
 }
 
 fn decode_fields(bytes: &[u8]) -> io::Result<HashMap<u8, FieldValue>> {
@@ -1024,7 +1111,8 @@ mod tests {
         let (service, client) = UnixStream::pair().unwrap();
         let (sender, events) = std::sync::mpsc::channel();
         let filter = NotificationFilter::default();
-        let (mut serial, mut next_id) = (1, 1);
+        let outbox = NotificationOutbox::new().unwrap();
+        let mut serial = 1;
         let call = |member: &str, body: Vec<u8>| WireMessage {
             kind: METHOD_CALL,
             serial: 7,
@@ -1033,6 +1121,7 @@ mod tests {
                 (FIELD_SENDER, FieldValue::Text(":1.42".into())),
             ]),
             body,
+            oversized: false,
         };
         // A Notify carrying only a uint, and a non-UTF-8 summary.
         for body in [vec![1, 0, 0, 0], {
@@ -1049,7 +1138,7 @@ mod tests {
                 &call("Notify", body),
                 &sender,
                 &filter,
-                &mut next_id,
+                &outbox,
                 &mut Senders::default(),
             )
             .unwrap();
@@ -1068,7 +1157,7 @@ mod tests {
                 &call("CloseNotification", Vec::new()),
                 &sender,
                 &filter,
-                &mut next_id,
+                &outbox,
                 &mut Senders::default(),
             )
             .is_ok()
@@ -1092,7 +1181,7 @@ mod tests {
             &call("Notify", body),
             &sender,
             &filter,
-            &mut next_id,
+            &outbox,
             &mut Senders::default(),
         )
         .unwrap();
@@ -1101,6 +1190,65 @@ mod tests {
             events.try_recv(),
             Ok(NotificationEvent::Show(n)) if n.id == 1
         ));
+    }
+
+    #[test]
+    fn an_oversized_message_is_refused_and_the_service_keeps_serving() {
+        let (service, client) = UnixStream::pair().unwrap();
+        // A service that ended fails the test instead of blocking it.
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let (sender, _events) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(16 * 1024, &service);
+            serve_calls(
+                &service,
+                &mut reader,
+                &mut 1,
+                &sender,
+                &crystal_sys::poll::Waker::new().unwrap(),
+                &NotificationFilter::default(),
+                &NotificationOutbox::new().unwrap(),
+            )
+        });
+        let call = |serial: u32, member: &str, padding: usize, body: &[u8]| {
+            let fields = [
+                (
+                    FIELD_PATH,
+                    'o',
+                    FieldValue::Text("/org/freedesktop/Notifications".into()),
+                ),
+                (FIELD_MEMBER, 's', FieldValue::Text(member.into())),
+                (FIELD_SENDER, 's', FieldValue::Text(":1.42".into())),
+                (
+                    FIELD_INTERFACE,
+                    's',
+                    FieldValue::Text("x".repeat(padding + 1)),
+                ),
+            ];
+            let message = encode_message(METHOD_CALL, serial, &fields, body);
+            // The service may have ended: the reply below tells.
+            let _ = (&client).write_all(&message);
+        };
+        call(7, "Notify", 0, &vec![0; MAX_BODY + 1]);
+        let refused = read_message(&mut &client).unwrap();
+        assert_eq!(refused.kind, ERROR);
+        assert_eq!(refused.uint(FIELD_REPLY_SERIAL), Some(7));
+        assert_eq!(refused.text(FIELD_DESTINATION), Some(":1.42"));
+        assert_eq!(
+            refused.text(FIELD_ERROR_NAME),
+            Some("org.freedesktop.DBus.Error.LimitsExceeded")
+        );
+        // Too large a header names nobody to answer, but is read past too.
+        call(8, "Notify", MAX_FIELDS, &[1; 100]);
+        call(9, "GetServerInformation", 0, &[]);
+        let answered = read_message(&mut &client).unwrap();
+        assert_eq!(answered.kind, METHOD_RETURN);
+        assert_eq!(answered.uint(FIELD_REPLY_SERIAL), Some(9));
+        drop(client);
+        let ended = thread.join().unwrap().unwrap_err();
+        assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

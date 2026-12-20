@@ -86,6 +86,18 @@ pub mod fs {
         luna_gap!("set POSIX permission bits on a file")
     }
 
+    pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+        luna_gap!("creating a directory with given POSIX permission bits")
+    }
+
+    pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        luna_gap!("creating a file with given POSIX permission bits")
+    }
+
+    pub fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
+        luna_gap!("flushing one filesystem to its disk (syncfs)")
+    }
+
     pub fn chown(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
         luna_gap!("change a file's owner")
     }
@@ -263,6 +275,26 @@ pub mod pipe {
 
     pub fn nonblocking_read_pipe() -> io::Result<(File, File)> {
         luna_gap!("OBJECT_CREATE(create_kind::PIPE) plus a nonblocking FILE_STATUS flag")
+    }
+
+    pub struct PeerWriter {
+        _private: (),
+    }
+
+    impl PeerWriter {
+        pub fn new(fd: crate::fd::OwnedFd) -> Result<Self, crate::fd::OwnedFd> {
+            luna_gap!("a per-write nonblocking flag on pipes and sockets")
+        }
+
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            luna_gap!("a per-write nonblocking flag on pipes and sockets")
+        }
+    }
+
+    impl crate::fd::AsFd for PeerWriter {
+        fn as_fd(&self) -> crate::fd::BorrowedFd<'_> {
+            luna_gap!("a per-write nonblocking flag on pipes and sockets")
+        }
     }
 }
 

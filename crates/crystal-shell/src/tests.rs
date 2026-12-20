@@ -143,7 +143,7 @@ fn test_shell(name: &str) -> Shell {
         notification_rx: None,
         notification_waker: Arc::new(crystal_sys::poll::Waker::new().unwrap()),
         notification_filter: Arc::new(crystal_ui::dbus::NotificationFilter::default()),
-        notification_thread: None,
+        notification_service: None,
         notification_outbox: None,
         history_saved: None,
         save_history: false,

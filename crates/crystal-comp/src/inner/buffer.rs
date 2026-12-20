@@ -106,6 +106,8 @@ pub(super) fn read_whole(
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
     let (width, height) = (full.width, full.height);
     let len = width as usize * height as usize;
+    // A dma-buf commit left no pixels to copy from.
+    let previous = previous.filter(|(pixels, _)| shm.is_none() || pixels.len() == len);
     Ok(match (shm, previous, damaged) {
         // The GPU renderer reads a dma-buf itself; only the damage is kept.
         (None, previous, damaged) => {

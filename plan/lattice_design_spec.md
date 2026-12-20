@@ -72,7 +72,9 @@ here · Properties.
 ### Behavior
 - **Clipboard:** Cut and Copy keep one item. Paste copies it, or moves it
   for a cut, and makes the name unique ("notes (2).txt"). A cut item is
-  drawn at 50% until pasted.
+  drawn at 50% until pasted. A copy keeps permissions. A move to another
+  disk also keeps dates, and deletes the original only once the copy is
+  written to that disk.
 - **Rename** happens in place. The label becomes a field with the name
   selected up to the extension. Enter or clicking away saves, Escape
   cancels. New folders and files start in rename.

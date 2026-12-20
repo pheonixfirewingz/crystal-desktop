@@ -19,6 +19,7 @@ mod location;
 mod media;
 mod menu;
 mod notify;
+mod notify_service;
 mod osd;
 mod polkit;
 mod portal;
@@ -741,7 +742,7 @@ pub struct Shell {
     notification_rx: Option<Receiver<crystal_ui::dbus::NotificationEvent>>,
     notification_waker: Arc<crystal_sys::poll::Waker>,
     notification_filter: Arc<crystal_ui::dbus::NotificationFilter>,
-    notification_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    notification_service: Option<notify_service::Service>,
     /// Answers (actions, replies, closes) for the notification service.
     notification_outbox: Option<Arc<crystal_ui::dbus::NotificationOutbox>>,
     /// The notification history JSON last saved.
@@ -4935,14 +4936,8 @@ impl App for Shell {
                 if !events.is_empty() {
                     self.apply_notification_events(events, cx);
                 }
-                if self
-                    .notification_thread
-                    .as_ref()
-                    .is_some_and(|thread| thread.is_finished())
-                    && let Some(thread) = self.notification_thread.take()
-                    && let Ok(Err(error)) = thread.join()
-                {
-                    eprintln!("crystal-shell: notification service unavailable: {error}");
+                if let Some(service) = &mut self.notification_service {
+                    service.reap();
                 }
                 Redraw::None
             }
@@ -5088,6 +5083,9 @@ impl App for Shell {
         self.next_minute = next_minute_boundary();
         self.check_alarm(cx);
         self.reap_children();
+        if let Some(service) = &mut self.notification_service {
+            service.minute();
+        }
         taskbar::forget_path_lookups();
         let mut changed = self
             .status
@@ -5175,8 +5173,8 @@ fn main() -> Result<()> {
         .then(|| crystal_ui::dbus::NotificationOutbox::new().ok())
         .flatten()
         .map(Arc::new);
-    let notification_thread = notification_outbox.as_ref().map(|outbox| {
-        crystal_ui::dbus::spawn_notification_service(
+    let notification_service = notification_outbox.as_ref().map(|outbox| {
+        notify_service::Service::spawn(
             notification_tx,
             Arc::clone(&notification_waker),
             Arc::clone(&notification_filter),
@@ -5272,7 +5270,7 @@ fn main() -> Result<()> {
         notification_rx: Some(notification_rx),
         notification_waker,
         notification_filter,
-        notification_thread,
+        notification_service,
         notification_outbox,
         history_saved: None,
         save_history: !deterministic,

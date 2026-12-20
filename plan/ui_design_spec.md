@@ -863,6 +863,10 @@ Right Alt also acts as Super on keyboards without a logo key. In the web
 demo, either Alt key acts as
 Super, because the host desktop usually keeps the Super key.
 
+Locking takes the keyboard and pointer from every window and releases what
+they hold. Unlocking gives them back with the current modifiers. A key still
+held from the lock screen reaches no window.
+
 ## Notifications
 
 Notifications follow iOS. They are designed to cost nothing while they
@@ -1383,6 +1387,10 @@ Desktop & Windows › X11 apps); their windows arrive as ordinary
 `ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
 `ext_data_control_v1`: the lock screen, idle handling, and window switcher
 are Crystal's own.
+
+An app that stops reading for a while keeps its connection. Up to 1 MiB of
+events waits for it, with pointer motion reduced to the latest position.
+Only an app that falls further behind is disconnected.
 
 ## Efficiency budget
 
