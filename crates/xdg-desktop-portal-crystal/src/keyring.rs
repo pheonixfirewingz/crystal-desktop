@@ -59,14 +59,16 @@ pub fn retrieve(app_id: &str, fd: OwnedFd) -> Outcome {
             match written {
                 Ok(()) => Outcome::Delivered,
                 Err(error) => {
-                    eprintln!("crystal-shell: Secret portal: writing {app_id}'s key: {error}");
+                    eprintln!(
+                        "xdg-desktop-portal-crystal: Secret portal: writing {app_id}'s key: {error}"
+                    );
                     Outcome::Failed
                 }
             }
         }
         Ok(None) => Outcome::Cancelled,
         Err(error) => {
-            eprintln!("crystal-shell: Secret portal: {app_id}: {error}");
+            eprintln!("xdg-desktop-portal-crystal: Secret portal: {app_id}: {error}");
             Outcome::Failed
         }
     }
@@ -403,7 +405,7 @@ mod tests {
     /// Run inside a throwaway session with an unlocked keyring, e.g.
     /// `HOME=$(mktemp -d) dbus-run-session -- sh -c 'echo -n x |
     /// gnome-keyring-daemon --unlock --components=secrets >/dev/null &&
-    /// cargo test -p crystal-shell keyring -- --ignored'`.
+    /// cargo test -p xdg-desktop-portal-crystal keyring -- --ignored'`.
     #[test]
     #[ignore = "needs a disposable org.freedesktop.secrets session"]
     fn live_keys_are_created_once_then_returned() {

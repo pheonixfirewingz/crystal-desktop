@@ -1925,12 +1925,26 @@ impl Refract {
 
     pub(crate) fn mouse_page(&self, c: &Config) -> Vec<Item> {
         let speed = c.preference("pointer_speed", "50").parse().unwrap_or(50);
+        let double_click = c
+            .preference("double_click", crystal_config::DEFAULT_DOUBLE_CLICK)
+            .parse()
+            .unwrap_or(50);
         vec![
             group(vec![
                 self.slider("Pointer speed", "pointer_speed", speed, |v| {
                     percent("pointer_speed", v)
                 }),
                 self.flag(c, "Natural scrolling", "natural_scroll", false),
+                self.slider("Double-click speed", "double_click", double_click, |v| {
+                    percent("double_click", v)
+                }),
+                shown(
+                    "Double click",
+                    format!(
+                        "Second click within {} ms",
+                        crystal_config::double_click_ms(double_click)
+                    ),
+                ),
             ]),
             section(
                 vec![

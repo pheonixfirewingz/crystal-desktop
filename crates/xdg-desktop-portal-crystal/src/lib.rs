@@ -1,19 +1,27 @@
 //! XDG Desktop Portal backend (`org.freedesktop.impl.portal.desktop.crystal`).
 //!
-//! Serves all Crystal portal interfaces on one session D-Bus connection and
-//! one poll thread (blocking in `crystal_sys::poll::wait` with `None` while
-//! idle — zero idle wakeups):
+//! Serves all general Crystal desktop portal interfaces on one session D-Bus
+//! connection and one poll thread (blocking in `crystal_sys::poll::wait` with
+//! `None` while idle — zero idle wakeups) so Crystal needs no GTK portal
+//! fallback:
 //!
 //! - `org.freedesktop.impl.portal.Settings` (colour scheme, accent, contrast,
 //!   pointer and text size)
 //! - `org.freedesktop.impl.portal.FileChooser` (native `FileChooser` modal)
+//! - `org.freedesktop.impl.portal.AppChooser` (native `Open With` modal)
 //! - `org.freedesktop.impl.portal.OpenURI` (Lattice for folders, `xdg-open` for URIs/files)
 //! - `org.freedesktop.impl.portal.Notification` (Crystal banner & centre)
 //! - `org.freedesktop.impl.portal.Inhibit` (compositor idle/suspend inhibition)
 //! - `org.freedesktop.impl.portal.GlobalShortcuts` (compositor key bindings)
-//! - `org.freedesktop.impl.portal.Secret` (per-app keys in the user's keyring, see `keyring`)
+//! - `org.freedesktop.impl.portal.Access` (permission confirmation modal)
 //! - `org.freedesktop.impl.portal.Background` (app states from the compositor's windows)
+//! - `org.freedesktop.impl.portal.Account` (user identity and avatar)
+//! - `org.freedesktop.impl.portal.Wallpaper` (desktop wallpaper)
 //! - `org.freedesktop.impl.portal.Print` (print dialog and CUPS jobs, see `print`)
+//! - `org.freedesktop.impl.portal.Email` (`mailto:` via default handler)
+//! - `org.freedesktop.impl.portal.DynamicLauncher` (launcher confirmation)
+//! - `org.freedesktop.impl.portal.Lockdown` (desktop lockdown flags)
+//! - `org.freedesktop.impl.portal.Secret` (per-app keys in the user's keyring, see `keyring`)
 //!
 //! `Screenshot`, `PickColor`, and `ScreenCast` are not here: screen pixels
 //! leave the compositor only through `crystal-capture`, which serves those
@@ -22,10 +30,17 @@
 //! Location and Camera have no backend interface: the frontend talks to
 //! GeoClue and PipeWire itself and asks the user through `Access`.
 
+pub mod app_chooser;
+mod keyring;
+pub mod print;
+
+use crate::app_chooser::{
+    AppChooserDialog, AppChooserMsg, AppChooserOutcome, AppChooserRequest, MAX_CHOICES,
+};
 use crate::print::{PrintDialog, PrintMsg, PrintOutcome, PrintRequest, PrintSettings};
-use crate::theme_export::{APPEARANCE, INTERFACE, Look, wants};
 use crystal_sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crystal_sys::poll::{PollFd, Waker};
+use crystal_ui::apps::AppEntry;
 use crystal_ui::dbus::{Bus, BusKind, Kind, Message, Value};
 use crystal_ui::event::{Breakpoint, Key, KeyEvent};
 use crystal_ui::geom::{Insets, Radii, Size};
@@ -45,11 +60,90 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const APPEARANCE: &str = "org.freedesktop.appearance";
+pub const INTERFACE: &str = "org.gnome.desktop.interface";
+
+/// Appearance values published through `org.freedesktop.impl.portal.Settings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortalLook {
+    pub dark: bool,
+    /// `0xRRGGBB`.
+    pub accent: u32,
+    pub contrast: bool,
+    pub cursor_theme: String,
+    pub cursor_size: u32,
+    pub text_scale: f32,
+}
+
+impl PortalLook {
+    fn rgb(&self) -> (u8, u8, u8) {
+        (
+            (self.accent >> 16) as u8,
+            (self.accent >> 8) as u8,
+            self.accent as u8,
+        )
+    }
+
+    fn text_factor(&self) -> f64 {
+        (f64::from(self.text_scale) * 100.0).round() / 100.0
+    }
+
+    /// The portal's settings: namespace, key, and value.
+    pub fn settings(&self) -> Vec<(&'static str, &'static str, Value)> {
+        let (r, g, b) = self.rgb();
+        vec![
+            (
+                APPEARANCE,
+                "color-scheme",
+                Value::U32(if self.dark { 1 } else { 2 }),
+            ),
+            (
+                APPEARANCE,
+                "accent-color",
+                Value::Struct(vec![
+                    Value::F64(f64::from(r) / 255.0),
+                    Value::F64(f64::from(g) / 255.0),
+                    Value::F64(f64::from(b) / 255.0),
+                ]),
+            ),
+            (APPEARANCE, "contrast", Value::U32(u32::from(self.contrast))),
+            (
+                INTERFACE,
+                "cursor-theme",
+                Value::Str(self.cursor_theme.clone()),
+            ),
+            (
+                INTERFACE,
+                "cursor-size",
+                Value::I32(self.cursor_size as i32),
+            ),
+            (
+                INTERFACE,
+                "text-scaling-factor",
+                Value::F64(self.text_factor()),
+            ),
+        ]
+    }
+}
+
+/// Picks the settings a `ReadAll` namespace list asks for (`*` suffixes
+/// are globs; an empty list means all).
+pub fn wants(namespaces: &[String], namespace: &str) -> bool {
+    namespaces.is_empty()
+        || namespaces
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => namespace.starts_with(prefix),
+                None => pattern == namespace || pattern.is_empty(),
+            })
+}
+
 const PORTAL_NAME: &str = "org.freedesktop.impl.portal.desktop.crystal";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
 const IFACE_SETTINGS: &str = "org.freedesktop.impl.portal.Settings";
 const IFACE_FILE_CHOOSER: &str = "org.freedesktop.impl.portal.FileChooser";
+const IFACE_APP_CHOOSER: &str = "org.freedesktop.impl.portal.AppChooser";
 const IFACE_OPEN_URI: &str = "org.freedesktop.impl.portal.OpenURI";
 const FILE_MANAGER_NAME: &str = "org.freedesktop.FileManager1";
 const IFACE_FILE_MANAGER: &str = "org.freedesktop.FileManager1";
@@ -63,7 +157,10 @@ const IFACE_WALLPAPER: &str = "org.freedesktop.impl.portal.Wallpaper";
 const IFACE_PRINT: &str = "org.freedesktop.impl.portal.Print";
 const IFACE_EMAIL: &str = "org.freedesktop.impl.portal.Email";
 const IFACE_DYNAMIC_LAUNCHER: &str = "org.freedesktop.impl.portal.DynamicLauncher";
+const IFACE_LOCKDOWN: &str = "org.freedesktop.impl.portal.Lockdown";
 const IFACE_SECRET: &str = "org.freedesktop.impl.portal.Secret";
+/// Maximum action buttons kept on a portal notification.
+const MAX_NOTIFICATION_BUTTONS: usize = 3;
 /// Print requests open or sending at once; more are refused.
 const MAX_PENDING_PRINTS: usize = 4;
 /// Settings `PreparePrint` answered, kept for the `Print` that follows.
@@ -72,6 +169,8 @@ const MAX_PRINT_TOKENS: usize = 16;
 const MAX_PENDING_SECRETS: usize = 8;
 /// FileChooser requests open at once; more are refused.
 const MAX_PENDING_FILE_CHOOSERS: usize = 8;
+/// AppChooser requests open at once; more are refused.
+const MAX_PENDING_APP_CHOOSERS: usize = 8;
 /// Access confirmation dialogs open at once; more are refused.
 const MAX_PENDING_ACCESS: usize = 16;
 /// Active portal inhibitors tracked at once; more are refused.
@@ -129,6 +228,11 @@ pub struct AccessRequest {
 #[derive(Debug)]
 pub enum PortalEvent {
     OpenFileChooser(FileChooserRequest),
+    OpenAppChooser(AppChooserRequest),
+    UpdateAppChooser {
+        handle: String,
+        choices: Vec<String>,
+    },
     CloseDialog {
         handle: String,
     },
@@ -171,6 +275,10 @@ enum PortalCommand {
         handle: String,
         paths: Option<Vec<PathBuf>>,
     },
+    AppChooserDone {
+        handle: String,
+        choice: Option<String>,
+    },
     AccessDecision {
         handle: String,
         approved: bool,
@@ -208,6 +316,7 @@ enum PortalCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PortalDialogMsg {
     File(FileChooserMsg),
+    AppChooser(AppChooserMsg),
     AccessGrant,
     AccessDeny,
     Print(PrintMsg),
@@ -221,6 +330,7 @@ pub enum PortalDialog {
         kind: FileChooserKind,
         save_name: String,
     },
+    AppChooser(Box<AppChooserDialog>),
     Access(AccessRequest),
     Print(Box<PrintDialog>),
 }
@@ -237,12 +347,53 @@ impl PortalDialog {
             FileFilter::ALL,
             Some(&req.start_dir),
         ));
-        Self::FileChooser {
+        let mut dialog = Self::FileChooser {
             handle: req.handle,
             chooser,
             kind: req.kind,
             save_name,
+        };
+        dialog.sync_ready();
+        dialog
+    }
+
+    /// Enables the chooser's accept button for saving once there is a name,
+    /// and always for folder pickers: neither needs a selected file.
+    fn sync_ready(&mut self) {
+        if let Self::FileChooser {
+            chooser,
+            kind,
+            save_name,
+            ..
+        } = self
+        {
+            chooser.set_ready(match kind {
+                FileChooserKind::Save { .. } => Some(!save_name.trim().is_empty()),
+                FileChooserKind::SaveFiles { .. } | FileChooserKind::Open { directory: true } => {
+                    Some(true)
+                }
+                FileChooserKind::Open { directory: false } => None,
+            });
         }
+    }
+
+    pub fn from_app_chooser_request(req: AppChooserRequest, installed: &[AppEntry]) -> Self {
+        Self::AppChooser(Box::new(AppChooserDialog::new(req, installed)))
+    }
+
+    pub fn update_app_chooser_choices(
+        &mut self,
+        handle: &str,
+        choices: &[String],
+        installed: &[AppEntry],
+    ) -> bool {
+        if let Self::AppChooser(dialog) = self
+            && dialog.handle == handle
+        {
+            dialog.update_choices(choices, installed);
+            return true;
+        }
+        false
     }
 
     pub fn from_access_request(req: AccessRequest) -> Self {
@@ -256,32 +407,51 @@ impl PortalDialog {
     pub fn handle(&self) -> &str {
         match self {
             Self::FileChooser { handle, .. } => handle,
+            Self::AppChooser(dialog) => &dialog.handle,
             Self::Access(req) => &req.handle,
             Self::Print(dialog) => &dialog.handle,
         }
     }
 
     pub fn type_text(&mut self, text: &str) -> bool {
-        let Self::FileChooser {
-            kind: FileChooserKind::Save { .. },
-            save_name,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        let mut changed = false;
-        for ch in text.chars() {
-            if !ch.is_control() && ch != '/' && save_name.len() < 255 {
-                save_name.push(ch);
-                changed = true;
-            }
-        }
+        let changed = self.type_text_inner(text);
+        self.sync_ready();
         changed
     }
 
-    pub fn key(&mut self, event: &KeyEvent) -> DialogOutcome {
+    fn type_text_inner(&mut self, text: &str) -> bool {
         match self {
+            Self::AppChooser(dialog) => dialog.type_text(text),
+            Self::FileChooser {
+                kind: FileChooserKind::Save { .. },
+                save_name,
+                ..
+            } => {
+                let mut changed = false;
+                for ch in text.chars() {
+                    if !ch.is_control() && ch != '/' && save_name.len() < 255 {
+                        save_name.push(ch);
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    pub fn key(&mut self, event: &KeyEvent) -> DialogOutcome {
+        let outcome = self.key_inner(event);
+        self.sync_ready();
+        outcome
+    }
+
+    fn key_inner(&mut self, event: &KeyEvent) -> DialogOutcome {
+        match self {
+            Self::AppChooser(dialog) => {
+                let outcome = dialog.key(event);
+                app_chooser_outcome(dialog, outcome)
+            }
             Self::Print(dialog) => {
                 let outcome = dialog.key(event);
                 print_outcome(dialog, outcome)
@@ -347,6 +517,12 @@ impl PortalDialog {
     }
 
     pub fn update(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
+        let outcome = self.update_inner(msg);
+        self.sync_ready();
+        outcome
+    }
+
+    fn update_inner(&mut self, msg: PortalDialogMsg) -> DialogOutcome {
         match (self, msg) {
             (
                 Self::FileChooser {
@@ -406,6 +582,10 @@ impl PortalDialog {
                 let ev = chooser.update(fmsg);
                 map_chooser_event(handle, chooser, kind, save_name, ev)
             }
+            (Self::AppChooser(dialog), PortalDialogMsg::AppChooser(msg)) => {
+                let outcome = dialog.update(msg);
+                app_chooser_outcome(dialog, outcome)
+            }
             (Self::Access(req), PortalDialogMsg::AccessGrant) => DialogOutcome::Access {
                 handle: req.handle.clone(),
                 approved: true,
@@ -428,6 +608,9 @@ impl PortalDialog {
         breakpoint: Breakpoint,
     ) -> Node<M> {
         match self {
+            Self::AppChooser(dialog) => {
+                dialog.view(viewport, |msg| M::from(PortalDialogMsg::AppChooser(msg)))
+            }
             Self::Print(dialog) => {
                 dialog.view(viewport, |msg| M::from(PortalDialogMsg::Print(msg)))
             }
@@ -556,6 +739,17 @@ impl PortalDialog {
     }
 }
 
+fn app_chooser_outcome(dialog: &AppChooserDialog, outcome: AppChooserOutcome) -> DialogOutcome {
+    match outcome {
+        AppChooserOutcome::Unchanged => DialogOutcome::Unchanged,
+        AppChooserOutcome::Changed => DialogOutcome::Changed,
+        AppChooserOutcome::Done(choice) => DialogOutcome::AppChosen {
+            handle: dialog.handle.clone(),
+            choice,
+        },
+    }
+}
+
 fn print_outcome(dialog: &PrintDialog, outcome: PrintOutcome) -> DialogOutcome {
     match outcome {
         PrintOutcome::Unchanged => DialogOutcome::Unchanged,
@@ -605,6 +799,10 @@ pub enum DialogOutcome {
         handle: String,
         paths: Option<Vec<PathBuf>>,
     },
+    AppChosen {
+        handle: String,
+        choice: Option<String>,
+    },
     Access {
         handle: String,
         approved: bool,
@@ -617,7 +815,7 @@ pub enum DialogOutcome {
 
 /// Handle to the Crystal XDG Desktop Portal backend thread.
 pub struct Portal {
-    look: Arc<Mutex<Option<Look>>>,
+    look: Arc<Mutex<Option<PortalLook>>>,
     event_rx: Receiver<PortalEvent>,
     cmd_tx: Sender<PortalCommand>,
     shell_waker: Arc<Waker>,
@@ -646,7 +844,7 @@ impl Portal {
     /// Claims `org.freedesktop.impl.portal.desktop.crystal` on the session bus
     /// and serves all Crystal portal interfaces until the shell exits.
     pub fn start() -> Option<Self> {
-        let look = Arc::new(Mutex::new(None::<Look>));
+        let look = Arc::new(Mutex::new(None::<PortalLook>));
         let logout_inhibitors = Arc::new(Mutex::new(Vec::new()));
         let shared_logout = Arc::clone(&logout_inhibitors);
         let shell_waker = Arc::new(Waker::new().ok()?);
@@ -704,7 +902,7 @@ impl Portal {
         events
     }
 
-    pub fn update_look(&self, look: &Look) {
+    pub fn update_look(&self, look: &PortalLook) {
         if let Ok(mut slot) = self.look.lock()
             && slot.as_ref() != Some(look)
         {
@@ -717,6 +915,13 @@ impl Portal {
         let _ = self
             .cmd_tx
             .send(PortalCommand::FileChooserDone { handle, paths });
+        self.portal_waker.wake();
+    }
+
+    pub fn finish_app_chooser(&self, handle: String, choice: Option<String>) {
+        let _ = self
+            .cmd_tx
+            .send(PortalCommand::AppChooserDone { handle, choice });
         self.portal_waker.wake();
     }
 
@@ -799,6 +1004,11 @@ struct PendingAccess {
     on_grant: AccessAction,
 }
 
+struct PendingAppChooser {
+    call: Message,
+    activation_token: Option<String>,
+}
+
 enum AccessAction {
     Empty,
     DynamicLauncher { name: String, token: String },
@@ -816,6 +1026,7 @@ struct PendingPrint {
 
 struct PortalState {
     pending_file_choosers: HashMap<String, Message>,
+    pending_app_choosers: HashMap<String, PendingAppChooser>,
     pending_access: HashMap<String, PendingAccess>,
     inhibitors: HashMap<String, InhibitorEntry>, // handle -> (flags, sender)
     inhibit_active: bool,
@@ -841,6 +1052,7 @@ impl PortalState {
     fn new(worker_tx: Sender<PortalCommand>, portal_waker: Arc<Waker>) -> Self {
         Self {
             pending_file_choosers: HashMap::new(),
+            pending_app_choosers: HashMap::new(),
             pending_access: HashMap::new(),
             inhibitors: HashMap::new(),
             inhibit_active: false,
@@ -943,7 +1155,7 @@ impl PortalState {
 }
 
 fn run_portal_loop(
-    shared_look: Arc<Mutex<Option<Look>>>,
+    shared_look: Arc<Mutex<Option<PortalLook>>>,
     event_tx: Sender<PortalEvent>,
     (cmd_tx, cmd_rx): (Sender<PortalCommand>, Receiver<PortalCommand>),
     shell_waker: Arc<Waker>,
@@ -960,10 +1172,10 @@ fn run_portal_loop(
     }
     // Best-effort: serve org.freedesktop.FileManager1 so xdg-desktop-portal's
     // OpenDirectory (e.g. Flatpak apps like Minecraft/PrismLauncher) opens
-    // folders directly in Lattice without needing a GTK fallback portal.
+    // folders directly in Lattice.
     let _ = bus.request_name(FILE_MANAGER_NAME, 0x2 | 0x4);
 
-    let mut sent_look: Option<Look> = None;
+    let mut sent_look: Option<PortalLook> = None;
     let mut state = PortalState::new(cmd_tx, Arc::clone(&portal_waker));
     state.logout_inhibitors = logout_inhibitors;
 
@@ -986,7 +1198,10 @@ fn run_portal_loop(
             if let Some(look) = &current_look
                 && sent_look.as_ref() != Some(look)
             {
-                let old = sent_look.as_ref().map(Look::settings).unwrap_or_default();
+                let old = sent_look
+                    .as_ref()
+                    .map(PortalLook::settings)
+                    .unwrap_or_default();
                 for setting in look.settings() {
                     if old.contains(&setting) {
                         continue;
@@ -1015,7 +1230,7 @@ fn run_portal_loop(
             let Ok(messages) = bus.receive_with_fds() else {
                 return;
             };
-            let look = current_look.unwrap_or(Look {
+            let look = current_look.unwrap_or(PortalLook {
                 dark: false,
                 accent: 0x2f7cf0,
                 contrast: false,
@@ -1123,7 +1338,7 @@ fn handle_command(
             let code = match &result {
                 Ok(_) => RESPONSE_OK,
                 Err(message) => {
-                    eprintln!("crystal-shell: Print portal: {message}");
+                    eprintln!("xdg-desktop-portal-crystal: Print portal: {message}");
                     let _ = event_tx.send(PortalEvent::AddNotification {
                         app_id: "crystal-print".into(),
                         id: format!("print-{handle}"),
@@ -1165,6 +1380,30 @@ fn handle_command(
                     None => {
                         let _ = bus.reply(
                             &call,
+                            &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+                        );
+                    }
+                }
+            }
+        }
+        PortalCommand::AppChooserDone { handle, choice } => {
+            if let Some(pending) = state.pending_app_choosers.remove(&handle) {
+                match choice {
+                    Some(choice) => {
+                        let mut props = vec![("choice", Value::str(choice))];
+                        if let Some(token) = pending.activation_token
+                            && !token.is_empty()
+                        {
+                            props.push(("activation_token", Value::str(token)));
+                        }
+                        let _ = bus.reply(
+                            &pending.call,
+                            &[Value::U32(RESPONSE_OK), Value::properties(props)],
+                        );
+                    }
+                    None => {
+                        let _ = bus.reply(
+                            &pending.call,
                             &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
                         );
                     }
@@ -1242,7 +1481,7 @@ fn handle_call(
     state: &mut PortalState,
     call: &Message,
     fds: Vec<OwnedFd>,
-    look: &Look,
+    look: &PortalLook,
     event_tx: &Sender<PortalEvent>,
     shell_waker: &Waker,
 ) -> io::Result<()> {
@@ -1252,6 +1491,16 @@ fn handle_call(
         if let Some(pending) = state.pending_file_choosers.remove(&handle) {
             let _ = bus.reply(
                 &pending,
+                &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
+            );
+            let _ = event_tx.send(PortalEvent::CloseDialog {
+                handle: handle.clone(),
+            });
+            shell_waker.wake();
+        }
+        if let Some(pending) = state.pending_app_choosers.remove(&handle) {
+            let _ = bus.reply(
+                &pending.call,
                 &[Value::U32(RESPONSE_CANCELLED), Value::properties([])],
             );
             let _ = event_tx.send(PortalEvent::CloseDialog {
@@ -1432,6 +1681,53 @@ fn handle_call(
             Ok(())
         }
 
+        // ---- AppChooser ----
+        (IFACE_APP_CHOOSER, "ChooseApplication") => {
+            let handle = arg_str(call, 0);
+            let app_id = arg_str(call, 1);
+            let choices = call
+                .args
+                .get(3)
+                .map(extract_string_list)
+                .unwrap_or_default();
+            let options = call.args.get(4);
+            if handle.is_empty()
+                || state.pending_app_choosers.len() >= MAX_PENDING_APP_CHOOSERS
+                || state.pending_app_choosers.contains_key(&handle)
+            {
+                return bus.reply(call, &[Value::U32(RESPONSE_OTHER), Value::properties([])]);
+            }
+            let activation_token = options
+                .and_then(|o| o.get("activation_token"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let req = build_app_chooser_request(handle.clone(), app_id, choices, options);
+            state.pending_app_choosers.insert(
+                handle,
+                PendingAppChooser {
+                    call: call.clone(),
+                    activation_token,
+                },
+            );
+            let _ = event_tx.send(PortalEvent::OpenAppChooser(req));
+            shell_waker.wake();
+            Ok(())
+        }
+        (IFACE_APP_CHOOSER, "UpdateChoices") => {
+            let handle = arg_str(call, 0);
+            let choices = call
+                .args
+                .get(1)
+                .map(extract_string_list)
+                .unwrap_or_default();
+            if state.pending_app_choosers.contains_key(&handle) {
+                let _ = event_tx.send(PortalEvent::UpdateAppChooser { handle, choices });
+                shell_waker.wake();
+            }
+            bus.reply(call, &[])
+        }
+
         // ---- OpenURI ----
         (IFACE_OPEN_URI, "OpenURI") => {
             let uri = call.args.get(3).and_then(Value::as_str).unwrap_or("");
@@ -1514,7 +1810,7 @@ fn handle_call(
                             let action = button.get("action")?.as_str()?;
                             Some((action.to_owned(), label.to_owned()))
                         })
-                        .take(crate::notify::MAX_BUTTONS)
+                        .take(MAX_NOTIFICATION_BUTTONS)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2063,6 +2359,7 @@ fn portal_property(iface: &str, prop: &str) -> Option<Value> {
     match (iface, prop) {
         (IFACE_SETTINGS, "version") => Some(Value::U32(2)),
         (IFACE_FILE_CHOOSER, "version") => Some(Value::U32(4)),
+        (IFACE_APP_CHOOSER, "version") => Some(Value::U32(2)),
         (IFACE_OPEN_URI, "version") => Some(Value::U32(4)),
         (IFACE_NOTIFICATION, "version") => Some(Value::U32(1)),
         (IFACE_INHIBIT, "version") => Some(Value::U32(3)),
@@ -2076,6 +2373,16 @@ fn portal_property(iface: &str, prop: &str) -> Option<Value> {
         (IFACE_SECRET, "version") => Some(Value::U32(1)),
         (IFACE_DYNAMIC_LAUNCHER, "version") => Some(Value::U32(1)),
         (IFACE_DYNAMIC_LAUNCHER, "SupportedLauncherTypes") => Some(Value::U32(3)),
+        (
+            IFACE_LOCKDOWN,
+            "disable-printing"
+            | "disable-save-to-disk"
+            | "disable-application-handlers"
+            | "disable-location"
+            | "disable-camera"
+            | "disable-microphone"
+            | "disable-sound-output",
+        ) => Some(Value::Bool(false)),
         _ => None,
     }
 }
@@ -2084,6 +2391,7 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
     match iface {
         IFACE_SETTINGS => vec![("version", Value::U32(2))],
         IFACE_FILE_CHOOSER => vec![("version", Value::U32(4))],
+        IFACE_APP_CHOOSER => vec![("version", Value::U32(2))],
         IFACE_OPEN_URI => vec![("version", Value::U32(4))],
         IFACE_NOTIFICATION => vec![("version", Value::U32(1))],
         IFACE_INHIBIT => vec![("version", Value::U32(3))],
@@ -2097,6 +2405,15 @@ fn portal_all_properties(iface: &str) -> Vec<(&'static str, Value)> {
         IFACE_DYNAMIC_LAUNCHER => vec![
             ("version", Value::U32(1)),
             ("SupportedLauncherTypes", Value::U32(3)),
+        ],
+        IFACE_LOCKDOWN => vec![
+            ("disable-printing", Value::Bool(false)),
+            ("disable-save-to-disk", Value::Bool(false)),
+            ("disable-application-handlers", Value::Bool(false)),
+            ("disable-location", Value::Bool(false)),
+            ("disable-camera", Value::Bool(false)),
+            ("disable-microphone", Value::Bool(false)),
+            ("disable-sound-output", Value::Bool(false)),
         ],
         IFACE_SECRET => vec![("version", Value::U32(1))],
         _ => Vec::new(),
@@ -2316,6 +2633,40 @@ fn percent_encode_query(input: &str) -> String {
         }
     }
     out
+}
+
+/// Parses `AppChooser` D-Bus options into an [`AppChooserRequest`].
+pub fn build_app_chooser_request(
+    handle: String,
+    app_id: String,
+    choices: Vec<String>,
+    options: Option<&Value>,
+) -> AppChooserRequest {
+    let opt_str = |key: &str| {
+        options
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    AppChooserRequest {
+        handle,
+        app_id,
+        choices,
+        last_choice: opt_str("last_choice"),
+        content_type: opt_str("content_type"),
+        uri: opt_str("uri"),
+        filename: opt_str("filename"),
+    }
+}
+
+fn extract_string_list(value: &Value) -> Vec<String> {
+    value
+        .items()
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .take(MAX_CHOICES)
+        .collect()
 }
 
 /// Parses `FileChooser` D-Bus options into a [`FileChooserRequest`].
@@ -2657,5 +3008,75 @@ mod tests {
                 current_name: "report.pdf".into()
             }
         );
+    }
+
+    #[test]
+    fn parses_app_chooser_options() {
+        let options = Value::properties([
+            ("last_choice", Value::str("crystal.opal")),
+            ("content_type", Value::str("image/png")),
+            ("filename", Value::str("cat.png")),
+            ("uri", Value::str("file:///tmp/cat.png")),
+        ]);
+        let req = build_app_chooser_request(
+            "/org/freedesktop/portal/desktop/request/1/a".into(),
+            "org.example.App".into(),
+            vec!["crystal.opal".into(), "org.mozilla.firefox".into()],
+            Some(&options),
+        );
+        assert_eq!(req.last_choice.as_deref(), Some("crystal.opal"));
+        assert_eq!(req.content_type.as_deref(), Some("image/png"));
+        assert_eq!(req.filename.as_deref(), Some("cat.png"));
+        assert_eq!(req.uri.as_deref(), Some("file:///tmp/cat.png"));
+    }
+
+    #[test]
+    fn exposes_lockdown_and_app_chooser_properties() {
+        let lockdown = portal_all_properties(IFACE_LOCKDOWN);
+        assert_eq!(lockdown.len(), 7);
+        for (name, value) in lockdown {
+            assert_eq!(value, Value::Bool(false), "lockdown {name}");
+            assert_eq!(
+                portal_property(IFACE_LOCKDOWN, name),
+                Some(Value::Bool(false))
+            );
+        }
+        assert_eq!(
+            portal_property(IFACE_APP_CHOOSER, "version"),
+            Some(Value::U32(2))
+        );
+    }
+
+    #[test]
+    fn save_is_ready_with_a_name_and_no_selected_file() {
+        let ready = |dialog: &PortalDialog| match dialog {
+            PortalDialog::FileChooser { chooser, .. } => chooser.accept_ready(),
+            _ => unreachable!(),
+        };
+        let request = |kind| FileChooserRequest {
+            handle: "/request/1".into(),
+            title: "Save File".into(),
+            accept_label: "Save".into(),
+            start_dir: std::env::temp_dir(),
+            kind,
+        };
+        // A browser download names the file; nothing in the list is picked.
+        let mut save = PortalDialog::from_file_request(request(FileChooserKind::Save {
+            current_name: "a.pdf".into(),
+        }));
+        assert!(ready(&save));
+        let backspace = KeyEvent::new(14, true, Default::default());
+        for _ in 0.."a.pdf".len() {
+            save.key(&backspace);
+        }
+        assert!(!ready(&save));
+        assert!(save.type_text("b"));
+        assert!(ready(&save));
+        let folder =
+            PortalDialog::from_file_request(request(FileChooserKind::Open { directory: true }));
+        assert!(ready(&folder));
+        let open =
+            PortalDialog::from_file_request(request(FileChooserKind::Open { directory: false }));
+        assert!(!ready(&open));
     }
 }

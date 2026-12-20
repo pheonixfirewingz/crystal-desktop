@@ -54,6 +54,7 @@ The higher priority wins a trade-off. Say so in the change description.
 | `crystal-ui` | App framework: Wayland client, D-Bus, widgets |
 | `crystal-config` | Shared configuration |
 | `crystal-shell` | Taskbar, Start, Quick Settings, notifications |
+| `xdg-desktop-portal-crystal` | XDG Desktop Portal backend hosted in-process by `crystal-shell` (Settings, FileChooser, AppChooser, Print, Access, Notification, Inhibit, GlobalShortcuts, Background, Account, Wallpaper, Email, DynamicLauncher, Lockdown, Secret, OpenURI) |
 | `crystal-onyx`, `crystal-lattice`, `crystal-refract`, `crystal-beryl` | Terminal, files, settings, notes |
 | `crystal-opal` | Image viewer (PNG, JPEG, BMP, WebP, JPEG XL, SVG) |
 | `crystal-reader` | Screen reader: the `crystal_a11y_consumer_v1` screen reader consumer, speech through speech-dispatcher or espeak-ng |

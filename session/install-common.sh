@@ -10,11 +10,11 @@ crystal_install_usage() {
 Usage: $script [OPTIONS]
 
   (no flags)        Build and install to ~/.local/lib/crystal and ~/.local/bin
-  --system          Also install wayland-sessions entry, settings portal,
+  --system          Also install wayland-sessions entry, portal backend,
                     power udev rules, and Refract's Polkit helper (sudo)
   --greeter         Also install Crystal root-owned in /usr/lib/crystal with
                     crystal-greeter, PAM, sysusers, tmpfiles, systemd unit,
-                    settings portal, and power udev rules (sudo)
+                    portal backend, and power udev rules (sudo)
   --enable-greeter  Implies --greeter, and switches the enabled display manager
                     to crystal-greeter.service (sudo; does not reboot)
   --switch-greeter  Alias for --enable-greeter
@@ -120,14 +120,15 @@ crystal_install_unlock_pam() {
     echo "installed PAM services crystal-lock and crystal-fingerprint"
 }
 
-# Installs the Crystal Settings portal backend and power/backlight udev rules.
+# Installs the Crystal portal backend (`xdg-desktop-portal-crystal` and
+# `crystal-capture`) and power/backlight udev rules.
 crystal_install_system_extras() {
     sudo install -Dm 644 session/crystal.portal /usr/share/xdg-desktop-portal/portals/crystal.portal
     sudo install -Dm 644 session/crystal-portals.conf /usr/share/xdg-desktop-portal/crystal-portals.conf
     sudo install -Dm 644 session/crystal-capture.portal /usr/share/xdg-desktop-portal/portals/crystal-capture.portal
     sudo install -Dm 644 session/org.freedesktop.impl.portal.desktop.crystal.capture.service \
         /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.crystal.capture.service
-    echo "installed the Crystal settings portal backend"
+    echo "installed the Crystal portal backend"
     sudo install -Dm 644 session/90-crystal-power.rules /etc/udev/rules.d/90-crystal-power.rules
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true
     sudo udevadm trigger --subsystem-match=backlight --subsystem-match=power_supply --subsystem-match=platform-profile --subsystem-match=cpu >/dev/null 2>&1 || true

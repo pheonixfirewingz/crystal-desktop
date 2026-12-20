@@ -85,9 +85,10 @@ impl Usage {
             self.fixture();
         } else {
             let cpu = crystal_sys::system::cpu_times().ok();
+            let freq_scale = crystal_sys::system::cpu_freq_scale().unwrap_or(1.0);
             self.cpu_tenths = cpu
                 .zip(self.last_cpu)
-                .and_then(|(now, then)| rounded_cpu_tenths(now, then));
+                .and_then(|(now, then)| rounded_cpu_tenths(now, then, freq_scale));
             self.memory = crystal_sys::system::memory().ok();
             self.gpu_in_ram_kib = if self.is_integrated_gpu() {
                 crystal_sys::system::gpu_memory_kib().unwrap_or(0)
@@ -113,9 +114,10 @@ impl Usage {
 
     fn measure(&mut self, apps: &[AppEntry]) {
         let cpu = crystal_sys::system::cpu_times().ok();
+        let freq_scale = crystal_sys::system::cpu_freq_scale().unwrap_or(1.0);
         self.cpu_tenths = cpu
             .zip(self.last_cpu)
-            .and_then(|(now, then)| rounded_cpu_tenths(now, then));
+            .and_then(|(now, then)| rounded_cpu_tenths(now, then, freq_scale));
         self.memory = crystal_sys::system::memory().ok();
         let total_ticks = cpu
             .zip(self.last_proc_cpu)
@@ -187,9 +189,9 @@ fn format_tenths_percent(tenths: u16) -> String {
     format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
-/// Rounds CPU utilization to the nearest tenth of a percent (`0.0%`–`100.0%`).
-fn rounded_cpu_tenths(now: CpuTimes, earlier: CpuTimes) -> Option<u16> {
-    now.percent_f32_since(earlier)
+/// Rounds frequency-scaled CPU utilization to the nearest tenth of a percent (`0.0%`–`100.0%`).
+fn rounded_cpu_tenths(now: CpuTimes, earlier: CpuTimes, freq_scale: f32) -> Option<u16> {
+    now.scaled_percent_f32_since(earlier, freq_scale)
         .map(|pct| (pct * 10.0).round().clamp(0.0, 1000.0) as u16)
 }
 
@@ -580,8 +582,9 @@ mod tests {
             busy: 116,
             total: 2000,
         };
-        // 1.6% rounds to 1.6% (16 tenths), and 0.6% rounds to 0.6% (6 tenths).
-        assert_eq!(rounded_cpu_tenths(t1, t0), Some(16));
+        // 1.6% at full clock rounds to 1.6% (16 tenths); at half clock to 0.8% (8 tenths).
+        assert_eq!(rounded_cpu_tenths(t1, t0, 1.0), Some(16));
+        assert_eq!(rounded_cpu_tenths(t1, t0, 0.5), Some(8));
         assert_eq!(format_tenths_percent(16), "1.6%");
         assert_eq!(format_tenths_percent(0), "0.0%");
         assert_eq!(rounded_share_tenths(16, 1000), 16);

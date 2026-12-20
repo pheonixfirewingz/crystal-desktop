@@ -983,6 +983,12 @@ pub mod system {
     pub fn per_cpu_times() -> io::Result<Vec<CpuTimes>> {
         luna_gap!("per-processor CPU busy and idle times (SYSTEM_QUERY)")
     }
+    pub fn cpu_freq_scale() -> io::Result<f32> {
+        luna_gap!("aggregate current-to-maximum CPU frequency ratio")
+    }
+    pub fn per_cpu_freq_scales() -> io::Result<Vec<f32>> {
+        luna_gap!("per-processor current-to-maximum CPU frequency ratios")
+    }
     pub fn memory() -> io::Result<Memory> {
         luna_gap!("total and available physical memory (SYSTEM_QUERY)")
     }

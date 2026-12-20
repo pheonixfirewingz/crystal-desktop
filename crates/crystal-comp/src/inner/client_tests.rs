@@ -226,6 +226,7 @@ fn late_answers_to_an_offer_the_drag_left_are_ignored() {
         icon_surface: None,
         target: Some((APP, SURFACE)),
         dropped: false,
+        copy: false,
         toplevel: None,
     };
     let enter = |client: &mut Connection, source, callback| {

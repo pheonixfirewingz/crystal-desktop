@@ -17,6 +17,24 @@ pub fn repeat_delay_ms(percent: u8) -> u32 {
     1000 - u32::from(percent.min(100)) * 8
 }
 
+/// Refract › Mouse default for `double_click` (percent): 600 ms.
+pub const DEFAULT_DOUBLE_CLICK: &str = "50";
+
+/// Longest gap between the two clicks of a double click, for the
+/// `double_click` slider: 1000 down to 200 ms.
+pub fn double_click_ms(percent: u8) -> u32 {
+    1000 - u32::from(percent.min(100)) * 8
+}
+
+/// The double-click time `config` asks for.
+pub fn double_click(config: &crate::Config) -> Duration {
+    let percent = config
+        .preference("double_click", DEFAULT_DOUBLE_CLICK)
+        .parse()
+        .unwrap_or(50);
+    Duration::from_millis(u64::from(double_click_ms(percent)))
+}
+
 /// Pointer speed multiplier for the `pointer_speed` slider: half to double
 /// speed, 1.0 at the middle.
 pub fn pointer_speed(percent: u8) -> f64 {
