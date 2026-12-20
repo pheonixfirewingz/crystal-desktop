@@ -32,9 +32,13 @@ pub const PUSH_BYTES: usize = 128;
 /// large upload (the wallpaper, a whole window) does not stay resident;
 /// frames that keep uploading that much, even every few frames (a video
 /// slower than the output), keep their buffer and allocate nothing.
-const STAGING_KEEP: usize = 1 << 20;
+const STAGING_KEEP: usize = 256 << 10;
+/// Staging buffers larger than this (e.g. a 1080p/4K wallpaper upload) are
+/// queued for release as soon as the frame's fence signals, so an idle
+/// desktop never keeps 8–32 MiB of host-visible GPU memory pinned.
+const STAGING_ONESHOT: usize = 4 << 20;
 /// Consecutive small-upload frames that end a large upload.
-const STAGING_SMALL_FRAMES: u32 = 8;
+const STAGING_SMALL_FRAMES: u32 = 4;
 
 fn error(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("vulkan: {what}"))
@@ -2612,6 +2616,26 @@ impl Frame {
             )?;
             (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
         };
+        // Huge one-shot uploads (1080p/4K wallpapers) are released as soon as
+        // this slot's fence signals, even if the desktop immediately goes idle.
+        {
+            let mut slots = inner.slots.borrow_mut();
+            let slot = &mut slots[self.slot];
+            if slot
+                .staging
+                .as_ref()
+                .is_some_and(|staging| staging.size > STAGING_ONESHOT)
+                && let Some(staging) = slot.staging.take()
+            {
+                inner.garbage.borrow_mut().push((
+                    slot.serial,
+                    Garbage::Buffer {
+                        buffer: staging.buffer,
+                        memory: staging.memory,
+                    },
+                ));
+            }
+        }
         // A run of frames that uploaded little ends a large upload: every
         // slot's oversized buffer goes once that slot's last frame
         // completes. One small frame is not enough, or uploads arriving

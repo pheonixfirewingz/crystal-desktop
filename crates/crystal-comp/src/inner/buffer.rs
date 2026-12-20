@@ -53,6 +53,11 @@ pub(super) fn read_buffer_rows(
 /// A committed SHM pixel buffer paired with its damage history.
 pub(super) type PixelFrame = (Arc<[u32]>, DamageHistory);
 
+/// Largest SHM pixel buffer (in bytes) kept in the recycled spare cache.
+/// Covers normal floating/tiled windows without hoarding 8–32 MiB maximized
+/// or 4K spares while idle.
+pub(super) const MAX_SPARE_BYTES: usize = 4 << 20;
+
 /// Pixels, damage history, and optional recycled spare buffer of a committed
 /// buffer kept whole: `full` is the cropped buffer. Without `shm` (a dma-buf)
 /// only the damage is kept.
@@ -66,6 +71,7 @@ pub(super) fn read_whole(
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
     let (width, height) = (full.width, full.height);
     let len = width as usize * height as usize;
+    let keep_spare = len.saturating_mul(4) <= MAX_SPARE_BYTES;
     Ok(match (shm, previous, damaged) {
         // The GPU renderer reads a dma-buf itself; only the damage is kept.
         (None, previous, damaged) => {
@@ -76,8 +82,20 @@ pub(super) fn read_whole(
             };
             (Arc::from([]), history, None)
         }
-        (Some(buffer), Some((old, history)), Some(rect)) => {
+        (Some(buffer), Some((mut old, history)), Some(rect)) if old.len() == len => {
             debug_assert!(buffer.size >= len * 4);
+            // If no other snapshot holds `old`, update it in place without
+            // allocating or retaining a second full-size spare buffer.
+            if let Some(target) = Arc::get_mut(&mut old) {
+                read_buffer_rows(
+                    buffer,
+                    target,
+                    read_shape,
+                    rect.y as usize..(rect.y as usize + rect.height as usize),
+                    rect.x as usize..(rect.x as usize + rect.width as usize),
+                )?;
+                return Ok((old, history.after(rect), None));
+            }
             let mut pixels = if let Some((mut reused, spare_history)) =
                 spare.take().filter(|(b, _)| b.len() == len)
                 && let Some(target) = Arc::get_mut(&mut reused)
@@ -107,11 +125,12 @@ pub(super) fn read_whole(
                 rect.x as usize..(rect.x as usize + rect.width as usize),
             )?;
             let next_history = history.after(rect);
-            (pixels, next_history, Some((old, history)))
+            let next_spare = keep_spare.then_some((old, history));
+            (pixels, next_history, next_spare)
         }
         // A commit without damage changes nothing visible.
-        (Some(_), Some((old, history)), None) => (old, history, spare),
-        (Some(buffer), None, _) => {
+        (Some(_), Some((old, history)), None) => (old, history, spare.filter(|_| keep_spare)),
+        (Some(buffer), _, _) => {
             let mut pixels = if let Some((mut reused, _)) =
                 spare.take().filter(|(b, _)| b.len() == len)
                 && Arc::get_mut(&mut reused).is_some()

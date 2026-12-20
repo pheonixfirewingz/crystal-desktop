@@ -312,6 +312,8 @@ unsafe extern "C" {
     pub fn tzset();
     #[cfg(target_env = "gnu")]
     pub fn mallopt(param: i32, value: i32) -> i32;
+    #[cfg(target_env = "gnu")]
+    pub fn malloc_trim(pad: usize) -> i32;
 }
 
 /// Converts a raw Linux syscall return value into `io::Result<usize>`.

@@ -1460,6 +1460,17 @@ impl Backend for DrmBackend {
         &self.pacing.formats
     }
 
+    fn has_uploaded_surface(
+        &self,
+        client: u64,
+        surface: u32,
+        history: &crate::desktop::DamageHistory,
+    ) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.has_uploaded((client, surface), history))
+    }
+
     fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {
         // Legacy page flips keep the CRTC's pixel format (XRGB8888). The
         // kernel waits for the fences the dma-buf carries: the client's

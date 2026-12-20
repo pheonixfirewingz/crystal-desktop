@@ -905,12 +905,16 @@ pub(super) fn commit_buffer(
                 (pixels, history, Some(bounds))
             }
             (shm, None, previous) => {
+                let is_wallpaper = matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Wallpaper)));
                 let previous = previous
                     .filter(|(_, _, bounds)| bounds.is_none())
                     .map(|(pixels, history, _)| (pixels, history));
                 let (pixels, history, next_spare) =
                     read_whole(shm, read_shape, full, damaged, previous, spare)?;
-                if let Some(next_spare) = next_spare {
+                if !is_wallpaper && let Some(next_spare) = next_spare {
+                    // Keep at most one recycled spare buffer per client so
+                    // multi-surface clients (e.g. shell) never hoard spares.
+                    context.spare_pixels.clear();
                     context.spare_pixels.insert(surface_id, next_spare);
                 }
                 (pixels, history, None)

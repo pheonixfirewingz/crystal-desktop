@@ -51,7 +51,7 @@ impl GpuSurface {
                 "the compositor takes no GPU buffers",
             )
         })?;
-        let device = Device::open(Some(device), false)?;
+        let device = Device::open_hardware(Some(device))?;
         let format = Format::Argb8888;
         let modifier = device
             .scanout_modifiers(format)

@@ -39,6 +39,7 @@ const REGISTRY_EVT_GLOBAL: u16 = 0;
 const CALLBACK_EVT_DONE: u16 = 0;
 
 fn main() {
+    let _ = crystal_sys::process::return_large_allocations();
     let taken = crystal_sys::net::take_a11y_consumer();
     let stream = match taken {
         Ok((stream, kind)) if kind == "screen_reader" => stream,

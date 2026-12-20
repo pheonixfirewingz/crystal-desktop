@@ -644,6 +644,13 @@ pub mod process {
         crate::platform::process::return_large_allocations()
     }
 
+    /// Returns free pages from the process heap to the OS when supported.
+    /// Safe to call after freeing large transient state (wallpapers, closed
+    /// panels, disconnected clients); no-op where unsupported.
+    pub fn trim_heap() {
+        crate::platform::process::trim_heap()
+    }
+
     /// Control signals sent to another process by task managers (`crystal-quartz`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ProcessSignal {
@@ -2470,6 +2477,7 @@ mod parity {
             let _: fn(&b::poll::Waker) -> bool = b::poll::Waker::drain;
             let _: fn(&Child) -> io::Result<OwnedFd> = b::process::exit_notifier;
             let _: fn() -> io::Result<()> = b::process::return_large_allocations;
+            let _: fn() = b::process::trim_heap;
             let _: fn(u32, crate::process::ProcessSignal) -> io::Result<()> =
                 b::process::signal_process;
             let _: fn() -> usize = b::process::efficiency_core_count;
