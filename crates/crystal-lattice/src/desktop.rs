@@ -588,6 +588,14 @@ impl Lattice {
                 {
                     return Ok(());
                 }
+                // A press selects the icon, so a drag moves it (or, from a
+                // multiple selection, all of the selection).
+                if let Some(path) = &item
+                    && !desk.selection.contains(path)
+                {
+                    desk.selection.clear();
+                    self.selected = Some(path.clone());
+                }
                 desk.gesture = Some(Gesture {
                     origin: point,
                     end: point,
@@ -625,6 +633,23 @@ impl Lattice {
         let Some(desk) = self.desktop.as_mut() else {
             return Ok(());
         };
+        // A drop on Trash trashes, and on a folder moves (or copies) into
+        // it, as in a window. The folder being dragged is no target.
+        let snap = self.config.current().desktop_snap_to_grid;
+        let into = items(desk, &self.entries, &self.trash, snap)
+            .into_iter()
+            .find(|item| inside(point, item.at, item.size))
+            .map(|item| item.path)
+            .filter(|path| {
+                !paths.contains(path) && (*path == self.trash || files::is_directory(path))
+            });
+        if let Some(folder) = into {
+            desk.wayland_drag = None;
+            return self.window_drop(super::DropTarget::Folder(folder), action, paths);
+        }
+        let Some(desk) = self.desktop.as_mut() else {
+            return Ok(());
+        };
         let cell_size = desk.size.cell();
         let output = desk.output;
         let wayland_drag = desk.wayland_drag.take();
@@ -653,8 +678,7 @@ impl Lattice {
                 _ => point,
             };
             let slot = desk.slot_at(center);
-            if !moved.is_empty() && (snap_grid || desk.grid_icon_at(&self.entries, slot, &moved))
-            {
+            if !moved.is_empty() && (snap_grid || desk.grid_icon_at(&self.entries, slot, &moved)) {
                 regrid = true;
                 for path in &moved {
                     layout_changed |= desk.positions.remove(path).is_some();
