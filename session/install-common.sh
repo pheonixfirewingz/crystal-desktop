@@ -72,6 +72,7 @@ crystal_install_user() {
     install -m 755 session/crystal-session "$HOME/.local/bin/crystal-session"
     install -m 755 session/crystal-vt-test "$HOME/.local/bin/crystal-vt-test"
     crystal_install_opal_entry "$lib" "$HOME/.local/share/applications" ""
+    crystal_install_lattice_entry "$lib" "$HOME/.local/share/applications" ""
 }
 
 # Opal's desktop entry, so xdg-open and Refract's Default Apps can open
@@ -81,6 +82,19 @@ crystal_install_opal_entry() {
     sed "s|@LIB@|$1|g" session/crystal.opal.desktop >"${TMPDIR:-/tmp}/crystal.opal.desktop.$$"
     $3 install -Dm 644 "${TMPDIR:-/tmp}/crystal.opal.desktop.$$" "$2/crystal.opal.desktop"
     rm -f "${TMPDIR:-/tmp}/crystal.opal.desktop.$$"
+}
+
+# Lattice's desktop entry, so xdg-open (used by games and apps like Minecraft
+# for "Open Folder") and Refract's Default Apps can open directories with it.
+crystal_install_lattice_entry() {
+    sed "s|@LIB@|$1|g" session/crystal.lattice.desktop >"${TMPDIR:-/tmp}/crystal.lattice.desktop.$$"
+    $3 install -Dm 644 "${TMPDIR:-/tmp}/crystal.lattice.desktop.$$" "$2/crystal.lattice.desktop"
+    rm -f "${TMPDIR:-/tmp}/crystal.lattice.desktop.$$"
+    if [ -z "$3" ] && command -v xdg-mime >/dev/null 2>&1; then
+        if [ -z "$(xdg-mime query default inode/directory 2>/dev/null)" ]; then
+            xdg-mime default crystal.lattice.desktop inode/directory 2>/dev/null || true
+        fi
+    fi
 }
 
 # Installs Refract's root helper and its Polkit actions. pkexec trusts only a
@@ -157,6 +171,7 @@ crystal_install_greeter() {
 
     sudo install -m 755 session/crystal-session /usr/bin/crystal-session
     crystal_install_opal_entry /usr/lib/crystal /usr/share/applications sudo
+    crystal_install_lattice_entry /usr/lib/crystal /usr/share/applications sudo
     # `crystal-greeter --set` (run by Refract's root helper) from a trusted path.
     sudo ln -sf /usr/lib/crystal/crystal-greeter /usr/bin/crystal-greeter
     crystal_install_wayland_session /usr/bin/crystal-session

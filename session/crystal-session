@@ -100,6 +100,13 @@ fi
 # (session/install.sh --greeter, /usr/lib/crystal).
 bin="${CRYSTAL_HOME:-$HOME/.local/lib/crystal}"
 [ -z "${CRYSTAL_HOME:-}" ] && [ ! -x "$bin/crystal-comp" ] && bin=/usr/lib/crystal
+# Ensure xdg-open has a default folder handler when the user has not chosen one.
+if command -v xdg-mime >/dev/null 2>&1 \
+    && [ -z "$(xdg-mime query default inode/directory 2>/dev/null)" ] \
+    && { [ -f "$HOME/.local/share/applications/crystal.lattice.desktop" ] \
+        || [ -f /usr/share/applications/crystal.lattice.desktop ]; }; then
+    xdg-mime default crystal.lattice.desktop inode/directory 2>/dev/null || true
+fi
 # An install built for x86-64-v3 (session/install.sh) would crash with an
 # illegal instruction on an older CPU.
 if [ "$(cat "$bin/cpu-level" 2>/dev/null)" = x86-64-v3 ]; then
@@ -136,6 +143,8 @@ cleanup_session() {
     persist_session_log
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user unset-environment \
+            WAYLAND_DISPLAY \
+            DISPLAY \
             XDG_CURRENT_DESKTOP \
             XDG_SESSION_DESKTOP \
             NO_AT_BRIDGE \

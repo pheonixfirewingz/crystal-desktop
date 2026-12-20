@@ -790,41 +790,147 @@ impl Refract {
                 content
             }
             Page::Updates => self.updates_page(c),
-            Page::About => vec![
+            Page::About => self.about_page(c),
+        }
+    }
+
+    fn about_page(&self, c: &crystal_config::Config) -> Vec<Item> {
+        let Some(info) = self.hardware.about.as_ref() else {
+            if self.hardware.about_loading() {
+                return vec![
+                    hero(
+                        Node::logo(Logo::new(56.0)),
+                        "Crystal",
+                        concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    ),
+                    group(vec![shown("System & hardware", "Reading…")]),
+                    group(vec![
+                        shown("Licence", "GPL-3.0-or-later"),
+                        shown("Icons", "Font Awesome Free · CC BY 4.0"),
+                    ]),
+                ];
+            }
+            // Deterministic / acceptance fallback when live probing is disabled.
+            return vec![
                 hero(
                     Node::logo(Logo::new(56.0)),
                     "Crystal",
                     concat!("Version ", env!("CARGO_PKG_VERSION")),
                 ),
                 group(vec![
-                    shown("System", system_name(std::env::consts::OS)),
+                    shown("System", crate::about::system_name(std::env::consts::OS)),
                     shown("Display", self.hardware.display()),
-                    shown("Memory", "128 MB ceiling at 1080p"),
                     shown("Licence", "GPL-3.0-or-later"),
                     shown("Icons", "Font Awesome Free · CC BY 4.0"),
                 ]),
-                section(
-                    vec![
-                        shown("Compositor", "7 MB"),
-                        shown("Shell", "5 MB"),
-                        shown("Glyph cache", "2 MB"),
-                        shown("Icon cache", "1 MB"),
-                        shown("1080p scanout", "16.6 MB"),
-                        shown("Refract", "12 MB"),
-                    ],
-                    "These are design targets. Window buffers are excluded from Refract’s budget.",
-                ),
-            ],
-        }
-    }
-}
+            ];
+        };
 
-/// The operating system's display name (`std::env::consts::OS` is a
-/// lowercase target name such as `linux`).
-fn system_name(os: &str) -> &str {
-    match os {
-        "linux" => "Linux",
-        os if os.contains("luna") => "LunaOS",
-        os => os,
+        let subtitle = format!("Version {} · {}", env!("CARGO_PKG_VERSION"), info.os_name);
+
+        let mut hardware_rows = Vec::new();
+        if let Some(model) = &info.hardware_model {
+            hardware_rows.push(shown("Hardware model", model));
+        }
+        if let Some(board) = &info.motherboard {
+            hardware_rows.push(shown("Motherboard", board));
+        }
+        if let Some(firmware) = &info.firmware {
+            hardware_rows.push(shown("Firmware", firmware));
+        }
+        hardware_rows.push(shown(
+            "Processor",
+            info.cpu.as_deref().unwrap_or("Unavailable"),
+        ));
+        hardware_rows.push(shown(
+            "Memory",
+            info.memory.as_deref().unwrap_or("Unavailable"),
+        ));
+        if let Some(swap) = &info.swap {
+            hardware_rows.push(shown("Swap", swap));
+        }
+        if info.gpus.is_empty() {
+            hardware_rows.push(shown("Graphics", "Unavailable"));
+        } else if info.gpus.len() == 1 {
+            hardware_rows.push(shown("Graphics", &info.gpus[0]));
+        } else {
+            for (index, gpu) in info.gpus.iter().enumerate() {
+                hardware_rows.push(shown(&format!("Graphics {}", index + 1), gpu));
+            }
+        }
+        if info.displays.is_empty() {
+            hardware_rows.push(shown("Display", self.hardware.display()));
+        } else if info.displays.len() == 1 {
+            hardware_rows.push(shown("Display", &info.displays[0]));
+        } else {
+            for (index, display) in info.displays.iter().enumerate() {
+                hardware_rows.push(shown(&format!("Display {}", index + 1), display));
+            }
+        }
+        if info.disks.len() == 1 {
+            hardware_rows.push(shown("Storage", &info.disks[0]));
+        } else {
+            for (index, disk) in info.disks.iter().enumerate() {
+                hardware_rows.push(shown(&format!("Storage {}", index + 1), disk));
+            }
+        }
+
+        let renderer = c.preference("renderer", "Automatic");
+        let mut system_rows = Vec::new();
+        if let Some(name) = &info.device_name {
+            system_rows.push(shown("Device name", name));
+        }
+        system_rows.push(shown("Operating system", &info.os_name));
+        system_rows.push(shown("Architecture", &info.architecture));
+        if let Some(kernel) = &info.kernel {
+            system_rows.push(shown("Kernel", kernel));
+        }
+        system_rows.push(shown(
+            "Desktop",
+            format!(
+                "Crystal {} · Wayland · {renderer}",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ));
+        if let Some(uptime) = &info.uptime {
+            system_rows.push(shown("Uptime", uptime));
+        }
+        let copy_label = if self.hardware.about_copied {
+            "Copied"
+        } else {
+            "Copy system info"
+        };
+        let refresh_label = if self.hardware.about_loading() {
+            "Refreshing…"
+        } else {
+            "Refresh"
+        };
+        system_rows.push(row(
+            "System report",
+            Node::row(
+                Row::new(vec![
+                    Node::button(
+                        Button::new(refresh_label)
+                            .disabled(self.hardware.about_loading())
+                            .on_click(Msg::RefreshAbout),
+                    ),
+                    Node::button(Button::new(copy_label).on_click(Msg::CopySystemInfo)),
+                ])
+                .with_gap(6.0),
+            ),
+        ));
+
+        vec![
+            hero(Node::logo(Logo::new(56.0)), "Crystal", &subtitle),
+            section(
+                hardware_rows,
+                "Hardware details are read when this page opens. Use Refresh to update memory and uptime.",
+            ),
+            group(system_rows),
+            group(vec![
+                shown("Licence", "GPL-3.0-or-later"),
+                shown("Icons", "Font Awesome Free · CC BY 4.0"),
+            ]),
+        ]
     }
 }

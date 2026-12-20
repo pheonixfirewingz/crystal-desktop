@@ -313,7 +313,9 @@ impl Page {
             Self::Language => "formats spelling",
             Self::Defaults => "terminal files editor browser",
             Self::Updates => "upgrade version restart",
-            Self::About => "version memory budget license",
+            Self::About => {
+                "version memory license hardware cpu processor gpu graphics ram kernel os system device model bios firmware uefi display storage disk uptime architecture specs"
+            }
         }
     }
 }
@@ -441,6 +443,10 @@ pub enum Msg {
     EditHotspot,
     /// Edits a proxy preference (`proxy_http`, `proxy_pac`, …).
     EditProxy(&'static str),
+    /// Copies the About page's hardware and system report to the clipboard.
+    CopySystemInfo,
+    /// Re-reads live hardware and system details on the About page.
+    RefreshAbout,
 }
 
 impl From<FileChooserMsg> for Msg {
@@ -2855,6 +2861,15 @@ impl App for Refract {
                 if key == "location" && value == "off" {
                     self.save("night_light_location", String::new(), cx);
                 }
+                if key == "default_files" && !value.is_empty() && !self.hardware.is_deterministic()
+                {
+                    let desktop_id = if value.ends_with(".desktop") {
+                        value.clone()
+                    } else {
+                        format!("{value}.desktop")
+                    };
+                    let _ = crate::defaults::write_default(&desktop_id, &["inode/directory"]);
+                }
                 match result {
                     Some(result) => self.status = result.err().map(|e| e.to_string()),
                     None => self.save(key, value, cx),
@@ -3078,6 +3093,21 @@ impl App for Refract {
                 if let Some(printing) = &mut self.hardware.printing {
                     printing.reload();
                 }
+            }
+            Msg::CopySystemInfo => {
+                if let Some(info) = &self.hardware.about {
+                    let renderer = self.store.current().preference("renderer", "Automatic");
+                    let report = info.to_report(
+                        env!("CARGO_PKG_VERSION"),
+                        renderer,
+                        &self.hardware.display(),
+                    );
+                    cx.set_clipboard(report);
+                    self.hardware.about_copied = true;
+                }
+            }
+            Msg::RefreshAbout => {
+                self.hardware.refresh_about();
             }
             Msg::SetPermission(record, allowed) => {
                 let key = format!("perm:{}:{}", record.resource.label(), record.app);
@@ -3603,5 +3633,49 @@ mod tests {
         assert!(contains_ignore_ascii_case("Wi-Fi", "WI-FI"));
         assert!(!contains_ignore_ascii_case("Wi-Fi", "bluetooth"));
         assert!(!contains_ignore_ascii_case("Wi", "Wi-Fi"));
+    }
+
+    #[test]
+    fn about_page_copies_report_and_drops_state_on_navigation() {
+        let path =
+            std::env::temp_dir().join(format!("crystal-refract-about-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let store = ConfigStore::open(path.join("config.json")).unwrap();
+        let watch = ConfigWatcher::new(store.path()).unwrap();
+        let mut app = Refract::new(store, watch, Page::About, false, None);
+        let mut cx = UpdateCx::detached(SurfaceId::PRIMARY);
+
+        app.hardware.about = Some(crate::about::AboutInfo {
+            device_name: Some("workstation".into()),
+            hardware_model: Some("ThinkPad X1 Carbon".into()),
+            motherboard: None,
+            firmware: Some("LENOVO 1.42 · UEFI".into()),
+            cpu: Some("Intel Core i7-1370P · 14 cores / 20 threads · 5.20 GHz".into()),
+            memory: Some("31.1 GiB (7.4 GiB used)".into()),
+            swap: Some("8.0 GiB (0 B used)".into()),
+            gpus: vec!["Intel Iris Xe Graphics · i915".into()],
+            displays: vec!["eDP-1 · 2880 × 1800".into()],
+            disks: vec!["SK hynix PC801 · 953.9 GiB".into()],
+            os_name: "Arch Linux".into(),
+            architecture: "64-bit (x86_64)".into(),
+            kernel: Some("Linux 6.12.10".into()),
+            uptime: Some("3 hours, 10 minutes".into()),
+        });
+
+        assert_eq!(app.update(Msg::CopySystemInfo, &mut cx), Redraw::View);
+        assert!(app.hardware.about_copied);
+        let copied = cx.clipboard_sets();
+        assert_eq!(copied.len(), 1);
+        assert!(copied[0].contains("ThinkPad X1 Carbon"));
+        assert!(copied[0].contains("Intel Core i7-1370P"));
+        assert!(copied[0].contains("Intel Iris Xe Graphics · i915"));
+        assert!(copied[0].contains("SK hynix PC801 · 953.9 GiB"));
+
+        // Navigating away drops the About snapshot so no memory stays resident.
+        app.update(Msg::Go(Page::Appearance), &mut cx);
+        assert!(app.hardware.about.is_none());
+        assert!(!app.hardware.about_copied);
+
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

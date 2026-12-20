@@ -3,6 +3,7 @@ use crystal_config::{
     ConfigStore, MAX_BLUR, WallpaperPreset, WallpaperRule, WallpaperWindow, config_path,
     discover_wallpapers_in_dir,
 };
+mod about;
 mod accounts;
 mod admin;
 mod defaults;

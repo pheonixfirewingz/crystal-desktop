@@ -44,6 +44,7 @@ const THUNDERBOLT: u32 = 26;
 const THUNDERBOLT_JOB: u32 = 27;
 const PRINTING_BUS: u32 = 28;
 const VPN_IMPORT: u32 = 29;
+const ABOUT: u32 = 30;
 
 /// App volume sliders and card profile choices the Sound page shows at
 /// most. Their keys name a position in [`pulse::Mixer::streams`] and
@@ -176,6 +177,11 @@ pub struct Hardware {
     vpn_import: Option<Task<Result<String, String>>>,
     /// The last VPN import's outcome, for the Network page.
     pub vpn_status: Option<String>,
+    /// Detailed hardware and system snapshot, held only while About is open.
+    pub about: Option<crate::about::AboutInfo>,
+    about_loader: Option<Task<crate::about::AboutInfo>>,
+    /// Whether the user just copied the system report on the About page.
+    pub about_copied: bool,
 }
 
 fn deterministic() -> bool {
@@ -283,14 +289,17 @@ impl Hardware {
             }
             Page::Printers => self.printing = Some(crate::printing::Printing::open()),
             Page::Defaults => self.defaults = Some(crate::defaults::Defaults::open()),
+            Page::About => {
+                self.about_loader =
+                    Task::spawn("refract-about", crate::about::AboutInfo::collect).ok();
+            }
             Page::Notifications
             | Page::Appearance
             | Page::Windows
             | Page::Wallpaper
             | Page::Accessibility
             | Page::Keyboard
-            | Page::Mouse
-            | Page::About => {}
+            | Page::Mouse => {}
         }
     }
 
@@ -756,6 +765,22 @@ impl Hardware {
             .unwrap_or_else(|| format!("{} × {}", self.viewport.0, self.viewport.1))
     }
 
+    pub fn about_loading(&self) -> bool {
+        self.about_loader.is_some()
+    }
+
+    pub fn is_deterministic(&self) -> bool {
+        deterministic()
+    }
+
+    pub fn refresh_about(&mut self) {
+        if deterministic() || self.about_loader.is_some() {
+            return;
+        }
+        self.about_copied = false;
+        self.about_loader = Task::spawn("refract-about", crate::about::AboutInfo::collect).ok();
+    }
+
     /// Ethernet state, preferring NetworkManager's view of the primary
     /// connection.
     pub fn ethernet(&self) -> &str {
@@ -833,6 +858,9 @@ impl Hardware {
         }
         if let Some(import) = &self.vpn_import {
             sources.push(Source::new(VPN_IMPORT, import.as_fd()));
+        }
+        if let Some(loader) = &self.about_loader {
+            sources.push(Source::new(ABOUT, loader.as_fd()));
         }
         if let Some(meter) = &self.meter {
             sources.push(Source::new(METER, meter.as_fd()));
@@ -1082,6 +1110,15 @@ impl Hardware {
                 if let Some(apps) = self.apps_loader.as_ref().and_then(Task::take) {
                     self.apps = apps;
                     self.apps_loader = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            ABOUT => {
+                if let Some(info) = self.about_loader.as_ref().and_then(Task::take) {
+                    self.about = Some(info);
+                    self.about_loader = None;
                     true
                 } else {
                     false

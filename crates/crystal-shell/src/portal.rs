@@ -51,6 +51,8 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const IFACE_SETTINGS: &str = "org.freedesktop.impl.portal.Settings";
 const IFACE_FILE_CHOOSER: &str = "org.freedesktop.impl.portal.FileChooser";
 const IFACE_OPEN_URI: &str = "org.freedesktop.impl.portal.OpenURI";
+const FILE_MANAGER_NAME: &str = "org.freedesktop.FileManager1";
+const IFACE_FILE_MANAGER: &str = "org.freedesktop.FileManager1";
 const IFACE_NOTIFICATION: &str = "org.freedesktop.impl.portal.Notification";
 const IFACE_INHIBIT: &str = "org.freedesktop.impl.portal.Inhibit";
 const IFACE_GLOBAL_SHORTCUTS: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
@@ -956,6 +958,10 @@ fn run_portal_loop(
     if bus.request_name(PORTAL_NAME, 0x2 | 0x4).is_err() {
         return;
     }
+    // Best-effort: serve org.freedesktop.FileManager1 so xdg-desktop-portal's
+    // OpenDirectory (e.g. Flatpak apps like Minecraft/PrismLauncher) opens
+    // folders directly in Lattice without needing a GTK fallback portal.
+    let _ = bus.request_name(FILE_MANAGER_NAME, 0x2 | 0x4);
 
     let mut sent_look: Option<Look> = None;
     let mut state = PortalState::new(cmd_tx, Arc::clone(&portal_waker));
@@ -1452,6 +1458,25 @@ fn handle_call(
                 .is_some_and(|path| open_path_target(&path, open_dir, event_tx, shell_waker));
             let code = if ok { RESPONSE_OK } else { RESPONSE_OTHER };
             bus.reply(call, &[Value::U32(code), Value::properties([])])
+        }
+
+        // ---- org.freedesktop.FileManager1 ----
+        (IFACE_FILE_MANAGER, "ShowFolders" | "ShowItems" | "ShowItemProperties") => {
+            const MAX_URIS: usize = 4;
+            let uris = call.args.first().map(Value::items).unwrap_or(&[]);
+            let mut opened = false;
+            for uri in uris.iter().filter_map(Value::as_str).take(MAX_URIS) {
+                opened |= open_uri_target(uri, true, event_tx, shell_waker);
+            }
+            if opened || uris.is_empty() {
+                bus.reply(call, &[])
+            } else {
+                bus.reply_error(
+                    call,
+                    "org.freedesktop.DBus.Error.Failed",
+                    "Could not open folder in Lattice",
+                )
+            }
         }
 
         // ---- Notification ----

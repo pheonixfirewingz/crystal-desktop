@@ -5163,6 +5163,32 @@ fn main() -> Result<()> {
     if applied_quick.power_saver && !deterministic {
         follow_power_saver(true);
     }
+    if !deterministic {
+        // Export WAYLAND_DISPLAY (and DISPLAY when XWayland is active) to
+        // systemd --user and the D-Bus activation environment so portal
+        // backends (xdg-desktop-portal, xdg-desktop-portal-gtk, crystal-capture)
+        // and portal-launched apps (e.g. Lattice from Flatpak OpenURI/OpenDirectory)
+        // can connect to the compositor.
+        let mut display_env = Vec::new();
+        for key in ["WAYLAND_DISPLAY", "DISPLAY"] {
+            if let Ok(value) = std::env::var(key)
+                && !value.is_empty()
+            {
+                display_env.push((key.to_owned(), value));
+            }
+        }
+        if !display_env.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("shell-env-sync".into())
+                .spawn(move || {
+                    let _ = crystal_ui::dbus::system::update_session_environment(
+                        &display_env,
+                        &[],
+                        false,
+                    );
+                });
+        }
+    }
     let portal = (!deterministic).then(portal::Portal::start).flatten();
     let polkit = (!deterministic).then(polkit::PolkitAgent::start).flatten();
     let shell = Shell {

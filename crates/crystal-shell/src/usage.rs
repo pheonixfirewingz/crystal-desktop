@@ -28,15 +28,15 @@ pub struct AppUsage {
     pub name: String,
     /// Used to pick the glyph (`crystal.onyx`, or the process name).
     pub key: String,
-    /// Percent of the whole machine's CPU time since the last sample.
-    pub cpu_percent: u8,
+    /// Tenths of a percent of the whole machine's CPU time since the last sample (`0..=1000`).
+    pub cpu_tenths: u16,
     pub memory_kib: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct Usage {
-    /// `None` until two samples exist.
-    pub cpu_percent: Option<u8>,
+    /// Tenths of a percent (`0..=1000`), or `None` until two samples exist.
+    pub cpu_tenths: Option<u16>,
     pub memory: Option<Memory>,
     /// Integrated GPU buffers living in RAM, subtracted from RAM just as
     /// Quartz does so both show the same memory usage.
@@ -55,7 +55,7 @@ impl Usage {
     /// changed.
     pub fn sample(&mut self, apps: &[AppEntry], deterministic: bool) -> bool {
         let before = (
-            self.cpu_percent,
+            self.cpu_tenths,
             self.memory,
             self.gpu_in_ram_kib,
             self.apps.clone(),
@@ -67,7 +67,7 @@ impl Usage {
         }
         before
             != (
-                self.cpu_percent,
+                self.cpu_tenths,
                 self.memory,
                 self.gpu_in_ram_kib,
                 self.apps.clone(),
@@ -83,9 +83,9 @@ impl Usage {
             self.fixture();
         } else {
             let cpu = crystal_sys::system::cpu_times().ok();
-            self.cpu_percent = cpu
+            self.cpu_tenths = cpu
                 .zip(self.last_cpu)
-                .and_then(|(now, then)| rounded_cpu_percent(now, then));
+                .and_then(|(now, then)| rounded_cpu_tenths(now, then));
             self.memory = crystal_sys::system::memory().ok();
             self.gpu_in_ram_kib = if self.is_integrated_gpu() {
                 crystal_sys::system::gpu_memory_kib().unwrap_or(0)
@@ -111,9 +111,9 @@ impl Usage {
 
     fn measure(&mut self, apps: &[AppEntry]) {
         let cpu = crystal_sys::system::cpu_times().ok();
-        self.cpu_percent = cpu
+        self.cpu_tenths = cpu
             .zip(self.last_cpu)
-            .and_then(|(now, then)| rounded_cpu_percent(now, then));
+            .and_then(|(now, then)| rounded_cpu_tenths(now, then));
         self.memory = crystal_sys::system::memory().ok();
         let total_ticks = cpu
             .zip(self.last_proc_cpu)
@@ -145,30 +145,30 @@ impl Usage {
 
     /// Fixed figures for goldens (`CRYSTAL_DETERMINISTIC`).
     fn fixture(&mut self) {
-        self.cpu_percent = Some(7);
+        self.cpu_tenths = Some(70);
         self.memory = Some(Memory {
             total_kib: 16 * 1024 * 1024,
             available_kib: 10_800_000,
         });
         self.gpu_in_ram_kib = 0;
-        let app = |name: &str, key: &str, cpu_percent, memory_mib: u64| AppUsage {
+        let app = |name: &str, key: &str, cpu_tenths, memory_mib: u64| AppUsage {
             name: name.into(),
             key: key.into(),
-            cpu_percent,
+            cpu_tenths,
             memory_kib: memory_mib * 1024,
         };
         self.apps = vec![
-            app("Firefox", "firefox", 4, 1240),
-            app("Crystal", "crystal", 1, 52),
-            app("Onyx", "crystal.onyx", 1, 12),
+            app("Firefox", "firefox", 40, 1240),
+            app("Crystal", "crystal", 10, 52),
+            app("Onyx", "crystal.onyx", 10, 12),
             app("Lattice", "crystal.lattice", 0, 14),
         ];
     }
 
-    /// `7%`, or `–` before the second sample.
+    /// `7.0%`, or `–` before the second sample.
     pub fn cpu_text(&self) -> String {
-        self.cpu_percent
-            .map_or_else(|| "–".into(), |percent| format!("{percent}%"))
+        self.cpu_tenths
+            .map_or_else(|| "–".into(), format_tenths_percent)
     }
 
     /// `5.2 GB` used.
@@ -180,10 +180,15 @@ impl Usage {
     }
 }
 
-/// Rounds CPU utilization to the nearest integer (matching Quartz's `{:.0}%`).
-fn rounded_cpu_percent(now: CpuTimes, earlier: CpuTimes) -> Option<u8> {
+/// Formats tenths of a percent (`0..=1000`) as `0.0%`–`100.0%`.
+fn format_tenths_percent(tenths: u16) -> String {
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// Rounds CPU utilization to the nearest tenth of a percent (`0.0%`–`100.0%`).
+fn rounded_cpu_tenths(now: CpuTimes, earlier: CpuTimes) -> Option<u16> {
     now.percent_f32_since(earlier)
-        .map(|pct| pct.round().clamp(0.0, 100.0) as u8)
+        .map(|pct| (pct * 10.0).round().clamp(0.0, 1000.0) as u16)
 }
 
 struct AppAccum<'a> {
@@ -236,7 +241,7 @@ fn group_detailed(
             AppUsage {
                 name,
                 key: acc.key,
-                cpu_percent: rounded_share(acc.ticks, total_ticks),
+                cpu_tenths: rounded_share_tenths(acc.ticks, total_ticks),
                 memory_kib: acc.memory_kib,
             }
         })
@@ -280,11 +285,11 @@ fn common_cgroup<'a>(a: &'a str, b: &str) -> &'a str {
     }
 }
 
-fn rounded_share(ticks: u64, total_ticks: u64) -> u8 {
+fn rounded_share_tenths(ticks: u64, total_ticks: u64) -> u16 {
     if total_ticks == 0 {
         return 0;
     }
-    ((ticks.saturating_mul(100) + total_ticks / 2) / total_ticks).min(100) as u8
+    ((ticks.saturating_mul(1000) + total_ticks / 2) / total_ticks).min(1000) as u16
 }
 
 /// Sums processes into apps, ranked by memory. CPU is each app's share of
@@ -310,7 +315,7 @@ fn group(
         .map(|(name, (key, ticks, memory_kib))| AppUsage {
             name,
             key,
-            cpu_percent: rounded_share(ticks, total_ticks),
+            cpu_tenths: rounded_share_tenths(ticks, total_ticks),
             memory_kib,
         })
         .collect();
@@ -423,7 +428,7 @@ fn app_row(app: &AppUsage) -> Node<Msg> {
             leading,
             Node::label(Label::new(&app.name).with_style(TextStyle::body().with_ellipsis(true)))
                 .grow(1.0),
-            caption(format!("{}%", app.cpu_percent)).width_px(40.0),
+            caption(format_tenths_percent(app.cpu_tenths)).width_px(46.0),
             caption(size_text(app.memory_kib)).width_px(64.0),
         ])
         .with_gap(10.0)
@@ -434,7 +439,7 @@ fn app_row(app: &AppUsage) -> Node<Msg> {
 
 pub fn view(shell: &Shell) -> Node<Msg> {
     let usage = &shell.usage;
-    let cpu_detail = if usage.cpu_percent.is_some() {
+    let cpu_detail = if usage.cpu_tenths.is_some() {
         "Average since the last update".to_owned()
     } else {
         "Measuring…".to_owned()
@@ -451,7 +456,7 @@ pub fn view(shell: &Shell) -> Node<Msg> {
             IconName::Microchip,
             "CPU",
             usage.cpu_text(),
-            f32::from(usage.cpu_percent.unwrap_or(0)) / 100.0,
+            f32::from(usage.cpu_tenths.unwrap_or(0)) / 1000.0,
             cpu_detail,
         ),
         meter(
@@ -511,10 +516,10 @@ mod tests {
         let last = HashMap::from([(1, 480), (2, 100), (3, 40), (4, 800), (5, 90)]);
         let list = group(&processes, &last, 1000, &apps);
         assert_eq!(list[0].name, "firefox");
-        assert_eq!(list[0].cpu_percent, 11);
+        assert_eq!(list[0].cpu_tenths, 110);
         assert_eq!(list[0].memory_kib, 1_200_000);
         assert_eq!(list[1].name, "Crystal");
-        assert_eq!(list[1].cpu_percent, 2);
+        assert_eq!(list[1].cpu_tenths, 20);
         assert_eq!(list[2].name, "Onyx");
         assert_eq!(list[2].key, "crystal.onyx");
         assert_eq!(
@@ -527,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_rounds_and_memory_subtracts_integrated_gpu_buffers() {
+    fn cpu_rounds_to_tenths_and_memory_subtracts_integrated_gpu_buffers() {
         let t0 = CpuTimes {
             busy: 100,
             total: 1000,
@@ -536,9 +541,12 @@ mod tests {
             busy: 116,
             total: 2000,
         };
-        // 1.6% rounds to 2%, matching Quartz's `{:.0}%` (not truncated to 1%).
-        assert_eq!(rounded_cpu_percent(t1, t0), Some(2));
-        assert_eq!(rounded_share(16, 1000), 2);
+        // 1.6% rounds to 1.6% (16 tenths), and 0.6% rounds to 0.6% (6 tenths).
+        assert_eq!(rounded_cpu_tenths(t1, t0), Some(16));
+        assert_eq!(format_tenths_percent(16), "1.6%");
+        assert_eq!(format_tenths_percent(0), "0.0%");
+        assert_eq!(rounded_share_tenths(16, 1000), 16);
+        assert_eq!(rounded_share_tenths(6, 1000), 6);
 
         let mut usage = Usage {
             memory: Some(Memory {

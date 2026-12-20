@@ -374,9 +374,21 @@ and where it matters, how the setting saves energy.
   wakes once.
 
 ### About
-- Hero: the Crystal logo, name, version. **System**, **Display**, **Memory**,
-  **Licence**, **Icons** (Font Awesome Free attribution), then the memory
-  budget table.
+- Hero: the Crystal logo, name, version, and operating system name.
+- **Hardware:** **Hardware model** (DMI), **Motherboard** (when distinct),
+  **Firmware** (BIOS/UEFI vendor, version, date, and boot mode), **Processor**
+  (model, physical cores / logical threads, max frequency), **Memory** (total
+  and used RAM), **Swap** (when configured), **Graphics** (each DRM GPU with
+  resolved PCI name, driver, and VRAM), **Display** (each connected DRM
+  display with EDID name and native resolution), and **Storage** (physical
+  block devices with model and capacity, falling back to the root volume).
+  Read on demand on a background thread when the page opens and dropped when
+  leaving, with zero idle wakeups.
+- **System:** **Device name**, **Operating system** (`/etc/os-release`),
+  **Architecture**, **Kernel**, **Desktop** (Crystal version, Wayland, and
+  renderer mode), **Uptime**, and **System report** (**Refresh** and **Copy
+  system info** to clipboard).
+- **Licence** and **Icons** (Font Awesome Free attribution).
 
 ## Phone
 

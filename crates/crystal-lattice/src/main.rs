@@ -1769,7 +1769,7 @@ fn main() -> io::Result<()> {
         } else if arg == "--desktop" {
             desktop = true;
         } else if initial.is_none() {
-            initial = Some(PathBuf::from(arg));
+            initial = Some(parse_launch_path(&arg));
         } else {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -1783,7 +1783,14 @@ fn main() -> io::Result<()> {
                 .map_or_else(|| home.join("Desktop"), |(_, path)| path.clone())
         })
     } else {
-        fs::canonicalize(initial.unwrap_or_else(|| home.clone()))?
+        let resolved = fs::canonicalize(initial.unwrap_or_else(|| home.clone()))?;
+        if resolved.is_dir() {
+            resolved
+        } else {
+            resolved
+                .parent()
+                .map_or(resolved.clone(), Path::to_path_buf)
+        }
     };
     let (config, _) = crystal_config::ConfigStore::open_resilient(
         crystal_config::config_path().map_err(io::Error::other)?,
@@ -1856,6 +1863,38 @@ fn main() -> io::Result<()> {
         SurfaceSpec::toplevel("Lattice", "crystal.lattice", (900, 560)),
         app,
     )
+}
+
+/// Converts a CLI path or `file://` URI (e.g. from `xdg-open %U` or Java's
+/// `Desktop.open`) into a local filesystem path.
+fn parse_launch_path(arg: &std::ffi::OsStr) -> PathBuf {
+    let Some(uri) = arg.to_str() else {
+        return PathBuf::from(arg);
+    };
+    let Some(rest) = uri
+        .strip_prefix("file://localhost/")
+        .map(|tail| format!("/{tail}"))
+        .or_else(|| uri.strip_prefix("file:///").map(|tail| format!("/{tail}")))
+    else {
+        return PathBuf::from(arg);
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    fs::path_from_bytes(out)
 }
 
 #[cfg(test)]
@@ -2045,5 +2084,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_file_uris_and_plain_paths() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            parse_launch_path(OsStr::new("file:///home/user/.minecraft/resourcepacks")),
+            PathBuf::from("/home/user/.minecraft/resourcepacks")
+        );
+        assert_eq!(
+            parse_launch_path(OsStr::new("file://localhost/home/user/My%20Packs")),
+            PathBuf::from("/home/user/My Packs")
+        );
+        assert_eq!(
+            parse_launch_path(OsStr::new("/home/user/plain")),
+            PathBuf::from("/home/user/plain")
+        );
     }
 }

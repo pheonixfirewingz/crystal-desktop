@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lattice
+GenericName=File Manager
+Comment=Browse files and folders
+Exec=@LIB@/crystal-lattice %U
+TryExec=@LIB@/crystal-lattice
+Terminal=false
+NoDisplay=false
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
