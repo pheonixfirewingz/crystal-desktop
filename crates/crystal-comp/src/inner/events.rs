@@ -140,12 +140,13 @@ pub(super) fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let (panel_events, menu_events, media_keys, shortcut_events, system_bell): (
+    let (panel_events, menu_events, media_keys, shortcut_events, system_bell, lock_shown): (
         Vec<_>,
         Vec<_>,
         Vec<_>,
         Vec<_>,
         Option<_>,
+        Option<bool>,
     ) = if context.client_id == SHELL_CLIENT {
         (
             input.panel_requests.drain(..).collect(),
@@ -153,9 +154,10 @@ pub(super) fn send_shell_state(
             input.media_keys.drain(..).collect(),
             input.shortcut_events.drain(..).collect(),
             input.system_bell.take(),
+            input.lock_shown.take(),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None)
     };
     drop(input);
     drop(raw_surfaces);
@@ -281,6 +283,13 @@ pub(super) fn send_shell_state(
                     .uint(client as u32)
                     .uint((client >> 32) as u32)
                     .uint(surface),
+            )?;
+        }
+        if let Some(shown) = lock_shown {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_LOCK_SHOWN,
+                Arguments::new().uint(u32::from(shown)),
             )?;
         }
         for &(shortcut_id, pressed) in &shortcut_events {

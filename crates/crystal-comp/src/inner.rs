@@ -245,6 +245,10 @@ pub mod protocol {
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
     pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
     pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
+    /// Answers a `lock` request: 1 once the lock screen is on the display
+    /// (or the display is off and will show nothing else), 0 when the
+    /// session cannot lock (deterministic runs).
+    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -309,6 +313,7 @@ pub mod protocol {
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
         (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
+        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -656,6 +661,8 @@ struct InputHub {
     /// The latest `xdg_system_bell_v1.ring` `(client_id, surface_id or 0)`
     /// not yet sent to `crystal-shell`.
     system_bell: Option<(u64, u32)>,
+    /// The answer to the shell's last `lock` request, not yet sent.
+    lock_shown: Option<bool>,
     /// Bells also flash the screen (Refract › Accessibility).
     visual_bell: bool,
     /// A bell rang that the main loop has not flashed yet.
@@ -1542,6 +1549,11 @@ impl InnerServer {
     /// new ones.
     pub fn take_lock_info(&self) -> Option<(String, String)> {
         self.input.locked().lock_info.take()
+    }
+    /// Answers the shell's `lock` request (`crystal_shell_v1.lock_shown`).
+    pub fn send_lock_shown(&self, shown: bool) {
+        self.input.locked().lock_shown = Some(shown);
+        self.bell.ring_clients();
     }
     /// Hands a media key to the shell as if it was pressed (the lock
     /// screen's playback buttons, and media keys while locked).
@@ -4621,6 +4633,7 @@ fn forget_shell(hub: &mut InputHub) {
     hub.window_menu_requests.clear();
     hub.media_keys.clear();
     hub.system_bell = None;
+    hub.lock_shown = None;
     // The next shell registers its portal's shortcuts and inhibitors again.
     hub.portal_inhibited = false;
     hub.portal_shortcuts.clear();

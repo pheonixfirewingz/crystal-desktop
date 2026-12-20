@@ -110,6 +110,7 @@ pub mod protocol {
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
     pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
     pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
+    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -157,6 +158,7 @@ pub mod protocol {
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
         (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
+        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
