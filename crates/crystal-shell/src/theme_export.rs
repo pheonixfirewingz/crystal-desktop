@@ -25,12 +25,9 @@
 
 use crystal_config::Config;
 use crystal_renderer::{Side, Tokens};
-use crystal_ui::dbus::Value;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const APPEARANCE: &str = "org.freedesktop.appearance";
-pub const INTERFACE: &str = "org.gnome.desktop.interface";
 const MARKER: &str = "# Managed by Crystal (crystal-shell theme export).";
 
 /// What apps are told about Crystal's look.
@@ -81,41 +78,16 @@ impl Look {
         format!("#{:06x}", self.accent)
     }
 
-    /// The portal's settings: namespace, key, and value.
-    pub(crate) fn settings(&self) -> Vec<(&'static str, &'static str, Value)> {
-        let (r, g, b) = self.rgb();
-        vec![
-            (
-                APPEARANCE,
-                "color-scheme",
-                Value::U32(if self.dark { 1 } else { 2 }),
-            ),
-            (
-                APPEARANCE,
-                "accent-color",
-                Value::Struct(vec![
-                    Value::F64(f64::from(r) / 255.0),
-                    Value::F64(f64::from(g) / 255.0),
-                    Value::F64(f64::from(b) / 255.0),
-                ]),
-            ),
-            (APPEARANCE, "contrast", Value::U32(u32::from(self.contrast))),
-            (
-                INTERFACE,
-                "cursor-theme",
-                Value::Str(self.cursor_theme.clone()),
-            ),
-            (
-                INTERFACE,
-                "cursor-size",
-                Value::I32(self.cursor_size as i32),
-            ),
-            (
-                INTERFACE,
-                "text-scaling-factor",
-                Value::F64(self.text_factor()),
-            ),
-        ]
+    /// Converts this look to the portal backend's [`PortalLook`].
+    pub fn to_portal(&self) -> xdg_desktop_portal_crystal::PortalLook {
+        xdg_desktop_portal_crystal::PortalLook {
+            dark: self.dark,
+            accent: self.accent,
+            contrast: self.contrast,
+            cursor_theme: self.cursor_theme.clone(),
+            cursor_size: self.cursor_size,
+            text_scale: self.text_scale,
+        }
     }
 }
 
@@ -281,21 +253,11 @@ pub fn export_files(look: &Look) -> io::Result<()> {
     Ok(())
 }
 
-/// Picks the settings a `ReadAll` namespace list asks for (`*` suffixes
-/// are globs; an empty list means all).
-pub fn wants(namespaces: &[String], namespace: &str) -> bool {
-    namespaces.is_empty()
-        || namespaces
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => namespace.starts_with(prefix),
-                None => pattern == namespace || pattern.is_empty(),
-            })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crystal_ui::dbus::Value;
+    use xdg_desktop_portal_crystal::{APPEARANCE, INTERFACE, wants};
 
     #[test]
     fn edits_ini_sections_in_place() {
@@ -339,7 +301,7 @@ mod tests {
             cursor_size: 48,
             text_scale: 1.15,
         };
-        let settings = look.settings();
+        let settings = look.to_portal().settings();
         assert_eq!(settings[0], (APPEARANCE, "color-scheme", Value::U32(1)));
         assert_eq!(
             settings[1].2,

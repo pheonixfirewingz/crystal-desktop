@@ -8,6 +8,7 @@ members = [
     "crates/crystal-beryl",
     "crates/crystal-opal",
     "crates/crystal-ui",
+    "crates/xdg-desktop-portal-crystal",
     "crates/crystal-shell",
     "crates/crystal-refract",
     "crates/crystal-onyx",

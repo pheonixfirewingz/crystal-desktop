@@ -67,8 +67,7 @@ So the smallest working non-systemd base is elogind, eudev, a
 | `vulkan-icd-loader` | GPU composition (loaded at runtime) |
 | `vulkan-intel` / `vulkan-radeon` / `nvidia-utils` | The GPU's Vulkan driver. Pick by the detected GPU. Without one, Crystal renders in software |
 | `polkit` | Admin actions through `pkexec /usr/lib/crystal/crystal-admin` |
-| `xdg-desktop-portal` | Portal frontend; `crystal-shell` is the backend, and `crystal-capture` for Screenshot and ScreenCast |
-| `xdg-desktop-portal-gtk` | Portal fallback for interfaces Crystal does not serve yet (app chooser) |
+| `xdg-desktop-portal` | Portal frontend; `crystal-shell` serves `xdg-desktop-portal-crystal` with no GTK fallback, and `crystal-capture` serves Screenshot and ScreenCast |
 | `xdg-utils` | `xdg-open` for links and files |
 | `xwayland-satellite` (pulls in `xorg-xwayland`) | X11 apps and games (Steam, Wine/Proton, older Flatpaks). Optional: started only when an X11 client connects; without it Crystal sets no `DISPLAY` |
 | `gstreamer`, `gst-plugins-base`, `gst-plugins-bad`, `gst-plugin-pipewire` | `crystal-capture` screen sharing (a PipeWire video node) and recording |

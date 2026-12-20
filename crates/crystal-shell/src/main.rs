@@ -10,19 +10,17 @@
 //! popover or the banner moves.
 
 use crystal_ui::apps;
+use xdg_desktop_portal_crystal as portal;
 mod calendar;
 mod clipboard;
 mod crash;
 mod geo_agent;
-mod keyring;
 mod location;
 mod media;
 mod menu;
 mod notify;
 mod osd;
 mod polkit;
-mod portal;
-mod print;
 mod quick;
 mod radios;
 mod recent;
@@ -1059,7 +1057,7 @@ impl Shell {
             return;
         }
         if let Some(portal) = &self.portal {
-            portal.update_look(&look);
+            portal.update_look(&look.to_portal());
         }
         self.exported_look = Some(look.clone());
         let _ = std::thread::Builder::new()
@@ -2549,6 +2547,13 @@ impl Shell {
                 }
                 self.sync_modal(cx);
             }
+            portal::DialogOutcome::AppChosen { handle, choice } => {
+                self.portal_dialog = None;
+                if let Some(portal) = &self.portal {
+                    portal.finish_app_chooser(handle, choice);
+                }
+                self.sync_modal(cx);
+            }
             portal::DialogOutcome::Access { handle, approved } => {
                 self.portal_dialog = None;
                 if let Some(portal) = &self.portal {
@@ -2612,6 +2617,19 @@ impl Shell {
                 portal::PortalEvent::OpenFileChooser(req) => {
                     self.portal_dialog = Some(portal::PortalDialog::from_file_request(req));
                     self.sync_modal(cx);
+                }
+                portal::PortalEvent::OpenAppChooser(req) => {
+                    self.portal_dialog = Some(portal::PortalDialog::from_app_chooser_request(
+                        req, &self.apps,
+                    ));
+                    self.sync_modal(cx);
+                }
+                portal::PortalEvent::UpdateAppChooser { handle, choices } => {
+                    if self.portal_dialog.as_mut().is_some_and(|d| {
+                        d.update_app_chooser_choices(&handle, &choices, &self.apps)
+                    }) {
+                        cx.invalidate_surface(MODAL, Redraw::View);
+                    }
                 }
                 portal::PortalEvent::ConfirmAccess(req) => {
                     self.portal_dialog = Some(portal::PortalDialog::from_access_request(req));
@@ -5166,7 +5184,7 @@ fn main() -> Result<()> {
     if !deterministic {
         // Export WAYLAND_DISPLAY (and DISPLAY when XWayland is active) to
         // systemd --user and the D-Bus activation environment so portal
-        // backends (xdg-desktop-portal, xdg-desktop-portal-gtk, crystal-capture)
+        // backends (xdg-desktop-portal, crystal-capture)
         // and portal-launched apps (e.g. Lattice from Flatpak OpenURI/OpenDirectory)
         // can connect to the compositor.
         let mut display_env = Vec::new();

@@ -11,6 +11,7 @@ crystal-config = { path = "../crystal-config" }
 crystal-renderer = { path = "../crystal-renderer" }
 crystal-wayland = { path = "../crystal-wayland" }
 crystal-ui = { path = "../crystal-ui" }
+xdg-desktop-portal-crystal = { path = "../xdg-desktop-portal-crystal" }
 png.workspace = true
 serde_json.workspace = true
 
