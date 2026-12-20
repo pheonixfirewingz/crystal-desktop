@@ -1375,8 +1375,9 @@ pub mod crash {
 /// one-shot sample; callers decide how often.
 pub mod system {
     pub use crate::platform::system::{
-        cpu_times, detailed_memory, detailed_processes, disk_stats, gpu_stats, memory, net_stats,
-        per_cpu_times, power_stats, processes, system_summary,
+        cpu_freq_scale, cpu_times, detailed_memory, detailed_processes, disk_stats, gpu_stats,
+        memory, net_stats, per_cpu_freq_scales, per_cpu_times, power_stats, processes,
+        system_summary,
     };
 
     /// GPU memory of the current user's processes in KiB (see
@@ -1420,6 +1421,19 @@ pub mod system {
             let total = self.total.checked_sub(earlier.total)?;
             let busy = self.busy.checked_sub(earlier.busy)?;
             (total > 0).then(|| (busy.min(total) as f64 * 100.0 / total as f64) as f32)
+        }
+
+        /// Frequency-scaled CPU utilization (0.0–100.0) between `earlier` and
+        /// `self`, scaling raw busy percentage by `freq_scale` (`cur_freq / max_freq`,
+        /// clamped to `0.0..=1.0`).
+        pub fn scaled_percent_f32_since(self, earlier: Self, freq_scale: f32) -> Option<f32> {
+            let scale = if freq_scale.is_finite() {
+                freq_scale.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.percent_f32_since(earlier)
+                .map(|pct| (pct * scale).clamp(0.0, 100.0))
         }
     }
 
@@ -2143,6 +2157,10 @@ pub mod system {
                 later.percent_since(parse_cpu_times(stat).unwrap()),
                 Some(25)
             );
+            assert_eq!(
+                later.scaled_percent_f32_since(parse_cpu_times(stat).unwrap(), 0.2),
+                Some(5.0)
+            );
             let meminfo =
                 "MemTotal:       16000000 kB\nMemFree: 1 kB\nMemAvailable:   12000000 kB\n";
             let memory = parse_memory(meminfo).unwrap();
@@ -2480,6 +2498,8 @@ mod parity {
             let _: fn(crate::power::SystemAction) -> io::Result<Option<Child>> = b::power::perform;
             let _: fn() -> io::Result<crate::system::CpuTimes> = b::system::cpu_times;
             let _: fn() -> io::Result<Vec<crate::system::CpuTimes>> = b::system::per_cpu_times;
+            let _: fn() -> io::Result<f32> = b::system::cpu_freq_scale;
+            let _: fn() -> io::Result<Vec<f32>> = b::system::per_cpu_freq_scales;
             let _: fn() -> io::Result<crate::system::Memory> = b::system::memory;
             let _: fn() -> io::Result<crate::system::DetailedMemory> = b::system::detailed_memory;
             let _: fn() -> io::Result<Vec<crate::system::ProcessUsage>> = b::system::processes;

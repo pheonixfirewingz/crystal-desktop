@@ -474,14 +474,15 @@ impl TelemetryState {
             self.summary = summary;
         }
 
-        // Aggregate CPU
+        // Aggregate CPU (frequency-scaled to match true compute capacity)
         let cpu_now = crystal_sys::system::cpu_times().ok();
+        let freq_scale = crystal_sys::system::cpu_freq_scale().unwrap_or(1.0);
         let total_cpu_ticks = cpu_now.zip(self.last_cpu).map_or(0, |(now_c, prev_c)| {
             now_c.total.saturating_sub(prev_c.total)
         });
         if let Some(pct) = cpu_now
             .zip(self.last_cpu)
-            .and_then(|(n, p)| n.percent_f32_since(p))
+            .and_then(|(n, p)| n.scaled_percent_f32_since(p, freq_scale))
         {
             self.cpu_percent = pct;
             self.cpu_history.push(pct / 100.0);
@@ -492,13 +493,15 @@ impl TelemetryState {
         if scope == SampleScope::PerformanceOnly
             && let Ok(cores_now) = crystal_sys::system::per_cpu_times()
         {
+            let core_scales = crystal_sys::system::per_cpu_freq_scales().unwrap_or_default();
             if self.core_histories.len() != cores_now.len() {
                 self.core_histories = vec![SampleHistory::default(); cores_now.len()];
                 self.core_percents = vec![0.0; cores_now.len()];
             }
             for (i, core) in cores_now.iter().enumerate() {
+                let scale = core_scales.get(i).copied().unwrap_or(1.0);
                 if let Some(prev) = self.last_cores.get(i)
-                    && let Some(pct) = core.percent_f32_since(*prev)
+                    && let Some(pct) = core.scaled_percent_f32_since(*prev, scale)
                 {
                     self.core_percents[i] = pct;
                     self.core_histories[i].push(pct / 100.0);

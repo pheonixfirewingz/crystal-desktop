@@ -77,7 +77,7 @@ other crate needs to change either way.
 | `xkb::{Keymap, State, ComposeState}` | comp, crystal-ui | `libxkbcommon.so.0` | XKB keymap compilation, layout/modifier/LED state, and Compose tables |
 | `vt::Console` | drm backend | `/dev/tty` VT ioctls | Graphics mode entry/exit and session/VT switching |
 | `power::{battery, brightness, set_brightness, platform_profile, set_platform_profile, perform}` | shell, refract | `/sys/class/{power_supply,backlight}`, ACPI `platform_profile`, `/sys/power/state` | Battery telemetry, display backlight control, power profiles, and suspend/reboot/power-off |
-| `system::*` | shell (usage), quartz (Task Manager) | `/proc/*`, `/sys/fs/cgroup/*`, DRM `fdinfo`, `/sys/class/*` | CPU, memory, process, cgroup, GPU memory, disk, network, and power statistics |
+| `system::*` | shell (usage), quartz (Task Manager) | `/proc/*`, `/sys/fs/cgroup/*`, `/sys/devices/system/cpu/*/cpufreq`, DRM `fdinfo`, `/sys/class/*` | CPU (with frequency scaling), memory, process, cgroup, GPU memory, disk, network, and power statistics |
 | `route::{Monitor, links, hostname}` | shell, refract | Linux rtnetlink + `uname` | Pollable network link/address change monitor, interface list, and hostname |
 | `crash::CrashWatcher` | shell | inotify on `/var/lib/systemd/coredump` + `coredumpctl` | Pollable user crash notifications and stack-trace command (optional; degrades to no crashes) |
 | `auth::{current_username, verify_password}` | comp (lock screen) | `getpwuid_r` + `libpam.so.0` | Resolve current user and verify their password |

@@ -39,6 +39,74 @@ pub fn per_cpu_times() -> io::Result<Vec<CpuTimes>> {
     Ok(parse_per_cpu_times(&std::fs::read_to_string("/proc/stat")?))
 }
 
+/// Cached `(cpu_index, cpuinfo_max_freq_khz)` for each logical CPU with cpufreq.
+fn cpu_max_freqs() -> &'static [(usize, u64)] {
+    static MAX_FREQS: OnceLock<Vec<(usize, u64)>> = OnceLock::new();
+    MAX_FREQS.get_or_init(|| {
+        let mut cpus = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+            return cpus;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
+                continue;
+            };
+            let Ok(index) = rest.parse::<usize>() else {
+                continue;
+            };
+            if let Some(max_khz) = read_u64_file(&entry.path().join("cpufreq/cpuinfo_max_freq"))
+                && max_khz > 0
+            {
+                cpus.push((index, max_khz));
+            }
+        }
+        cpus.sort_unstable_by_key(|&(index, _)| index);
+        cpus
+    })
+}
+
+/// Aggregate ratio of current CPU frequency to maximum frequency (`0.0..=1.0`).
+/// Returns `1.0` when cpufreq telemetry is unavailable (e.g. inside a VM).
+pub fn cpu_freq_scale() -> io::Result<f32> {
+    let cpus = cpu_max_freqs();
+    if cpus.is_empty() {
+        return Ok(1.0);
+    }
+    let mut cur_sum: u128 = 0;
+    let mut max_sum: u128 = 0;
+    for &(index, max_khz) in cpus {
+        let path = format!("/sys/devices/system/cpu/cpu{index}/cpufreq/scaling_cur_freq");
+        if let Some(cur_khz) = read_u64_file(Path::new(&path)) {
+            cur_sum += u128::from(cur_khz.min(max_khz));
+            max_sum += u128::from(max_khz);
+        }
+    }
+    if max_sum == 0 {
+        return Ok(1.0);
+    }
+    Ok(((cur_sum as f64) / (max_sum as f64)).clamp(0.0, 1.0) as f32)
+}
+
+/// Per-CPU ratio of current frequency to maximum frequency (`0.0..=1.0`),
+/// indexed by logical CPU number.
+pub fn per_cpu_freq_scales() -> io::Result<Vec<f32>> {
+    let cpus = cpu_max_freqs();
+    if cpus.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_index = cpus.iter().map(|&(i, _)| i).max().unwrap_or(0);
+    let mut scales = vec![1.0; max_index + 1];
+    for &(index, max_khz) in cpus {
+        let path = format!("/sys/devices/system/cpu/cpu{index}/cpufreq/scaling_cur_freq");
+        if let Some(cur_khz) = read_u64_file(Path::new(&path)) {
+            scales[index] =
+                ((cur_khz.min(max_khz) as f64) / (max_khz as f64)).clamp(0.0, 1.0) as f32;
+        }
+    }
+    Ok(scales)
+}
+
 pub fn memory() -> io::Result<Memory> {
     parse_memory(&std::fs::read_to_string("/proc/meminfo")?).ok_or_else(|| invalid("/proc/meminfo"))
 }
