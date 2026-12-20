@@ -475,6 +475,7 @@ struct RuntimeSurface {
     /// The toplevel's `zxdg_toplevel_decoration_v1` (Crystal's frame).
     decoration: Option<u32>,
     slots: [Option<ShmSlot>; 2],
+    last_presented_slot: usize,
 }
 
 /// Multi-surface Wayland client runtime driving all surfaces of an application
@@ -1333,6 +1334,7 @@ impl WaylandRuntime {
                 configured,
                 decoration,
                 slots: [None, None],
+                last_presented_slot: 0,
             },
         );
         Ok(())
@@ -1665,6 +1667,7 @@ impl WaylandRuntime {
                 .as_mut()
                 .expect("present_shm follows a successful paint_shm");
             slot.busy = true;
+            surface.last_presented_slot = index;
             let buffer = slot.buffer_id;
             let (buf_w, buf_h) = (slot.width, slot.height);
             if let Some(other) = &mut surface.slots[1 - index] {
@@ -1717,10 +1720,10 @@ impl WaylandRuntime {
     }
 
     /// Blocks in `crystal_sys::poll::wait` until the Wayland socket is readable,
-    /// a pending paste has data, one of `extra` is readable, or `timeout` elapses.
+    /// a pending paste has data, one of `extra` is ready, or `timeout` elapses.
     pub fn wait(
         &self,
-        extra: &[crystal_sys::fd::BorrowedFd<'_>],
+        extra: &[crate::Source<'_>],
         timeout: Option<Duration>,
     ) -> io::Result<WaitResult> {
         use crystal_sys::poll::PollFd;
@@ -1754,8 +1757,12 @@ impl WaylandRuntime {
             None
         };
         let extra_start = fds.len();
-        for fd in extra {
-            fds.push(PollFd::readable(*fd));
+        for source in extra {
+            fds.push(if source.writable {
+                PollFd::readable_or_writable(source.fd)
+            } else {
+                PollFd::readable(source.fd)
+            });
         }
         let ready = crystal_sys::poll::wait(&mut fds, timeout)?;
         let wayland_ready = fds[0].is_ready()
@@ -2562,11 +2569,29 @@ impl WaylandRuntime {
                 self.connection.send(sender, 1, Arguments::new())?;
             }
             (sender, 0) if self.buffer_to_slot.contains_key(&sender) => {
+                let mut drop_slot = None;
                 if let Some(&(sid, slot_idx)) = self.buffer_to_slot.get(&sender)
                     && let Some(surf) = self.surfaces.get_mut(&sid)
-                    && let Some(slot) = surf.slots[slot_idx].as_mut()
                 {
-                    slot.busy = false;
+                    if let Some(slot) = surf.slots[slot_idx].as_mut() {
+                        slot.busy = false;
+                    }
+                    // When both double-buffered slots are idle, release the
+                    // stale second slot so idle windows keep only one SHM
+                    // buffer resident.
+                    let other = 1 - surf.last_presented_slot;
+                    let keep_idle = surf.slots[surf.last_presented_slot]
+                        .as_ref()
+                        .is_some_and(|s| !s.busy);
+                    let other_idle = surf.slots[other].as_ref().is_some_and(|s| !s.busy);
+                    if keep_idle && other_idle {
+                        drop_slot = surf.slots[other].take();
+                    }
+                }
+                if let Some(old) = drop_slot {
+                    self.buffer_to_slot.remove(&old.buffer_id);
+                    let _ = self.connection.send(old.buffer_id, 0, Arguments::new());
+                    let _ = self.connection.send(old.pool_id, 1, Arguments::new());
                 }
             }
             (sender, 0) if self.gpu_buffers.contains(&sender) => {

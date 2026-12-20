@@ -19,6 +19,7 @@ mod location;
 mod media;
 mod menu;
 mod notify;
+mod notify_service;
 mod osd;
 mod polkit;
 mod quick;
@@ -40,6 +41,7 @@ use crystal_config::{ConfigStore, ConfigWatcher, QuickSettings};
 use crystal_renderer::Theme;
 use crystal_sys::fd::{AsFd, OwnedFd, RawFd};
 use crystal_ui::anim::{BANNER_IN_DURATION, BANNER_OUT_DURATION, MotionPolicy, POPOVER_DURATION};
+use crystal_ui::appicon::IconFile;
 use crystal_ui::event::{Key, KeyEvent, PointerButton};
 use crystal_ui::geom::{Point, Size};
 use crystal_ui::tree::Node;
@@ -106,6 +108,7 @@ pub mod protocol {
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
     pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
     pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
+    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
 
     pub const SHELL_REQUESTS: &[(u16, &str)] = &[
         (SHELL_REQ_ACTIVATE, "activate"),
@@ -153,6 +156,7 @@ pub mod protocol {
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
         (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
+        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
     ];
 
     /// `open_panel` / `set_active_panel` panel numbers.
@@ -676,6 +680,8 @@ pub struct Shell {
     /// first appears (`None`: the app has no PNG logo). Bounded by
     /// [`MAX_LOGOS`].
     pub logos: HashMap<String, Option<crystal_ui::appicon::AppLogo>>,
+    /// The icon files `logos` were loaded from, where they came from one.
+    logo_files: HashMap<String, IconFile>,
     /// Icons windows set for themselves (`xdg_toplevel_icon_v1`), shown
     /// for apps without a logo. Only open windows keep one.
     pub window_icons: HashMap<(u64, u32), crystal_ui::appicon::AppLogo>,
@@ -736,7 +742,7 @@ pub struct Shell {
     notification_rx: Option<Receiver<crystal_ui::dbus::NotificationEvent>>,
     notification_waker: Arc<crystal_sys::poll::Waker>,
     notification_filter: Arc<crystal_ui::dbus::NotificationFilter>,
-    notification_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    notification_service: Option<notify_service::Service>,
     /// Answers (actions, replies, closes) for the notification service.
     notification_outbox: Option<Arc<crystal_ui::dbus::NotificationOutbox>>,
     /// The notification history JSON last saved.
@@ -3105,6 +3111,12 @@ impl Shell {
         if self.logos.len() >= MAX_LOGOS {
             self.trim_logos();
         }
+        let mut file = None;
+        let mut load = |icon: &str| {
+            let (logo, from) = crystal_ui::appicon::load_with_file(icon)?;
+            file = Some(from);
+            Some(logo)
+        };
         let logo = if taskbar::is_program(key) {
             let path = std::path::Path::new(key);
             appdir_hint
@@ -3114,24 +3126,24 @@ impl Shell {
                         .and_then(|found| crystal_ui::appicon::for_program(found, path))
                 })
                 .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
-                .or_else(|| app_id_hint.and_then(crystal_ui::appicon::load))
+                .or_else(|| app_id_hint.and_then(&mut load))
         } else if let Some(fp_id) = taskbar::flatpak_id(key) {
             self.apps
                 .iter()
                 .find(|app| app.id.eq_ignore_ascii_case(fp_id))
                 .and_then(|app| app.icon.as_deref())
-                .and_then(crystal_ui::appicon::load)
-                .or_else(|| crystal_ui::appicon::load(fp_id))
+                .and_then(&mut load)
+                .or_else(|| load(fp_id))
                 .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
-                .or_else(|| app_id_hint.and_then(crystal_ui::appicon::load))
+                .or_else(|| app_id_hint.and_then(&mut load))
         } else {
             self.apps
                 .iter()
                 .find(|app| app.id == key)
                 .and_then(|app| app.icon.as_deref())
-                .and_then(crystal_ui::appicon::load)
-                .or_else(|| crystal_ui::appicon::load(key))
-                .or_else(|| app_id_hint.and_then(crystal_ui::appicon::load))
+                .and_then(&mut load)
+                .or_else(|| load(key))
+                .or_else(|| app_id_hint.and_then(&mut load))
                 .or_else(|| crystal_ui::appicon::load_cached_pin_logo(key))
         };
         if let Some(ref found) = logo
@@ -3147,6 +3159,10 @@ impl Shell {
         {
             crystal_ui::appicon::save_cached_pin_logo(key, found);
         }
+        match file {
+            Some(file) => self.logo_files.insert(key.to_owned(), file),
+            None => self.logo_files.remove(key),
+        };
         self.logos.insert(key.to_owned(), logo);
     }
 
@@ -3175,6 +3191,7 @@ impl Shell {
             keep.extend(self.start_logo_keys());
         }
         self.logos.retain(|key, _| keep.contains(key));
+        self.logo_files.retain(|key, _| keep.contains(key));
     }
 
     /// Runnable Start items for the current query/view and taskbar pins.
@@ -3206,25 +3223,36 @@ impl Shell {
             return;
         }
         let fresh = apps::discover_apps();
-        if fresh == self.apps {
+        self.apply_apps(fresh, cx);
+    }
+
+    /// Installs the app list `fresh` and reloads the logos that went stale: a
+    /// new `Icon=`, a replaced icon file (an upgrade), or an icon that was
+    /// missing before (installed after its `.desktop` file).
+    fn apply_apps(&mut self, fresh: Vec<AppEntry>, cx: &mut UpdateCx) {
+        fn icons(apps: &[AppEntry]) -> HashMap<&str, Option<&str>> {
+            apps.iter()
+                .map(|app| (app.id.as_str(), app.icon.as_deref()))
+                .collect()
+        }
+        let (old_icons, new_icons) = (icons(&self.apps), icons(&fresh));
+        let kept = self.logos.len();
+        self.logos.retain(|key, logo| {
+            let file = self.logo_files.get(key);
+            logo.is_some()
+                && match (old_icons.get(key.as_str()), new_icons.get(key.as_str())) {
+                    // Without an icon file this was a stand-in (a window's
+                    // own icon or a saved logo): look for the real one.
+                    (Some(old), Some(new)) => old == new && file.is_some_and(IconFile::is_current),
+                    (None, None) => file.is_none_or(IconFile::is_current),
+                    _ => false,
+                }
+        });
+        if fresh == self.apps && self.logos.len() == kept {
             return;
         }
-        let old_icons: HashMap<&str, Option<&str>> = self
-            .apps
-            .iter()
-            .map(|app| (app.id.as_str(), app.icon.as_deref()))
-            .collect();
-        let new_icons: HashMap<&str, Option<&str>> = fresh
-            .iter()
-            .map(|app| (app.id.as_str(), app.icon.as_deref()))
-            .collect();
-        self.logos.retain(|key, logo| {
-            match (old_icons.get(key.as_str()), new_icons.get(key.as_str())) {
-                (Some(old), Some(new)) => old == new,
-                (None, None) => logo.is_some(),
-                _ => false,
-            }
-        });
+        self.logo_files
+            .retain(|key, _| self.logos.contains_key(key));
         self.apps = fresh;
         self.load_pin_logos();
         let window_keys: Vec<(String, String)> = self
@@ -4928,14 +4956,8 @@ impl App for Shell {
                 if !events.is_empty() {
                     self.apply_notification_events(events, cx);
                 }
-                if self
-                    .notification_thread
-                    .as_ref()
-                    .is_some_and(|thread| thread.is_finished())
-                    && let Some(thread) = self.notification_thread.take()
-                    && let Ok(Err(error)) = thread.join()
-                {
-                    eprintln!("crystal-shell: notification service unavailable: {error}");
+                if let Some(service) = &mut self.notification_service {
+                    service.reap();
                 }
                 Redraw::None
             }
@@ -5081,6 +5103,9 @@ impl App for Shell {
         self.next_minute = next_minute_boundary();
         self.check_alarm(cx);
         self.reap_children();
+        if let Some(service) = &mut self.notification_service {
+            service.minute();
+        }
         taskbar::forget_path_lookups();
         let mut changed = self
             .status
@@ -5168,8 +5193,8 @@ fn main() -> Result<()> {
         .then(|| crystal_ui::dbus::NotificationOutbox::new().ok())
         .flatten()
         .map(Arc::new);
-    let notification_thread = notification_outbox.as_ref().map(|outbox| {
-        crystal_ui::dbus::spawn_notification_service(
+    let notification_service = notification_outbox.as_ref().map(|outbox| {
+        notify_service::Service::spawn(
             notification_tx,
             Arc::clone(&notification_waker),
             Arc::clone(&notification_filter),
@@ -5238,6 +5263,7 @@ fn main() -> Result<()> {
         windows: Vec::new(),
         a11y_reading: 0,
         logos: HashMap::new(),
+        logo_files: HashMap::new(),
         window_icons: HashMap::new(),
         window_flags: HashMap::new(),
         process_origins: HashMap::new(),
@@ -5290,7 +5316,7 @@ fn main() -> Result<()> {
         notification_rx: Some(notification_rx),
         notification_waker,
         notification_filter,
-        notification_thread,
+        notification_service,
         notification_outbox,
         history_saved: None,
         save_history: !deterministic,

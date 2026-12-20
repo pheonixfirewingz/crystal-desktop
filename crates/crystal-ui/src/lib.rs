@@ -78,11 +78,24 @@ pub enum Redraw {
 pub struct Source<'a> {
     pub id: u32,
     pub fd: BorrowedFd<'a>,
+    /// Also ready when `fd` can be written.
+    pub writable: bool,
 }
 
 impl<'a> Source<'a> {
     pub const fn new(id: u32, fd: BorrowedFd<'a>) -> Self {
-        Self { id, fd }
+        Self {
+            id,
+            fd,
+            writable: false,
+        }
+    }
+
+    /// Also wakes when `fd` can be written. Ask for it only while output is
+    /// queued: an idle descriptor is almost always writable.
+    pub const fn or_writable(mut self, writable: bool) -> Self {
+        self.writable = writable;
+        self
     }
 }
 
@@ -2183,12 +2196,8 @@ pub fn run_with_options<A: App>(
         extra_source_ids.clear();
         {
             let sources = app.sources();
-            let mut extra_fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(sources.len());
-            for s in sources.iter() {
-                extra_source_ids.push(s.id);
-                extra_fds.push(s.fd);
-            }
-            last_wait = runtime.wait(&extra_fds, timeout)?;
+            extra_source_ids.extend(sources.iter().map(|source| source.id));
+            last_wait = runtime.wait(&sources, timeout)?;
         }
         if let Some(stats) = &options.stats {
             stats.poll_wakeups.fetch_add(1, Ordering::Relaxed);
@@ -2496,6 +2505,7 @@ fn process_surface_actions<Msg>(
                 let existed = surfaces.remove(&id).is_some() | buffer_surfaces.remove(&id);
                 if existed {
                     runtime.destroy_surface(id)?;
+                    crystal_sys::process::trim_heap();
                 }
             }
             SurfaceAction::Invalidate(id, redraw) => {
@@ -2513,6 +2523,8 @@ fn process_surface_actions<Msg>(
                 if buffer_surfaces.contains(&id) {
                     runtime.commit_buffer(id, width, height, argb, &pixels)?;
                 }
+                drop(pixels);
+                crystal_sys::process::trim_heap();
             }
             SurfaceAction::Place(id, x, y) => runtime.set_shell_position(id, x, y)?,
             SurfaceAction::Resize(id, width, height) => {

@@ -740,6 +740,7 @@ fn run() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    let _ = crystal_sys::process::return_large_allocations();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

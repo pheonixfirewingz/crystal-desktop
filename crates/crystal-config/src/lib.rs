@@ -21,10 +21,10 @@ pub use avatar::*;
 pub use choices::{
     COLOR_FILTER_CHOICES, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_RATE, DISPLAY_SCALE_CHOICES,
     DWELL_CHOICES, KEY_DELAY_CHOICES, MAGNIFICATION_CHOICES, MAGNIFIER_CHOICES,
-    READER_ECHO_CHOICES, READER_RATE_CHOICES, READER_VOICE_CHOICES, RENDERER_CHOICES, aid_delay,
-    default_scale_120_for_resolution, display_scale_120, format_scale_120, magnification,
-    pointer_size, pointer_speed, reader_rate, repeat_delay_ms, repeat_rate_hz, screen_off,
-    text_scale,
+    READER_ECHO_CHOICES, READER_RATE_CHOICES, READER_VOICE_CHOICES, RENDERER_CHOICES,
+    SCREEN_LOCK_CHOICES, SCREEN_LOCK_DEFAULT, aid_delay, default_scale_120_for_resolution,
+    display_scale_120, format_scale_120, magnification, pointer_size, pointer_speed, reader_rate,
+    repeat_delay_ms, repeat_rate_hz, screen_lock, screen_off, text_scale,
 };
 pub use display_color::{
     DEFAULT_NIGHT_LIGHT_WARMTH, DisplayColor, HDR_SDR_WHITE_CHOICES, NIGHT_LIGHT_COOLEST_KELVIN,

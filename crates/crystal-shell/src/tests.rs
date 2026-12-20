@@ -98,6 +98,7 @@ fn test_shell(name: &str) -> Shell {
             pid: 0,
         }],
         logos: std::collections::HashMap::new(),
+        logo_files: std::collections::HashMap::new(),
         window_icons: std::collections::HashMap::new(),
         window_flags: std::collections::HashMap::new(),
         process_origins: std::collections::HashMap::new(),
@@ -142,7 +143,7 @@ fn test_shell(name: &str) -> Shell {
         notification_rx: None,
         notification_waker: Arc::new(crystal_sys::poll::Waker::new().unwrap()),
         notification_filter: Arc::new(crystal_ui::dbus::NotificationFilter::default()),
-        notification_thread: None,
+        notification_service: None,
         notification_outbox: None,
         history_saved: None,
         save_history: false,
@@ -1588,6 +1589,59 @@ fn taskbar_click_minimizes_and_restores_in_tiling_and_start_right_click_opens_me
     shell.update(Msg::StartAppMenu("crystal.onyx".into()), &mut cx);
     assert!(shell.menu.is_some());
     assert_eq!(cx.opened(), [MENU]);
+}
+
+/// Icons are often installed after their `.desktop` file, and an upgrade
+/// replaces them under the same name.
+#[test]
+fn logos_follow_icon_files_under_an_unchanged_name() {
+    let mut shell = test_shell("logo-files");
+    shell.deterministic = false;
+    let dir = std::env::temp_dir().join(format!("crystal-logo-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let icon = dir.join("icon.png");
+    let app = |id: &str| crystal_ui::apps::AppEntry {
+        id: id.into(),
+        name: id.into(),
+        kind: "Utility".into(),
+        command: vec!["true".into()],
+        icon: Some(icon.display().to_string()),
+        terminal: false,
+        working_dir: None,
+    };
+    let write = |side: u32| {
+        let pixels = vec![0xff11_2233; (side * side) as usize];
+        std::fs::write(
+            &icon,
+            crystal_renderer::encode_png(side, side, &pixels).unwrap(),
+        )
+        .unwrap();
+    };
+    const KEY: &str = "crystal-test-logo-app";
+    // Loads the logo as a window of the app would; its width, if it has one.
+    let width = |shell: &mut Shell| {
+        shell.load_logo_for_key(KEY, None, None);
+        shell.logos[KEY].as_ref().map(|logo| logo.width)
+    };
+    shell.apps = vec![app(KEY)];
+    let _ = std::fs::remove_file(&icon);
+    assert_eq!(width(&mut shell), None);
+
+    let mut cx = UpdateCx::detached(TASKBAR);
+    write(8);
+    shell.apply_apps(vec![app(KEY)], &mut cx);
+    assert_eq!(width(&mut shell), Some(8));
+
+    // Another app's install keeps the decoded logo.
+    let pixels = |shell: &Shell| shell.logos[KEY].as_ref().unwrap().pixels.clone();
+    let before = pixels(&shell);
+    shell.apply_apps(vec![app(KEY), app("crystal-test-other")], &mut cx);
+    assert!(std::sync::Arc::ptr_eq(&before, &pixels(&shell)));
+
+    write(16);
+    shell.apply_apps(vec![app(KEY), app("crystal-test-other")], &mut cx);
+    assert_eq!(width(&mut shell), Some(16));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

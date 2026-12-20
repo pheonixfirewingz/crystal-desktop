@@ -32,9 +32,13 @@ pub const PUSH_BYTES: usize = 128;
 /// large upload (the wallpaper, a whole window) does not stay resident;
 /// frames that keep uploading that much, even every few frames (a video
 /// slower than the output), keep their buffer and allocate nothing.
-const STAGING_KEEP: usize = 1 << 20;
+const STAGING_KEEP: usize = 256 << 10;
+/// Staging buffers larger than this (e.g. a 1080p/4K wallpaper upload) are
+/// queued for release as soon as the frame's fence signals, so an idle
+/// desktop never keeps 8–32 MiB of host-visible GPU memory pinned.
+const STAGING_ONESHOT: usize = 4 << 20;
 /// Consecutive small-upload frames that end a large upload.
-const STAGING_SMALL_FRAMES: u32 = 8;
+const STAGING_SMALL_FRAMES: u32 = 4;
 
 fn error(what: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("vulkan: {what}"))
@@ -2261,7 +2265,9 @@ impl Frame {
             self.staging_used = end;
             return Ok(offset);
         }
-        let size = bytes
+        // Room for everything staged so far, though this buffer only holds
+        // `bytes`: the next frame with the same uploads then fits in one.
+        let size = end
             .checked_next_power_of_two()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vulkan: staging overflow"))?
             .max(1 << 20);
@@ -2612,6 +2618,26 @@ impl Frame {
             )?;
             (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
         };
+        // Huge one-shot uploads (1080p/4K wallpapers) are released as soon as
+        // this slot's fence signals, even if the desktop immediately goes idle.
+        {
+            let mut slots = inner.slots.borrow_mut();
+            let slot = &mut slots[self.slot];
+            if slot
+                .staging
+                .as_ref()
+                .is_some_and(|staging| staging.size > STAGING_ONESHOT)
+                && let Some(staging) = slot.staging.take()
+            {
+                inner.garbage.borrow_mut().push((
+                    slot.serial,
+                    Garbage::Buffer {
+                        buffer: staging.buffer,
+                        memory: staging.memory,
+                    },
+                ));
+            }
+        }
         // A run of frames that uploaded little ends a large upload: every
         // slot's oversized buffer goes once that slot's last frame
         // completes. One small frame is not enough, or uploads arriving
@@ -3006,8 +3032,8 @@ mod tests {
                 .is_err()
         );
 
-        // Two 768 KiB uploads in one frame: the second triggers staging
-        // reallocation and should allocate 1 MiB (not 2 MiB) starting at 0.
+        // Two 768 KiB uploads in one frame: the second triggers a staging
+        // reallocation with room for both.
         let first = vec![0xff11_2233u32; 512 * 384];
         let second = vec![0xff44_5566u32; 512 * 384];
         let image2 = device.create_image(512, 384, Format::Argb8888).unwrap();
@@ -3018,11 +3044,31 @@ mod tests {
                 .staging
                 .as_ref()
                 .map(|s| s.size),
-            Some(1 << 20)
+            Some(2 << 20)
         );
         drop(frame.submit().unwrap());
         assert_eq!(device.read_pixels(&image).unwrap(), first);
         assert_eq!(device.read_pixels(&image2).unwrap(), second);
+
+        // Once each slot has grown, the same uploads reallocate nothing.
+        let staging = |slot: usize| {
+            device.inner.slots.borrow()[slot]
+                .staging
+                .as_ref()
+                .map(|s| s.buffer)
+        };
+        for round in 0..3 {
+            for _ in 0..SLOTS {
+                let mut frame = device.begin_frame().unwrap();
+                let before = staging(frame.slot);
+                frame.upload(&image, 0, 0, 512, 384, &first, 512).unwrap();
+                frame.upload(&image2, 0, 0, 512, 384, &second, 512).unwrap();
+                if round > 0 {
+                    assert_eq!(staging(frame.slot), before);
+                }
+                drop(frame.submit().unwrap());
+            }
+        }
     }
 }
 

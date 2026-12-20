@@ -55,13 +55,13 @@ const DEFAULT_PEAK_NITS: f32 = 1000.0;
 const SDR_WHITE_NITS: f32 = 203.0;
 
 /// Patches kept at most, by count and bytes; the least recently used go.
-const MAX_PATCHES: usize = 192;
-const MAX_PATCH_BYTES: usize = 16 << 20;
+const MAX_PATCHES: usize = 128;
+const MAX_PATCH_BYTES: usize = 4 << 20;
 /// Scaled pixel textures kept at most, by count and bytes.
-const MAX_PIXEL_TEXTURES: usize = 64;
-const MAX_PIXEL_TEXTURE_BYTES: usize = 64 << 20;
+const MAX_PIXEL_TEXTURES: usize = 32;
+const MAX_PIXEL_TEXTURE_BYTES: usize = 16 << 20;
 /// Frames an unused cached texture survives.
-const CACHE_FRAMES: u64 = 240;
+const CACHE_FRAMES: u64 = 120;
 /// Glass saturation from the spec (the cache is saturated on the CPU).
 const SATURATION: f32 = 1.7;
 
@@ -869,6 +869,16 @@ impl GpuPainter {
         }
     }
 
+    /// Whether `(client, surface)` already has an uploaded GPU texture
+    /// matching `history`, so its CPU pixel buffer can be released.
+    pub fn has_uploaded(&self, key: (u64, u32), history: &DamageHistory) -> bool {
+        history.commit > 0
+            && self
+                .surfaces
+                .get(&key)
+                .is_some_and(|surface| surface.history == *history)
+    }
+
     fn sync_surfaces(&mut self, frame: &mut Frame, layers: &[SurfaceLayer]) -> io::Result<()> {
         for layer in layers {
             let key = (layer.client_id, layer.surface_id);
@@ -877,7 +887,19 @@ impl GpuPainter {
                 continue;
             }
             let (width, height) = buffer_size(layer);
-            if width == 0 || height == 0 || layer.pixels.len() < width as usize * height as usize {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            if layer.pixels.is_empty() {
+                if let Some(surface) = self.surfaces.get_mut(&key)
+                    && (surface.image.width(), surface.image.height()) == (width, height)
+                    && surface.history == layer.history
+                {
+                    surface.seen = self.serial;
+                }
+                continue;
+            }
+            if layer.pixels.len() < width as usize * height as usize {
                 continue;
             }
             let address = layer.pixels.as_ptr() as usize;
@@ -1853,6 +1875,9 @@ impl crate::desktop::Backend for OffscreenBackend {
     }
     fn painter(&mut self) -> crate::paint::Painter<'_> {
         crate::paint::Painter::Gpu(&mut self.gpu)
+    }
+    fn has_uploaded_surface(&self, client: u64, surface: u32, history: &DamageHistory) -> bool {
+        self.gpu.has_uploaded((client, surface), history)
     }
     fn present(&mut self, _: &[Rect], _: std::time::Duration) -> io::Result<()> {
         self.last_wait = std::time::Duration::ZERO;

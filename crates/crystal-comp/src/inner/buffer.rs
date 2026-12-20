@@ -4,8 +4,10 @@ use super::Buffer;
 use crate::desktop::DamageHistory;
 use crystal_renderer::Rect;
 use crystal_sys::fs::FileExt;
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Damage coordinates beyond any supported buffer are clamped here.
 pub(super) const MAX_DAMAGE_EXTENT: i32 = 16_384;
@@ -53,6 +55,53 @@ pub(super) fn read_buffer_rows(
 /// A committed SHM pixel buffer paired with its damage history.
 pub(super) type PixelFrame = (Arc<[u32]>, DamageHistory);
 
+/// How long after a commit a surface still counts as drawing steadily: longer
+/// than a blinking cursor or a seconds clock pauses.
+const SPARE_LIFETIME: Duration = Duration::from_secs(3);
+
+/// Largest SHM pixel buffer (in bytes) kept in the recycled spare cache.
+/// Covers normal floating/tiled windows without hoarding 8–32 MiB maximized
+/// or 4K spares while idle.
+pub(super) const MAX_SPARE_BYTES: usize = 4 << 20;
+
+/// A surface's recycled pixels, kept only while it draws steadily: that saves
+/// an allocation and a full copy per frame, but is a second full-size buffer
+/// per window.
+pub(super) struct SparePixels {
+    last_commit: Instant,
+    frame: Option<PixelFrame>,
+}
+
+impl SparePixels {
+    /// The entry after a commit at `now`: `frame` is kept only if the surface
+    /// also committed shortly before (`previous`).
+    pub(super) fn after_commit(
+        previous: Option<Instant>,
+        frame: Option<PixelFrame>,
+        now: Instant,
+    ) -> Self {
+        let steady = previous.is_some_and(|at| now.duration_since(at) <= SPARE_LIFETIME);
+        Self {
+            last_commit: now,
+            frame: frame.filter(|_| steady),
+        }
+    }
+
+    pub(super) fn has_frame(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    pub(super) fn into_parts(self) -> (Instant, Option<PixelFrame>) {
+        (self.last_commit, self.frame)
+    }
+}
+
+/// Frees the spare pixels of surfaces that stopped drawing. Runs whenever the
+/// client's thread is awake anyway: an idle desktop gets no wakeup for it.
+pub(super) fn drop_unused_spares(spares: &mut HashMap<u32, SparePixels>, now: Instant) {
+    spares.retain(|_, spare| now.duration_since(spare.last_commit) <= SPARE_LIFETIME);
+}
+
 /// Pixels, damage history, and optional recycled spare buffer of a committed
 /// buffer kept whole: `full` is the cropped buffer. Without `shm` (a dma-buf)
 /// only the damage is kept.
@@ -66,6 +115,9 @@ pub(super) fn read_whole(
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
     let (width, height) = (full.width, full.height);
     let len = width as usize * height as usize;
+    // A dma-buf commit left no pixels to copy from.
+    let previous = previous.filter(|(pixels, _)| shm.is_none() || pixels.len() == len);
+    let keep_spare = len.saturating_mul(4) <= MAX_SPARE_BYTES;
     Ok(match (shm, previous, damaged) {
         // The GPU renderer reads a dma-buf itself; only the damage is kept.
         (None, previous, damaged) => {
@@ -76,8 +128,20 @@ pub(super) fn read_whole(
             };
             (Arc::from([]), history, None)
         }
-        (Some(buffer), Some((old, history)), Some(rect)) => {
+        (Some(buffer), Some((mut old, history)), Some(rect)) if old.len() == len => {
             debug_assert!(buffer.size >= len * 4);
+            // If no other snapshot holds `old`, update it in place without
+            // allocating or retaining a second full-size spare buffer.
+            if let Some(target) = Arc::get_mut(&mut old) {
+                read_buffer_rows(
+                    buffer,
+                    target,
+                    read_shape,
+                    rect.y as usize..(rect.y as usize + rect.height as usize),
+                    rect.x as usize..(rect.x as usize + rect.width as usize),
+                )?;
+                return Ok((old, history.after(rect), None));
+            }
             let mut pixels = if let Some((mut reused, spare_history)) =
                 spare.take().filter(|(b, _)| b.len() == len)
                 && let Some(target) = Arc::get_mut(&mut reused)
@@ -107,11 +171,12 @@ pub(super) fn read_whole(
                 rect.x as usize..(rect.x as usize + rect.width as usize),
             )?;
             let next_history = history.after(rect);
-            (pixels, next_history, Some((old, history)))
+            let next_spare = keep_spare.then_some((old, history));
+            (pixels, next_history, next_spare)
         }
         // A commit without damage changes nothing visible.
-        (Some(_), Some((old, history)), None) => (old, history, spare),
-        (Some(buffer), None, _) => {
+        (Some(_), Some((old, history)), None) => (old, history, spare.filter(|_| keep_spare)),
+        (Some(buffer), _, _) => {
             let mut pixels = if let Some((mut reused, _)) =
                 spare.take().filter(|(b, _)| b.len() == len)
                 && Arc::get_mut(&mut reused).is_some()

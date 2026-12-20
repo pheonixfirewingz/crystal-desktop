@@ -34,9 +34,6 @@ use terminal::SearchMatch;
 /// Longest an application may hold a synchronized update (`?2026h`)
 /// before the screen is drawn anyway.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
-/// Retry interval for draining queued outbound PTY writes when the master fd
-/// previously returned `WouldBlock`.
-const WRITE_RETRY_INTERVAL: Duration = Duration::from_millis(4);
 
 const CONTEXT_MENU_SURFACE: SurfaceId = SurfaceId(2);
 const SOURCE_CONFIG: u32 = 0;
@@ -174,8 +171,6 @@ struct OnyxApp {
     last_mouse_cell: Option<(usize, usize)>,
     /// Redraw deadline while the active tab holds a synchronized update.
     sync_deadline: Option<Instant>,
-    /// Retry deadline while any tab has queued outbound PTY bytes.
-    write_deadline: Option<Instant>,
     searching: bool,
     search: String,
     search_matches: Vec<SearchMatch>,
@@ -234,7 +229,6 @@ impl OnyxApp {
             mouse_button_down: false,
             last_mouse_cell: None,
             sync_deadline: None,
-            write_deadline: None,
             searching: false,
             search: String::new(),
             search_matches: Vec::new(),
@@ -248,18 +242,8 @@ impl OnyxApp {
         })
     }
 
-    fn update_write_deadline(&mut self) {
-        if self.sessions.iter().any(Session::has_pending_write) {
-            self.write_deadline
-                .get_or_insert_with(|| Instant::now() + WRITE_RETRY_INTERVAL);
-        } else {
-            self.write_deadline = None;
-        }
-    }
-
     fn write_active(&mut self, bytes: &[u8]) {
         self.sessions[self.active].write_bytes(bytes);
-        self.update_write_deadline();
     }
 
     fn sync_config(&self, cx: &mut UpdateCx) {
@@ -823,7 +807,8 @@ impl App for OnyxApp {
         }
         for session in &self.sessions {
             if let Some(fd) = session.master_fd() {
-                set.push(Source::new(session.id, fd));
+                // Queued input wakes Onyx when the PTY has room for it.
+                set.push(Source::new(session.id, fd).or_writable(session.has_pending_write()));
             }
         }
         for opener in &self.openers {
@@ -869,7 +854,6 @@ impl App for OnyxApp {
         }
         let synchronized = session.terminal.synchronized;
         let tab_bar_visible = self.sessions.len() > 1;
-        self.update_write_deadline();
         if idx == self.active && received && synchronized {
             // Mid-update: draw once the application ends it or the timeout passes.
             self.sync_deadline
@@ -889,23 +873,10 @@ impl App for OnyxApp {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        match (self.sync_deadline, self.write_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.sync_deadline
     }
 
     fn on_deadline(&mut self, now: Instant, _cx: &mut UpdateCx) -> Redraw {
-        if self.write_deadline.is_some_and(|d| d <= now) {
-            for session in &mut self.sessions {
-                session.flush_writes();
-            }
-            if self.sessions.iter().any(Session::has_pending_write) {
-                self.write_deadline = Some(now + WRITE_RETRY_INTERVAL);
-            } else {
-                self.write_deadline = None;
-            }
-        }
         match self.sync_deadline {
             Some(deadline) if deadline <= now => {
                 self.sync_deadline = None;

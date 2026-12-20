@@ -93,7 +93,12 @@
       <arg name="id_hi" type="uint"/>
     </request>
     <request name="clipboard_clear"/>
-    <request name="lock"/>
+    <request name="lock">
+      <description summary="lock the session">
+        Shows the lock screen. The compositor answers every lock request
+        with lock_shown.
+      </description>
+    </request>
     <request name="set_portal_inhibit">
       <description summary="report active XDG portal idle/suspend inhibition">
         Non-zero while any org.freedesktop.impl.portal.Inhibit request holds
@@ -274,6 +279,15 @@
       <arg name="client_hi" type="uint"/>
       <arg name="surface" type="uint"/>
       <arg name="flags" type="uint"/>
+    </event>
+    <event name="lock_shown">
+      <description summary="the requested lock is on the display">
+        Answers lock. shown is 1 once a frame of the lock screen reached
+        the display, or the display is off and shows nothing until the lock
+        screen is drawn; 0 when the session cannot lock. The shell waits for
+        it before letting the machine sleep.
+      </description>
+      <arg name="shown" type="uint"/>
     </event>
   </interface>
 </protocol>

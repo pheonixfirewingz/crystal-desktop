@@ -153,7 +153,7 @@ fn format_cmdline(bytes: &[u8]) -> String {
     text
 }
 
-/// Detailed process table for Quartz (Task Manager). Reuses scratch buffers
+/// Detailed process table for Quartz (Task Manager) and the usage panel. Reuses scratch buffers
 /// across `/proc` entries and only opens `/proc/<pid>/io` for the current
 /// user's processes (avoiding hundreds of guaranteed `EACCES` syscalls).
 pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
@@ -223,11 +223,15 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             continue;
         };
 
-        let cmdline = if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok() {
-            format_cmdline(&cmd_bytes)
-        } else {
-            String::new()
-        };
+        let (cmdline, appimage_mount) =
+            if read_into_bytes(&path.join("cmdline"), &mut cmd_bytes, 256).is_ok() {
+                (
+                    format_cmdline(&cmd_bytes),
+                    is_appimage_fuse_helper(&cmd_bytes),
+                )
+            } else {
+                (String::new(), false)
+            };
 
         let (read_bytes, write_bytes) =
             if uid == my_uid && read_into_string(&path.join("io"), &mut io_buf).is_ok() {
@@ -258,6 +262,7 @@ pub fn detailed_processes() -> io::Result<Vec<ProcessInfo>> {
             read_bytes,
             write_bytes,
             cgroup,
+            appimage_mount,
             gpu_kib,
         });
         if list.len() == MAX_PROCESSES {

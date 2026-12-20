@@ -1,10 +1,12 @@
 //! The usage applet (`plan/tray_widgets_design_spec.md`, "Usage"): CPU and
 //! memory in the taskbar, and a panel listing the apps using the most.
 //!
-//! Sampling refreshes CPU and memory for the taskbar every 2 seconds (reading
-//! only `/proc/stat` and `/proc/meminfo` while the panel is closed, and
-//! redrawing only when the shown text changes). While the panel is open, it
-//! also refreshes the per-app process list every 2 seconds.
+//! While the panel is closed, CPU and memory for the taskbar are sampled on the
+//! minute and redrawn only when the shown text changes. That reads `/proc/stat`
+//! and `/proc/meminfo`, and on machines with only integrated GPUs also the
+//! user's GPU buffers (one `/proc` scan), which memory in use leaves out. While
+//! the panel is open, everything including the per-app process list refreshes
+//! every 2 seconds.
 
 use crate::{Msg, SHADOW_BOTTOM, SHADOW_SIDE, SHADOW_TOP, Shell};
 use crystal_sys::system::{CpuTimes, Memory, ProcessInfo, ProcessUsage};
@@ -126,7 +128,7 @@ impl Usage {
             } else {
                 0
             };
-            let own: Vec<&ProcessInfo> = detailed.iter().filter(|p| p.uid == my_uid).collect();
+            let own = own_apps(&detailed, my_uid);
             self.apps = group_detailed(&own, &self.last_ticks, total_ticks, apps);
             self.last_ticks = own.iter().map(|p| (p.pid, p.cpu_ticks)).collect();
         } else {
@@ -189,6 +191,15 @@ fn format_tenths_percent(tenths: u16) -> String {
 fn rounded_cpu_tenths(now: CpuTimes, earlier: CpuTimes) -> Option<u16> {
     now.percent_f32_since(earlier)
         .map(|pct| (pct * 10.0).round().clamp(0.0, 1000.0) as u16)
+}
+
+/// The processes the panel counts: the user's own, without the daemons that
+/// mount AppImages (the app they mount is listed instead).
+fn own_apps(processes: &[ProcessInfo], uid: u32) -> Vec<&ProcessInfo> {
+    processes
+        .iter()
+        .filter(|process| process.uid == uid && !process.appimage_mount)
+        .collect()
 }
 
 struct AppAccum<'a> {
@@ -529,6 +540,34 @@ mod tests {
         assert_eq!(gigabytes(5_452_595), "5.2 GB");
         assert_eq!(gigabytes(16 * 1_048_576), "16 GB");
         assert_eq!(size_text(12_000), "12 MB");
+    }
+
+    #[test]
+    fn appimage_mounts_and_other_users_are_not_listed() {
+        let process = |pid, uid, name: &str, appimage_mount| ProcessInfo {
+            pid,
+            ppid: 1,
+            uid,
+            name: name.into(),
+            cmdline: String::new(),
+            state: crystal_sys::system::ProcessState::Sleeping,
+            cpu_ticks: 0,
+            memory_kib: 20_000,
+            threads: 1,
+            read_bytes: 0,
+            write_bytes: 0,
+            cgroup: String::new(),
+            appimage_mount,
+            gpu_kib: 0,
+        };
+        let processes = [
+            process(1, 1000, "t3code", false),
+            process(2, 1000, "T3-Code-x86_64.", true),
+            process(3, 0, "systemd", false),
+        ];
+        let list = group_detailed(&own_apps(&processes, 1000), &HashMap::new(), 1000, &[]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "T3 Code");
     }
 
     #[test]

@@ -7,6 +7,9 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Crystal
 export XDG_SESSION_DESKTOP=crystal
 export NO_AT_BRIDGE=1
+# Keep glibc multi-threaded processes (compositor, shell, PipeWire, portals)
+# from creating dozens of 64 MiB per-thread malloc arenas.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 # Apps type through Crystal's input method (crystal-ime, text-input-v3):
 # GTK and Qt use their Wayland input method modules. A module the user set
 # (for example `ibus`, to talk to IBus directly) stays.

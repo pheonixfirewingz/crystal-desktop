@@ -140,12 +140,13 @@ pub(super) fn send_shell_state(
     } else {
         protocol::PHONE_HOME
     };
-    let (panel_events, menu_events, media_keys, shortcut_events, system_bell): (
+    let (panel_events, menu_events, media_keys, shortcut_events, system_bell, lock_shown): (
         Vec<_>,
         Vec<_>,
         Vec<_>,
         Vec<_>,
         Option<_>,
+        Option<bool>,
     ) = if context.client_id == SHELL_CLIENT {
         (
             input.panel_requests.drain(..).collect(),
@@ -153,9 +154,10 @@ pub(super) fn send_shell_state(
             input.media_keys.drain(..).collect(),
             input.shortcut_events.drain(..).collect(),
             input.system_bell.take(),
+            input.lock_shown.take(),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None)
     };
     drop(input);
     drop(raw_surfaces);
@@ -281,6 +283,13 @@ pub(super) fn send_shell_state(
                     .uint(client as u32)
                     .uint((client >> 32) as u32)
                     .uint(surface),
+            )?;
+        }
+        if let Some(shown) = lock_shown {
+            connection.send(
+                *id,
+                protocol::SHELL_EVT_LOCK_SHOWN,
+                Arguments::new().uint(u32::from(shown)),
             )?;
         }
         for &(shortcut_id, pressed) in &shortcut_events {
@@ -604,6 +613,64 @@ pub(super) fn send_pending_keymap(
     Ok(())
 }
 
+/// Motion kept back while the client does not read. Each new position
+/// replaces the last, so a busy app loses no click or key to a full queue;
+/// it gets the latest position before the next other event, or once it has
+/// read everything.
+#[derive(Default)]
+pub(super) struct HeldInput {
+    pointer: Option<(f64, f64)>,
+    /// Summed `(dx, dy, unaccelerated dx, dy)`.
+    relative: Option<[f64; 4]>,
+    /// `wl_data_device.motion`.
+    pub(super) drag: Option<(f64, f64)>,
+}
+
+impl HeldInput {
+    /// Keeps `event` back when it is motion.
+    fn hold(&mut self, event: &RoutedInput) -> bool {
+        match *event {
+            RoutedInput::PointerMotion { x, y } => self.pointer = Some((x, y)),
+            RoutedInput::RelativePointerMotion {
+                dx,
+                dy,
+                unaccel_dx,
+                unaccel_dy,
+            } => {
+                let sum = self.relative.get_or_insert_default();
+                for (sum, step) in sum.iter_mut().zip([dx, dy, unaccel_dx, unaccel_dy]) {
+                    *sum += step;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The motion kept back, one event at a time.
+    fn release(&mut self) -> Option<RoutedInput> {
+        if let Some([dx, dy, unaccel_dx, unaccel_dy]) = self.relative.take() {
+            return Some(RoutedInput::RelativePointerMotion {
+                dx,
+                dy,
+                unaccel_dx,
+                unaccel_dy,
+            });
+        }
+        let (x, y) = self.pointer.take()?;
+        Some(RoutedInput::PointerMotion { x, y })
+    }
+
+    /// The next event to send from `events`, or `None` when the rest can
+    /// wait. `behind`: the client has not read what it was sent before.
+    fn next(&mut self, events: &mut VecDeque<RoutedInput>, behind: bool) -> Option<RoutedInput> {
+        while behind && self.hold(events.front()?) {
+            events.pop_front();
+        }
+        self.release().or_else(|| events.pop_front())
+    }
+}
+
 pub(super) fn send_pending_input(
     connection: &mut Connection,
     objects: &mut HashMap<u32, Object>,
@@ -628,13 +695,16 @@ pub(super) fn send_pending_input(
         .filter_map(|(id, object)| matches!(object, Object::Keyboard { .. }).then_some(*id))
         .collect::<Vec<_>>();
     keyboards.sort_unstable();
-    let events = context
+    let mut events = context
         .input
         .locked()
         .queues
         .remove(&context.client_id)
         .unwrap_or_default();
-    for event in events {
+    while let Some(event) = context
+        .held_input
+        .next(&mut events, connection.has_queued_output())
+    {
         let mut pointer_event = matches!(
             event,
             RoutedInput::PointerEnter { .. }

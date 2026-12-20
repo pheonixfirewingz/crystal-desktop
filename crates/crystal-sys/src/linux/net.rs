@@ -101,7 +101,14 @@ fn pidfd_alive(pidfd: &OwnedFd) -> bool {
 
 pub fn send(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
     // SAFETY: a null control pointer with zero length is a plain message.
-    unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0) }
+    unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0, 0) }
+}
+
+/// [`send`] that never blocks, even if the socket itself is blocking.
+pub(super) fn send_nonblocking(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
+    let flags = ffi::MSG_DONTWAIT | ffi::MSG_NOSIGNAL;
+    // SAFETY: as in `send`.
+    unsafe { send_message(stream, bytes, std::ptr::null_mut(), 0, flags) }
 }
 
 pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
@@ -166,7 +173,7 @@ pub fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io
             .write(fd.as_raw_fd());
     }
     // SAFETY: control holds one complete SCM_RIGHTS message of control_len bytes.
-    unsafe { send_message(stream, bytes, control_ptr, control_len) }
+    unsafe { send_message(stream, bytes, control_ptr, control_len, 0) }
 }
 
 pub fn send_with_credentials(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
@@ -200,7 +207,7 @@ pub fn send_with_credentials(stream: &UnixStream, bytes: &[u8]) -> io::Result<us
             });
     }
     // SAFETY: control holds one complete SCM_CREDENTIALS message.
-    unsafe { send_message(stream, bytes, control_ptr, control_len) }
+    unsafe { send_message(stream, bytes, control_ptr, control_len, 0) }
 }
 
 /// # Safety
@@ -211,6 +218,7 @@ unsafe fn send_message(
     bytes: &[u8],
     control: *mut u8,
     control_len: usize,
+    flags: i32,
 ) -> io::Result<usize> {
     let mut iov = Iovec {
         base: bytes.as_ptr().cast_mut(),
@@ -227,7 +235,7 @@ unsafe fn send_message(
     };
     // SAFETY: every pointer in message stays valid for this blocking call and
     // sendmsg never writes through the payload iovec.
-    unsafe { ffi::sendmsg(stream.as_raw_fd(), &message, 0) }
+    unsafe { ffi::sendmsg(stream.as_raw_fd(), &message, flags) }
 }
 
 pub fn recv_with_fds(

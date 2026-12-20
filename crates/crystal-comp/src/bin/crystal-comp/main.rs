@@ -173,7 +173,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         // The full session composed by Vulkan into an image nobody sees:
         // tests the GPU renderer and client dma-bufs without a display.
         "offscreen" => {
-            let device = crystal_sys::gpu::Device::open(None, false)?;
+            let device = crystal_sys::gpu::Device::open_hardware(None)?;
             let mut gpu =
                 crystal_comp::gpu::GpuPainter::new(device, options.size.0, options.size.1)?;
             gpu.add_offscreen_target()?;
@@ -456,15 +456,25 @@ fn apply_input_config<B: Backend>(
             dwell_click: crystal_config::aid_delay(config.preference("dwell_click", "Off")),
         },
     });
-    // Block sleep or a client zwp_idle_inhibitor_v1 disables idle blanking;
-    // otherwise Refract's screen_off or the command line's --idle-blank holds.
-    if config.quick.block_sleep || idle_inhibited {
+    // Block sleep or a client zwp_idle_inhibitor_v1 disables idle blanking
+    // and the idle lock; otherwise Refract's screen_off (or the command
+    // line's --idle-blank) and screen_lock hold. A kiosk (the greeter) has
+    // no session to lock.
+    let idle_off = config.quick.block_sleep || idle_inhibited;
+    if idle_off {
         backend.set_idle_blank(None);
     } else if let Some(choice) = config.preferences.get("screen_off") {
         backend.set_idle_blank(crystal_config::screen_off(choice));
     } else {
         backend.set_idle_blank(options.drm.idle_blank);
     }
+    backend.set_idle_lock(if idle_off || options.kiosk.is_some() {
+        None
+    } else {
+        crystal_config::screen_lock(
+            config.preference("screen_lock", crystal_config::SCREEN_LOCK_DEFAULT),
+        )
+    });
 }
 
 /// Runs the desktop on `backend` until it closes. The loop sleeps in one
@@ -674,6 +684,8 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         None => InputScript::default(),
     };
     let mut lock_screen = crystal_comp::lock::LockScreen::new()?;
+    // When to tell the shell a requested lock is on screen (sleep waits).
+    let mut lock_shown = crystal_comp::lock::LockShown::default();
     // Where the pointer is while locked, for the lock screen's media buttons.
     let mut lock_pointer = (0.0_f64, 0.0_f64);
     let mut lock_keys = LockKeys::default();
@@ -855,9 +867,21 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         if exit_requested && !options.deterministic {
             inner.save_session();
         }
-        if inner.take_lock_request() && !options.deterministic {
+        // The shell's lock (Super+L, Start, before sleep) or the idle lock.
+        let lock_requested = inner.take_lock_request();
+        if lock_requested {
+            lock_shown.requested();
+        }
+        if (lock_requested || backend.take_idle_lock())
+            && !options.deterministic
+            && !lock_screen.is_active()
+        {
             lock_screen.lock();
+            lock_shown.locked();
+            // A display that is off must not come back showing the desktop.
+            backend.conceal();
             lock_keys = LockKeys::default();
+            inner.set_session_locked(true);
             inner.set_a11y_gate(true, backend.output_active());
             inner.set_a11y_lock_screen(lock_screen.a11y_tree());
             desktop.set_lock_screen(lock_screen.view());
@@ -871,6 +895,9 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
             }
         }
         if lock_screen.poll_auth() {
+            if !lock_screen.is_active() {
+                inner.set_session_locked(false);
+            }
             desktop.set_lock_screen(lock_screen.view());
             surfaces_changed = true;
         }
@@ -928,6 +955,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 continue;
             }
             if lock_screen.is_active() {
+                inner.track_locked_input(match event {
+                    InputEvent::PointerMotion { x, y } => InputEvent::PointerMotion {
+                        x: x * 120.0 / f64::from(active_scale_120),
+                        y: y * 120.0 / f64::from(active_scale_120),
+                    },
+                    event => event,
+                });
                 match event {
                     InputEvent::Close => running = false,
                     // Volume, brightness, and playback keys still work.
@@ -1306,11 +1340,18 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 false
             };
             if !render_paced && desktop.render(&mut backend)? {
+                if let Some((client, surface, commit)) =
+                    desktop.release_uploaded_wallpaper(&backend)
+                {
+                    inner.release_uploaded_pixels(client, surface, commit);
+                    crystal_sys::process::trim_heap();
+                }
                 presented_generation = layers_generation;
                 if !backend.frame_pending() {
                     inner.release_buffers(presented_generation);
                 }
                 inner.presented();
+                lock_shown.presented(lock_screen.is_active());
                 last_presented = Instant::now();
                 frame_tick_wanted = false;
                 if let ScreenTransition::FadeOut {
@@ -1435,6 +1476,13 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         // The lock screen's tree for the screen reader; unchanged trees
         // (typing a password) cost a comparison and send nothing.
         inner.set_a11y_lock_screen(lock_screen.a11y_tree());
+        if let Some(shown) = lock_shown.take(
+            lock_screen.is_active(),
+            backend.output_active(),
+            backend.frame_pending(),
+        ) {
+            inner.send_lock_shown(shown);
+        }
         if backend.has_buffered_work()
             || (options.acceptance_drag
                 && scenario.capture == Capture::Done
@@ -1448,7 +1496,10 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
         let timeout = [
             backend.wake_timeout(),
             inner.wake_timeout(Instant::now()),
-            lock_screen.wake_timeout(),
+            // The lock screen's clock, only while it can be seen.
+            lock_screen
+                .wake_timeout()
+                .filter(|_| backend.output_active()),
             shell
                 .restart_at
                 .map(|at| at.saturating_duration_since(Instant::now())),

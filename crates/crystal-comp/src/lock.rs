@@ -101,6 +101,53 @@ fn publish<T>(slot: &mut Option<(u64, T)>, generation: u64, value: T) {
     }
 }
 
+/// When to answer a `lock` request with `lock_shown`: the shell holds a
+/// logind sleep delay until then, so the machine never suspends showing
+/// the desktop. The answer waits for a lock frame that finished flipping,
+/// or comes at once when the display is off (it was concealed and shows
+/// nothing until the lock screen is drawn). Waiting costs no timer: the
+/// flip's completion wakes the loop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LockShown {
+    waiting: bool,
+    /// A frame with the lock screen was presented since it locked.
+    drawn: bool,
+}
+
+impl LockShown {
+    /// The shell asked for a lock.
+    pub fn requested(&mut self) {
+        self.waiting = true;
+    }
+
+    /// The lock screen just appeared (any cause): nothing of it is drawn.
+    pub fn locked(&mut self) {
+        self.drawn = false;
+    }
+
+    /// A frame was presented; `locked` is whether the lock screen was up.
+    pub fn presented(&mut self, locked: bool) {
+        self.drawn = locked;
+    }
+
+    /// The answer due now, if any: `true` once the lock is on screen (or
+    /// the display is off), `false` when the session is not locked.
+    pub fn take(&mut self, locked: bool, output_active: bool, frame_pending: bool) -> Option<bool> {
+        if !self.waiting {
+            return None;
+        }
+        let answer = if !locked {
+            Some(false)
+        } else if !output_active || (self.drawn && !frame_pending) {
+            Some(true)
+        } else {
+            None
+        };
+        self.waiting &= answer.is_none();
+        answer
+    }
+}
+
 pub struct LockScreen {
     active: bool,
     /// The configured keyboard layout (`us`, `gb`, `de`, ...), so the password
@@ -582,6 +629,31 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_shown_waits_for_a_finished_lock_frame() {
+        let mut shown = LockShown::default();
+        assert_eq!(shown.take(true, true, false), None, "nothing asked");
+        // Asked while unlocked frames are on screen.
+        shown.presented(false);
+        shown.requested();
+        shown.locked();
+        assert_eq!(shown.take(true, true, false), None, "not drawn yet");
+        shown.presented(true);
+        assert_eq!(shown.take(true, true, true), None, "flip in flight");
+        assert_eq!(shown.take(true, true, false), Some(true));
+        assert_eq!(shown.take(true, true, false), None, "answered once");
+        // Already locked and drawn: answered at once.
+        shown.requested();
+        assert_eq!(shown.take(true, true, false), Some(true));
+        // A display that is off has nothing to draw first.
+        shown.locked();
+        shown.requested();
+        assert_eq!(shown.take(true, false, false), Some(true));
+        // Locking refused (deterministic): told so, not left waiting.
+        shown.requested();
+        assert_eq!(shown.take(false, true, false), Some(false));
+    }
 
     /// A worker from an earlier lock (still in PAM when fingerprint
     /// unlocked) must not replace the current attempt's result.

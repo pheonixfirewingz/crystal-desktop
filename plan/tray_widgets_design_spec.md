@@ -97,10 +97,12 @@ do not show it.
      app needs the memory. Processes are grouped by app: the compositor and
      shell are one "Crystal" row, a process whose name matches an app's
      command is that app, and anything else keeps its process name. Only
-     the user's own processes are listed.
+     the user's own processes are listed, without the daemons that mount
+     AppImages.
   4. A footnote: "Updates every 2 seconds".
-- **Energy:** the closed tray samples `/proc/stat` and `/proc/meminfo` on
-  the minute boundary, on mains power and on battery alike, so an idle
+- **Energy:** the closed tray samples `/proc/stat` and `/proc/meminfo` (and,
+  with integrated graphics only, the user's GPU buffers, which memory in use
+  leaves out) on the minute boundary, on mains power and on battery alike, so an idle
   desktop lets the CPU stay in deep sleep. It redraws the taskbar only when
   the formatted CPU or memory text changes. While the usage panel is open,
   it and the tray refresh every 2 seconds, with per-process `/proc` scans.

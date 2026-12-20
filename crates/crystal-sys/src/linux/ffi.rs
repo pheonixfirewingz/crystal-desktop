@@ -28,6 +28,8 @@ pub const F_SEAL_SHRINK: i32 = 2;
 pub const F_SEAL_GROW: i32 = 4;
 pub const F_SEAL_WRITE: i32 = 8;
 pub const EINVAL: i32 = 22;
+pub const ENOSYS: i32 = 38;
+pub const EOPNOTSUPP: i32 = 95;
 pub const ENOBUFS: i32 = 105;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_ATTACH_FILTER: i32 = 26;
@@ -52,6 +54,8 @@ pub const SO_PEERCRED: i32 = 17;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
 pub const MSG_CTRUNC: i32 = 8;
+pub const MSG_DONTWAIT: i32 = 0x40;
+pub const MSG_NOSIGNAL: i32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 pub const TIOCSCTTY: usize = 0x540e;
 pub const TIOCSWINSZ: usize = 0x5414;
@@ -72,6 +76,7 @@ pub const IN_MOVE_SELF: u32 = 0x800;
 pub const IN_MOVED_FROM: u32 = 0x40;
 pub const IN_ATTRIB: u32 = 0x04;
 pub const POLLIN: i16 = 0x1;
+pub const POLLOUT: i16 = 0x4;
 pub const POLLERR: i16 = 0x8;
 pub const POLLHUP: i16 = 0x10;
 pub const EFD_NONBLOCK: i32 = 0o4_000;
@@ -140,6 +145,7 @@ const SYS_SIGNALFD4: usize = 289;
 const SYS_EVENTFD2: usize = 290;
 const SYS_PIPE2: usize = 293;
 const SYS_INOTIFY_INIT1: usize = 294;
+const SYS_SYNCFS: usize = 306;
 const SYS_RENAMEAT2: usize = 316;
 const SYS_GETRANDOM: usize = 318;
 const SYS_MEMFD_CREATE: usize = 319;
@@ -312,6 +318,8 @@ unsafe extern "C" {
     pub fn tzset();
     #[cfg(target_env = "gnu")]
     pub fn mallopt(param: i32, value: i32) -> i32;
+    #[cfg(target_env = "gnu")]
+    pub fn malloc_trim(pad: usize) -> i32;
 }
 
 /// Converts a raw Linux syscall return value into `io::Result<usize>`.
@@ -821,6 +829,12 @@ pub unsafe fn pipe2(descriptors: *mut i32, flags: i32) -> io::Result<()> {
 pub unsafe fn getrandom(buffer: *mut u8, len: usize, flags: u32) -> io::Result<usize> {
     // SAFETY: forwarded to `SYS_getrandom`.
     cvt_syscall(unsafe { syscall3(SYS_GETRANDOM, buffer as usize, len, flags as usize) })
+}
+
+pub fn syncfs(fd: i32) -> io::Result<()> {
+    // SAFETY: takes one integer and touches no memory; a bad descriptor
+    // fails with EBADF.
+    cvt_syscall(unsafe { syscall1(SYS_SYNCFS, fd as usize) }).map(|_| ())
 }
 
 pub unsafe fn renameat2(

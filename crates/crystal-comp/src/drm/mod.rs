@@ -297,8 +297,10 @@ pub struct DrmBackend {
     /// never scanned out on startup.
     crtc_set: bool,
     seamless_exit: bool,
-    idle_blank: Option<Duration>,
-    last_activity: Instant,
+    /// Idle blank and idle lock, counted from the last input.
+    idle: crate::idle::IdleTimer,
+    /// The idle lock came due; taken by the compositor.
+    idle_lock_due: bool,
     started: Instant,
     input_settings: crate::desktop::InputSettings,
     color: ColorState,
@@ -528,8 +530,8 @@ impl DrmBackend {
             blanked: false,
             crtc_set: false,
             seamless_exit: options.seamless_exit,
-            idle_blank: options.idle_blank.filter(|timeout| !timeout.is_zero()),
-            last_activity: Instant::now(),
+            idle: crate::idle::IdleTimer::new(options.idle_blank, Instant::now()),
+            idle_lock_due: false,
             started: Instant::now(),
             input_settings,
             color,
@@ -687,7 +689,7 @@ impl DrmBackend {
         self.session_active = true;
         self.flip_pending = false;
         self.blanked = false;
-        self.last_activity = Instant::now();
+        self.idle.activity(Instant::now());
         // Discard input that arrived for the other session.
         match &mut self.input {
             InputSource::Session(session) => {
@@ -978,10 +980,14 @@ impl DrmBackend {
         }
         let active = !keys.is_empty() || !frame.events.is_empty() || frame.motion != (0.0, 0.0);
         if active {
-            self.last_activity = now;
+            self.idle.activity(now);
             if self.blanked {
                 self.blanked = false;
-                let _ = self.show_front();
+                // After `conceal` the display stays off until the next
+                // frame (the lock screen) sets it.
+                if self.crtc_set {
+                    let _ = self.show_front();
+                }
             }
         }
         for (key, pressed) in keys {
@@ -1012,7 +1018,7 @@ impl DrmBackend {
         }
         let out = self.motor.tick(self.modifiers.leds().num_lock, now);
         if !out.is_empty() {
-            self.last_activity = now;
+            self.idle.activity(now);
         }
         self.filtered_output(out, now);
     }
@@ -1128,12 +1134,12 @@ impl DrmBackend {
     }
 
     fn check_idle(&mut self) {
-        if let Some(timeout) = self.idle_blank
-            && self.session_active
-            && !self.blanked
-            && self.last_activity.elapsed() >= timeout
-            && self.card.set_crtc(&self.output, None).is_ok()
-        {
+        if !self.session_active {
+            return;
+        }
+        let due = self.idle.due(Instant::now(), self.blanked);
+        self.idle_lock_due |= due.lock;
+        if due.blank && self.card.set_crtc(&self.output, None).is_ok() {
             self.blanked = true;
             self.flip_pending = false;
             self.direct_front = None;
@@ -1460,6 +1466,17 @@ impl Backend for DrmBackend {
         &self.pacing.formats
     }
 
+    fn has_uploaded_surface(
+        &self,
+        client: u64,
+        surface: u32,
+        history: &crate::desktop::DamageHistory,
+    ) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.has_uploaded((client, surface), history))
+    }
+
     fn try_direct_scanout(&mut self, buffer: &Arc<ClientBuffer>, _: Duration) -> io::Result<bool> {
         // Legacy page flips keep the CRTC's pixel format (XRGB8888). The
         // kernel waits for the fences the dma-buf carries: the client's
@@ -1620,15 +1637,12 @@ impl Backend for DrmBackend {
         if !self.session_active {
             return None;
         }
-        let blank = self
-            .idle_blank
-            .filter(|_| !self.blanked)
-            .map(|timeout| timeout.saturating_sub(self.last_activity.elapsed()));
+        let idle = self.idle.timeout(Instant::now(), self.blanked);
         let motor = self
             .motor
             .deadline()
             .map(|at| at.saturating_duration_since(Instant::now()));
-        blank.into_iter().chain(motor).min()
+        idle.into_iter().chain(motor).min()
     }
 
     fn has_buffered_work(&self) -> bool {
@@ -1699,8 +1713,27 @@ impl Backend for DrmBackend {
     }
 
     fn set_idle_blank(&mut self, timeout: Option<Duration>) {
-        self.idle_blank = timeout.filter(|timeout| !timeout.is_zero());
-        self.last_activity = Instant::now();
+        self.idle.set_blank(timeout, Instant::now());
+    }
+
+    fn set_idle_lock(&mut self, timeout: Option<Duration>) {
+        self.idle.set_lock(timeout, Instant::now());
+        if timeout.is_none() {
+            self.idle_lock_due = false;
+        }
+    }
+
+    fn take_idle_lock(&mut self) -> bool {
+        std::mem::take(&mut self.idle_lock_due)
+    }
+
+    fn conceal(&mut self) {
+        if !self.session_active || self.blanked {
+            // The next frame performs the mode set (`flip_to`), so the
+            // display never shows the frame from before.
+            self.crtc_set = false;
+            self.full_redraw = true;
+        }
     }
 
     fn set_color(&mut self, color: &OutputColor) {
