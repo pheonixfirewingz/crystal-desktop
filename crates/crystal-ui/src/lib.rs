@@ -2505,6 +2505,7 @@ fn process_surface_actions<Msg>(
                 let existed = surfaces.remove(&id).is_some() | buffer_surfaces.remove(&id);
                 if existed {
                     runtime.destroy_surface(id)?;
+                    crystal_sys::process::trim_heap();
                 }
             }
             SurfaceAction::Invalidate(id, redraw) => {
@@ -2522,6 +2523,8 @@ fn process_surface_actions<Msg>(
                 if buffer_surfaces.contains(&id) {
                     runtime.commit_buffer(id, width, height, argb, &pixels)?;
                 }
+                drop(pixels);
+                crystal_sys::process::trim_heap();
             }
             SurfaceAction::Place(id, x, y) => runtime.set_shell_position(id, x, y)?,
             SurfaceAction::Resize(id, width, height) => {

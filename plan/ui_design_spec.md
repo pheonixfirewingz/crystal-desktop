@@ -1478,8 +1478,8 @@ depend on the screen). The other half scales with pixels.
 |---|---|---|
 | crystal-comp code, state, and damage lists | fixed | 7 MB |
 | crystal-shell code and state | fixed | 5 MB |
-| Glyph cache (two faces, bounded) | fixed | 2 MB |
-| Icon cache (bounded) | fixed | 1 MB |
+| Glyph cache (two faces, bounded) | fixed | 0.5 MB |
+| Icon cache (bounded) | fixed | 0.25 MB |
 | Notification history (50, text only) | fixed | 0.1 MB |
 | Scanout buffers (two XRGB8888, or XRGB2101010 in HDR) | pixels, per screen | 16.6 MB |
 | Shadow framebuffer (software renderer only) | pixels, per screen | 8.3 MB |

@@ -335,6 +335,8 @@ pub mod process {
         luna_gap!("a libc malloc tunable that unmaps freed large blocks (M_MMAP_THRESHOLD)")
     }
 
+    pub fn trim_heap() {}
+
     pub fn signal_process(pid: u32, signal: crate::process::ProcessSignal) -> io::Result<()> {
         luna_gap!("SIGNAL_CONTROL delivery to a target task by pid")
     }

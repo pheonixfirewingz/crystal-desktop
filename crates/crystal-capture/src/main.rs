@@ -159,6 +159,7 @@ fn screenshot() -> std::io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    let _ = crystal_sys::process::return_large_allocations();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         None => screenshot(),

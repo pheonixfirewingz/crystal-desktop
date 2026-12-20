@@ -851,6 +851,31 @@ impl DesktopState {
                 .any(|layer| layer.client_id == client && layer.surface_id == surface)
     }
 
+    /// Drops the CPU-side wallpaper pixel buffer once a GPU backend has
+    /// uploaded it and both the glass cache and luminance grid are built.
+    /// Returns `(client_id, surface_id, commit)` so [`crate::inner::InnerServer`]
+    /// can drop its reference to the same buffer.
+    pub fn release_uploaded_wallpaper<B: Backend>(
+        &mut self,
+        backend: &B,
+    ) -> Option<(u64, u32, u64)> {
+        if self.glass_cache_dirty || !self.glass_cache.is_valid() {
+            return None;
+        }
+        let layer = self
+            .layers
+            .iter_mut()
+            .find(|l| l.kind == LayerKind::Wallpaper)?;
+        if layer.pixels.is_empty() || layer.history.commit == 0 {
+            return None;
+        }
+        if !backend.has_uploaded_surface(layer.client_id, layer.surface_id, &layer.history) {
+            return None;
+        }
+        layer.pixels = Arc::from([]);
+        Some((layer.client_id, layer.surface_id, layer.history.commit))
+    }
+
     pub fn set_layers(&mut self, layers: Vec<SurfaceLayer>) {
         let started = self.frame_stats.then(Instant::now);
         self.set_layers_inner(layers);
@@ -869,7 +894,9 @@ impl DesktopState {
                     || old.y != new.y
                     || old.width != new.width
                     || old.height != new.height
-                    || !Arc::ptr_eq(&old.pixels, &new.pixels)
+                    || old.client_id != new.client_id
+                    || old.surface_id != new.surface_id
+                    || !same_pixels(old, new)
             }
             (None, None) => false,
             _ => true,
@@ -962,6 +989,11 @@ impl DesktopState {
                         effective_radius,
                         self.output_scale_120,
                     );
+                } else if wallpaper.pixels.is_empty()
+                    && self.glass_cache.is_valid()
+                    && self.glass_cache.size() == (wallpaper.width, wallpaper.height)
+                {
+                    // CPU pixels were released after GPU upload; keep the valid glass cache.
                 } else {
                     self.glass_cache.clear();
                 }
@@ -3542,6 +3574,13 @@ fn same_placement(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
             .is_none_or(|d| d.buffer_size == Some((left.width, left.height)))
 }
 
+fn same_pixels(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
+    Arc::ptr_eq(&left.pixels, &right.pixels)
+        || (left.history == right.history
+            && left.history.commit > 0
+            && (left.pixels.is_empty() || right.pixels.is_empty()))
+}
+
 fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
     left.client_id == right.client_id
         && left.surface_id == right.surface_id
@@ -3557,7 +3596,7 @@ fn same_layer(left: &SurfaceLayer, right: &SurfaceLayer) -> bool {
         && left.scale_buffer == right.scale_buffer
         && left.color == right.color
         && left.alpha_multiplier == right.alpha_multiplier
-        && Arc::ptr_eq(&left.pixels, &right.pixels)
+        && same_pixels(left, right)
         // GPU buffers share empty pixels; a commit changes the history.
         && left.dmabuf.as_ref().map(Arc::as_ptr) == right.dmabuf.as_ref().map(Arc::as_ptr)
         && left.history == right.history
@@ -3798,6 +3837,11 @@ pub trait Backend {
     fn painter(&mut self) -> Painter<'_> {
         let (width, height) = self.size();
         Painter::Software(Canvas::new(self.framebuffer(), width, height))
+    }
+    /// Whether the GPU backend already holds an uploaded texture for
+    /// `(client, surface)` at `history`, so its CPU pixels may be released.
+    fn has_uploaded_surface(&self, _client: u64, _surface: u32, _history: &DamageHistory) -> bool {
+        false
     }
     /// The painter could not start a frame. A GPU backend falls back to
     /// software rendering and returns `Ok`; the frame is then redrawn.

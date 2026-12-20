@@ -13,8 +13,8 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, OnceLock};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-/// Shared glyph cache byte budget across all faces and color glyphs (2 MB).
-pub const GLYPH_CACHE_BUDGET: usize = 2 * 1024 * 1024;
+/// Shared glyph cache byte budget across all faces and color glyphs (512 KiB).
+pub const GLYPH_CACHE_BUDGET: usize = 512 * 1024;
 
 /// Scaled vertical metrics for a font face at a given pixel size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

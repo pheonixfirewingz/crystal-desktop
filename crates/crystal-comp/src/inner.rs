@@ -1074,6 +1074,20 @@ impl InnerServer {
         }
     }
 
+    /// Drops the CPU-side pixel buffer of `(client_id, surface_id)` when it
+    /// is still at `commit` (used after a GPU backend uploads the wallpaper).
+    pub fn release_uploaded_pixels(&self, client_id: u64, surface_id: u32, commit: u64) {
+        let mut surfaces = self.surfaces.locked();
+        if let Some(surface) = surfaces
+            .iter_mut()
+            .find(|s| s.client_id == client_id && s.surface_id == surface_id)
+            && surface.history.commit == commit
+            && !surface.pixels.is_empty()
+        {
+            surface.pixels = Arc::from([]);
+        }
+    }
+
     pub fn display_name(&self) -> &str {
         &self.display_name
     }
@@ -4599,6 +4613,8 @@ fn serve_client_with_security(
         }
         forget_input(&mut hub, client_id);
     }
+    context.spare_pixels.clear();
+    crystal_sys::process::trim_heap();
     let mut clipboard = clipboard.locked();
     clipboard.devices.remove(&client_id);
     clipboard.primary_devices.remove(&client_id);

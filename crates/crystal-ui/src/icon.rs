@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
-/// Per-process icon mask cache byte budget (1 MB).
-pub const ICON_CACHE_BUDGET: usize = 1024 * 1024;
+/// Per-process icon mask cache byte budget (256 KiB).
+pub const ICON_CACHE_BUDGET: usize = 256 * 1024;
 
 macro_rules! define_icons {
     ($(($variant:ident, $file:literal)),+ $(,)?) => {
@@ -1082,7 +1082,7 @@ mod tests {
                 .contains_key(&(IconKey::Builtin(IconName::Terminal), 32))
         );
 
-        // Stress full 1 MB budget with large sizes across all icons.
+        // Stress full budget with large sizes across all icons.
         let mut cache = IconCache::new();
         assert_eq!(cache.cache_budget(), ICON_CACHE_BUDGET);
         for &size in &[24u16, 48, 96, 160] {
@@ -1090,12 +1090,13 @@ mod tests {
                 cache.rasterize(icon, size);
                 assert!(
                     cache.cache_bytes() <= ICON_CACHE_BUDGET,
-                    "icon cache {} exceeded 1 MB at size {}",
+                    "icon cache {} exceeded budget {} at size {}",
                     cache.cache_bytes(),
+                    ICON_CACHE_BUDGET,
                     size
                 );
             }
         }
-        assert!(cache.cache_bytes() > 500_000);
+        assert!(cache.cache_bytes() > ICON_CACHE_BUDGET / 2);
     }
 }

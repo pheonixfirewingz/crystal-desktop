@@ -1064,21 +1064,41 @@ pub mod process {
     pub fn return_large_allocations() -> io::Result<()> {
         #[cfg(target_env = "gnu")]
         {
-            // glibc raises its mmap threshold after the first large free and then
-            // keeps freed surface buffers in the heap. A fixed threshold makes
-            // every block of 128 KiB or more an mmap that is unmapped on free.
+            // glibc raises its mmap and trim thresholds after the first large
+            // free and creates up to 8×CPU 64 MiB arenas for worker threads.
+            // Pinning these keeps freed buffers and per-thread arenas from
+            // hoarding RSS across a multi-process desktop session.
+            const M_TRIM_THRESHOLD: i32 = -1;
+            const M_TOP_PAD: i32 = -2;
             const M_MMAP_THRESHOLD: i32 = -3;
+            const M_ARENA_MAX: i32 = -8;
             // SAFETY: mallopt only adjusts allocator tunables; it is called
             // before the caller starts other threads.
-            if unsafe { ffi::mallopt(M_MMAP_THRESHOLD, 128 * 1024) } == 1 {
-                Ok(())
-            } else {
-                Err(io::Error::other("mallopt(M_MMAP_THRESHOLD) failed"))
+            unsafe {
+                let _ = ffi::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+                let _ = ffi::mallopt(M_TOP_PAD, 32 * 1024);
+                let _ = ffi::mallopt(M_ARENA_MAX, 2);
+                if ffi::mallopt(M_MMAP_THRESHOLD, 128 * 1024) == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("mallopt(M_MMAP_THRESHOLD) failed"))
+                }
             }
         }
         #[cfg(not(target_env = "gnu"))]
         {
             Ok(())
+        }
+    }
+
+    pub fn trim_heap() {
+        #[cfg(target_env = "gnu")]
+        {
+            // SAFETY: malloc_trim(0) is thread-safe in glibc and releases free
+            // heap pages back to the OS.
+            unsafe {
+                let _ = ffi::malloc_trim(0);
+            }
         }
     }
 

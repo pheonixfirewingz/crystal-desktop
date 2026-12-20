@@ -3,7 +3,7 @@
 use crate::{Rect, glass};
 use std::collections::HashMap;
 
-pub(crate) const MAX_BLUR_CACHE_ENTRIES: usize = 16;
+pub(crate) const MAX_BLUR_CACHE_ENTRIES: usize = 8;
 /// Entries a frame may add beyond [`MAX_BLUR_CACHE_ENTRIES`] before the
 /// cache is cleared outright (callers that never call
 /// [`BlurCache::end_frame`]).
@@ -157,6 +157,16 @@ impl BlurCache {
                 .map(|(key, _)| *key);
             if let Some(key) = oldest {
                 self.entries.remove(&key);
+            }
+        }
+        // Release oversized scratch buffers once live blur is no longer active.
+        if self.tick == frame_start {
+            const MAX_IDLE_SCRATCH: usize = 64 * 1024;
+            if self.scratch.capacity() > MAX_IDLE_SCRATCH {
+                self.scratch = Vec::new();
+            }
+            if self.window.capacity() > MAX_IDLE_SCRATCH {
+                self.window = Vec::new();
             }
         }
         self.frame_start = self.tick;

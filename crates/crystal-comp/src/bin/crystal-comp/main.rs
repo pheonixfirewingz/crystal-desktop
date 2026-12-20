@@ -173,7 +173,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         // The full session composed by Vulkan into an image nobody sees:
         // tests the GPU renderer and client dma-bufs without a display.
         "offscreen" => {
-            let device = crystal_sys::gpu::Device::open(None, false)?;
+            let device = crystal_sys::gpu::Device::open_hardware(None)?;
             let mut gpu =
                 crystal_comp::gpu::GpuPainter::new(device, options.size.0, options.size.1)?;
             gpu.add_offscreen_target()?;
@@ -1340,6 +1340,12 @@ fn run<B: Backend>(mut backend: B, options: &Options) -> Result<(), Box<dyn std:
                 false
             };
             if !render_paced && desktop.render(&mut backend)? {
+                if let Some((client, surface, commit)) =
+                    desktop.release_uploaded_wallpaper(&backend)
+                {
+                    inner.release_uploaded_pixels(client, surface, commit);
+                    crystal_sys::process::trim_heap();
+                }
                 presented_generation = layers_generation;
                 if !backend.frame_pending() {
                     inner.release_buffers(presented_generation);
