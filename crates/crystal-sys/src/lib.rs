@@ -513,16 +513,31 @@ pub mod poll {
     /// Most descriptors one [`wait`] call accepts.
     pub const MAX_FDS: usize = 32;
 
-    /// One descriptor watched for readability (hang-up and error count as
-    /// ready, so the owner observes the failure on its next read).
+    /// One descriptor watched for readability, and optionally writability
+    /// (hang-up and error count as ready, so the owner observes the failure
+    /// on its next read or write).
     pub struct PollFd<'a> {
         pub(crate) fd: BorrowedFd<'a>,
+        pub(crate) writable: bool,
         pub(crate) ready: bool,
     }
 
     impl<'a> PollFd<'a> {
         pub fn readable(fd: BorrowedFd<'a>) -> Self {
-            Self { fd, ready: false }
+            Self {
+                fd,
+                writable: false,
+                ready: false,
+            }
+        }
+
+        /// Also ready when a write would not block. Only for while output is
+        /// queued: an idle descriptor is almost always writable.
+        pub fn readable_or_writable(fd: BorrowedFd<'a>) -> Self {
+            Self {
+                writable: true,
+                ..Self::readable(fd)
+            }
         }
 
         pub fn is_ready(&self) -> bool {
@@ -1456,6 +1471,9 @@ pub mod system {
         /// The process's control group (`/system.slice/foo.service`), or
         /// empty when unknown.
         pub cgroup: String,
+        /// The background FUSE daemon that mounts a running AppImage, not
+        /// the app itself.
+        pub appimage_mount: bool,
         /// GPU buffers its GPU connections hold, in KiB, kept apart from
         /// `memory_kib`: buffers shared with another connection (a window
         /// the compositor shows) count half (see [`drm_client_gpu_kib`]).

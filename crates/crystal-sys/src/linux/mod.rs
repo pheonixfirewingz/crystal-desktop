@@ -1123,7 +1123,7 @@ pub mod poll {
         }; MAX_FDS];
         for (slot, entry) in raw.iter_mut().zip(fds.iter()) {
             slot.fd = entry.fd.as_raw_fd();
-            slot.events = ffi::POLLIN;
+            slot.events = ffi::POLLIN | if entry.writable { ffi::POLLOUT } else { 0 };
         }
         // Round up so a sub-millisecond deadline sleeps instead of spinning.
         let milliseconds = timeout.map_or(-1, |timeout| {
@@ -1144,7 +1144,7 @@ pub mod poll {
             }
         };
         for (slot, entry) in raw.iter().zip(fds.iter_mut()) {
-            entry.ready = slot.revents & (ffi::POLLIN | ffi::POLLERR | ffi::POLLHUP) != 0;
+            entry.ready = slot.revents & (slot.events | ffi::POLLERR | ffi::POLLHUP) != 0;
         }
         Ok(ready)
     }

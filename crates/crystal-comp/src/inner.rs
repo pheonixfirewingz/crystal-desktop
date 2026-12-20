@@ -64,10 +64,10 @@ use self::buffer::{
     MAX_DAMAGE_EXTENT, read_buffer_rows, read_trimmed, read_viewport_shm, read_whole, union_damage,
 };
 use self::clipboard::{
-    ClipboardEvent, ClipboardHub, DragDescriptor, DraggedToplevel, MAX_CLIPBOARD_WIRE_BYTES,
-    SelectionDescriptor, cancel_drag, is_terminal_app_id, may_set_selection, route_drag_motion,
-    send_pending_clipboard, send_primary_selection_offer, send_selection_offer,
-    spawn_clipboard_capture,
+    ClipboardCapture, ClipboardEvent, ClipboardHub, DragDescriptor, DraggedToplevel,
+    MAX_CLIPBOARD_WIRE_BYTES, SelectionDescriptor, cancel_drag, is_terminal_app_id,
+    may_set_selection, route_drag_motion, send_pending_clipboard, send_primary_selection_offer,
+    send_selection_offer, spawn_clipboard_capture,
 };
 use self::events::{
     integer_output_scale, send_capture_results, send_output, send_pending_input,
@@ -4197,8 +4197,9 @@ struct ClientContext<'a> {
     /// buffer space.
     surface_offsets: HashMap<u32, (i32, i32)>,
     /// Recycled previous SHM pixel buffer per surface for zero-allocation
-    /// partial-damage updates when uniquely owned.
-    spare_pixels: HashMap<u32, (Arc<[u32]>, DamageHistory)>,
+    /// partial-damage updates when uniquely owned. Only surfaces that keep
+    /// drawing have one.
+    spare_pixels: HashMap<u32, buffer::SparePixels>,
     /// The surface under the pointer, for motion coordinates.
     pointer_surface: Option<u32>,
     /// `set_input_region` requests applied by the next commit, in buffer
@@ -4352,6 +4353,7 @@ fn serve_client_with_security(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loop {
             waker.drain();
+            buffer::drop_unused_spares(&mut context.spare_pixels, Instant::now());
             // A secret this client copied is withdrawn when its time is up.
             if context
                 .clipboard

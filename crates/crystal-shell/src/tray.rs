@@ -21,6 +21,14 @@ const DBUS_IFACE: &str = "org.freedesktop.DBus";
 const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const INTROSPECTABLE_IFACE: &str = "org.freedesktop.DBus.Introspectable";
 
+const ICON_PROPERTIES: [&str; 5] = [
+    "IconName",
+    "IconPixmap",
+    "IconThemePath",
+    "AttentionIconName",
+    "AttentionIconPixmap",
+];
+
 const MAX_TRAY_ITEMS: usize = 32;
 const MAX_PENDING: usize = 64;
 const MAX_MENU_ITEMS: usize = 128;
@@ -112,9 +120,20 @@ pub struct TrayUpdate {
 }
 
 enum Pending {
-    ItemProps { key: String },
-    Activate { key: String, anchor: Point },
-    MenuLayout { key: String, anchor: Point },
+    ItemProps {
+        key: String,
+        /// The app announced a new icon: load it again even when its name
+        /// did not change.
+        icon_changed: bool,
+    },
+    Activate {
+        key: String,
+        anchor: Point,
+    },
+    MenuLayout {
+        key: String,
+        anchor: Point,
+    },
 }
 
 pub struct Tray {
@@ -445,7 +464,13 @@ impl Tray {
                         );
                     }
                     if let Ok(serial) = bus.get_all(&bus_name, &path, ITEM_IFACE) {
-                        self.track(serial, Pending::ItemProps { key });
+                        self.track(
+                            serial,
+                            Pending::ItemProps {
+                                key,
+                                icon_changed: true,
+                            },
+                        );
                     }
                 }
             }
@@ -530,28 +555,7 @@ impl Tray {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if !name.is_empty() && new_owner.is_empty() {
-                let mut removed = Vec::new();
-                self.items.retain(|item| {
-                    let gone = item.bus_name == name || item.owner == name;
-                    if gone {
-                        removed.push((item.key.clone(), item.bus_name.clone(), item.owner.clone()));
-                    }
-                    !gone
-                });
-                if !removed.is_empty() {
-                    update.changed = true;
-                    for (key, bus_name, owner) in removed {
-                        self.unwatch_item_names(&bus_name, &owner);
-                        if let Some(bus) = &mut self.bus {
-                            let _ = bus.signal(
-                                WATCHER_PATH,
-                                WATCHER_IFACE,
-                                "StatusNotifierItemUnregistered",
-                                &[Value::str(key)],
-                            );
-                        }
-                    }
-                }
+                self.remove_items(update, |item| item.bus_name == name || item.owner == name);
             }
             return;
         }
@@ -562,6 +566,7 @@ impl Tray {
         if !is_item_signal {
             return;
         }
+        let icon_changed = announces_icon(message);
         let matching: Vec<(String, String, String)> = self
             .items
             .iter()
@@ -577,7 +582,24 @@ impl Tray {
                 .as_mut()
                 .and_then(|bus| bus.get_all(&bus_name, &path, ITEM_IFACE).ok());
             if let Some(serial) = serial {
-                self.track(serial, Pending::ItemProps { key });
+                self.track(serial, Pending::ItemProps { key, icon_changed });
+            }
+        }
+    }
+
+    /// Drops the items `gone` picks and tells the bus they left.
+    fn remove_items(&mut self, update: &mut TrayUpdate, gone: impl Fn(&TrayItem) -> bool) {
+        let removed: Vec<TrayItem> = self.items.extract_if(.., |item| gone(item)).collect();
+        for item in removed {
+            update.changed = true;
+            self.unwatch_item_names(&item.bus_name, &item.owner);
+            if let Some(bus) = &mut self.bus {
+                let _ = bus.signal(
+                    WATCHER_PATH,
+                    WATCHER_IFACE,
+                    "StatusNotifierItemUnregistered",
+                    &[Value::str(item.key)],
+                );
             }
         }
     }
@@ -590,7 +612,13 @@ impl Tray {
             return;
         };
         match pending {
-            Pending::ItemProps { key } => {
+            Pending::ItemProps { key, icon_changed } => {
+                if name_has_no_owner(message) {
+                    // The app left before its `NameOwnerChanged` match took
+                    // effect, so no signal will say so.
+                    self.remove_items(update, |item| item.key == key);
+                    return;
+                }
                 if message.kind != Some(Kind::Return) {
                     return;
                 }
@@ -598,7 +626,7 @@ impl Tray {
                     return;
                 };
                 if let Some(item) = self.items.iter_mut().find(|item| item.key == key)
-                    && apply_item_properties(item, props)
+                    && apply_item_properties(item, props, icon_changed)
                 {
                     update.changed = true;
                 }
@@ -658,6 +686,41 @@ fn resolve_registration(service: &str, sender: &str) -> (String, String) {
     }
 }
 
+/// Whether an item signal says its icon changed: `NewIcon`,
+/// `NewAttentionIcon`, `NewIconThemePath`, or a `PropertiesChanged` naming an
+/// icon property.
+fn announces_icon(message: &Message) -> bool {
+    if message.interface == ITEM_IFACE {
+        return message.member.contains("Icon");
+    }
+    let names_icon = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|name| ICON_PROPERTIES.contains(&name))
+    };
+    let changed = message.args.get(1).is_some_and(|changed| {
+        ICON_PROPERTIES
+            .iter()
+            .any(|name| changed.get(name).is_some())
+    });
+    changed
+        || message
+            .args
+            .get(2)
+            .is_some_and(|invalidated| invalidated.items().iter().any(names_icon))
+}
+
+/// Whether `message` is the bus answering that nobody owns the called name.
+fn name_has_no_owner(message: &Message) -> bool {
+    message.kind == Some(Kind::Error)
+        && message.sender == DBUS_IFACE
+        && matches!(
+            message.error_name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        )
+}
+
 fn logos_equal(a: Option<&AppLogo>, b: Option<&AppLogo>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -667,8 +730,9 @@ fn logos_equal(a: Option<&AppLogo>, b: Option<&AppLogo>) -> bool {
 }
 
 /// Updates `item` from a `Properties.GetAll` `a{sv}` reply; returns whether
-/// anything visible changed.
-fn apply_item_properties(item: &mut TrayItem, props: &Value) -> bool {
+/// anything visible changed. The logo is loaded again only when the app
+/// announced a new icon (`icon_changed`) or a property choosing it changed.
+fn apply_item_properties(item: &mut TrayItem, props: &Value, icon_changed: bool) -> bool {
     let prev_status = item.status;
     let prev_title = item.title.clone();
     let prev_id = item.id.clone();
@@ -712,7 +776,8 @@ fn apply_item_properties(item: &mut TrayItem, props: &Value) -> bool {
     let has_attention_pixmap = props
         .get("AttentionIconPixmap")
         .is_some_and(|v| !v.items().is_empty());
-    let should_reload_logo = icon_props_changed
+    let should_reload_logo = icon_changed
+        || icon_props_changed
         || item.logo.is_none()
         || (item.icon_name.is_empty() && has_pixmap)
         || (item.status == ItemStatus::NeedsAttention
@@ -1026,6 +1091,123 @@ mod tests {
         assert_eq!(logo.pixels.as_ref(), &[0xffff_0000]);
     }
 
+    fn pixmap(argb: [u8; 4]) -> Value {
+        Value::Array {
+            item: "(iiay)".into(),
+            items: vec![Value::Struct(vec![
+                Value::I32(1),
+                Value::I32(1),
+                Value::bytes(&argb),
+            ])],
+        }
+    }
+
+    fn item(bus_name: &str) -> TrayItem {
+        TrayItem {
+            key: format!("{bus_name}/Item"),
+            bus_name: bus_name.into(),
+            owner: bus_name.into(),
+            path: "/Item".into(),
+            id: String::new(),
+            title: String::new(),
+            status: ItemStatus::Active,
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            attention_icon_name: String::new(),
+            item_is_menu: false,
+            menu_path: None,
+            logo: None,
+        }
+    }
+
+    #[test]
+    fn a_new_pixmap_shows_though_the_icon_name_stays() {
+        let props = |argb| {
+            Value::properties([
+                ("IconName", Value::str("crystal-test-no-such-icon")),
+                ("IconPixmap", pixmap(argb)),
+            ])
+        };
+        let logo = |item: &TrayItem| item.logo.as_ref().map(|logo| logo.pixels[0]);
+        let mut item = item(":1.42");
+        assert!(apply_item_properties(
+            &mut item,
+            &props([255, 255, 0, 0]),
+            true
+        ));
+        assert_eq!(logo(&item), Some(0xffff_0000));
+        // Another property's signal does not load the icon again.
+        let green = props([255, 0, 255, 0]);
+        assert!(!apply_item_properties(&mut item, &green, false));
+        assert_eq!(logo(&item), Some(0xffff_0000));
+        assert!(apply_item_properties(&mut item, &green, true));
+        assert_eq!(logo(&item), Some(0xff00_ff00));
+    }
+
+    #[test]
+    fn icon_signals_are_told_from_the_others() {
+        let item_signal = |member: &str| Message {
+            kind: Some(Kind::Signal),
+            interface: ITEM_IFACE.into(),
+            member: member.into(),
+            ..Message::default()
+        };
+        assert!(announces_icon(&item_signal("NewIcon")));
+        assert!(announces_icon(&item_signal("NewAttentionIcon")));
+        assert!(!announces_icon(&item_signal("NewTitle")));
+        let properties = |changed: &str, invalidated: &str| Message {
+            kind: Some(Kind::Signal),
+            interface: PROPERTIES_IFACE.into(),
+            member: "PropertiesChanged".into(),
+            args: vec![
+                Value::str(ITEM_IFACE),
+                Value::properties([(changed, Value::str("x"))]),
+                Value::Array {
+                    item: "s".into(),
+                    items: vec![Value::str(invalidated)],
+                },
+            ],
+            ..Message::default()
+        };
+        assert!(announces_icon(&properties("IconName", "Title")));
+        assert!(announces_icon(&properties("Title", "IconPixmap")));
+        assert!(!announces_icon(&properties("Title", "Status")));
+    }
+
+    #[test]
+    fn an_item_whose_app_already_left_is_removed() {
+        let reply = |sender: &str, error: &str| Message {
+            kind: Some(Kind::Error),
+            reply_serial: Some(7),
+            sender: sender.into(),
+            error_name: format!("org.freedesktop.DBus.Error.{error}"),
+            ..Message::default()
+        };
+        let items_after = |message: &Message| {
+            let mut tray = Tray::disconnected();
+            tray.push_test_item(item(":1.42"));
+            tray.push_test_item(item(":1.43"));
+            tray.watch_item_names(":1.42", ":1.42");
+            tray.track(
+                7,
+                Pending::ItemProps {
+                    key: ":1.42/Item".into(),
+                    icon_changed: true,
+                },
+            );
+            let mut update = TrayUpdate::default();
+            tray.handle_message(message, &mut update);
+            assert_eq!(update.changed, tray.items.len() == 1);
+            assert_eq!(tray.watched_names.is_empty(), update.changed);
+            tray.items.len()
+        };
+        assert_eq!(items_after(&reply(DBUS_IFACE, "ServiceUnknown")), 1);
+        assert_eq!(items_after(&reply(DBUS_IFACE, "NameHasNoOwner")), 1);
+        // A live app that answers with an error keeps its item.
+        assert_eq!(items_after(&reply(DBUS_IFACE, "NoReply")), 2);
+        assert_eq!(items_after(&reply(":1.42", "ServiceUnknown")), 2);
+    }
+
     #[test]
     fn unchanged_tray_properties_do_not_report_changed() {
         let mut item = TrayItem {
@@ -1057,10 +1239,10 @@ mod tests {
             ("Status", Value::str("Active")),
             ("IconPixmap", pixmap),
         ]);
-        assert!(apply_item_properties(&mut item, &props));
+        assert!(apply_item_properties(&mut item, &props, true));
         let first_logo = item.logo.clone().expect("logo loaded");
         // Re-applying identical properties must not report a change or replace the Arc.
-        assert!(!apply_item_properties(&mut item, &props));
+        assert!(!apply_item_properties(&mut item, &props, true));
         assert_eq!(item.logo.as_ref(), Some(&first_logo));
     }
 }

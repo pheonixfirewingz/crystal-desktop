@@ -226,7 +226,40 @@ fn find_icon_in(icon: &str, bases: &[PathBuf]) -> Option<PathBuf> {
 
 /// Decodes the logo for `icon`, scaled down to fit [`LOGO_PIXELS`].
 pub fn load(icon: &str) -> Option<AppLogo> {
-    from_file(&find_icon_in(icon, &icon_bases())?)
+    load_with_file(icon).map(|(logo, _)| logo)
+}
+
+/// Like [`load`], with the file the logo came from.
+pub fn load_with_file(icon: &str) -> Option<(AppLogo, IconFile)> {
+    let path = find_icon_in(icon, &icon_bases())?;
+    // Identified before it is read: a file replaced in between counts as
+    // changed.
+    let file = IconFile::of(path)?;
+    from_file(&file.path).map(|logo| (logo, file))
+}
+
+/// An icon file as it was when its logo was loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconFile {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+impl IconFile {
+    fn of(path: PathBuf) -> Option<Self> {
+        let metadata = std::fs::metadata(&path).ok()?;
+        Some(Self {
+            path,
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        })
+    }
+
+    /// Whether the file is still there with the same size and time.
+    pub fn is_current(&self) -> bool {
+        Self::of(self.path.clone()).as_ref() == Some(self)
+    }
 }
 
 /// Decodes `icon` searching `theme_path` (from a StatusNotifierItem's

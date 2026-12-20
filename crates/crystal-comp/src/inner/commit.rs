@@ -1,6 +1,6 @@
 //! Surface and buffer commits, window configure, popup positioning, and subsurfaces.
 
-use super::buffer::MAX_DAMAGE_EXTENT;
+use super::buffer::{MAX_DAMAGE_EXTENT, SparePixels};
 use super::dispatch::{apply_toplevel_icon, transient_of, xdg_toplevel_of};
 use super::{
     ClientContext, MAX_BUFFER_BYTES, Object, PositionerState, RoutedInput, SurfaceKind,
@@ -873,7 +873,12 @@ pub(super) fn commit_buffer(
     let trim = vp_source.is_none()
         && argb
         && matches!(role, Some(SurfaceRole::Shell(SurfaceKind::Desktop)));
-    let spare = context.spare_pixels.remove(&surface_id);
+    let (last_commit, spare) = context
+        .spare_pixels
+        .remove(&surface_id)
+        .map(SparePixels::into_parts)
+        .unzip();
+    let spare = spare.flatten();
     let (pixels, history, pixel_bounds): (Arc<[u32]>, DamageHistory, Option<Rect>) =
         match (shm, single_pixel, previous) {
             (None, Some((pixel, _)), _) => (
@@ -910,8 +915,9 @@ pub(super) fn commit_buffer(
                     .map(|(pixels, history, _)| (pixels, history));
                 let (pixels, history, next_spare) =
                     read_whole(shm, read_shape, full, damaged, previous, spare)?;
-                if let Some(next_spare) = next_spare {
-                    context.spare_pixels.insert(surface_id, next_spare);
+                if shm.is_some() {
+                    let spare = SparePixels::after_commit(last_commit, next_spare, Instant::now());
+                    context.spare_pixels.insert(surface_id, spare);
                 }
                 (pixels, history, None)
             }

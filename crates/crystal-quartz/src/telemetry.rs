@@ -1689,6 +1689,7 @@ mod tests {
             read_bytes: 0,
             write_bytes: 0,
             cgroup: String::new(),
+            appimage_mount: true,
             gpu_kib: 0,
         };
         let (name, key, kind) = classify_process(&fuse_info, &[], 1000);
@@ -1736,6 +1737,7 @@ mod tests {
                 read_bytes: 0,
                 write_bytes: 0,
                 cgroup: String::new(),
+                appimage_mount: false,
                 gpu_kib: 0,
             };
             let (display_name, app_key, kind) = classify_process(&info, &[], 1000);

@@ -6353,3 +6353,71 @@ fn poisoned_locks_from_a_panicked_client_do_not_stop_the_compositor() {
     drop(client);
     let _ = thread.join();
 }
+
+/// While slow apps hold every capture slot, the newest copy waits and is
+/// recorded once a slot frees; only older waiting copies are dropped.
+#[test]
+fn the_newest_copy_is_recorded_though_every_capture_slot_is_busy() {
+    use super::clipboard::ClipboardCapture;
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    let bell = Arc::new(Bell::with_compositor().unwrap());
+    let copy = |source: u32| {
+        let (reader, writer) = crystal_sys::pipe::nonblocking_read_pipe().unwrap();
+        spawn_clipboard_capture(
+            &mut clipboard.locked(),
+            ClipboardCapture {
+                reader,
+                source: (1, source),
+                mime_type: "text/plain".into(),
+            },
+            &clipboard,
+            &bell,
+        );
+        writer
+    };
+    let slow = [copy(1), copy(2)];
+    let _ = copy(3).write_all(b"older");
+    let mut newest = copy(4);
+    newest.write_all(b"newest").unwrap();
+    drop(newest);
+    assert!(clipboard.locked().history.is_empty());
+    assert_eq!(clipboard.locked().captures_running, 2);
+    drop(slow);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while clipboard.locked().captures_running > 0 {
+        assert!(Instant::now() < deadline, "captures never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hub = clipboard.locked();
+    let texts: Vec<&str> = hub
+        .history
+        .iter()
+        .map(|entry| entry.text.as_ref())
+        .collect();
+    assert_eq!(texts, ["newest"]);
+}
+
+#[test]
+fn only_steadily_drawing_surfaces_keep_spare_pixels() {
+    use super::buffer::{SparePixels, drop_unused_spares};
+    let frame = || Some((Arc::from([1u32, 2]), DamageHistory::default()));
+    let start = Instant::now();
+    // One commit, or one long after the last, leaves nothing behind.
+    let (_, spare) = SparePixels::after_commit(None, frame(), start).into_parts();
+    assert!(spare.is_none());
+    let later = start + Duration::from_secs(60);
+    let (_, spare) = SparePixels::after_commit(Some(start), frame(), later).into_parts();
+    assert!(spare.is_none());
+    // A blinking cursor keeps its spare until it stops.
+    let blink = start + Duration::from_millis(500);
+    let mut spares = HashMap::from([(1, SparePixels::after_commit(Some(start), frame(), blink))]);
+    drop_unused_spares(&mut spares, blink + Duration::from_millis(500));
+    assert!(
+        spares
+            .remove(&1)
+            .is_some_and(|s| s.into_parts().1.is_some())
+    );
+    let mut spares = HashMap::from([(1, SparePixels::after_commit(Some(start), frame(), blink))]);
+    drop_unused_spares(&mut spares, later);
+    assert!(spares.is_empty());
+}

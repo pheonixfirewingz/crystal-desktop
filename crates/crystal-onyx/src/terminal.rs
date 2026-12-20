@@ -543,6 +543,15 @@ impl Terminal {
         }
     }
 
+    /// The screen's characters, row after row.
+    #[cfg(test)]
+    pub fn screen_text(&self) -> String {
+        self.lines
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.character))
+            .collect()
+    }
+
     pub fn total_lines(&self) -> usize {
         self.scrollback_len() + self.rows
     }

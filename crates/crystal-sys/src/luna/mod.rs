@@ -493,7 +493,7 @@ pub mod poll {
     use std::time::Duration;
 
     pub fn wait(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<usize> {
-        luna_gap!("WAIT_SET CREATE/REGISTER(wait_events::READABLE)/WAIT with timeout_ns")
+        luna_gap!("WAIT_SET CREATE/REGISTER(wait_events::READABLE, WRITABLE)/WAIT with timeout_ns")
     }
 
     pub struct Waker {

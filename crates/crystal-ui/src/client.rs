@@ -1717,10 +1717,10 @@ impl WaylandRuntime {
     }
 
     /// Blocks in `crystal_sys::poll::wait` until the Wayland socket is readable,
-    /// a pending paste has data, one of `extra` is readable, or `timeout` elapses.
+    /// a pending paste has data, one of `extra` is ready, or `timeout` elapses.
     pub fn wait(
         &self,
-        extra: &[crystal_sys::fd::BorrowedFd<'_>],
+        extra: &[crate::Source<'_>],
         timeout: Option<Duration>,
     ) -> io::Result<WaitResult> {
         use crystal_sys::poll::PollFd;
@@ -1754,8 +1754,12 @@ impl WaylandRuntime {
             None
         };
         let extra_start = fds.len();
-        for fd in extra {
-            fds.push(PollFd::readable(*fd));
+        for source in extra {
+            fds.push(if source.writable {
+                PollFd::readable_or_writable(source.fd)
+            } else {
+                PollFd::readable(source.fd)
+            });
         }
         let ready = crystal_sys::poll::wait(&mut fds, timeout)?;
         let wayland_ready = fds[0].is_ready()

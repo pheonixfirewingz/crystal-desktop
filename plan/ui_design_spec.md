@@ -563,7 +563,9 @@ capture, and there is no third-party capture protocol.
   portal; the share ends when the portal closes the session.
 - **Recording** (`crystal-capture --record`): after the prompt, the same
   frames go to a GStreamer encoder (VP8/WebM, else H.264/MP4, whichever is
-  installed) in `~/Videos`; a tray icon in the taskbar stops it.
+  installed) in `~/Videos`; a tray icon in the taskbar stops it. Stopping
+  waits for the encoder to finish the file, and gives up on it only after 30
+  seconds without progress.
 - Shares and recordings take 15 frames a second, and only frames the
   compositor redrew are copied (`capture` with the changed-only flag); an
   unchanged screen costs no copy.

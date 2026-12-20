@@ -12,7 +12,6 @@ use crystal_wayland::{Arguments, Connection};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -154,6 +153,10 @@ pub(super) struct ClipboardHub {
     /// source, and when Crystal withdraws it. A secret is never recorded,
     /// captured, or kept after its source goes away.
     pub(super) secret: Option<(u64, u32, Instant)>,
+    /// Capture threads running ([`spawn_clipboard_capture`]).
+    pub(super) captures_running: usize,
+    /// The newest copy made while every capture slot was busy.
+    pub(super) waiting_capture: Option<ClipboardCapture>,
 }
 
 impl ClipboardHub {
@@ -587,114 +590,160 @@ pub(super) fn image_entry(bytes: Vec<u8>) -> Option<(Arc<str>, ClipboardData)> {
 /// Maximum number of concurrent clipboard capture threads.
 const MAX_CLIPBOARD_CAPTURE_THREADS: usize = 2;
 
-static CLIPBOARD_CAPTURE_THREADS: AtomicUsize = AtomicUsize::new(0);
+/// A copied selection about to be read into the history.
+pub(super) struct ClipboardCapture {
+    pub(super) reader: File,
+    /// The owning client and its source.
+    pub(super) source: (u64, u32),
+    pub(super) mime_type: String,
+}
 
-struct CaptureThreadGuard;
+/// A running capture thread's claim on one of the capture slots.
+struct CaptureSlot {
+    clipboard: Arc<Mutex<ClipboardHub>>,
+    held: bool,
+}
 
-impl Drop for CaptureThreadGuard {
-    fn drop(&mut self) {
-        CLIPBOARD_CAPTURE_THREADS.fetch_sub(1, Ordering::Release);
+impl CaptureSlot {
+    /// The capture that waited for a slot, or `None` after giving this one up.
+    fn next(&mut self) -> Option<ClipboardCapture> {
+        let mut hub = self.clipboard.locked();
+        let waiting = hub.waiting_capture.take();
+        if waiting.is_none() {
+            hub.captures_running -= 1;
+            self.held = false;
+        }
+        waiting
     }
 }
 
+impl Drop for CaptureSlot {
+    fn drop(&mut self) {
+        // Only a panic while capturing gets here with the slot held.
+        if self.held {
+            self.clipboard.locked().captures_running -= 1;
+        }
+    }
+}
+
+/// Reads `capture` into the history on a thread. While every slot is busy
+/// (a slow app can hold one for 2 s) the newest copy waits for the next free
+/// one, replacing an older copy that still waits. `hub` is the locked
+/// `clipboard`.
 pub(super) fn spawn_clipboard_capture(
-    mut reader: File,
-    (client_id, source): (u64, u32),
-    mime_type: String,
-    clipboard: Arc<Mutex<ClipboardHub>>,
-    bell: Arc<Bell>,
+    hub: &mut ClipboardHub,
+    capture: ClipboardCapture,
+    clipboard: &Arc<Mutex<ClipboardHub>>,
+    bell: &Arc<Bell>,
 ) {
-    if CLIPBOARD_CAPTURE_THREADS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < MAX_CLIPBOARD_CAPTURE_THREADS).then_some(count + 1)
-        })
-        .is_err()
-    {
+    if hub.captures_running >= MAX_CLIPBOARD_CAPTURE_THREADS {
+        hub.waiting_capture = Some(capture);
         return;
     }
-    let guard = CaptureThreadGuard;
-    let _ = std::thread::Builder::new()
+    hub.captures_running += 1;
+    let (clipboard, bell) = (Arc::clone(clipboard), Arc::clone(bell));
+    let spawned = std::thread::Builder::new()
         .name("clipboard-capture".into())
         .spawn(move || {
-            let _guard = guard;
-            use std::io::Read;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let limit = if mime_type == "image/png" {
-                MAX_CLIPBOARD_IMAGE_BYTES
-            } else {
-                MAX_CLIPBOARD_ENTRY_BYTES
+            // Made here, not outside: dropping it locks the hub.
+            let mut slot = CaptureSlot {
+                clipboard,
+                held: true,
             };
-            let mut bytes = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if bytes.len() + n > limit {
-                            return;
-                        }
-                        bytes.extend_from_slice(&buf[..n]);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
-                        else {
-                            return;
-                        };
-                        let mut fds = [PollFd::readable(reader.as_fd())];
-                        match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
-                            Ok(0) | Err(_) => return,
-                            Ok(_) => {}
-                        }
-                    }
-                    Err(_) => return,
-                }
-            }
-            if mime_type == "image/png" {
-                let Some((label, data)) = image_entry(bytes) else {
-                    return;
-                };
-                let recorded = clipboard
-                    .locked()
-                    .record(label, CLIP_IMAGE, Some(data))
-                    .is_some();
-                if recorded {
-                    bell.ring_clients();
-                }
-                return;
-            }
-            let Ok(text) = String::from_utf8(bytes) else {
-                return;
-            };
-            if text.is_empty() {
-                return;
-            }
-            if mime_type == "text/uri-list"
-                && let Some((label, data)) = files_entry(&text)
-            {
-                let recorded = clipboard
-                    .locked()
-                    .record(label, CLIP_FILES, Some(data))
-                    .is_some();
-                if recorded {
-                    bell.ring_clients();
-                }
-                return;
-            }
-            let mut hub = clipboard.locked();
-            let arc: Arc<str> = Arc::from(text.as_str());
-            let still_current = hub
-                .selection
-                .as_ref()
-                .is_some_and(|s| s.client == client_id && s.source == source);
-            if still_current {
-                hub.last_captured = Some((client_id, source, Arc::clone(&arc)));
-            }
-            let recorded = hub.record_text(text).is_some();
-            drop(hub);
-            if recorded {
-                bell.ring_clients();
+            let mut next = Some(capture);
+            while let Some(capture) = next {
+                record_capture(capture, &slot.clipboard, &bell);
+                next = slot.next();
             }
         });
+    if spawned.is_err() {
+        hub.captures_running -= 1;
+    }
+}
+
+/// Reads one copied selection (at most 2 s) and records it.
+fn record_capture(capture: ClipboardCapture, clipboard: &Mutex<ClipboardHub>, bell: &Bell) {
+    let ClipboardCapture {
+        mut reader,
+        source: (client_id, source),
+        mime_type,
+    } = capture;
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let limit = if mime_type == "image/png" {
+        MAX_CLIPBOARD_IMAGE_BYTES
+    } else {
+        MAX_CLIPBOARD_ENTRY_BYTES
+    };
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len() + n > limit {
+                    return;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                let mut fds = [PollFd::readable(reader.as_fd())];
+                match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if mime_type == "image/png" {
+        let Some((label, data)) = image_entry(bytes) else {
+            return;
+        };
+        let recorded = clipboard
+            .locked()
+            .record(label, CLIP_IMAGE, Some(data))
+            .is_some();
+        if recorded {
+            bell.ring_clients();
+        }
+        return;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    if mime_type == "text/uri-list"
+        && let Some((label, data)) = files_entry(&text)
+    {
+        let recorded = clipboard
+            .locked()
+            .record(label, CLIP_FILES, Some(data))
+            .is_some();
+        if recorded {
+            bell.ring_clients();
+        }
+        return;
+    }
+    let mut hub = clipboard.locked();
+    let arc: Arc<str> = Arc::from(text.as_str());
+    let still_current = hub
+        .selection
+        .as_ref()
+        .is_some_and(|s| s.client == client_id && s.source == source);
+    if still_current {
+        hub.last_captured = Some((client_id, source, Arc::clone(&arc)));
+    }
+    let recorded = hub.record_text(text).is_some();
+    drop(hub);
+    if recorded {
+        bell.ring_clients();
+    }
 }
 
 pub(super) fn send_selection_offer(

@@ -72,6 +72,7 @@ pub const IN_MOVE_SELF: u32 = 0x800;
 pub const IN_MOVED_FROM: u32 = 0x40;
 pub const IN_ATTRIB: u32 = 0x04;
 pub const POLLIN: i16 = 0x1;
+pub const POLLOUT: i16 = 0x4;
 pub const POLLERR: i16 = 0x8;
 pub const POLLHUP: i16 = 0x10;
 pub const EFD_NONBLOCK: i32 = 0o4_000;

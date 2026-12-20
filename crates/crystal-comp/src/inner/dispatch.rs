@@ -1,12 +1,12 @@
 //! Wayland client request dispatch (core, xdg-shell, extensions, and dma-buf).
 
 use super::{
-    Buffer, CaptureRequest, ClientContext, ClipboardEvent, DESKTOP_CLIENT, DmabufPlane,
-    DmabufSupport, DragDescriptor, DraggedToplevel, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER,
-    GLOBAL_ALPHA_MODIFIER, GLOBAL_COLOR_MANAGER, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE,
-    GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME,
-    GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER,
-    GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
+    Buffer, CaptureRequest, ClientContext, ClipboardCapture, ClipboardEvent, DESKTOP_CLIENT,
+    DmabufPlane, DmabufSupport, DragDescriptor, DraggedToplevel, GLOBAL_A11Y_CONSUMER,
+    GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER, GLOBAL_COLOR_MANAGER, GLOBAL_COMPOSITOR,
+    GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL,
+    GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER,
+    GLOBAL_DECORATION_MANAGER, GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
     GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF, GLOBAL_LINUX_DRM_SYNCOBJ,
     GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION,
     GLOBAL_RELATIVE_POINTER, GLOBAL_SEAT, GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER,
@@ -2271,11 +2271,14 @@ pub(super) fn dispatch(
                             fd: writer.into(),
                         });
                     spawn_clipboard_capture(
-                        reader,
-                        (context.client_id, source),
-                        mime_type,
-                        Arc::clone(context.clipboard),
-                        Arc::clone(context.bell),
+                        &mut clipboard,
+                        ClipboardCapture {
+                            reader,
+                            source: (context.client_id, source),
+                            mime_type,
+                        },
+                        context.clipboard,
+                        context.bell,
                     );
                 }
             }
