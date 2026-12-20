@@ -563,7 +563,9 @@ capture, and there is no third-party capture protocol.
   portal; the share ends when the portal closes the session.
 - **Recording** (`crystal-capture --record`): after the prompt, the same
   frames go to a GStreamer encoder (VP8/WebM, else H.264/MP4, whichever is
-  installed) in `~/Videos`; a tray icon in the taskbar stops it.
+  installed) in `~/Videos`; a tray icon in the taskbar stops it. Stopping
+  waits for the encoder to finish the file, and gives up on it only after 30
+  seconds without progress.
 - Shares and recordings take 15 frames a second, and only frames the
   compositor redrew are copied (`capture` with the changed-only flag); an
   unchanged screen costs no copy.
@@ -860,6 +862,10 @@ transfers. The Windows-style keys for shell panels come in addition.
 Right Alt also acts as Super on keyboards without a logo key. In the web
 demo, either Alt key acts as
 Super, because the host desktop usually keeps the Super key.
+
+Locking takes the keyboard and pointer from every window and releases what
+they hold. Unlocking gives them back with the current modifiers. A key still
+held from the lock screen reaches no window.
 
 ## Notifications
 
@@ -1381,6 +1387,10 @@ Desktop & Windows › X11 apps); their windows arrive as ordinary
 `ext_idle_notify_v1`, `ext_foreign_toplevel_list_v1`, or
 `ext_data_control_v1`: the lock screen, idle handling, and window switcher
 are Crystal's own.
+
+An app that stops reading for a while keeps its connection. Up to 1 MiB of
+events waits for it, with pointer motion reduced to the latest position.
+Only an app that falls further behind is disconnected.
 
 ## Efficiency budget
 

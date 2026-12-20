@@ -79,6 +79,7 @@ pub mod fs {
     ) -> std::io::Result<()> {
         use super::ffi;
         use std::ffi::CString;
+        let (from, to) = (source, target);
         let path = |path: &std::path::Path| {
             CString::new(path.as_os_str().as_encoded_bytes())
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
@@ -87,7 +88,7 @@ pub mod fs {
         let source = path(source)?;
         let target = path(target)?;
         // SAFETY: both path pointers are valid NUL-terminated strings for the call.
-        unsafe {
+        let renamed = unsafe {
             ffi::renameat2(
                 ffi::AT_FDCWD,
                 source.as_ptr(),
@@ -95,6 +96,105 @@ pub mod fs {
                 target.as_ptr(),
                 RENAME_NOREPLACE,
             )
+        };
+        or_rename_checked(renamed, from, to)
+    }
+
+    /// Retries a `renameat2` that failed because the filesystem does not
+    /// know `RENAME_NOREPLACE`. `EINVAL` also means a directory moved into
+    /// itself; the plain rename then fails the same way.
+    fn or_rename_checked(
+        renamed: std::io::Result<()>,
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use super::ffi;
+        use std::io::ErrorKind;
+        match renamed {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ffi::EINVAL | ffi::ENOSYS | ffi::EOPNOTSUPP)
+                ) => {}
+            result => return result,
+        }
+        // A hard link never replaces its target, so this cannot overwrite a
+        // file created meanwhile. Filesystems without links fall through.
+        if std::fs::symlink_metadata(source)?.is_file() {
+            match std::fs::hard_link(source, target) {
+                Ok(()) => {
+                    return std::fs::remove_file(source).inspect_err(|_| {
+                        let _ = std::fs::remove_file(target);
+                    });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
+                Err(_) => {}
+            }
+        }
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => std::fs::rename(source, target),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    mod rename_tests {
+        use super::super::ffi;
+        use super::*;
+        use std::io::{Error, ErrorKind};
+
+        #[test]
+        fn private_files_start_private() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!("crystal-private-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            create_private_dir(&root).unwrap();
+            let file = create_private_file(&root.join("file")).unwrap();
+            let mode = |meta: std::fs::Metadata| meta.permissions().mode() & 0o777;
+            assert_eq!(mode(std::fs::metadata(&root).unwrap()), 0o700);
+            assert_eq!(mode(file.metadata().unwrap()), 0o600);
+            assert!(create_private_file(&root.join("file")).is_err());
+            sync_filesystem(&file).unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn renames_without_noreplace_support_never_overwrite() {
+            let root = std::env::temp_dir().join(format!("crystal-rename-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("dir/inner")).unwrap();
+            let path = |name: &str| root.join(name);
+            std::fs::write(path("file"), b"new").unwrap();
+            std::fs::write(path("taken"), b"kept").unwrap();
+            for code in [ffi::EINVAL, ffi::ENOSYS, ffi::EOPNOTSUPP] {
+                let refused = || Err(Error::from_raw_os_error(code));
+                // Files and directories move to free names only.
+                or_rename_checked(refused(), &path("file"), &path("moved")).unwrap();
+                or_rename_checked(refused(), &path("moved"), &path("file")).unwrap();
+                or_rename_checked(refused(), &path("dir"), &path("renamed")).unwrap();
+                or_rename_checked(refused(), &path("renamed"), &path("dir")).unwrap();
+                for source in ["file", "dir"] {
+                    let error =
+                        or_rename_checked(refused(), &path(source), &path("taken")).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                }
+            }
+            assert_eq!(std::fs::read(path("file")).unwrap(), b"new");
+            assert_eq!(std::fs::read(path("taken")).unwrap(), b"kept");
+            assert!(path("dir/inner").is_dir());
+            // Moving a directory into itself still fails, and other errors
+            // are not retried.
+            let error = rename_noreplace(&path("dir"), &path("dir/inner/again")).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ffi::EINVAL));
+            let denied = or_rename_checked(
+                Err(Error::from_raw_os_error(ffi::EPERM)),
+                &path("file"),
+                &path("moved"),
+            );
+            assert_eq!(denied.unwrap_err().raw_os_error(), Some(ffi::EPERM));
+            assert!(path("file").exists() && !path("moved").exists());
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 
@@ -131,6 +231,25 @@ pub mod fs {
     pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+
+    pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+
+    pub fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        super::ffi::syncfs(file.as_raw_fd())
     }
 
     pub fn chown(path: &std::path::Path, uid: u32, gid: u32) -> std::io::Result<()> {
@@ -555,8 +674,57 @@ pub mod shm {
 pub mod pipe {
     use super::ffi;
     use std::fs::File;
-    use std::io;
-    use std::os::fd::FromRawFd;
+    use std::io::{self, Write};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::unix::net::UnixStream;
+
+    pub enum PeerWriter {
+        Pipe(File),
+        Socket(UnixStream),
+    }
+
+    impl PeerWriter {
+        pub fn new(fd: OwnedFd) -> Result<Self, OwnedFd> {
+            let file = File::from(fd);
+            let Ok(kind) = file.metadata().map(|metadata| metadata.file_type()) else {
+                return Err(file.into());
+            };
+            if kind.is_socket() {
+                return Ok(Self::Socket(OwnedFd::from(file).into()));
+            }
+            if !kind.is_fifo() {
+                return Err(file.into());
+            }
+            // O_NONBLOCK belongs to the open file description, which the
+            // peer shares and could change under us. Opening the pipe again
+            // gives a description of our own.
+            let own = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(ffi::O_NONBLOCK | ffi::O_CLOEXEC)
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()));
+            match own {
+                Ok(own) => Ok(Self::Pipe(own)),
+                Err(_) => Err(file.into()),
+            }
+        }
+
+        pub fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Pipe(pipe) => (&*pipe).write(bytes),
+                Self::Socket(socket) => super::net::send_nonblocking(socket, bytes),
+            }
+        }
+    }
+
+    impl AsFd for PeerWriter {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            match self {
+                Self::Pipe(pipe) => pipe.as_fd(),
+                Self::Socket(socket) => socket.as_fd(),
+            }
+        }
+    }
 
     pub fn nonblocking_read_pipe() -> io::Result<(File, File)> {
         let mut descriptors = [-1; 2];
@@ -579,6 +747,41 @@ pub mod pipe {
         // SAFETY: as above.
         unsafe { ffi::fcntl(fd, ffi::F_SETFL, (flags | ffi::O_NONBLOCK) as usize) }?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::poll::{PollFd, wait};
+        use std::io::Read;
+        use std::time::Duration;
+
+        #[test]
+        fn peer_writers_never_block_on_a_blocking_descriptor() {
+            let (reader, writer) = nonblocking_read_pipe().unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
+            (&peer).write_all(b"unread").unwrap();
+            let ends: [(OwnedFd, &mut dyn Read); 2] =
+                [(writer.into(), &mut &reader), (socket.into(), &mut &peer)];
+            for (fd, reader) in ends {
+                let writer = PeerWriter::new(fd).ok().unwrap();
+                let bytes = [1u8; 4096];
+                let error = loop {
+                    match writer.write(&bytes) {
+                        Ok(_) => {}
+                        Err(error) => break error,
+                    }
+                };
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                // Not ready while full, not even with unread input.
+                let mut fds = [PollFd::writable(writer.as_fd())];
+                assert_eq!(wait(&mut fds, Some(Duration::ZERO)).unwrap(), 0);
+                let mut sink = vec![0; 1 << 20];
+                let _ = reader.read(&mut sink).unwrap();
+                assert_eq!(wait(&mut fds, Some(Duration::ZERO)).unwrap(), 1);
+            }
+            assert!(PeerWriter::new(File::open("/dev/null").unwrap().into()).is_err());
+        }
     }
 }
 
@@ -1123,7 +1326,8 @@ pub mod poll {
         }; MAX_FDS];
         for (slot, entry) in raw.iter_mut().zip(fds.iter()) {
             slot.fd = entry.fd.as_raw_fd();
-            slot.events = ffi::POLLIN;
+            slot.events = if entry.readable { ffi::POLLIN } else { 0 }
+                | if entry.writable { ffi::POLLOUT } else { 0 };
         }
         // Round up so a sub-millisecond deadline sleeps instead of spinning.
         let milliseconds = timeout.map_or(-1, |timeout| {
@@ -1144,7 +1348,7 @@ pub mod poll {
             }
         };
         for (slot, entry) in raw.iter().zip(fds.iter_mut()) {
-            entry.ready = slot.revents & (ffi::POLLIN | ffi::POLLERR | ffi::POLLHUP) != 0;
+            entry.ready = slot.revents & (slot.events | ffi::POLLERR | ffi::POLLHUP) != 0;
         }
         Ok(ready)
     }

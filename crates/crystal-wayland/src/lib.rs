@@ -33,6 +33,9 @@ pub const MAX_QUEUED_FDS: usize = 256;
 /// that sends a frame expecting a descriptor without sending the descriptor
 /// would otherwise grow the receive buffer without bound.
 pub const MAX_BUFFERED_BYTES: usize = 256 * 1024;
+/// Bytes kept for a peer that does not read them (see
+/// [`Connection::queue_output`]). A peer further behind is disconnected.
+pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 static TRACE_OUTER: AtomicBool = AtomicBool::new(false);
 static TRACE_INNER: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +84,9 @@ pub enum WireError {
     TooManyFds,
     /// More than [`MAX_BUFFERED_BYTES`] undecoded bytes queued.
     BufferFull,
+    /// More than [`MAX_OUTPUT_BYTES`] or [`MAX_QUEUED_FDS`] waiting for a
+    /// peer that does not read them.
+    OutputFull,
 }
 
 impl fmt::Display for WireError {
@@ -92,6 +98,7 @@ impl fmt::Display for WireError {
             }
             Self::TooManyFds => f.write_str("too many Wayland file descriptors"),
             Self::BufferFull => f.write_str("Wayland receive buffer is full"),
+            Self::OutputFull => f.write_str("Wayland peer stopped reading its messages"),
         }
     }
 }
@@ -450,11 +457,80 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Frames the socket had no room for, oldest first.
+#[derive(Debug, Default)]
+struct Output {
+    bytes: VecDeque<u8>,
+    /// Descriptors, each with the stream position of its message's first
+    /// byte, in order.
+    fds: VecDeque<(u64, OwnedFd)>,
+    /// Stream position of the first byte of `bytes`.
+    start: u64,
+}
+
+impl Output {
+    fn push(&mut self, bytes: &[u8], fd: Option<BorrowedFd<'_>>) -> io::Result<()> {
+        if self.bytes.len() + bytes.len() > MAX_OUTPUT_BYTES
+            || (fd.is_some() && self.fds.len() >= MAX_QUEUED_FDS)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WireError::OutputFull,
+            ));
+        }
+        if let Some(fd) = fd {
+            let position = self.start + self.bytes.len() as u64;
+            self.fds.push_back((position, fd.try_clone_to_owned()?));
+        }
+        self.bytes.extend(bytes);
+        Ok(())
+    }
+
+    /// Sends until the socket is full or nothing is left.
+    fn flush(&mut self, stream: &UnixStream) -> io::Result<()> {
+        loop {
+            let (front, _) = self.bytes.as_slices();
+            if front.is_empty() {
+                break;
+            }
+            // Each send carries at most one descriptor, with the first byte
+            // of its own message, and stops before the next one's.
+            let until =
+                |(position, _): &(u64, OwnedFd)| (position - self.start).min(usize::MAX as u64);
+            let fd = self.fds.front().filter(|fd| until(fd) == 0);
+            let end = self
+                .fds
+                .get(usize::from(fd.is_some()))
+                .map_or(front.len(), |fd| front.len().min(until(fd) as usize));
+            let sent = match fd {
+                Some((_, fd)) => crystal_sys::net::send_with_fd(stream, &front[..end], fd.as_fd()),
+                None => crystal_sys::net::send(stream, &front[..end]),
+            };
+            let sent = match sent {
+                Ok(sent) => sent,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if fd.is_some() {
+                self.fds.pop_front();
+            }
+            self.bytes.drain(..sent);
+            self.start += sent as u64;
+        }
+        // Keep no memory once the peer has caught up.
+        self.bytes = VecDeque::new();
+        self.fds = VecDeque::new();
+        Ok(())
+    }
+}
+
 /// A Wayland socket: sends frames, and receives them with the descriptors
 /// the protocol says each carries.
 #[derive(Debug)]
 pub struct Connection {
     stream: UnixStream,
+    /// Present once [`Connection::queue_output`] was called.
+    output: Option<Output>,
     decoder: Decoder,
     /// Descriptors each `(object, opcode)` carries; absent means none.
     fd_events: HashMap<(u32, u16), usize>,
@@ -484,6 +560,7 @@ impl Connection {
     pub fn from_stream(stream: UnixStream) -> io::Result<Self> {
         Ok(Self {
             stream,
+            output: None,
             decoder: Decoder::new(8),
             fd_events: HashMap::new(),
             trace_role: inner_trace_enabled().then(|| "inner".into()),
@@ -539,18 +616,84 @@ impl Connection {
         self.stream.set_nonblocking(enabled)
     }
 
+    /// For a nonblocking socket whose owner calls [`Connection::flush`] when
+    /// it is writable: from now on messages a full socket does not take wait
+    /// here, at most [`MAX_OUTPUT_BYTES`], instead of failing the send.
+    pub fn queue_output(&mut self) {
+        self.output.get_or_insert_default();
+    }
+
+    /// Whether messages wait for the peer to read. The owner then also
+    /// watches the socket for writability and calls [`Connection::flush`].
+    #[must_use]
+    pub fn has_queued_output(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|output| !output.bytes.is_empty())
+    }
+
+    /// Whether so much output waits that the caller should drop messages
+    /// the peer can do without.
+    #[must_use]
+    pub fn output_nearly_full(&self) -> bool {
+        self.output.as_ref().is_some_and(|output| {
+            output.bytes.len() > MAX_OUTPUT_BYTES / 2 || output.fds.len() > MAX_QUEUED_FDS / 2
+        })
+    }
+
+    /// Sends what waits, as far as the socket takes it without blocking.
+    ///
+    /// # Errors
+    ///
+    /// The error from `sendmsg`, except `WouldBlock`.
+    pub fn flush(&mut self) -> io::Result<()> {
+        match &mut self.output {
+            Some(output) if !output.bytes.is_empty() => output.flush(&self.stream),
+            _ => Ok(()),
+        }
+    }
+
     /// Sends one message without descriptors.
     ///
     /// # Errors
     ///
     /// [`io::ErrorKind::Other`] wrapping a [`WireError`] when the frame is
     /// invalid, the error from `sendmsg`, or [`io::ErrorKind::WriteZero`]
-    /// when it sends only part of the frame.
+    /// when it sends only part of the frame. After
+    /// [`Connection::queue_output`], a full socket is an error only when the
+    /// queue is full too: [`io::ErrorKind::InvalidData`] wrapping
+    /// [`WireError::OutputFull`].
     pub fn send(&mut self, sender: u32, opcode: u16, args: Arguments) -> io::Result<()> {
         let bytes = encode(sender, opcode, &args.finish()).map_err(io::Error::other)?;
         self.trace_send(sender, opcode, bytes.len(), 0);
-        let sent = crystal_sys::net::send(&self.stream, &bytes)?;
-        check_complete(sent, bytes.len())
+        self.send_frame(&bytes, None)
+    }
+
+    fn send_frame(&mut self, bytes: &[u8], fd: Option<BorrowedFd<'_>>) -> io::Result<()> {
+        if let Some(output) = self.output.as_mut().filter(|o| !o.bytes.is_empty()) {
+            // Behind: keep the order. The peer may have read since.
+            return match output.push(bytes, fd) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    output.flush(&self.stream)?;
+                    output.push(bytes, fd)
+                }
+                result => result,
+            };
+        }
+        let sent = match fd {
+            Some(fd) => crystal_sys::net::send_with_fd(&self.stream, bytes, fd),
+            None => crystal_sys::net::send(&self.stream, bytes),
+        };
+        match (sent, &mut self.output) {
+            (Ok(sent), Some(output)) if sent < bytes.len() => {
+                // The descriptor went with the first byte.
+                output.push(&bytes[sent..], None)
+            }
+            (Err(error), Some(output)) if error.kind() == io::ErrorKind::WouldBlock => {
+                output.push(bytes, fd)
+            }
+            (sent, _) => check_complete(sent?, bytes.len()),
+        }
     }
 
     /// Sends one message carrying `fd`.
@@ -567,8 +710,7 @@ impl Connection {
     ) -> io::Result<()> {
         let bytes = encode(sender, opcode, &args.finish()).map_err(io::Error::other)?;
         self.trace_send(sender, opcode, bytes.len(), 1);
-        let sent = crystal_sys::net::send_with_fd(&self.stream, &bytes, fd)?;
-        check_complete(sent, bytes.len())
+        self.send_frame(&bytes, Some(fd))
     }
 
     fn interface(&self, object: u32) -> &'static str {
@@ -922,6 +1064,76 @@ mod tests {
         assert_eq!(first.body, 9u32.to_ne_bytes());
         let second = receiver.receive().unwrap();
         assert_eq!((second.sender_id, second.fds.len()), (4, 0));
+    }
+
+    #[test]
+    fn a_stalled_peer_gets_every_message_and_descriptor_in_order() {
+        use std::io::{Read, Seek, Write};
+        let (left, right) = UnixStream::pair().unwrap();
+        left.set_nonblocking(true).unwrap();
+        let mut sender = Connection::from_stream(left).unwrap();
+        sender.queue_output();
+        let mut receiver = Connection::from_stream(right).unwrap();
+        receiver.register_fd_event(3, 1, 1);
+        // Far more than the socket holds, with large frames that are sent
+        // in parts and a descriptor on every 40th message.
+        let padding = [7u8; 600];
+        const COUNT: u32 = 1200;
+        for index in 0..COUNT {
+            if index % 40 == 0 {
+                let mut file = crystal_sys::shm::memfd("crystal-wayland-test").unwrap();
+                file.write_all(&index.to_ne_bytes()).unwrap();
+                sender
+                    .send_fd(3, 1, Arguments::new().uint(index), file.as_fd())
+                    .unwrap();
+            } else {
+                sender
+                    .send(4, 0, Arguments::new().uint(index).array(&padding))
+                    .unwrap();
+            }
+        }
+        assert!(sender.has_queued_output());
+        for index in 0..COUNT {
+            let message = loop {
+                match receiver.try_receive().unwrap() {
+                    Some(message) => break message,
+                    None => sender.flush().unwrap(),
+                }
+            };
+            check(index, message);
+        }
+        fn check(index: u32, message: Message) {
+            assert_eq!(Reader::new(&message.body).uint().unwrap(), index);
+            assert_eq!(
+                message.sender_id,
+                if index.is_multiple_of(40) { 3 } else { 4 }
+            );
+            for fd in message.fds {
+                let mut file = std::fs::File::from(fd);
+                file.rewind().unwrap();
+                let mut bytes = [0; 4];
+                file.read_exact(&mut bytes).unwrap();
+                assert_eq!(u32::from_ne_bytes(bytes), index);
+            }
+        }
+        assert!(!sender.has_queued_output());
+    }
+
+    #[test]
+    fn output_for_a_peer_that_never_reads_is_bounded() {
+        let (left, _right) = UnixStream::pair().unwrap();
+        left.set_nonblocking(true).unwrap();
+        let mut sender = Connection::from_stream(left).unwrap();
+        sender.queue_output();
+        let payload = [0u8; 4096];
+        let error = (0..10_000)
+            .find_map(|_| sender.send(4, 0, Arguments::new().array(&payload)).err())
+            .expect("the queue must be bounded");
+        assert_eq!(
+            error.get_ref().and_then(|e| e.downcast_ref::<WireError>()),
+            Some(&WireError::OutputFull)
+        );
+        assert!(sender.output.as_ref().unwrap().bytes.len() <= MAX_OUTPUT_BYTES);
     }
 
     #[test]

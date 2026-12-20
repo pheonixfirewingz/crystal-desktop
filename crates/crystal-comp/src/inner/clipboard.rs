@@ -3,7 +3,7 @@
 use super::{
     Bell, CLIPBOARD_THUMB, ClientContext, MAX_CLIPBOARD_ENTRY_BYTES, MAX_CLIPBOARD_HISTORY,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGES, MAX_PROCESS_DEPTH, Object, SHELL_CLIENT,
-    next_serial, to_fixed,
+    clipboard_send, next_serial, to_fixed,
 };
 use crate::sync::Locked;
 use crystal_sys::fd::{AsFd, OwnedFd};
@@ -12,7 +12,6 @@ use crystal_wayland::{Arguments, Connection};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,6 +139,7 @@ pub(super) enum ClipboardEvent {
 pub(super) struct ClipboardHub {
     pub(super) devices: HashSet<u64>,
     pub(super) primary_devices: HashSet<u64>,
+    /// One per served client ([`ClipboardHub::push`]).
     pub(super) queues: HashMap<u64, VecDeque<ClipboardEvent>>,
     pub(super) selection: Option<SelectionDescriptor>,
     pub(super) primary_selection: Option<SelectionDescriptor>,
@@ -154,9 +154,24 @@ pub(super) struct ClipboardHub {
     /// source, and when Crystal withdraws it. A secret is never recorded,
     /// captured, or kept after its source goes away.
     pub(super) secret: Option<(u64, u32, Instant)>,
+    /// Capture threads running ([`spawn_clipboard_capture`]).
+    pub(super) captures_running: usize,
+    /// The newest copy made while every capture slot was busy.
+    pub(super) waiting_capture: Option<ClipboardCapture>,
+    /// Pastes of compositor-held data that their apps still read.
+    pub(super) sends: clipboard_send::Sends,
 }
 
 impl ClipboardHub {
+    /// Queues `event` for `client`, or drops it (closing its descriptor)
+    /// when the client is gone: only a served client has a queue, which its
+    /// own thread makes in [`send_pending_clipboard`].
+    pub(super) fn push(&mut self, client: u64, event: ClipboardEvent) {
+        if let Some(queue) = self.queues.get_mut(&client) {
+            queue.push_back(event);
+        }
+    }
+
     /// When the secret selection `client_id` owns must be withdrawn.
     pub(super) fn secret_deadline(&self, client_id: u64) -> Option<Instant> {
         self.secret
@@ -182,10 +197,7 @@ impl ClipboardHub {
         if !current {
             return false;
         }
-        self.queues
-            .entry(client)
-            .or_default()
-            .push_back(ClipboardEvent::Cancelled { source });
+        self.push(client, ClipboardEvent::Cancelled { source });
         self.promote_or_clear_client_selection(client, Some(source));
         true
     }
@@ -275,12 +287,12 @@ impl ClipboardHub {
         if let Some(previous) = self.selection.as_ref()
             && previous.client != 0
         {
-            self.queues
-                .entry(previous.client)
-                .or_default()
-                .push_back(ClipboardEvent::Cancelled {
+            self.push(
+                previous.client,
+                ClipboardEvent::Cancelled {
                     source: previous.source,
-                });
+                },
+            );
         }
         let selection = SelectionDescriptor {
             client: 0,
@@ -297,10 +309,7 @@ impl ClipboardHub {
         self.selection = Some(selection.clone());
         let peers = self.devices.iter().copied().collect::<Vec<_>>();
         for peer in peers {
-            self.queues
-                .entry(peer)
-                .or_default()
-                .push_back(ClipboardEvent::Selection(Some(selection.clone())));
+            self.push(peer, ClipboardEvent::Selection(Some(selection.clone())));
         }
     }
 
@@ -335,10 +344,7 @@ impl ClipboardHub {
         self.selection = None;
         let peers = self.devices.iter().copied().collect::<Vec<_>>();
         for peer in peers {
-            self.queues
-                .entry(peer)
-                .or_default()
-                .push_back(ClipboardEvent::Selection(None));
+            self.push(peer, ClipboardEvent::Selection(None));
         }
     }
 
@@ -354,10 +360,7 @@ impl ClipboardHub {
         self.primary_selection = None;
         let peers = self.primary_devices.iter().copied().collect::<Vec<_>>();
         for peer in peers {
-            self.queues
-                .entry(peer)
-                .or_default()
-                .push_back(ClipboardEvent::PrimarySelection(None));
+            self.push(peer, ClipboardEvent::PrimarySelection(None));
         }
     }
 }
@@ -373,51 +376,40 @@ pub(super) fn route_drag_motion(clipboard: &mut ClipboardHub, hit: Option<(u64, 
     let next = eligible.map(|(client, surface, _, _)| (client, surface));
     if previous != next {
         if let Some((client, _)) = previous {
-            clipboard
-                .queues
-                .entry(client)
-                .or_default()
-                .push_back(ClipboardEvent::DragLeave);
+            clipboard.push(client, ClipboardEvent::DragLeave);
             if let Some(source) = source.as_ref() {
-                clipboard
-                    .queues
-                    .entry(source.client)
-                    .or_default()
-                    .push_back(ClipboardEvent::Target {
+                clipboard.push(
+                    source.client,
+                    ClipboardEvent::Target {
                         source: source.source,
                         mime_type: None,
-                    });
-                clipboard
-                    .queues
-                    .entry(source.client)
-                    .or_default()
-                    .push_back(ClipboardEvent::Action {
+                    },
+                );
+                clipboard.push(
+                    source.client,
+                    ClipboardEvent::Action {
                         source: source.source,
                         action: 0,
-                    });
+                    },
+                );
             }
         }
         if let Some((client, surface, x, y)) = eligible {
-            clipboard
-                .queues
-                .entry(client)
-                .or_default()
-                .push_back(ClipboardEvent::DragEnter {
+            clipboard.push(
+                client,
+                ClipboardEvent::DragEnter {
                     source: source.clone(),
                     surface,
                     x,
                     y,
-                });
+                },
+            );
         }
         if let Some(drag) = clipboard.drag.as_mut() {
             drag.target = next;
         }
     } else if let Some((client, _, x, y)) = eligible {
-        clipboard
-            .queues
-            .entry(client)
-            .or_default()
-            .push_back(ClipboardEvent::DragMotion { x, y });
+        clipboard.push(client, ClipboardEvent::DragMotion { x, y });
     }
 }
 
@@ -426,20 +418,15 @@ pub(super) fn cancel_drag(clipboard: &mut ClipboardHub) {
         return;
     };
     if let Some((client, _)) = drag.target {
-        clipboard
-            .queues
-            .entry(client)
-            .or_default()
-            .push_back(ClipboardEvent::DragLeave);
+        clipboard.push(client, ClipboardEvent::DragLeave);
     }
     if let Some(source) = drag.source {
-        clipboard
-            .queues
-            .entry(source.client)
-            .or_default()
-            .push_back(ClipboardEvent::Cancelled {
+        clipboard.push(
+            source.client,
+            ClipboardEvent::Cancelled {
                 source: source.source,
-            });
+            },
+        );
     }
 }
 
@@ -587,114 +574,160 @@ pub(super) fn image_entry(bytes: Vec<u8>) -> Option<(Arc<str>, ClipboardData)> {
 /// Maximum number of concurrent clipboard capture threads.
 const MAX_CLIPBOARD_CAPTURE_THREADS: usize = 2;
 
-static CLIPBOARD_CAPTURE_THREADS: AtomicUsize = AtomicUsize::new(0);
+/// A copied selection about to be read into the history.
+pub(super) struct ClipboardCapture {
+    pub(super) reader: File,
+    /// The owning client and its source.
+    pub(super) source: (u64, u32),
+    pub(super) mime_type: String,
+}
 
-struct CaptureThreadGuard;
+/// A running capture thread's claim on one of the capture slots.
+struct CaptureSlot {
+    clipboard: Arc<Mutex<ClipboardHub>>,
+    held: bool,
+}
 
-impl Drop for CaptureThreadGuard {
-    fn drop(&mut self) {
-        CLIPBOARD_CAPTURE_THREADS.fetch_sub(1, Ordering::Release);
+impl CaptureSlot {
+    /// The capture that waited for a slot, or `None` after giving this one up.
+    fn next(&mut self) -> Option<ClipboardCapture> {
+        let mut hub = self.clipboard.locked();
+        let waiting = hub.waiting_capture.take();
+        if waiting.is_none() {
+            hub.captures_running -= 1;
+            self.held = false;
+        }
+        waiting
     }
 }
 
+impl Drop for CaptureSlot {
+    fn drop(&mut self) {
+        // Only a panic while capturing gets here with the slot held.
+        if self.held {
+            self.clipboard.locked().captures_running -= 1;
+        }
+    }
+}
+
+/// Reads `capture` into the history on a thread. While every slot is busy
+/// (a slow app can hold one for 2 s) the newest copy waits for the next free
+/// one, replacing an older copy that still waits. `hub` is the locked
+/// `clipboard`.
 pub(super) fn spawn_clipboard_capture(
-    mut reader: File,
-    (client_id, source): (u64, u32),
-    mime_type: String,
-    clipboard: Arc<Mutex<ClipboardHub>>,
-    bell: Arc<Bell>,
+    hub: &mut ClipboardHub,
+    capture: ClipboardCapture,
+    clipboard: &Arc<Mutex<ClipboardHub>>,
+    bell: &Arc<Bell>,
 ) {
-    if CLIPBOARD_CAPTURE_THREADS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < MAX_CLIPBOARD_CAPTURE_THREADS).then_some(count + 1)
-        })
-        .is_err()
-    {
+    if hub.captures_running >= MAX_CLIPBOARD_CAPTURE_THREADS {
+        hub.waiting_capture = Some(capture);
         return;
     }
-    let guard = CaptureThreadGuard;
-    let _ = std::thread::Builder::new()
+    hub.captures_running += 1;
+    let (clipboard, bell) = (Arc::clone(clipboard), Arc::clone(bell));
+    let spawned = std::thread::Builder::new()
         .name("clipboard-capture".into())
         .spawn(move || {
-            let _guard = guard;
-            use std::io::Read;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let limit = if mime_type == "image/png" {
-                MAX_CLIPBOARD_IMAGE_BYTES
-            } else {
-                MAX_CLIPBOARD_ENTRY_BYTES
+            // Made here, not outside: dropping it locks the hub.
+            let mut slot = CaptureSlot {
+                clipboard,
+                held: true,
             };
-            let mut bytes = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if bytes.len() + n > limit {
-                            return;
-                        }
-                        bytes.extend_from_slice(&buf[..n]);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
-                        else {
-                            return;
-                        };
-                        let mut fds = [PollFd::readable(reader.as_fd())];
-                        match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
-                            Ok(0) | Err(_) => return,
-                            Ok(_) => {}
-                        }
-                    }
-                    Err(_) => return,
-                }
-            }
-            if mime_type == "image/png" {
-                let Some((label, data)) = image_entry(bytes) else {
-                    return;
-                };
-                let recorded = clipboard
-                    .locked()
-                    .record(label, CLIP_IMAGE, Some(data))
-                    .is_some();
-                if recorded {
-                    bell.ring_clients();
-                }
-                return;
-            }
-            let Ok(text) = String::from_utf8(bytes) else {
-                return;
-            };
-            if text.is_empty() {
-                return;
-            }
-            if mime_type == "text/uri-list"
-                && let Some((label, data)) = files_entry(&text)
-            {
-                let recorded = clipboard
-                    .locked()
-                    .record(label, CLIP_FILES, Some(data))
-                    .is_some();
-                if recorded {
-                    bell.ring_clients();
-                }
-                return;
-            }
-            let mut hub = clipboard.locked();
-            let arc: Arc<str> = Arc::from(text.as_str());
-            let still_current = hub
-                .selection
-                .as_ref()
-                .is_some_and(|s| s.client == client_id && s.source == source);
-            if still_current {
-                hub.last_captured = Some((client_id, source, Arc::clone(&arc)));
-            }
-            let recorded = hub.record_text(text).is_some();
-            drop(hub);
-            if recorded {
-                bell.ring_clients();
+            let mut next = Some(capture);
+            while let Some(capture) = next {
+                record_capture(capture, &slot.clipboard, &bell);
+                next = slot.next();
             }
         });
+    if spawned.is_err() {
+        hub.captures_running -= 1;
+    }
+}
+
+/// Reads one copied selection (at most 2 s) and records it.
+fn record_capture(capture: ClipboardCapture, clipboard: &Mutex<ClipboardHub>, bell: &Bell) {
+    let ClipboardCapture {
+        mut reader,
+        source: (client_id, source),
+        mime_type,
+    } = capture;
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let limit = if mime_type == "image/png" {
+        MAX_CLIPBOARD_IMAGE_BYTES
+    } else {
+        MAX_CLIPBOARD_ENTRY_BYTES
+    };
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len() + n > limit {
+                    return;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                let mut fds = [PollFd::readable(reader.as_fd())];
+                match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if mime_type == "image/png" {
+        let Some((label, data)) = image_entry(bytes) else {
+            return;
+        };
+        let recorded = clipboard
+            .locked()
+            .record(label, CLIP_IMAGE, Some(data))
+            .is_some();
+        if recorded {
+            bell.ring_clients();
+        }
+        return;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    if mime_type == "text/uri-list"
+        && let Some((label, data)) = files_entry(&text)
+    {
+        let recorded = clipboard
+            .locked()
+            .record(label, CLIP_FILES, Some(data))
+            .is_some();
+        if recorded {
+            bell.ring_clients();
+        }
+        return;
+    }
+    let mut hub = clipboard.locked();
+    let arc: Arc<str> = Arc::from(text.as_str());
+    let still_current = hub
+        .selection
+        .as_ref()
+        .is_some_and(|s| s.client == client_id && s.source == source);
+    if still_current {
+        hub.last_captured = Some((client_id, source, Arc::clone(&arc)));
+    }
+    let recorded = hub.record_text(text).is_some();
+    drop(hub);
+    if recorded {
+        bell.ring_clients();
+    }
 }
 
 pub(super) fn send_selection_offer(
@@ -732,6 +765,7 @@ pub(super) fn send_selection_offer(
             source_actions: 0,
             chosen_action: 0,
             dropped: false,
+            left: false,
             finished: false,
             compositor_text: selection.compositor_text,
             compositor_bytes: selection.compositor_bytes,
@@ -798,6 +832,14 @@ pub(super) fn send_pending_clipboard(
         .drain(..)
         .collect::<Vec<_>>();
     for event in events {
+        if let ClipboardEvent::DragMotion { x, y } = event {
+            // Behind: only the latest position matters.
+            context.held_input.drag = Some((x, y));
+            if connection.has_queued_output() {
+                continue;
+            }
+        }
+        send_held_drag_motion(connection, objects, context)?;
         match event {
             ClipboardEvent::Selection(selection) => {
                 send_selection_offer(connection, objects, context, selection)?;
@@ -807,7 +849,11 @@ pub(super) fn send_pending_clipboard(
                 mime_type,
                 fd,
             } => {
-                if matches!(objects.get(&source), Some(Object::DataSource { .. })) {
+                // A source that never reads loses new pastes instead of its
+                // connection.
+                if matches!(objects.get(&source), Some(Object::DataSource { .. }))
+                    && !connection.output_nearly_full()
+                {
                     connection.send_fd(
                         source,
                         1,
@@ -860,6 +906,7 @@ pub(super) fn send_pending_clipboard(
                             source_actions: source.actions,
                             chosen_action: 0,
                             dropped: false,
+                            left: false,
                             finished: false,
                             compositor_text: None,
                             compositor_bytes: None,
@@ -889,10 +936,10 @@ pub(super) fn send_pending_clipboard(
             }
             ClipboardEvent::DragLeave => {
                 for object in objects.values_mut() {
-                    if let Object::DataOffer { drag, finished, .. } = object
+                    if let Object::DataOffer { drag, left, .. } = object
                         && *drag
                     {
-                        *finished = true;
+                        *left = true;
                     }
                 }
                 if let Some(device) = objects.iter().find_map(|(id, object)| {
@@ -901,17 +948,8 @@ pub(super) fn send_pending_clipboard(
                     connection.send(device, 2, Arguments::new())?;
                 }
             }
-            ClipboardEvent::DragMotion { x, y } => {
-                if let Some(device) = objects.iter().find_map(|(id, object)| {
-                    matches!(object, Object::DataDevice { .. }).then_some(*id)
-                }) {
-                    connection.send(
-                        device,
-                        3,
-                        Arguments::new().uint(0).int(to_fixed(x)).int(to_fixed(y)),
-                    )?;
-                }
-            }
+            // Sent above.
+            ClipboardEvent::DragMotion { .. } => {}
             ClipboardEvent::DragDrop => {
                 if let Some(device) = objects.iter().find_map(|(id, object)| {
                     matches!(object, Object::DataDevice { .. }).then_some(*id)
@@ -927,17 +965,19 @@ pub(super) fn send_pending_clipboard(
                             accepted,
                             chosen_action,
                             dropped,
+                            left,
                             finished,
                             ..
                         } = object
                             && *drag
+                            && !*left
                             && !*finished
                         {
                             *dropped = true;
                             if *version < 3 {
                                 legacy_result = Some((*source_client, *source, accepted.is_some()));
                             } else if accepted.is_none() || *chosen_action == 0 {
-                                *finished = true;
+                                *left = true;
                                 rejected_v3 = Some((*source_client, *source));
                             }
                         }
@@ -945,11 +985,7 @@ pub(super) fn send_pending_clipboard(
                     if let Some((source_client, source)) = rejected_v3 {
                         {
                             let mut clipboard = context.clipboard.locked();
-                            clipboard
-                                .queues
-                                .entry(source_client)
-                                .or_default()
-                                .push_back(ClipboardEvent::Cancelled { source });
+                            clipboard.push(source_client, ClipboardEvent::Cancelled { source });
                             clipboard.drag = None;
                         }
                         context.bell.ring(source_client);
@@ -960,17 +996,9 @@ pub(super) fn send_pending_clipboard(
                         {
                             let mut clipboard = context.clipboard.locked();
                             if !accepted {
-                                clipboard
-                                    .queues
-                                    .entry(source_client)
-                                    .or_default()
-                                    .push_back(ClipboardEvent::Cancelled { source });
+                                clipboard.push(source_client, ClipboardEvent::Cancelled { source });
                             } else {
-                                clipboard
-                                    .queues
-                                    .entry(source_client)
-                                    .or_default()
-                                    .push_back(ClipboardEvent::Finished { source });
+                                clipboard.push(source_client, ClipboardEvent::Finished { source });
                             }
                             clipboard.drag = None;
                         }
@@ -1031,7 +1059,8 @@ pub(super) fn send_pending_clipboard(
                 if matches!(
                     objects.get(&source),
                     Some(Object::PrimarySelectionSource { .. })
-                ) {
+                ) && !connection.output_nearly_full()
+                {
                     connection.send_fd(
                         source,
                         0,
@@ -1041,6 +1070,31 @@ pub(super) fn send_pending_clipboard(
                 }
             }
         }
+    }
+    if !connection.has_queued_output() {
+        send_held_drag_motion(connection, objects, context)?;
+    }
+    Ok(())
+}
+
+/// Sends the drag position held back while the client did not read.
+fn send_held_drag_motion(
+    connection: &mut Connection,
+    objects: &HashMap<u32, Object>,
+    context: &mut ClientContext<'_>,
+) -> io::Result<()> {
+    let Some((x, y)) = context.held_input.drag.take() else {
+        return Ok(());
+    };
+    let device = objects
+        .iter()
+        .find_map(|(id, object)| matches!(object, Object::DataDevice { .. }).then_some(*id));
+    if let Some(device) = device {
+        connection.send(
+            device,
+            3,
+            Arguments::new().uint(0).int(to_fixed(x)).int(to_fixed(y)),
+        )?;
     }
     Ok(())
 }

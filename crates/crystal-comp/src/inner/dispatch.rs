@@ -1,12 +1,13 @@
 //! Wayland client request dispatch (core, xdg-shell, extensions, and dma-buf).
 
+use super::clipboard_send::{self, Payload};
 use super::{
-    Buffer, CaptureRequest, ClientContext, ClipboardEvent, DESKTOP_CLIENT, DmabufPlane,
-    DmabufSupport, DragDescriptor, DraggedToplevel, GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER,
-    GLOBAL_ALPHA_MODIFIER, GLOBAL_COLOR_MANAGER, GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE,
-    GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME,
-    GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER, GLOBAL_DECORATION_MANAGER,
-    GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
+    Buffer, CaptureRequest, ClientContext, ClipboardCapture, ClipboardEvent, DESKTOP_CLIENT,
+    DmabufPlane, DmabufSupport, DragDescriptor, DraggedToplevel, GLOBAL_A11Y_CONSUMER,
+    GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER, GLOBAL_COLOR_MANAGER, GLOBAL_COMPOSITOR,
+    GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL,
+    GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER,
+    GLOBAL_DECORATION_MANAGER, GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
     GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF, GLOBAL_LINUX_DRM_SYNCOBJ,
     GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION,
     GLOBAL_RELATIVE_POINTER, GLOBAL_SEAT, GLOBAL_SECURITY_CONTEXT, GLOBAL_SESSION_MANAGER,
@@ -2006,11 +2007,7 @@ pub(super) fn dispatch(
                 clipboard.devices.insert(context.client_id);
                 let selection = clipboard.selection.clone();
                 if focused {
-                    clipboard
-                        .queues
-                        .entry(context.client_id)
-                        .or_default()
-                        .push_back(ClipboardEvent::Selection(selection));
+                    clipboard.push(context.client_id, ClipboardEvent::Selection(selection));
                 }
             }
             _ => return Err(protocol_error("invalid data device manager opcode")),
@@ -2210,10 +2207,7 @@ pub(super) fn dispatch(
                         context
                             .clipboard
                             .locked()
-                            .queues
-                            .entry(context.client_id)
-                            .or_default()
-                            .push_back(ClipboardEvent::Cancelled { source });
+                            .push(context.client_id, ClipboardEvent::Cancelled { source });
                     }
                     return Ok(());
                 }
@@ -2240,42 +2234,39 @@ pub(super) fn dispatch(
                     })
                 {
                     let previous = previous.clone();
-                    clipboard
-                        .queues
-                        .entry(previous.client)
-                        .or_default()
-                        .push_back(ClipboardEvent::Cancelled {
+                    clipboard.push(
+                        previous.client,
+                        ClipboardEvent::Cancelled {
                             source: previous.source,
-                        });
+                        },
+                    );
                 }
                 clipboard.selection = selection.clone();
                 let peers = clipboard.devices.iter().copied().collect::<Vec<_>>();
                 for peer in peers {
-                    clipboard
-                        .queues
-                        .entry(peer)
-                        .or_default()
-                        .push_back(ClipboardEvent::Selection(selection.clone()));
+                    clipboard.push(peer, ClipboardEvent::Selection(selection.clone()));
                 }
                 if shell_ready
                     && let Some(mime_type) = capture_mime
                     && let Ok((reader, writer)) = crystal_sys::pipe::nonblocking_read_pipe()
                 {
-                    clipboard
-                        .queues
-                        .entry(context.client_id)
-                        .or_default()
-                        .push_back(ClipboardEvent::Send {
+                    clipboard.push(
+                        context.client_id,
+                        ClipboardEvent::Send {
                             source,
                             mime_type: mime_type.clone(),
                             fd: writer.into(),
-                        });
+                        },
+                    );
                     spawn_clipboard_capture(
-                        reader,
-                        (context.client_id, source),
-                        mime_type,
-                        Arc::clone(context.clipboard),
-                        Arc::clone(context.bell),
+                        &mut clipboard,
+                        ClipboardCapture {
+                            reader,
+                            source: (context.client_id, source),
+                            mime_type,
+                        },
+                        context.clipboard,
+                        context.bell,
                     );
                 }
             }
@@ -2299,10 +2290,14 @@ pub(super) fn dispatch(
             source_actions,
             chosen_action,
             dropped,
+            left,
             finished,
             compositor_text,
             compositor_bytes,
         } => match message.opcode {
+            // The drag left while these were on their way: nobody takes the
+            // answer any more. Its descriptor is closed.
+            0 | 1 | 3 | 4 if *left => {}
             0 => {
                 let mut reader = Reader::new(&message.body);
                 let _serial = reader.uint()?;
@@ -2316,16 +2311,13 @@ pub(super) fn dispatch(
                 }
                 *accepted = (!mime_type.is_empty()).then_some(mime_type.clone());
                 if *drag {
-                    context
-                        .clipboard
-                        .locked()
-                        .queues
-                        .entry(*source_client)
-                        .or_default()
-                        .push_back(ClipboardEvent::Target {
+                    context.clipboard.locked().push(
+                        *source_client,
+                        ClipboardEvent::Target {
                             source: *source,
                             mime_type: accepted.clone(),
-                        });
+                        },
+                    );
                 }
             }
             1 => {
@@ -2340,44 +2332,31 @@ pub(super) fn dispatch(
                     .fds
                     .pop()
                     .ok_or_else(|| protocol_error("data offer receive is missing fd"))?;
-                if let Some(bytes) = compositor_bytes.clone() {
-                    let _ = std::thread::Builder::new()
-                        .name("clipboard-send".into())
-                        .spawn(move || {
-                            use std::io::Write;
-                            let mut destination = File::from(fd);
-                            let _ = destination.write_all(&bytes);
-                        });
-                } else if let Some(text) = compositor_text.clone() {
-                    let _ = std::thread::Builder::new()
-                        .name("clipboard-send".into())
-                        .spawn(move || {
-                            use std::io::Write;
-                            let mut destination = File::from(fd);
-                            let _ = destination.write_all(text.as_bytes());
-                        });
+                let held = match (compositor_bytes.as_ref(), compositor_text.as_ref()) {
+                    (Some(bytes), _) => Some(Payload::Bytes(Arc::clone(bytes))),
+                    (None, Some(text)) => Some(Payload::Text(Arc::clone(text))),
+                    (None, None) => None,
+                };
+                if let Some(payload) = held {
+                    clipboard_send::send(context.clipboard, context.client_id, payload, fd);
                 } else if *source_client != 0 {
-                    context
-                        .clipboard
-                        .locked()
-                        .queues
-                        .entry(*source_client)
-                        .or_default()
-                        .push_back(ClipboardEvent::Send {
+                    context.clipboard.locked().push(
+                        *source_client,
+                        ClipboardEvent::Send {
                             source: *source,
                             mime_type,
                             fd,
-                        });
+                        },
+                    );
                 }
             }
             2 => {
-                if *drag && !*finished {
+                if *drag && !*left && !*finished {
                     let mut clipboard = context.clipboard.locked();
-                    clipboard
-                        .queues
-                        .entry(*source_client)
-                        .or_default()
-                        .push_back(ClipboardEvent::Cancelled { source: *source });
+                    clipboard.push(
+                        *source_client,
+                        ClipboardEvent::Cancelled { source: *source },
+                    );
                     clipboard.drag = None;
                 }
                 objects.remove(&message.sender_id);
@@ -2394,11 +2373,7 @@ pub(super) fn dispatch(
                 }
                 *finished = true;
                 let mut clipboard = context.clipboard.locked();
-                clipboard
-                    .queues
-                    .entry(*source_client)
-                    .or_default()
-                    .push_back(ClipboardEvent::Finished { source: *source });
+                clipboard.push(*source_client, ClipboardEvent::Finished { source: *source });
                 clipboard.drag = None;
             }
             4 => {
@@ -2423,16 +2398,13 @@ pub(super) fn dispatch(
                 if action != *chosen_action {
                     *chosen_action = action;
                     connection.send(message.sender_id, 2, Arguments::new().uint(action))?;
-                    context
-                        .clipboard
-                        .locked()
-                        .queues
-                        .entry(*source_client)
-                        .or_default()
-                        .push_back(ClipboardEvent::Action {
+                    context.clipboard.locked().push(
+                        *source_client,
+                        ClipboardEvent::Action {
                             source: *source,
                             action,
-                        });
+                        },
+                    );
                 }
             }
             _ => return Err(protocol_error("invalid data offer opcode")),
@@ -3359,11 +3331,10 @@ fn dispatch_extension(
             clipboard.primary_devices.insert(context.client_id);
             if focused && clipboard.primary_selection.is_some() {
                 let selection = clipboard.primary_selection.clone();
-                clipboard
-                    .queues
-                    .entry(context.client_id)
-                    .or_default()
-                    .push_back(ClipboardEvent::PrimarySelection(selection));
+                clipboard.push(
+                    context.client_id,
+                    ClipboardEvent::PrimarySelection(selection),
+                );
             }
         }
         (Some(Object::PrimarySelectionManager), 2) => {
@@ -3433,23 +3404,18 @@ fn dispatch_extension(
                 })
             {
                 let previous = previous.clone();
-                clipboard
-                    .queues
-                    .entry(previous.client)
-                    .or_default()
-                    .push_back(ClipboardEvent::PrimaryCancelled {
+                clipboard.push(
+                    previous.client,
+                    ClipboardEvent::PrimaryCancelled {
                         source: previous.source,
-                    });
+                    },
+                );
             }
             clipboard.primary_selection = selection.clone();
             if let Some(peer) = focused_client
                 && clipboard.primary_devices.contains(&peer)
             {
-                clipboard
-                    .queues
-                    .entry(peer)
-                    .or_default()
-                    .push_back(ClipboardEvent::PrimarySelection(selection.clone()));
+                clipboard.push(peer, ClipboardEvent::PrimarySelection(selection.clone()));
             }
         }
         (Some(Object::PrimarySelectionDevice), 1) => {
@@ -3480,15 +3446,14 @@ fn dispatch_extension(
                 && mime_types.iter().any(|existing| existing == &mime_type)
             {
                 let mut clipboard = context.clipboard.locked();
-                clipboard
-                    .queues
-                    .entry(*source_client)
-                    .or_default()
-                    .push_back(ClipboardEvent::PrimarySend {
+                clipboard.push(
+                    *source_client,
+                    ClipboardEvent::PrimarySend {
                         source: *source,
                         mime_type,
                         fd,
-                    });
+                    },
+                );
             }
         }
         (Some(Object::PrimarySelectionOffer { .. }), 1) => {

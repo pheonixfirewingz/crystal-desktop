@@ -3870,6 +3870,19 @@ pub trait Backend {
     }
     /// Turns the output off after `timeout` without input; `None` never.
     fn set_idle_blank(&mut self, _timeout: Option<Duration>) {}
+    /// Reports [`Self::take_idle_lock`] after `timeout` without input,
+    /// counted like [`Self::set_idle_blank`]; `None` never. Backends that
+    /// do not see the user's input (nested, headless) never report it.
+    fn set_idle_lock(&mut self, _timeout: Option<Duration>) {}
+    /// The idle lock delay passed since the last input (once per idle
+    /// period).
+    fn take_idle_lock(&mut self) -> bool {
+        false
+    }
+    /// The session just locked. A display that is off (blanked, another
+    /// VT) must not show its last frame again: it stays dark until the
+    /// next frame is drawn.
+    fn conceal(&mut self) {}
     /// Applies Night Light, the display's calibration, and HDR. Backends
     /// that cannot (nested, headless) ignore it: the host does its own.
     fn set_color(&mut self, _color: &OutputColor) {}

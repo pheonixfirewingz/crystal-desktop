@@ -72,7 +72,7 @@ impl Session {
     }
 }
 
-fn globals(client: &mut Connection) -> HashMap<String, u32> {
+pub(super) fn globals(client: &mut Connection) -> HashMap<String, u32> {
     client.send(1, 1, Arguments::new().new_id(2)).unwrap();
     client.send(1, 0, Arguments::new().new_id(3)).unwrap();
     let mut globals = HashMap::new();
@@ -90,7 +90,7 @@ fn globals(client: &mut Connection) -> HashMap<String, u32> {
     }
 }
 
-fn bind(
+pub(super) fn bind(
     client: &mut Connection,
     globals: &HashMap<String, u32>,
     interface: &str,

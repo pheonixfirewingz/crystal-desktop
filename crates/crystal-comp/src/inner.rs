@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 mod a11y_dispatch;
 mod buffer;
 mod clipboard;
+mod clipboard_send;
 mod color_management;
 mod commit;
 mod dispatch;
@@ -47,14 +48,15 @@ use self::dispatch::{
     dispatch, move_dragged_toplevel, send_pending_dmabuf_feedback, unmap_surface,
 };
 use self::input::{
-    anchor_subsurface, apply_home_gesture, begin_resize, close_panel, close_view, content_rect,
-    end_resize, follow_anchors, hit_menu, hit_surface, hit_window, hub_pointer_x, hub_pointer_y,
-    open_alt_tab, open_overview, open_switcher, phone_go_home, pointer_lock_allowed, queue_input,
-    refresh_resize_hover, refresh_views, release_stale_pointer_lock, resize_hit,
-    route_alt_tab_input, route_overview_input, route_switcher_input, send_resize_configure,
-    set_keyboard_focus, set_keyboard_grab, settle_resize, stack_keys, stacked_candidates,
-    sync_surfaces_into_wm, sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize,
-    toggle_start, update_pointer_focus,
+    abandon_gestures, anchor_subsurface, apply_home_gesture, begin_resize, close_panel, close_view,
+    content_rect, end_resize, follow_anchors, hit_menu, hit_surface, hit_window, hub_pointer_x,
+    hub_pointer_y, keyboard_target, lock_session, open_alt_tab, open_overview, open_switcher,
+    phone_go_home, pointer_lock_allowed, queue_input, refresh_resize_hover, refresh_views,
+    release_stale_pointer_lock, resize_hit, route_alt_tab_input, route_overview_input,
+    route_switcher_input, send_resize_configure, set_keyboard_focus, set_keyboard_grab,
+    settle_resize, stack_keys, stacked_candidates, sync_surfaces_into_wm,
+    sync_wm_to_surfaces_and_configure, takes_hit, toggle_floating_maximize, toggle_start,
+    track_held, unlock_session, update_pointer_focus,
 };
 
 use self::a11y_dispatch::{
@@ -64,10 +66,10 @@ use self::buffer::{
     MAX_DAMAGE_EXTENT, read_buffer_rows, read_trimmed, read_viewport_shm, read_whole, union_damage,
 };
 use self::clipboard::{
-    ClipboardEvent, ClipboardHub, DragDescriptor, DraggedToplevel, MAX_CLIPBOARD_WIRE_BYTES,
-    SelectionDescriptor, cancel_drag, is_terminal_app_id, may_set_selection, route_drag_motion,
-    send_pending_clipboard, send_primary_selection_offer, send_selection_offer,
-    spawn_clipboard_capture,
+    ClipboardCapture, ClipboardEvent, ClipboardHub, DragDescriptor, DraggedToplevel,
+    MAX_CLIPBOARD_WIRE_BYTES, SelectionDescriptor, cancel_drag, is_terminal_app_id,
+    may_set_selection, route_drag_motion, send_pending_clipboard, send_primary_selection_offer,
+    send_selection_offer, spawn_clipboard_capture,
 };
 use self::events::{
     integer_output_scale, send_capture_results, send_output, send_pending_input,
@@ -243,6 +245,10 @@ pub mod protocol {
     pub const SHELL_EVT_SHORTCUT_TRIGGERED: u16 = 11;
     pub const SHELL_EVT_SYSTEM_BELL: u16 = 12;
     pub const SHELL_EVT_WINDOW_FLAGS: u16 = 13;
+    /// Answers a `lock` request: 1 once the lock screen is on the display
+    /// (or the display is off and will show nothing else), 0 when the
+    /// session cannot lock (deterministic runs).
+    pub const SHELL_EVT_LOCK_SHOWN: u16 = 14;
 
     pub const PANEL_START: u32 = 0;
     pub const PANEL_START_SEARCH: u32 = 1;
@@ -307,6 +313,7 @@ pub mod protocol {
         (SHELL_EVT_SHORTCUT_TRIGGERED, "shortcut_triggered"),
         (SHELL_EVT_SYSTEM_BELL, "system_bell"),
         (SHELL_EVT_WINDOW_FLAGS, "window_flags"),
+        (SHELL_EVT_LOCK_SHOWN, "lock_shown"),
     ];
 
     pub const CRYSTAL_THEME_VERSION: u32 = 2;
@@ -353,6 +360,7 @@ struct Keymap {
 const DEFAULT_REPEAT: (i32, i32) = (25, 600);
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 enum RoutedInput {
     PointerEnter {
         surface: u32,
@@ -561,6 +569,17 @@ struct InputHub {
     shift_down: bool,
     ctrl_down: bool,
     alt_down: bool,
+    /// The lock screen has the keyboard and pointer: no client has either.
+    /// Focus changes meanwhile are stored and take effect at unlock.
+    session_locked: bool,
+    /// Keys and buttons physically down (one evdev number space), also
+    /// those pressed into the lock screen.
+    held_keys: HashSet<u32>,
+    /// Those that were down at unlock. Their press went elsewhere, so
+    /// nobody hears of their repeats and release.
+    stale_keys: HashSet<u32>,
+    /// Buttons whose press a client got and whose release it did not.
+    client_buttons: Vec<(u64, u32)>,
     pointer_x: f64,
     pointer_y: f64,
     /// The shell surface that takes the keyboard while a panel such as
@@ -642,6 +661,8 @@ struct InputHub {
     /// The latest `xdg_system_bell_v1.ring` `(client_id, surface_id or 0)`
     /// not yet sent to `crystal-shell`.
     system_bell: Option<(u64, u32)>,
+    /// The answer to the shell's last `lock` request, not yet sent.
+    lock_shown: Option<bool>,
     /// Bells also flash the screen (Refract › Accessibility).
     visual_bell: bool,
     /// A bell rang that the main loop has not flashed yet.
@@ -1529,6 +1550,11 @@ impl InnerServer {
     pub fn take_lock_info(&self) -> Option<(String, String)> {
         self.input.locked().lock_info.take()
     }
+    /// Answers the shell's `lock` request (`crystal_shell_v1.lock_shown`).
+    pub fn send_lock_shown(&self, shown: bool) {
+        self.input.locked().lock_shown = Some(shown);
+        self.bell.ring_clients();
+    }
     /// Hands a media key to the shell as if it was pressed (the lock
     /// screen's playback buttons, and media keys while locked).
     pub fn shell_media_key(&self, key: u32) {
@@ -2210,6 +2236,61 @@ impl InnerServer {
         hub.wm.workspace_occupancy().hash(&mut hasher);
         hasher.finish()
     }
+    /// The lock screen takes the keyboard and pointer, or gives them back.
+    /// Everything held is released first, as the releases go to the lock
+    /// screen; at unlock the modifiers are taken from what is held then.
+    pub fn set_session_locked(&self, locked: bool) {
+        let output = unpack_size(self.output_size.load(Ordering::Acquire));
+        let pointer = {
+            let mut surfaces = self.surfaces.locked();
+            let mut hub = self.input.locked();
+            if hub.session_locked == locked {
+                return;
+            }
+            if locked {
+                lock_session(&mut hub, &mut surfaces, output, Instant::now());
+                cancel_drag(&mut self.clipboard.locked());
+            } else {
+                unlock_session(&mut hub);
+            }
+            (hub.pointer_x, hub.pointer_y)
+        };
+        if !locked {
+            // Whatever is under the pointer gets it back.
+            self.route_input(InputEvent::PointerMotion {
+                x: pointer.0,
+                y: pointer.1,
+            });
+        }
+        self.bell.ring_clients();
+    }
+
+    /// Follows input that goes to the lock screen, so that unlocking knows
+    /// the pointer position, the modifiers, and what is held. Nothing
+    /// reaches a client.
+    pub fn track_locked_input(&self, event: InputEvent) {
+        let mut hub = self.input.locked();
+        track_held(&mut hub, event);
+        match event {
+            InputEvent::PointerMotion { x, y } => {
+                hub.pointer_x = x;
+                hub.pointer_y = y;
+            }
+            InputEvent::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+            } => {
+                hub.depressed_modifiers = depressed;
+                hub.latched_modifiers = latched;
+                hub.locked_modifiers = locked;
+                hub.current_group = group;
+            }
+            _ => {}
+        }
+    }
+
     fn route_input(&self, event: InputEvent) {
         let output = unpack_size(self.output_size.load(Ordering::Acquire));
         let now = Instant::now();
@@ -2219,6 +2300,9 @@ impl InnerServer {
         input_method::place_popups(&mut hub.ime, &mut surfaces, output, true);
         let reserved = (hub.reserved_top, hub.reserved_bottom);
         release_stale_pointer_lock(&mut hub);
+        if track_held(&mut hub, event) {
+            return;
+        }
         if let InputEvent::PointerDelta {
             dx,
             dy,
@@ -2660,28 +2744,22 @@ impl InnerServer {
                         let target = drag.target;
                         let source = drag.source.clone();
                         if let Some((client, _)) = target {
-                            clipboard
-                                .queues
-                                .entry(client)
-                                .or_default()
-                                .push_back(ClipboardEvent::DragDrop);
+                            clipboard.push(client, ClipboardEvent::DragDrop);
                         }
                         if let Some(source) = source {
-                            clipboard
-                                .queues
-                                .entry(source.client)
-                                .or_default()
-                                .push_back(ClipboardEvent::DropPerformed {
+                            clipboard.push(
+                                source.client,
+                                ClipboardEvent::DropPerformed {
                                     source: source.source,
-                                });
+                                },
+                            );
                             if target.is_none() {
-                                clipboard
-                                    .queues
-                                    .entry(source.client)
-                                    .or_default()
-                                    .push_back(ClipboardEvent::Cancelled {
+                                clipboard.push(
+                                    source.client,
+                                    ClipboardEvent::Cancelled {
                                         source: source.source,
-                                    });
+                                    },
+                                );
                                 clipboard.drag = None;
                             }
                         } else {
@@ -3490,17 +3568,7 @@ impl InnerServer {
                 }
             }
             InputEvent::Focus(false) => {
-                hub.dragging = None;
-                hub.swap_dragging = None;
-                end_resize(&mut hub);
-                hub.resize_hover = None;
-                hub.home_swipe = None;
-                hub.wm.set_phone_drag(None);
-                hub.super_down = false;
-                hub.shift_down = false;
-                hub.wm.set_snap_preview(None);
-                hub.snap_hover = None;
-                hub.snap_popup = None;
+                abandon_gestures(&mut hub);
                 set_keyboard_focus(&mut hub, None);
                 cancel_drag(&mut self.clipboard.locked());
             }
@@ -3650,6 +3718,9 @@ enum Object {
         source_actions: u32,
         chosen_action: u32,
         dropped: bool,
+        /// The drag moved off the surface: nobody wants the offer's answers.
+        left: bool,
+        /// The client finished the offer (or it was dropped without a taker).
         finished: bool,
         compositor_text: Option<Arc<str>>,
         compositor_bytes: Option<Arc<[u8]>>,
@@ -4197,8 +4268,10 @@ struct ClientContext<'a> {
     /// buffer space.
     surface_offsets: HashMap<u32, (i32, i32)>,
     /// Recycled previous SHM pixel buffer per surface for zero-allocation
-    /// partial-damage updates when uniquely owned.
-    spare_pixels: HashMap<u32, (Arc<[u32]>, DamageHistory)>,
+    /// partial-damage updates when uniquely owned. Only surfaces that keep
+    /// drawing have one.
+    spare_pixels: HashMap<u32, buffer::SparePixels>,
+    held_input: events::HeldInput,
     /// The surface under the pointer, for motion coordinates.
     pointer_surface: Option<u32>,
     /// `set_input_region` requests applied by the next commit, in buffer
@@ -4290,6 +4363,8 @@ fn serve_client_with_security(
     }
     stream.set_nonblocking(true)?;
     let mut connection = Connection::from_stream(stream)?;
+    // A client that is busy for a while gets its events when it reads again.
+    connection.queue_output();
     connection.mark_inner(client_id);
     connection.register_interface(1, "wl_display");
     let mut objects = HashMap::from([(1, Object::Display)]);
@@ -4333,6 +4408,7 @@ fn serve_client_with_security(
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
         spare_pixels: HashMap::new(),
+        held_input: events::HeldInput::default(),
         pointer_surface: None,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -4352,6 +4428,10 @@ fn serve_client_with_security(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         loop {
             waker.drain();
+            if let Err(error) = connection.flush() {
+                break Err(error);
+            }
+            buffer::drop_unused_spares(&mut context.spare_pixels, Instant::now());
             // A secret this client copied is withdrawn when its time is up.
             if context
                 .clipboard
@@ -4425,10 +4505,12 @@ fn serve_client_with_security(
                     continue;
                 }
             }
-            let mut fds = [
-                PollFd::readable(connection.as_fd()),
-                PollFd::readable(waker.as_fd()),
-            ];
+            let socket = if connection.has_queued_output() {
+                PollFd::readable_or_writable(connection.as_fd())
+            } else {
+                PollFd::readable(connection.as_fd())
+            };
+            let mut fds = [socket, PollFd::readable(waker.as_fd())];
             // Deadlines are real and exist only while needed: a consumer's
             // pending requests, the shell's reading-indicator latch, an app's
             // held (rate-limited) change, and a copied secret's expiry.
@@ -4466,6 +4548,8 @@ fn serve_client_with_security(
         }
     }))
     .unwrap_or_else(|_| Err(io::Error::other("client thread panicked")));
+    // The error that ended a busy client may still wait to be sent.
+    let _ = connection.flush();
     bell.unregister(client_id);
     {
         let wake = {
@@ -4492,6 +4576,9 @@ fn serve_client_with_security(
         for id in removed {
             hub.wm.remove_window(id, output, reserved, now);
         }
+        if client_id == SHELL_CLIENT {
+            forget_shell(&mut hub);
+        }
         if hub.keyboard_focus.is_some_and(|(c, _)| c == client_id) {
             let next = hub.wm.focused();
             set_keyboard_focus(&mut hub, next);
@@ -4507,12 +4594,10 @@ fn serve_client_with_security(
         }
         sync_wm_to_surfaces_and_configure(&mut hub, &mut surfaces);
         hub.client_pids.remove(&client_id);
-        if client_id == SHELL_CLIENT {
-            hub.shell_ready = false;
-        }
         if let Some(method) = input_method::client_gone(&mut hub, client_id) {
             bell.ring(method);
         }
+        forget_input(&mut hub, client_id);
     }
     let mut clipboard = clipboard.locked();
     clipboard.devices.remove(&client_id);
@@ -4525,15 +4610,81 @@ fn serve_client_with_security(
             || drag.target.is_some_and(|(target, _)| target == client_id)
     }) && let Some(source) = clipboard.drag.take().and_then(|drag| drag.source)
     {
-        clipboard
-            .queues
-            .entry(source.client)
-            .or_default()
-            .push_back(ClipboardEvent::Cancelled {
+        clipboard.push(
+            source.client,
+            ClipboardEvent::Cancelled {
                 source: source.source,
-            });
+            },
+        );
     }
     result
+}
+
+/// Drops what the departed shell owned in the input hub. An open panel is
+/// gone with it, so the keyboard goes back to the focused window, and
+/// nothing meant for this shell waits for the next one. The edges it
+/// reserved stay: the next shell takes them over, and giving them up would
+/// resize every window twice.
+fn forget_shell(hub: &mut InputHub) {
+    hub.shell_ready = false;
+    hub.active_panel = None;
+    set_keyboard_grab(hub, None);
+    hub.panel_requests.clear();
+    hub.window_menu_requests.clear();
+    hub.media_keys.clear();
+    hub.system_bell = None;
+    hub.lock_shown = None;
+    // The next shell registers its portal's shortcuts and inhibitors again.
+    hub.portal_inhibited = false;
+    hub.portal_shortcuts.clear();
+    hub.active_portal_shortcuts.clear();
+    hub.shortcut_events.clear();
+}
+
+/// Drops every reference to a departed client through which input would
+/// still be queued for it, then its queue.
+fn forget_input(hub: &mut InputHub, client_id: u64) {
+    let gone = |id: &Option<(u64, u32)>| id.is_some_and(|(client, _)| client == client_id);
+    if gone(&hub.keyboard_grab) {
+        set_keyboard_grab(hub, None);
+    }
+    if gone(&hub.pointer_focus) {
+        hub.pointer_focus = None;
+    }
+    if gone(&hub.swap_dragging) {
+        hub.swap_dragging = None;
+    }
+    if gone(&hub.view_focus) {
+        hub.view_focus = None;
+    }
+    if hub.dragging.is_some_and(|drag| drag.client == client_id) {
+        hub.dragging = None;
+    }
+    if hub.resizing.is_some_and(|drag| drag.client == client_id) {
+        hub.resizing = None;
+    }
+    if hub
+        .resize_anchor
+        .is_some_and(|anchor| anchor.client == client_id)
+    {
+        hub.resize_anchor = None;
+    }
+    if hub
+        .pressed_decoration
+        .is_some_and(|(client, _, _)| client == client_id)
+    {
+        hub.pressed_decoration = None;
+    }
+    // What is kept for its windows would otherwise stay for good.
+    hub.restore_positions.retain(|id, _| id.0 != client_id);
+    hub.rule_opacity.retain(|id, _| id.0 != client_id);
+    hub.window_tags.retain(|id, _| id.0 != client_id);
+    hub.session_bindings.retain(|id, _| id.0 != client_id);
+    hub.pending_session_restore
+        .retain(|id, _| id.0 != client_id);
+    hub.client_buttons
+        .retain(|&(client, _)| client != client_id);
+    hub.queues.remove(&client_id);
 }
 
 /// The client holds frame callbacks, presentation feedback, or dma-bufs the
@@ -4816,6 +4967,8 @@ fn peer_shutdown(error: &io::Error) -> bool {
 #[cfg(test)]
 mod a11y_tests;
 
+#[cfg(test)]
+mod client_tests;
 #[cfg(test)]
 mod input_method_tests;
 

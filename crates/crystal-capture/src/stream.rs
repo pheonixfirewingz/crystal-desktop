@@ -7,7 +7,8 @@
 //! the last one is sent instead. Nothing runs once the stream stops.
 
 use crate::grab::Grabber;
-use crystal_sys::fd::AsFd;
+use crystal_sys::fd::{AsFd, BorrowedFd};
+use crystal_sys::poll::PollFd;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,10 +19,10 @@ use std::time::{Duration, Instant};
 
 /// Frames per second shared and recorded.
 pub const RATE: u32 = 15;
-/// Bounded wait for the pump thread to close stdin before killing a stalled pipeline.
-const PUMP_STOP_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bounded wait for GStreamer to finalize a recording after stdin closes.
-const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a recording may make no progress (its file not growing) while it
+/// is finished before its encoder counts as stuck and is killed. A busy
+/// machine gets as long as it needs: only a kill loses the recording.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// GStreamer, from root-owned system directories only.
 pub fn gst() -> Option<PathBuf> {
@@ -150,6 +151,8 @@ pub struct Stream {
     /// Rung by the pump when it stops (asked to, or the screen or the
     /// encoder went away).
     pub ended: Arc<crystal_sys::poll::Waker>,
+    /// The file a recording is written to.
+    output: Option<PathBuf>,
     reaped: bool,
 }
 
@@ -219,31 +222,22 @@ impl Stream {
             pump: Some(pump),
             stop,
             ended,
+            output: match sink {
+                Sink::PipeWire(_) => None,
+                Sink::File(path, _) => Some(path.to_path_buf()),
+            },
             reaped: false,
         })
     }
 
-    /// Stops the pump and waits boundedly for GStreamer to finish (a recording
-    /// is closed properly), falling back to killing it if the pipeline stalls.
-    /// Returns whether GStreamer exited cleanly.
+    /// Stops the pump and waits for GStreamer to finish, so a recording is
+    /// closed properly. GStreamer is killed only when it makes no progress
+    /// for [`STALL_TIMEOUT`]. Returns whether it exited cleanly.
     pub fn stop(mut self) -> io::Result<bool> {
         self.stop.store(true, Ordering::Relaxed);
-        // Wait boundedly for the pump to finish its current write and drop stdin.
-        let pump_deadline = Instant::now() + PUMP_STOP_TIMEOUT;
-        let mut pump_done = false;
-        while !pump_done {
-            let remaining = pump_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let mut fds = [crystal_sys::poll::PollFd::readable(self.ended.as_fd())];
-            match crystal_sys::poll::wait(&mut fds, Some(remaining)) {
-                Ok(_) if fds[0].is_ready() => pump_done = true,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-        if !pump_done {
+        // The pump finishes its current write and closes GStreamer's input.
+        let pumped = wait_while_growing(self.ended.as_fd(), self.output.as_deref(), STALL_TIMEOUT);
+        if !matches!(pumped, Ok(true)) {
             self.kill_and_reap();
             return Ok(false);
         }
@@ -251,27 +245,16 @@ impl Stream {
             // A panicked pump has dropped stdin all the same.
             let _ = pump.join();
         }
-        let Ok(exit) = crystal_sys::process::exit_notifier(&self.child) else {
+        let finished = crystal_sys::process::exit_notifier(&self.child).and_then(|exit| {
+            wait_while_growing(exit.as_fd(), self.output.as_deref(), STALL_TIMEOUT)
+        });
+        if !matches!(finished, Ok(true)) {
             self.kill_and_reap();
             return Ok(false);
-        };
-        let finish_deadline = Instant::now() + FINISH_TIMEOUT;
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                self.reaped = true;
-                return Ok(status.success());
-            }
-            let remaining = finish_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.kill_and_reap();
-                return Ok(false);
-            }
-            let mut fds = [crystal_sys::poll::PollFd::readable(exit.as_fd())];
-            if crystal_sys::poll::wait(&mut fds, Some(remaining)).is_err() {
-                self.kill_and_reap();
-                return Ok(false);
-            }
         }
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status.success())
     }
 
     /// Stops the pump, kills GStreamer immediately, and reaps it. Used for
@@ -295,6 +278,40 @@ impl Stream {
     }
 }
 
+/// Blocks until `fd` is readable (`true`), or until `output` did not grow
+/// for `stall` (`false`).
+fn wait_while_growing(
+    fd: BorrowedFd<'_>,
+    output: Option<&Path>,
+    stall: Duration,
+) -> io::Result<bool> {
+    let size = || {
+        output
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |file| file.len())
+    };
+    let mut seen = size();
+    let mut deadline = Instant::now() + stall;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mut fds = [PollFd::readable(fd)];
+        crystal_sys::poll::wait(&mut fds, Some(remaining))?;
+        if fds[0].is_ready() {
+            return Ok(true);
+        }
+        if Instant::now() < deadline {
+            // A signal interrupted the wait.
+            continue;
+        }
+        let now = size();
+        if now == seen {
+            return Ok(false);
+        }
+        seen = now;
+        deadline = Instant::now() + stall;
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         if !self.reaped || self.pump.is_some() {
@@ -315,6 +332,32 @@ mod tests {
         let args = pipeline_args(64, 32, &Sink::File(Path::new("/tmp/r.webm"), &ENCODERS[0]));
         assert!(args.iter().any(|a| a == "location=/tmp/r.webm"));
         assert!(args.iter().any(|a| a == "webmmux"));
+    }
+
+    /// Runs `script` (its argument is an output file) and waits for it like a
+    /// recording's encoder, with a short stall limit.
+    fn finish(name: &str, script: &str) -> bool {
+        let output = std::env::temp_dir().join(format!("crystal-{name}-{}", std::process::id()));
+        let mut child = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(&output)
+            .spawn()
+            .unwrap();
+        let exit = crystal_sys::process::exit_notifier(&child).unwrap();
+        let finished =
+            wait_while_growing(exit.as_fd(), Some(&output), Duration::from_millis(700)).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&output);
+        finished
+    }
+
+    #[test]
+    fn a_slow_encoder_may_finish_but_a_stuck_one_is_given_up() {
+        // Twice the stall limit in all, but the file keeps growing.
+        let slow = "for i in 1 2 3 4 5 6 7; do echo x >>\"$1\"; sleep 0.2; done";
+        assert!(finish("slow-encoder", slow));
+        assert!(!finish("stuck-encoder", "echo x >\"$1\"; exec sleep 30"));
     }
 
     /// Needs a running PipeWire and GStreamer: the node a share hands to

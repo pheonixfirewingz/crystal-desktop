@@ -18,7 +18,8 @@
 
 use super::{
     Arguments, ClientContext, Connection, InputHub, Keymap, Message, Object, Reader, RoutedInput,
-    SurfaceRole, SurfaceSnapshot, ensure_new_id, next_serial, protocol_error, queue_input,
+    SurfaceRole, SurfaceSnapshot, ensure_new_id, keyboard_target, next_serial, protocol_error,
+    queue_input,
 };
 use crate::sync::Locked;
 use crystal_renderer::Rect;
@@ -263,7 +264,7 @@ impl ImeHub {
 /// Deactivates the text input that lost the keyboard. Call after every
 /// keyboard focus or grab change.
 pub(super) fn sync_focus(hub: &mut InputHub) {
-    let focus = hub.keyboard_grab.or(hub.keyboard_focus);
+    let focus = keyboard_target(hub);
     if hub
         .ime
         .active
@@ -293,6 +294,17 @@ pub(super) fn grab_key(hub: &mut InputHub, key: u32, pressed: bool) -> bool {
     }
     ime.queue_method(MethodEvent::Key { key, pressed });
     true
+}
+
+/// Releases the keys the grab holds: their releases go to the lock screen.
+pub(super) fn release_grabbed_keys(hub: &mut InputHub) {
+    for key in std::mem::take(&mut hub.ime.grabbed_keys) {
+        let release = MethodEvent::Key {
+            key,
+            pressed: false,
+        };
+        hub.ime.queue_method(release);
+    }
 }
 
 /// Mirrors modifier changes to the grab (the app gets them as well).
@@ -464,8 +476,7 @@ pub(super) fn dispatch(
             }
             let focused = {
                 let hub = context.input.locked();
-                hub.keyboard_grab
-                    .or(hub.keyboard_focus)
+                keyboard_target(&hub)
                     .filter(|(c, _)| *c == context.client_id)
                     .map(|(_, s)| s)
             };
@@ -754,7 +765,7 @@ pub(super) fn dispatch(
             };
             let target = {
                 let mut hub = context.input.locked();
-                let target = hub.keyboard_grab.or(hub.keyboard_focus);
+                let target = keyboard_target(&hub);
                 if let Some((client, _)) = target {
                     queue_input(&mut hub, client, event);
                 }
@@ -850,7 +861,7 @@ fn commit_text_input(objects: &mut HashMap<u32, Object>, id: u32, context: &Clie
     let output = super::unpack_size(context.output_size.load(Ordering::Acquire));
     let mut surfaces = context.shared.locked();
     let mut hub = context.input.locked();
-    let focused = hub.keyboard_grab.or(hub.keyboard_focus);
+    let focused = keyboard_target(&hub);
     let serves = enabled && focus.is_some_and(|surface| focused == Some((client, surface)));
     let was_active = hub
         .ime

@@ -1167,18 +1167,135 @@ pub(super) fn close_panel(hub: &mut InputHub) {
     set_keyboard_grab(hub, None);
 }
 
+/// Keys and buttons remembered as held. More than anyone presses at once.
+const MAX_HELD_KEYS: usize = 64;
+
+/// Follows which keys and buttons are down. Answers whether `event` belongs
+/// to a press the lock screen got, so nobody else may see it.
+pub(super) fn track_held(hub: &mut InputHub, event: InputEvent) -> bool {
+    let (code, pressed) = match event {
+        InputEvent::Key { key, pressed } => (key, pressed),
+        InputEvent::PointerButton { button, pressed } => (button, pressed),
+        InputEvent::Focus(false) => {
+            // The host of a nested session reports no releases from here on.
+            hub.held_keys.clear();
+            hub.stale_keys.clear();
+            return false;
+        }
+        _ => return false,
+    };
+    if pressed {
+        if hub.held_keys.len() < MAX_HELD_KEYS {
+            hub.held_keys.insert(code);
+        }
+        return hub.stale_keys.contains(&code);
+    }
+    hub.held_keys.remove(&code);
+    let stale = hub.stale_keys.remove(&code);
+    if stale {
+        modifiers_from_held(hub);
+    }
+    stale
+}
+
+/// Sets the shortcut modifiers from the keys that are down.
+fn modifiers_from_held(hub: &mut InputHub) {
+    let down = |keys: &[u32]| keys.iter().any(|key| hub.held_keys.contains(key));
+    let right_alt = down(&[100]);
+    let (shift, ctrl) = (down(&[42, 54]), down(&[29, 97]));
+    let alt = down(&[56]) || (right_alt && hub.right_alt_plain);
+    let super_down = down(&[125, 126]) || (right_alt && !hub.right_alt_plain);
+    hub.shift_down = shift;
+    hub.ctrl_down = ctrl;
+    hub.alt_down = alt;
+    hub.super_down = super_down;
+}
+
+/// Ends every drag, swipe, and resize and forgets the modifiers: their
+/// releases will not arrive here.
+pub(super) fn abandon_gestures(hub: &mut InputHub) {
+    hub.dragging = None;
+    hub.swap_dragging = None;
+    hub.pressed_decoration = None;
+    end_resize(hub);
+    hub.resize_hover = None;
+    hub.home_swipe = None;
+    hub.wm.set_phone_drag(None);
+    hub.super_down = false;
+    hub.super_tap = false;
+    hub.shift_down = false;
+    hub.ctrl_down = false;
+    hub.alt_down = false;
+    hub.wm.set_snap_preview(None);
+    hub.snap_hover = None;
+    hub.snap_popup = None;
+}
+
+/// Takes the keyboard and pointer from every client and view for the lock
+/// screen, releasing all they hold.
+pub(super) fn lock_session(
+    hub: &mut InputHub,
+    surfaces: &mut Vec<SurfaceSnapshot>,
+    output: (u32, u32),
+    now: Instant,
+) {
+    for (client, button) in std::mem::take(&mut hub.client_buttons) {
+        let release = RoutedInput::PointerButton {
+            button,
+            pressed: false,
+        };
+        queue_input(hub, client, release);
+    }
+    update_pointer_focus(hub, None);
+    if let Some((client, surface)) = keyboard_target(hub) {
+        queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
+    }
+    hub.session_locked = true;
+    input_method::release_grabbed_keys(hub);
+    input_method::sync_focus(hub);
+    release_stale_pointer_lock(hub);
+    abandon_gestures(hub);
+    hub.reader_keys.clear();
+    for id in std::mem::take(&mut hub.active_portal_shortcuts) {
+        hub.shortcut_events.push_back((id, 0));
+    }
+    if hub.alt_tab.is_some() || hub.overview.is_some() {
+        close_view(hub, surfaces, None, output, now);
+    }
+}
+
+/// Gives the keyboard back after [`lock_session`].
+pub(super) fn unlock_session(hub: &mut InputHub) {
+    hub.session_locked = false;
+    hub.stale_keys.clone_from(&hub.held_keys);
+    modifiers_from_held(hub);
+    // A pointer that rests in a hot corner did not enter it just now.
+    hub.hot_corner_armed = [false; 4];
+    if let Some(target) = keyboard_target(hub) {
+        enter_keyboard(hub, target);
+    }
+}
+
+/// The surface that has the keyboard: an open shell panel's, or the focused
+/// window. None while the session is locked.
+pub(super) fn keyboard_target(hub: &InputHub) -> Option<(u64, u32)> {
+    if hub.session_locked {
+        return None;
+    }
+    hub.keyboard_grab.or(hub.keyboard_focus)
+}
+
 /// Moves the keyboard to a shell surface (`Some`) or back to the focused
 /// window (`None`), sending leave and enter events on both sides.
 pub(super) fn set_keyboard_grab(hub: &mut InputHub, grab: Option<(u64, u32)>) {
     if grab == hub.keyboard_grab {
         return;
     }
-    let previous = hub.keyboard_grab.or(hub.keyboard_focus);
-    if let Some((client, surface)) = previous {
+    if let Some((client, surface)) = keyboard_target(hub) {
         queue_input(hub, client, RoutedInput::KeyboardLeave { surface });
     }
     hub.keyboard_grab = grab;
-    if let Some(target) = grab.or(hub.keyboard_focus) {
+    if let Some(target) = keyboard_target(hub) {
         enter_keyboard(hub, target);
     }
     input_method::sync_focus(hub);
@@ -1214,7 +1331,8 @@ pub(super) fn update_pointer_focus(hub: &mut InputHub, hit: Option<(u64, u32, f6
 /// Whether `client` may hold the pointer locked or confined: it has the
 /// keyboard and no shell panel, switcher, or overview is open.
 pub(super) fn pointer_lock_allowed(hub: &InputHub, client: u64) -> bool {
-    hub.keyboard_focus.is_some_and(|(focus, _)| focus == client)
+    !hub.session_locked
+        && hub.keyboard_focus.is_some_and(|(focus, _)| focus == client)
         && hub.active_panel.is_none()
         && hub.switcher.is_none()
         && hub.alt_tab.is_none()
@@ -1237,8 +1355,9 @@ pub(super) fn set_keyboard_focus(hub: &mut InputHub, focus: Option<(u64, u32)>) 
     if focus == hub.keyboard_focus {
         return;
     }
-    if hub.keyboard_grab.is_some() {
-        // The shell holds the keyboard; the window gets it back on release.
+    if hub.keyboard_grab.is_some() || hub.session_locked {
+        // The shell or the lock screen holds the keyboard; the window gets
+        // it when that ends.
         hub.keyboard_focus = focus;
         input_method::sync_focus(hub);
         return;
@@ -1276,5 +1395,11 @@ pub(super) fn hub_pointer_y(hub: &InputHub) -> f64 {
 }
 
 pub(super) fn queue_input(hub: &mut InputHub, client: u64, event: RoutedInput) {
+    if let RoutedInput::PointerButton { button, pressed } = event {
+        hub.client_buttons.retain(|&held| held != (client, button));
+        if pressed {
+            hub.client_buttons.push((client, button));
+        }
+    }
     hub.queues.entry(client).or_default().push_back(event);
 }

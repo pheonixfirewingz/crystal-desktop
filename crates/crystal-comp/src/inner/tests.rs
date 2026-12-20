@@ -83,6 +83,22 @@ fn desktop_layer_keeps_only_its_drawn_part() {
     assert_eq!((&*empty, bounds), (&[0u32][..], rect(0, 0, 1, 1)));
 }
 
+/// A buffer drawn on the GPU leaves no pixels behind. A window that then
+/// commits shared memory of the same size is read whole, whatever it damaged.
+#[test]
+fn shared_memory_after_a_dma_buf_is_read_whole() {
+    let full = rect(0, 0, 40, 30);
+    let shape = (40, (0, 0));
+    let (pixels, history, spare) = read_whole(None, shape, full, None, None, None).unwrap();
+    assert!(pixels.is_empty());
+    let buffer = trim_buffer(&[(0, 0), (39, 29)]);
+    let previous = Some((pixels, history));
+    let damage = Some(rect(5, 5, 2, 2));
+    let (pixels, ..) = read_whole(Some(&buffer), shape, full, damage, previous, spare).unwrap();
+    assert_eq!(pixels.len(), 40 * 30);
+    assert_eq!((pixels[0], pixels[1], pixels[40 * 30 - 1]), (1, 0, 1200));
+}
+
 #[test]
 fn shm_buffer_width_cannot_wrap_past_the_stride_check() {
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
@@ -1496,6 +1512,7 @@ fn drag_leave_resets_target_mime_and_action_feedback() {
             target: None,
             dropped: false,
         }),
+        queues: HashMap::from([91, 92].map(|client| (client, VecDeque::new()))),
         ..ClipboardHub::default()
     };
     route_drag_motion(&mut clipboard, Some((92, 17, 4.0, 6.0)));
@@ -1629,6 +1646,7 @@ fn output_resize_reconfigures_bound_output_and_maximized_toplevel() {
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
         spare_pixels: HashMap::new(),
+        held_input: Default::default(),
         pointer_surface: None,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -2494,7 +2512,7 @@ fn only_content_requests_skip_waking_peers() {
     }
 }
 
-fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
+pub(super) fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
     InnerServer {
         bell: Arc::default(),
         stop_waker: Arc::new(Waker::new().unwrap()),
@@ -2519,7 +2537,12 @@ fn test_server(surfaces: Vec<SurfaceSnapshot>) -> InnerServer {
     }
 }
 
-fn shell_surface(id: u32, kind: SurfaceKind, rect: Rect, pixels: Vec<u32>) -> SurfaceSnapshot {
+pub(super) fn shell_surface(
+    id: u32,
+    kind: SurfaceKind,
+    rect: Rect,
+    pixels: Vec<u32>,
+) -> SurfaceSnapshot {
     SurfaceSnapshot {
         client_id: SHELL_CLIENT,
         surface_id: id,
@@ -5024,7 +5047,10 @@ fn secret_selections_expire_and_never_outlive_their_source() {
         compositor_bytes: None,
     };
     let now = Instant::now();
-    let mut hub = ClipboardHub::default();
+    let mut hub = ClipboardHub {
+        queues: HashMap::from([1, 2].map(|client| (client, VecDeque::new()))),
+        ..ClipboardHub::default()
+    };
     hub.devices.insert(2);
     hub.selection = Some(secret.clone());
     hub.secret = Some((1, 7, now + SECRET_CLIPBOARD_LIFETIME));
@@ -5167,6 +5193,7 @@ fn keyboard_enter_resends_active_clipboard_selection_before_enter() {
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
         spare_pixels: HashMap::new(),
+        held_input: Default::default(),
         pointer_surface: None,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -5261,6 +5288,7 @@ fn every_bound_pointer_gets_button_events_with_one_serial() {
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
         spare_pixels: HashMap::new(),
+        held_input: Default::default(),
         pointer_surface: None,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -6276,6 +6304,7 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
         window_geometry: HashMap::new(),
         surface_offsets: HashMap::new(),
         spare_pixels: HashMap::new(),
+        held_input: Default::default(),
         pointer_surface: None,
         pending_input_regions: HashMap::new(),
         input_regions: HashMap::new(),
@@ -6352,4 +6381,72 @@ fn poisoned_locks_from_a_panicked_client_do_not_stop_the_compositor() {
 
     drop(client);
     let _ = thread.join();
+}
+
+/// While slow apps hold every capture slot, the newest copy waits and is
+/// recorded once a slot frees; only older waiting copies are dropped.
+#[test]
+fn the_newest_copy_is_recorded_though_every_capture_slot_is_busy() {
+    use super::clipboard::ClipboardCapture;
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    let bell = Arc::new(Bell::with_compositor().unwrap());
+    let copy = |source: u32| {
+        let (reader, writer) = crystal_sys::pipe::nonblocking_read_pipe().unwrap();
+        spawn_clipboard_capture(
+            &mut clipboard.locked(),
+            ClipboardCapture {
+                reader,
+                source: (1, source),
+                mime_type: "text/plain".into(),
+            },
+            &clipboard,
+            &bell,
+        );
+        writer
+    };
+    let slow = [copy(1), copy(2)];
+    let _ = copy(3).write_all(b"older");
+    let mut newest = copy(4);
+    newest.write_all(b"newest").unwrap();
+    drop(newest);
+    assert!(clipboard.locked().history.is_empty());
+    assert_eq!(clipboard.locked().captures_running, 2);
+    drop(slow);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while clipboard.locked().captures_running > 0 {
+        assert!(Instant::now() < deadline, "captures never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hub = clipboard.locked();
+    let texts: Vec<&str> = hub
+        .history
+        .iter()
+        .map(|entry| entry.text.as_ref())
+        .collect();
+    assert_eq!(texts, ["newest"]);
+}
+
+#[test]
+fn only_steadily_drawing_surfaces_keep_spare_pixels() {
+    use super::buffer::{SparePixels, drop_unused_spares};
+    let frame = || Some((Arc::from([1u32, 2]), DamageHistory::default()));
+    let start = Instant::now();
+    // One commit, or one long after the last, leaves nothing behind.
+    let (_, spare) = SparePixels::after_commit(None, frame(), start).into_parts();
+    assert!(spare.is_none());
+    let later = start + Duration::from_secs(60);
+    let (_, spare) = SparePixels::after_commit(Some(start), frame(), later).into_parts();
+    assert!(spare.is_none());
+    // A blinking cursor keeps its spare until it stops.
+    let blink = start + Duration::from_millis(500);
+    let mut spares = HashMap::from([(1, SparePixels::after_commit(Some(start), frame(), blink))]);
+    drop_unused_spares(&mut spares, blink + Duration::from_millis(500));
+    assert!(
+        spares
+            .remove(&1)
+            .is_some_and(|s| s.into_parts().1.is_some())
+    );
+    let mut spares = HashMap::from([(1, SparePixels::after_commit(Some(start), frame(), blink))]);
+    drop_unused_spares(&mut spares, later);
+    assert!(spares.is_empty());
 }

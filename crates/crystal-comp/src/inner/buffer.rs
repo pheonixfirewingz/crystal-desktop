@@ -4,8 +4,10 @@ use super::Buffer;
 use crate::desktop::DamageHistory;
 use crystal_renderer::Rect;
 use crystal_sys::fs::FileExt;
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Damage coordinates beyond any supported buffer are clamped here.
 pub(super) const MAX_DAMAGE_EXTENT: i32 = 16_384;
@@ -53,6 +55,44 @@ pub(super) fn read_buffer_rows(
 /// A committed SHM pixel buffer paired with its damage history.
 pub(super) type PixelFrame = (Arc<[u32]>, DamageHistory);
 
+/// How long after a commit a surface still counts as drawing steadily: longer
+/// than a blinking cursor or a seconds clock pauses.
+const SPARE_LIFETIME: Duration = Duration::from_secs(3);
+
+/// A surface's recycled pixels, kept only while it draws steadily: that saves
+/// an allocation and a full copy per frame, but is a second full-size buffer
+/// per window.
+pub(super) struct SparePixels {
+    last_commit: Instant,
+    frame: Option<PixelFrame>,
+}
+
+impl SparePixels {
+    /// The entry after a commit at `now`: `frame` is kept only if the surface
+    /// also committed shortly before (`previous`).
+    pub(super) fn after_commit(
+        previous: Option<Instant>,
+        frame: Option<PixelFrame>,
+        now: Instant,
+    ) -> Self {
+        let steady = previous.is_some_and(|at| now.duration_since(at) <= SPARE_LIFETIME);
+        Self {
+            last_commit: now,
+            frame: frame.filter(|_| steady),
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Instant, Option<PixelFrame>) {
+        (self.last_commit, self.frame)
+    }
+}
+
+/// Frees the spare pixels of surfaces that stopped drawing. Runs whenever the
+/// client's thread is awake anyway: an idle desktop gets no wakeup for it.
+pub(super) fn drop_unused_spares(spares: &mut HashMap<u32, SparePixels>, now: Instant) {
+    spares.retain(|_, spare| now.duration_since(spare.last_commit) <= SPARE_LIFETIME);
+}
+
 /// Pixels, damage history, and optional recycled spare buffer of a committed
 /// buffer kept whole: `full` is the cropped buffer. Without `shm` (a dma-buf)
 /// only the damage is kept.
@@ -66,6 +106,8 @@ pub(super) fn read_whole(
 ) -> io::Result<(Arc<[u32]>, DamageHistory, Option<PixelFrame>)> {
     let (width, height) = (full.width, full.height);
     let len = width as usize * height as usize;
+    // A dma-buf commit left no pixels to copy from.
+    let previous = previous.filter(|(pixels, _)| shm.is_none() || pixels.len() == len);
     Ok(match (shm, previous, damaged) {
         // The GPU renderer reads a dma-buf itself; only the damage is kept.
         (None, previous, damaged) => {

@@ -2261,7 +2261,9 @@ impl Frame {
             self.staging_used = end;
             return Ok(offset);
         }
-        let size = bytes
+        // Room for everything staged so far, though this buffer only holds
+        // `bytes`: the next frame with the same uploads then fits in one.
+        let size = end
             .checked_next_power_of_two()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vulkan: staging overflow"))?
             .max(1 << 20);
@@ -3006,8 +3008,8 @@ mod tests {
                 .is_err()
         );
 
-        // Two 768 KiB uploads in one frame: the second triggers staging
-        // reallocation and should allocate 1 MiB (not 2 MiB) starting at 0.
+        // Two 768 KiB uploads in one frame: the second triggers a staging
+        // reallocation with room for both.
         let first = vec![0xff11_2233u32; 512 * 384];
         let second = vec![0xff44_5566u32; 512 * 384];
         let image2 = device.create_image(512, 384, Format::Argb8888).unwrap();
@@ -3018,11 +3020,31 @@ mod tests {
                 .staging
                 .as_ref()
                 .map(|s| s.size),
-            Some(1 << 20)
+            Some(2 << 20)
         );
         drop(frame.submit().unwrap());
         assert_eq!(device.read_pixels(&image).unwrap(), first);
         assert_eq!(device.read_pixels(&image2).unwrap(), second);
+
+        // Once each slot has grown, the same uploads reallocate nothing.
+        let staging = |slot: usize| {
+            device.inner.slots.borrow()[slot]
+                .staging
+                .as_ref()
+                .map(|s| s.buffer)
+        };
+        for round in 0..3 {
+            for _ in 0..SLOTS {
+                let mut frame = device.begin_frame().unwrap();
+                let before = staging(frame.slot);
+                frame.upload(&image, 0, 0, 512, 384, &first, 512).unwrap();
+                frame.upload(&image2, 0, 0, 512, 384, &second, 512).unwrap();
+                if round > 0 {
+                    assert_eq!(staging(frame.slot), before);
+                }
+                drop(frame.submit().unwrap());
+            }
+        }
     }
 }
 

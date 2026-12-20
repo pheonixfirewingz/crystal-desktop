@@ -79,6 +79,29 @@ pub fn screen_off(choice: &str) -> Option<Duration> {
     Some(Duration::from_secs(minutes * 60))
 }
 
+/// Refract › Privacy & Security › Screen lock, stored as `screen_lock`.
+pub const SCREEN_LOCK_CHOICES: [&str; 4] = [
+    "After 1 minute",
+    "After 5 minutes",
+    "After 15 minutes",
+    "Never",
+];
+/// The `screen_lock` choice when none is saved.
+pub const SCREEN_LOCK_DEFAULT: &str = "After 5 minutes";
+
+/// Idle time before the session locks for the `screen_lock` choice;
+/// `None` for Never. Unknown values keep the default, so a damaged file
+/// never turns locking off.
+pub fn screen_lock(choice: &str) -> Option<Duration> {
+    let minutes = match choice {
+        "Never" => return None,
+        "After 1 minute" => 1,
+        "After 15 minutes" => 15,
+        _ => 5,
+    };
+    Some(Duration::from_secs(minutes * 60))
+}
+
 /// Refract › Accessibility choices for slow and bounce keys.
 pub const KEY_DELAY_CHOICES: [&str; 5] = [
     "Off",
@@ -171,6 +194,17 @@ pub fn pointer_size(choice: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_lock_choices_map_to_delays() {
+        let minutes = |choice| screen_lock(choice).map(|delay| delay.as_secs() / 60);
+        assert_eq!(
+            SCREEN_LOCK_CHOICES.map(minutes),
+            [Some(1), Some(5), Some(15), None]
+        );
+        assert_eq!(minutes(SCREEN_LOCK_DEFAULT), Some(5));
+        assert_eq!(minutes("garbage"), Some(5));
+    }
 
     #[test]
     fn display_scale_helpers_cover_spec_quarter_steps_and_defaults() {

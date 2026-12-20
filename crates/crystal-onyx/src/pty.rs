@@ -132,8 +132,9 @@ impl Session {
         }
     }
 
-    /// Drains as many queued outbound bytes into the PTY as will fit without blocking.
-    pub fn flush_writes(&mut self) {
+    /// Drains as many queued outbound bytes into the PTY as will fit without
+    /// blocking. `App::sources` wakes Onyx for the rest once there is room.
+    fn flush_writes(&mut self) {
         let Some(pty) = self.pty.as_ref() else {
             self.pending_write.clear();
             return;
@@ -158,7 +159,8 @@ impl Session {
         }
     }
 
-    /// Feeds up to [`PUMP_BUDGET`] bytes of PTY output into `self.terminal`.
+    /// Sends queued input and feeds up to [`PUMP_BUDGET`] bytes of PTY output
+    /// into `self.terminal`.
     /// A flood (`yes`, a large `cat`) leaves the rest for the next wakeup
     /// (the descriptor stays readable), so keys such as Ctrl+C and frames
     /// still get their turn. On EOF/EIO (child exited), drops the PTY so the
@@ -433,6 +435,63 @@ mod tests {
         assert_eq!(key_bytes(72, none), Some(b"\x1b[A".to_vec()));
         assert_eq!(key_bytes(79, none), Some(b"\x1b[F".to_vec()));
         assert_eq!(key_bytes_mapped(72, num_lock, Some('8')), Some(vec![b'8']));
+    }
+
+    /// A child that does not read its input costs no wakeups: the PTY is not
+    /// writable, so the wait times out. Once it reads, the rest is sent.
+    #[test]
+    fn queued_input_waits_for_the_pty_to_have_room() {
+        use crystal_sys::poll::{PollFd, wait};
+        const INPUT: usize = 300_000;
+        let dir = std::env::temp_dir().join(format!("onyx-queued-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, go) = (dir.join("child.sh"), dir.join("go"));
+        std::fs::write(
+            &script,
+            format!(
+                "stty raw -echo; printf READY\n\
+                 while [ ! -e '{}' ]; do sleep 0.05; done\n\
+                 head -c {INPUT} | wc -c\nsleep 30\n",
+                go.display()
+            ),
+        )
+        .unwrap();
+        let command = format!("exec sh '{}'", script.display());
+        let mut session = Session::new(1, 80, 24, 640, 384, Some(&command), None).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let pump_until = |session: &mut Session, text: &str| {
+            while !session.terminal.screen_text().contains(text) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "the child never printed {text}");
+                let fd = session.master_fd().expect("the child still runs");
+                let mut fds = [if session.has_pending_write() {
+                    PollFd::readable_or_writable(fd)
+                } else {
+                    PollFd::readable(fd)
+                }];
+                wait(&mut fds, Some(left)).unwrap();
+                session.pump();
+            }
+        };
+        pump_until(&mut session, "READY");
+        session.write_bytes(&vec![b'x'; INPUT]);
+        assert!(session.has_pending_write());
+        // The kernel may still move the first bytes along; then nothing.
+        let mut wakeups = 0;
+        while wakeups < 50 {
+            let mut fds = [PollFd::readable_or_writable(session.master_fd().unwrap())];
+            if wait(&mut fds, Some(Duration::from_millis(300))).unwrap() == 0 {
+                break;
+            }
+            wakeups += 1;
+            session.pump();
+        }
+        assert!(wakeups < 50, "a full PTY keeps waking Onyx");
+        assert!(session.has_pending_write());
+        std::fs::write(&go, b"").unwrap();
+        pump_until(&mut session, &INPUT.to_string());
+        assert!(!session.has_pending_write());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
