@@ -3602,6 +3602,19 @@ impl Drop for InnerServer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataSourceUse {
+    Unused,
+    Selection { captured: bool, published: bool },
+    Drag,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimarySourceUse {
+    Unused,
+    Selection { published: bool },
+}
+
 enum Object {
     Display,
     Registry,
@@ -3717,7 +3730,7 @@ enum Object {
         version: u32,
         mime_types: Vec<String>,
         actions: Option<u32>,
-        used: bool,
+        usage: DataSourceUse,
     },
     DataDevice {
         version: u32,
@@ -3828,7 +3841,7 @@ enum Object {
     PrimarySelectionManager,
     PrimarySelectionSource {
         mime_types: Vec<String>,
-        used: bool,
+        usage: PrimarySourceUse,
     },
     PrimarySelectionDevice,
     PrimarySelectionOffer {
