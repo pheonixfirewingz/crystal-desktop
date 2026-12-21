@@ -3,10 +3,10 @@
 use super::clipboard_send::{self, Payload};
 use super::{
     Buffer, CaptureRequest, ClientContext, ClipboardCapture, ClipboardEvent, DESKTOP_CLIENT,
-    DmabufPlane, DmabufSupport, DragDescriptor, DraggedToplevel, GLOBAL_A11Y_CONSUMER,
-    GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER, GLOBAL_COLOR_MANAGER, GLOBAL_COMPOSITOR,
-    GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS, GLOBAL_CRYSTAL_SHELL,
-    GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER,
+    DataSourceUse, DmabufPlane, DmabufSupport, DragDescriptor, DraggedToplevel,
+    GLOBAL_A11Y_CONSUMER, GLOBAL_A11Y_PROVIDER, GLOBAL_ALPHA_MODIFIER, GLOBAL_COLOR_MANAGER,
+    GLOBAL_COMPOSITOR, GLOBAL_CONTENT_TYPE, GLOBAL_CRYSTAL_CAPTURE, GLOBAL_CRYSTAL_GLASS,
+    GLOBAL_CRYSTAL_SHELL, GLOBAL_CRYSTAL_THEME, GLOBAL_CURSOR_SHAPE, GLOBAL_DATA_DEVICE_MANAGER,
     GLOBAL_DECORATION_MANAGER, GLOBAL_FRACTIONAL_SCALE, GLOBAL_IDLE_INHIBIT, GLOBAL_INPUT_METHOD,
     GLOBAL_KEYBOARD_SHORTCUTS_INHIBIT, GLOBAL_LINUX_DMABUF, GLOBAL_LINUX_DRM_SYNCOBJ,
     GLOBAL_OUTPUT, GLOBAL_POINTER_CONSTRAINTS, GLOBAL_PRESENTATION, GLOBAL_PRIMARY_SELECTION,
@@ -17,16 +17,16 @@ use super::{
     GLOBAL_XDG_ACTIVATION, GLOBAL_XDG_WM_BASE, GlobalOffer, InputHub, InputRegion,
     LINUX_DMABUF_VERSION, MAX_BUFFER_BYTES, MAX_DAMAGE_EXTENT, MAX_DMABUF_EXTENT,
     MAX_TOPLEVEL_ICON_BUFFER, MAX_TOPLEVEL_TAG, MoveDrag, Object, PASSWORD_MANAGER_HINT,
-    PositionerState, RoutedInput, SECRET_CLIPBOARD_LIFETIME, SecurityContext, SelectionDescriptor,
-    SurfaceKind, SurfaceRole, SurfaceSnapshot, TITLEBAR_ICON_PIXELS, TOPLEVEL_ICON_PIXELS,
-    WindowIcon, announce_globals, begin_resize, cancel_drag, capture_wire, close_view,
-    color_management, commit_surface, configure_window, content_rect, ctrl_held, discard_feedback,
-    dispatch_a11y_consumer, dispatch_a11y_provider, dnd_action, ensure_new_id, follow_anchors,
-    frame_of, input_method, integer_output_scale, is_terminal_app_id, may_set_selection,
-    next_serial, object_interface, open_overview, open_switcher, peer_view, popup_bounds,
-    popup_geometry, presentation_hints, protocol, protocol_error, queue_input, read_buffer_rows,
-    read_new_id, retire_dmabuf, run_security_context_listener, send_output, set_keyboard_focus,
-    set_keyboard_grab, spawn_clipboard_capture, sync_surfaces_into_wm,
+    PositionerState, PrimarySourceUse, RoutedInput, SECRET_CLIPBOARD_LIFETIME, SecurityContext,
+    SelectionDescriptor, SurfaceKind, SurfaceRole, SurfaceSnapshot, TITLEBAR_ICON_PIXELS,
+    TOPLEVEL_ICON_PIXELS, WindowIcon, announce_globals, begin_resize, cancel_drag, capture_wire,
+    close_view, color_management, commit_surface, configure_window, content_rect, ctrl_held,
+    discard_feedback, dispatch_a11y_consumer, dispatch_a11y_provider, dnd_action, ensure_new_id,
+    follow_anchors, frame_of, input_method, integer_output_scale, is_terminal_app_id,
+    may_set_selection, next_serial, object_interface, open_overview, open_switcher, peer_view,
+    popup_bounds, popup_geometry, presentation_hints, protocol, protocol_error, queue_input,
+    read_buffer_rows, read_new_id, retire_dmabuf, run_security_context_listener, send_output,
+    set_keyboard_focus, set_keyboard_grab, spawn_clipboard_capture, sync_surfaces_into_wm,
     sync_wm_to_surfaces_and_configure, truncate_utf8, union_damage, unpack_size,
     update_pointer_focus, with_a11y, xdg_role_surface,
 };
@@ -1835,7 +1835,10 @@ pub(super) fn dispatch(
                 let source = reader.uint()?;
                 ensure_new_id(objects, id)?;
                 match objects.get(&source) {
-                    Some(Object::DataSource { used: false, .. }) => {}
+                    Some(Object::DataSource {
+                        usage: DataSourceUse::Unused,
+                        ..
+                    }) => {}
                     _ => return Err(protocol_error("toplevel drag source is invalid")),
                 }
                 if objects.values().any(
@@ -1974,7 +1977,7 @@ pub(super) fn dispatch(
                         version: manager_version,
                         mime_types: Vec::new(),
                         actions: None,
-                        used: false,
+                        usage: DataSourceUse::Unused,
                     },
                 );
             }
@@ -2016,14 +2019,17 @@ pub(super) fn dispatch(
             version,
             mime_types,
             actions,
-            used,
+            usage,
         } => match message.opcode {
             0 => {
                 let mime_type = Reader::new(&message.body).string()?.to_owned();
-                if mime_type.is_empty() || mime_type.len() > 256 || mime_types.len() >= 64 {
+                if mime_type.is_empty() || mime_type.len() > 256 {
                     return Err(protocol_error("invalid data source MIME type"));
                 }
                 if !mime_types.iter().any(|existing| existing == &mime_type) {
+                    if mime_types.len() >= 64 {
+                        return Err(protocol_error("invalid data source MIME type"));
+                    }
                     mime_types.push(mime_type);
                 }
             }
@@ -2046,7 +2052,7 @@ pub(super) fn dispatch(
                     || requested == 0
                     || requested & !7 != 0
                     || actions.is_some()
-                    || *used
+                    || *usage != DataSourceUse::Unused
                 {
                     return Err(protocol_error("invalid data source actions"));
                 }
@@ -2100,16 +2106,19 @@ pub(super) fn dispatch(
                         version,
                         mime_types,
                         actions,
-                        used,
+                        usage,
                         ..
                     }) = objects.get_mut(&source)
                     else {
                         return Err(protocol_error("drag source is invalid"));
                     };
-                    if *used || mime_types.is_empty() || (*version >= 3 && actions.is_none()) {
+                    if *usage != DataSourceUse::Unused
+                        || mime_types.is_empty()
+                        || (*version >= 3 && actions.is_none())
+                    {
                         return Err(protocol_error("drag source was already used or is empty"));
                     }
-                    *used = true;
+                    *usage = DataSourceUse::Drag;
                     Some(SelectionDescriptor {
                         client: context.client_id,
                         source,
@@ -2153,8 +2162,8 @@ pub(super) fn dispatch(
                 let mut reader = Reader::new(&message.body);
                 let source = reader.uint()?;
                 let _serial = reader.uint()?;
-                let (selection, capture_mime) = if source == 0 {
-                    (None, None)
+                let (selection, capture_mime, previous_usage) = if source == 0 {
+                    (None, None, DataSourceUse::Unused)
                 } else {
                     if objects.values().any(|object| {
                         matches!(object, Object::ToplevelDrag { source: dragged, .. } if *dragged == source)
@@ -2162,17 +2171,17 @@ pub(super) fn dispatch(
                         return Err(protocol_error("toplevel drag source used as a selection"));
                     }
                     let Some(Object::DataSource {
-                        mime_types, used, ..
-                    }) = objects.get_mut(&source)
+                        mime_types, usage, ..
+                    }) = objects.get(&source)
                     else {
                         return Err(protocol_error("selection source is invalid"));
                     };
-                    if *used {
+                    let previous_usage = *usage;
+                    if previous_usage == DataSourceUse::Drag {
                         return Err(protocol_error("selection source was already used"));
                     }
-                    *used = true;
                     if mime_types.is_empty() {
-                        (None, None)
+                        (None, None, previous_usage)
                     } else if mime_types.iter().any(|mime| mime == PASSWORD_MANAGER_HINT) {
                         // A secret: offered to peers, never captured.
                         (
@@ -2185,6 +2194,7 @@ pub(super) fn dispatch(
                                 compositor_bytes: None,
                             }),
                             None,
+                            previous_usage,
                         )
                     } else {
                         // Files and images first: their apps offer a text
@@ -2210,6 +2220,7 @@ pub(super) fn dispatch(
                                 compositor_bytes: None,
                             }),
                             capture_mime,
+                            previous_usage,
                         )
                     }
                 };
@@ -2217,10 +2228,18 @@ pub(super) fn dispatch(
                     // Refused: the app neither has focus nor runs under the
                     // focused window. Its source is cancelled at once.
                     if source != 0 {
-                        context
-                            .clipboard
-                            .locked()
-                            .push(context.client_id, ClipboardEvent::Cancelled { source });
+                        if previous_usage == DataSourceUse::Unused {
+                            context
+                                .clipboard
+                                .locked()
+                                .push(context.client_id, ClipboardEvent::Cancelled { source });
+                        }
+                        if let Some(Object::DataSource { usage, .. }) = objects.get_mut(&source) {
+                            *usage = DataSourceUse::Selection {
+                                captured: false,
+                                published: true,
+                            };
+                        }
                     }
                     return Ok(());
                 }
@@ -2233,6 +2252,77 @@ pub(super) fn dispatch(
                     });
                 let shell_ready = capture_mime.is_some() && context.input.locked().shell_ready;
                 let mut clipboard = context.clipboard.locked();
+                // GTK 3 (and Gecko browsers via GTK 3) appends targets such as
+                // SAVE_TARGETS to the active wl_data_source and calls
+                // set_selection again with the same source. Update the active
+                // selection's MIME types in place instead of disconnecting the
+                // client, and ignore stale follow-ups if the source was
+                // already superseded.
+                if let DataSourceUse::Selection {
+                    captured,
+                    published: true,
+                } = previous_usage
+                {
+                    let is_current = clipboard.selection.as_ref().is_some_and(|current| {
+                        current.client == context.client_id && current.source == source
+                    });
+                    if !is_current {
+                        return Ok(());
+                    }
+                    let unchanged = clipboard.selection.as_ref().is_some_and(|current| {
+                        selection
+                            .as_ref()
+                            .is_some_and(|next| current.mime_types == next.mime_types)
+                    });
+                    if unchanged {
+                        return Ok(());
+                    }
+                    clipboard.secret = secret.then(|| {
+                        (
+                            context.client_id,
+                            source,
+                            Instant::now() + SECRET_CLIPBOARD_LIFETIME,
+                        )
+                    });
+                    clipboard.selection = selection.clone();
+                    let peers = clipboard.devices.iter().copied().collect::<Vec<_>>();
+                    for peer in peers {
+                        clipboard.push(peer, ClipboardEvent::Selection(selection.clone()));
+                    }
+                    let mut now_captured = captured;
+                    if !captured
+                        && shell_ready
+                        && let Some(mime_type) = capture_mime
+                        && let Ok((reader, writer)) = crystal_sys::pipe::nonblocking_read_pipe()
+                    {
+                        clipboard.push(
+                            context.client_id,
+                            ClipboardEvent::Send {
+                                source,
+                                mime_type: mime_type.clone(),
+                                fd: writer.into(),
+                            },
+                        );
+                        spawn_clipboard_capture(
+                            &mut clipboard,
+                            ClipboardCapture {
+                                reader,
+                                source: (context.client_id, source),
+                                mime_type,
+                            },
+                            context.clipboard,
+                            context.bell,
+                        );
+                        now_captured = true;
+                    }
+                    if let Some(Object::DataSource { usage, .. }) = objects.get_mut(&source) {
+                        *usage = DataSourceUse::Selection {
+                            captured: now_captured,
+                            published: true,
+                        };
+                    }
+                    return Ok(());
+                }
                 clipboard.secret = secret.then(|| {
                     (
                         context.client_id,
@@ -2259,6 +2349,7 @@ pub(super) fn dispatch(
                 for peer in peers {
                     clipboard.push(peer, ClipboardEvent::Selection(selection.clone()));
                 }
+                let mut did_capture = false;
                 if shell_ready
                     && let Some(mime_type) = capture_mime
                     && let Ok((reader, writer)) = crystal_sys::pipe::nonblocking_read_pipe()
@@ -2281,6 +2372,15 @@ pub(super) fn dispatch(
                         context.clipboard,
                         context.bell,
                     );
+                    did_capture = true;
+                }
+                if source != 0
+                    && let Some(Object::DataSource { usage, .. }) = objects.get_mut(&source)
+                {
+                    *usage = DataSourceUse::Selection {
+                        captured: did_capture,
+                        published: selection.is_some(),
+                    };
                 }
             }
             2 => {
@@ -2340,13 +2440,13 @@ pub(super) fn dispatch(
                     return Err(protocol_error("data offer is already finished"));
                 }
                 let mime_type = Reader::new(&message.body).string()?.to_owned();
-                if !mime_types.iter().any(|offered| offered == &mime_type) {
-                    return Err(protocol_error("requested MIME type was not offered"));
-                }
                 let fd = message
                     .fds
                     .pop()
                     .ok_or_else(|| protocol_error("data offer receive is missing fd"))?;
+                if !mime_types.iter().any(|offered| offered == &mime_type) {
+                    return Ok(());
+                }
                 let held = match (compositor_bytes.as_ref(), compositor_text.as_ref()) {
                     (Some(bytes), _) => Some(Payload::Bytes(Arc::clone(bytes))),
                     (None, Some(text)) => Some(Payload::Text(Arc::clone(text))),
@@ -3325,7 +3425,7 @@ fn dispatch_extension(
                 new_id,
                 Object::PrimarySelectionSource {
                     mime_types: Vec::new(),
-                    used: false,
+                    usage: PrimarySourceUse::Unused,
                 },
             );
             connection.register_interface(new_id, "zwp_primary_selection_source_v1");
@@ -3362,10 +3462,13 @@ fn dispatch_extension(
         (Some(Object::PrimarySelectionSource { .. }), 0) => {
             let mime_type = reader.string()?.to_owned();
             if let Some(Object::PrimarySelectionSource { mime_types, .. }) = objects.get_mut(&id) {
-                if mime_type.is_empty() || mime_type.len() > 256 || mime_types.len() >= 64 {
+                if mime_type.is_empty() || mime_type.len() > 256 {
                     return Err(protocol_error("invalid primary selection MIME type"));
                 }
                 if !mime_types.iter().any(|existing| existing == &mime_type) {
+                    if mime_types.len() >= 64 {
+                        return Err(protocol_error("invalid primary selection MIME type"));
+                    }
                     mime_types.push(mime_type);
                 }
             }
@@ -3379,29 +3482,29 @@ fn dispatch_extension(
         (Some(Object::PrimarySelectionDevice), 0) => {
             let source = reader.uint()?;
             let _serial = reader.uint()?;
-            let selection = if source == 0 {
-                None
+            let (selection, previous_usage) = if source == 0 {
+                (None, PrimarySourceUse::Unused)
             } else {
-                let Some(Object::PrimarySelectionSource { mime_types, used }) =
-                    objects.get_mut(&source)
+                let Some(Object::PrimarySelectionSource { mime_types, usage }) =
+                    objects.get(&source)
                 else {
                     return Err(protocol_error("primary selection source is invalid"));
                 };
-                if *used {
-                    return Err(protocol_error("primary selection source already used"));
-                }
-                *used = true;
+                let previous_usage = *usage;
                 if mime_types.is_empty() {
-                    None
+                    (None, previous_usage)
                 } else {
-                    Some(SelectionDescriptor {
-                        client: context.client_id,
-                        source,
-                        mime_types: mime_types.clone(),
-                        actions: 0,
-                        compositor_text: None,
-                        compositor_bytes: None,
-                    })
+                    (
+                        Some(SelectionDescriptor {
+                            client: context.client_id,
+                            source,
+                            mime_types: mime_types.clone(),
+                            actions: 0,
+                            compositor_text: None,
+                            compositor_bytes: None,
+                        }),
+                        previous_usage,
+                    )
                 }
             };
             // Lock order is input, then clipboard (pointer motion holds
@@ -3416,6 +3519,32 @@ fn dispatch_extension(
                 .map(|(client, _)| client);
             let mut clipboard = context.clipboard.locked();
             drop(hub);
+            if matches!(
+                previous_usage,
+                PrimarySourceUse::Selection { published: true }
+            ) {
+                let is_current = clipboard.primary_selection.as_ref().is_some_and(|current| {
+                    current.client == context.client_id && current.source == source
+                });
+                if !is_current {
+                    return Ok(());
+                }
+                let unchanged = clipboard.primary_selection.as_ref().is_some_and(|current| {
+                    selection
+                        .as_ref()
+                        .is_some_and(|next| current.mime_types == next.mime_types)
+                });
+                if unchanged {
+                    return Ok(());
+                }
+                clipboard.primary_selection = selection.clone();
+                if let Some(peer) = focused_client
+                    && clipboard.primary_devices.contains(&peer)
+                {
+                    clipboard.push(peer, ClipboardEvent::PrimarySelection(selection));
+                }
+                return Ok(());
+            }
             if let Some(previous) = clipboard.primary_selection.as_ref()
                 && selection.as_ref().is_none_or(|next| {
                     next.client != previous.client || next.source != previous.source
@@ -3434,6 +3563,13 @@ fn dispatch_extension(
                 && clipboard.primary_devices.contains(&peer)
             {
                 clipboard.push(peer, ClipboardEvent::PrimarySelection(selection.clone()));
+            }
+            if source != 0
+                && let Some(Object::PrimarySelectionSource { usage, .. }) = objects.get_mut(&source)
+            {
+                *usage = PrimarySourceUse::Selection {
+                    published: selection.is_some(),
+                };
             }
         }
         (Some(Object::PrimarySelectionDevice), 1) => {

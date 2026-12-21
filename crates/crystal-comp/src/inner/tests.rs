@@ -6368,7 +6368,7 @@ fn primary_selection_keeps_the_input_then_clipboard_lock_order() {
             5,
             Object::PrimarySelectionSource {
                 mime_types: vec!["text/plain".into()],
-                used: false,
+                usage: PrimarySourceUse::Unused,
             },
         ),
         (6, Object::PrimarySelectionDevice),
@@ -6570,4 +6570,383 @@ fn only_steadily_drawing_surfaces_keep_spare_pixels() {
     let mut spares = HashMap::from([(1, SparePixels::after_commit(Some(start), frame(), blink))]);
     drop_unused_spares(&mut spares, later);
     assert!(spares.is_empty());
+}
+
+#[test]
+fn set_selection_accepts_reasserting_same_data_source_with_added_targets() {
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let mut connection = Connection::from_stream(server_stream).unwrap();
+    let mut objects = HashMap::from([
+        (1, Object::Display),
+        (
+            5,
+            Object::DataSource {
+                version: 3,
+                mime_types: vec!["text/plain;charset=utf-8".into()],
+                actions: None,
+                usage: DataSourceUse::Unused,
+            },
+        ),
+        (6, Object::DataDevice { version: 3 }),
+    ]);
+    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let presentation = AtomicU64::new(0);
+    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let input = Mutex::new(InputHub {
+        keyboard_focus: Some((10, 2)),
+        shell_ready: true,
+        ..InputHub::default()
+    });
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    {
+        let mut hub = clipboard.locked();
+        hub.devices.insert(10);
+        hub.queues.insert(10, VecDeque::new());
+    }
+    let bell = Arc::new(Bell::default());
+    let theme = Mutex::new(ThemeHub::default());
+    let gpu = GpuShared::default();
+    let mut context = ClientContext {
+        client_id: 10,
+        shared: &surfaces,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_output_size: (800u64 << 32) | 600,
+        last_physical_output_size: (800u64 << 32) | 600,
+        last_output_scale_120: 120,
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        presented_at: &AtomicU64::new(0),
+        feedback_requests: HashMap::new(),
+        feedback_queue: Vec::new(),
+        toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
+        last_color_generation: 0,
+        output_size: &output_size,
+        physical_output_size: &output_size,
+        output_scale_120: &AtomicU32::new(120),
+        input: &input,
+        clipboard: &clipboard,
+        bell: &bell,
+        theme: &theme,
+        next_server_id: 0xff00_0000,
+        trusted_shell: false,
+        capture_client: false,
+        shell_positions: HashMap::new(),
+        gpu: &gpu,
+        a11y: A11yConn::new(Arc::default()),
+        security_context: None,
+        shared_state: None,
+        wake_peers: false,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        spare_pixels: HashMap::new(),
+        held_input: Default::default(),
+        pointer_surface: None,
+        pending_input_regions: HashMap::new(),
+        input_regions: HashMap::new(),
+        server_decorated: HashSet::new(),
+    };
+    let set_selection = || Message {
+        sender_id: 6,
+        opcode: 1,
+        body: Arguments::new().object(5).uint(2).finish(),
+        fds: Vec::new(),
+    };
+    let offer_save_targets = Message {
+        sender_id: 5,
+        opcode: 0,
+        body: Arguments::new().string("SAVE_TARGETS").finish(),
+        fds: Vec::new(),
+    };
+    dispatch(&mut connection, &mut objects, set_selection(), &mut context).unwrap();
+    dispatch(
+        &mut connection,
+        &mut objects,
+        offer_save_targets,
+        &mut context,
+    )
+    .unwrap();
+    dispatch(&mut connection, &mut objects, set_selection(), &mut context).unwrap();
+
+    {
+        let mut hub = clipboard.locked();
+        let selection = hub.selection.as_ref().expect("selection should stay set");
+        assert_eq!(
+            selection.mime_types,
+            vec!["text/plain;charset=utf-8", "SAVE_TARGETS"]
+        );
+        let events: Vec<_> = hub.queues.get_mut(&10).unwrap().drain(..).collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ClipboardEvent::Cancelled { .. })),
+            "re-asserting the same selection source must not cancel it"
+        );
+        let send_count = events
+            .iter()
+            .filter(|event| matches!(event, ClipboardEvent::Send { .. }))
+            .count();
+        assert_eq!(send_count, 1, "capture must not run twice for one source");
+        // Another client supersedes the selection; a stale in-flight
+        // set_selection on source 5 must be ignored without a protocol error.
+        hub.set_compositor_selection(Arc::from("other"));
+    }
+    dispatch(&mut connection, &mut objects, set_selection(), &mut context).unwrap();
+    assert_eq!(
+        clipboard
+            .locked()
+            .selection
+            .as_ref()
+            .map(|selection| selection.client),
+        Some(0)
+    );
+
+    // Reusing a drag source as a selection must still be rejected.
+    objects.insert(
+        7,
+        Object::DataSource {
+            version: 3,
+            mime_types: vec!["text/plain".into()],
+            actions: Some(1),
+            usage: DataSourceUse::Drag,
+        },
+    );
+    let drag_as_selection = Message {
+        sender_id: 6,
+        opcode: 1,
+        body: Arguments::new().object(7).uint(3).finish(),
+        fds: Vec::new(),
+    };
+    assert!(
+        dispatch(
+            &mut connection,
+            &mut objects,
+            drag_as_selection,
+            &mut context
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn primary_selection_accepts_reasserting_same_source_with_added_targets() {
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let mut connection = Connection::from_stream(server_stream).unwrap();
+    let mut objects = HashMap::from([
+        (1, Object::Display),
+        (
+            5,
+            Object::PrimarySelectionSource {
+                mime_types: vec!["text/plain;charset=utf-8".into()],
+                usage: PrimarySourceUse::Unused,
+            },
+        ),
+        (6, Object::PrimarySelectionDevice),
+    ]);
+    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let presentation = AtomicU64::new(0);
+    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let input = Mutex::new(InputHub {
+        keyboard_focus: Some((10, 2)),
+        ..InputHub::default()
+    });
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    {
+        let mut hub = clipboard.locked();
+        hub.primary_devices.insert(10);
+        hub.queues.insert(10, VecDeque::new());
+    }
+    let bell = Arc::new(Bell::default());
+    let theme = Mutex::new(ThemeHub::default());
+    let gpu = GpuShared::default();
+    let mut context = ClientContext {
+        client_id: 10,
+        shared: &surfaces,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_output_size: (800u64 << 32) | 600,
+        last_physical_output_size: (800u64 << 32) | 600,
+        last_output_scale_120: 120,
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        presented_at: &AtomicU64::new(0),
+        feedback_requests: HashMap::new(),
+        feedback_queue: Vec::new(),
+        toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
+        last_color_generation: 0,
+        output_size: &output_size,
+        physical_output_size: &output_size,
+        output_scale_120: &AtomicU32::new(120),
+        input: &input,
+        clipboard: &clipboard,
+        bell: &bell,
+        theme: &theme,
+        next_server_id: 0xff00_0000,
+        trusted_shell: false,
+        capture_client: false,
+        shell_positions: HashMap::new(),
+        gpu: &gpu,
+        a11y: A11yConn::new(Arc::default()),
+        security_context: None,
+        shared_state: None,
+        wake_peers: false,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        spare_pixels: HashMap::new(),
+        held_input: Default::default(),
+        pointer_surface: None,
+        pending_input_regions: HashMap::new(),
+        input_regions: HashMap::new(),
+        server_decorated: HashSet::new(),
+    };
+    let set_primary = || Message {
+        sender_id: 6,
+        opcode: 0,
+        body: Arguments::new().object(5).uint(2).finish(),
+        fds: Vec::new(),
+    };
+    let offer_extra = Message {
+        sender_id: 5,
+        opcode: 0,
+        body: Arguments::new().string("UTF8_STRING").finish(),
+        fds: Vec::new(),
+    };
+    dispatch(&mut connection, &mut objects, set_primary(), &mut context).unwrap();
+    dispatch(&mut connection, &mut objects, offer_extra, &mut context).unwrap();
+    dispatch(&mut connection, &mut objects, set_primary(), &mut context).unwrap();
+
+    let hub = clipboard.locked();
+    let selection = hub
+        .primary_selection
+        .as_ref()
+        .expect("primary selection should stay set");
+    assert_eq!(
+        selection.mime_types,
+        vec!["text/plain;charset=utf-8", "UTF8_STRING"]
+    );
+    assert!(
+        !hub.queues
+            .get(&10)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, ClipboardEvent::PrimaryCancelled { .. }))
+    );
+}
+
+#[test]
+fn data_offer_receive_for_unoffered_mime_closes_fd_without_protocol_error() {
+    use std::io::Read;
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let mut connection = Connection::from_stream(server_stream).unwrap();
+    let mut objects = HashMap::from([
+        (1, Object::Display),
+        (
+            0xff00_0000,
+            Object::DataOffer {
+                version: 3,
+                source_client: 9,
+                source: 5,
+                mime_types: vec!["text/plain".into()],
+                drag: false,
+                accepted: None,
+                source_actions: 0,
+                target_actions: 0,
+                preferred_action: 0,
+                chosen_action: 0,
+                dropped: false,
+                left: false,
+                finished: false,
+                compositor_text: None,
+                compositor_bytes: None,
+            },
+        ),
+    ]);
+    let surfaces = Arc::new(Mutex::new(Vec::new()));
+    let presentation = AtomicU64::new(0);
+    let output_size = AtomicU64::new((800u64 << 32) | 600);
+    let input = Mutex::new(InputHub::default());
+    let clipboard = Arc::new(Mutex::new(ClipboardHub::default()));
+    let bell = Arc::new(Bell::default());
+    let theme = Mutex::new(ThemeHub::default());
+    let gpu = GpuShared::default();
+    let mut context = ClientContext {
+        client_id: 10,
+        shared: &surfaces,
+        serial: 1,
+        last_pointer_button_serial: None,
+        last_output_size: (800u64 << 32) | 600,
+        last_physical_output_size: (800u64 << 32) | 600,
+        last_output_scale_120: 120,
+        pending_callbacks: Vec::new(),
+        presentation: &presentation,
+        presented_at: &AtomicU64::new(0),
+        feedback_requests: HashMap::new(),
+        feedback_queue: Vec::new(),
+        toplevel_icons: HashMap::new(),
+        surface_colors: HashMap::new(),
+        pending_surface_colors: HashMap::new(),
+        alpha_modifiers: HashMap::new(),
+        surface_alpha: HashMap::new(),
+        pending_alpha: HashMap::new(),
+        hints: Default::default(),
+        last_refresh: 0,
+        last_color_generation: 0,
+        output_size: &output_size,
+        physical_output_size: &output_size,
+        output_scale_120: &AtomicU32::new(120),
+        input: &input,
+        clipboard: &clipboard,
+        bell: &bell,
+        theme: &theme,
+        next_server_id: 0xff00_0001,
+        trusted_shell: false,
+        capture_client: false,
+        shell_positions: HashMap::new(),
+        gpu: &gpu,
+        a11y: A11yConn::new(Arc::default()),
+        security_context: None,
+        shared_state: None,
+        wake_peers: false,
+        current_dmabufs: HashMap::new(),
+        pending_releases: Vec::new(),
+        initial_configures: HashMap::new(),
+        window_geometry: HashMap::new(),
+        surface_offsets: HashMap::new(),
+        spare_pixels: HashMap::new(),
+        held_input: Default::default(),
+        pointer_surface: None,
+        pending_input_regions: HashMap::new(),
+        input_regions: HashMap::new(),
+        server_decorated: HashSet::new(),
+    };
+    let (mut reader, writer) = crystal_sys::pipe::nonblocking_read_pipe().unwrap();
+    let receive = Message {
+        sender_id: 0xff00_0000,
+        opcode: 1,
+        body: Arguments::new().string("text/html").finish(),
+        fds: vec![writer.into()],
+    };
+    dispatch(&mut connection, &mut objects, receive, &mut context).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(reader.read(&mut buf).unwrap(), 0);
 }
