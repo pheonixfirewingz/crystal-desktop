@@ -1186,6 +1186,10 @@ impl Lattice {
         let is_copy = action == dnd::action::COPY;
         let mut last_created = None;
         for src in paths {
+            // A folder cannot go into itself or into a folder inside it.
+            if destination_dir.starts_with(src) {
+                continue;
+            }
             if destination_dir == self.trash {
                 if src.parent() != Some(&self.trash) {
                     files::move_to_trash_at(src, &data_home()?)?;
@@ -2199,6 +2203,34 @@ mod tests {
             fs::read(dst_dir.join("bundle/nested.txt")).unwrap(),
             b"inside"
         );
+
+        // A folder dropped into itself or a folder inside it stays put,
+        // whether moved or copied.
+        let bundle = dst_dir.join("bundle");
+        let inner = bundle.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        for (target, action) in [
+            (bundle.clone(), dnd::action::MOVE),
+            (bundle.clone(), dnd::action::COPY),
+            (inner.clone(), dnd::action::MOVE),
+            (inner.clone(), dnd::action::COPY),
+        ] {
+            app.drop_target = Some(DropTarget::Folder(target));
+            app.on_drop(
+                SurfaceId::PRIMARY,
+                Point::new(500.0, 400.0),
+                action,
+                vec![bundle.clone()],
+                &mut cx,
+            );
+        }
+        let mut names = fs::read_dir(&bundle)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["inner", "nested.txt"]);
+        assert_eq!(fs::read_dir(&inner).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }
