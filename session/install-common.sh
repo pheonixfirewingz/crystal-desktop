@@ -69,6 +69,10 @@ crystal_install_user() {
     [ -d "$lib" ] && mv "$lib" "$lib.old"
     mv "$lib.new" "$lib"
     rm -rf "$lib.old"
+    # A running session's binaries now resolve to $lib.old/<name> (deleted),
+    # and they find their siblings (apps, shell, helpers) next to that path.
+    # Point it at the new install so the session keeps launching apps.
+    ln -sn "$(basename "$lib")" "$lib.old"
     install -m 755 session/crystal-session "$HOME/.local/bin/crystal-session"
     install -m 755 session/crystal-vt-test "$HOME/.local/bin/crystal-vt-test"
     crystal_install_opal_entry "$lib" "$HOME/.local/share/applications" ""

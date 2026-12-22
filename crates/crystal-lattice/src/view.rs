@@ -234,8 +234,13 @@ impl Lattice {
             }
             return DropTarget::CurrentDir;
         }
+        // The folder being dragged is no target: it cannot go into itself.
         if let Some(entry) = self.entry_at(point)
             && entry.directory
+            && self
+                .drag_origin
+                .as_ref()
+                .is_none_or(|drag| drag.path != entry.path)
         {
             return DropTarget::Folder(entry.path.clone());
         }

@@ -688,6 +688,10 @@ impl Lattice {
             arrive_in_grid |= desk.grid_icon_at(&self.entries, desk.slot_at(point), &[]);
         }
         for (idx, src) in paths.iter().enumerate() {
+            // A folder holding the desktop cannot go onto it.
+            if desktop_dir.starts_with(src) {
+                continue;
+            }
             if !is_copy && src.parent() == Some(desktop_dir.as_path()) {
                 if regrid {
                     continue;

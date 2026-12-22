@@ -1913,7 +1913,7 @@ impl WaylandRuntime {
         self.connection
             .send(source, 2, Arguments::new().uint(actions.max(1)))?;
 
-        let icon_surface = if let Some((width, height, pixels)) = icon
+        let icon = if let Some((width, height, pixels)) = icon
             && width > 0
             && height > 0
             && pixels.len() == width as usize * height as usize
@@ -1944,6 +1944,24 @@ impl WaylandRuntime {
             )?;
             self.connection.send(pool_id, 1, Arguments::new())?;
             self.ephemeral_buffers.insert(buffer_id);
+            Some((wl_icon, buffer_id, width, height))
+        } else {
+            None
+        };
+        let icon_surface = icon.map(|(wl_icon, ..)| wl_icon);
+
+        self.connection.send(
+            DATA_DEVICE,
+            0,
+            Arguments::new()
+                .object(source)
+                .object(origin)
+                .object(icon_surface.unwrap_or(0))
+                .uint(serial),
+        )?;
+        // The buffer is committed only now that `start_drag` gave the surface
+        // its role: committed before, it would be a roleless surface.
+        if let Some((wl_icon, buffer_id, width, height)) = icon {
             self.connection
                 .send(wl_icon, 1, Arguments::new().object(buffer_id).int(0).int(0))?;
             self.connection.send(
@@ -1956,20 +1974,7 @@ impl WaylandRuntime {
                     .int(height as i32),
             )?;
             self.connection.send(wl_icon, 6, Arguments::new())?;
-            Some(wl_icon)
-        } else {
-            None
-        };
-
-        self.connection.send(
-            DATA_DEVICE,
-            0,
-            Arguments::new()
-                .object(source)
-                .object(origin)
-                .object(icon_surface.unwrap_or(0))
-                .uint(serial),
-        )?;
+        }
         self.active_drag_source = Some(ActiveDragSource {
             id: source,
             payloads,
